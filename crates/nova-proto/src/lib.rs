@@ -136,13 +136,10 @@ impl Envelope {
         let unknown = match &self.message {
             Message::Unknown(_) => true,
             Message::ExecRequest(r) => matches!(r.command, ExecCommand::Unknown),
-            Message::ExecStream(s) => s.stream == StreamKind::Unknown,
             Message::FsWrite(w) => w.write_mode == WriteMode::Unknown,
-            Message::FsResult(r) => r
-                .entries
-                .iter()
-                .flatten()
-                .any(|e| e.kind == FsEntryKind::Unknown),
+            // Display-only unknowns (`StreamKind::Unknown` in `exec.stream`,
+            // `FsEntryKind::Unknown` in an `fs.result` listing) drive no
+            // action: they are shown as unknown, not refused.
             _ => false,
         };
         unknown.then_some(ErrorCode::Unsupported)

@@ -408,7 +408,7 @@ fn unknown_enum_values_map_to_unknown() {
         WriteMode::Unknown
     );
     assert_eq!(
-        serde_json::from_value::<FsEntryKind>(json!("socket")).unwrap(),
+        serde_json::from_value::<FsEntryKind>(json!("wormhole")).unwrap(),
         FsEntryKind::Unknown
     );
     assert_eq!(
@@ -679,11 +679,7 @@ fn refusal_unknown_message_and_nested_unknowns() {
     assert_eq!(dec(s).refusal(), Some(ErrorCode::Unsupported));
     let s = r#"{"v":1,"id":"A","node":"n","type":"exec.request","payload":{"command":{"kind":"powershell","x":1},"cwd":null,"env":{},"stdin":false,"timeout_secs":null,"max_output_bytes":null}}"#;
     assert_eq!(dec(s).refusal(), Some(ErrorCode::Unsupported));
-    let s = r#"{"v":1,"id":"A","node":"n","type":"exec.stream","payload":{"stream":"stdlog","chunk":"","seq":0}}"#;
-    assert_eq!(dec(s).refusal(), Some(ErrorCode::Unsupported));
     let s = r#"{"v":1,"id":"A","node":"n","type":"fs.write","payload":{"path":"/x","data":"","seq":0,"unix_mode":null,"write_mode":"truncate"}}"#;
-    assert_eq!(dec(s).refusal(), Some(ErrorCode::Unsupported));
-    let s = r#"{"v":1,"id":"A","node":"n","type":"fs.result","payload":{"entries":[{"name":"a","kind":"file","size":0,"mtime_ms":0,"unix_mode":420},{"name":"b","kind":"fifo","size":0,"mtime_ms":0,"unix_mode":420}],"data":null,"seq":0,"last":true}}"#;
     assert_eq!(dec(s).refusal(), Some(ErrorCode::Unsupported));
 }
 
@@ -768,4 +764,64 @@ fn any_duplicate_top_level_or_payload_key_is_malformed() {
     // nested duplicates and a non-object payload are not this rule
     let ok = r#"{"v":1,"id":"A","node":"n","type":"future.kind","payload":[{"a":1,"a":2}]}"#;
     assert!(decode_frame(ok).is_ok());
+}
+
+#[test]
+fn fs_listing_with_unknown_entry_is_shown_not_refused() {
+    let s = r#"{"v":1,"id":"A","node":"n","type":"fs.result","payload":{"entries":[{"name":"a","kind":"file","size":3,"mtime_ms":1,"unix_mode":420},{"name":"b","kind":"wormhole","size":0,"mtime_ms":2,"unix_mode":420},{"name":"c","kind":"dir","size":0,"mtime_ms":3,"unix_mode":493}],"data":null,"seq":0,"last":true}}"#;
+    let e = dec(s);
+    assert_eq!(e.refusal(), None);
+    let Message::FsResult(r) = e.message else {
+        panic!()
+    };
+    let entries = r.entries.unwrap();
+    let kinds: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.kind)).collect();
+    assert_eq!(
+        kinds,
+        [
+            ("a", FsEntryKind::File),
+            ("b", FsEntryKind::Unknown),
+            ("c", FsEntryKind::Dir)
+        ]
+    );
+    assert_eq!((entries[0].size, entries[2].unix_mode), (3, 493));
+}
+
+#[test]
+fn unknown_stream_kind_is_displayed_not_refused() {
+    // exec.stream is output to show; it drives no action.
+    let s = r#"{"v":1,"id":"A","node":"n","type":"exec.stream","payload":{"stream":"stdlog","chunk":"","seq":0}}"#;
+    assert_eq!(dec(s).refusal(), None);
+}
+
+#[test]
+fn special_fs_entry_kinds_wire_names_and_roundtrip() {
+    for (k, name) in [
+        (FsEntryKind::Socket, "socket"),
+        (FsEntryKind::Fifo, "fifo"),
+        (FsEntryKind::BlockDevice, "block_device"),
+        (FsEntryKind::CharDevice, "char_device"),
+    ] {
+        assert_eq!(serde_json::to_value(k).unwrap(), json!(name));
+        assert_eq!(
+            serde_json::from_value::<FsEntryKind>(json!(name)).unwrap(),
+            k
+        );
+        let m = Message::FsResult(FsResult {
+            entries: Some(vec![FsEntry {
+                name: "s".into(),
+                kind: k,
+                size: 0,
+                mtime_ms: 0,
+                unix_mode: 0o600,
+            }]),
+            data: None,
+            seq: 0,
+            last: true,
+        });
+        let e = env(m);
+        let back = decode_frame(&encode_frame(&e).unwrap()).unwrap();
+        assert_eq!(back, e);
+        assert_eq!(back.refusal(), None);
+    }
 }

@@ -221,7 +221,7 @@ pub struct ExecRequest {
 pub enum StreamKind {
     Stdout,
     Stderr,
-    /// A value from a newer minor; handle conservatively.
+    /// A value from a newer minor. Output to show, not an action: not refused.
     #[serde(other)]
     Unknown,
 }
@@ -307,7 +307,18 @@ pub enum FsEntryKind {
     Dir,
     Symlink,
     Other,
-    /// A value from a newer minor; handle conservatively.
+    /// Unix domain socket. `nova-client` fills the special kinds from the
+    /// file metadata (e.g. `std::os::unix::fs::FileTypeExt`); the protocol
+    /// never guesses from names or extensions. Not produced on Windows.
+    Socket,
+    /// Named pipe (FIFO). See [`FsEntryKind::Socket`].
+    Fifo,
+    /// Block device. See [`FsEntryKind::Socket`].
+    BlockDevice,
+    /// Character device. See [`FsEntryKind::Socket`].
+    CharDevice,
+    /// Anything else (a value from a newer minor). In a listing it is shown
+    /// as unknown; it is never a reason to refuse the listing.
     #[serde(other)]
     Unknown,
 }
