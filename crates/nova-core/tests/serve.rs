@@ -94,6 +94,12 @@ async fn presence_and_certificate_refusals() {
             task_id: "task-1".into(), node_id: "node".into(), kind: "exec.request".into(),
             request_json: request.to_string(), queue_ttl_secs: Some(60),
         }, now()).unwrap(), Dispatch::Queued(_)));
+        let mut second = request.clone();
+        second["id"] = "task-2".into();
+        assert!(matches!(Runtime::new(&store).dispatch(DispatchRequest {
+            task_id: "task-2".into(), node_id: "node".into(), kind: "exec.request".into(),
+            request_json: second.to_string(), queue_ttl_secs: Some(60),
+        }, now()).unwrap(), Dispatch::Queued(_)));
         let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
         let dial = Dialer::new(
             server.local_addr.to_string(),
@@ -105,6 +111,8 @@ async fn presence_and_certificate_refusals() {
         let Event::Message(envelope) = client.next().await.unwrap() else { panic!("expected queued request") };
         assert_eq!(envelope.id, "task-1");
         assert_eq!(envelope.message.type_name(), "exec.request");
+        let Event::Message(envelope) = client.next().await.unwrap() else { panic!("expected second queued request") };
+        assert_eq!(envelope.id, "task-2");
         wait_status(&store, NodeStatus::Online).await;
         assert!(store
             .list_audit()
