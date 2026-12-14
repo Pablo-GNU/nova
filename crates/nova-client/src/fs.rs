@@ -255,6 +255,7 @@ mod tests {
 
 fn publish(mut t: Transfer) -> Result<(), (ErrorCode, String)> {
     t.file.flush().map_err(io_error)?;
+    t.file.as_file().sync_all().map_err(io_error)?;
     if t.mode == WriteMode::Append {
         let mut target = std::fs::OpenOptions::new()
             .create(true)
@@ -290,6 +291,16 @@ fn publish(mut t: Transfer) -> Result<(), (ErrorCode, String)> {
             _ => return Err((ErrorCode::Unsupported, "unknown write mode".into())),
         }
         .map_err(|e| io_error(e.error))?;
+        #[cfg(unix)]
+        {
+            let parent = Path::new(&t.path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            std::fs::File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(io_error)?;
+        }
     }
     Ok(())
 }
