@@ -63,7 +63,7 @@ impl Handler {
                 if !metadata.is_file() {
                     return Err((ErrorCode::Invalid, "read requires a regular file".into()));
                 }
-                let mut file = tokio::fs::File::open(req.path).await.map_err(io_error)?;
+                let mut file = open_read(Path::new(&req.path)).await?;
                 file.seek(std::io::SeekFrom::Start(req.offset))
                     .await
                     .map_err(io_error)?;
@@ -206,6 +206,50 @@ impl Handler {
             }
         }
         Ok(())
+    }
+}
+
+async fn open_read(path: &Path) -> Result<tokio::fs::File, (ErrorCode, String)> {
+    #[cfg(unix)]
+    {
+        let mut options = tokio::fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        let file = options.open(path).await.map_err(io_error)?;
+        if !file.metadata().await.map_err(io_error)?.is_file() {
+            return Err((ErrorCode::Invalid, "read requires a regular file".into()));
+        }
+        // O_NONBLOCK has no effect on reads from regular files, so leave it set.
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        // The pre-open metadata check remains vulnerable to path replacement here.
+        tokio::fs::File::open(path).await.map_err(io_error)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn open_read_rejects_fifo() {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let tmp = tempfile::tempdir().unwrap();
+            let fifo = tmp.path().join("fifo");
+            assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            // Unblock the old blocking open so the regression fails rather than hanging.
+            let writer_path = fifo.clone();
+            let writer = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::fs::OpenOptions::new().read(true).write(true).open(writer_path).unwrap()
+            });
+            let result = open_read(&fifo).await;
+            let _writer = writer.join().unwrap();
+            assert!(matches!(result, Err((ErrorCode::Invalid, message)) if message == "read requires a regular file"));
+        }).await.expect("FIFO open blocked");
     }
 }
 
