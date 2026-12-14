@@ -526,11 +526,15 @@ dependencies = [
 name = "nova-core"
 version = "0.1.0"
 dependencies = [
+ "nova-pair",
+ "nova-pki",
  "nova-proto",
  "rusqlite",
+ "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -548,6 +552,21 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+]
+
+[[package]]
+name = "nova-pair"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "nova-pki",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

@@ -21,6 +21,7 @@ mod ca;
 mod error;
 mod identity;
 mod key;
+mod pairing;
 mod tls;
 mod verify;
 
@@ -28,6 +29,9 @@ pub use ca::{csr_fingerprint, Ca, IssuedCert, CA_CERT_FILE, CA_KEY_FILE};
 pub use error::{Error, VerifyError};
 pub use identity::Role;
 pub use key::{sha384_hex, PkiKey};
+pub use pairing::{
+    cert_spki_fingerprint, pairing_client_config, pairing_server_config, verify_ca_signature,
+};
 pub use tls::{client_config, cnsa_provider, server_config};
 pub use verify::{verify_client_chain, ClientIdentity};
 

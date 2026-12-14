@@ -696,3 +696,13 @@ fn lone_key_file_is_an_incomplete_ca_for_load_and_save() {
     ca.save(dir.path()).unwrap();
     Ca::load(dir.path()).unwrap();
 }
+
+#[test]
+fn ca_signature_verifies_only_for_the_signed_message_and_ca() {
+    let ca = Ca::generate(1_700_000_000).unwrap();
+    let sig = ca.sign_message(b"bundle").unwrap();
+    assert!(nova_pki::verify_ca_signature(ca.cert_der(), b"bundle", &sig).is_ok());
+    assert!(nova_pki::verify_ca_signature(ca.cert_der(), b"bundlE", &sig).is_err());
+    let other = Ca::generate(1_700_000_000).unwrap();
+    assert!(nova_pki::verify_ca_signature(other.cert_der(), b"bundle", &sig).is_err());
+}

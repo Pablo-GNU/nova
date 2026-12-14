@@ -56,6 +56,11 @@ algorithms but not a validated cryptographic module. The build needs a C compile
   configs. The server requires a client certificate (`WebPkiClientVerifier`); the client sends a
   single MLKEM1024 key share (custom `kx_selector`), so a classical-only peer fails the handshake.
 
+- Pairing (T5): `Ca::sign_message` / `verify_ca_signature(ca_cert, msg, sig)` (ML-DSA-87 over the pairing bundle);
+  `pairing_server_config(&PkiKey)` (self-signed certificate of the client key, no client auth, same CNSA suite/group),
+  `pairing_client_config(Option<fingerprint>)` (accepts only that key, or any key when `None`; the certificate chain
+  and validity are deliberately not checked, the key is pinned), `cert_spki_fingerprint(cert_der)`.
+
 ## Revocation is the caller's job
 
 `verify_client_chain` proves "issued by this CA, in validity, well-formed identity" and nothing

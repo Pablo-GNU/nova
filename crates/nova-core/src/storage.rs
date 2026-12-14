@@ -537,6 +537,16 @@ impl Store {
         }
     }
 
+    /// Direct mutators must not autocommit after SQLite ended an enclosing transaction
+    /// (`RAISE(ROLLBACK)`) that a caller swallowed: inside [`Store::transaction`] the
+    /// connection has to still be in a transaction.
+    fn guard_write(&self) -> Result<()> {
+        if self.depth.get() > 0 {
+            self.ensure_open()?;
+        }
+        Ok(())
+    }
+
     /// Nested work needs the outer transaction still open on this connection.
     fn ensure_open(&self) -> Result<()> {
         if self.conn.is_autocommit() {
@@ -655,6 +665,7 @@ impl Store {
     // ---------- nodes ----------
 
     pub fn insert_node(&self, n: &Node) -> Result<()> {
+        self.guard_write()?;
         self.conn.execute(
             "INSERT INTO nodes (id, display_name, parent_id, os, user, host, fingerprint, role, status,
                 bound_at, last_seen, client_version, inventory_json)
@@ -717,6 +728,7 @@ impl Store {
     }
 
     pub fn set_node_status(&self, id: &str, status: NodeStatus) -> Result<()> {
+        self.guard_write()?;
         let n = self.conn.execute(
             "UPDATE nodes SET status = ?2 WHERE id = ?1",
             params![id, status.as_str()],
@@ -732,6 +744,7 @@ impl Store {
         from: NodeStatus,
         to: NodeStatus,
     ) -> Result<bool> {
+        self.guard_write()?;
         let n = self.conn.execute(
             "UPDATE nodes SET status = ?3 WHERE id = ?1 AND status = ?2",
             params![id, from.as_str(), to.as_str()],
@@ -744,6 +757,7 @@ impl Store {
 
     /// Records `last_seen`.
     pub fn touch_node(&self, id: &str, ts: i64) -> Result<()> {
+        self.guard_write()?;
         let n = self.conn.execute(
             "UPDATE nodes SET last_seen = ?2 WHERE id = ?1",
             params![id, ts],
@@ -752,6 +766,7 @@ impl Store {
     }
 
     pub fn set_node_inventory(&self, id: &str, inventory_json: &str) -> Result<()> {
+        self.guard_write()?;
         let n = self.conn.execute(
             "UPDATE nodes SET inventory_json = ?2 WHERE id = ?1",
             params![id, inventory_json],
@@ -763,6 +778,7 @@ impl Store {
     /// [`Error::Constraint`] while child nodes reference it. Audit rows and the
     /// `revoked_serials` ledger are untouched.
     pub fn delete_node(&self, id: &str) -> Result<()> {
+        self.guard_write()?;
         let n = self.conn.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
         expect_one(n, "node", id)
     }
@@ -835,6 +851,7 @@ impl Store {
     }
 
     pub fn delete_pending(&self, id: &str) -> Result<()> {
+        self.guard_write()?;
         let n = self
             .conn
             .execute("DELETE FROM pending_nodes WHERE id = ?1", [id])?;
@@ -843,6 +860,7 @@ impl Store {
 
     /// Deletes entries with `expires_at <= now`; returns how many.
     pub fn purge_expired_pending(&self, now: i64) -> Result<usize> {
+        self.guard_write()?;
         Ok(self
             .conn
             .execute("DELETE FROM pending_nodes WHERE expires_at <= ?1", [now])?)
@@ -854,6 +872,7 @@ impl Store {
     /// certificate whose role differs from its node's role (enforced by SQL triggers,
     /// so raw inserts are blocked too).
     pub fn insert_certificate(&self, c: &Certificate) -> Result<()> {
+        self.guard_write()?;
         self.conn.execute(
             "INSERT INTO certificates (serial, node_id, role, fingerprint, bundle_sent_at,
                 not_before, not_after, revoked_at, revoke_reason)
@@ -898,6 +917,7 @@ impl Store {
     /// the check and the write are one atomic statement). The serial is also recorded
     /// in the `revoked_serials` ledger (by trigger), which outlives the node.
     pub fn revoke_certificate(&self, serial: &str, at: i64, reason: &str) -> Result<()> {
+        self.guard_write()?;
         let n = self.conn.execute(
             "UPDATE certificates SET revoked_at = ?2, revoke_reason = ?3
              WHERE serial = ?1 AND revoked_at IS NULL",
@@ -942,6 +962,7 @@ impl Store {
     // ---------- tasks ----------
 
     pub fn insert_task(&self, t: &Task) -> Result<()> {
+        self.guard_write()?;
         self.conn.execute(
             "INSERT INTO tasks (id, node_id, kind, request_json, state, created_at, started_at,
                 finished_at, exit_code, ttl) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
@@ -988,6 +1009,7 @@ impl Store {
     /// at `now` qualifies; `started_at` is cleared. Anything else is
     /// [`Error::InvalidState`] (an interactive task must never run later, §6.3 D11).
     pub fn requeue_task(&self, id: &str, now: i64) -> Result<()> {
+        self.guard_write()?;
         let n = self.conn.execute(
             "UPDATE tasks SET state = 'queued', started_at = NULL
              WHERE id = ?1 AND state = 'running' AND ttl IS NOT NULL AND created_at + ttl > ?2",
@@ -1057,6 +1079,7 @@ impl Store {
         exit_code: Option<i32>,
         ttl_now: Option<i64>,
     ) -> Result<()> {
+        self.guard_write()?;
         let states = from
             .iter()
             .map(|s| format!("'{}'", s.as_str()))
@@ -1104,6 +1127,7 @@ impl Store {
 
     /// Marks queued tasks with `created_at + ttl <= now` as `expired`; returns how many.
     pub fn expire_queued(&self, now: i64) -> Result<usize> {
+        self.guard_write()?;
         Ok(self.conn.execute(
             "UPDATE tasks SET state = 'expired', finished_at = ?1
              WHERE state = 'queued' AND ttl IS NOT NULL AND created_at + ttl <= ?1",
@@ -1138,6 +1162,7 @@ impl Store {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.guard_write()?;
         self.conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",

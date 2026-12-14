@@ -1,0 +1,88 @@
+//! Core's side of the wire exchange (§4.2 steps 3, 5, 6). Used by nova-core's `pairing` module.
+
+use std::sync::Arc;
+
+use nova_pki::{cert_spki_fingerprint, csr_fingerprint, pairing_client_config};
+use rustls::pki_types::ServerName;
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::{client::TlsStream, TlsConnector};
+
+use crate::wire::{hex, unhex, Chan, Hello, Msg, SignedBundle, STEP_TIMEOUT};
+use crate::PairError;
+
+/// An open pairing session with one unpaired client. Dropping it ends the session.
+pub struct Contact {
+    ch: Chan<TlsStream<TcpStream>>,
+    /// What the client announced, already checked against its TLS key.
+    pub hello: Hello,
+}
+
+/// Connects once to a pairing endpoint (`host:port`). With `expected_fp` (the approved pending
+/// fingerprint) a listener presenting another key fails the TLS handshake (§4.2 step 5); with
+/// `None` (`nova node add`) the key is accepted and reported in `hello.fingerprint`.
+/// A client that is already Bound answers [`PairError::AlreadyBound`].
+pub async fn connect(endpoint: &str, expected_fp: Option<&str>) -> Result<Contact, PairError> {
+    let tcp = timeout(STEP_TIMEOUT, TcpStream::connect(endpoint))
+        .await
+        .map_err(|_| PairError::Timeout("connect"))??;
+    let cfg = pairing_client_config(expected_fp.map(str::to_owned))?;
+    let name = ServerName::try_from("nova-pairing").expect("static name");
+    let tls = timeout(
+        STEP_TIMEOUT,
+        TlsConnector::from(Arc::new(cfg)).connect(name, tcp),
+    )
+    .await
+    .map_err(|_| PairError::Timeout("tls"))?
+    .map_err(|e| PairError::Tls(e.to_string()))?;
+    let no_cert = || PairError::Tls("no peer certificate".into());
+    let tls_fp = {
+        let certs = tls.get_ref().1.peer_certificates().ok_or_else(no_cert)?;
+        cert_spki_fingerprint(certs.first().ok_or_else(no_cert)?)?
+    };
+    let mut ch = Chan::new(tls);
+    match ch.recv().await? {
+        Msg::AlreadyBound => Err(PairError::AlreadyBound),
+        Msg::Hello(h) if h.fingerprint == tls_fp => Ok(Contact { ch, hello: h }),
+        Msg::Hello(_) => Err(PairError::Protocol(
+            "hello fingerprint differs from the TLS key".into(),
+        )),
+        _ => Err(PairError::Protocol("expected hello".into())),
+    }
+}
+
+impl Contact {
+    /// Fetches the CSR (DER) and checks that it is made by the key announced and used for TLS.
+    pub async fn fetch_csr(&mut self) -> Result<Vec<u8>, PairError> {
+        self.ch.send(&Msg::CsrRequest).await?;
+        match self.ch.recv().await? {
+            Msg::Csr { csr } => {
+                let der = unhex(&csr)?;
+                if csr_fingerprint(&der)? != self.hello.fingerprint {
+                    return Err(PairError::Protocol(
+                        "CSR key differs from the pairing key".into(),
+                    ));
+                }
+                Ok(der)
+            }
+            Msg::AlreadyBound => Err(PairError::AlreadyBound),
+            _ => Err(PairError::Protocol("expected csr".into())),
+        }
+    }
+
+    /// Sends the signed bundle; `Ok` only when the client validated it and entered Bound.
+    pub async fn send_bundle(mut self, b: &SignedBundle) -> Result<(), PairError> {
+        self.ch
+            .send(&Msg::Bundle {
+                bundle: hex(&b.bundle),
+                sig: hex(&b.sig),
+            })
+            .await?;
+        match self.ch.recv().await? {
+            Msg::Bound => Ok(()),
+            Msg::AlreadyBound => Err(PairError::AlreadyBound),
+            Msg::Rejected { reason } => Err(PairError::Rejected(reason)),
+            _ => Err(PairError::Protocol("expected bound".into())),
+        }
+    }
+}

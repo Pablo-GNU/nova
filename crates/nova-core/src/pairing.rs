@@ -1,0 +1,326 @@
+//! Core side of pairing (design phase-1 §4.2 steps 3-6, nova-control §4.1): pending registry,
+//! `add`, `approve`. The wire exchange is `nova_pair::connect`; certificates come from
+//! `nova_pki::Ca`; everything is recorded through [`Store`].
+
+use std::sync::{Mutex, MutexGuard};
+
+use nova_pair::{Announcement, Bundle, PairError};
+use nova_pki::Ca;
+
+use crate::storage::{
+    self, App, Certificate, NewAuditEntry, Node, NodeStatus, PendingNode, PendingSource, Role,
+    Store,
+};
+
+/// Pending entries expire after 24 h (§4.3).
+pub const PENDING_TTL_SECS: i64 = 86_400;
+
+#[derive(Debug, Clone)]
+pub struct PairingConfig {
+    /// Core address(es) put in the signed bundle (`host:port` of the mTLS listener).
+    pub core_addrs: Vec<String>,
+    pub pending_ttl_secs: i64,
+}
+
+impl PairingConfig {
+    pub fn new(core_addrs: Vec<String>) -> Self {
+        PairingConfig {
+            core_addrs,
+            pending_ttl_secs: PENDING_TTL_SECS,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PairingError {
+    #[error("pending node not found: {0}")]
+    NotFound(String),
+    #[error("pending node {0} expired; wait for a new announcement")]
+    Expired(String),
+    #[error("role {role} does not match the announced app {app}; nothing was sent")]
+    RoleMismatch {
+        app: &'static str,
+        role: &'static str,
+    },
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("{0}")]
+    Pair(#[from] PairError),
+    #[error("pki: {0}")]
+    Pki(#[from] nova_pki::Error),
+    #[error("storage: {0}")]
+    Store(#[from] storage::Error),
+}
+
+type Result<T> = std::result::Result<T, PairingError>;
+
+fn pki_role(r: Role) -> nova_pki::Role {
+    match r {
+        Role::Node => nova_pki::Role::Node,
+        Role::Control => nova_pki::Role::Control,
+    }
+}
+
+fn app_of(a: nova_pair::App) -> App {
+    match a {
+        nova_pair::App::Client => App::Client,
+        nova_pair::App::Control => App::Control,
+    }
+}
+
+fn default_role(a: App) -> Role {
+    match a {
+        App::Client => Role::Node,
+        App::Control => Role::Control,
+    }
+}
+
+/// Node id from the announced name: lowercase `[a-z0-9-]` (plus `.` and `_` for nodes), other
+/// characters become `-`. Design is silent on how an id is derived; a control id always
+/// satisfies `^[a-z0-9-]+$` (nova-control §4.1).
+fn slug(name: &str, app: App) -> Option<String> {
+    let s: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | '0'..='9' | '-' => c,
+            '.' | '_' if app == App::Client => c,
+            _ => '-',
+        })
+        .collect();
+    let s = s.trim_matches('-').chars().take(128).collect::<String>();
+    (!s.is_empty()).then_some(s)
+}
+
+pub struct Pairing<'a> {
+    store: &'a Mutex<Store>,
+    ca: &'a Ca,
+    cfg: PairingConfig,
+}
+
+impl<'a> Pairing<'a> {
+    /// The store sits behind a mutex that is never held across a network wait.
+    pub fn new(store: &'a Mutex<Store>, ca: &'a Ca, cfg: PairingConfig) -> Self {
+        Pairing { store, ca, cfg }
+    }
+
+    fn db(&self) -> MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn audit(
+        s: &Store,
+        now: i64,
+        actor: &str,
+        action: &str,
+        id: &str,
+        params: serde_json::Value,
+        outcome: &str,
+    ) -> storage::Result<()> {
+        s.append_audit(&NewAuditEntry {
+            ts: now,
+            actor: actor.into(),
+            action: action.into(),
+            target_node: Some(id.into()),
+            params_json: params.to_string(),
+            outcome: outcome.into(),
+        })
+        .map(|_| ())
+    }
+
+    /// Records an announcement (mDNS, same-host socket or stdio relay) as a pending row. An
+    /// unexpired entry with the same fingerprint is returned unchanged (announcements repeat).
+    pub fn register(
+        &self,
+        a: &Announcement,
+        source: PendingSource,
+        now: i64,
+    ) -> Result<PendingNode> {
+        let host = a
+            .endpoint
+            .rsplit_once(':')
+            .map_or(a.endpoint.as_str(), |h| h.0);
+        self.add_pending(
+            &a.name,
+            &a.os,
+            &a.user,
+            app_of(a.app),
+            &a.fingerprint,
+            host,
+            &a.endpoint,
+            source,
+            now,
+        )
+    }
+
+    /// `nova node add <address>`: contacts the pairing listener without mDNS, learns its key and
+    /// announcement and creates the same pending row (source `manual`). Binds nothing.
+    pub async fn add(&self, address: &str, now: i64) -> Result<PendingNode> {
+        let hello = nova_pair::connect(address, None).await?.hello;
+        let host = address.rsplit_once(':').map_or(address, |h| h.0);
+        self.add_pending(
+            &hello.name,
+            &hello.os,
+            &hello.user,
+            app_of(hello.app),
+            &hello.fingerprint,
+            host,
+            address,
+            PendingSource::Manual,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_pending(
+        &self,
+        name: &str,
+        os: &str,
+        user: &str,
+        app: App,
+        fp: &str,
+        host: &str,
+        endpoint: &str,
+        source: PendingSource,
+        now: i64,
+    ) -> Result<PendingNode> {
+        let id = slug(name, app)
+            .ok_or_else(|| PairingError::Conflict(format!("name {name:?} gives no usable id")))?;
+        self.db().transaction(|s| {
+            if let Some(p) = s.list_pending(now)?.into_iter().find(|p| p.fingerprint == fp) {
+                return Ok(p);
+            }
+            if s.get_node(&id).is_ok() {
+                return Err(storage::Error::Constraint(format!("a node with id {id} already exists")));
+            }
+            let p = PendingNode {
+                id: id.clone(), name: name.into(), address: host.into(), pairing_endpoint: endpoint.into(),
+                os: os.into(), user: user.into(), fingerprint: fp.into(), app, role: None, source,
+                first_seen: now, expires_at: now + self.cfg.pending_ttl_secs,
+            };
+            s.insert_pending(&p, now)?;
+            Self::audit(s, now, "core", "pairing.pending", &id, serde_json::json!({"app": app.as_str(), "fingerprint": fp, "source": source.as_str()}), "ok")?;
+            Ok(p)
+        })
+        .map_err(|e| match e {
+            storage::Error::Constraint(m) => PairingError::Conflict(m),
+            e => e.into(),
+        })
+    }
+
+    /// `nova node approve <id> [--role]`: refuses an expired entry and a role that disagrees
+    /// with the announced app (nothing is sent), connects once to the pairing endpoint pinned to
+    /// the approved fingerprint, issues the certificate from the client's CSR, sends the signed
+    /// bundle, and only after the client reports Bound records node, certificate, pending
+    /// removal and audit in one transaction. If recording fails the certificate is unknown to
+    /// the store and therefore rejected (`cert_status` fails closed); `nova-client reset` heals.
+    pub async fn approve(&self, id: &str, role: Option<Role>, now: i64) -> Result<Node> {
+        let p = self.db().get_pending(id).map_err(|e| match e {
+            storage::Error::NotFound { .. } => PairingError::NotFound(id.into()),
+            e => e.into(),
+        })?;
+        if p.expires_at <= now {
+            return Err(PairingError::Expired(id.into()));
+        }
+        let role = role.unwrap_or_else(|| default_role(p.app));
+        if role != default_role(p.app) {
+            let (app, r) = (p.app.as_str(), role.as_str());
+            self.refuse(
+                id,
+                now,
+                &format!("refused: role {r} does not match app {app}"),
+            );
+            return Err(PairingError::RoleMismatch { app, role: r });
+        }
+        if self.db().get_node(id).is_ok() {
+            return Err(PairingError::Conflict(format!(
+                "a node with id {id} already exists"
+            )));
+        }
+        match self.exchange(&p, role, now).await {
+            Ok(issued) => self.record(&p, role, &issued, now),
+            Err(PairingError::Pair(PairError::AlreadyBound)) => {
+                self.refuse(id, now, "refused: already_bound");
+                Err(PairError::AlreadyBound.into())
+            }
+            Err(e) => {
+                self.refuse(id, now, &format!("failed: {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    /// Best effort: a refusal is audited, but the refusal itself is what matters.
+    fn refuse(&self, id: &str, now: i64, outcome: &str) {
+        let _ = Self::audit(
+            &self.db(),
+            now,
+            "operator",
+            "node.approve",
+            id,
+            serde_json::json!({}),
+            outcome,
+        );
+    }
+
+    async fn exchange(
+        &self,
+        p: &PendingNode,
+        role: Role,
+        now: i64,
+    ) -> Result<nova_pki::IssuedCert> {
+        let mut c = nova_pair::connect(&p.pairing_endpoint, Some(&p.fingerprint)).await?;
+        if app_of(c.hello.app) != p.app {
+            return Err(
+                PairError::Protocol("client announced another app than approved".into()).into(),
+            );
+        }
+        let csr = c.fetch_csr().await?;
+        let issued = self.ca.issue_client(&csr, &p.id, pki_role(role), now)?;
+        let bundle = Bundle {
+            node_id: p.id.clone(),
+            role: role.as_str().into(),
+            nonce: c.hello.nonce.clone(),
+            core_addrs: self.cfg.core_addrs.clone(),
+            ca_cert: nova_pair::hex(self.ca.cert_der()),
+            client_cert: nova_pair::hex(&issued.der),
+        };
+        c.send_bundle(&bundle.sign(self.ca)?).await?;
+        Ok(issued)
+    }
+
+    fn record(
+        &self,
+        p: &PendingNode,
+        role: Role,
+        c: &nova_pki::IssuedCert,
+        now: i64,
+    ) -> Result<Node> {
+        let node = Node {
+            id: p.id.clone(),
+            display_name: p.name.clone(),
+            parent_id: None,
+            os: p.os.clone(),
+            user: p.user.clone(),
+            host: p.address.clone(),
+            fingerprint: p.fingerprint.clone(),
+            role,
+            status: NodeStatus::Offline,
+            bound_at: now,
+            last_seen: None,
+            client_version: None,
+            inventory_json: None,
+        };
+        self.db().transaction(|s| {
+            s.delete_pending(&p.id)?;
+            s.insert_node(&node)?;
+            s.insert_certificate(&Certificate {
+                serial: c.serial.clone(), node_id: p.id.clone(), role, fingerprint: c.fingerprint.clone(),
+                bundle_sent_at: Some(now), not_before: c.not_before, not_after: c.not_after,
+                revoked_at: None, revoke_reason: None,
+            })?;
+            Self::audit(s, now, "operator", "node.approve", &p.id, serde_json::json!({"role": role.as_str(), "fingerprint": p.fingerprint, "serial": c.serial}), "ok")
+        })?;
+        Ok(node)
+    }
+}

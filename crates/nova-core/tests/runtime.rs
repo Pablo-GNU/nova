@@ -666,3 +666,25 @@ fn requeue_uses_dispatch_reachability_for_stale_online_child() {
     assert_eq!(out[0].state, TaskState::Queued);
     assert_eq!(out[0].created_at, 3);
 }
+
+#[test]
+fn sqlite_rollback_prevents_direct_autocommit() {
+    let (d, a, b) = pair();
+    rusqlite::Connection::open(d.path().join("db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER stop BEFORE INSERT ON audit_log
+             BEGIN SELECT RAISE(ROLLBACK,'stop'); END;",
+        )
+        .unwrap();
+
+    let result = a.transaction(|s| {
+        assert!(Runtime::new(s).node_online("win-desktop", 1).is_err());
+        s.set_node_status("win-desktop", NodeStatus::Online)?;
+        Ok(())
+    });
+
+    assert!(result.is_err());
+    assert!(actions(&b).is_empty());
+    assert_eq!(b.get_node("win-desktop").unwrap().status, NodeStatus::Offline);
+}

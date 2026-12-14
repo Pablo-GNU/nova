@@ -168,6 +168,13 @@ impl Ca {
         Ok((v.not_before.timestamp(), v.not_after.timestamp()))
     }
 
+    /// ML-DSA-87 signature by the CA key over `msg` (the pairing bundle, design §4.2 step 6).
+    /// Verify with [`crate::verify_ca_signature`] and the CA certificate.
+    pub fn sign_message(&self, msg: &[u8]) -> Result<Vec<u8>, Error> {
+        use rcgen::SigningKey;
+        Ok(self.key.kp.sign(msg)?)
+    }
+
     fn issuer(&self) -> Result<Issuer<'static, &rcgen::KeyPair>, Error> {
         Ok(Issuer::from_ca_cert_der(
             &CertificateDer::from(self.cert_der.as_slice()),

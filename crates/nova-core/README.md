@@ -172,3 +172,21 @@ was sent but never read from one the client is already executing. `node_offline`
 never answers stay `running` until T6 adds result handling.
 - Not here: deliver-now tasks are not audited (exec/fs auditing belongs to T6), and no link to
   `nova-link` yet; the caller maps session events to these calls.
+
+## Pairing (`pairing`, design §4.2-§4.3, nova-control §4.1)
+
+`pairing::Pairing::new(&Mutex<Store>, &Ca, PairingConfig)` (the mutex is never held across a network wait).
+`register(&Announcement, source, now)` (mDNS/relay) and `async add(address, now)` (`nova node add`, source `manual`)
+create a `pending_nodes` row (audited `pairing.pending`; a live entry with the same fingerprint is returned as is;
+expiry 24 h). The id is derived from the name (lowercase, other characters `-`; controls only `[a-z0-9-]`).
+`async approve(id, role, now)`: refuses an expired entry (`Expired`) and a role that differs from the announced app
+(`RoleMismatch`, nothing is sent), connects once pinned to the approved fingerprint, issues the certificate from the
+client's CSR, sends the signed bundle, and **after the client reports Bound** records pending removal, node,
+certificate and the `node.approve` audit in one transaction. If that transaction fails the issued certificate is
+unknown to the store (`cert_status` = `Unknown`, rejected) and `nova-client reset` is needed. Refusals
+(`refused: ...`, `already_bound`) and failures are audited best effort. `already_bound` surfaces as
+"client already bound to another core".
+
+Direct mutating `Store` methods now also refuse (`InvalidState`) when called inside `transaction` after SQLite
+ended it (`RAISE(ROLLBACK)`), instead of autocommitting.
+

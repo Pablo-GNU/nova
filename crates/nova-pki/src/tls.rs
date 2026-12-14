@@ -10,14 +10,14 @@ use webpki::aws_lc_rs::ML_DSA_87;
 
 use crate::{Error, PkiKey};
 
-static ML_DSA_87_ONLY: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+pub(crate) static ML_DSA_87_ONLY: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     all: &[ML_DSA_87],
     mapping: &[(SignatureScheme::ML_DSA_87, &[ML_DSA_87])],
 };
 
 /// Sends a key share for MLKEM1024 only (never a classical one, never a hybrid).
 #[derive(Debug)]
-struct Mlkem1024Only;
+pub(crate) struct Mlkem1024Only;
 
 impl KeyShareSelector for Mlkem1024Only {
     fn select_key_shares(
