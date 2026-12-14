@@ -12,6 +12,17 @@ init refuses existing state without overwriting it. If omitted, the state direct
 §9 does not specify a default. After interrupted initialization, inspect and back up any
 existing state before manually recovering it.
 
+## Daemon: serve
+
+`nova-core serve --state-dir <dir> --listen <addr>` loads the initialized identity and
+store, resets stale online presence, and accepts approved nodes over CNSA mTLS. Bind only
+LAN/Tailscale addresses; the listener does not enforce a network range. Hello and disconnect
+transitions are audited; SIGINT/SIGTERM stop the listener and active sessions. This slice
+logs inbound message kinds but does not process inventory or command results. Queued work
+cannot yet be delivered: a connection that would drain it is closed and the work requeued.
+Unknown certificates are rejected as not enrolled (the link dialer can retry); revoked
+certificates are refused permanently. `daemon::serve::start` exposes an in-process handle.
+
 ## Schema
 
 Versioned with `PRAGMA user_version` (`SCHEMA_VERSION = 1`). `Store::open` applies pending
@@ -180,8 +191,8 @@ was sent but never read from one the client is already executing. `node_offline`
 **not** requeue running tasks (the client keeps running them and replays output after reconnect,
 §6.3); only the caller, which knows a send failed, can recover them. Tasks `running` for a client that
 never answers stay `running` until T6 adds result handling.
-- Not here: deliver-now tasks are not audited (exec/fs auditing belongs to T6), and no link to
-  `nova-link` yet; the caller maps session events to these calls.
+- Deliver-now tasks are not audited here (exec/fs auditing belongs to a later integration).
+  The presence-only daemon maps link events to these calls.
 
 ## Pairing (`pairing`, design §4.2-§4.3, nova-control §4.1)
 

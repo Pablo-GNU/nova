@@ -1,0 +1,177 @@
+//! Presence-only TLS listener.
+use crate::{
+    runtime::Runtime,
+    storage::{self, Store},
+};
+use nova_link::{Acceptor, CertStatus, Event, HelloPolicy};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    task::{JoinHandle, JoinSet},
+};
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+pub struct Config {
+    pub state_dir: PathBuf,
+    pub listen: SocketAddr,
+}
+pub struct ServeHandle {
+    pub local_addr: SocketAddr,
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+impl ServeHandle {
+    pub async fn shutdown(self) {
+        let _ = self.stop.send(true);
+        let _ = self.task.await;
+    }
+}
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Start the listener and reset stale presence before accepting connections.
+pub async fn start(config: Config) -> Result<ServeHandle, Error> {
+    let ca = pem::parse(std::fs::read(config.state_dir.join("ca/ca.crt"))?)?.into_contents();
+    let cert =
+        pem::parse(std::fs::read(config.state_dir.join("server/server.crt"))?)?.into_contents();
+    let key = nova_pki::PkiKey::load(&config.state_dir.join("server/server.key"))?;
+    let tls = nova_pki::server_config(&ca, vec![cert.into()], &key)?;
+    let store = Store::open(config.state_dir.join("core.db"))?;
+    for warning in store.warnings() {
+        eprintln!("store: {warning}");
+    }
+    let listener = TcpListener::bind(config.listen).await?;
+    Runtime::new(&store).reset_all_offline(now())?;
+    let local_addr = listener.local_addr()?;
+    let shared = Arc::new(Mutex::new((store, HashMap::<String, usize>::new())));
+    let check = shared.clone();
+    let revocation = Arc::new(move |id: &nova_pki::ClientIdentity| {
+        let Ok(guard) = check.lock() else {
+            return CertStatus::Revoked;
+        };
+        match guard.0.cert_status(&id.serial) {
+            Ok(storage::CertStatus::Valid) => match guard.0.get_node(&id.id) {
+                Ok(node)
+                    if matches!(
+                        (node.role, id.role),
+                        (storage::Role::Node, nova_pki::Role::Node)
+                            | (storage::Role::Control, nova_pki::Role::Control)
+                    ) =>
+                {
+                    CertStatus::Valid
+                }
+                _ => CertStatus::Revoked,
+            },
+            Ok(storage::CertStatus::Unknown) => CertStatus::Unknown,
+            _ => CertStatus::Revoked,
+        }
+    });
+    let acceptor = Arc::new(Acceptor::new(
+        tls,
+        ca,
+        nova_link::Config::new("core"),
+        revocation,
+    ));
+    let (stop, mut shutdown) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        let mut tasks = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                result = listener.accept() => match result {
+                    Ok((tcp, _)) => { tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone())); },
+                    Err(e) => { eprintln!("accept: {e}"); break; }
+                },
+                Some(result) = tasks.join_next(), if !tasks.is_empty() => { if let Err(e) = result { eprintln!("connection task: {e}"); } }
+            }
+        }
+        while let Some(result) = tasks.join_next().await {
+            if let Err(e) = result {
+                eprintln!("connection task: {e}");
+            }
+        }
+    });
+    Ok(ServeHandle {
+        local_addr,
+        stop,
+        task,
+    })
+}
+
+type Shared = Arc<Mutex<(Store, HashMap<String, usize>)>>;
+async fn connection(
+    tcp: TcpStream,
+    acceptor: Arc<Acceptor>,
+    shared: Shared,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let setup = async {
+        let mut session = acceptor.accept(tcp).await?;
+        session.serve_hello(&HelloPolicy::default()).await?;
+        Ok::<_, nova_link::LinkError>(session)
+    };
+    let mut session = tokio::select! { _ = shutdown.changed() => return, result = setup => match result { Ok(s) => s, Err(e) => { eprintln!("connection: {e}"); return; } } };
+    let id = session.peer().expect("TLS peer").id.clone();
+    {
+        let Ok(mut guard) = shared.lock() else {
+            return;
+        };
+        match Runtime::new(&guard.0).node_online(&id, now()) {
+            Ok(reconnect) if reconnect.deliver.is_empty() => {
+                *guard.1.entry(id.clone()).or_default() += 1;
+            }
+            Ok(reconnect) => {
+                // No command delivery in this slice: restore drained work rather than lose it.
+                let rt = Runtime::new(&guard.0);
+                if let Err(e) = rt.node_offline(&id, "delivery unavailable", now()) {
+                    eprintln!("node offline: {e}");
+                    return;
+                }
+                let ids: Vec<_> = reconnect.deliver.iter().map(|t| t.id.clone()).collect();
+                if let Err(e) = rt.requeue_undelivered(&id, &ids, now()) {
+                    eprintln!("requeue: {e}");
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("node online: {e}");
+                return;
+            }
+        }
+    }
+    let reason = loop {
+        tokio::select! {
+            _ = shutdown.changed() => break "shutdown",
+            event = session.next() => match event {
+                Ok(Event::Message(e)) => eprintln!("node {id}: {}", e.message.type_name()),
+                Ok(Event::Frame(_)) => eprintln!("node {id}: binary frame"),
+                Ok(Event::Missed(_)) => {},
+                Ok(Event::Offline) => break "heartbeat",
+                Err(_) => break "disconnect",
+            }
+        }
+    };
+    if let Ok(mut guard) = shared.lock() {
+        if let Some(count) = guard.1.get_mut(&id) {
+            *count -= 1;
+            if *count > 0 {
+                return;
+            }
+        }
+        guard.1.remove(&id);
+        if let Err(e) = Runtime::new(&guard.0).node_offline(&id, reason, now()) {
+            eprintln!("node offline: {e}");
+        }
+    }
+}

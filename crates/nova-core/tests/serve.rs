@@ -1,0 +1,146 @@
+use nova_core::{
+    daemon::{
+        init,
+        serve::{self, Config},
+    },
+    storage::{Certificate, Node, NodeStatus, Role, Store},
+};
+use nova_link::{Dialer, LinkError};
+use nova_pki::{Ca, PkiKey};
+use nova_proto::Hello;
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+fn hello() -> Hello {
+    Hello {
+        node_id: "node".into(),
+        client_version: "1".into(),
+        protocol_version: 1,
+        os: "linux".into(),
+        child_nodes: vec![],
+        protocol_minor: 0,
+        app: None,
+        capabilities: None,
+    }
+}
+async fn wait_status(store: &Store, status: NodeStatus) {
+    loop {
+        if store.get_node("node").unwrap().status == status {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+#[tokio::test]
+async fn presence_and_certificate_refusals() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], now()).unwrap();
+        let ca = Ca::load(&dir.join("ca")).unwrap();
+        let key = PkiKey::generate().unwrap();
+        let cert = ca
+            .issue_client(&key.csr_der().unwrap(), "node", nova_pki::Role::Node, now())
+            .unwrap();
+        let store = Store::open(dir.join("core.db")).unwrap();
+        store
+            .insert_node(&Node {
+                id: "node".into(),
+                display_name: "node".into(),
+                parent_id: None,
+                os: "linux".into(),
+                user: "u".into(),
+                host: "h".into(),
+                fingerprint: key.spki_fingerprint(),
+                role: Role::Node,
+                status: NodeStatus::Online,
+                bound_at: now(),
+                last_seen: None,
+                client_version: None,
+                inventory_json: None,
+            })
+            .unwrap();
+        store
+            .insert_certificate(&Certificate {
+                serial: cert.serial.clone(),
+                node_id: "node".into(),
+                role: Role::Node,
+                fingerprint: key.spki_fingerprint(),
+                bundle_sent_at: Some(now()),
+                not_before: cert.not_before,
+                not_after: cert.not_after,
+                revoked_at: None,
+                revoke_reason: None,
+            })
+            .unwrap();
+        let server = serve::start(Config {
+            state_dir: dir,
+            listen: "127.0.0.1:0".parse().unwrap(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Offline);
+        let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+        let dial = Dialer::new(
+            server.local_addr.to_string(),
+            "127.0.0.1",
+            Arc::new(tls),
+            nova_link::Config::new("node"),
+        );
+        let (client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        assert!(store
+            .list_audit()
+            .unwrap()
+            .iter()
+            .any(|a| a.action == "node.online"));
+        drop(client);
+        wait_status(&store, NodeStatus::Offline).await;
+        assert!(store
+            .list_audit()
+            .unwrap()
+            .iter()
+            .any(|a| a.action == "node.offline"));
+        store
+            .revoke_certificate(&cert.serial, now(), "test")
+            .unwrap();
+        assert!(matches!(
+            dial.connect(&hello(), Some(1)).await,
+            Err(LinkError::Refused(_))
+        ));
+        assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Offline);
+        let other_key = PkiKey::generate().unwrap();
+        let other = ca
+            .issue_client(
+                &other_key.csr_der().unwrap(),
+                "node",
+                nova_pki::Role::Node,
+                now(),
+            )
+            .unwrap();
+        let tls =
+            nova_pki::client_config(ca.cert_der(), vec![other.der.into()], &other_key).unwrap();
+        let dial = Dialer::new(
+            server.local_addr.to_string(),
+            "127.0.0.1",
+            Arc::new(tls),
+            nova_link::Config::new("node"),
+        );
+        assert!(matches!(
+            dial.connect(&hello(), Some(1)).await,
+            Err(LinkError::NotEnrolled(_))
+        ));
+        assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Offline);
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}

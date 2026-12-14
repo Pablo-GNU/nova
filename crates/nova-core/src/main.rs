@@ -22,6 +22,15 @@ enum Command {
         #[arg(long, required = true)]
         name: Vec<String>,
     },
+    /// Accept approved nodes and track presence
+    Serve {
+        /// Initialized core state directory
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// TCP address to listen on (LAN/Tailscale only)
+        #[arg(long)]
+        listen: std::net::SocketAddr,
+    },
 }
 fn main() {
     if let Err(e) = run() {
@@ -30,7 +39,25 @@ fn main() {
     }
 }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let Command::Init { state_dir, name } = Cli::parse().command;
+    let (state_dir, name) = match Cli::parse().command {
+        Command::Init { state_dir, name } => (state_dir, name),
+        Command::Serve { state_dir, listen } => {
+            tokio::runtime::Runtime::new()?.block_on(async {
+                let server = nova_core::daemon::serve::start(nova_core::daemon::serve::Config { state_dir, listen }).await.map_err(|e| e.to_string())?;
+                eprintln!("listening on {}", server.local_addr);
+                #[cfg(unix)]
+                {
+                    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
+                    tokio::select! { result = tokio::signal::ctrl_c() => { result.map_err(|e| e.to_string())?; }, _ = term.recv() => {} }
+                }
+                #[cfg(not(unix))]
+                tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
+                server.shutdown().await;
+                Ok::<(), String>(())
+            })?;
+            return Ok(());
+        }
+    };
     let dir = match state_dir {
         Some(p) => p,
         None => {
