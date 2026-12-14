@@ -39,6 +39,7 @@ struct Transfer {
     unix_mode: Option<u32>,
     default_permissions: Option<std::fs::Permissions>,
     next: u64,
+    size: u64,
     touched: Instant,
 }
 
@@ -578,8 +579,11 @@ impl Handler {
             }
             t
         } else {
-            if req.seq != 0 || transfers.remove(key).is_some() {
+            if req.seq != 0 || transfers.contains_key(key) {
                 return Err(invalid());
+            }
+            if transfers.len() >= 8 {
+                return Err((ErrorCode::Busy, "too many write transfers".into()));
             }
             let path = Path::new(&req.path);
             let parent = path
@@ -617,12 +621,18 @@ impl Handler {
                 unix_mode: req.unix_mode,
                 default_permissions,
                 next: 0,
+                size: 0,
                 touched: now,
             }
         };
         let bytes = STANDARD
             .decode(&req.data)
             .map_err(|e| (ErrorCode::Invalid, e.to_string()))?;
+        transfer.size = transfer
+            .size
+            .checked_add(bytes.len() as u64)
+            .filter(|size| *size <= READ_CAP)
+            .ok_or_else(invalid)?;
         transfer.file.write_all(&bytes).map_err(io_error)?;
         transfer.next = req.seq.checked_add(1).ok_or_else(invalid)?;
         transfer.touched = now;

@@ -238,6 +238,54 @@ async fn staging_publish_modes_and_invalid_sequence() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn duplicate_first_chunk_preserves_existing_transfer() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        let h = Handler::new("node");
+        assert!(matches!(
+            h.handle(chunk(&file, WriteMode::Create, 0, false, b"old"))
+                .await[0]
+                .message,
+            Message::FsResult(_)
+        ));
+        assert_invalid(
+            &h.handle(chunk(&file, WriteMode::Create, 0, false, b"new"))
+                .await,
+        );
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+        ok(&h
+            .handle(chunk(&file, WriteMode::Create, 1, true, b"!"))
+            .await);
+        assert_eq!(std::fs::read(&file).unwrap(), b"old!");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn staged_size_and_transfer_count_limits() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        let h = Handler::new("node");
+        let data = vec![b'x'; 16 * 1024 * 1024];
+        assert!(matches!(h.handle(chunk(&file, WriteMode::Create, 0, false, &data)).await[0].message, Message::FsResult(_)));
+        assert_invalid(&h.handle(chunk(&file, WriteMode::Create, 1, true, b"x")).await);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+        for i in 0..8 {
+            let mut first = chunk(&file, WriteMode::Create, 0, false, b"x");
+            first.id = format!("transfer-{i}");
+            assert!(matches!(h.handle(first).await[0].message, Message::FsResult(_)));
+        }
+        let mut ninth = chunk(&file, WriteMode::Create, 0, false, b"x");
+        ninth.id = "ninth".into();
+        assert!(matches!(&h.handle(ninth).await[0].message, Message::Error(e) if e.code == ErrorCode::Busy));
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 8);
+    }).await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn idle_transfer_expires_without_another_request() {
     tokio::time::timeout(Duration::from_secs(20), async {
