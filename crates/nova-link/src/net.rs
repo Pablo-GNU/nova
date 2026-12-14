@@ -11,7 +11,7 @@ use tokio::net::UnixStream;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Error as WsError;
 
@@ -30,6 +30,10 @@ pub enum CertStatus {
 /// Caller-supplied check run after the chain verifies and before any message is read. It gets
 /// the verified id, role and serial (so it can also compare the role with the stored one).
 pub type Revocation = Arc<dyn Fn(&ClientIdentity) -> CertStatus + Send + Sync>;
+
+/// Header on the HTTP 403 that tells a dialer the certificate is merely not enrolled yet.
+const REASON_HEADER: &str = "x-nova-reason";
+const NOT_ENROLLED: &str = "not-enrolled";
 
 fn ws_config(cfg: &Config) -> WebSocketConfig {
     let max = cfg
@@ -96,13 +100,20 @@ impl Acceptor {
     async fn accept_inner(&self, tcp: impl Io) -> Result<Session, LinkError> {
         let tls = self.tls.accept(tcp).await.map_err(io)?;
         let verdict = self.verdict(&tls);
-        let refusal = verdict.as_ref().err().cloned();
+        let refusal = verdict
+            .as_ref()
+            .err()
+            .map(|(_, not_enrolled)| *not_enrolled);
         let callback = move |_: &Request, resp: Response| -> Result<Response, ErrorResponse> {
-            match &refusal {
+            match refusal {
                 None => Ok(resp),
-                Some(_) => {
+                Some(not_enrolled) => {
                     let mut r = ErrorResponse::new(Some("certificate refused".to_owned()));
                     *r.status_mut() = StatusCode::FORBIDDEN;
+                    if not_enrolled {
+                        r.headers_mut()
+                            .insert(REASON_HEADER, HeaderValue::from_static(NOT_ENROLLED));
+                    }
                     Err(r)
                 }
             }
@@ -113,7 +124,7 @@ impl Acceptor {
             Some(ws_config(&self.cfg)),
         )
         .await;
-        let id = verdict.map_err(LinkError::Rejected)?;
+        let id = verdict.map_err(|(why, _)| LinkError::Rejected(why))?;
         let ws = ws.map_err(io)?;
         let role = match id.role {
             nova_pki::Role::Node => Role::Node,
@@ -130,21 +141,22 @@ impl Acceptor {
         ))
     }
 
-    /// Chain verification then the revocation closure (called here once per connection).
+    /// Chain verification then the revocation closure (called here once per connection). The
+    /// flag of an error is true for `CertStatus::Unknown` (not enrolled: may become valid).
     fn verdict(
         &self,
         tls: &tokio_rustls::server::TlsStream<impl Io>,
-    ) -> Result<ClientIdentity, String> {
+    ) -> Result<ClientIdentity, (String, bool)> {
         let certs = tls
             .get_ref()
             .1
             .peer_certificates()
-            .ok_or_else(|| "no client certificate".to_owned())?;
+            .ok_or_else(|| ("no client certificate".to_owned(), false))?;
         let id = verify_client_chain(certs, &self.ca_cert_der, (self.clock)())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| (e.to_string(), false))?;
         match (self.revocation)(&id) {
             CertStatus::Valid => Ok(id),
-            s => Err(format!("certificate {s:?}")),
+            s => Err((format!("certificate {s:?}"), s == CertStatus::Unknown)),
         }
     }
 }
@@ -216,6 +228,9 @@ pub struct Dialer {
     pub tls: Arc<rustls::ClientConfig>,
     pub cfg: Config,
     pub backoff: Backoff,
+    /// Wait between attempts after [`LinkError::NotEnrolled`]. Never shorter than its
+    /// `initial` (default 60 s doubling to 10 min), so an unpaired node does not hammer core.
+    pub not_enrolled_backoff: Backoff,
 }
 
 impl Dialer {
@@ -232,6 +247,7 @@ impl Dialer {
             tls,
             cfg,
             backoff: Backoff::default(),
+            not_enrolled_backoff: Backoff::new(Duration::from_secs(60), Duration::from_secs(600)),
         }
     }
 
@@ -252,7 +268,9 @@ impl Dialer {
         let tls = TlsConnector::from(self.tls.clone())
             .connect(name, tcp)
             .await
-            .map_err(refusal_or_io)?;
+            // An alert here arrives before the server's certificate is verified (an on-path
+            // party can forge it): transient, never a refusal.
+            .map_err(io)?;
         let url = format!("wss://{}/", self.server_name);
         let (ws, _) = tokio_tungstenite::client_async_with_config(
             url,
@@ -262,7 +280,14 @@ impl Dialer {
         .await
         .map_err(|e| match e {
             WsError::Http(r) if matches!(r.status().as_u16(), 401 | 403) => {
-                LinkError::Refused(format!("HTTP {}", r.status()))
+                let why = format!("HTTP {}", r.status());
+                if r.headers().get(REASON_HEADER).and_then(|v| v.to_str().ok())
+                    == Some(NOT_ENROLLED)
+                {
+                    LinkError::NotEnrolled(why)
+                } else {
+                    LinkError::Refused(why)
+                }
             }
             WsError::Io(e) => refusal_or_io(e),
             e => io(e),
@@ -272,9 +297,10 @@ impl Dialer {
 
     /// Dial and handshake, retrying with backoff on transient failures (core down or
     /// restarting, I/O errors, timeouts). A refusal is final and returned at once: the server
-    /// refused our certificate ([`LinkError::Refused`]), or the peer refused the hello
-    /// (version, identity, remote `error`). `max_attempts = None` retries transient failures
-    /// forever.
+    /// refused our certificate ([`LinkError::Refused`], which needs operator action), or the
+    /// peer refused the hello (version, identity, remote `error`). [`LinkError::NotEnrolled`]
+    /// is retried with `not_enrolled_backoff` (at least 60 s by default). `max_attempts = None`
+    /// retries non-final failures forever.
     pub async fn connect(
         &self,
         hello: &Hello,
@@ -290,14 +316,24 @@ impl Dialer {
                     }
                     tokio::time::sleep(self.backoff.delay(attempt - 1)).await;
                 }
+                Err(e @ LinkError::NotEnrolled(_)) => {
+                    attempt += 1;
+                    if max_attempts.is_some_and(|m| attempt >= m) {
+                        return Err(e);
+                    }
+                    let b = &self.not_enrolled_backoff;
+                    tokio::time::sleep(b.delay(attempt - 1).max(b.initial)).await;
+                }
                 r => return r,
             }
         }
     }
 }
 
-/// A TLS certificate alert from the server means it refused our certificate (TLS 1.3 reports
-/// it on the first read after the handshake): final, not transient.
+/// A TLS certificate alert read after our handshake completed (so after the server's
+/// certificate was verified; TLS 1.3 reports the server's verdict on our certificate on the
+/// first read) means the authenticated core refused our certificate: final, not transient.
+/// Only call this for errors after the TLS handshake.
 fn refusal_or_io(e: std::io::Error) -> LinkError {
     use rustls::AlertDescription as A;
     let alert = e
@@ -315,6 +351,7 @@ fn refusal_or_io(e: std::io::Error) -> LinkError {
             | A::CertificateExpired
             | A::CertificateUnknown
             | A::UnknownCA
+            | A::DecryptError // rustls' alert for a certificate with a bad signature
             | A::AccessDenied
             | A::CertificateRequired),
         ) => LinkError::Refused(format!("TLS alert {a:?}")),

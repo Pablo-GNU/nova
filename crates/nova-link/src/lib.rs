@@ -48,9 +48,23 @@ pub struct Timeouts {
     pub hello: Duration,
     /// One whole dial attempt: TCP, TLS, WebSocket upgrade and hello (default 30 s).
     pub dial: Duration,
-    /// One write (a gate error reply or a `send`); on expiry the session is closed with
-    /// [`LinkError::Timeout`] instead of blocking heartbeat detection (default 5 s).
+    /// Base of one write's deadline (default 5 s). A gate error reply and a heartbeat get just
+    /// this; every `send`/`send_frame` gets it plus `bytes / write_min_bandwidth`
+    /// ([`Timeouts::write_deadline`]). On expiry the session is closed with
+    /// [`LinkError::Timeout`] instead of blocking heartbeat detection.
     pub write: Duration,
+    /// Slowest acceptable link, in bytes per second (default 64 KiB/s), used to extend the write
+    /// deadline of a large message so a 1 MiB envelope can cross a slow link. `0` counts as 1.
+    pub write_min_bandwidth: u64,
+}
+
+impl Timeouts {
+    /// Deadline for writing `bytes`: `write + bytes / write_min_bandwidth`.
+    pub fn write_deadline(&self, bytes: usize) -> Duration {
+        let bw = self.write_min_bandwidth.max(1);
+        self.write
+            .saturating_add(Duration::from_secs_f64(bytes as f64 / bw as f64))
+    }
 }
 
 impl Default for Timeouts {
@@ -60,6 +74,7 @@ impl Default for Timeouts {
             hello: Duration::from_secs(10),
             dial: Duration::from_secs(30),
             write: Duration::from_secs(5),
+            write_min_bandwidth: 64 * 1024,
         }
     }
 }
@@ -107,10 +122,17 @@ pub enum LinkError {
     /// local policy).
     #[error("peer rejected: {0}")]
     Rejected(String),
-    /// Dialing side: the server refused our certificate (HTTP 403 on the upgrade or a TLS
-    /// certificate alert). Final: it is never retried.
+    /// Dialing side: the server refused our certificate (revoked, failed verification: HTTP 403
+    /// on the upgrade, or a TLS certificate alert received after the server's own certificate
+    /// was verified). Final: it is never retried and needs operator action (re-issue or
+    /// re-pair the certificate); retrying cannot fix it.
     #[error("refused by the server: {0}")]
     Refused(String),
+    /// Dialing side: the server does not know this certificate yet (`CertStatus::Unknown`:
+    /// HTTP 403 with `x-nova-reason: not-enrolled`), e.g. before pairing completed. Not final:
+    /// [`Dialer::connect`] retries it with `Dialer::not_enrolled_backoff` (at least 60 s).
+    #[error("certificate not enrolled yet: {0}")]
+    NotEnrolled(String),
     /// A deadline from [`Timeouts`] expired (the name says which).
     #[error("timeout: {0}")]
     Timeout(&'static str),

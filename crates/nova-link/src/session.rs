@@ -29,9 +29,13 @@ pub enum Event {
 /// What the accepting side answers in `hello_ack`.
 #[derive(Debug, Clone)]
 pub struct HelloPolicy {
-    /// Not fixed by the design; default 15 s, so a peer is offline after 45 s. Clamped to
-    /// [`MIN_HEARTBEAT_SECS`]..=[`MAX_HEARTBEAT_SECS`] when answered.
-    pub heartbeat_interval_secs: u64,
+    /// `Some(n)`: heartbeat interval in seconds, not fixed by the design; default 15 s, so a
+    /// peer is offline after 45 s. A non-zero or zero value is clamped to
+    /// [`MIN_HEARTBEAT_SECS`]..=[`MAX_HEARTBEAT_SECS`] (`Some(0)` is 1 s, never "off").
+    /// `None`: heartbeat monitoring disabled on this side (`next()` never yields `Missed` or
+    /// `Offline`, `heartbeat_interval()` is `None`); `hello_ack` then carries
+    /// [`MAX_HEARTBEAT_SECS`] because the wire refuses 0.
+    pub heartbeat_interval_secs: Option<u64>,
     pub features: Vec<String>,
     pub limits: Option<AckLimits>,
 }
@@ -39,7 +43,7 @@ pub struct HelloPolicy {
 impl Default for HelloPolicy {
     fn default() -> Self {
         Self {
-            heartbeat_interval_secs: 15,
+            heartbeat_interval_secs: Some(15),
             features: vec![],
             limits: None,
         }
@@ -278,6 +282,14 @@ impl Session {
         self.deadline = Instant::now() + iv;
     }
 
+    /// Handshake done with heartbeat monitoring disabled (`HelloPolicy::heartbeat_interval_secs`
+    /// = `None`).
+    fn arm_unmonitored(&mut self) {
+        self.ready = true;
+        self.interval = None;
+        self.misses = 0;
+    }
+
     /// Whether the remote end may send binary frames: only a control (table, nova-control §5.5).
     fn frames_inbound_allowed(&self) -> bool {
         match (&self.peer, self.local_role) {
@@ -309,13 +321,19 @@ impl Session {
         }
     }
 
-    /// Write bounded by `Timeouts::write`. On expiry the session is finished (`dead`): a stalled
-    /// peer must not hold the gate, and the half-written line is never followed by another.
-    async fn write_bounded(&mut self, text: String) -> Result<(), LinkError> {
+    /// Write bounded by `Timeouts::write` (`scaled`: plus the payload-size allowance of
+    /// `Timeouts::write_deadline`). On expiry the session is finished (`dead`): a stalled peer
+    /// must not hold the gate, and the half-written line is never followed by another.
+    async fn write_bounded(&mut self, text: String, scaled: bool) -> Result<(), LinkError> {
         if self.dead {
             return Err(LinkError::Timeout("write"));
         }
-        match timeout(self.cfg.timeouts.write, self.link.write_text(text)).await {
+        let limit = if scaled {
+            self.cfg.timeouts.write_deadline(text.len())
+        } else {
+            self.cfg.timeouts.write
+        };
+        match timeout(limit, self.link.write_text(text)).await {
             Ok(r) => r,
             Err(_) => {
                 self.dead = true;
@@ -324,8 +342,13 @@ impl Session {
         }
     }
 
-    /// Send an envelope, applying the role ACL for the peer (core side).
+    /// Send an envelope, applying the role ACL for the peer (core side). The write deadline
+    /// grows with the message size (`Timeouts::write_deadline`).
     pub async fn send(&mut self, env: &Envelope) -> Result<(), LinkError> {
+        self.send_envelope(env, true).await
+    }
+
+    async fn send_envelope(&mut self, env: &Envelope, scaled: bool) -> Result<(), LinkError> {
         if let Some(p) = &self.peer {
             if !outbound_allowed(p.role, &classify(env.message.type_name())) {
                 return Err(LinkError::AclDenied(format!(
@@ -340,7 +363,7 @@ impl Session {
         } else {
             encode_line(env)
         };
-        self.write_bounded(text.map_err(|e| LinkError::Encode(e.to_string()))?)
+        self.write_bounded(text.map_err(|e| LinkError::Encode(e.to_string()))?, scaled)
             .await
     }
 
@@ -357,7 +380,8 @@ impl Session {
         }
         let b = encode_binary_frame(f, self.cfg.limits.max_frame_bytes)
             .map_err(|e| LinkError::Encode(e.to_string()))?;
-        match timeout(self.cfg.timeouts.write, self.link.write_binary(b)).await {
+        let limit = self.cfg.timeouts.write_deadline(b.len());
+        match timeout(limit, self.link.write_binary(b)).await {
             Ok(r) => r,
             Err(_) => {
                 self.dead = true;
@@ -366,6 +390,7 @@ impl Session {
         }
     }
 
+    /// Send one heartbeat; bounded by the base write deadline only.
     pub async fn send_heartbeat(&mut self, timestamp_ms: u64) -> Result<(), LinkError> {
         let env = Envelope::new(
             self.ids.next(),
@@ -373,7 +398,7 @@ impl Session {
             None,
             Message::Heartbeat(Heartbeat { timestamp_ms }),
         );
-        self.send(&env).await
+        self.send_envelope(&env, false).await
     }
 
     async fn reply_error(&mut self, rf: Option<&str>, code: ErrorCode, msg: &str) {
@@ -394,7 +419,7 @@ impl Session {
         };
         if let Ok(t) = text {
             // Best effort (the peer may be gone), but bounded: see `write_bounded`.
-            let _ = self.write_bounded(t).await;
+            let _ = self.write_bounded(t, false).await;
         }
     }
 
@@ -657,8 +682,10 @@ impl Session {
         // `min` stays correct when PROTOCOL_MINOR is bumped (it is 0 in wire 1.0).
         #[allow(clippy::unnecessary_min_or_max)]
         let accepted_minor = h.protocol_minor.min(PROTOCOL_MINOR);
+        let monitored = policy.heartbeat_interval_secs.is_some();
         let interval = policy
             .heartbeat_interval_secs
+            .unwrap_or(MAX_HEARTBEAT_SECS)
             .clamp(MIN_HEARTBEAT_SECS, MAX_HEARTBEAT_SECS);
         let ack = HelloAck {
             accepted_version: PROTOCOL_VERSION,
@@ -677,7 +704,11 @@ impl Session {
             Message::HelloAck(ack),
         );
         self.send(&reply).await?;
-        self.arm(interval);
+        if monitored {
+            self.arm(interval);
+        } else {
+            self.arm_unmonitored();
+        }
         Ok(Negotiated {
             accepted_minor,
             hello: h,

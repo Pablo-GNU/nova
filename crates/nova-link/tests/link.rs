@@ -512,7 +512,7 @@ async fn heartbeat_misses_mark_offline_and_traffic_resets() {
     let mut srv = Session::from_io(a, Config::new("core"), Some(peer));
     let mut cli = Session::from_io(b, Config::new("n"), None);
     let pol = HelloPolicy {
-        heartbeat_interval_secs: 10,
+        heartbeat_interval_secs: Some(10),
         ..HelloPolicy::default()
     };
     let h = hello("n", 0, None);
@@ -648,6 +648,8 @@ async fn origin() {
         .unwrap();
     c.send(&env("ok", hb())).await.unwrap();
     assert!(matches!(s.next().await.unwrap(), Event::Message(e) if e.id == "ok"));
+    // the forged origin was answered `unauthorized` (ref = its id), not silently dropped
+    expect_error(&mut c, ErrorCode::Unauthorized, "x").await;
 }
 
 #[tokio::test]
@@ -655,11 +657,12 @@ async fn control_receives_request() {
     // S6
     let (mut c, mut s, _) = setup(&world(), "n", PkiRole::Control, control_hello("n")).await;
     let forged = env("x", unknown("fs.list", serde_json::json!({"path":"/"})));
-    if s.send(&forged).await.is_ok() {
-        s.send_heartbeat(1).await.unwrap();
-        assert!(matches!(c.next().await.unwrap(),
-            Event::Message(e) if matches!(e.message, Message::Heartbeat(_))));
-    }
+    let r = s.send(&forged).await;
+    assert!(matches!(r, Err(LinkError::AclDenied(_))), "{r:?}");
+    // nothing was written: the next thing the control sees is the heartbeat
+    s.send_heartbeat(1).await.unwrap();
+    assert!(matches!(c.next().await.unwrap(),
+        Event::Message(e) if matches!(e.message, Message::Heartbeat(_))));
 }
 
 #[tokio::test(start_paused = true)]
@@ -982,11 +985,8 @@ async fn hello_origin_must_be_the_authenticated_id() {
 async fn certificate_refusals_are_final_for_the_dialer() {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     let far = now() + 366 * 24 * 3600;
-    for (st, expired) in [
-        (CertStatus::Revoked, false),
-        (CertStatus::Unknown, false),
-        (CertStatus::Valid, true),
-    ] {
+    // `Unknown` is not final: see `unknown_certificate_is_not_enrolled_and_retried`
+    for (st, expired) in [(CertStatus::Revoked, false), (CertStatus::Valid, true)] {
         let count = Arc::new(AtomicUsize::new(0));
         let x = count.clone();
         let w = world();
@@ -1265,7 +1265,7 @@ async fn policy_interval_is_clamped_on_the_accepting_side() {
         )
         .await;
         let pol = HelloPolicy {
-            heartbeat_interval_secs: asked,
+            heartbeat_interval_secs: Some(asked),
             ..HelloPolicy::default()
         };
         s.serve_hello(&pol).await.unwrap();
@@ -1311,4 +1311,381 @@ async fn unsupported_replies_are_rate_limited() {
         errors(&mut raw, 1).await,
         vec![(ErrorCode::Unsupported, Some("later".into()))]
     );
+}
+
+// ---- T4a follow-ups (Log L21) ----
+
+/// A TLS fatal alert record: bad_certificate (42).
+const ALERT_BAD_CERT: [u8; 7] = [0x15, 3, 3, 0, 2, 2, 42];
+
+/// Item 1: a certificate-class alert is final only when it comes from a core whose own
+/// certificate verified.
+#[tokio::test]
+async fn certificate_alert_from_an_authenticated_core_is_final() {
+    let w = world();
+    let (addr, mut rx) = listen(&w, Config::new("core"), valid()).await;
+    // a client certificate from a foreign CA, but the client trusts our CA (so core verifies)
+    let other = Ca::generate(now()).unwrap();
+    let key = PkiKey::generate().unwrap();
+    let c = other
+        .issue_client(&key.csr_der().unwrap(), "n", PkiRole::Node, now())
+        .unwrap();
+    let tls = client_config(w.ca.cert_der(), vec![CertificateDer::from(c.der)], &key).unwrap();
+    let r = tokio::time::timeout(
+        Duration::from_secs(5),
+        dialer(addr, Arc::new(tls)).connect(&hello("n", 0, None), None),
+    )
+    .await
+    .expect("a certificate refusal must end the retry loop");
+    assert!(matches!(r, Err(LinkError::Refused(_))), "{:?}", r.err());
+    assert!(rx.recv().await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn certificate_alert_before_server_verification_is_transient() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let w = world();
+    // an on-path party answers the ClientHello with a bad_certificate alert
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let count = Arc::new(AtomicUsize::new(0));
+    let n = count.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut c, _) = l.accept().await.unwrap();
+            n.fetch_add(1, SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = c.read(&mut buf).await;
+            c.write_all(&ALERT_BAD_CERT).await.unwrap();
+            // keep the socket open until the client is done
+            tokio::spawn(async move {
+                let _ = c.read(&mut buf).await;
+            });
+        }
+    });
+    let (t, _) = w.client_tls("n", PkiRole::Node);
+    let r = dialer(addr, t).connect(&hello("n", 0, None), Some(3)).await;
+    assert!(
+        matches!(&r, Err(LinkError::Io(m)) if m.contains("BadCertificate")),
+        "{:?}",
+        r.err()
+    );
+    assert_eq!(count.load(SeqCst), 3, "retried until max_attempts");
+}
+
+#[tokio::test]
+async fn server_certificate_that_does_not_verify_is_retried() {
+    let w = world();
+    // core presents a certificate from a CA the client does not trust
+    let rogue = World {
+        ca: Ca::generate(now()).unwrap(),
+        ..world()
+    };
+    let key = PkiKey::generate().unwrap();
+    let srv = rogue
+        .ca
+        .issue_server(&[NAME.to_string()], &key, now())
+        .unwrap();
+    let rogue = World {
+        srv_chain: vec![CertificateDer::from(srv.der)],
+        srv_key: key,
+        ..rogue
+    };
+    let (addr, mut rx) = listen(&rogue, Config::new("core"), valid()).await;
+    let (t, _) = w.client_tls("n", PkiRole::Node);
+    let r = dialer(addr, t).connect(&hello("n", 0, None), Some(2)).await;
+    assert!(matches!(r, Err(LinkError::Io(_))), "{:?}", r.err());
+    for _ in 0..2 {
+        assert!(rx.recv().await.unwrap().is_err());
+    }
+}
+
+/// Item 2.
+#[tokio::test]
+async fn unknown_certificate_is_not_enrolled_and_retried() {
+    let w = world();
+    let (addr, mut rx) = listen(&w, Config::new("core"), Arc::new(|_| CertStatus::Unknown)).await;
+    let (t, _) = w.client_tls("n", PkiRole::Node);
+    let mut d = dialer(addr, t);
+    d.not_enrolled_backoff = Backoff::new(Duration::from_millis(10), Duration::from_millis(50));
+    let r = d.connect(&hello("n", 0, None), Some(3)).await;
+    assert!(matches!(r, Err(LinkError::NotEnrolled(_))), "{:?}", r.err());
+    for _ in 0..3 {
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            Err(LinkError::Rejected(_))
+        ));
+    }
+    assert!(rx.try_recv().is_err());
+    // revoked stays distinguishable and final
+    let (addr, _rx) = listen(&w, Config::new("core"), Arc::new(|_| CertStatus::Revoked)).await;
+    let (t, _) = w.client_tls("n", PkiRole::Node);
+    let r = dialer(addr, t).connect(&hello("n", 0, None), Some(3)).await;
+    assert!(matches!(r, Err(LinkError::Refused(_))), "{:?}", r.err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn not_enrolled_waits_at_least_a_minute_by_default() {
+    let w = world();
+    let (t, _) = w.client_tls("n", PkiRole::Node);
+    let d = Dialer::new("127.0.0.1:1", NAME, t, Config::new("n"));
+    assert!(d.not_enrolled_backoff.initial >= Duration::from_secs(60));
+    assert!(d.not_enrolled_backoff.max >= d.not_enrolled_backoff.initial);
+}
+
+/// Item 3: the write deadline is `write + bytes / write_min_bandwidth`.
+#[test]
+fn write_deadline_formula() {
+    let t = Timeouts::default();
+    assert_eq!(t.write_min_bandwidth, 64 * 1024);
+    assert_eq!(t.write_deadline(0), Duration::from_secs(5));
+    assert_eq!(t.write_deadline(1 << 20), Duration::from_secs(5 + 16));
+    let z = Timeouts {
+        write_min_bandwidth: 0,
+        ..t
+    };
+    assert_eq!(z.write_deadline(10), Duration::from_secs(15));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_near_1mib_send_on_a_slow_link_succeeds() {
+    let (a, mut b) = tokio::io::duplex(64 * 1024);
+    let mut s = Session::from_io(a, Config::new("core"), Some(node_peer("n")));
+    let big = env(&"x".repeat((1 << 20) - 200), hb());
+    // ~100 KiB/s reader: above the 64 KiB/s floor, far too slow for the 5 s base
+    let reader = tokio::spawn(async move {
+        let (mut total, mut buf) = (0usize, vec![0u8; 10240]);
+        loop {
+            let n = b.read(&mut buf).await.unwrap();
+            total += n;
+            if n == 0 || buf[n - 1] == b'\n' {
+                return total;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let t = tokio::time::Instant::now();
+    s.send(&big).await.unwrap();
+    assert!(t.elapsed() > Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(reader.await.unwrap() > (1 << 20) - 400);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_peer_still_times_out_with_the_scaled_deadline() {
+    let (a, _b) = tokio::io::duplex(64 * 1024);
+    let mut s = Session::from_io(a, Config::new("core"), Some(node_peer("n")));
+    let big = env(&"x".repeat((1 << 20) - 200), hb());
+    let t = tokio::time::Instant::now();
+    assert!(matches!(
+        s.send(&big).await,
+        Err(LinkError::Timeout("write"))
+    ));
+    let e = t.elapsed();
+    assert!(
+        e >= Duration::from_secs(20) && e < Duration::from_secs(22),
+        "{e:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_keeps_the_base_write_deadline() {
+    let (a, _b) = tokio::io::duplex(16);
+    let mut s = Session::from_io(a, Config::new("core"), Some(node_peer("n")));
+    let t = tokio::time::Instant::now();
+    assert!(matches!(
+        s.send_heartbeat(1).await,
+        Err(LinkError::Timeout("write"))
+    ));
+    assert_eq!(t.elapsed().as_secs(), 5);
+}
+
+/// Item 4: `None` disables monitoring; a number is clamped (0 is 1, never off).
+#[tokio::test(start_paused = true)]
+async fn heartbeat_can_be_disabled_explicitly() {
+    let (a, mut raw) = tokio::io::duplex(65536);
+    let mut s = Session::from_io(a, Config::new("core"), Some(node_peer("n")));
+    put(
+        &mut raw,
+        &line_env("h", "n", Message::Hello(hello("n", 0, None))),
+    )
+    .await;
+    let pol = HelloPolicy {
+        heartbeat_interval_secs: None,
+        ..HelloPolicy::default()
+    };
+    s.serve_hello(&pol).await.unwrap();
+    assert_eq!(s.heartbeat_interval(), None);
+    let mut l = String::new();
+    BufReader::new(&mut raw).read_line(&mut l).await.unwrap();
+    assert!(matches!(
+        decode_line(&l).unwrap().message,
+        Message::HelloAck(a) if a.heartbeat_interval_secs == MAX_HEARTBEAT_SECS
+    ));
+    // two hours of silence: no Missed, no Offline
+    let r = tokio::time::timeout(Duration::from_secs(7200), s.next()).await;
+    assert!(r.is_err(), "{r:?}");
+    // traffic still flows
+    put(&mut raw, &line_env("x", "n", hb())).await;
+    assert!(matches!(s.next().await.unwrap(), Event::Message(e) if e.id == "x"));
+    assert_eq!(HelloPolicy::default().heartbeat_interval_secs, Some(15));
+}
+
+/// Item 6: a timeout is transient and retried (two attempts).
+#[tokio::test]
+async fn dial_timeout_is_retried() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let w = world();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let count = Arc::new(AtomicUsize::new(0));
+    let n = count.clone();
+    tokio::spawn(async move {
+        let mut held = vec![];
+        while let Ok((c, _)) = l.accept().await {
+            n.fetch_add(1, SeqCst);
+            held.push(c);
+        }
+    });
+    let (t, _) = w.client_tls("n", PkiRole::Node);
+    let mut d = dialer(addr, t);
+    d.cfg.timeouts.dial = Duration::from_millis(100);
+    let r = d.connect(&hello("n", 0, None), Some(2)).await;
+    assert!(
+        matches!(r, Err(LinkError::Timeout("dial"))),
+        "{:?}",
+        r.err()
+    );
+    assert_eq!(count.load(SeqCst), 2);
+}
+
+// ---- verifier regression tests, round 2 (adapted: see the T4a report) ----
+
+#[tokio::test]
+async fn expired_on_wire() {
+    // S3, S7
+    let mut w = world();
+    let old = now() - 32 * 86400;
+    w.ca = Ca::generate(old).unwrap();
+    w.srv_chain = vec![CertificateDer::from(
+        w.ca.issue_server(&[NAME.into()], &w.srv_key, now())
+            .unwrap()
+            .der,
+    )];
+    let key = PkiKey::generate().unwrap();
+    let cert =
+        w.ca.issue_client(&key.csr_der().unwrap(), "n", PkiRole::Node, old + 1)
+            .unwrap();
+    let tls = client_config(w.ca.cert_der(), vec![CertificateDer::from(cert.der)], &key).unwrap();
+    let (a, mut rx) = listen(&w, Config::new("core"), valid()).await;
+    let e = dialer(a, Arc::new(tls))
+        .connect(&hello("n", 0, None), Some(3))
+        .await
+        .err();
+    assert!(matches!(e, Some(LinkError::Refused(_))), "{e:?}");
+    assert!(rx.recv().await.unwrap().is_err());
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn refill_boundary() {
+    // S6
+    let (mut s, mut r) = raw_server(65536, Config::new("core"), node_peer("n")).await;
+    for (ms, n, d) in [(0, 11, 1), (999, 1, 2), (1, 2, 3)] {
+        tokio::time::advance(Duration::from_millis(ms)).await;
+        for _ in 0..n {
+            put(
+                &mut r,
+                &env("u", unknown("new.kind", serde_json::json!({}))),
+            )
+            .await;
+        }
+        put(&mut r, &env("end", hb())).await;
+        assert!(matches!(s.next().await.unwrap(), Event::Message(e) if e.id == "end"));
+        assert_eq!(s.dropped(), d);
+    }
+    assert_eq!(
+        errors(&mut r, 11).await,
+        vec![(ErrorCode::Unsupported, Some("u".into())); 11]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bounds() {
+    // S7
+    let (a, mut b) = tokio::io::duplex(8192);
+    let mut s = Session::from_io(a, Config::new("core"), Some(node_peer("n")));
+    b.write_all(b"bad\n").await.unwrap();
+    let t = tokio::time::Instant::now();
+    assert!(matches!(
+        s.serve_hello(&HelloPolicy::default()).await,
+        Err(LinkError::Timeout("hello"))
+    ));
+    assert_eq!(t.elapsed().as_secs(), 10);
+
+    let (mut s, mut r) = raw_server(512, Config::new("core"), node_peer("n")).await;
+    r.write_all(&b"bad\n".repeat(10)).await.unwrap();
+    let t = tokio::time::Instant::now();
+    assert!(matches!(s.next().await, Err(LinkError::Timeout("write"))));
+    assert_eq!(t.elapsed().as_secs(), 5);
+    assert!(matches!(
+        s.send_heartbeat(1).await,
+        Err(LinkError::Timeout("write"))
+    ));
+
+    let (mut s, _r) = raw_server(512, Config::new("core"), node_peer("n")).await;
+    assert!(matches!(
+        s.send(&env(&"x".repeat(600), hb())).await,
+        Err(LinkError::Timeout("write"))
+    ));
+    assert!(matches!(s.next().await, Err(LinkError::Timeout("write"))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn edge_intervals() {
+    // S7
+    for i in [1, 3600] {
+        let (ok, c, _) = raw_dial(hello("n", 0, None), i).await;
+        ok.unwrap();
+        assert_eq!(c.heartbeat_interval(), Some(Duration::from_secs(i)));
+    }
+    for i in [0, 3601, u64::MAX] {
+        assert!(matches!(
+            raw_dial(hello("n", 0, None), i).await.0,
+            Err(LinkError::Handshake(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn dial_includes_hello() {
+    // S7
+    let w = world();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (tls, _) = w.client_tls("n", PkiRole::Node);
+    let mut d = dialer(l.local_addr().unwrap().to_string(), tls);
+    d.cfg.timeouts.dial = Duration::from_millis(500);
+    let acc = w.acceptor(Config::new("core"), valid());
+    let h = hello("n", 0, None);
+    let (s, r) = tokio::join!(
+        async { acc.accept(l.accept().await.unwrap().0).await.unwrap() },
+        d.connect(&h, Some(1))
+    );
+    assert!(s.peer().is_some());
+    assert!(matches!(r, Err(LinkError::Timeout("dial"))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn upgrade_deadline() {
+    // S3, S7
+    let w = world();
+    let (tls, _) = w.client_tls("n", PkiRole::Node);
+    let (a, b) = tokio::io::duplex(65536);
+    let acc = w.acceptor(Config::new("core"), valid());
+    let connector = tokio_rustls::TlsConnector::from(tls);
+    let (r, t) = tokio::join!(
+        acc.accept(a),
+        connector.connect(NAME.try_into().unwrap(), b)
+    );
+    t.unwrap();
+    assert!(matches!(r, Err(LinkError::Timeout("handshake"))));
 }
