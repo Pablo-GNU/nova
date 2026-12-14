@@ -651,10 +651,14 @@ dependencies = [
 name = "nova-core"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "nova-pair",
  "nova-pki",
  "nova-proto",
+ "pem 3.0.6",
  "rusqlite",
+ "rustls-pki-types",
+ "rustls-webpki",
  "serde_json",
  "sha2",
  "tempfile",

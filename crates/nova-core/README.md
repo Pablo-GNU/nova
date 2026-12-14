@@ -1,6 +1,16 @@
 # nova-core (storage and runtime bookkeeping)
 
-SQLite storage for nova-core, per `docs/design/phase-1.md` §7 and §5. Library only.
+SQLite storage and bootstrap for nova-core, per `docs/design/phase-1.md` §7 and §5.
+
+## Daemon: init
+
+`nova-core init --state-dir <dir> --name <dns-or-ip> [--name ...]` creates a private
+state directory, ML-DSA-87 CA (`ca/`), server identity (`server/`), and SQLite
+`core.db`. It prints the CA certificate SHA-384 fingerprint and server names. A second
+init refuses existing state without overwriting it. If omitted, the state directory is
+`$XDG_STATE_HOME/nova-core` (when absolute), otherwise `~/.local/state/nova-core`;
+§9 does not specify a default. After interrupted initialization, inspect and back up any
+existing state before manually recovering it.
 
 ## Schema
 
