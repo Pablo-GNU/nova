@@ -78,9 +78,31 @@ impl PkiKey {
     }
 }
 
-/// A staged file: written, fsynced, not yet at its final name.
+/// A staged file: written, fsynced, not yet at its final name. Dropping it removes the temp
+/// file unless it was published (renamed into place), so no early return leaves one behind.
 pub(crate) struct Staged {
     tmp: std::path::PathBuf,
+    mode: u32,
+    published: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test switch: behave as if the filesystem has no hard links.
+    pub(crate) static FORCE_NO_HARD_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn create_new(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    opts.open(path)
 }
 
 /// Write `bytes` to a fresh temp file in the directory of `target` (`create_new`, so a
@@ -99,42 +121,62 @@ pub(crate) fn stage(target: &Path, bytes: &[u8], mode: u32) -> Result<Staged, Er
         Some(d) => d.join(tmp_name),
         None => tmp_name.into(),
     };
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(mode);
+    let mut f = create_new(&tmp, mode)?;
+    // From here the guard owns the temp file, so a failed write removes it too.
+    let staged = Staged {
+        tmp,
+        mode,
+        published: false,
+    };
+    f.write_all(bytes).and_then(|()| f.sync_all())?;
+    Ok(staged)
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
     }
-    #[cfg(not(unix))]
-    let _ = mode;
-    let mut f = opts.open(&tmp)?;
-    let written = f.write_all(bytes).and_then(|()| f.sync_all());
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(Staged { tmp })
 }
 
 impl Staged {
     /// Atomically replace `target` (a symlink at `target` is replaced, not followed).
-    pub(crate) fn rename_over(self, target: &Path) -> Result<(), Error> {
-        std::fs::rename(&self.tmp, target).map_err(|e| {
-            let _ = std::fs::remove_file(&self.tmp);
-            Error::Io(e)
-        })
+    pub(crate) fn rename_over(mut self, target: &Path) -> Result<(), Error> {
+        std::fs::rename(&self.tmp, target)?;
+        self.published = true;
+        Ok(())
     }
 
-    /// Atomically move to `target` only if nothing exists there (hard link, then drop the temp).
+    /// Move to `target` only if nothing exists there: a hard link (atomic), or, when the
+    /// filesystem cannot hard link, `create_new` on the final name + write + fsync (still never
+    /// clobbers, but a crash can leave a partial file; the partial file is removed on failure).
     pub(crate) fn link_new(self, target: &Path) -> Result<(), Error> {
-        let r = std::fs::hard_link(&self.tmp, target);
-        let _ = std::fs::remove_file(&self.tmp);
-        Ok(r?)
+        #[cfg(test)]
+        let forced = FORCE_NO_HARD_LINK.with(|f| f.get());
+        #[cfg(not(test))]
+        let forced = false;
+        let linked = if forced {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        } else {
+            std::fs::hard_link(&self.tmp, target)
+        };
+        match linked {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e.into()),
+            Err(_) => self.copy_new(target),
+        }
     }
 
-    pub(crate) fn discard(self) {
-        let _ = std::fs::remove_file(&self.tmp);
+    fn copy_new(&self, target: &Path) -> Result<(), Error> {
+        let bytes = std::fs::read(&self.tmp)?;
+        let mut f = create_new(target, self.mode)?;
+        if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(target);
+            return Err(e.into());
+        }
+        Ok(())
     }
 }
 
@@ -151,5 +193,78 @@ pub(crate) fn sync_dir(path: &Path) {
     let d = path.parent().filter(|d| !d.as_os_str().is_empty());
     if let Ok(f) = std::fs::File::open(d.unwrap_or(Path::new("."))) {
         let _ = f.sync_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temps(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn dropping_a_staged_file_removes_the_temp() {
+        let d = tempfile::tempdir().unwrap();
+        let s = stage(&d.path().join("x"), b"data", 0o600).unwrap();
+        assert_eq!(temps(d.path()).len(), 1);
+        drop(s);
+        assert!(temps(d.path()).is_empty());
+    }
+
+    #[test]
+    fn failed_link_leaves_no_temp_and_keeps_the_existing_file() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("x");
+        std::fs::write(&target, b"old").unwrap();
+        let s = stage(&target, b"new", 0o600).unwrap();
+        let err = s.link_new(&target).unwrap_err();
+        assert!(matches!(err, Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists));
+        assert!(temps(d.path()).is_empty());
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    }
+
+    #[test]
+    fn published_rename_keeps_the_target_and_leaves_no_temp() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("x");
+        stage(&target, b"new", 0o600)
+            .unwrap()
+            .rename_over(&target)
+            .unwrap();
+        assert!(temps(d.path()).is_empty());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    }
+
+    #[test]
+    fn fallback_without_hard_links_creates_the_file_and_never_clobbers() {
+        FORCE_NO_HARD_LINK.with(|f| f.set(true));
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("x");
+        stage(&target, b"fresh", 0o600)
+            .unwrap()
+            .link_new(&target)
+            .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"fresh");
+        assert!(temps(d.path()).is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = std::fs::metadata(&target).unwrap().permissions().mode();
+            assert_eq!(m & 0o777, 0o600);
+        }
+        let err = stage(&target, b"other", 0o600)
+            .unwrap()
+            .link_new(&target)
+            .unwrap_err();
+        assert!(matches!(err, Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read(&target).unwrap(), b"fresh");
+        assert!(temps(d.path()).is_empty());
+        FORCE_NO_HARD_LINK.with(|f| f.set(false));
     }
 }

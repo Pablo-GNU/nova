@@ -485,10 +485,13 @@ fn ca_save_refuses_when_only_one_file_exists_and_leaves_it_alone() {
     for existing in ["ca.key", "ca.crt"] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(existing), b"old").unwrap();
-        assert!(matches!(
-            Ca::generate(NOW).unwrap().save(dir.path()),
-            Err(Error::CaExists(_))
-        ));
+        let r = Ca::generate(NOW).unwrap().save(dir.path());
+        // A lone key is an interrupted save (own error); a lone certificate is "exists".
+        if existing == "ca.key" {
+            assert!(matches!(r, Err(Error::IncompleteCa(_))), "{r:?}");
+        } else {
+            assert!(matches!(r, Err(Error::CaExists(_))), "{r:?}");
+        }
         assert_eq!(std::fs::read(dir.path().join(existing)).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
@@ -635,4 +638,56 @@ fn ca_load_rejects_a_non_ca_certificate_for_the_same_key() {
         Err(Error::InvalidMaterial(m)) => assert!(m.contains("not a CA certificate"), "{m}"),
         other => panic!("{:?}", other.map(|_| ())),
     }
+}
+
+#[test]
+fn both_leaf_types_clamp_to_both_ca_boundaries() {
+    let ca = Ca::generate(NOW).unwrap();
+    let key = PkiKey::generate().unwrap();
+    let csr = key.csr_der().unwrap();
+    let first = NOW - 300;
+    let last = NOW + 3650 * DAY;
+
+    for t in [first, first + 1, last - 1, last] {
+        for (c, days) in [
+            (
+                ca.issue_server(&["desk.test".into()], &key, t).unwrap(),
+                365,
+            ),
+            (ca.issue_client(&csr, "desk", Role::Control, t).unwrap(), 30),
+        ] {
+            let x = X509Certificate::from_der(&c.der).unwrap().1;
+            let expected = ((t - 300).max(first), (t + days * DAY).min(last));
+            assert_eq!((c.not_before, c.not_after), expected);
+            assert_eq!(
+                (
+                    x.validity().not_before.timestamp(),
+                    x.validity().not_after.timestamp()
+                ),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn lone_key_file_is_an_incomplete_ca_for_load_and_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::generate(NOW).unwrap();
+    ca.save(dir.path()).unwrap();
+    std::fs::remove_file(dir.path().join("ca.crt")).unwrap();
+    for e in [
+        Ca::load(dir.path()).unwrap_err(),
+        ca.save(dir.path()).unwrap_err(),
+    ] {
+        assert!(matches!(e, Error::IncompleteCa(_)), "{e:?}");
+        let msg = e.to_string();
+        assert!(msg.contains("ca.key") && msg.contains("remove"), "{msg}");
+        assert!(msg.contains(&dir.path().display().to_string()), "{msg}");
+    }
+    assert!(dir.path().join("ca.key").exists());
+    // Following the advice recovers.
+    std::fs::remove_file(dir.path().join("ca.key")).unwrap();
+    ca.save(dir.path()).unwrap();
+    Ca::load(dir.path()).unwrap();
 }

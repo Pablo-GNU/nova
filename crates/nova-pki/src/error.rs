@@ -18,6 +18,9 @@ pub enum Error {
     /// `Ca::save` found `ca.key` or `ca.crt` already in the directory; it never replaces a CA.
     #[error("a CA already exists in {0}; refusing to overwrite it")]
     CaExists(String),
+    /// The CA directory holds `ca.key` but no `ca.crt`: a `Ca::save` was interrupted.
+    #[error("incomplete CA in {0}: ca.key exists but ca.crt is missing (interrupted save); remove {0}/ca.key and generate the CA again")]
+    IncompleteCa(String),
     /// Issuance at a time outside the CA certificate's validity window.
     #[error("the CA certificate is not valid at the issuance time")]
     CaNotValid,

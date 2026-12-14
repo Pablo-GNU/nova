@@ -25,6 +25,11 @@ algorithms but not a validated cryptographic module. The build needs a C compile
   procedure. Files are staged as fsynced temp files in the same directory and moved into place
   without clobbering, so a new key is never paired with an old cert. `PkiKey::save` writes the
   same way (temp + fsync + rename, `0600`; a symlink at the target is replaced, not followed).
+  Temp files are removed on every failure path. On a filesystem without hard links the move
+  falls back to creating the final name exclusively (never clobbering) and fsyncing; a crash
+  there can leave a partial file. If a crash leaves `ca.key` without `ca.crt`, `Ca::load` and
+  `Ca::save` return `Error::IncompleteCa`: remove `ca.key` from the CA directory and generate
+  the CA again.
 - `PkiKey`: ML-DSA-87 key pair for clients, controls and the core server. `generate`, `save`/`load`
   (`0600`), `csr_der()`, `spki_fingerprint()`.
 - `Ca::issue_client(csr_der, id, role, now)`: the client sends a **CSR** (design §4.2 step 5);

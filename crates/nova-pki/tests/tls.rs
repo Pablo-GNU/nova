@@ -61,7 +61,7 @@ fn pump(c: &mut ClientConnection, s: &mut ServerConnection) -> Result<(), String
             while !rd.is_empty() {
                 s.read_tls(&mut rd).unwrap();
                 s.process_new_packets()
-                    .map_err(|e| format!("server: {e}"))?;
+                    .map_err(|e| format!("server: {e:?}"))?;
             }
         }
         let mut buf = Vec::new();
@@ -177,7 +177,7 @@ fn client_without_certificate_is_rejected() {
     let (_c, s, r) = connect(Arc::new(client), Arc::new(server));
     let err = r.unwrap_err();
     assert!(err.starts_with("server:"), "{err}");
-    assert!(err.contains("peer sent no certificates"), "{err}");
+    assert!(err.contains("NoCertificatesPresented"), "{err}");
     assert!(s.is_handshaking());
 }
 

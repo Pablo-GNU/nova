@@ -12,6 +12,14 @@ use x509_parser::prelude::FromDer;
 
 use crate::identity::{validate_id, Role, ID_URI_PREFIX, ROLE_URI_PREFIX};
 use crate::key::{sha384_hex, stage, sync_dir};
+
+#[cfg(test)]
+type Hook = std::cell::RefCell<Option<Box<dyn Fn()>>>;
+#[cfg(test)]
+thread_local! {
+    /// Test hook run in `Ca::save` between staging and linking.
+    static BEFORE_LINK: Hook = const { std::cell::RefCell::new(None) };
+}
 use crate::{Error, PkiKey, CA_VALIDITY_DAYS, CLIENT_CERT_DAYS, CLOCK_SKEW_SECS, SERVER_CERT_DAYS};
 
 const ML_DSA_87_OID: &str = "2.16.840.1.101.3.4.3.19";
@@ -91,19 +99,20 @@ impl Ca {
     /// moved into place without clobbering, so a new key is never paired with an old cert.
     pub fn save(&self, dir: &Path) -> Result<(), Error> {
         let (key_path, cert_path) = (dir.join(CA_KEY_FILE), dir.join(CA_CERT_FILE));
-        for p in [&key_path, &cert_path] {
-            if std::fs::symlink_metadata(p).is_ok() {
-                return Err(Error::CaExists(dir.display().to_string()));
-            }
+        let present = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+        match (present(&key_path), present(&cert_path)) {
+            (false, false) => {}
+            (true, false) => return Err(Error::IncompleteCa(dir.display().to_string())),
+            _ => return Err(Error::CaExists(dir.display().to_string())),
         }
         let key = stage(&key_path, self.key.to_pem().as_bytes(), 0o600)?;
-        let cert = match stage(&cert_path, self.cert_pem().as_bytes(), 0o644) {
-            Ok(c) => c,
-            Err(e) => {
-                key.discard();
-                return Err(e);
+        let cert = stage(&cert_path, self.cert_pem().as_bytes(), 0o644)?;
+        #[cfg(test)]
+        BEFORE_LINK.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f()
             }
-        };
+        });
         let exists = |e: Error| match e {
             Error::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists => {
                 Error::CaExists(dir.display().to_string())
@@ -124,7 +133,12 @@ impl Ca {
     /// not match the key.
     pub fn load(dir: &Path) -> Result<Self, Error> {
         let key = PkiKey::load(&dir.join(CA_KEY_FILE))?;
-        let pem_text = std::fs::read_to_string(dir.join(CA_CERT_FILE))?;
+        let pem_text = match std::fs::read_to_string(dir.join(CA_CERT_FILE)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::IncompleteCa(dir.display().to_string()));
+            }
+            r => r?,
+        };
         let cert_der = pem::parse(pem_text)
             .map_err(|e| Error::InvalidMaterial(format!("{CA_CERT_FILE}: {e}")))?
             .into_contents();
@@ -289,4 +303,60 @@ pub fn csr_fingerprint(csr_der: &[u8]) -> Result<String, Error> {
     let (_, csr) = x509_parser::certification_request::X509CertificationRequest::from_der(csr_der)
         .map_err(|_| Error::InvalidCsr("not a PKCS#10 request".into()))?;
     Ok(sha384_hex(csr.certification_request_info.subject_pki.raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn plant_before_link(path: std::path::PathBuf) {
+        BEFORE_LINK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || std::fs::write(&path, b"x").unwrap()));
+        });
+    }
+
+    #[test]
+    fn key_link_failure_leaves_no_temp_files() {
+        let d = tempfile::tempdir().unwrap();
+        let key_path = d.path().join(CA_KEY_FILE);
+        plant_before_link(key_path.clone());
+        let r = Ca::generate(1_800_000_000).unwrap().save(d.path());
+        BEFORE_LINK.with(|h| *h.borrow_mut() = None);
+        assert!(matches!(r, Err(Error::CaExists(_))), "{r:?}");
+        assert_eq!(names(d.path()), vec![CA_KEY_FILE.to_string()]);
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"x");
+    }
+
+    #[test]
+    fn cert_link_failure_removes_key_and_temps() {
+        let d = tempfile::tempdir().unwrap();
+        plant_before_link(d.path().join(CA_CERT_FILE));
+        let r = Ca::generate(1_800_000_000).unwrap().save(d.path());
+        BEFORE_LINK.with(|h| *h.borrow_mut() = None);
+        assert!(matches!(r, Err(Error::CaExists(_))), "{r:?}");
+        assert_eq!(names(d.path()), vec![CA_CERT_FILE.to_string()]);
+    }
+
+    #[test]
+    fn save_and_load_work_without_hard_links() {
+        crate::key::FORCE_NO_HARD_LINK.with(|f| f.set(true));
+        let d = tempfile::tempdir().unwrap();
+        let ca = Ca::generate(1_800_000_000).unwrap();
+        let saved = ca.save(d.path());
+        let again = ca.save(d.path());
+        crate::key::FORCE_NO_HARD_LINK.with(|f| f.set(false));
+        saved.unwrap();
+        assert!(matches!(again, Err(Error::CaExists(_))));
+        assert_eq!(Ca::load(d.path()).unwrap().cert_der(), ca.cert_der());
+        assert_eq!(names(d.path()), vec![CA_CERT_FILE, CA_KEY_FILE]);
+    }
 }
