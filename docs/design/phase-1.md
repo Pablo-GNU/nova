@@ -33,7 +33,7 @@
 | Screenshots, mouse, keyboard (computer use) | Phase 5 |
 | NAT traversal, internet exposure (Tailscale already covers remote access) | Never (by design) |
 | Capability allowlists / per-node permission policies | Not planned (see §5) |
-| Remote operator CLI / operator mTLS credentials | Possible later (D12) |
+| Remote operator CLI / operator mTLS credentials | Possible later (D12). Remote operation through authorized `nova-control` surfaces (role `control`) is planned, see [nova-control.md](nova-control.md) |
 | Web UI | Not planned for now |
 
 ## 2. Topology
@@ -170,6 +170,7 @@ sequenceDiagram
 | A Bound client never reopens a listener | No remote path to reconfigure it. |
 | Pending entries expire (default 24 h) | Avoids approving a stale list by habit. |
 | Same-host clients still go through approval | A local Unix socket is not trusted just because it is local. |
+| Approval assigns a role (`node` by default, or `control` for a `nova-control` surface) that is carried in the issued certificate and stored in core | One pairing flow for both programs; roles are disjoint (see [nova-control.md](nova-control.md) §4). |
 | Windows needs an inbound firewall rule for the pairing port only while Unpaired | Installer adds it on first run and removes it on bind (OQ7). |
 
 ### 4.4 Pre-pairing window risk
@@ -245,8 +246,8 @@ Child-node routing: core sends `node: "win-desktop/wsl"` to the `win-desktop` cl
 
 | Type | Direction | Payload (key fields) |
 |------|-----------|----------------------|
-| `hello` | client → core | node id, client version, protocol version, OS, child nodes |
-| `hello_ack` | core → client | accepted version, heartbeat interval, server time |
+| `hello` | client → core | node id, client version, protocol version, **protocol minor**, OS, child nodes; optional `app` and `capabilities` (used by `nova-control`) |
+| `hello_ack` | core → client | accepted version, **accepted minor**, heartbeat interval, server time, optional features/limits |
 | `heartbeat` | both | timestamp; 3 missed in a row mark the node offline |
 | `inventory.report` | client → core | hostname, OS/version, arch, user, CPU/RAM/disk, IPs, installed tools (git, gentle-shell, gentle-shell-server, pi, ...) with versions; sent on connect and on change |
 | `exec.request` | core → client | command + args (or shell string), cwd, env, stdin flag, timeout, max output |
@@ -261,6 +262,20 @@ Child-node routing: core sends `node: "win-desktop/wsl"` to the `win-desktop` cl
 | `error` | both | code (`not_found`, `denied`, `timeout`, `offline`, `invalid`, `already_bound`, `internal`), message, `ref` |
 
 Pairing messages (CSR request, pairing bundle) use the same envelope on the pairing listener or Unix socket; they are accepted only while Unpaired. Large file transfers are chunked (e.g. 256 KiB) with sequence numbers; above the cap the result is `invalid`.
+
+### 6.2.1 Wire compatibility (decision D16)
+
+The user chose **"Tolerante + versión menor"**, which supersedes the strict unknown-field rejection first implemented in T1 (commit ff58dfa).
+
+| Rule | Detail |
+|------|--------|
+| Major / minor | `v` is the major version; `hello` carries the sender's highest minor and `hello_ack` returns `accepted_minor = min(both)`. Phase 1 is wire 1.0. Within a major, changes are additive only. |
+| Unknown fields, `type`s and enum values | Ignored or mapped to an `unknown` variant; an unknown request type is answered with `error: unsupported`. Never fatal. |
+| `crit` | Optional envelope field listing payload fields the receiver must understand; otherwise `error: unsupported`. For restrictions added after minor 0. |
+| Safety limits | Validated explicitly, not by unknown-field rejection: an absent `timeout_secs`/`max_output_bytes` means the node's default, never unlimited; `0` is `invalid`; every node enforces local ceilings. |
+| Binary frames | WebSocket binary messages (stream id, sequence) are reserved for audio and blobs used by `nova-control`; `exec`/`fs` keep base64 JSON. |
+
+Details: [nova-control.md](nova-control.md) §5.
 
 ### 6.3 Connection lifecycle and offline handling
 
@@ -285,9 +300,9 @@ One database file owned by the core user. Timestamps are UTC. Migrations are ver
 
 | Table | Key columns | Notes |
 |-------|-------------|-------|
-| `nodes` | `id` (PK, e.g. `win-desktop/wsl`), `display_name`, `parent_id` (nullable FK), `os`, `user`, `host`, `fingerprint`, `status` (`online`/`offline`/`revoked`), `bound_at`, `last_seen`, `client_version`, `inventory_json` | One row per approved and bound node |
-| `pending_nodes` | `id` (PK), `name`, `address`, `pairing_endpoint`, `os`, `user`, `fingerprint` (unique), `source` (`mdns`/`manual`/`local`/`relayed`), `first_seen`, `expires_at` | Waiting for approval; deleted on approve or expiry |
-| `certificates` | `serial` (PK), `node_id` (FK), `fingerprint`, `bundle_sent_at`, `not_before`, `not_after`, `revoked_at` (nullable), `revoke_reason` | Issued client certs. CA cert/key and core signing key live on disk, not here. |
+| `nodes` | `id` (PK, e.g. `win-desktop/wsl`), `display_name`, `role` (`node`/`control`, default `node`), `parent_id` (nullable FK), `os`, `user`, `host`, `fingerprint`, `status` (`online`/`offline`/`revoked`), `bound_at`, `last_seen`, `client_version`, `inventory_json` | One row per approved and bound node |
+| `pending_nodes` | `id` (PK), `name`, `app` (`client`/`control`), `address`, `pairing_endpoint`, `os`, `user`, `fingerprint` (unique), `source` (`mdns`/`manual`/`local`/`relayed`), `first_seen`, `expires_at` | Waiting for approval; deleted on approve or expiry |
+| `certificates` | `serial` (PK), `node_id` (FK), `role`, `fingerprint`, `bundle_sent_at`, `not_before`, `not_after`, `revoked_at` (nullable), `revoke_reason` | Issued client certs. CA cert/key and core signing key live on disk, not here. |
 | `audit_log` | `seq` (PK), `ts`, `actor` (`operator`/node id/`core`), `action`, `target_node`, `params_json`, `outcome`, `prev_hash`, `hash` | Append-only; SQLite triggers reject UPDATE/DELETE |
 | `tasks` | `id` (PK, ULID), `node_id`, `kind`, `request_json`, `state` (`queued`/`running`/`done`/`failed`/`expired`/`cancelled`), `created_at`, `started_at`, `finished_at`, `exit_code`, `ttl` | Every command gets a row; queued commands wait here |
 | `settings` | `key` (PK), `value` | Listener addresses, retention, cert lifetime |
@@ -305,7 +320,7 @@ Relationships: `nodes 1—N certificates`, `nodes 1—N tasks`, `nodes 1—N nod
 | `nova node list [--pending]` | List approved nodes, or announced ones awaiting approval |
 | `nova node show <id>` | Show a node's details and latest inventory |
 | `nova node add <address>` | Contact a pairing listener by address (no mDNS); creates a pending row |
-| `nova node approve <id>` | Approve a pending node and configure it once (§4.2 steps 5-7) |
+| `nova node approve <id> [--role node\|control]` | Approve a pending node and configure it once (§4.2 steps 5-7); the role defaults to the announced program and is carried in the certificate |
 | `nova node revoke <id>` | Revoke the certificate and drop the connection |
 | `nova node remove <id>` | Revoke and delete the node record |
 | `nova inventory [<id>]` | Show inventory for one or all nodes |
@@ -314,6 +329,8 @@ Relationships: `nodes 1—N certificates`, `nodes 1—N tasks`, `nodes 1—N nod
 | `nova task list\|show\|cancel` | Inspect tasks, including queued ones |
 | `nova audit [--node ...] [--since ...]` | Query the audit log |
 | `nova audit verify` | Check the audit hash chain |
+
+**Remote operation (planned).** The CLI stays server-only (D12). Remote operation by voice or text is planned through `nova-control` surfaces: separate apps paired like clients but approved with role `control`, which talk to a nova agent in core instead of exposing a remote CLI. A node cannot issue control commands and a control is never an exec target. Design: [nova-control.md](nova-control.md).
 
 ### 8.2 `nova-client` (on each machine)
 
@@ -348,6 +365,8 @@ Relationships: `nodes 1—N certificates`, `nodes 1—N tasks`, `nodes 1—N nod
 | 4 | Model gateway | Evaluate placing LiteLLM or Ollama behind core rather than building a gateway. Criteria: auth integration, streaming, cost tracking, maintenance cost. |
 | 5 | Windows desktop control | Computer use (screenshots, mouse, keyboard) in the Windows interactive process; candidates `xcap`, `enigo`. |
 
+**nova-control** (voice/text control surfaces, PC then ESP32) is a parallel track that builds on phases 2-3: groundwork (roles, tolerant wire policy, binary frames, capabilities) lands in phase 1; the component itself comes after phases 2-3, text first, then voice, avatar customization and ESP32. See [nova-control.md](nova-control.md) §15.
+
 ### 10.1 Phase 3 integration with Gentle Shell (verified findings)
 
 `gentle-shell-server` exists on Windows (v0.1.36, `C:\Users\win-desktop\AppData\Local\Programs\Gentle Shell\gentle-shell-server.exe`) and on WSL Linux (v0.1.33, `~/.local/bin/gentle-shell-server`). Its help describes it as "Gentle Shell's agent sessions on a machine without a desktop".
@@ -381,6 +400,8 @@ Relationships: `nodes 1—N certificates`, `nodes 1—N tasks`, `nodes 1—N nod
 | D12 | **Operator CLI only on the server** ("Solo en el server (socket Unix)"): `nova` runs as `nova` over core's Unix socket; remote use is SSH/Tailscale into the server. No remote operator credentials or operator mTLS in phase 1 (possible later). | Smallest attack surface; no network-facing operator API. |
 | D13 | Satellite program is named `nova-client` | User's choice; it always dials out to core. |
 | D14 | Core configures the client once with a core-signed bundle; the client binds to that core only and rejects reconfiguration until `nova-client reset` | User's pairing decision (quoted in §4). |
+| D15 | **Roles.** Pairing approves a program with a role, `node` (nova-client) or `control` (nova-control), carried in the certificate and stored in core. Remote operation through authorized control surfaces is planned; the operator CLI stays server-only (D12). | User: "la misma logica, en nova-core puedo habilitar que nova-client quiero autorizar". See [nova-control.md](nova-control.md). |
+| D16 | **Wire compatibility: tolerant + minor version** (user: "Tolerante + versión menor"). Unknown fields are ignored and `hello` negotiates a minor version; safety limits are validated explicitly. Supersedes strict unknown-field rejection (ff58dfa). | Wire changes without lockstep upgrades; see §6.2.1. |
 
 ### 11.2 Risks
 
@@ -397,7 +418,7 @@ Relationships: `nodes 1—N certificates`, `nodes 1—N tasks`, `nodes 1—N nod
 
 | ID | Question | Current lean |
 |----|----------|--------------|
-| OQ1 | How do we **create** a new Gentle Shell session through `gentle-shell-server`? `list` and `rpc <id>` address only existing sessions; creation probably goes through the `stdio` protocol Desktop uses. **Unverified.** | Inspect the `stdio` protocol before phase 3 |
+| OQ1 | How do we **create** a new Gentle Shell session through `gentle-shell-server`? `list` and `rpc <id>` address only existing sessions; creation probably goes through the `stdio` protocol Desktop uses (or the phone HTTP API `api/open`). **Unverified.** Also needed by nova-control (OQC3). | Inspect the `stdio` protocol before phase 3 |
 | OQ2 | Version skew between machines (Windows 0.1.36 vs WSL 0.1.33): is the RPC/`stdio` protocol compatible? | Report versions in inventory; test pairs |
 | OQ3 | Is `gentle-shell-server` installed for the homelab users (`nova`, `linux-2`, `linux-1`)? **Unverified.** | Check; `gentle-shell-server install` if absent |
 | OQ4 | How stable is the Tower file format across versions (only matters for the fallback)? | Treat as unstable (R2) |
