@@ -20,7 +20,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show state, fingerprints and connection information
+    /// Show durable state and fingerprints (not live connection status)
     Status,
     /// Print the local key fingerprint for pairing review
     Fingerprint,
@@ -90,7 +90,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                 }
                 if s.state == State::Bound {
                     println!("core addresses: {}", s.core_addrs.join(", "));
-                    println!("connection: unavailable (client run not yet implemented)");
+                    println!("connection: unavailable (status is read-only and cannot see the live connection)");
                 }
             }
         },

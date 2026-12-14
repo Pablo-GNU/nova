@@ -16,9 +16,9 @@ pub async fn serve(
     config: nova_link::Config,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
-    let addr = credentials.core_addrs.first().ok_or("no core address")?;
-    let (host, _) = addr.rsplit_once(':').ok_or("invalid core address")?;
-    let name = host.trim_start_matches('[').trim_end_matches(']');
+    if credentials.core_addrs.is_empty() {
+        return Err("no core address".into());
+    }
     let chain = credentials
         .client_cert_chain
         .into_iter()
@@ -26,7 +26,16 @@ pub async fn serve(
         .collect();
     let tls = nova_pki::client_config(&credentials.ca_cert_der, chain, &credentials.key)
         .map_err(|e| e.to_string())?;
-    let dialer = Dialer::new(addr, name, Arc::new(tls), config);
+    let tls = Arc::new(tls);
+    let dialers = credentials
+        .core_addrs
+        .iter()
+        .map(|addr| {
+            let (host, _) = addr.rsplit_once(':').ok_or("invalid core address")?;
+            let name = host.trim_start_matches('[').trim_end_matches(']');
+            Ok(Dialer::new(addr, name, tls.clone(), config.clone()))
+        })
+        .collect::<Result<Vec<_>, &str>>()?;
     let hello = Hello {
         node_id: credentials.node_id.clone(),
         client_version: env!("CARGO_PKG_VERSION").into(),
@@ -41,15 +50,45 @@ pub async fn serve(
     let handler = Handler::new(&credentials.node_id, tx);
     let mut pending = None;
     tokio::pin!(shutdown);
+    let mut backoff = Duration::from_secs(1);
     loop {
-        let mut session = tokio::select! {
-            _ = &mut shutdown => return Ok(()),
-            result = dialer.connect(&hello, None) => match result {
-                Ok((s, _)) => s,
-                Err(LinkError::Refused(e)) => return Err(format!("core refused client certificate: {e}; re-issue or re-pair")),
-                Err(e) => return Err(e.to_string()),
+        let mut session = loop {
+            let mut connected = None;
+            let mut not_enrolled = false;
+            for dialer in &dialers {
+                let result = tokio::select! {
+                    _ = &mut shutdown => return Ok(()),
+                    result = dialer.connect(&hello, Some(1)) => result,
+                };
+                match result {
+                    Ok((session, _)) => {
+                        connected = Some(session);
+                        break;
+                    }
+                    Err(LinkError::Refused(e)) => {
+                        return Err(format!(
+                            "core refused client certificate: {e}; re-issue or re-pair"
+                        ))
+                    }
+                    Err(LinkError::NotEnrolled(_)) => not_enrolled = true,
+                    Err(_) => {}
+                }
             }
+            if let Some(session) = connected {
+                break session;
+            }
+            let delay = if not_enrolled {
+                backoff.max(Duration::from_secs(60))
+            } else {
+                backoff
+            };
+            tokio::select! {
+                _ = &mut shutdown => return Ok(()),
+                _ = tokio::time::sleep(delay) => {},
+            }
+            backoff = (delay * 2).min(Duration::from_secs(if not_enrolled { 600 } else { 60 }));
         };
+        backoff = Duration::from_secs(1);
         let inventory = tokio::select! {
             _ = &mut shutdown => return Ok(()),
             report = handler.inventory_report() => report.map_err(|e| e.to_string())?,
@@ -79,8 +118,7 @@ pub async fn serve(
                 event = session.next() => match event {
                     Ok(Event::Message(envelope)) => {
                         if !matches!(envelope.message, Message::Heartbeat(_)) {
-                            let handler = handler.clone();
-                            tokio::spawn(async move { handler.handle(envelope).await; });
+                            handler.handle(envelope).await;
                         }
                     },
                     Ok(Event::Offline) | Err(_) => break,
