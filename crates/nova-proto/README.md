@@ -8,7 +8,7 @@ Envelope, one JSON object per WebSocket text frame or per line (Unix socket, std
 {"v":1,"id":"<ULID>","node":"win-desktop/wsl","type":"exec.request","ref":null,"payload":{}}
 ```
 
-- `v`: protocol **major** (only `1`); other values decode to `ProtoError::UnsupportedVersion`. `PROTOCOL_MINOR` is `0` (wire 1.0); `hello.protocol_minor` is the sender's highest minor and `hello_ack.accepted_minor` is `min(both)`. Both fields are omitted from the wire when `0` and default to `0` when absent (phase-1 peers).
+- `v`: protocol **major** (only `1`); other values decode to `ProtoError::UnsupportedVersion`. `PROTOCOL_MINOR` is `1` (wire 1.1); `hello.protocol_minor` is the sender's highest minor and `hello_ack.accepted_minor` is `min(both)`. Both fields are omitted from the wire when `0` and default to `0` when absent (phase-1 peers).
 - `ref`: id of the request answered/streamed for, else `null`.
 - `type`/`payload`: `Message` variants (`hello`, `hello_ack`, `heartbeat`, `inventory.report`, `exec.*`, `fs.*`, `error`). Any other `type` (including the `control.*` kinds, not defined in phase 1) decodes to `Message::Unknown` keeping the raw type string and payload.
 - Optional envelope `crit`: payload fields the receiver must understand; `Envelope::unsupported_crit()` lists those it does not (non-empty = answer `error: unsupported`, do nothing). Prefer the single gate below.
@@ -22,6 +22,7 @@ Envelope, one JSON object per WebSocket text frame or per line (Unix socket, std
 - Safety limits are validated explicitly, not by field rejection: `ExecRequest::resolve_limits(&NodeLimits)` treats absent/`null` as the node default, `0` as `invalid` (`LimitError::Zero`), and clamps to the node ceiling; a misspelled key is ignored, so the default applies, never unlimited.  `LimitError::Zero` is an invalid request (`invalid`); `LimitError::ZeroPolicy` is invalid local policy (`internal`).
 - Binary frames (WebSocket binary messages): `encode_binary_frame`/`decode_binary_frame`, header `kind u8, flags u8, stream_id u32, seq u32` big endian (10 bytes), whole frame `<= max_frame_bytes` (`DEFAULT_MAX_FRAME_BYTES` = 4096). Kinds `0x01` audio, `0x02` blob; other kinds decode as `FrameKind::Unknown` (drop them) and cannot be encoded; flag bit0 is `LAST`, other bits are ignored.
 - `decode_line` accepts one optional trailing `\n` or `\r\n`; any other `\n`/`\r` is `ProtoError::Framing`.
+- `FsWrite.last` defaults to true when absent; `transfer` identifies the first envelope on subsequent chunks. Chunked writes require negotiated minor 1 or higher; peers with accepted minor 0 must only receive single-envelope writes. The node stages chunks and publishes only the last, as described in design §6.2.
 - Permission bits are `unix_mode` (`FsWrite`, `FsMkdir`, `FsEntry`); `None` = platform default/umask, ignored on Windows.
 - `OFFLINE_MISSED_HEARTBEATS` (3) next to `PROTOCOL_VERSION`; the interval comes from `hello_ack`.
 - `error` payload `ref` mirrors the envelope `ref`, which is authoritative.

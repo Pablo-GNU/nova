@@ -277,6 +277,8 @@ Child-node routing: core sends `node: "win-desktop/wsl"` to the `win-desktop` cl
 
 Pairing messages (CSR request, pairing bundle) use the same envelope on the pairing listener or Unix socket; they are accepted only while Unpaired. Large file transfers are chunked (e.g. 256 KiB) with sequence numbers; above the cap the result is `invalid`.
 
+For chunked `fs.write` (wire minor 1), `last` defaults to true when absent, preserving single-envelope writes. The first chunk has sequence 0; subsequent chunks carry `transfer`, the first envelope's id, and increasing sequence numbers. The client stages chunks in a private temporary file next to the target, publishing on `last`: create never clobbers, overwrite uses atomic rename, append appends at publish. Out-of-order sequence, unknown transfer, or a mid-transfer mode change returns `invalid` and discards the staging file. Idle transfers expire after 60 seconds by default. A peer with accepted minor 0 must not be sent chunked writes.
+
 ### 6.2.1 Wire compatibility (decision D16)
 
 The user chose **"Tolerante + versión menor"**, which supersedes the strict unknown-field rejection first implemented in T1 (commit ff58dfa).

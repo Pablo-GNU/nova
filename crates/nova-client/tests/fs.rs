@@ -1,0 +1,252 @@
+use base64::{engine::general_purpose::STANDARD, Engine};
+use nova_client::Handler;
+use nova_proto::{
+    decode_frame, Envelope, ErrorCode, FsList, FsMkdir, FsRead, FsWrite, Message, WriteMode,
+};
+use std::time::Duration;
+
+fn request(message: Message) -> Envelope {
+    Envelope::new("request", "node", None, message)
+}
+fn path(p: &std::path::Path) -> String {
+    p.to_str().unwrap().to_owned()
+}
+async fn run(message: Message) -> Vec<Envelope> {
+    Handler::new("node").handle(request(message)).await
+}
+fn write(p: &std::path::Path, data: &[u8], mode: WriteMode, unix_mode: Option<u32>) -> Message {
+    Message::FsWrite(FsWrite {
+        path: path(p),
+        data: STANDARD.encode(data),
+        seq: 0,
+        last: true,
+        transfer: None,
+        unix_mode,
+        write_mode: mode,
+    })
+}
+fn ok(v: &[Envelope]) {
+    assert!(matches!(&v[0].message, Message::FsResult(_)));
+    assert_eq!(v[0].r#ref.as_deref(), Some("request"));
+}
+
+#[tokio::test]
+async fn filesystem_roundtrip() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("dir");
+        ok(&run(Message::FsMkdir(FsMkdir {
+            path: path(&dir),
+            parents: false,
+            unix_mode: Some(0o750),
+        }))
+        .await);
+        let file = dir.join("file");
+        ok(&run(write(&file, b"abc", WriteMode::Create, Some(0o640))).await);
+        let fail = run(write(&file, b"bad", WriteMode::Create, None)).await;
+        assert!(matches!(&fail[0].message, Message::Error(_)));
+        assert_eq!(std::fs::read(&file).unwrap(), b"abc");
+        ok(&run(write(&file, b"def", WriteMode::Append, None)).await);
+        let chunks = run(Message::FsRead(FsRead {
+            path: path(&file),
+            offset: 1,
+            length: 5,
+        }))
+        .await;
+        let mut bytes = Vec::new();
+        for (i, env) in chunks.iter().enumerate() {
+            if let Message::FsResult(r) = &env.message {
+                assert_eq!(r.seq, i as u64);
+                assert_eq!(r.last, i + 1 == chunks.len());
+                bytes.extend(STANDARD.decode(r.data.as_ref().unwrap()).unwrap());
+            } else {
+                panic!("expected result");
+            }
+        }
+        assert_eq!(bytes, b"bcdef");
+        ok(&run(write(&file, b"x", WriteMode::Overwrite, None)).await);
+        assert_eq!(std::fs::read(&file).unwrap(), b"x");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o750
+            );
+        }
+        let list = run(Message::FsList(FsList { path: path(&dir) })).await;
+        if let Message::FsResult(r) = &list[0].message {
+            assert!(r
+                .entries
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|e| e.name == "file" && e.kind == nova_proto::FsEntryKind::File));
+        } else {
+            panic!("expected list");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn chunked_write_publishes_only_after_last() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        let handler = Handler::new("node");
+        let mut first = request(write(&file, b"abc", WriteMode::Create, None));
+        first.id = "first".into();
+        if let Message::FsWrite(w) = &mut first.message {
+            w.last = false;
+        }
+        let response = handler.handle(first).await;
+        assert!(matches!(response[0].message, Message::FsResult(_)));
+        assert!(!file.exists());
+        let mut next = request(write(&file, b"def", WriteMode::Create, None));
+        if let Message::FsWrite(w) = &mut next.message {
+            w.seq = 1;
+            w.transfer = Some("first".into());
+        }
+        ok(&handler.handle(next).await);
+        assert_eq!(std::fs::read(file).unwrap(), b"abcdef");
+    })
+    .await
+    .unwrap();
+}
+
+fn chunk(p: &std::path::Path, mode: WriteMode, seq: u64, last: bool, data: &[u8]) -> Envelope {
+    let mut e = request(write(p, data, mode, None));
+    if seq == 0 {
+        e.id = "first".into();
+    }
+    if let Message::FsWrite(w) = &mut e.message {
+        w.seq = seq;
+        w.last = last;
+        w.transfer = (seq > 0).then(|| "first".into());
+    }
+    e
+}
+
+fn assert_invalid(v: &[Envelope]) {
+    assert!(matches!(&v[0].message, Message::Error(e) if e.code == ErrorCode::Invalid));
+}
+
+#[tokio::test]
+async fn staging_publish_modes_and_invalid_sequence() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for mode in [WriteMode::Overwrite, WriteMode::Create, WriteMode::Append] {
+            let tmp = tempfile::tempdir().unwrap();
+            let file = tmp.path().join("file");
+            std::fs::write(&file, b"old").unwrap();
+            let h = Handler::new("node");
+            assert!(matches!(
+                h.handle(chunk(&file, mode, 0, false, b"new")).await[0].message,
+                Message::FsResult(_)
+            ));
+            assert_eq!(std::fs::read(&file).unwrap(), b"old");
+            let response = h.handle(chunk(&file, mode, 1, true, b"!")).await;
+            if mode == WriteMode::Create {
+                assert_invalid(&response);
+                assert_eq!(std::fs::read(&file).unwrap(), b"old");
+            } else {
+                ok(&response);
+                assert_eq!(
+                    std::fs::read(&file).unwrap(),
+                    if mode == WriteMode::Append {
+                        b"oldnew!".as_slice()
+                    } else {
+                        b"new!".as_slice()
+                    }
+                );
+            }
+            assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        let h = Handler::new("node");
+        assert!(matches!(
+            h.handle(chunk(&file, WriteMode::Create, 0, false, b"x"))
+                .await[0]
+                .message,
+            Message::FsResult(_)
+        ));
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+        assert_invalid(
+            &h.handle(chunk(&file, WriteMode::Create, 2, true, b"y"))
+                .await,
+        );
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+        assert_invalid(
+            &h.handle(chunk(&file, WriteMode::Create, 1, true, b"y"))
+                .await,
+        );
+        assert!(matches!(
+            h.handle(chunk(&file, WriteMode::Create, 0, false, b"x"))
+                .await[0]
+                .message,
+            Message::FsResult(_)
+        ));
+        assert_invalid(
+            &h.handle(chunk(&file, WriteMode::Append, 1, true, b"y"))
+                .await,
+        );
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+        assert!(!file.exists());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_transfer_expires_without_another_request() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        let h = Handler::with_idle_timeout("node", Duration::from_secs(5));
+        assert!(matches!(
+            h.handle(chunk(&file, WriteMode::Create, 0, false, b"x"))
+                .await[0]
+                .message,
+            Message::FsResult(_)
+        ));
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+        assert_invalid(
+            &h.handle(chunk(&file, WriteMode::Create, 1, true, b"y"))
+                .await,
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn refuses_before_action() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        let mut env = request(write(&file, b"bad", WriteMode::Create, None));
+        env.crit = Some(vec!["future".into()]);
+        let replies = Handler::new("node").handle(env).await;
+        assert!(
+            matches!(&replies[0].message, Message::Error(e) if e.code == ErrorCode::Unsupported)
+        );
+        assert!(!file.exists());
+        let unknown =
+            decode_frame(r#"{"v":1,"id":"u","node":"node","type":"future","payload":{}}"#).unwrap();
+        let replies = Handler::new("node").handle(unknown).await;
+        assert!(
+            matches!(&replies[0].message, Message::Error(e) if e.code == ErrorCode::Unsupported)
+        );
+    })
+    .await
+    .unwrap();
+}

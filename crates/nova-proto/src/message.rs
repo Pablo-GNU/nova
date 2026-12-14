@@ -97,7 +97,7 @@ messages! {
     ExecResult(ExecResult) = "exec.result" ["exit_code", "signal", "duration_ms", "truncated"],
     FsList(FsList) = "fs.list" ["path"],
     FsRead(FsRead) = "fs.read" ["path", "offset", "length"],
-    FsWrite(FsWrite) = "fs.write" ["path", "data", "seq", "unix_mode", "write_mode"],
+    FsWrite(FsWrite) = "fs.write" ["path", "data", "seq", "unix_mode", "write_mode", "last", "transfer"],
     FsMkdir(FsMkdir) = "fs.mkdir" ["path", "parents", "unix_mode"],
     FsResult(FsResult) = "fs.result" ["entries", "data", "seq", "last"],
     Error(ErrorPayload) = "error" ["code", "message", "ref"],
@@ -283,12 +283,22 @@ pub enum WriteMode {
     Unknown,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FsWrite {
     pub path: String,
     /// Base64 chunk.
     pub data: String,
     pub seq: u64,
+    /// Final chunk; absent on the wire means a single, final write.
+    #[serde(default = "default_true")]
+    pub last: bool,
+    /// Id of the first chunk, present on subsequent chunks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<String>,
     /// Unix permission bits for the file (e.g. `0o644`). `None` = platform
     /// default (the client's umask). Ignored on Windows.
     pub unix_mode: Option<u32>,

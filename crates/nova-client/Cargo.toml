@@ -1,0 +1,16 @@
+[package]
+name = "nova-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nova-proto = { path = "../nova-proto" }
+base64 = "0.22"
+aws-lc-rs = "=1.20.0"
+tokio = { version = "1", features = ["fs", "io-util", "rt", "macros", "time"] }
+tempfile = "3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["time", "rt-multi-thread", "test-util"] }

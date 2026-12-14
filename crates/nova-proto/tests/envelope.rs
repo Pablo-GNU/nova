@@ -160,6 +160,8 @@ fn all_messages() -> Vec<Message> {
             path: "/a".into(),
             data: "aGk=".into(),
             seq: 0,
+            last: false,
+            transfer: Some("first".into()),
             unix_mode: Some(0o644),
             write_mode: WriteMode::Append,
         }),
@@ -429,8 +431,23 @@ fn unknown_enum_values_map_to_unknown() {
 }
 
 #[test]
+fn chunked_write_wire_fields_and_legacy_default() {
+    let legacy = r#"{"v":1,"id":"A","node":"n","type":"fs.write","payload":{"path":"/a","data":"","seq":0,"write_mode":"create"}}"#;
+    let e = decode_frame(legacy).unwrap();
+    let value: Value = serde_json::from_str(&encode_frame(&e).unwrap()).unwrap();
+    assert_eq!(value["payload"]["last"], true);
+    let chunk = r#"{"v":1,"id":"B","node":"n","type":"fs.write","crit":["last","transfer"],"payload":{"path":"/a","data":"","seq":1,"write_mode":"create","last":false,"transfer":"A"}}"#;
+    let e = decode_frame(chunk).unwrap();
+    assert_eq!(e.refusal(), None);
+    let value: Value = serde_json::from_str(&encode_frame(&e).unwrap()).unwrap();
+    assert_eq!(value["payload"]["last"], false);
+    assert_eq!(value["payload"]["transfer"], "A");
+    assert_eq!(PROTOCOL_MINOR, 1);
+}
+
+#[test]
 fn higher_minor_is_tolerated() {
-    assert_eq!(PROTOCOL_MINOR, 0);
+    assert_eq!(PROTOCOL_MINOR, 1);
     let s = r#"{"v":1,"id":"A","node":"c","type":"hello","ref":null,"payload":{"node_id":"c","client_version":"9","protocol_version":1,"protocol_minor":7,"os":"linux","child_nodes":[],"app":"control","new_thing":true}}"#;
     let Message::Hello(h) = decode_frame(s).unwrap().message else {
         panic!()

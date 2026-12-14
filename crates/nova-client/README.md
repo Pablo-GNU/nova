@@ -1,0 +1,7 @@
+# nova-client (partial)
+
+Node-side library for decoded nova-proto envelopes. `Handler::handle` accepts an envelope delivered by `nova-link::Session::next` (or decoded only with `decode_frame`/`decode_line`), runs `refusal()` first, and returns correlated responses. The caller sends those responses through the session. No CLI or connection lifecycle is implemented yet.
+
+This unit implements filesystem listing, reads, writes and directory creation. Reads are capped at 16 MiB and returned in 256 KiB base64 chunks. Writes are staged in a private file beside the target and published on the last chunk: create does not clobber, overwrite renames atomically, and append writes at publication. Subsequent chunks identify the first request with `transfer` and use increasing sequence numbers. Invalid transfers discard their staging files; idle transfers expire after 60 seconds by default. `Handler::with_idle_timeout` configures expiry, and Tokio's clock supports deterministic tests. `create` requires a new file, `overwrite` creates or truncates, and `append` creates or appends. Unix permissions are applied when specified and ignored on Windows. The client executes with its user's OS permissions; there is no capability allowlist.
+
+Inventory, execution, streaming, cancellation and reconnect buffering are not implemented. Windows builds and behavior are not verified. Filesystem listing and write/read coverage is preliminary; special file kinds and multi-chunk reads need integration tests.

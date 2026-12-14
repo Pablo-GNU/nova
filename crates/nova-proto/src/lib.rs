@@ -29,9 +29,9 @@ use serde_json::Value;
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.0; control kinds arrive as 1.1).
+/// Highest minor version this crate speaks (wire 1.1).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 0;
+pub const PROTOCOL_MINOR: u64 = 1;
 
 /// Consecutive missed heartbeats after which a node is marked offline (design §6.2/§6.3).
 /// The heartbeat interval is not fixed by the design: core announces it in
