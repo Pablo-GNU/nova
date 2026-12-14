@@ -2,7 +2,8 @@
 //! Node-side filesystem handling for decoded nova envelopes.
 use base64::{engine::general_purpose::STANDARD, Engine};
 use nova_proto::{
-    Envelope, ErrorCode, ErrorPayload, FsEntry, FsEntryKind, FsResult, FsWrite, Message, WriteMode,
+    Envelope, ErrorCode, ErrorPayload, ExecCommand, ExecResult, FsEntry, FsEntryKind, FsResult,
+    FsWrite, Message, NodeLimits, WriteMode,
 };
 use std::{
     collections::HashMap,
@@ -33,6 +34,7 @@ pub struct Handler {
     node: String,
     transfers: Transfers,
     idle: Duration,
+    limits: NodeLimits,
 }
 impl Handler {
     pub fn new(node: &str) -> Self {
@@ -44,7 +46,19 @@ impl Handler {
             node: node.into(),
             transfers: Arc::new(Mutex::new(HashMap::new())),
             idle,
+            limits: NodeLimits {
+                default_timeout_secs: 60,
+                max_timeout_secs: 3600,
+                default_max_output_bytes: 1048576,
+                max_output_bytes: 16777216,
+            },
         }
+    }
+    /// Construct a handler with an explicit local exec policy.
+    pub fn with_limits(node: &str, limits: NodeLimits) -> Self {
+        let mut handler = Self::new(node);
+        handler.limits = limits;
+        handler
     }
     /// Accept only envelopes decoded by nova-proto or delivered by nova-link.
     pub async fn handle(&self, envelope: Envelope) -> Vec<Envelope> {
@@ -101,6 +115,48 @@ impl Handler {
         message: Message,
     ) -> Result<Vec<Message>, (ErrorCode, String)> {
         match message {
+            Message::ExecRequest(req) => {
+                req.resolve_limits(&self.limits)
+                    .map_err(|e| (e.code(), e.to_string()))?;
+                let mut cmd = match req.command {
+                    ExecCommand::Argv { program, args } => {
+                        let mut cmd = tokio::process::Command::new(program);
+                        cmd.args(args);
+                        cmd
+                    }
+                    ExecCommand::Shell { line } => {
+                        #[cfg(windows)]
+                        let mut cmd = tokio::process::Command::new("cmd");
+                        #[cfg(not(windows))]
+                        let mut cmd = tokio::process::Command::new("sh");
+                        #[cfg(windows)]
+                        cmd.arg("/C").arg(line);
+                        #[cfg(not(windows))]
+                        cmd.arg("-c").arg(line);
+                        cmd
+                    }
+                    ExecCommand::Unknown => {
+                        return Err((ErrorCode::Unsupported, "unsupported request".into()))
+                    }
+                };
+                if let Some(cwd) = req.cwd {
+                    cmd.current_dir(cwd);
+                }
+                cmd.envs(req.env);
+                cmd.stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                let start = std::time::Instant::now();
+                let status = cmd.status().await.map_err(io_error)?;
+                Ok(vec![Message::ExecResult(ExecResult {
+                    exit_code: status.code(),
+                    signal: None,
+                    duration_ms: start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                    truncated: false,
+                    timed_out: false,
+                    cancelled: false,
+                })])
+            }
             Message::FsList(req) => {
                 let mut dir = tokio::fs::read_dir(req.path).await.map_err(io_error)?;
                 let mut entries = Vec::new();
