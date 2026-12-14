@@ -84,13 +84,13 @@ fn all_messages() -> Vec<Message> {
             path: "/a".into(),
             data: "aGk=".into(),
             seq: 0,
-            mode: Some(0o644),
+            unix_mode: Some(0o644),
             write_mode: WriteMode::Append,
         }),
         Message::FsMkdir(FsMkdir {
             path: "/a/b".into(),
             parents: true,
-            mode: None,
+            unix_mode: None,
         }),
         Message::FsResult(FsResult {
             entries: Some(vec![FsEntry {
@@ -98,7 +98,7 @@ fn all_messages() -> Vec<Message> {
                 kind: FsEntryKind::File,
                 size: 1,
                 mtime_ms: 2,
-                mode: 0o600,
+                unix_mode: 0o600,
             }]),
             data: None,
             seq: 0,
@@ -210,7 +210,7 @@ fn rejects_malformed() {
         "[]",
         r#"{"id":"A"}"#,
         r#"{"v":1,"id":"A","node":"n","type":"nope","ref":null,"payload":{}}"#,
-        r#"{"v":1,"id":"A","node":"n","type":"heartbeat","ref":null,"payload":{"x":1}}"#,
+        r#"{"v":1,"id":"A","node":"n","type":"heartbeat","ref":null,"payload":{}}"#, // missing required field
         r#"{"v":1,"id":"A","node":"n","type":"heartbeat","ref":null}"#,
         r#"{"v":"1","id":"A","node":"n","type":"heartbeat","ref":null,"payload":{"timestamp_ms":1}}"#,
     ] {
@@ -249,4 +249,70 @@ fn line_encoding_has_single_trailing_newline_and_no_embedded() {
 fn line_rejects_embedded_newline() {
     let s = "{\"v\":1,\n\"id\":\"A\"}\n";
     assert!(matches!(decode_line(s), Err(ProtoError::Framing(_))));
+}
+
+#[test]
+fn rejects_unknown_payload_field_even_when_required_present() {
+    for s in [
+        r#"{"v":1,"id":"A","node":"n","type":"heartbeat","ref":null,"payload":{"timestamp_ms":1,"x":1}}"#,
+        // misspelled optional safety limits
+        r#"{"v":1,"id":"A","node":"n","type":"exec.request","ref":null,"payload":{"command":{"kind":"shell","line":"x"},"cwd":null,"env":{},"stdin":false,"timeout_secs":null,"max_output_bytes":null,"timeout_sec":5}}"#,
+        r#"{"v":1,"id":"A","node":"n","type":"exec.request","ref":null,"payload":{"command":{"kind":"shell","line":"x"},"cwd":null,"env":{},"stdin":false,"timeout_secs":null,"max_output":5}}"#,
+        // nested internally-tagged command
+        r#"{"v":1,"id":"A","node":"n","type":"exec.request","ref":null,"payload":{"command":{"kind":"shell","line":"x","extra":1},"cwd":null,"env":{},"stdin":false,"timeout_secs":null,"max_output_bytes":null}}"#,
+        r#"{"v":1,"id":"A","node":"n","type":"exec.cancel","ref":"B","payload":{"x":1}}"#,
+        r#"{"v":1,"id":"A","node":"n","type":"fs.mkdir","ref":null,"payload":{"path":"/a","parents":true,"unix_mode":null,"mode":null,"extra":1}}"#,
+    ] {
+        assert!(
+            matches!(decode_frame(s), Err(ProtoError::Malformed(_))),
+            "{s}"
+        );
+    }
+}
+
+#[test]
+fn rejects_unknown_top_level_field() {
+    let s = r#"{"v":1,"id":"A","node":"n","type":"heartbeat","ref":null,"payload":{"timestamp_ms":1},"extra":true}"#;
+    assert!(matches!(decode_frame(s), Err(ProtoError::Malformed(_))));
+    assert!(matches!(
+        decode_line(&format!("{s}\n")),
+        Err(ProtoError::Malformed(_))
+    ));
+}
+
+#[test]
+fn line_rejects_lone_trailing_cr() {
+    let e = env(Message::Heartbeat(Heartbeat { timestamp_ms: 1 }));
+    let frame = encode_frame(&e).unwrap();
+    assert!(matches!(
+        decode_line(&format!("{frame}\r")),
+        Err(ProtoError::Framing(_))
+    ));
+    assert_eq!(decode_line(&format!("{frame}\r\n")).unwrap(), e);
+}
+
+#[test]
+fn line_rejects_interior_carriage_return() {
+    let e = env(Message::Heartbeat(Heartbeat { timestamp_ms: 1 }));
+    let frame = encode_frame(&e).unwrap();
+    let bad = frame.replacen("\"id\"", "\r\"id\"", 1);
+    for s in [bad.clone(), format!("{bad}\n"), format!("{bad}\r\n")] {
+        assert!(
+            matches!(decode_line(&s), Err(ProtoError::Framing(_))),
+            "{s:?}"
+        );
+    }
+}
+
+#[test]
+fn unix_mode_wire_name_and_constants() {
+    let v = serde_json::to_value(FsMkdir {
+        path: "/a".into(),
+        parents: false,
+        unix_mode: Some(0o755),
+    })
+    .unwrap();
+    assert_eq!(v["unix_mode"], 0o755);
+    assert!(v.get("mode").is_none());
+    assert_eq!(OFFLINE_MISSED_HEARTBEATS, 3);
 }

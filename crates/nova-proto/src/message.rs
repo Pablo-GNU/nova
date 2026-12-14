@@ -41,6 +41,7 @@ pub enum Message {
 
 /// client → core.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Hello {
     pub node_id: String,
     pub client_version: String,
@@ -51,6 +52,7 @@ pub struct Hello {
 
 /// core → client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HelloAck {
     pub accepted_version: u64,
     pub heartbeat_interval_secs: u64,
@@ -58,14 +60,16 @@ pub struct HelloAck {
     pub server_time_ms: u64,
 }
 
-/// Both directions; 3 missed in a row mark the node offline.
+/// Both directions; [`crate::OFFLINE_MISSED_HEARTBEATS`] missed in a row mark the node offline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Heartbeat {
     /// Milliseconds since the Unix epoch.
     pub timestamp_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Tool {
     pub name: String,
     pub version: Option<String>,
@@ -73,6 +77,7 @@ pub struct Tool {
 
 /// client → core; sent on connect and on change.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InventoryReport {
     pub hostname: String,
     pub os: String,
@@ -88,7 +93,7 @@ pub struct InventoryReport {
 
 /// Program with args, or a shell string.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExecCommand {
     Argv { program: String, args: Vec<String> },
     Shell { line: String },
@@ -96,6 +101,7 @@ pub enum ExecCommand {
 
 /// core → client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecRequest {
     pub command: ExecCommand,
     pub cwd: Option<String>,
@@ -115,6 +121,7 @@ pub enum StreamKind {
 
 /// client → core.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecStream {
     pub stream: StreamKind,
     /// Base64.
@@ -124,6 +131,7 @@ pub struct ExecStream {
 
 /// core → client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecStdin {
     /// Base64.
     pub chunk: String,
@@ -131,10 +139,12 @@ pub struct ExecStdin {
 
 /// core → client; `ref` of the envelope names the running command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecCancel {}
 
 /// client → core.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecResult {
     pub exit_code: Option<i32>,
     pub signal: Option<String>,
@@ -143,11 +153,13 @@ pub struct ExecResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FsList {
     pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FsRead {
     pub path: String,
     pub offset: u64,
@@ -163,20 +175,27 @@ pub enum WriteMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FsWrite {
     pub path: String,
     /// Base64 chunk.
     pub data: String,
     pub seq: u64,
-    pub mode: Option<u32>,
+    /// Unix permission bits for the file (e.g. `0o644`). `None` = platform
+    /// default (the client's umask). Ignored on Windows.
+    pub unix_mode: Option<u32>,
+    /// Whether to create, overwrite or append.
     pub write_mode: WriteMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FsMkdir {
     pub path: String,
     pub parents: bool,
-    pub mode: Option<u32>,
+    /// Unix permission bits for created directories (e.g. `0o755`). `None` =
+    /// platform default (the client's umask). Ignored on Windows.
+    pub unix_mode: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,16 +208,21 @@ pub enum FsEntryKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FsEntry {
     pub name: String,
     pub kind: FsEntryKind,
     pub size: u64,
     pub mtime_ms: u64,
-    pub mode: u32,
+    /// Unix permission bits as reported by the client. Always present; on
+    /// Windows clients report a synthesized value and it carries no
+    /// enforcement meaning.
+    pub unix_mode: u32,
 }
 
 /// client → core; result of an fs op or one chunk of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FsResult {
     /// Present for `fs.list`.
     pub entries: Option<Vec<FsEntry>>,
@@ -222,7 +246,15 @@ pub enum ErrorCode {
 }
 
 /// Both directions.
+///
+/// Design §6.2 lists `ref` in the `error` payload, so it is kept here. The
+/// **envelope** `ref` is authoritative: routers and correlators must use it.
+/// The payload `ref` is informational (it lets an error be read without its
+/// envelope, e.g. in logs) and should equal the envelope `ref` when both are
+/// set. They may differ only in that the payload `ref` is `None`, or when an
+/// error is not an answer to one request (both `None`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ErrorPayload {
     pub code: ErrorCode,
     pub message: String,

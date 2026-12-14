@@ -16,6 +16,11 @@ use serde_json::Value;
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
+/// Consecutive missed heartbeats after which a node is marked offline (design §6.2/§6.3).
+/// The heartbeat interval is not fixed by the design: core announces it in
+/// `hello_ack.heartbeat_interval_secs`.
+pub const OFFLINE_MISSED_HEARTBEATS: u32 = 3;
+
 /// Errors from encoding or decoding envelopes.
 #[derive(Debug, thiserror::Error)]
 pub enum ProtoError {
@@ -31,6 +36,9 @@ pub enum ProtoError {
 }
 
 /// The wire envelope. `type` and `payload` come from [`Message`].
+///
+/// Unknown fields are rejected by [`decode_frame`]/[`decode_line`] (checked
+/// explicitly, since serde's `deny_unknown_fields` does not work with `flatten`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
     /// Protocol version.
@@ -71,14 +79,26 @@ pub fn encode_frame(env: &Envelope) -> Result<String, ProtoError> {
     Ok(serde_json::to_string(env)?)
 }
 
+const ENVELOPE_KEYS: [&str; 6] = ["v", "id", "node", "type", "ref", "payload"];
+
+fn custom(msg: impl std::fmt::Display) -> ProtoError {
+    ProtoError::Malformed(<serde_json::Error as serde::de::Error>::custom(msg))
+}
+
 /// Decode one JSON object, checking the version before the rest of the shape.
 pub fn decode_frame(s: &str) -> Result<Envelope, ProtoError> {
     let value: Value = serde_json::from_str(s)?;
-    let v = value.get("v").and_then(Value::as_u64);
+    let obj = value
+        .as_object()
+        .ok_or_else(|| custom("envelope must be a JSON object"))?;
+    let v = obj.get("v").and_then(Value::as_u64);
     if let Some(v) = v {
         if v != PROTOCOL_VERSION {
             return Err(ProtoError::UnsupportedVersion(v));
         }
+    }
+    if let Some(k) = obj.keys().find(|k| !ENVELOPE_KEYS.contains(&k.as_str())) {
+        return Err(custom(format!("unknown field `{k}`")));
     }
     Ok(serde_json::from_value(value)?)
 }
@@ -90,10 +110,13 @@ pub fn encode_line(env: &Envelope) -> Result<String, ProtoError> {
     Ok(s)
 }
 
-/// Decode one line; an optional trailing `\n` or `\r\n` is accepted, any other newline is rejected.
+/// Decode one line; an optional trailing `\n` or `\r\n` is accepted; any other `\n` or `\r` (including a lone trailing `\r`) is rejected.
 pub fn decode_line(s: &str) -> Result<Envelope, ProtoError> {
-    let body = s.strip_suffix('\n').unwrap_or(s);
-    let body = body.strip_suffix('\r').unwrap_or(body);
+    // A `\r` is only a terminator as part of `\r\n`; a lone trailing `\r` is rejected below.
+    let body = match s.strip_suffix('\n') {
+        Some(b) => b.strip_suffix('\r').unwrap_or(b),
+        None => s,
+    };
     if body.contains('\n') || body.contains('\r') {
         return Err(ProtoError::Framing("embedded newline"));
     }
