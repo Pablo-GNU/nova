@@ -12,10 +12,13 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "=4.5.60", features = ["derive"] }
 nova-pair = { path = "../nova-pair" }
+nova-link = { path = "../nova-link" }
+nova-pki = { path = "../nova-pki" }
+rustls = { version = "=0.23.49", default-features = false }
 nova-proto = { path = "../nova-proto" }
 base64 = "0.22"
 aws-lc-rs = "=1.20.0"
-tokio = { version = "1", features = ["fs", "io-util", "rt", "macros", "time", "process", "sync"] }
+tokio = { version = "1", features = ["fs", "io-util", "rt", "macros", "time", "process", "sync", "signal"] }
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]

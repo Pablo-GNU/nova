@@ -3,6 +3,7 @@
 mod exec;
 mod fs;
 mod inventory;
+pub mod run;
 mod signal;
 
 use exec::Running;

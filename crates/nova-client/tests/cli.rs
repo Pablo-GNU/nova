@@ -38,6 +38,18 @@ fn empty_state_is_read_only() {
 }
 
 #[test]
+fn run_unpaired_reports_pairing_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = command(dir.path(), &["run"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        b"not paired: run pairing first (next release)\n"
+    );
+}
+
+#[test]
 fn existing_identity_is_reported_even_when_locked() {
     let dir = tempfile::tempdir().unwrap();
     let client = PairingClient::open(

@@ -637,9 +637,12 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "clap",
+ "nova-link",
  "nova-pair",
+ "nova-pki",
  "nova-proto",
  "rustix",
+ "rustls",
  "tempfile",
  "tokio",
 ]

@@ -30,7 +30,7 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
-    /// Run the client, optionally in WSL stdio mode (not yet implemented)
+    /// Run the bound client (WSL stdio mode not yet implemented)
     Run,
 }
 
@@ -68,9 +68,6 @@ fn inspect(dir: &Path) -> Result<Option<Status>, String> {
 }
 
 fn execute(cli: Cli) -> Result<(), String> {
-    if matches!(cli.command, Command::Run) {
-        return Err("run is not yet implemented".into());
-    }
     let dir = state_dir(cli.state_dir)?;
     match cli.command {
         Command::Status => match inspect(&dir)? {
@@ -137,9 +134,48 @@ fn execute(cli: Cli) -> Result<(), String> {
             client.reset().map_err(|e| e.to_string())?;
             println!("reset; new fingerprint: {}", client.fingerprint());
         }
-        Command::Run => unreachable!(),
+        Command::Run => {
+            let info = ClientInfo {
+                name: String::new(),
+                os: String::new(),
+                user: String::new(),
+            };
+            let client = PairingClient::open(&dir, App::Client, info).map_err(|e| e.to_string())?;
+            let credentials = match client.bound_credentials().map_err(|e| e.to_string())? {
+                Some(credentials) => credentials,
+                None => {
+                    eprintln!("not paired: run pairing first (next release)");
+                    std::process::exit(2);
+                }
+            };
+            let config = nova_link::Config::new(&credentials.node_id);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            runtime.block_on(nova_client::run::serve(credentials, config, shutdown()))?;
+        }
     }
     Ok(())
+}
+
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn main() {
