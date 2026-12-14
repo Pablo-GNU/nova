@@ -73,7 +73,7 @@ fn saving_over_a_wide_key_file_tightens_the_mode() {
     let p = dir.path().join("ca.key");
     std::fs::write(&p, b"old").unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-    Ca::generate(NOW).unwrap().save(dir.path()).unwrap();
+    PkiKey::generate().unwrap().save(&p).unwrap();
     assert_eq!(
         std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
         0o600
@@ -282,7 +282,10 @@ fn verify_rejects_server_auth_only_cert() {
     let srv = ca
         .issue_server(&["server.example.com".to_string()], &key, NOW)
         .unwrap();
-    assert!(verify_client_chain(&chain(&srv), ca.cert_der(), NOW).is_err());
+    assert_eq!(
+        verify_client_chain(&chain(&srv), ca.cert_der(), NOW).unwrap_err(),
+        VerifyError::Untrusted
+    );
 }
 
 /// A CA made outside `Ca`, to craft certificates `Ca::issue_client` would never produce.
@@ -376,9 +379,260 @@ fn verify_rejects_non_ml_dsa_87() {
     let e = rogue_ca(&PKCS_ECDSA_P256_SHA256);
     let ca = e.cert.der().to_vec();
     let c = leaf(&e, &PKCS_ECDSA_P256_SHA256, &["urn:nova:id:a"]);
-    assert!(verify_client_chain(&c, &ca, NOW).is_err());
+    assert_eq!(
+        verify_client_chain(&c, &ca, NOW).unwrap_err(),
+        VerifyError::Untrusted
+    );
     // ML-DSA-87 CA, ECDSA leaf
     let r = rogue_ca(&PKCS_ML_DSA_87);
     let c = leaf(&r, &PKCS_ECDSA_P256_SHA256, &["urn:nova:id:a"]);
-    assert!(verify_client_chain(&c, r.cert.der(), NOW).is_err());
+    assert_eq!(
+        verify_client_chain(&c, r.cert.der(), NOW).unwrap_err(),
+        VerifyError::Untrusted
+    );
+}
+
+// ---- T3 reopen (S5): verifier regression tests (adapted from /tmp/nova-t3-regression) ----
+
+#[test]
+fn control_ids_require_lowercase_alphanumeric_or_hyphen() {
+    let ca = Ca::generate(NOW).unwrap();
+    let csr = PkiKey::generate().unwrap().csr_der().unwrap();
+    let r = rogue_ca(&PKCS_ML_DSA_87);
+    for id in ["desk.cam", "desk_cam"] {
+        assert!(matches!(
+            ca.issue_client(&csr, id, Role::Control, NOW),
+            Err(Error::InvalidId(_))
+        ));
+        let uri = format!("urn:nova:id:{id}");
+        let c = leaf(&r, &PKCS_ML_DSA_87, &[&uri, "urn:nova:role:control"]);
+        assert!(matches!(
+            verify_client_chain(&c, r.cert.der(), NOW),
+            Err(VerifyError::Identity(_))
+        ));
+    }
+    assert!(ca.issue_client(&csr, "desk-2", Role::Control, NOW).is_ok());
+}
+
+#[test]
+fn node_ids_keep_dot_and_underscore() {
+    let ca = Ca::generate(NOW).unwrap();
+    let (_, c) = issue(&ca, "my_host.lan/wsl", Role::Node, NOW);
+    let id = verify_client_chain(&chain(&c), ca.cert_der(), NOW).unwrap();
+    assert_eq!(id.id, "my_host.lan/wsl");
+}
+
+#[test]
+fn verify_requires_explicit_client_auth_eku() {
+    let r = rogue_ca(&PKCS_ML_DSA_87);
+    let mut p = CertificateParams::default();
+    p.subject_alt_names = vec![SanType::URI("urn:nova:id:desk".try_into().unwrap())];
+    let key = KeyPair::generate_for(&PKCS_ML_DSA_87).unwrap();
+    let issuer = rcgen::Issuer::from_params(&r.params, &r.signer);
+    let cert = p.signed_by(&key, &issuer).unwrap();
+    assert_eq!(
+        verify_client_chain(&[cert.der().clone()], r.cert.der(), NOW),
+        Err(VerifyError::Untrusted)
+    );
+}
+
+#[test]
+fn csr_subject_and_role_do_not_override_approval() {
+    let ca = Ca::generate(NOW).unwrap();
+    let key = KeyPair::generate_for(&PKCS_ML_DSA_87).unwrap();
+    let mut p = CertificateParams::default();
+    p.distinguished_name.push(DnType::CommonName, "wrong");
+    p.subject_alt_names = vec![SanType::URI("urn:nova:role:control".try_into().unwrap())];
+    let csr = p.serialize_request(&key).unwrap();
+    let c = ca.issue_client(csr.der(), "desk", Role::Node, NOW).unwrap();
+    let x = X509Certificate::from_der(&c.der).unwrap().1;
+    assert!(!x.subject().to_string().contains("wrong"));
+    assert_eq!(
+        nova_pki::csr_fingerprint(csr.der()).unwrap(),
+        nova_pki::sha384_hex(x.public_key().raw)
+    );
+    let i = verify_client_chain(&chain(&c), ca.cert_der(), NOW).unwrap();
+    assert_eq!((i.id.as_str(), i.role), ("desk", Role::Node));
+    let mut bad = csr.der().to_vec();
+    *bad.last_mut().unwrap() ^= 1;
+    assert!(nova_pki::csr_fingerprint(&bad).is_err());
+}
+
+// ---- T3 reopen: Ca::save / write_secret ----
+
+#[test]
+fn ca_save_refuses_to_overwrite_an_existing_ca() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = Ca::generate(NOW).unwrap();
+    first.save(dir.path()).unwrap();
+    let key_before = std::fs::read(dir.path().join("ca.key")).unwrap();
+    let crt_before = std::fs::read(dir.path().join("ca.crt")).unwrap();
+    let second = Ca::generate(NOW).unwrap();
+    assert!(matches!(second.save(dir.path()), Err(Error::CaExists(_))));
+    assert_eq!(
+        std::fs::read(dir.path().join("ca.key")).unwrap(),
+        key_before
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("ca.crt")).unwrap(),
+        crt_before
+    );
+    assert_eq!(Ca::load(dir.path()).unwrap().cert_der(), first.cert_der());
+}
+
+#[test]
+fn ca_save_refuses_when_only_one_file_exists_and_leaves_it_alone() {
+    for existing in ["ca.key", "ca.crt"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(existing), b"old").unwrap();
+        assert!(matches!(
+            Ca::generate(NOW).unwrap().save(dir.path()),
+            Err(Error::CaExists(_))
+        ));
+        assert_eq!(std::fs::read(dir.path().join(existing)).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn ca_save_leaves_no_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    Ca::generate(NOW).unwrap().save(dir.path()).unwrap();
+    let mut names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["ca.crt", "ca.key"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn key_save_does_not_follow_a_symlink_at_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let victim = dir.path().join("victim");
+    std::fs::write(&victim, b"precious").unwrap();
+    let target = dir.path().join("client.key");
+    std::os::unix::fs::symlink(&victim, &target).unwrap();
+    PkiKey::generate().unwrap().save(&target).unwrap();
+    assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+    assert!(!std::fs::symlink_metadata(&target)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(PkiKey::load(&target).is_ok());
+}
+
+#[test]
+fn key_save_leaves_no_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("client.key");
+    PkiKey::generate().unwrap().save(&p).unwrap();
+    PkiKey::generate().unwrap().save(&p).unwrap();
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+// ---- T3 reopen: CA validity window ----
+
+#[test]
+fn issuance_fails_outside_the_ca_window() {
+    let ca = Ca::generate(NOW).unwrap();
+    let csr = PkiKey::generate().unwrap().csr_der().unwrap();
+    let last = NOW + CA_VALIDITY_DAYS * DAY;
+    for t in [NOW - 301, last + 1] {
+        assert!(
+            matches!(
+                ca.issue_client(&csr, "n", Role::Node, t),
+                Err(Error::CaNotValid)
+            ),
+            "client at {t}"
+        );
+        let k = PkiKey::generate().unwrap();
+        assert!(
+            matches!(
+                ca.issue_server(&["a.test".into()], &k, t),
+                Err(Error::CaNotValid)
+            ),
+            "server at {t}"
+        );
+    }
+    assert!(ca.issue_client(&csr, "n", Role::Node, NOW - 300).is_ok());
+    assert!(ca.issue_client(&csr, "n", Role::Node, last).is_ok());
+}
+
+#[test]
+fn leaf_not_after_is_clamped_to_the_ca_not_after() {
+    let ca = Ca::generate(NOW).unwrap();
+    let ca_na = NOW + CA_VALIDITY_DAYS * DAY;
+    let now = ca_na - 10 * DAY;
+    let (_, c) = issue(&ca, "n", Role::Node, now);
+    assert_eq!(c.not_after, ca_na);
+    assert_eq!(c.not_before, now - 300);
+    let x = X509Certificate::from_der(&c.der).unwrap().1;
+    assert_eq!(x.validity().not_after.timestamp(), ca_na);
+    assert!(verify_client_chain(&chain(&c), ca.cert_der(), ca_na).is_ok());
+    // far enough from expiry: not clamped
+    let (_, c) = issue(&ca, "n", Role::Node, ca_na - 40 * DAY);
+    assert_eq!(c.not_after, ca_na - 10 * DAY);
+}
+
+// ---- T3 reopen: csr_fingerprint and Ca::load ----
+
+#[test]
+fn csr_fingerprint_equals_signer_spki_fingerprint() {
+    let key = PkiKey::generate().unwrap();
+    assert_eq!(
+        nova_pki::csr_fingerprint(&key.csr_der().unwrap()).unwrap(),
+        key.spki_fingerprint()
+    );
+}
+
+#[test]
+fn csr_fingerprint_rejects_tampered_and_non_ml_dsa_csrs() {
+    let key = PkiKey::generate().unwrap();
+    let csr = key.csr_der().unwrap();
+    let mut bad = csr.clone();
+    let n = bad.len() / 2;
+    bad[n] ^= 0xff;
+    assert!(matches!(
+        nova_pki::csr_fingerprint(&bad),
+        Err(Error::InvalidCsr(_))
+    ));
+    assert!(matches!(
+        nova_pki::csr_fingerprint(b"garbage"),
+        Err(Error::InvalidCsr(_))
+    ));
+    let ec = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let ec_csr = CertificateParams::default().serialize_request(&ec).unwrap();
+    assert!(matches!(
+        nova_pki::csr_fingerprint(ec_csr.der()),
+        Err(Error::InvalidCsr(_))
+    ));
+}
+
+#[test]
+fn ca_load_rejects_key_and_cert_from_different_cas() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    Ca::generate(NOW).unwrap().save(a.path()).unwrap();
+    Ca::generate(NOW).unwrap().save(b.path()).unwrap();
+    std::fs::copy(b.path().join("ca.crt"), a.path().join("ca.crt")).unwrap();
+    assert!(matches!(Ca::load(a.path()), Err(Error::InvalidMaterial(_))));
+}
+
+#[test]
+fn ca_load_rejects_a_non_ca_certificate_for_the_same_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::generate(NOW).unwrap();
+    let key = PkiKey::generate().unwrap();
+    let srv = ca.issue_server(&["a.test".into()], &key, NOW).unwrap();
+    key.save(&dir.path().join("ca.key")).unwrap();
+    std::fs::write(
+        dir.path().join("ca.crt"),
+        ::pem::encode(&::pem::Pem::new("CERTIFICATE", srv.der)),
+    )
+    .unwrap();
+    match Ca::load(dir.path()) {
+        Err(Error::InvalidMaterial(m)) => assert!(m.contains("not a CA certificate"), "{m}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
 }

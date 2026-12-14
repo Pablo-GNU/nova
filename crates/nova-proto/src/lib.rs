@@ -117,8 +117,10 @@ impl Envelope {
     /// Refused: a non-empty [`Envelope::unsupported_crit`] (except on an
     /// `error` message, which is never refused); a
     /// [`Message::Unknown`]; and any behavior-changing nested `Unknown` value
-    /// ([`ExecCommand::Unknown`], [`WriteMode::Unknown`],
-    /// [`StreamKind::Unknown`], or [`FsEntryKind::Unknown`] in an entry).
+    /// ([`ExecCommand::Unknown`] and [`WriteMode::Unknown`]).
+    /// [`StreamKind::Unknown`] (in `exec.stream`) and [`FsEntryKind::Unknown`]
+    /// (in an `fs.result` listing) are display-only, drive no action and are
+    /// **not** refused: consumers show them as unknown.
     /// An `error` message is never refused, whatever its `crit` or
     /// [`ErrorCode::Unknown`]: it only reports a failure and dropping it would
     /// hide that failure.

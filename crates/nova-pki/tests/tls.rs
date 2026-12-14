@@ -174,8 +174,11 @@ fn client_without_certificate_is_rejected() {
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let (_c, _s, r) = connect(Arc::new(client), Arc::new(server));
-    assert!(r.is_err());
+    let (_c, s, r) = connect(Arc::new(client), Arc::new(server));
+    let err = r.unwrap_err();
+    assert!(err.starts_with("server:"), "{err}");
+    assert!(err.contains("peer sent no certificates"), "{err}");
+    assert!(s.is_handshaking());
 }
 
 #[test]
@@ -231,4 +234,48 @@ fn server_with_wrong_name_is_rejected_by_client() {
     .unwrap();
     let mut s = ServerConnection::new(Arc::new(server)).unwrap();
     assert!(pump(&mut c, &mut s).unwrap_err().starts_with("client:"));
+}
+
+#[test]
+fn aes128_only_client_is_rejected() {
+    let p = pki();
+    let (chain, key) = client_identity(&p.ca, "desk-2", Role::Control);
+    let mut provider = (*cnsa_provider()).clone();
+    provider.cipher_suites = vec![aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256];
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(p.ca.cert_der().into()).unwrap();
+    let client = ClientConfig::builder_with_provider(provider.into())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key.private_key_der())
+        .unwrap();
+    let server = server_config(p.ca.cert_der(), p.server_chain, &p.server_key).unwrap();
+    let (_, s, result) = connect(client.into(), server.into());
+    assert!(result.unwrap_err().starts_with("server:"));
+    assert!(s.is_handshaking());
+}
+
+#[test]
+fn server_certificate_preserves_dns_and_ip_names() {
+    use x509_parser::extensions::GeneralName::{DNSName, IPAddress};
+    let p = pki();
+    let cert =
+        p.ca.issue_server(
+            &["studio.test".into(), "127.0.0.1".into()],
+            &p.server_key,
+            now(),
+        )
+        .unwrap();
+    let x = x509_parser::parse_x509_certificate(&cert.der).unwrap().1;
+    let eku = x.extended_key_usage().unwrap().unwrap().value;
+    assert!(eku.server_auth && !eku.client_auth);
+    assert_eq!(
+        x.subject_alternative_name()
+            .unwrap()
+            .unwrap()
+            .value
+            .general_names,
+        vec![DNSName("studio.test"), IPAddress(&[127, 0, 0, 1])]
+    );
 }

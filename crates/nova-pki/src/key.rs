@@ -42,7 +42,8 @@ impl PkiKey {
         self.kp.serialize_pem()
     }
 
-    /// Write the PKCS#8 PEM to `path` with mode `0600` (Unix), also when the file exists.
+    /// Write the PKCS#8 PEM to `path` atomically with mode `0600` (Unix), replacing an existing
+    /// file (or symlink) at `path`.
     pub fn save(&self, path: &Path) -> Result<(), Error> {
         write_secret(path, self.to_pem().as_bytes())
     }
@@ -77,22 +78,78 @@ impl PkiKey {
     }
 }
 
-/// Create or overwrite `path` with `bytes`, mode `0600` on Unix (set through the opened handle).
-pub(crate) fn write_secret(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+/// A staged file: written, fsynced, not yet at its final name.
+pub(crate) struct Staged {
+    tmp: std::path::PathBuf,
+}
+
+/// Write `bytes` to a fresh temp file in the directory of `target` (`create_new`, so a
+/// pre-planted file or symlink is never followed), mode `mode` on Unix from creation, fsynced.
+pub(crate) fn stage(target: &Path, bytes: &[u8], mode: u32) -> Result<Staged, Error> {
+    let dir = target.parent().filter(|d| !d.as_os_str().is_empty());
+    let name = target
+        .file_name()
+        .ok_or_else(|| Error::InvalidMaterial("path has no file name".into()))?
+        .to_string_lossy();
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::fill(&mut rnd).map_err(|_| Error::Rcgen("random failure".into()))?;
+    let suffix: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp_name = format!(".{name}.{suffix}.tmp");
+    let tmp = match dir {
+        Some(d) => d.join(tmp_name),
+        None => tmp_name.into(),
+    };
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(mode);
     }
-    let mut f = opts.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut f = opts.open(&tmp)?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
-    f.write_all(bytes)?;
-    f.sync_all()?;
+    Ok(Staged { tmp })
+}
+
+impl Staged {
+    /// Atomically replace `target` (a symlink at `target` is replaced, not followed).
+    pub(crate) fn rename_over(self, target: &Path) -> Result<(), Error> {
+        std::fs::rename(&self.tmp, target).map_err(|e| {
+            let _ = std::fs::remove_file(&self.tmp);
+            Error::Io(e)
+        })
+    }
+
+    /// Atomically move to `target` only if nothing exists there (hard link, then drop the temp).
+    pub(crate) fn link_new(self, target: &Path) -> Result<(), Error> {
+        let r = std::fs::hard_link(&self.tmp, target);
+        let _ = std::fs::remove_file(&self.tmp);
+        Ok(r?)
+    }
+
+    pub(crate) fn discard(self) {
+        let _ = std::fs::remove_file(&self.tmp);
+    }
+}
+
+/// Replace `path` atomically with `bytes`, mode `0600` on Unix from creation (temp file in the
+/// same directory, fsync, rename). A symlink at `path` is replaced, never followed.
+pub(crate) fn write_secret(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    stage(path, bytes, 0o600)?.rename_over(path)?;
+    sync_dir(path);
     Ok(())
+}
+
+/// Best effort fsync of the directory holding `path`, so the rename is durable.
+pub(crate) fn sync_dir(path: &Path) {
+    let d = path.parent().filter(|d| !d.as_os_str().is_empty());
+    if let Ok(f) = std::fs::File::open(d.unwrap_or(Path::new("."))) {
+        let _ = f.sync_all();
+    }
 }

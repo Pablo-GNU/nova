@@ -11,7 +11,7 @@ use time::OffsetDateTime;
 use x509_parser::prelude::FromDer;
 
 use crate::identity::{validate_id, Role, ID_URI_PREFIX, ROLE_URI_PREFIX};
-use crate::key::sha384_hex;
+use crate::key::{sha384_hex, stage, sync_dir};
 use crate::{Error, PkiKey, CA_VALIDITY_DAYS, CLIENT_CERT_DAYS, CLOCK_SKEW_SECS, SERVER_CERT_DAYS};
 
 const ML_DSA_87_OID: &str = "2.16.840.1.101.3.4.3.19";
@@ -85,10 +85,38 @@ impl Ca {
         })
     }
 
-    /// Write `ca.crt` and `ca.key` (0600) into `dir`, which must exist.
+    /// Write `ca.crt` and `ca.key` (key `0600`) into `dir`, which must exist. Refuses with
+    /// [`Error::CaExists`] when either file is already there (there is no replace; rotating the
+    /// CA is a manual procedure). Both files are staged as fsynced temp files in `dir`, then
+    /// moved into place without clobbering, so a new key is never paired with an old cert.
     pub fn save(&self, dir: &Path) -> Result<(), Error> {
-        self.key.save(&dir.join(CA_KEY_FILE))?;
-        std::fs::write(dir.join(CA_CERT_FILE), self.cert_pem())?;
+        let (key_path, cert_path) = (dir.join(CA_KEY_FILE), dir.join(CA_CERT_FILE));
+        for p in [&key_path, &cert_path] {
+            if std::fs::symlink_metadata(p).is_ok() {
+                return Err(Error::CaExists(dir.display().to_string()));
+            }
+        }
+        let key = stage(&key_path, self.key.to_pem().as_bytes(), 0o600)?;
+        let cert = match stage(&cert_path, self.cert_pem().as_bytes(), 0o644) {
+            Ok(c) => c,
+            Err(e) => {
+                key.discard();
+                return Err(e);
+            }
+        };
+        let exists = |e: Error| match e {
+            Error::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists => {
+                Error::CaExists(dir.display().to_string())
+            }
+            e => e,
+        };
+        key.link_new(&key_path).map_err(exists)?;
+        if let Err(e) = cert.link_new(&cert_path) {
+            // Do not leave a lone key behind.
+            let _ = std::fs::remove_file(&key_path);
+            return Err(exists(e));
+        }
+        sync_dir(&key_path);
         Ok(())
     }
 
@@ -116,6 +144,14 @@ impl Ca {
 
     pub fn cert_pem(&self) -> String {
         pem::encode(&pem::Pem::new("CERTIFICATE", self.cert_der.clone()))
+    }
+
+    /// The CA certificate's `(not_before, not_after)` in UTC Unix seconds.
+    fn window(&self) -> Result<(i64, i64), Error> {
+        let (_, x) = x509_parser::parse_x509_certificate(&self.cert_der)
+            .map_err(|_| Error::InvalidMaterial("CA certificate unreadable".into()))?;
+        let v = x.validity();
+        Ok((v.not_before.timestamp(), v.not_after.timestamp()))
     }
 
     fn issuer(&self) -> Result<Issuer<'static, &rcgen::KeyPair>, Error> {
@@ -178,7 +214,15 @@ impl Ca {
         let (sn, serial) = serial()?;
         p.serial_number = Some(sn);
         p.is_ca = IsCa::ExplicitNoCa;
-        let (nb, na) = (now - CLOCK_SKEW_SECS, now + days * 86_400);
+        let (ca_nb, ca_na) = self.window()?;
+        if now < ca_nb || now > ca_na {
+            return Err(Error::CaNotValid);
+        }
+        // Never outlive the CA: not_after is clamped to the CA's not_after (not refused).
+        let (nb, na) = (
+            (now - CLOCK_SKEW_SECS).max(ca_nb),
+            (now + days * 86_400).min(ca_na),
+        );
         p.not_before = ts(nb)?;
         p.not_after = ts(na)?;
         let cert = p.signed_by(spki, &self.issuer()?)?;

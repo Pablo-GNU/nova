@@ -28,10 +28,17 @@ pub(crate) const ROLE_URI_PREFIX: &str = "urn:nova:role:";
 const MAX_ID_LEN: usize = 128;
 
 /// Node ids: 1-128 chars of `[a-z0-9._-]` with `/` separating non-empty segments (child nodes
-/// such as `win-desktop/wsl`, design §2). A control id is a single segment (nova-control §4.1).
+/// such as `win-desktop/wsl`, design §2). A control id matches `^[a-z0-9-]+$` (nova-control §4.1:
+/// one segment, no `.`, `_` or `/`), at most 128 chars.
 pub(crate) fn validate_id(id: &str, role: Role) -> Result<(), String> {
     if id.is_empty() || id.len() > MAX_ID_LEN {
         return Err(format!("id must be 1-{MAX_ID_LEN} characters"));
+    }
+    if role == Role::Control {
+        if !id.chars().all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-')) {
+            return Err("a control id must match ^[a-z0-9-]+$".into());
+        }
+        return Ok(());
     }
     if !id
         .chars()
@@ -41,9 +48,6 @@ pub(crate) fn validate_id(id: &str, role: Role) -> Result<(), String> {
     }
     if id.split('/').any(str::is_empty) {
         return Err("id has an empty path segment".into());
-    }
-    if role == Role::Control && id.contains('/') {
-        return Err("a control id cannot contain /".into());
     }
     Ok(())
 }

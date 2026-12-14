@@ -57,6 +57,11 @@ pub fn verify_client_chain(
     if x.public_key().algorithm.algorithm.to_id_string() != "2.16.840.1.101.3.4.3.19" {
         return Err(VerifyError::Untrusted);
     }
+    // webpki treats an absent EKU as "any usage"; nova requires clientAuth to be explicit.
+    match x.extended_key_usage() {
+        Ok(Some(eku)) if eku.value.client_auth => {}
+        _ => return Err(VerifyError::Untrusted),
+    }
     let ident = |m: &str| VerifyError::Identity(m.to_string());
     let (mut ids, mut roles) = (Vec::new(), Vec::new());
     if let Ok(Some(san)) = x.subject_alternative_name() {

@@ -15,6 +15,12 @@ pub enum Error {
     InvalidMaterial(String),
     #[error("TLS configuration failed: {0}")]
     Tls(String),
+    /// `Ca::save` found `ca.key` or `ca.crt` already in the directory; it never replaces a CA.
+    #[error("a CA already exists in {0}; refusing to overwrite it")]
+    CaExists(String),
+    /// Issuance at a time outside the CA certificate's validity window.
+    #[error("the CA certificate is not valid at the issuance time")]
+    CaNotValid,
     #[error("time out of range")]
     Time,
 }

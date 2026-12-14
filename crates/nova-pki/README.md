@@ -20,21 +20,28 @@ algorithms but not a validated cryptographic module. The build needs a C compile
 ## API
 
 - `Ca::generate(now)`, `Ca::save(dir)`, `Ca::load(dir)`: files `ca.crt` (PEM) and `ca.key`
-  (PKCS#8 PEM, mode `0600` on Unix, also tightened when overwriting). CA validity 10 years.
+  (PKCS#8 PEM, mode `0600` from creation on Unix). CA validity 10 years. `save` **refuses**
+  (`Error::CaExists`) when either file already exists: there is no replace, rotation is a manual
+  procedure. Files are staged as fsynced temp files in the same directory and moved into place
+  without clobbering, so a new key is never paired with an old cert. `PkiKey::save` writes the
+  same way (temp + fsync + rename, `0600`; a symlink at the target is replaced, not followed).
 - `PkiKey`: ML-DSA-87 key pair for clients, controls and the core server. `generate`, `save`/`load`
   (`0600`), `csr_der()`, `spki_fingerprint()`.
 - `Ca::issue_client(csr_der, id, role, now)`: the client sends a **CSR** (design §4.2 step 5);
   the CSR signature is verified and only its public key is used. Certificate: valid from
   `now - 5 min` (clock skew) to `now + 30 days`, random 20-byte serial (lowercase hex, the key
   for `Store::cert_status`), SAN URIs `urn:nova:id:<id>` and `urn:nova:role:<node|control>`,
-  EKU clientAuth, not a CA. Ids: `[a-z0-9._-]` segments separated by `/` (max 128); a control id has
-  no `/`.
+  EKU clientAuth, not a CA. Node ids: `[a-z0-9._-]` segments separated by `/` (max 128).
+  Control ids: `^[a-z0-9-]+$` only (no `.`, `_` or `/`, nova-control §4.1), max 128; enforced at
+  issuance and in `verify_client_chain`. Issuance fails with `Error::CaNotValid` when `now` is
+  outside the CA certificate's validity, and the leaf `not_before`/`not_after` are **clamped** to
+  the CA's window (a leaf never outlives the CA; `IssuedCert` reports the clamped values).
 - `Ca::issue_server(names, &PkiKey, now)`: serverAuth certificate for DNS names/IPs
   (core: `server.example.com`), 1 year.
 - `csr_fingerprint(csr_der)`: SHA-384 of the public key in a verified CSR, equal to
   `PkiKey::spki_fingerprint()` of the signer (compare with the approved pending fingerprint).
 - `verify_client_chain(chain, ca_cert_der, now)`: webpki verification at the injected time,
-  ML-DSA-87 only, clientAuth. Returns `ClientIdentity { id, role, serial, fingerprint }`. Rejects
+  ML-DSA-87 only, an **explicit** clientAuth EKU (no EKU extension = `Untrusted`). Returns `ClientIdentity { id, role, serial, fingerprint }`. Rejects
   (`VerifyError`): `Expired`, `NotYetValid`, `Untrusted` (other CA, wrong EKU, non-ML-DSA-87
   signature or key), `Malformed`, `Identity` (no id, duplicate id, duplicate/unknown role SAN, bad
   id). Role absent = `node`.
