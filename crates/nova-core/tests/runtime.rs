@@ -297,3 +297,334 @@ impl Ignore for nova_core::storage::Result<Dispatch> {
         assert!(matches!(self.unwrap(), Dispatch::Rejected { .. }));
     }
 }
+
+// ---- T4b regression tests (verifier) ----
+
+#[test]
+fn online_rejects_nonpositive_ttl() {
+    let s = store();
+    let r = Runtime::new(&s);
+    r.node_online("win-desktop", 1).unwrap();
+    for ttl in [0, -1] {
+        assert_eq!(
+            r.dispatch(req("t", "win-desktop", Some(ttl)), 2).unwrap(),
+            Dispatch::Rejected {
+                code: ErrorCode::Invalid,
+                message: format!("ttl must be positive, got {ttl}")
+            }
+        );
+        assert!(s.get_task("t").is_err());
+    }
+}
+
+#[test]
+fn late_child_hello_cannot_restore_reachability() {
+    let s = store();
+    let r = Runtime::new(&s);
+    r.node_online("win-desktop", 1).unwrap();
+    r.node_offline("win-desktop", "EOF", 2).unwrap();
+    let _ = r.node_online("win-desktop/wsl", 3);
+    assert!(matches!(
+        r.dispatch(req("t", "win-desktop/wsl", None), 4).unwrap(),
+        Dispatch::Rejected {
+            code: ErrorCode::Offline,
+            ..
+        }
+    ));
+}
+
+fn pair() -> (tempfile::TempDir, Store, Store) {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("db");
+    let a = Store::open(&p).unwrap();
+    for n in store().list_nodes().unwrap() {
+        a.insert_node(&n).unwrap();
+    }
+    (d, a, Store::open(p).unwrap())
+}
+
+#[test]
+fn failed_dequeue_audit_rolls_back() {
+    let (d, a, b) = pair();
+    let r = Runtime::new(&a);
+    r.dispatch(req("t", "win-desktop", Some(10)), 1).unwrap();
+    rusqlite::Connection::open(d.path().join("db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON audit_log
+         WHEN NEW.action='task.dequeued'
+         BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;",
+        )
+        .unwrap();
+    assert!(r.node_online("win-desktop", 2).is_err());
+    assert_eq!(b.get_task("t").unwrap().state, TaskState::Queued);
+    assert_eq!(b.get_node("win-desktop").unwrap().status, NodeStatus::Offline);
+    assert_eq!(actions(&b).len(), 1);
+}
+
+#[test]
+fn concurrent_hello_audits_once() {
+    let (_d, a, mut b) = pair();
+    let r = Runtime::new(&a);
+    for i in 0..20 {
+        let t = i * 10 + 1;
+        r.dispatch(req(&format!("old{i}"), "win-desktop", Some(1)), t)
+            .unwrap();
+        r.dispatch(req(&format!("new{i}"), "win-desktop", Some(2)), t)
+            .unwrap();
+        let gate = std::sync::Barrier::new(2);
+        let (x, y) = std::thread::scope(|s| {
+            let db = &mut b;
+            let g = &gate;
+            let h = s.spawn(move || {
+                g.wait();
+                Runtime::new(db).node_online("win-desktop", t + 1).unwrap()
+            });
+            gate.wait();
+            (r.node_online("win-desktop", t + 1).unwrap(), h.join().unwrap())
+        });
+        assert_ne!(x.transitioned, y.transitioned);
+        assert_eq!(x.expired.len() + y.expired.len(), 1);
+        assert_eq!(
+            x.deliver
+                .into_iter()
+                .chain(y.deliver)
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            [format!("new{i}")]
+        );
+        r.node_offline("win-desktop", "EOF", t + 2).unwrap();
+    }
+    assert_eq!(
+        actions(&a).iter().filter(|e| e.0 == "node.online").count(),
+        20
+    );
+}
+
+#[test]
+fn concurrent_dispatch_reconnect_never_strands_tasks() {
+    let (_d, a, mut b) = pair();
+    let r = Runtime::new(&a);
+    for i in 0..30 {
+        let t = 10 * i + 1;
+        let id = format!("live{i}");
+        let old = format!("old{i}");
+        r.dispatch(req(&old, "win-desktop", Some(1)), t).unwrap();
+        let gate = std::sync::Barrier::new(2);
+        let (x, y) = std::thread::scope(|s| {
+            let db = &mut b;
+            let g = &gate;
+            let v = &id;
+            let h = s.spawn(move || {
+                let q = Runtime::new(db);
+                g.wait();
+                let y = q.dispatch(req(v, "win-desktop", Some(10)), t + 1).unwrap();
+                q.sweep(t + 1).unwrap();
+                y
+            });
+            gate.wait();
+            (r.node_online("win-desktop", t + 1).unwrap(), h.join().unwrap())
+        });
+        assert!(x.deliver.iter().all(|v| v.id == id));
+        assert_eq!(a.get_task(&old).unwrap().state, TaskState::Expired);
+        assert_eq!(
+            x.deliver.len() + usize::from(matches!(y, Dispatch::Deliver(_))),
+            1
+        );
+        assert_eq!(a.get_task(&id).unwrap().state, TaskState::Running);
+        r.node_offline("win-desktop", "EOF", t + 2).unwrap();
+    }
+}
+
+// ---- T4b additional tests ----
+
+#[test]
+fn child_hello_refused_while_parent_offline_changes_nothing() {
+    let s = store();
+    let r = Runtime::new(&s);
+    assert!(r.node_online("win-desktop/wsl", 3).is_err());
+    let n = s.get_node("win-desktop/wsl").unwrap();
+    assert_eq!((n.status, n.last_seen), (NodeStatus::Offline, None));
+    assert!(s.list_audit().unwrap().is_empty());
+    r.node_online("win-desktop", 4).unwrap();
+    assert!(r.node_online("win-desktop/wsl", 5).unwrap().transitioned);
+}
+
+#[test]
+fn child_is_target_only_while_all_ancestors_online() {
+    let s = store();
+    let r = Runtime::new(&s);
+    r.node_online("win-desktop", 1).unwrap();
+    r.node_online("win-desktop/wsl", 2).unwrap();
+    // simulate a stale row: child online while parent offline
+    s.set_node_status("win-desktop", NodeStatus::Offline).unwrap();
+    assert!(matches!(
+        r.dispatch(req("t", "win-desktop/wsl", None), 3).unwrap(),
+        Dispatch::Rejected {
+            code: ErrorCode::Offline,
+            ..
+        }
+    ));
+    assert!(s.get_task("t").is_err());
+    // with queueing it is queued, not delivered
+    assert!(matches!(
+        r.dispatch(req("q", "win-desktop/wsl", Some(60)), 3).unwrap(),
+        Dispatch::Queued(_)
+    ));
+}
+
+#[test]
+fn ttl_validated_before_presence_online_and_offline() {
+    let s = store();
+    let r = Runtime::new(&s);
+    for ttl in [0, -1] {
+        let want = Dispatch::Rejected {
+            code: ErrorCode::Invalid,
+            message: format!("ttl must be positive, got {ttl}"),
+        };
+        assert_eq!(r.dispatch(req("t", "win-desktop", Some(ttl)), 2).unwrap(), want);
+    }
+    assert!(s.list_audit().unwrap().is_empty());
+}
+
+#[test]
+fn storage_error_during_hello_propagates_and_rolls_back() {
+    let (d, a, _b) = pair();
+    let r = Runtime::new(&a);
+    r.dispatch(req("t", "win-desktop", Some(10)), 1).unwrap();
+    rusqlite::Connection::open(d.path().join("db"))
+        .unwrap()
+        .execute_batch("DROP TABLE tasks;")
+        .unwrap_or_default();
+    assert!(r.node_online("win-desktop", 2).is_err());
+    assert_eq!(a.get_node("win-desktop").unwrap().status, NodeStatus::Offline);
+}
+
+#[test]
+fn rollback_of_dispatch_and_offline_and_sweep_and_reset() {
+    let (d, a, b) = pair();
+    let r = Runtime::new(&a);
+    r.node_online("win-desktop", 1).unwrap();
+    r.dispatch(req("q", "win-desktop/wsl", Some(1)), 1).unwrap();
+    rusqlite::Connection::open(d.path().join("db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON audit_log
+         WHEN NEW.action IN ('node.offline','task.expired','task.queued','task.rejected')
+         BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;",
+        )
+        .unwrap();
+    let before = actions(&b).len();
+    // node_offline: audit fails -> node stays online
+    assert!(r.node_offline("win-desktop", "x", 5).is_err());
+    assert_eq!(b.get_node("win-desktop").unwrap().status, NodeStatus::Online);
+    assert!(r.reset_all_offline(5).is_err());
+    assert_eq!(b.get_node("win-desktop").unwrap().status, NodeStatus::Online);
+    // sweep: audit fails -> task stays queued
+    assert!(r.sweep(100).is_err());
+    assert_eq!(b.get_task("q").unwrap().state, TaskState::Queued);
+    // dispatch queued branch: insert rolled back
+    assert!(r.dispatch(req("n", "win-desktop/wsl", Some(5)), 6).is_err());
+    assert!(b.get_task("n").is_err());
+    // dispatch rejected branch audit failure
+    assert!(r.dispatch(req("m", "win-desktop/wsl", None), 6).is_err());
+    assert_eq!(actions(&b).len(), before);
+}
+
+#[test]
+fn requeue_undelivered_opted_in_goes_back_to_queue() {
+    let s = store();
+    let r = Runtime::new(&s);
+    r.dispatch(req("q", "win-desktop", Some(100)), 10).unwrap();
+    let got = r.node_online("win-desktop", 20).unwrap();
+    assert_eq!(got.deliver.len(), 1);
+    r.node_offline("win-desktop", "send failed", 21).unwrap();
+    let out = r
+        .requeue_undelivered("win-desktop", &["q".to_string()], 22)
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].state, TaskState::Queued);
+    let t = s.get_task("q").unwrap();
+    assert_eq!((t.state, t.started_at), (TaskState::Queued, None));
+    assert!(actions(&s).contains(&("task.requeued".into(), Some("win-desktop".into()))));
+    // delivered again on the next hello
+    let again = r.node_online("win-desktop", 30).unwrap();
+    assert_eq!(
+        again
+            .deliver
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        ["q"]
+    );
+}
+
+#[test]
+fn requeue_undelivered_interactive_or_expired_is_failed_never_run_later() {
+    let s = store();
+    let r = Runtime::new(&s);
+    r.node_online("win-desktop", 1).unwrap();
+    assert!(matches!(
+        r.dispatch(req("i", "win-desktop", None), 2).unwrap(),
+        Dispatch::Deliver(_)
+    ));
+    r.dispatch(req("e", "win-desktop/wsl", Some(5)), 2).unwrap();
+    r.node_online("win-desktop/wsl", 3).unwrap(); // delivers e
+    r.node_offline("win-desktop", "eof", 10).unwrap();
+    let out = r
+        .requeue_undelivered("win-desktop", &["i".to_string()], 11)
+        .unwrap();
+    assert_eq!(out[0].state, TaskState::Failed);
+    assert_eq!(s.get_task("i").unwrap().state, TaskState::Failed);
+    assert!(actions(&s).contains(&("task.undelivered".into(), Some("win-desktop".into()))));
+    // opted-in but TTL already elapsed: failed
+    let out = r
+        .requeue_undelivered("win-desktop/wsl", &["e".to_string()], 11)
+        .unwrap();
+    assert_eq!(out[0].state, TaskState::Failed);
+}
+
+#[test]
+fn requeue_undelivered_on_online_node_fails_instead_of_stranding() {
+    let s = store();
+    let r = Runtime::new(&s);
+    r.dispatch(req("q", "win-desktop", Some(100)), 1).unwrap();
+    r.node_online("win-desktop", 2).unwrap(); // q running
+    let out = r
+        .requeue_undelivered("win-desktop", &["q".to_string()], 3)
+        .unwrap();
+    assert_eq!(out[0].state, TaskState::Failed);
+    assert!(s.list_queued("win-desktop", 3).unwrap().is_empty());
+}
+
+#[test]
+fn requeue_undelivered_skips_non_running_and_rejects_foreign_or_unknown() {
+    let s = store();
+    let r = Runtime::new(&s);
+    r.dispatch(req("q", "win-desktop", Some(100)), 10).unwrap(); // queued
+    let out = r
+        .requeue_undelivered("win-desktop", &["q".to_string()], 11)
+        .unwrap();
+    assert!(out.is_empty());
+    assert_eq!(s.get_task("q").unwrap().state, TaskState::Queued);
+    assert!(r
+        .requeue_undelivered("win-desktop/wsl", &["q".to_string()], 11)
+        .is_err());
+    assert!(r
+        .requeue_undelivered("win-desktop", &["nope".to_string()], 11)
+        .is_err());
+    assert_eq!(s.get_task("q").unwrap().state, TaskState::Queued);
+}
+
+#[test]
+fn offline_does_not_requeue_running_tasks() {
+    // No delivery acknowledgement exists in the protocol (§6.2): a running task may
+    // have started on the client and keeps running locally (§6.3), so node_offline
+    // leaves it running.
+    let s = store();
+    let r = Runtime::new(&s);
+    r.node_online("win-desktop", 1).unwrap();
+    r.dispatch(req("r", "win-desktop", None), 2).unwrap();
+    r.node_offline("win-desktop", "eof", 3).unwrap();
+    assert_eq!(s.get_task("r").unwrap().state, TaskState::Running);
+}

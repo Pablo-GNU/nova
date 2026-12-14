@@ -1387,3 +1387,115 @@ fn schema_drift_detects_missing_table_and_missing_trigger() {
     raw(&p2).execute_batch("DROP TABLE settings").unwrap();
     assert!(matches!(Store::open(&p2), Err(Error::SchemaDrift(_))));
 }
+
+fn audit_entry(action: &str) -> NewAuditEntry {
+    NewAuditEntry {
+        ts: 1,
+        actor: "core".into(),
+        action: action.into(),
+        target_node: None,
+        params_json: "{}".into(),
+        outcome: "ok".into(),
+    }
+}
+
+#[test]
+fn transaction_commits_together_and_rolls_back_on_error_and_panic() {
+    let s = mem();
+    s.insert_node(&node("a")).unwrap();
+    s.transaction(|s| {
+        s.set_node_status("a", NodeStatus::Online)?;
+        s.append_audit(&audit_entry("x")).map(|_| ())
+    })
+    .unwrap();
+    assert_eq!(s.get_node("a").unwrap().status, NodeStatus::Online);
+    assert_eq!(s.list_audit().unwrap().len(), 1);
+    let e = s
+        .transaction(|s| {
+            s.set_node_status("a", NodeStatus::Offline)?;
+            s.append_audit(&audit_entry("y"))?;
+            s.get_node("missing").map(|_| ())
+        })
+        .unwrap_err();
+    assert!(matches!(e, Error::NotFound { .. }));
+    assert_eq!(s.get_node("a").unwrap().status, NodeStatus::Online);
+    assert_eq!(s.list_audit().unwrap().len(), 1);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = s.transaction(|s| -> Result<()> {
+            s.set_node_status("a", NodeStatus::Offline)?;
+            panic!("boom");
+        });
+    }));
+    assert!(r.is_err());
+    assert_eq!(s.get_node("a").unwrap().status, NodeStatus::Online);
+    s.append_audit(&audit_entry("z")).unwrap();
+    assert_eq!(s.verify_chain().unwrap(), ChainStatus::Valid { entries: 2 });
+}
+
+#[test]
+fn nested_transaction_is_a_savepoint() {
+    let s = mem();
+    s.transaction(|s| {
+        s.append_audit(&audit_entry("outer"))?;
+        let inner = s.transaction(|s| {
+            s.append_audit(&audit_entry("inner"))?;
+            s.get_node("missing").map(|_| ())
+        });
+        assert!(inner.is_err());
+        Ok(())
+    })
+    .unwrap();
+    let a = s.list_audit().unwrap();
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].action, "outer");
+    assert_eq!(s.verify_chain().unwrap(), ChainStatus::Valid { entries: 1 });
+}
+
+#[test]
+fn transition_node_status_is_conditional() {
+    let s = mem();
+    s.insert_node(&node("a")).unwrap();
+    let from = s.get_node("a").unwrap().status;
+    assert!(s
+        .transition_node_status("a", from, NodeStatus::Online)
+        .unwrap());
+    assert!(!s
+        .transition_node_status("a", from, NodeStatus::Online)
+        .unwrap());
+    assert!(matches!(
+        s.transition_node_status("nope", from, NodeStatus::Online),
+        Err(Error::NotFound { .. })
+    ));
+}
+
+#[test]
+fn requeue_task_only_for_running_opted_in_unexpired() {
+    let s = mem();
+    s.insert_node(&node("n")).unwrap();
+    s.insert_task(&task("r", "n", TaskState::Running, Some(100)))
+        .unwrap();
+    s.insert_task(&task("i", "n", TaskState::Running, None))
+        .unwrap();
+    s.insert_task(&task("q", "n", TaskState::Queued, Some(100)))
+        .unwrap();
+    let created = s.get_task("r").unwrap().created_at;
+    assert!(matches!(
+        s.requeue_task("r", created + 100),
+        Err(Error::InvalidState(_))
+    ));
+    assert!(matches!(
+        s.requeue_task("i", created),
+        Err(Error::InvalidState(_))
+    ));
+    assert!(matches!(
+        s.requeue_task("q", created),
+        Err(Error::InvalidState(_))
+    ));
+    assert!(matches!(
+        s.requeue_task("zz", created),
+        Err(Error::NotFound { .. })
+    ));
+    s.requeue_task("r", created + 99).unwrap();
+    let t = s.get_task("r").unwrap();
+    assert_eq!((t.state, t.started_at), (TaskState::Queued, None));
+}

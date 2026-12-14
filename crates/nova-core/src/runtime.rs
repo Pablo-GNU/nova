@@ -79,84 +79,124 @@ impl<'a> Runtime<'a> {
 
     /// The node completed `hello`: mark it online, record `last_seen`, audit the
     /// transition, expire overdue queued tasks (audited) and start the node's valid
-    /// queued tasks. A revoked or unknown node is refused with an error and nothing
-    /// changes. Controls may be online (presence) but never receive tasks.
+    /// queued tasks. All of it is one transaction. A revoked or unknown node is
+    /// refused with an error and nothing changes; so is a child whose ancestors are
+    /// not all online (it is reachable only through them). The offline -> online
+    /// change is a conditional update: of several concurrent hellos exactly one gets
+    /// `transitioned: true` and audits. Controls may be online (presence) but never
+    /// receive tasks.
     pub fn node_online(&self, id: &str, now: i64) -> Result<Reconnect> {
-        let node = self.store.get_node(id)?;
-        if node.status == NodeStatus::Revoked {
-            return Err(Error::InvalidState(format!("node {id} is revoked")));
-        }
-        let transitioned = node.status != NodeStatus::Online;
-        if transitioned {
-            self.store.set_node_status(id, NodeStatus::Online)?;
-            self.audit(now, "node.online", id, "{}".into(), "ok")?;
-        }
-        self.store.touch_node(id, now)?;
-        let expired = self.sweep(now)?;
-        let mut deliver = Vec::new();
-        if self.store.exec_target(id).is_ok() {
-            for t in self.store.list_queued(id, now)? {
-                match self.store.start_task(&t.id, now) {
-                    Ok(()) => {
-                        deliver.push(self.store.get_task(&t.id)?);
+        self.store.transaction(|st| {
+            let node = st.get_node(id)?;
+            if node.status == NodeStatus::Revoked {
+                return Err(Error::InvalidState(format!("node {id} is revoked")));
+            }
+            if let Some(parent) = self.offline_ancestor(&node)? {
+                return Err(Error::InvalidState(format!(
+                    "node {id} cannot be online: ancestor {parent} is not online"
+                )));
+            }
+            let transitioned =
+                st.transition_node_status(id, NodeStatus::Offline, NodeStatus::Online)?;
+            if transitioned {
+                self.audit(now, "node.online", id, "{}".into(), "ok")?;
+            }
+            st.touch_node(id, now)?;
+            let expired = self.sweep(now)?;
+            let mut deliver = Vec::new();
+            match st.exec_target(id) {
+                Ok(_) => {
+                    for t in st.list_queued(id, now)? {
+                        st.start_task(&t.id, now)?;
+                        deliver.push(st.get_task(&t.id)?);
                         self.audit(now, "task.dequeued", id, task_params(&t), "ok")?;
                     }
-                    // Lost a race (cancelled/expired meanwhile): skip, never deliver.
-                    Err(Error::InvalidState(_)) => {}
-                    Err(e) => return Err(e),
                 }
+                // A control: presence only, never a target.
+                Err(Error::NotFound { .. }) => {}
+                Err(e) => return Err(e),
             }
-        }
-        Ok(Reconnect {
-            transitioned,
-            deliver,
-            expired,
+            Ok(Reconnect {
+                transitioned,
+                deliver,
+                expired,
+            })
         })
+    }
+
+    /// First ancestor of `node` that is not online, if any. A missing parent row is
+    /// an error (the foreign key makes it impossible in a healthy database).
+    fn offline_ancestor(&self, node: &Node) -> Result<Option<String>> {
+        let mut seen = vec![node.id.clone()];
+        let mut next = node.parent_id.clone();
+        while let Some(pid) = next {
+            if seen.contains(&pid) {
+                return Err(Error::Corrupt(format!("parent cycle at node {pid}")));
+            }
+            let p = self.store.get_node(&pid)?;
+            if p.status != NodeStatus::Online {
+                return Ok(Some(pid));
+            }
+            seen.push(pid);
+            next = p.parent_id;
+        }
+        Ok(None)
     }
 
     /// The session ended (Offline event, EOF, missed heartbeats). Marks the node and
     /// its online descendants offline (parent first), records `last_seen`, audits each
-    /// transition with `reason`, and returns the ids that changed. Unknown nodes are
-    /// an error; a revoked node stays revoked and nothing changes.
+    /// transition with `reason`, and returns the ids that changed, all in one
+    /// transaction. Unknown nodes are an error; a revoked node stays revoked and
+    /// nothing changes.
+    ///
+    /// Running tasks are left running: the protocol has no delivery acknowledgement
+    /// (§6.2), so a task started in this connection may already be executing on the
+    /// client, which keeps running it and replays its output after reconnect (§6.3).
+    /// When a send fails the caller recovers the task with
+    /// [`Runtime::requeue_undelivered`].
     pub fn node_offline(&self, id: &str, reason: &str, now: i64) -> Result<Vec<String>> {
-        self.store.get_node(id)?;
-        let all = self.store.list_nodes()?;
-        let mut order = vec![id.to_string()];
-        let mut i = 0;
-        while i < order.len() {
-            let cur = order[i].clone();
-            for n in all
-                .iter()
-                .filter(|n| n.parent_id.as_deref() == Some(cur.as_str()))
-            {
-                if !order.contains(&n.id) {
-                    order.push(n.id.clone());
+        self.store.transaction(|st| {
+            st.get_node(id)?;
+            let all = st.list_nodes()?;
+            let mut order = vec![id.to_string()];
+            let mut i = 0;
+            while i < order.len() {
+                let cur = order[i].clone();
+                for n in all
+                    .iter()
+                    .filter(|n| n.parent_id.as_deref() == Some(cur.as_str()))
+                {
+                    if !order.contains(&n.id) {
+                        order.push(n.id.clone());
+                    }
+                }
+                i += 1;
+            }
+            let mut changed = Vec::new();
+            for nid in order {
+                let n = st.get_node(&nid)?;
+                if n.status == NodeStatus::Online {
+                    self.set_offline(&n, reason, now)?;
+                    changed.push(nid);
                 }
             }
-            i += 1;
-        }
-        let mut changed = Vec::new();
-        for nid in order {
-            let n = self.store.get_node(&nid)?;
-            if n.status == NodeStatus::Online {
-                self.set_offline(&n, reason, now)?;
-                changed.push(nid);
-            }
-        }
-        Ok(changed)
+            Ok(changed)
+        })
     }
 
-    /// Core start (§6.3): every online node becomes offline until its `hello`.
-    /// Returns the ids changed, ordered by id.
+    /// Core start (§6.3): every online node becomes offline until its `hello`
+    /// (one transaction). Returns the ids changed, ordered by id.
     pub fn reset_all_offline(&self, now: i64) -> Result<Vec<String>> {
-        let mut changed = Vec::new();
-        for n in self.store.list_nodes()? {
-            if n.status == NodeStatus::Online {
-                self.set_offline(&n, "core restart", now)?;
-                changed.push(n.id);
+        self.store.transaction(|st| {
+            let mut changed = Vec::new();
+            for n in st.list_nodes()? {
+                if n.status == NodeStatus::Online {
+                    self.set_offline(&n, "core restart", now)?;
+                    changed.push(n.id);
+                }
             }
-        }
-        Ok(changed)
+            Ok(changed)
+        })
     }
 
     fn set_offline(&self, n: &Node, reason: &str, now: i64) -> Result<()> {
@@ -171,75 +211,137 @@ impl<'a> Runtime<'a> {
         )
     }
 
-    /// Decides what to do with a request (design §6.3, D11). A revoked, control or
-    /// unknown target is `Rejected(NotFound)` (see [`Store::exec_target`]); an online
-    /// one is delivered now; an offline one is rejected with `offline` unless the
-    /// operator opted in to a queue with a positive TTL.
+    /// Decides what to do with a request (design §6.3, D11), in one transaction. A
+    /// revoked, control or unknown target is `Rejected(NotFound)` (see
+    /// [`Store::exec_target`]); a supplied TTL <= 0 is `Rejected(Invalid)` whether the
+    /// node is online or not, and nothing is stored. A node counts as online only if it
+    /// and every ancestor are online; then the task is delivered now. Otherwise it is
+    /// rejected with `offline` unless the operator opted in to a queue. Storage errors
+    /// other than "not a target" are returned as `Err`.
     pub fn dispatch(&self, r: DispatchRequest, now: i64) -> Result<Dispatch> {
-        let node = match self.store.exec_target(&r.node_id) {
-            Ok(n) => n,
-            Err(Error::NotFound { .. }) => {
+        self.store.transaction(|st| {
+            let node = match st.exec_target(&r.node_id) {
+                Ok(n) => n,
+                Err(Error::NotFound { .. }) => {
+                    return Ok(Dispatch::Rejected {
+                        code: ErrorCode::NotFound,
+                        message: format!("node not found: {}", r.node_id),
+                    })
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(ttl) = r.queue_ttl_secs.filter(|t| *t <= 0) {
                 return Ok(Dispatch::Rejected {
-                    code: ErrorCode::NotFound,
-                    message: format!("node not found: {}", r.node_id),
-                })
+                    code: ErrorCode::Invalid,
+                    message: format!("ttl must be positive, got {ttl}"),
+                });
             }
-            Err(e) => return Err(e),
-        };
-        let mut task = Task {
-            id: r.task_id,
-            node_id: node.id.clone(),
-            kind: r.kind,
-            request_json: r.request_json,
-            state: TaskState::Queued,
-            created_at: now,
-            started_at: None,
-            finished_at: None,
-            exit_code: None,
-            ttl_secs: None,
-        };
-        if node.status == NodeStatus::Online {
-            task.state = TaskState::Running;
-            task.started_at = Some(now);
-            self.store.insert_task(&task)?;
-            return Ok(Dispatch::Deliver(task));
-        }
-        match r.queue_ttl_secs {
-            None => {
-                let message = format!("node {} is offline", node.id);
-                self.audit(
-                    now,
-                    "task.rejected",
-                    &node.id,
-                    json_obj(&[("kind", &task.kind), ("task", &task.id)]),
-                    "offline",
-                )?;
-                Ok(Dispatch::Rejected {
-                    code: ErrorCode::Offline,
-                    message,
-                })
+            let mut task = Task {
+                id: r.task_id,
+                node_id: node.id.clone(),
+                kind: r.kind,
+                request_json: r.request_json,
+                state: TaskState::Queued,
+                created_at: now,
+                started_at: None,
+                finished_at: None,
+                exit_code: None,
+                ttl_secs: None,
+            };
+            let reachable =
+                node.status == NodeStatus::Online && self.offline_ancestor(&node)?.is_none();
+            if reachable {
+                task.state = TaskState::Running;
+                task.started_at = Some(now);
+                st.insert_task(&task)?;
+                return Ok(Dispatch::Deliver(task));
             }
-            Some(ttl) if ttl <= 0 => Ok(Dispatch::Rejected {
-                code: ErrorCode::Invalid,
-                message: format!("ttl must be positive, got {ttl}"),
-            }),
-            Some(ttl) => {
-                task.ttl_secs = Some(ttl);
-                self.store.insert_task(&task)?;
-                self.audit(now, "task.queued", &node.id, task_params(&task), "ok")?;
-                Ok(Dispatch::Queued(task))
+            match r.queue_ttl_secs {
+                None => {
+                    let message = format!("node {} is offline", node.id);
+                    self.audit(
+                        now,
+                        "task.rejected",
+                        &node.id,
+                        json_obj(&[("kind", &task.kind), ("task", &task.id)]),
+                        "offline",
+                    )?;
+                    Ok(Dispatch::Rejected {
+                        code: ErrorCode::Offline,
+                        message,
+                    })
+                }
+                Some(ttl) => {
+                    task.ttl_secs = Some(ttl);
+                    st.insert_task(&task)?;
+                    self.audit(now, "task.queued", &node.id, task_params(&task), "ok")?;
+                    Ok(Dispatch::Queued(task))
+                }
             }
-        }
+        })
+    }
+
+    /// Recovery for tasks that `dispatch`/`node_online` marked `running` but whose
+    /// send to `node` failed. Call it after the failed send (and after
+    /// [`Runtime::node_offline`] when the link is gone), in one transaction. Per
+    /// task (§6.3, D11):
+    ///
+    /// - the operator opted in to queueing (`ttl` set), the TTL has not elapsed and the
+    ///   node is not online: back to `queued` (audited `task.requeued`), delivered on
+    ///   the next `hello`;
+    /// - otherwise `failed` (audited `task.undelivered`, outcome `failed`): an
+    ///   interactive task must not run hours later, and requeueing on an online node
+    ///   would strand the task until its next hello.
+    ///
+    /// Tasks no longer `running` are skipped (already finished or recovered). An
+    /// unknown task or one that belongs to another node is an error and nothing
+    /// changes. Returns the tasks it changed, in the given order, as now stored.
+    pub fn requeue_undelivered(
+        &self,
+        node_id: &str,
+        task_ids: &[String],
+        now: i64,
+    ) -> Result<Vec<Task>> {
+        self.store.transaction(|st| {
+            let mut out = Vec::new();
+            for id in task_ids {
+                let t = st.get_task(id)?;
+                if t.node_id != node_id {
+                    return Err(Error::InvalidState(format!(
+                        "task {id} belongs to node {}, not {node_id}",
+                        t.node_id
+                    )));
+                }
+                if t.state != TaskState::Running {
+                    continue;
+                }
+                let node = st.get_node(node_id)?;
+                let can_requeue = node.status != NodeStatus::Online
+                    && t.ttl_secs.is_some_and(|ttl| t.created_at + ttl > now);
+                if can_requeue {
+                    st.requeue_task(id, now)?;
+                    self.audit(now, "task.requeued", node_id, task_params(&t), "ok")?;
+                } else {
+                    st.finish_task(id, TaskState::Failed, now, None)?;
+                    self.audit(now, "task.undelivered", node_id, task_params(&t), "failed")?;
+                }
+                out.push(st.get_task(id)?);
+            }
+            Ok(out)
+        })
     }
 
     /// Expires every queued task with `created_at + ttl <= now` (all nodes), audits
-    /// each, and returns them (oldest first). Call periodically and on reconnect.
+    /// each, and returns them (oldest first), in one transaction. Call periodically
+    /// and on reconnect.
     pub fn sweep(&self, now: i64) -> Result<Vec<Task>> {
-        let expired = self.store.take_expired(now)?;
-        for t in &expired {
-            self.audit(now, "task.expired", &t.node_id, task_params(t), "expired")?;
-        }
-        Ok(expired)
+        self.store.transaction(|st| {
+            let expired = st.take_expired(now)?;
+            for t in &expired {
+                self.audit(now, "task.expired", &t.node_id, task_params(t), "expired")?;
+            }
+            Ok(expired)
+        })
     }
 }
 

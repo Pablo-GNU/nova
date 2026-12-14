@@ -5,6 +5,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
@@ -437,6 +438,8 @@ fn restrict_file_mode(_path: &Path) -> Result<Option<String>> {
 pub struct Store {
     conn: Connection,
     warnings: Vec<String>,
+    /// Nesting depth of [`Store::transaction`] on this handle (0 = none open).
+    depth: Cell<u32>,
 }
 
 impl Store {
@@ -465,9 +468,68 @@ impl Store {
         let s = Store {
             conn,
             warnings: Vec::new(),
+            depth: Cell::new(0),
         };
         s.migrate()?;
         Ok(s)
+    }
+
+    /// Runs `f` atomically: everything it writes through this store (including audit
+    /// entries; the append-only triggers keep working) commits together when `f`
+    /// returns `Ok`, and is rolled back when it returns `Err` or panics.
+    ///
+    /// The outermost call is one `BEGIN IMMEDIATE` transaction, so it takes the write
+    /// lock up front and concurrent connections serialize (waiting up to the busy
+    /// timeout); every read inside sees state no other writer can change before the
+    /// commit. Nested calls become savepoints: an inner `Err` undoes only the inner
+    /// work, and the caller decides whether to propagate it. Not for use across threads
+    /// (a `Store` is `Send` but not `Sync`).
+    pub fn transaction<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        let depth = self.depth.get();
+        let sp = format!("nova_sp{depth}");
+        if depth == 0 {
+            self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        } else {
+            self.conn.execute_batch(&format!("SAVEPOINT {sp}"))?;
+        }
+        self.depth.set(depth + 1);
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        self.depth.set(depth);
+        let result = match out {
+            Ok(r) => r,
+            Err(panic) => {
+                self.rollback(depth, &sp);
+                std::panic::resume_unwind(panic)
+            }
+        };
+        let finished = match result {
+            Ok(v) => {
+                let sql = if depth == 0 {
+                    "COMMIT".to_string()
+                } else {
+                    format!("RELEASE {sp}")
+                };
+                self.conn
+                    .execute_batch(&sql)
+                    .map(|()| v)
+                    .map_err(Error::from)
+            }
+            Err(e) => Err(e),
+        };
+        if finished.is_err() {
+            self.rollback(depth, &sp);
+        }
+        finished
+    }
+
+    /// Best effort: if the engine already ended the transaction there is nothing to undo.
+    fn rollback(&self, depth: u32, sp: &str) {
+        let _ = if depth == 0 {
+            self.conn.execute_batch("ROLLBACK")
+        } else {
+            self.conn
+                .execute_batch(&format!("ROLLBACK TO {sp}; RELEASE {sp}"))
+        };
     }
 
     fn migrate(&self) -> Result<()> {
@@ -631,6 +693,24 @@ impl Store {
         expect_one(n, "node", id)
     }
 
+    /// Sets `to` only if the node is currently `from` (one atomic `UPDATE`); returns
+    /// whether this call made the change. Unknown node is [`Error::NotFound`].
+    pub fn transition_node_status(
+        &self,
+        id: &str,
+        from: NodeStatus,
+        to: NodeStatus,
+    ) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE nodes SET status = ?3 WHERE id = ?1 AND status = ?2",
+            params![id, from.as_str(), to.as_str()],
+        )?;
+        if n == 0 {
+            self.get_node(id)?;
+        }
+        Ok(n == 1)
+    }
+
     /// Records `last_seen`.
     pub fn touch_node(&self, id: &str, ts: i64) -> Result<()> {
         let n = self.conn.execute(
@@ -662,12 +742,13 @@ impl Store {
     /// expired at `now` (`expires_at <= now`) and were not purged yet are replaced
     /// atomically; a live conflicting entry yields [`Error::Constraint`] and is untouched.
     pub fn insert_pending(&self, p: &PendingNode, now: i64) -> Result<()> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        tx.execute(
+        self.transaction(|s| {
+            let tx = &s.conn;
+            tx.execute(
             "DELETE FROM pending_nodes WHERE expires_at <= ?3 AND (id = ?1 OR fingerprint = ?2)",
             params![p.id, p.fingerprint, now],
         )?;
-        tx.execute(
+            tx.execute(
             "INSERT INTO pending_nodes (id, name, address, pairing_endpoint, os, user, fingerprint,
                 app, role, source, first_seen, expires_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
@@ -686,8 +767,8 @@ impl Store {
                 p.expires_at
             ],
         )?;
-        tx.commit()?;
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn get_pending(&self, id: &str) -> Result<PendingNode> {
@@ -871,6 +952,27 @@ impl Store {
         )
     }
 
+    /// `running -> queued` for a task that was started but never reached the node.
+    /// Only a task the operator opted to queue (`ttl` set) whose TTL has not elapsed
+    /// at `now` qualifies; `started_at` is cleared. Anything else is
+    /// [`Error::InvalidState`] (an interactive task must never run later, §6.3 D11).
+    pub fn requeue_task(&self, id: &str, now: i64) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE tasks SET state = 'queued', started_at = NULL
+             WHERE id = ?1 AND state = 'running' AND ttl IS NOT NULL AND created_at + ttl > ?2",
+            params![id, now],
+        )?;
+        if n == 0 {
+            let t = self.get_task(id)?;
+            return Err(Error::InvalidState(format!(
+                "task {id}: cannot requeue ({}, ttl {:?})",
+                t.state.as_str(),
+                t.ttl_secs
+            )));
+        }
+        Ok(())
+    }
+
     /// `running -> done | failed`, recording the exit code.
     pub fn finish_task(
         &self,
@@ -1019,7 +1121,8 @@ impl Store {
     /// path for `audit_log`; there is no update or delete function (and SQL
     /// triggers reject both).
     pub fn append_audit(&self, e: &NewAuditEntry) -> Result<AuditEntry> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.transaction(|s| {
+        let tx = &s.conn;
         let last: Option<(i64, String)> = tx
             .query_row(
                 "SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1",
@@ -1037,7 +1140,6 @@ impl Store {
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![seq, e.ts, e.actor, e.action, e.target_node, e.params_json, e.outcome, prev_hash, hash],
         )?;
-        tx.commit()?;
         Ok(AuditEntry {
             seq,
             ts: e.ts,
@@ -1048,6 +1150,7 @@ impl Store {
             outcome: e.outcome.clone(),
             prev_hash,
             hash,
+        })
         })
     }
 

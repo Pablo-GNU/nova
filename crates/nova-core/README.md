@@ -93,27 +93,70 @@ off-host or to write-once storage and comparing it with the database (§5.3: shi
 off-host is a later hardening item). Triggers can also be dropped by anyone with write access to
 the file, so they only guard against accidental or API-level misuse.
 
+## Transactions (`Store::transaction`)
+
+`Store::transaction(|store| ...)` runs the closure in one SQLite `BEGIN IMMEDIATE` transaction:
+`Ok` commits, `Err` or a panic rolls everything back. Nested calls are savepoints (an inner `Err`
+undoes only the inner work). `append_audit` and `insert_pending` use it too, so they join an
+enclosing transaction instead of opening their own. The audit triggers and the hash chain work
+unchanged inside it. Because the write lock is taken up front, concurrent connections to the same
+file serialize (up to the 5 s busy timeout) and every read inside sees state no one else can change
+before the commit. A `Store` is `Send` but not `Sync`; use one handle per thread.
+`Store::transition_node_status(id, from, to)` is the conditional status update (returns whether this
+call changed it); `Store::requeue_task(id, now)` is `running -> queued` for an opted-in, unexpired task.
+
 ## Runtime bookkeeping (`runtime`, design §6.3)
 
 `runtime::Runtime::new(&Store)`: pure bookkeeping, no sockets or timers; every call takes `now`.
-Depends on `nova-proto` only for `ErrorCode`.
+Depends on `nova-proto` only for `ErrorCode`. **`node_online`, `node_offline`, `dispatch` (every
+branch), `sweep`, `reset_all_offline` and `requeue_undelivered` are each one `Store::transaction`**:
+a state change and its audit entries commit or roll back together (a failing audit append leaves no
+changed node or task). Storage errors are returned as `Err`; they never silently skip delivery.
 
-- `node_online(id, now)`: after `hello`. Sets status `online`, `last_seen`, audits `node.online`
-  (only on a real transition; a repeated hello just moves `last_seen`), sweeps expired tasks
-  (audited `task.expired`), then starts the node's still-valid queued tasks (`start_task(now)`,
-  audited `task.dequeued`) and returns them oldest first in `Reconnect.deliver`. Revoked or
-  unknown nodes are an `Err` and nothing changes.
+- `node_online(id, now)`: after `hello`. The offline -> online change is a conditional update, so of
+  several concurrent hellos exactly one gets `Reconnect.transitioned == true` and audits
+  `node.online`; a repeated hello just moves `last_seen`. It then sweeps expired tasks (audited
+  `task.expired`) and, in the same transaction, starts the node's still-valid queued tasks
+  (audited `task.dequeued`), returning them oldest first in `Reconnect.deliver`. A concurrent
+  `dispatch` therefore either queued before the drain (and is drained) or sees the node online (and
+  is delivered): a task is never stranded `queued` on an online node and never delivered twice.
+  Revoked or unknown nodes, and a child with an ancestor that is not online, are an `Err` and
+  nothing changes.
 - `node_offline(id, reason, now)`: on the Offline event / EOF. Marks the node and its online
   descendants offline (audited `node.offline` with the reason); a revoked node stays revoked.
   `reset_all_offline(now)` does the same for every online node at core start.
 - `dispatch(DispatchRequest, now)` returns `Dispatch::Deliver(task)` (online; a `running` task row
   is stored), `Queued(task)` (offline and `queue_ttl_secs = Some(ttl > 0)`), or
   `Rejected { code, message }`: `ErrorCode::Offline` (offline, not queued; nothing stored, audited
-  `task.rejected`), `Invalid` (ttl <= 0), `NotFound` (unknown, revoked or control target, via
-  `Store::exec_target`).
+  `task.rejected`), `Invalid` (a supplied ttl <= 0, checked before the online/offline branch, so
+  also for an online node; nothing stored), `NotFound` (unknown, revoked or control target, via
+  `Store::exec_target`; any other storage error is `Err`).
 - `sweep(now)` expires every queued task with `created_at + ttl <= now` (all nodes) through
   `Store::take_expired` (an `expire_queued` that returns the rows), audits each, returns them.
-- Child nodes (e.g. `win-desktop/wsl`) are ordinary rows with `parent_id`; a parent going offline takes
-  its descendants offline, a parent coming online does not bring children online.
+
+### Child nodes
+
+A child (e.g. `win-desktop/wsl`) is an ordinary row with `parent_id`; it is reachable only through its
+ancestors. Rule: a child can be `online`, and can be a dispatch target, **only while all its
+ancestors are online**. A parent going offline takes its descendants offline; a parent coming online
+does not bring children online; a child `hello` while an ancestor is offline is refused with an
+error and changes nothing (no status, `last_seen` or audit). `dispatch` also treats a child whose
+ancestor is not online as offline (reject, or queue if opted in).
+
+### Recovery of undelivered tasks
+
+`dispatch`/`node_online` mark a task `running` before the caller sends it. If the send fails the
+caller calls `requeue_undelivered(node, task_ids, now)` (after `node_offline` if the link is gone).
+Per task, following §6.3/D11: an opted-in task (`ttl` set) whose TTL has not elapsed and whose node
+is not online goes back to `queued` (audited `task.requeued`, delivered on the next hello);
+anything else is marked `failed` (audited `task.undelivered`), because an interactive command must
+never run hours later and requeueing on an online node would strand it. Tasks no longer `running`
+are skipped; an unknown task or one of another node is an `Err` and nothing changes.
+
+**Limitation:** the protocol (§6.2) has no delivery acknowledgement, so core cannot tell a task that
+was sent but never read from one the client is already executing. `node_offline` therefore does
+**not** requeue running tasks (the client keeps running them and replays output after reconnect,
+§6.3); only the caller, which knows a send failed, can recover them. Tasks `running` for a client that
+never answers stay `running` until T6 adds result handling.
 - Not here: deliver-now tasks are not audited (exec/fs auditing belongs to T6), and no link to
   `nova-link` yet; the caller maps session events to these calls.
