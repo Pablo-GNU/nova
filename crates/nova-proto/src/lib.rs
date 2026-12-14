@@ -5,9 +5,22 @@
 //! one JSON object per WebSocket text frame ([`encode_frame`]/[`decode_frame`]) or
 //! per line on a Unix socket / stdio ([`encode_line`]/[`decode_line`]).
 //! Binary data (exec chunks, file data) is base64 text carried as `String`.
+//!
+//! Wire compatibility is tolerant plus a minor version (design D16,
+//! nova-control §5.1): unknown fields are ignored, an unknown `type` decodes to
+//! [`Message::Unknown`], unknown enum values map to `Unknown` variants, and only
+//! a different major `v` is rejected. Safety limits are validated explicitly
+//! ([`ExecRequest::resolve_limits`]). WebSocket binary messages carry
+//! [`Frame`]s (audio, blobs) via [`encode_binary_frame`]/[`decode_binary_frame`].
 
+mod caps;
+mod frame;
+mod limits;
 mod message;
 
+pub use caps::*;
+pub use frame::*;
+pub use limits::*;
 pub use message::*;
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +28,10 @@ use serde_json::Value;
 
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
+
+/// Highest minor version this crate speaks (wire 1.0; control kinds arrive as 1.1).
+/// `hello_ack.accepted_minor = min(both sides)`.
+pub const PROTOCOL_MINOR: u64 = 0;
 
 /// Consecutive missed heartbeats after which a node is marked offline (design §6.2/§6.3).
 /// The heartbeat interval is not fixed by the design: core announces it in
@@ -27,7 +44,7 @@ pub enum ProtoError {
     /// `v` is present but not the supported version.
     #[error("unsupported protocol version {0}")]
     UnsupportedVersion(u64),
-    /// Not valid JSON, not an envelope, unknown `type`, or bad payload.
+    /// Not valid JSON, not an envelope, or a bad payload of a known `type`.
     #[error("malformed envelope: {0}")]
     Malformed(#[from] serde_json::Error),
     /// Line framing violated (embedded newline).
@@ -37,8 +54,7 @@ pub enum ProtoError {
 
 /// The wire envelope. `type` and `payload` come from [`Message`].
 ///
-/// Unknown fields are rejected by [`decode_frame`]/[`decode_line`] (checked
-/// explicitly, since serde's `deny_unknown_fields` does not work with `flatten`).
+/// Unknown fields are ignored by [`decode_frame`]/[`decode_line`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
     /// Protocol version.
@@ -50,6 +66,10 @@ pub struct Envelope {
     /// Id of the request this message answers or streams for.
     #[serde(rename = "ref", default)]
     pub r#ref: Option<String>,
+    /// Payload fields the receiver must understand, else it answers
+    /// `error: unsupported` and does nothing (see [`Envelope::unsupported_crit`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crit: Option<Vec<String>>,
     /// `type` + `payload`.
     #[serde(flatten)]
     pub message: Message,
@@ -68,8 +88,22 @@ impl Envelope {
             id: id.into(),
             node: node.into(),
             r#ref,
+            crit: None,
             message,
         }
+    }
+
+    /// The `crit` names this receiver does not understand, in order. Non-empty
+    /// means the receiver must answer `error: unsupported` and not act on the
+    /// message. For an unknown `type` every `crit` name is unsupported.
+    pub fn unsupported_crit(&self) -> Vec<String> {
+        let known = self.message.understood_fields();
+        self.crit
+            .iter()
+            .flatten()
+            .filter(|n| !known.contains(&n.as_str()))
+            .cloned()
+            .collect()
     }
 }
 
@@ -78,8 +112,6 @@ pub fn encode_frame(env: &Envelope) -> Result<String, ProtoError> {
     // serde_json compact output escapes control characters, so no raw newlines.
     Ok(serde_json::to_string(env)?)
 }
-
-const ENVELOPE_KEYS: [&str; 6] = ["v", "id", "node", "type", "ref", "payload"];
 
 fn custom(msg: impl std::fmt::Display) -> ProtoError {
     ProtoError::Malformed(<serde_json::Error as serde::de::Error>::custom(msg))
@@ -96,9 +128,6 @@ pub fn decode_frame(s: &str) -> Result<Envelope, ProtoError> {
         if v != PROTOCOL_VERSION {
             return Err(ProtoError::UnsupportedVersion(v));
         }
-    }
-    if let Some(k) = obj.keys().find(|k| !ENVELOPE_KEYS.contains(&k.as_str())) {
-        return Err(custom(format!("unknown field `{k}`")));
     }
     Ok(serde_json::from_value(value)?)
 }

@@ -1,75 +1,170 @@
 //! Phase-1 message kinds (design §6.2).
 
+use crate::caps::Capabilities;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// A message kind with its payload, tagged by `type` / `payload` on the wire.
+/// A message whose `type` this crate does not know (a newer minor, or a kind
+/// such as `control.*` that phase 1 does not define). Never fatal (design
+/// nova-control §5.1): the raw type string and payload are kept.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "payload")]
-pub enum Message {
-    #[serde(rename = "hello")]
-    Hello(Hello),
-    #[serde(rename = "hello_ack")]
-    HelloAck(HelloAck),
-    #[serde(rename = "heartbeat")]
-    Heartbeat(Heartbeat),
-    #[serde(rename = "inventory.report")]
-    InventoryReport(InventoryReport),
-    #[serde(rename = "exec.request")]
-    ExecRequest(ExecRequest),
-    #[serde(rename = "exec.stream")]
-    ExecStream(ExecStream),
-    #[serde(rename = "exec.stdin")]
-    ExecStdin(ExecStdin),
-    #[serde(rename = "exec.cancel")]
-    ExecCancel(ExecCancel),
-    #[serde(rename = "exec.result")]
-    ExecResult(ExecResult),
-    #[serde(rename = "fs.list")]
-    FsList(FsList),
-    #[serde(rename = "fs.read")]
-    FsRead(FsRead),
-    #[serde(rename = "fs.write")]
-    FsWrite(FsWrite),
-    #[serde(rename = "fs.mkdir")]
-    FsMkdir(FsMkdir),
-    #[serde(rename = "fs.result")]
-    FsResult(FsResult),
-    #[serde(rename = "error")]
-    Error(ErrorPayload),
+pub struct UnknownMessage {
+    /// The raw `type` string as received.
+    pub type_name: String,
+    /// The raw payload (`null` when the envelope carried none).
+    pub payload: Value,
+}
+
+/// One list of kinds drives the enum, (de)serialization and the per-kind list
+/// of payload fields this crate understands (used by `crit`).
+macro_rules! messages {
+    ($($variant:ident($ty:ty) = $name:literal [$($field:literal),* $(,)?]),* $(,)?) => {
+        /// A message kind with its payload, tagged by `type` / `payload` on the wire.
+        // `Hello` carries optional capabilities; boxing would make every consumer deref for a rare case.
+        #[allow(clippy::large_enum_variant)]
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum Message {
+            $($variant($ty),)*
+            /// Any `type` not listed above.
+            Unknown(UnknownMessage),
+        }
+
+        impl Message {
+            /// The wire `type` string.
+            pub fn type_name(&self) -> &str {
+                match self {
+                    $(Message::$variant(_) => $name,)*
+                    Message::Unknown(u) => &u.type_name,
+                }
+            }
+
+            /// Payload fields this crate understands for this kind. Empty for
+            /// [`Message::Unknown`]: nothing in an unknown kind is understood.
+            pub fn understood_fields(&self) -> &'static [&'static str] {
+                match self {
+                    $(Message::$variant(_) => &[$($field),*],)*
+                    Message::Unknown(_) => &[],
+                }
+            }
+        }
+
+        impl Serialize for Message {
+            fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeStruct;
+                let mut st = ser.serialize_struct("Message", 2)?;
+                st.serialize_field("type", self.type_name())?;
+                match self {
+                    $(Message::$variant(p) => st.serialize_field("payload", p)?,)*
+                    Message::Unknown(u) => st.serialize_field("payload", &u.payload)?,
+                }
+                st.end()
+            }
+        }
+
+        impl<'de> Deserialize<'de> for Message {
+            fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+                #[derive(Deserialize)]
+                struct Raw {
+                    #[serde(rename = "type")]
+                    type_name: String,
+                    #[serde(default)]
+                    payload: Value,
+                }
+                let Raw { type_name, payload } = Raw::deserialize(de)?;
+                match type_name.as_str() {
+                    $($name => serde_json::from_value::<$ty>(payload)
+                        .map(Message::$variant)
+                        .map_err(serde::de::Error::custom),)*
+                    _ => Ok(Message::Unknown(UnknownMessage { type_name, payload })),
+                }
+            }
+        }
+    };
+}
+
+messages! {
+    Hello(Hello) = "hello" ["node_id", "client_version", "protocol_version", "protocol_minor", "os", "child_nodes", "app", "capabilities"],
+    HelloAck(HelloAck) = "hello_ack" ["accepted_version", "accepted_minor", "heartbeat_interval_secs", "server_time_ms", "features", "limits"],
+    Heartbeat(Heartbeat) = "heartbeat" ["timestamp_ms"],
+    InventoryReport(InventoryReport) = "inventory.report" ["hostname", "os", "os_version", "arch", "user", "cpu_cores", "ram_total_bytes", "disk_total_bytes", "ips", "tools"],
+    ExecRequest(ExecRequest) = "exec.request" ["command", "cwd", "env", "stdin", "timeout_secs", "max_output_bytes"],
+    ExecStream(ExecStream) = "exec.stream" ["stream", "chunk", "seq"],
+    ExecStdin(ExecStdin) = "exec.stdin" ["chunk"],
+    ExecCancel(ExecCancel) = "exec.cancel" [],
+    ExecResult(ExecResult) = "exec.result" ["exit_code", "signal", "duration_ms", "truncated"],
+    FsList(FsList) = "fs.list" ["path"],
+    FsRead(FsRead) = "fs.read" ["path", "offset", "length"],
+    FsWrite(FsWrite) = "fs.write" ["path", "data", "seq", "unix_mode", "write_mode"],
+    FsMkdir(FsMkdir) = "fs.mkdir" ["path", "parents", "unix_mode"],
+    FsResult(FsResult) = "fs.result" ["entries", "data", "seq", "last"],
+    Error(ErrorPayload) = "error" ["code", "message", "ref"],
 }
 
 /// client → core.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Hello {
     pub node_id: String,
     pub client_version: String,
     pub protocol_version: u64,
     pub os: String,
     pub child_nodes: Vec<String>,
+    /// Sender's highest minor version; absent (phase-1 peers) means 0.
+    #[serde(default)]
+    pub protocol_minor: u64,
+    /// Which program connects (`client` or `control`). Informational only: the
+    /// role comes from the certificate, never from `hello`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// I/O capabilities (used by `nova-control`). They never grant authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
 }
 
 /// core → client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HelloAck {
     pub accepted_version: u64,
     pub heartbeat_interval_secs: u64,
     /// Server time, milliseconds since the Unix epoch.
     pub server_time_ms: u64,
+    /// `min(hello.protocol_minor, core's minor)`; absent means 0.
+    #[serde(default)]
+    pub accepted_minor: u64,
+    /// Core features the peer may use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    /// Limits enforced by core for this peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<AckLimits>,
+}
+
+/// `hello_ack.limits`: declared by core and enforced by core independently of
+/// what the surface sends. Every field is optional.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AckLimits {
+    /// Maximum uplink utterance, seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_listen_secs: Option<u64>,
+    /// Follow-up listening window, seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_secs: Option<u64>,
+    /// Confirmation timeout, seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_timeout_secs: Option<u64>,
+    /// Rate limit, messages per minute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_per_min: Option<u64>,
 }
 
 /// Both directions; [`crate::OFFLINE_MISSED_HEARTBEATS`] missed in a row mark the node offline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Heartbeat {
     /// Milliseconds since the Unix epoch.
     pub timestamp_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Tool {
     pub name: String,
     pub version: Option<String>,
@@ -77,7 +172,6 @@ pub struct Tool {
 
 /// client → core; sent on connect and on change.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct InventoryReport {
     pub hostname: String,
     pub os: String,
@@ -93,15 +187,22 @@ pub struct InventoryReport {
 
 /// Program with args, or a shell string.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExecCommand {
-    Argv { program: String, args: Vec<String> },
-    Shell { line: String },
+    Argv {
+        program: String,
+        args: Vec<String>,
+    },
+    Shell {
+        line: String,
+    },
+    /// A command kind from a newer minor; must be refused (`unsupported`).
+    #[serde(other)]
+    Unknown,
 }
 
 /// core → client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExecRequest {
     pub command: ExecCommand,
     pub cwd: Option<String>,
@@ -117,11 +218,13 @@ pub struct ExecRequest {
 pub enum StreamKind {
     Stdout,
     Stderr,
+    /// A value from a newer minor; handle conservatively.
+    #[serde(other)]
+    Unknown,
 }
 
 /// client → core.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExecStream {
     pub stream: StreamKind,
     /// Base64.
@@ -131,7 +234,6 @@ pub struct ExecStream {
 
 /// core → client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExecStdin {
     /// Base64.
     pub chunk: String,
@@ -139,12 +241,10 @@ pub struct ExecStdin {
 
 /// core → client; `ref` of the envelope names the running command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExecCancel {}
 
 /// client → core.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExecResult {
     pub exit_code: Option<i32>,
     pub signal: Option<String>,
@@ -153,13 +253,11 @@ pub struct ExecResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FsList {
     pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FsRead {
     pub path: String,
     pub offset: u64,
@@ -172,10 +270,12 @@ pub enum WriteMode {
     Create,
     Overwrite,
     Append,
+    /// A value from a newer minor; handle conservatively.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FsWrite {
     pub path: String,
     /// Base64 chunk.
@@ -189,7 +289,6 @@ pub struct FsWrite {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FsMkdir {
     pub path: String,
     pub parents: bool,
@@ -205,10 +304,12 @@ pub enum FsEntryKind {
     Dir,
     Symlink,
     Other,
+    /// A value from a newer minor; handle conservatively.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FsEntry {
     pub name: String,
     pub kind: FsEntryKind,
@@ -222,7 +323,6 @@ pub struct FsEntry {
 
 /// client → core; result of an fs op or one chunk of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FsResult {
     /// Present for `fs.list`.
     pub entries: Option<Vec<FsEntry>>,
@@ -243,6 +343,14 @@ pub enum ErrorCode {
     Invalid,
     AlreadyBound,
     Internal,
+    Unsupported,
+    Busy,
+    RateLimited,
+    Limit,
+    Unauthorized,
+    /// A code from a newer minor; handle conservatively.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Both directions.
@@ -254,7 +362,6 @@ pub enum ErrorCode {
 /// set. They may differ only in that the payload `ref` is `None`, or when an
 /// error is not an answer to one request (both `None`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ErrorPayload {
     pub code: ErrorCode,
     pub message: String,

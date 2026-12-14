@@ -14,11 +14,87 @@ fn all_messages() -> Vec<Message> {
             protocol_version: 1,
             os: "windows".into(),
             child_nodes: vec!["win-desktop/wsl".into()],
+            protocol_minor: 0,
+            app: None,
+            capabilities: None,
+        }),
+        Message::Hello(Hello {
+            node_id: "win-desktop-control".into(),
+            client_version: "0.1.0".into(),
+            protocol_version: 1,
+            os: "windows".into(),
+            child_nodes: vec![],
+            protocol_minor: 1,
+            app: Some("control".into()),
+            capabilities: Some(Capabilities {
+                audio_in: Some(AudioIn {
+                    codecs: vec!["opus".into(), "pcm16".into()],
+                    sample_rates: vec![16000],
+                    channels: 1,
+                    frame_ms: vec![20],
+                }),
+                audio_out: Some(AudioOut {
+                    codecs: vec!["opus".into()],
+                    sample_rates: vec![24000, 16000],
+                    channels: 1,
+                }),
+                text_in: true,
+                text_out: true,
+                screen: Some(Screen {
+                    width: 480,
+                    height: 320,
+                    color: "rgba8".into(),
+                    fps_max: 30,
+                }),
+                leds: None,
+                button: false,
+                wake_word: Some(WakeWord {
+                    local: true,
+                    phrases: vec!["hola nova".into()],
+                    model: Some("nova-es-en-v1".into()),
+                }),
+                follow_up: true,
+                avatar: Some(AvatarCaps {
+                    formats: vec!["nvav1-rgba8".into()],
+                    storage_bytes: 33554432,
+                    installed: vec![InstalledAvatar {
+                        id: "nova.default".into(),
+                        version: "1".into(),
+                        variant: "m".into(),
+                        sha256: "ab".into(),
+                    }],
+                }),
+                limits: Some(CapabilityLimits {
+                    max_envelope_bytes: Some(1048576),
+                    max_frame_bytes: Some(4096),
+                }),
+                language: Some("es-ES".into()),
+            }),
         }),
         Message::HelloAck(HelloAck {
             accepted_version: 1,
             heartbeat_interval_secs: 15,
             server_time_ms: 1,
+            accepted_minor: 0,
+            features: vec![],
+            limits: None,
+        }),
+        Message::HelloAck(HelloAck {
+            accepted_version: 1,
+            heartbeat_interval_secs: 15,
+            server_time_ms: 1,
+            accepted_minor: 1,
+            features: vec!["binary_frames".into()],
+            limits: Some(AckLimits {
+                max_listen_secs: Some(30),
+                follow_up_secs: Some(8),
+                confirm_timeout_secs: Some(60),
+                rate_limit_per_min: Some(120),
+            }),
+        }),
+        Message::Unknown(UnknownMessage {
+            type_name: "control.wake".into(),
+            payload: json!({"phrase": "hola nova"}),
         }),
         Message::Heartbeat(Heartbeat { timestamp_ms: 5 }),
         Message::InventoryReport(InventoryReport {
@@ -141,7 +217,10 @@ fn exact_field_names_and_type_strings() {
         .collect();
     let mut want = vec![
         "hello",
+        "hello",
         "hello_ack",
+        "hello_ack",
+        "control.wake",
         "heartbeat",
         "inventory.report",
         "exec.request",
@@ -173,6 +252,11 @@ fn error_codes_wire_names() {
         (ErrorCode::Invalid, "invalid"),
         (ErrorCode::AlreadyBound, "already_bound"),
         (ErrorCode::Internal, "internal"),
+        (ErrorCode::Unsupported, "unsupported"),
+        (ErrorCode::Busy, "busy"),
+        (ErrorCode::RateLimited, "rate_limited"),
+        (ErrorCode::Limit, "limit"),
+        (ErrorCode::Unauthorized, "unauthorized"),
     ] {
         assert_eq!(serde_json::to_value(c).unwrap(), json!(s));
     }
@@ -209,7 +293,8 @@ fn rejects_malformed() {
         "not json",
         "[]",
         r#"{"id":"A"}"#,
-        r#"{"v":1,"id":"A","node":"n","type":"nope","ref":null,"payload":{}}"#,
+        r#"{"v":1,"id":"A","node":"n","ref":null,"payload":{}}"#, // no type
+        r#"{"v":1,"id":"A","node":"n","type":7,"ref":null,"payload":{}}"#,
         r#"{"v":1,"id":"A","node":"n","type":"heartbeat","ref":null,"payload":{}}"#, // missing required field
         r#"{"v":1,"id":"A","node":"n","type":"heartbeat","ref":null}"#,
         r#"{"v":"1","id":"A","node":"n","type":"heartbeat","ref":null,"payload":{"timestamp_ms":1}}"#,
@@ -252,32 +337,220 @@ fn line_rejects_embedded_newline() {
 }
 
 #[test]
-fn rejects_unknown_payload_field_even_when_required_present() {
-    for s in [
-        r#"{"v":1,"id":"A","node":"n","type":"heartbeat","ref":null,"payload":{"timestamp_ms":1,"x":1}}"#,
-        // misspelled optional safety limits
-        r#"{"v":1,"id":"A","node":"n","type":"exec.request","ref":null,"payload":{"command":{"kind":"shell","line":"x"},"cwd":null,"env":{},"stdin":false,"timeout_secs":null,"max_output_bytes":null,"timeout_sec":5}}"#,
-        r#"{"v":1,"id":"A","node":"n","type":"exec.request","ref":null,"payload":{"command":{"kind":"shell","line":"x"},"cwd":null,"env":{},"stdin":false,"timeout_secs":null,"max_output":5}}"#,
-        // nested internally-tagged command
-        r#"{"v":1,"id":"A","node":"n","type":"exec.request","ref":null,"payload":{"command":{"kind":"shell","line":"x","extra":1},"cwd":null,"env":{},"stdin":false,"timeout_secs":null,"max_output_bytes":null}}"#,
-        r#"{"v":1,"id":"A","node":"n","type":"exec.cancel","ref":"B","payload":{"x":1}}"#,
-        r#"{"v":1,"id":"A","node":"n","type":"fs.mkdir","ref":null,"payload":{"path":"/a","parents":true,"unix_mode":null,"mode":null,"extra":1}}"#,
-    ] {
-        assert!(
-            matches!(decode_frame(s), Err(ProtoError::Malformed(_))),
-            "{s}"
-        );
+fn unknown_payload_fields_are_ignored_on_every_kind() {
+    for m in all_messages() {
+        if matches!(m, Message::Unknown(_)) {
+            continue;
+        }
+        let e = env(m);
+        let mut v: Value = serde_json::from_str(&encode_frame(&e).unwrap()).unwrap();
+        v["payload"]["zz_future"] = json!({"a": [1, 2]});
+        let got = decode_frame(&v.to_string()).unwrap();
+        assert_eq!(got, e);
     }
 }
 
 #[test]
-fn rejects_unknown_top_level_field() {
+fn unknown_fields_ignored_in_nested_and_envelope() {
+    let s = r#"{"v":1,"id":"A","node":"n","type":"exec.request","ref":null,"future":1,"payload":{"command":{"kind":"shell","line":"x","extra":1},"cwd":null,"env":{},"stdin":false,"timeout_secs":null,"max_output_bytes":null,"timeout_sec":5}}"#;
+    let e = decode_frame(s).unwrap();
+    let Message::ExecRequest(r) = e.message else {
+        panic!("not exec.request")
+    };
+    assert_eq!(r.command, ExecCommand::Shell { line: "x".into() });
+    // the misspelled limit is ignored: absent, not 5
+    assert_eq!(r.timeout_secs, None);
     let s = r#"{"v":1,"id":"A","node":"n","type":"heartbeat","ref":null,"payload":{"timestamp_ms":1},"extra":true}"#;
-    assert!(matches!(decode_frame(s), Err(ProtoError::Malformed(_))));
+    assert!(decode_frame(s).is_ok());
+    assert!(decode_line(&format!("{s}\n")).is_ok());
+}
+
+#[test]
+fn unknown_type_decodes_to_unknown_keeping_raw_type() {
+    let s = r#"{"v":1,"id":"A","node":"n","type":"future.kind","ref":null,"payload":{"a":1}}"#;
+    let e = decode_frame(s).unwrap();
+    assert_eq!(
+        e.message,
+        Message::Unknown(UnknownMessage {
+            type_name: "future.kind".into(),
+            payload: json!({"a": 1}),
+        })
+    );
+    // control kinds are not defined in phase 1: they are Unknown too
+    let s = r#"{"v":1,"id":"A","node":"c","type":"control.wake","ref":null,"payload":{}}"#;
     assert!(matches!(
-        decode_line(&format!("{s}\n")),
-        Err(ProtoError::Malformed(_))
+        decode_frame(s).unwrap().message,
+        Message::Unknown(_)
     ));
+    // re-encoding preserves the type string
+    let again: Value = serde_json::from_str(&encode_frame(&e).unwrap()).unwrap();
+    assert_eq!(again["type"], "future.kind");
+    assert_eq!(again["payload"], json!({"a": 1}));
+    // a missing payload on an unknown type is tolerated
+    let s = r#"{"v":1,"id":"A","node":"n","type":"future.kind","ref":"B"}"#;
+    let e = decode_frame(s).unwrap();
+    assert_eq!(e.r#ref.as_deref(), Some("B"));
+    assert!(matches!(e.message, Message::Unknown(_)));
+}
+
+#[test]
+fn unknown_enum_values_map_to_unknown() {
+    assert_eq!(
+        serde_json::from_value::<ErrorCode>(json!("brand_new")).unwrap(),
+        ErrorCode::Unknown
+    );
+    assert_eq!(
+        serde_json::from_value::<StreamKind>(json!("stdlog")).unwrap(),
+        StreamKind::Unknown
+    );
+    assert_eq!(
+        serde_json::from_value::<WriteMode>(json!("truncate")).unwrap(),
+        WriteMode::Unknown
+    );
+    assert_eq!(
+        serde_json::from_value::<FsEntryKind>(json!("socket")).unwrap(),
+        FsEntryKind::Unknown
+    );
+    assert_eq!(
+        serde_json::from_value::<ExecCommand>(json!({"kind": "wasm", "module": "x"})).unwrap(),
+        ExecCommand::Unknown
+    );
+    // known values still decode to themselves
+    assert_eq!(
+        serde_json::from_value::<ErrorCode>(json!("denied")).unwrap(),
+        ErrorCode::Denied
+    );
+    // inside a full message
+    let s = r#"{"v":1,"id":"A","node":"n","type":"error","ref":null,"payload":{"code":"teapot","message":"m","ref":null}}"#;
+    let Message::Error(p) = decode_frame(s).unwrap().message else {
+        panic!()
+    };
+    assert_eq!(p.code, ErrorCode::Unknown);
+}
+
+#[test]
+fn higher_minor_is_tolerated() {
+    assert_eq!(PROTOCOL_MINOR, 0);
+    let s = r#"{"v":1,"id":"A","node":"c","type":"hello","ref":null,"payload":{"node_id":"c","client_version":"9","protocol_version":1,"protocol_minor":7,"os":"linux","child_nodes":[],"app":"control","new_thing":true}}"#;
+    let Message::Hello(h) = decode_frame(s).unwrap().message else {
+        panic!()
+    };
+    assert_eq!(h.protocol_minor, 7);
+    assert_eq!(h.app.as_deref(), Some("control"));
+    assert!(h.capabilities.is_none());
+    let s = r#"{"v":1,"id":"A","node":"c","type":"hello_ack","ref":"B","payload":{"accepted_version":1,"accepted_minor":3,"heartbeat_interval_secs":15,"server_time_ms":1,"features":["x"],"limits":{"max_listen_secs":30,"new_limit":1}}}"#;
+    let Message::HelloAck(a) = decode_frame(s).unwrap().message else {
+        panic!()
+    };
+    assert_eq!(a.accepted_minor, 3);
+    assert_eq!(a.features, ["x"]);
+    assert_eq!(a.limits.unwrap().max_listen_secs, Some(30));
+    // a different major is still rejected
+    let s =
+        r#"{"v":2,"id":"A","node":"c","type":"heartbeat","ref":null,"payload":{"timestamp_ms":1}}"#;
+    assert!(matches!(
+        decode_frame(s),
+        Err(ProtoError::UnsupportedVersion(2))
+    ));
+}
+
+#[test]
+fn phase1_hello_without_new_fields_is_valid_and_serializes_compactly() {
+    let s = r#"{"v":1,"id":"A","node":"p","type":"hello","ref":null,"payload":{"node_id":"p","client_version":"0.1.0","protocol_version":1,"os":"linux","child_nodes":[]}}"#;
+    let Message::Hello(h) = decode_frame(s).unwrap().message else {
+        panic!()
+    };
+    assert_eq!(h.protocol_minor, 0);
+    assert_eq!(h.app, None);
+    assert_eq!(h.capabilities, None);
+    let v = serde_json::to_value(&h).unwrap();
+    assert!(v.get("app").is_none());
+    assert!(v.get("capabilities").is_none());
+    assert_eq!(v["protocol_minor"], 0);
+    let s = r#"{"v":1,"id":"A","node":"p","type":"hello_ack","ref":"B","payload":{"accepted_version":1,"heartbeat_interval_secs":15,"server_time_ms":1}}"#;
+    let Message::HelloAck(a) = decode_frame(s).unwrap().message else {
+        panic!()
+    };
+    assert_eq!(a.accepted_minor, 0);
+    assert!(a.features.is_empty());
+    assert_eq!(a.limits, None);
+}
+
+#[test]
+fn capabilities_are_tolerant() {
+    let c: Capabilities = serde_json::from_value(json!({
+        "audio_out": {"codecs": ["pcm16", "future-codec"], "sample_rates": [16000], "channels": 1},
+        "leds": null, "screen": null, "future_cap": {"x": 1}
+    }))
+    .unwrap();
+    assert!(c.audio_in.is_none() && c.screen.is_none() && c.leds.is_none());
+    assert_eq!(c.audio_out.unwrap().codecs, ["pcm16", "future-codec"]);
+    assert!(!c.button);
+    let empty: Capabilities = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(empty, Capabilities::default());
+}
+
+#[test]
+fn role_wire_names() {
+    assert_eq!(serde_json::to_value(Role::Node).unwrap(), json!("node"));
+    assert_eq!(
+        serde_json::to_value(Role::Control).unwrap(),
+        json!("control")
+    );
+    assert_eq!(
+        serde_json::from_value::<Role>(json!("control")).unwrap(),
+        Role::Control
+    );
+    // role is authority: an unknown value is an error, never a fallback
+    assert!(serde_json::from_value::<Role>(json!("admin")).is_err());
+    assert_eq!(Role::Node.as_str(), "node");
+    assert_eq!(Role::Control.as_str(), "control");
+}
+
+#[test]
+fn crit_roundtrips_and_is_omitted_when_absent() {
+    let e = env(Message::Heartbeat(Heartbeat { timestamp_ms: 1 }));
+    let v: Value = serde_json::from_str(&encode_frame(&e).unwrap()).unwrap();
+    assert!(v.get("crit").is_none());
+    assert!(e.unsupported_crit().is_empty());
+
+    let s = r#"{"v":1,"id":"A","node":"n","type":"heartbeat","ref":null,"crit":["timestamp_ms"],"payload":{"timestamp_ms":1}}"#;
+    let e = decode_frame(s).unwrap();
+    assert_eq!(e.crit.as_deref(), Some(&["timestamp_ms".to_string()][..]));
+    assert!(e.unsupported_crit().is_empty(), "understood field");
+    assert_eq!(decode_frame(&encode_frame(&e).unwrap()).unwrap(), e);
+
+    let s = r#"{"v":1,"id":"A","node":"n","type":"exec.request","ref":null,"crit":["timeout_secs","sandbox"],"payload":{"command":{"kind":"shell","line":"x"},"cwd":null,"env":{},"stdin":false,"timeout_secs":null,"max_output_bytes":null,"sandbox":"strict"}}"#;
+    let e = decode_frame(s).unwrap();
+    assert_eq!(e.unsupported_crit(), ["sandbox"]);
+
+    // unknown type: every crit name is unsupported
+    let s =
+        r#"{"v":1,"id":"A","node":"n","type":"future.kind","ref":null,"crit":["a"],"payload":{}}"#;
+    assert_eq!(decode_frame(s).unwrap().unsupported_crit(), ["a"]);
+
+    // crit must be a list of strings
+    let s = r#"{"v":1,"id":"A","node":"n","type":"heartbeat","ref":null,"crit":"x","payload":{"timestamp_ms":1}}"#;
+    assert!(matches!(decode_frame(s), Err(ProtoError::Malformed(_))));
+}
+
+#[test]
+fn known_field_lists_cover_every_serialized_field() {
+    // drift guard: every field a message serializes must be a "understood" field for crit
+    for m in all_messages() {
+        if matches!(m, Message::Unknown(_)) {
+            continue;
+        }
+        let mut e = env(m);
+        let v: Value = serde_json::from_str(&encode_frame(&e).unwrap()).unwrap();
+        let names: Vec<String> = v["payload"].as_object().unwrap().keys().cloned().collect();
+        e.crit = Some(names);
+        assert!(
+            e.unsupported_crit().is_empty(),
+            "{}",
+            encode_frame(&e).unwrap()
+        );
+    }
 }
 
 #[test]
