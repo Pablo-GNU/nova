@@ -16,6 +16,15 @@ pub async fn serve(
     config: nova_link::Config,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
+    serve_with_capacity(credentials, config, shutdown, 64).await
+}
+
+async fn serve_with_capacity(
+    credentials: BoundCredentials,
+    config: nova_link::Config,
+    shutdown: impl Future<Output = ()>,
+    outbound_capacity: usize,
+) -> Result<(), String> {
     if credentials.core_addrs.is_empty() {
         return Err("no core address".into());
     }
@@ -46,8 +55,16 @@ pub async fn serve(
         app: Some("client".into()),
         capabilities: None,
     };
-    let (tx, mut rx) = mpsc::channel(64);
-    let handler = Handler::new(&credentials.node_id, tx);
+    let (tx, mut rx) = mpsc::channel(outbound_capacity);
+    let handler = Arc::new(Handler::new(&credentials.node_id, tx));
+    let (dispatch_tx, mut dispatch_rx) = mpsc::channel(64);
+    let dispatcher = handler.clone();
+    tokio::spawn(async move {
+        while let Some(envelope) = dispatch_rx.recv().await {
+            dispatcher.handle(envelope).await;
+        }
+    });
+    let mut permit = None;
     let mut pending = None;
     tokio::pin!(shutdown);
     let mut backoff = Duration::from_secs(1);
@@ -115,10 +132,13 @@ pub async fn serve(
                     if session.send_heartbeat(ts).await.is_err() { break; }
                 },
                 message = rx.recv() => { pending = message; },
-                event = session.next() => match event {
+                reserved = dispatch_tx.clone().reserve_owned(), if permit.is_none() => {
+                    permit = Some(reserved.map_err(|_| "dispatcher stopped")?);
+                },
+                event = session.next(), if permit.is_some() => match event {
                     Ok(Event::Message(envelope)) => {
                         if !matches!(envelope.message, Message::Heartbeat(_)) {
-                            handler.handle(envelope).await;
+                            permit.take().expect("dispatcher permit").send(envelope);
                         }
                     },
                     Ok(Event::Offline) | Err(_) => break,
@@ -126,5 +146,48 @@ pub async fn serve(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nova_link::{Acceptor, CertStatus, HelloPolicy};
+    use nova_pair::BoundCredentials;
+    use nova_pki::{Ca, PkiKey, Role};
+    use nova_proto::{Envelope, FsList};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn full_outbound_channel_does_not_deadlock_dispatch() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+            let ca = Ca::generate(now).unwrap();
+            let server_key = PkiKey::generate().unwrap();
+            let server = ca.issue_server(&["127.0.0.1".into()], &server_key, now).unwrap();
+            let tls = nova_pki::server_config(ca.cert_der(), vec![server.der.into()], &server_key).unwrap();
+            let acceptor = Acceptor::new(tls, ca.cert_der().to_vec(), nova_link::Config::new("core"), Arc::new(|_| CertStatus::Valid));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let key = Arc::new(PkiKey::generate().unwrap());
+            let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
+            let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 1));
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut session = acceptor.accept(socket).await.unwrap();
+            session.serve_hello(&HelloPolicy::default()).await.unwrap();
+            assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::InventoryReport(_))));
+            for i in 0..20 {
+                session.send(&Envelope::new(format!("list-{i}"), "core", None, Message::FsList(FsList { path: ".".into() }))).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            for i in 0..20 {
+                let Event::Message(e) = session.next().await.unwrap() else { panic!("expected response") };
+                assert_eq!(e.r#ref.as_deref(), Some(format!("list-{i}").as_str()));
+                assert!(matches!(e.message, Message::FsResult(_)), "{:?}", e.message);
+            }
+            stop.send(()).unwrap();
+            client.await.unwrap().unwrap();
+        }).await.unwrap();
     }
 }
