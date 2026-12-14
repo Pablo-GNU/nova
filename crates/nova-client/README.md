@@ -1,6 +1,6 @@
 # nova-client (partial)
 
-Exec stdin uses a bounded per-command queue; when full, `exec.stdin` returns `busy`. Accepted chunks are written in order, and an accepted `eof` closes stdin after its chunk.
+Exec stdin uses a bounded per-command queue; when full, `exec.stdin` returns `busy`. Acceptance into the queue does not mean the bytes have been written. Chunks are written in order, and an accepted `eof` closes stdin after its chunk. A pipe write failure asynchronously returns an `error` for the failed item and each remaining accepted item, with both envelope and payload `ref` set to that item's `exec.stdin` id; a broken pipe uses `internal` (the existing I/O error mapping). When the command finishes, including cancellation or timeout, an in-flight or queued item not yet written instead receives `not_found` with message `command finished`, correlated to its stdin id. Errors require the outbound receiver to keep draining.
 
 Node-side library for decoded nova-proto envelopes. Construct `Handler::new(node, sender)` with a bounded Tokio mpsc sender and drain its receiver concurrently into the session. `Handler::handle` accepts an envelope delivered by `nova-link::Session::next` (or decoded only with `decode_frame`/`decode_line`), runs `refusal()` first, and sends correlated responses over the channel. The `with_idle_timeout` and `with_limits` constructors likewise take a sender. No CLI or connection lifecycle is implemented yet.
 

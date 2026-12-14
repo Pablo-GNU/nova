@@ -23,7 +23,7 @@ const STREAM_GRACE: Duration = Duration::from_secs(2);
 const IDLE: Duration = Duration::from_secs(60);
 type Transfers = Arc<Mutex<HashMap<String, Transfer>>>;
 struct ExecHandle {
-    stdin: Option<mpsc::Sender<(Vec<u8>, bool)>>,
+    stdin: Option<mpsc::Sender<(String, Vec<u8>, bool)>>,
     cancel: mpsc::UnboundedSender<()>,
 }
 type Running = Arc<Mutex<HashMap<String, ExecHandle>>>;
@@ -100,7 +100,8 @@ impl Handler {
                         None => Err((ErrorCode::NotFound, "stdin closed".into())),
                         Some(sender) => match STANDARD.decode(&input.chunk) {
                             Err(e) => Err((ErrorCode::Invalid, e.to_string())),
-                            Ok(data) => match sender.try_send((data, input.eof)) {
+                            Ok(data) => match sender.try_send((reference.clone(), data, input.eof))
+                            {
                                 Ok(()) => {
                                     if input.eof {
                                         handle.stdin = None;
@@ -217,15 +218,47 @@ impl Handler {
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let (cancel, mut cancelled_rx) = mpsc::unbounded_channel();
-        let (stdin_tx, mut stdin_rx) = mpsc::channel::<(Vec<u8>, bool)>(8);
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<(String, Vec<u8>, bool)>(8);
+        let (stop_writer, mut writer_stop) = tokio::sync::watch::channel(false);
         let stdin = child.stdin.take();
         let stdin_tx = stdin.as_ref().map(|_| stdin_tx);
-        let writer = tokio::spawn(async move {
+        let writer_handler = self.clone();
+        tokio::spawn(async move {
             if let Some(mut stdin) = stdin {
-                while let Some((data, eof)) = stdin_rx.recv().await {
-                    if stdin.write_all(&data).await.is_err() || eof {
+                let mut failure = None;
+                loop {
+                    let item = tokio::select! {
+                        biased;
+                        _ = writer_stop.changed() => break,
+                        item = stdin_rx.recv() => item,
+                    };
+                    let Some((id, data, eof)) = item else { break };
+                    let result = tokio::select! {
+                        biased;
+                        _ = writer_stop.changed() => Err((ErrorCode::NotFound, "command finished".to_owned())),
+                        result = stdin.write_all(&data) => result.map_err(io_error),
+                    };
+                    if let Err((code, message)) = result {
+                        stdin_rx.close();
+                        let _ = writer_handler
+                            .outbound
+                            .send(writer_handler.error(&id, code, &message))
+                            .await;
+                        failure = Some((code, message));
                         break;
                     }
+                    if eof {
+                        break;
+                    }
+                }
+                stdin_rx.close();
+                let (code, message) =
+                    failure.unwrap_or((ErrorCode::NotFound, "command finished".to_owned()));
+                while let Some((id, _, _)) = stdin_rx.recv().await {
+                    let _ = writer_handler
+                        .outbound
+                        .send(writer_handler.error(&id, code, &message))
+                        .await;
                 }
             }
         });
@@ -285,6 +318,7 @@ impl Handler {
                     _ = cancelled_rx.recv() => { cancelled = true; break; },
                 }
             }
+            let _ = stop_writer.send(true);
             let mut aborted = false;
             if timed_out || cancelled {
                 if let Err(e) = kill_child(&mut child, child_id).await {
@@ -350,7 +384,6 @@ impl Handler {
             if let Ok(permit) = permit {
                 permit.send(handler.reply(&reference, message));
             }
-            writer.abort();
             handler
                 .running
                 .lock()

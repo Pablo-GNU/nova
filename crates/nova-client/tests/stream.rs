@@ -140,7 +140,16 @@ async fn blocked_stdin_does_not_block_cancel() {
                 Message::ExecCancel(ExecCancel {}),
             ))
             .await;
-        assert!(matches!(rx.recv().await.unwrap().message, Message::ExecResult(r) if r.cancelled));
+        loop {
+            match rx.recv().await.unwrap().message {
+                Message::ExecResult(r) => {
+                    assert!(r.cancelled);
+                    break;
+                }
+                Message::Error(e) => assert_eq!(e.code, ErrorCode::NotFound),
+                other => panic!("unexpected reply: {other:?}"),
+            }
+        }
     })
     .await
     .unwrap();
@@ -158,6 +167,70 @@ async fn full_stdin_queue_returns_busy() {
         handler.handle(Envelope::new("cancel", "node", Some("exec".into()), Message::ExecCancel(ExecCancel {}))).await;
     }).await.unwrap();
 }
+#[tokio::test]
+async fn closed_pipe_reports_each_accepted_input() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(64);
+        let handler = Handler::new("node", tx);
+        handler.handle(request("exec 0<&-; echo ready; sleep 5", true)).await;
+        assert!(matches!(rx.recv().await.unwrap().message, Message::ExecStream(_)));
+        for id in ["stdin-1", "stdin-2"] {
+            let mut item = input("exec", b"data", false);
+            item.id = id.into();
+            handler.handle(item).await;
+        }
+        for id in ["stdin-1", "stdin-2"] {
+            let reply = rx.recv().await.unwrap();
+            assert_eq!(reply.r#ref.as_deref(), Some(id));
+            assert!(matches!(reply.message, Message::Error(ref error) if error.code == ErrorCode::Internal && error.r#ref.as_deref() == Some(id)));
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_command_reports_queued_input() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(64);
+        let handler = Handler::new("node", tx);
+        handler.handle(request("sleep 30", true)).await;
+        for id in ["stdin-1", "stdin-2"] {
+            let mut item = input("exec", &[0; 65536], false);
+            item.id = id.into();
+            handler.handle(item).await;
+        }
+        handler
+            .handle(Envelope::new(
+                "cancel",
+                "node",
+                Some("exec".into()),
+                Message::ExecCancel(ExecCancel {}),
+            ))
+            .await;
+        let mut errors = Vec::new();
+        let mut cancelled = false;
+        while errors.len() < 2 || !cancelled {
+            let reply = rx.recv().await.unwrap();
+            match reply.message {
+                Message::Error(error) => {
+                    assert_eq!(error.code, ErrorCode::NotFound);
+                    assert_eq!(error.message, "command finished");
+                    assert_eq!(reply.r#ref, error.r#ref);
+                    errors.push(reply.r#ref.unwrap());
+                }
+                Message::ExecResult(result) => {
+                    assert!(result.cancelled);
+                    cancelled = true;
+                }
+                other => panic!("unexpected reply: {other:?}"),
+            }
+        }
+        errors.sort();
+        assert_eq!(errors, ["stdin-1", "stdin-2"]);
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn unknown_stdin_is_not_found() {
     tokio::time::timeout(Duration::from_secs(20), async {
