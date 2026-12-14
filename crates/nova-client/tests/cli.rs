@@ -37,16 +37,52 @@ fn empty_state_is_read_only() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
+#[tokio::test]
+async fn run_prints_manual_pairing_instructions() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .arg("--state-dir")
+            .arg(dir.path())
+            .args(["run", "--pair-listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let status = PairingClient::inspect(dir.path(), App::Client).unwrap();
+        let prefix = "pairing: on core run `nova node add ";
+        let (endpoint, suffix) = line
+            .strip_prefix(prefix)
+            .unwrap()
+            .split_once("` then `nova node approve <id> --fingerprint ")
+            .unwrap();
+        let endpoint: std::net::SocketAddr = endpoint.parse().unwrap();
+        assert_eq!(endpoint.ip(), std::net::Ipv4Addr::LOCALHOST);
+        assert_ne!(endpoint.port(), 0);
+        assert_eq!(suffix, format!("{}`\n", status.fingerprint));
+        child.kill().await.unwrap();
+        child.wait().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
-fn run_unpaired_reports_pairing_required() {
+fn run_help_describes_pairing_listener() {
     let dir = tempfile::tempdir().unwrap();
-    let output = command(dir.path(), &["run"]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert_eq!(
-        output.stderr,
-        b"not paired: pairing mode is not yet available; on core use `nova node add <address>`, and check `nova-client status`\n"
-    );
+    let output = command(dir.path(), &["run", "--help"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("--pair-listen"));
+    assert!(output.stderr.is_empty());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 #[test]

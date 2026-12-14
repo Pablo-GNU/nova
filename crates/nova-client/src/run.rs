@@ -1,10 +1,11 @@
 //! Bound client connection lifecycle.
 use crate::Handler;
 use nova_link::{Backoff, Dialer, Event, LinkError};
-use nova_pair::BoundCredentials;
+use nova_pair::{Announcement, Announcer, BoundCredentials, PairingClient};
 use nova_proto::{Hello, Message, PROTOCOL_MINOR, PROTOCOL_VERSION};
 use std::{
     future::Future,
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -35,6 +36,57 @@ fn address_host(addr: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+/// Format the manual pairing instructions for an announcement.
+pub fn pairing_message(a: &Announcement) -> String {
+    let endpoint = match a.endpoint.parse::<SocketAddr>() {
+        Ok(addr) if addr.ip().is_unspecified() => format!("<client-lan-address>:{}", addr.port()),
+        _ => a.endpoint.clone(),
+    };
+    format!("pairing: on core run `nova node add {endpoint}` then `nova node approve <id> --fingerprint {}`", a.fingerprint)
+}
+
+/// Print manual instructions until a real discovery announcer is available.
+pub struct ManualAnnouncer;
+impl Announcer for ManualAnnouncer {
+    fn announce(&self, announcement: &Announcement) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{}", pairing_message(announcement))?;
+        out.flush()
+    }
+    fn withdraw(&self) {}
+}
+
+/// Pair if necessary, then serve with the verified credentials until shutdown.
+pub async fn run_unpaired_then_serve(
+    client: PairingClient,
+    bind: SocketAddr,
+    announcer: Arc<dyn Announcer>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), String> {
+    tokio::pin!(shutdown);
+    let mut credentials = client.bound_credentials().map_err(|e| e.to_string())?;
+    if credentials.is_none() {
+        let listener = client
+            .start(announcer, bind)
+            .await
+            .map_err(|e| e.to_string())?;
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => { listener.stop().await; return Ok(()); }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    credentials = client.bound_credentials().map_err(|e| e.to_string())?;
+                    if credentials.is_some() { break; }
+                }
+            }
+        }
+        listener.wait().await;
+    }
+    let credentials = credentials.ok_or("pairing listener closed without credentials")?;
+    let config = nova_link::Config::new(&credentials.node_id);
+    serve(credentials, config, shutdown).await
 }
 
 /// Serve a verified credential snapshot until shutdown or a final refusal.

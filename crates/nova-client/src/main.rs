@@ -30,8 +30,12 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
-    /// Run the bound client (WSL stdio mode not yet implemented)
-    Run,
+    /// Pair if needed, then run the client (WSL stdio mode not yet implemented)
+    Run {
+        /// Pairing listener address (use a reachable LAN address for manual pairing)
+        #[arg(long, default_value = "0.0.0.0:0")]
+        pair_listen: std::net::SocketAddr,
+    },
 }
 
 fn state_dir(path: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -69,7 +73,6 @@ fn inspect(dir: &Path) -> Result<Option<Status>, String> {
 
 enum ExitStatus {
     Success,
-    Unpaired,
 }
 
 fn execute(cli: Cli) -> Result<ExitStatus, String> {
@@ -139,26 +142,23 @@ fn execute(cli: Cli) -> Result<ExitStatus, String> {
             client.reset().map_err(|e| e.to_string())?;
             println!("reset; new fingerprint: {}", client.fingerprint());
         }
-        Command::Run => {
+        Command::Run { pair_listen } => {
             let info = ClientInfo {
-                name: String::new(),
-                os: String::new(),
-                user: String::new(),
+                name: std::env::var("HOSTNAME").unwrap_or_else(|_| "nova-client".into()),
+                os: std::env::consts::OS.into(),
+                user: std::env::var("USER").unwrap_or_default(),
             };
             let client = PairingClient::open(&dir, App::Client, info).map_err(|e| e.to_string())?;
-            let credentials = match client.bound_credentials().map_err(|e| e.to_string())? {
-                Some(credentials) => credentials,
-                None => {
-                    eprintln!("not paired: pairing mode is not yet available; on core use `nova node add <address>`, and check `nova-client status`");
-                    return Ok(ExitStatus::Unpaired);
-                }
-            };
-            let config = nova_link::Config::new(&credentials.node_id);
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
-            runtime.block_on(nova_client::run::serve(credentials, config, shutdown()))?;
+            runtime.block_on(nova_client::run::run_unpaired_then_serve(
+                client,
+                pair_listen,
+                std::sync::Arc::new(nova_client::run::ManualAnnouncer),
+                shutdown(),
+            ))?;
         }
     }
     Ok(ExitStatus::Success)
@@ -186,7 +186,6 @@ async fn shutdown() {
 fn main() {
     match execute(Cli::parse()) {
         Ok(ExitStatus::Success) => {}
-        Ok(ExitStatus::Unpaired) => std::process::exit(2),
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
