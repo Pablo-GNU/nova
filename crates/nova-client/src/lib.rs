@@ -22,7 +22,16 @@ const READ_CAP: u64 = 16 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(60);
 type Transfers = Arc<Mutex<HashMap<String, Transfer>>>;
 type StdinHandle = Arc<AsyncMutex<Option<tokio::process::ChildStdin>>>;
-type Running = Arc<Mutex<HashMap<String, StdinHandle>>>;
+struct ExecHandle {
+    stdin: StdinHandle,
+    cancel: mpsc::UnboundedSender<()>,
+}
+type Running = Arc<Mutex<HashMap<String, ExecHandle>>>;
+#[derive(Default)]
+struct OutputBudget {
+    used: u64,
+    truncated: bool,
+}
 struct Transfer {
     file: tempfile::NamedTempFile,
     path: String,
@@ -88,7 +97,7 @@ impl Handler {
                 .lock()
                 .expect("running mutex poisoned")
                 .get(target)
-                .cloned();
+                .map(|handle| handle.stdin.clone());
             let result = if let Some(stdin) = stdin {
                 let mut stdin = stdin.lock().await;
                 if let Some(writer) = stdin.as_mut() {
@@ -114,6 +123,22 @@ impl Handler {
                 let _ = self
                     .outbound
                     .send(self.error(&reference, code, &message))
+                    .await;
+            }
+            return;
+        }
+        if let Message::ExecCancel(_) = envelope.message {
+            let target = envelope.r#ref.as_deref().unwrap_or("");
+            let sent = self
+                .running
+                .lock()
+                .expect("running mutex poisoned")
+                .get(target)
+                .is_some_and(|handle| handle.cancel.send(()).is_ok());
+            if !sent {
+                let _ = self
+                    .outbound
+                    .send(self.error(&reference, ErrorCode::NotFound, "command not found"))
                     .await;
             }
             return;
@@ -146,7 +171,8 @@ impl Handler {
         reference: &str,
         req: nova_proto::ExecRequest,
     ) -> Result<(), (ErrorCode, String)> {
-        req.resolve_limits(&self.limits)
+        let limits = req
+            .resolve_limits(&self.limits)
             .map_err(|e| (e.code(), e.to_string()))?;
         let mut cmd = match req.command {
             ExecCommand::Argv { program, args } => {
@@ -180,6 +206,8 @@ impl Handler {
         })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut running = self.running.lock().expect("running mutex poisoned");
         if running.contains_key(reference) {
             return Err((ErrorCode::Invalid, "duplicate command id".into()));
@@ -188,25 +216,87 @@ impl Handler {
         let mut child = cmd.spawn().map_err(io_error)?;
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
+        let (cancel, mut cancelled_rx) = mpsc::unbounded_channel();
         running.insert(
             reference.to_owned(),
-            Arc::new(AsyncMutex::new(child.stdin.take())),
+            ExecHandle {
+                stdin: Arc::new(AsyncMutex::new(child.stdin.take())),
+                cancel,
+            },
         );
         drop(running);
         let handler = self.clone();
         let reference = reference.to_owned();
         tokio::spawn(async move {
-            let out = handler.stream(&reference, StreamKind::Stdout, stdout);
-            let err = handler.stream(&reference, StreamKind::Stderr, stderr);
-            let (status, out, err) = tokio::join!(child.wait(), out, err);
+            let budget = Arc::new(Mutex::new(OutputBudget::default()));
+            let out_handler = handler.clone();
+            let out_ref = reference.clone();
+            let out_budget = budget.clone();
+            let mut out = tokio::spawn(async move {
+                out_handler
+                    .stream(
+                        &out_ref,
+                        StreamKind::Stdout,
+                        stdout,
+                        out_budget,
+                        limits.max_output_bytes,
+                    )
+                    .await
+            });
+            let err_handler = handler.clone();
+            let err_ref = reference.clone();
+            let err_budget = budget.clone();
+            let mut err = tokio::spawn(async move {
+                err_handler
+                    .stream(
+                        &err_ref,
+                        StreamKind::Stderr,
+                        stderr,
+                        err_budget,
+                        limits.max_output_bytes,
+                    )
+                    .await
+            });
+            let mut timed_out = false;
+            let mut cancelled = false;
+            let deadline = tokio::time::sleep(Duration::from_secs(limits.timeout_secs));
+            tokio::pin!(deadline);
+            // Keep the leader unreaped until inherited pipes close, so its process
+            // group remains addressable while descendants are still running.
+            let streams = tokio::select! {
+                streams = async { tokio::join!(&mut out, &mut err) } => Some(streams),
+                _ = &mut deadline => { timed_out = true; None },
+                _ = cancelled_rx.recv() => { cancelled = true; None },
+            };
+            let status = if streams.is_none() {
+                kill_child(&mut child).await
+            } else {
+                tokio::select! {
+                    status = child.wait() => status,
+                    _ = &mut deadline => { timed_out = true; kill_child(&mut child).await },
+                    _ = cancelled_rx.recv() => { cancelled = true; kill_child(&mut child).await },
+                }
+            };
+            handler
+                .running
+                .lock()
+                .expect("running mutex poisoned")
+                .remove(&reference);
+            let (out, err) = match streams {
+                Some(streams) => streams,
+                None => tokio::join!(out, err),
+            };
+            let out = out.unwrap_or_else(|e| Err(io::Error::other(e)));
+            let err = err.unwrap_or_else(|e| Err(io::Error::other(e)));
+            let truncated = budget.lock().expect("output mutex poisoned").truncated;
             let message = match status {
                 Ok(status) if out.is_ok() && err.is_ok() => Message::ExecResult(ExecResult {
                     exit_code: status.code(),
-                    signal: None,
+                    signal: exit_signal(&status),
                     duration_ms: start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-                    truncated: false,
-                    timed_out: false,
-                    cancelled: false,
+                    truncated,
+                    timed_out,
+                    cancelled,
                 }),
                 Ok(_) => {
                     let e = out.err().or_else(|| err.err()).expect("read error");
@@ -227,8 +317,6 @@ impl Handler {
                 }
             };
             let permit = handler.outbound.reserve().await;
-            let mut running = handler.running.lock().expect("running mutex poisoned");
-            running.remove(&reference);
             if let Ok(permit) = permit {
                 permit.send(handler.reply(&reference, message));
             }
@@ -241,6 +329,8 @@ impl Handler {
         reference: &str,
         stream: StreamKind,
         mut reader: R,
+        budget: Arc<Mutex<OutputBudget>>,
+        cap: u64,
     ) -> io::Result<()> {
         let mut buffer = vec![0; CHUNK];
         let mut seq = 0;
@@ -249,9 +339,19 @@ impl Handler {
             if n == 0 {
                 return Ok(());
             }
+            let allowed = {
+                let mut budget = budget.lock().expect("output mutex poisoned");
+                let allowed = (cap - budget.used).min(n as u64) as usize;
+                budget.used += allowed as u64;
+                budget.truncated |= allowed < n;
+                allowed
+            };
+            if allowed == 0 {
+                continue;
+            }
             let message = Message::ExecStream(ExecStream {
                 stream,
-                chunk: STANDARD.encode(&buffer[..n]),
+                chunk: STANDARD.encode(&buffer[..allowed]),
                 seq,
             });
             if self
@@ -465,6 +565,37 @@ impl Handler {
         }
         Ok(())
     }
+}
+
+async fn kill_child(child: &mut tokio::process::Child) -> io::Result<std::process::ExitStatus> {
+    #[cfg(unix)]
+    {
+        let id = child
+            .id()
+            .ok_or_else(|| io::Error::other("child already reaped"))?;
+        let pid = rustix::process::Pid::from_raw(id as i32)
+            .ok_or_else(|| io::Error::other("invalid child pid"))?;
+        rustix::process::kill_process_group(pid, rustix::process::Signal::KILL)
+            .map_err(io::Error::from)?;
+    }
+    #[cfg(not(unix))]
+    child.start_kill()?;
+    child.wait().await
+}
+#[cfg(unix)]
+fn exit_signal(status: &std::process::ExitStatus) -> Option<String> {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal().map(|signal| {
+        if signal == 9 {
+            "SIGKILL".into()
+        } else {
+            format!("SIG{signal}")
+        }
+    })
+}
+#[cfg(not(unix))]
+fn exit_signal(_: &std::process::ExitStatus) -> Option<String> {
+    None
 }
 
 fn publish(mut t: Transfer) -> Result<(), (ErrorCode, String)> {

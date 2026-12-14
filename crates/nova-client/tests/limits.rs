@@ -1,0 +1,136 @@
+#![cfg(unix)]
+use base64::{engine::general_purpose::STANDARD, Engine};
+use nova_client::Handler;
+use nova_proto::{Envelope, ErrorCode, ExecCancel, ExecCommand, ExecRequest, Message};
+use std::{collections::BTreeMap, time::Duration};
+use tokio::sync::mpsc;
+
+fn request(line: &str, timeout: Option<u64>, cap: Option<u64>) -> Envelope {
+    Envelope::new(
+        "exec",
+        "node",
+        None,
+        Message::ExecRequest(ExecRequest {
+            command: ExecCommand::Shell { line: line.into() },
+            cwd: None,
+            env: BTreeMap::new(),
+            stdin: false,
+            timeout_secs: timeout,
+            max_output_bytes: cap,
+        }),
+    )
+}
+fn cancel(target: &str) -> Envelope {
+    Envelope::new(
+        "cancel",
+        "node",
+        Some(target.into()),
+        Message::ExecCancel(ExecCancel {}),
+    )
+}
+async fn next_result(rx: &mut mpsc::Receiver<Envelope>) -> nova_proto::ExecResult {
+    loop {
+        match rx.recv().await.unwrap().message {
+            Message::ExecResult(r) => return r,
+            Message::Error(e) => panic!("unexpected error: {e:?}"),
+            _ => {}
+        }
+    }
+}
+async fn pids(rx: &mut mpsc::Receiver<Envelope>) -> (u32, u32) {
+    let mut bytes = Vec::new();
+    loop {
+        let e = rx.recv().await.unwrap();
+        if let Message::ExecStream(s) = e.message {
+            bytes.extend(STANDARD.decode(s.chunk).unwrap());
+        }
+        if bytes.iter().filter(|&&b| b == b'\n').count() >= 2 {
+            break;
+        }
+    }
+    let s = String::from_utf8(bytes).unwrap();
+    let mut lines = s.lines();
+    (
+        lines.next().unwrap().parse().unwrap(),
+        lines.next().unwrap().parse().unwrap(),
+    )
+}
+fn gone(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(stat) => stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, rest)| rest.starts_with('Z')),
+        _ => false,
+    }
+}
+#[tokio::test]
+async fn cancel_group() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(64); let h = Handler::new("node", tx);
+        h.handle(request("echo $$; sleep 30 & echo $!; wait", None, None)).await;
+        let (shell, grandchild) = pids(&mut rx).await;
+        h.handle(cancel("exec")).await;
+        let r = next_result(&mut rx).await;
+        assert!(r.cancelled && !r.timed_out && r.signal.as_deref() == Some("SIGKILL"));
+        assert!(gone(shell) && gone(grandchild));
+        h.handle(cancel("exec")).await;
+        assert!(matches!(rx.recv().await.unwrap().message, Message::Error(e) if e.code == ErrorCode::NotFound));
+    }).await.unwrap();
+}
+#[tokio::test]
+async fn timeout_group() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(64);
+        let h = Handler::new("node", tx);
+        h.handle(request("echo $$; sleep 30 & echo $!; wait", Some(1), None))
+            .await;
+        let (shell, grandchild) = pids(&mut rx).await;
+        let r = next_result(&mut rx).await;
+        assert!(r.timed_out && !r.cancelled && r.signal.as_deref() == Some("SIGKILL"));
+        assert!(gone(shell) && gone(grandchild));
+    })
+    .await
+    .unwrap();
+}
+#[tokio::test]
+async fn combined_output_cap() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(64);
+        let h = Handler::new("node", tx);
+        h.handle(request(
+            "printf 12345; printf abcdef >&2; exit 7",
+            None,
+            Some(8),
+        ))
+        .await;
+        let mut bytes = 0;
+        loop {
+            match rx.recv().await.unwrap().message {
+                Message::ExecStream(s) => bytes += STANDARD.decode(s.chunk).unwrap().len(),
+                Message::ExecResult(r) => {
+                    assert_eq!(bytes, 8);
+                    assert!(r.truncated);
+                    assert_eq!(r.exit_code, Some(7));
+                    break;
+                }
+                e => panic!("unexpected {e:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+#[tokio::test]
+async fn unknown_cancel() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(64);
+        let h = Handler::new("node", tx);
+        h.handle(cancel("missing")).await;
+        let e = rx.recv().await.unwrap();
+        assert_eq!(e.r#ref.as_deref(), Some("cancel"));
+        assert!(matches!(e.message, Message::Error(e) if e.code == ErrorCode::NotFound));
+    })
+    .await
+    .unwrap();
+}

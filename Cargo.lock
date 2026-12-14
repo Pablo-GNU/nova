@@ -529,6 +529,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "nova-proto",
+ "rustix",
  "tempfile",
  "tokio",
 ]
