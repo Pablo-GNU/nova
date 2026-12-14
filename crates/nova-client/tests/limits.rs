@@ -1,7 +1,7 @@
 #![cfg(unix)]
 use base64::{engine::general_purpose::STANDARD, Engine};
 use nova_client::Handler;
-use nova_proto::{Envelope, ErrorCode, ExecCancel, ExecCommand, ExecRequest, Message};
+use nova_proto::{Envelope, ErrorCode, ExecCancel, ExecCommand, ExecRequest, Message, NodeLimits};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::sync::mpsc;
 
@@ -74,6 +74,41 @@ async fn eventually_gone(pid: u32) -> bool {
     .is_ok()
 }
 #[tokio::test]
+async fn custom_limits_apply_defaults_clamp_above_max_and_reject_zero() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(64);
+        let h = Handler::with_limits("node", NodeLimits { default_timeout_secs: 1, max_timeout_secs: 2, default_max_output_bytes: 3, max_output_bytes: 5 }, tx);
+        for (timeout, cap) in [(Some(0), None), (None, Some(0))] {
+            h.handle(request("exit 0", timeout, cap)).await;
+            assert!(matches!(rx.recv().await.unwrap().message, Message::Error(e) if e.code == ErrorCode::Invalid));
+        }
+        h.handle(request("printf 12345; sleep 30", None, None)).await;
+        let mut bytes = Vec::new();
+        loop {
+            match rx.recv().await.unwrap().message {
+                Message::ExecStream(s) => bytes.extend(STANDARD.decode(s.chunk).unwrap()),
+                Message::ExecResult(r) => { assert_eq!(bytes, b"123"); assert!(r.truncated && r.timed_out); break; }
+                e => panic!("unexpected {e:?}"),
+            }
+        }
+        h.handle(request("printf 123456", None, Some(6))).await;
+        let mut bytes = Vec::new();
+        loop {
+            match rx.recv().await.unwrap().message {
+                Message::ExecStream(s) => bytes.extend(STANDARD.decode(s.chunk).unwrap()),
+                Message::ExecResult(r) => { assert_eq!(bytes, b"12345"); assert!(r.truncated && !r.timed_out); assert_eq!(r.exit_code, Some(0)); break; }
+                e => panic!("unexpected {e:?}"),
+            }
+        }
+        let start = tokio::time::Instant::now();
+        h.handle(request("sleep 30", Some(3), None)).await;
+        let result = next_result(&mut rx).await;
+        assert!(result.timed_out && !result.cancelled);
+        assert!(start.elapsed() >= Duration::from_millis(1500));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }).await.unwrap();
+}
+#[tokio::test]
 async fn cancel_group() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (tx, mut rx) = mpsc::channel(64); let h = Handler::new("node", tx);
@@ -128,6 +163,21 @@ async fn timeout_with_escaped_descendant() {
     );
     let result = result.unwrap();
     assert!(result.timed_out && result.truncated);
+}
+#[tokio::test]
+async fn timeout_after_group_disappears_preserves_exit() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(64);
+        let h = Handler::new("node", tx);
+        h.handle(request("setsid sleep 3 & exit 7", Some(1), None))
+            .await;
+        let result = next_result(&mut rx).await;
+        assert_eq!(result.exit_code, Some(7));
+        assert_eq!(result.signal, None);
+        assert!(result.timed_out && !result.cancelled);
+    })
+    .await
+    .unwrap();
 }
 #[tokio::test]
 async fn timeout_after_leader_exit() {

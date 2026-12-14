@@ -155,6 +155,20 @@ async fn blocked_stdin_does_not_block_cancel() {
     .unwrap();
 }
 #[tokio::test]
+async fn duplicate_id_is_distinguishable_from_command_failure() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(64);
+        let handler = Handler::new("node", tx);
+        handler.handle(request("sleep 30", false)).await;
+        handler.handle(request("exit 1", false)).await;
+        let reply = rx.recv().await.unwrap();
+        assert_eq!(reply.r#ref.as_deref(), Some("exec"));
+        assert!(matches!(reply.message, Message::Error(e) if e.code == ErrorCode::Busy && e.message == "duplicate request id" && e.r#ref.as_deref() == Some("exec")));
+        handler.handle(Envelope::new("cancel", "node", Some("exec".into()), Message::ExecCancel(ExecCancel {}))).await;
+        assert!(matches!(rx.recv().await.unwrap().message, Message::ExecResult(r) if r.cancelled));
+    }).await.unwrap();
+}
+#[tokio::test]
 async fn full_stdin_queue_returns_busy() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (tx, mut rx) = mpsc::channel(64);
@@ -165,6 +179,13 @@ async fn full_stdin_queue_returns_busy() {
         }
         assert!(matches!(rx.recv().await.unwrap().message, Message::Error(e) if e.code == ErrorCode::Busy));
         handler.handle(Envelope::new("cancel", "node", Some("exec".into()), Message::ExecCancel(ExecCancel {}))).await;
+        loop {
+            match rx.recv().await.unwrap().message {
+                Message::ExecResult(r) => { assert!(r.cancelled); break; }
+                Message::Error(e) => assert!(matches!(e.code, ErrorCode::Busy | ErrorCode::NotFound)),
+                other => panic!("unexpected reply: {other:?}"),
+            }
+        }
     }).await.unwrap();
 }
 #[tokio::test]

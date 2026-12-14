@@ -200,6 +200,7 @@ impl Handler {
             cmd.current_dir(cwd);
         }
         cmd.envs(req.env);
+        cmd.kill_on_drop(true);
         cmd.stdin(if req.stdin {
             std::process::Stdio::piped()
         } else {
@@ -211,7 +212,7 @@ impl Handler {
         cmd.process_group(0);
         let mut running = self.running.lock().expect("running mutex poisoned");
         if running.contains_key(reference) {
-            return Err((ErrorCode::Invalid, "duplicate command id".into()));
+            return Err((ErrorCode::Busy, "duplicate request id".into()));
         }
         let start = std::time::Instant::now();
         let mut child = cmd.spawn().map_err(io_error)?;
@@ -334,9 +335,11 @@ impl Handler {
                 && (status.is_none() || out_result.is_none() || err_result.is_none())
             {
                 if let Err(e) = kill_child(&mut child, child_id).await {
-                    status = Some(Err(e));
+                    if status.is_none() {
+                        status = Some(Err(e));
+                    }
                 } else if status.is_none() {
-                    status = Some(child.wait().await);
+                    status = tokio::time::timeout(STREAM_GRACE, child.wait()).await.ok();
                 }
                 if tokio::time::timeout(STREAM_GRACE, async {
                     if out_result.is_none() {
@@ -363,18 +366,25 @@ impl Handler {
             }
             let out = out_result.map_or(Ok(()), |r| r.unwrap_or_else(|e| Err(io::Error::other(e))));
             let err = err_result.map_or(Ok(()), |r| r.unwrap_or_else(|e| Err(io::Error::other(e))));
-            let status = status.expect("child status");
             let truncated = aborted || budget.lock().expect("output mutex poisoned").truncated;
             let message = match status {
-                Ok(status) if out.is_ok() && err.is_ok() => Message::ExecResult(ExecResult {
-                    exit_code: status.code(),
-                    signal: exit_signal(&status),
-                    duration_ms: start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-                    truncated,
-                    timed_out,
-                    cancelled,
-                }),
-                Ok(_) => {
+                None | Some(Ok(_)) if out.is_ok() && err.is_ok() => {
+                    Message::ExecResult(ExecResult {
+                        exit_code: status
+                            .as_ref()
+                            .and_then(|s| s.as_ref().ok())
+                            .and_then(|s| s.code()),
+                        signal: status
+                            .as_ref()
+                            .and_then(|s| s.as_ref().ok())
+                            .and_then(exit_signal),
+                        duration_ms: start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                        truncated,
+                        timed_out,
+                        cancelled,
+                    })
+                }
+                None | Some(Ok(_)) => {
                     let e = out.err().or_else(|| err.err()).expect("read error");
                     let (code, message) = io_error(e);
                     Message::Error(ErrorPayload {
@@ -383,7 +393,7 @@ impl Handler {
                         r#ref: Some(reference.clone()),
                     })
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     let (code, message) = io_error(e);
                     Message::Error(ErrorPayload {
                         code,

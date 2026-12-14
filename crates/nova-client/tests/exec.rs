@@ -28,7 +28,8 @@ impl Handler {
     }
 }
 
-use nova_proto::{Envelope, ErrorCode, ExecCommand, ExecRequest, Message};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use nova_proto::{Envelope, ErrorCode, ExecCommand, ExecRequest, Message, StreamKind};
 use std::{collections::BTreeMap, time::Duration};
 
 fn request(command: ExecCommand) -> Envelope {
@@ -60,6 +61,29 @@ async fn argv_and_shell_exit_codes() {
             assert_eq!(response.len(), 1);
             assert_eq!(response[0].r#ref.as_deref(), Some("exec"));
             assert!(matches!(&response[0].message, Message::ExecResult(r) if r.exit_code == Some(code) && r.signal.is_none()));
+        }
+    }).await.unwrap();
+}
+#[tokio::test]
+async fn cwd_env_and_spawn_errors() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = request(ExecCommand::Shell { line: "pwd; echo $NOVA_T".into() });
+        if let Message::ExecRequest(req) = &mut r.message {
+            req.cwd = Some(dir.path().to_str().unwrap().into());
+            req.env.insert("NOVA_T".into(), "forwarded".into());
+        }
+        let replies = handler().handle(r).await;
+        let bytes: Vec<u8> = replies.iter().filter_map(|e| match &e.message {
+            Message::ExecStream(s) if s.stream == StreamKind::Stdout => Some(STANDARD.decode(&s.chunk).unwrap()),
+            _ => None,
+        }).flatten().collect();
+        assert_eq!(String::from_utf8(bytes).unwrap(), format!("{}\nforwarded\n", dir.path().display()));
+        assert!(matches!(&replies.last().unwrap().message, Message::ExecResult(r) if r.exit_code == Some(0)));
+        for cwd_missing in [false, true] {
+            let mut r = request(ExecCommand::Argv { program: if cwd_missing { "sh" } else { "/nonexistent-nova-program" }.into(), args: vec![] });
+            if cwd_missing { if let Message::ExecRequest(req) = &mut r.message { req.cwd = Some("/nonexistent-nova-directory".into()); } }
+            assert!(matches!(&handler().handle(r).await[0].message, Message::Error(e) if e.code == ErrorCode::NotFound));
         }
     }).await.unwrap();
 }
