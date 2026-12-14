@@ -43,15 +43,27 @@ pub async fn serve(
     config: nova_link::Config,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
-    serve_with_capacity(credentials, config, shutdown, QUEUE_CAPACITY).await
+    serve_with_capacity(
+        credentials,
+        config,
+        shutdown,
+        QUEUE_CAPACITY,
+        |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) },
+    )
+    .await
 }
 
-async fn serve_with_capacity(
+async fn serve_with_capacity<F, Fut>(
     credentials: BoundCredentials,
     config: nova_link::Config,
     shutdown: impl Future<Output = ()>,
     outbound_capacity: usize,
-) -> Result<(), String> {
+    inventory_provider: F,
+) -> Result<(), String>
+where
+    F: Fn(Arc<Handler>) -> Fut,
+    Fut: Future<Output = Result<nova_proto::Envelope, String>>,
+{
     if credentials.core_addrs.is_empty() {
         return Err("no core address".into());
     }
@@ -155,7 +167,7 @@ async fn serve_with_capacity(
         let connected_at = tokio::time::Instant::now();
         let inventory = tokio::select! {
             _ = &mut shutdown => return Ok(()),
-            report = handler.inventory_report() => report,
+            report = inventory_provider(handler.clone()) => report,
         };
         let mut inventory_failed_to_send = false;
         match inventory {
@@ -232,6 +244,48 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
+    async fn inventory_error_keeps_serving_and_retries_on_reconnect() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+            let ca = Ca::generate(now).unwrap();
+            let server_key = PkiKey::generate().unwrap();
+            let server = ca.issue_server(&["127.0.0.1".into()], &server_key, now).unwrap();
+            let tls = nova_pki::server_config(ca.cert_der(), vec![server.der.into()], &server_key).unwrap();
+            let acceptor = Acceptor::new(tls, ca.cert_der().to_vec(), nova_link::Config::new("core"), Arc::new(|_| CertStatus::Valid));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let key = Arc::new(PkiKey::generate().unwrap());
+            let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
+            let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let calls = attempts.clone();
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, move |handler| {
+                let calls = calls.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 { Err("injected failure".into()) }
+                    else { handler.inventory_report().await.map_err(|e| e.to_string()) }
+                }
+            }));
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut session = acceptor.accept(socket).await.unwrap();
+            session.serve_hello(&HelloPolicy::default()).await.unwrap();
+            session.send(&Envelope::new("list", "core", None, Message::FsList(FsList { path: ".".into() }))).await.unwrap();
+            let Event::Message(reply) = session.next().await.unwrap() else { panic!("expected reply") };
+            assert_eq!(reply.r#ref.as_deref(), Some("list"));
+            assert!(matches!(reply.message, Message::FsResult(_)));
+            drop(session);
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut session = acceptor.accept(socket).await.unwrap();
+            session.serve_hello(&HelloPolicy::default()).await.unwrap();
+            assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::InventoryReport(_))));
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            stop.send(()).unwrap();
+            client.await.unwrap().unwrap();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn full_outbound_channel_does_not_deadlock_dispatch() {
         tokio::time::timeout(Duration::from_secs(20), async {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
@@ -245,7 +299,7 @@ mod tests {
             let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
             let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
             let (stop, stopped) = tokio::sync::oneshot::channel();
-            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 1));
+            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 1, |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
             let (socket, _) = listener.accept().await.unwrap();
             let mut session = acceptor.accept(socket).await.unwrap();
             session.serve_hello(&HelloPolicy::default()).await.unwrap();

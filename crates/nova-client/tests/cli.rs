@@ -89,6 +89,109 @@ fn existing_identity_is_reported_even_when_locked() {
     );
 }
 
+struct NoopAnnouncer;
+impl nova_pair::Announcer for NoopAnnouncer {
+    fn announce(&self, _: &nova_pair::Announcement) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn withdraw(&self) {}
+}
+
+#[tokio::test]
+async fn bound_reset_confirmation_and_rotation() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        use std::io::Write;
+        use std::process::Stdio;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let client = PairingClient::open(
+            dir.path(),
+            App::Client,
+            ClientInfo {
+                name: "test".into(),
+                os: "test".into(),
+                user: "test".into(),
+            },
+        )
+        .unwrap();
+        let old_fp = client.fingerprint();
+        let listener = client
+            .start(Arc::new(NoopAnnouncer), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let ca = nova_pki::Ca::generate(now).unwrap();
+        let mut contact = nova_pair::connect(&listener.endpoint.to_string(), None)
+            .await
+            .unwrap();
+        let csr = contact.fetch_csr().await.unwrap();
+        let cert = ca
+            .issue_client(&csr, "node", App::Client.role(), now)
+            .unwrap();
+        let bundle = nova_pair::Bundle {
+            node_id: "node".into(),
+            role: "node".into(),
+            nonce: contact.hello.nonce.clone(),
+            core_addrs: vec!["127.0.0.1:7443".into()],
+            ca_cert: nova_pair::hex(ca.cert_der()),
+            client_cert: nova_pair::hex(&cert.der),
+        };
+        contact
+            .send_bundle(&bundle.sign(&ca).unwrap())
+            .await
+            .unwrap();
+        listener.wait().await;
+        drop(client);
+        let before = command(dir.path(), &["status"]);
+        assert!(before.status.success());
+        assert!(String::from_utf8_lossy(&before.stdout).contains("state: bound"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .arg("--state-dir")
+            .arg(dir.path())
+            .arg("reset")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"n\n").unwrap();
+        let cancelled = child.wait_with_output().unwrap();
+        assert!(cancelled.status.success());
+        assert_eq!(cancelled.stdout, b"reset cancelled\n");
+        assert_eq!(
+            cancelled.stderr,
+            b"Forget the pinned core and rotate the identity? [y/N] "
+        );
+        let after = command(dir.path(), &["status"]);
+        assert!(after.status.success());
+        assert_eq!(after.stdout, before.stdout);
+        assert!(after.stderr.is_empty());
+        let reset = command(dir.path(), &["reset", "--yes"]);
+        assert!(reset.status.success());
+        assert!(reset.stderr.is_empty());
+        let output = String::from_utf8(reset.stdout).unwrap();
+        let new_fp = output
+            .strip_prefix("reset; new fingerprint: ")
+            .unwrap()
+            .strip_suffix('\n')
+            .unwrap();
+        assert_eq!(new_fp.len(), 96);
+        assert_ne!(new_fp, old_fp);
+        let status = command(dir.path(), &["status"]);
+        assert!(status.status.success());
+        assert!(status.stderr.is_empty());
+        assert_eq!(
+            status.stdout,
+            format!("state: unpaired\nfingerprint: {new_fp}\n").as_bytes()
+        );
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn help_and_unknown_command() {
     let dir = tempfile::tempdir().unwrap();

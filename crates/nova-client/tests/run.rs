@@ -19,7 +19,7 @@ async fn fixture(status: CertStatus) -> (TcpListener, Acceptor, BoundCredentials
     let ca = Ca::generate(now).unwrap();
     let server_key = PkiKey::generate().unwrap();
     let server = ca
-        .issue_server(&["127.0.0.1".into()], &server_key, now)
+        .issue_server(&["127.0.0.1".into(), "::1".into()], &server_key, now)
         .unwrap();
     let tls = nova_pki::server_config(ca.cert_der(), vec![server.der.into()], &server_key).unwrap();
     let acceptor = Acceptor::new(
@@ -42,6 +42,45 @@ async fn fixture(status: CertStatus) -> (TcpListener, Acceptor, BoundCredentials
         key,
     };
     (listener, acceptor, credentials)
+}
+
+#[tokio::test]
+async fn bracketed_ipv6_address_connects() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let listener = match TcpListener::bind("[::1]:0").await {
+            Ok(listener) => listener,
+            Err(e) => { eprintln!("skipping IPv6 loopback: {e}"); return; }
+        };
+        let (_, acceptor, mut credentials) = fixture(CertStatus::Valid).await;
+        credentials.core_addrs = vec![listener.local_addr().unwrap().to_string()];
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let client = tokio::spawn(nova_client::run::serve(credentials, Config::new("node"), async { let _ = stopped.await; }));
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut session = acceptor.accept(socket).await.unwrap();
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::InventoryReport(_))));
+        stop.send(()).unwrap();
+        client.await.unwrap().unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_with_peer_not_reading_flooded_output() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (listener, acceptor, credentials) = fixture(CertStatus::Valid).await;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let client = tokio::spawn(nova_client::run::serve(credentials, Config::new("node"), async { let _ = stopped.await; }));
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut session = acceptor.accept(socket).await.unwrap();
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::InventoryReport(_))));
+        session.send(&Envelope::new("flood", "core", None, Message::ExecRequest(ExecRequest { command: ExecCommand::Shell { line: "yes | head -c 10000000".into() }, cwd: None, env: BTreeMap::new(), stdin: false, timeout_secs: None, max_output_bytes: Some(10000000) }))).await.unwrap();
+        // Leave the connection open without reading while the command produces output.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), client).await.unwrap().unwrap().unwrap();
+        drop(session);
+    }).await.unwrap();
 }
 
 #[tokio::test]

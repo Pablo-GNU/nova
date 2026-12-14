@@ -264,14 +264,32 @@ impl Dialer {
 
     async fn dial(&self) -> Result<Session, LinkError> {
         let tcp = TcpStream::connect(&self.addr).await.map_err(io)?;
-        let name = rustls::pki_types::ServerName::try_from(self.server_name.clone()).map_err(io)?;
+        let host = self
+            .server_name
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&self.server_name);
+        let name = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => rustls::pki_types::ServerName::IpAddress(ip.into()),
+            Err(_) => rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(io)?,
+        };
         let tls = TlsConnector::from(self.tls.clone())
             .connect(name, tcp)
             .await
             // An alert here arrives before the server's certificate is verified (an on-path
             // party can forge it): transient, never a refusal.
             .map_err(io)?;
-        let url = format!("wss://{}/", self.server_name);
+        let uri_host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        let port = self
+            .addr
+            .rsplit_once(':')
+            .map(|(_, port)| port)
+            .ok_or_else(|| io("missing address port"))?;
+        let url = format!("wss://{uri_host}:{port}/");
         let (ws, _) = tokio_tungstenite::client_async_with_config(
             url,
             Box::new(tls) as BoxIo,

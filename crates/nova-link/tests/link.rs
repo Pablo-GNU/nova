@@ -162,6 +162,42 @@ async fn expect_error(s: &mut Session, code: ErrorCode, rf: &str) {
 }
 
 #[tokio::test]
+async fn ipv6_literal_dial() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let l = match TcpListener::bind("[::1]:0").await {
+            Ok(l) => l,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+                ) =>
+            {
+                eprintln!("skipping IPv6 loopback: {e}");
+                return;
+            }
+            Err(e) => panic!("IPv6 bind: {e}"),
+        };
+        let ca = Ca::generate(now()).unwrap();
+        let srv_key = PkiKey::generate().unwrap();
+        let srv = ca.issue_server(&["::1".into()], &srv_key, now()).unwrap();
+        let w = World {
+            ca,
+            srv_chain: vec![srv.der.into()],
+            srv_key,
+        };
+        let addr = l.local_addr().unwrap().to_string();
+        let mut rx = serve(l, w.acceptor(Config::new("core"), valid()));
+        let (tls, _) = w.client_tls("n", PkiRole::Node);
+        let d = Dialer::new(addr, "::1", tls, Config::new("n"));
+        let (_, ack) = d.connect(&hello("n", 0, None), Some(1)).await.unwrap();
+        let (_, negotiated) = rx.recv().await.unwrap().unwrap();
+        assert_eq!(ack.accepted_minor, negotiated.accepted_minor);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn hello_equal_and_higher_minor() {
     let w = world();
     let (c, s, n) = setup(&w, "n", PkiRole::Node, hello("n", 0, None)).await;
