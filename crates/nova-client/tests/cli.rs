@@ -45,7 +45,7 @@ fn run_unpaired_reports_pairing_required() {
     assert!(output.stdout.is_empty());
     assert_eq!(
         output.stderr,
-        b"not paired: run pairing first (next release)\n"
+        b"not paired: pairing mode is not yet available; on core use `nova node add <address>`, and check `nova-client status`\n"
     );
 }
 

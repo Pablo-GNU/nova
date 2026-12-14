@@ -1,6 +1,6 @@
 //! Bound client connection lifecycle.
 use crate::Handler;
-use nova_link::{Dialer, Event, LinkError};
+use nova_link::{Backoff, Dialer, Event, LinkError};
 use nova_pair::BoundCredentials;
 use nova_proto::{Hello, Message, PROTOCOL_MINOR, PROTOCOL_VERSION};
 use std::{
@@ -10,13 +10,40 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+// Bounded queues keep offline output and incoming work from consuming unlimited memory.
+const QUEUE_CAPACITY: usize = 64;
+// A brief successful hello must not reset outage backoff.
+const STABLE_SESSION: Duration = Duration::from_secs(30);
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1); // Avoid hot redials.
+const MAX_BACKOFF: Duration = Duration::from_secs(60); // Bound ordinary recovery latency.
+const ENROLLMENT_BACKOFF: Duration = Duration::from_secs(60); // Allow pairing to complete.
+const MAX_ENROLLMENT_BACKOFF: Duration = Duration::from_secs(600); // Bound enrollment retries.
+const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(15); // Match the link default.
+const DIAGNOSTIC_INTERVAL: u32 = 10; // Keep persistent outages visible without flooding.
+
+fn address_host(addr: &str) -> Option<&str> {
+    let (host, port) = addr.rsplit_once(':')?;
+    port.parse::<u16>().ok().filter(|p| *p != 0)?;
+    if let Some(ip) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        ip.parse::<std::net::Ipv6Addr>().ok()?;
+        Some(ip)
+    } else if !host.is_empty()
+        && !host.contains([':', '[', ']'])
+        && !host.chars().any(char::is_whitespace)
+    {
+        Some(host)
+    } else {
+        None
+    }
+}
+
 /// Serve a verified credential snapshot until shutdown or a final refusal.
 pub async fn serve(
     credentials: BoundCredentials,
     config: nova_link::Config,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
-    serve_with_capacity(credentials, config, shutdown, 64).await
+    serve_with_capacity(credentials, config, shutdown, QUEUE_CAPACITY).await
 }
 
 async fn serve_with_capacity(
@@ -39,12 +66,17 @@ async fn serve_with_capacity(
     let dialers = credentials
         .core_addrs
         .iter()
-        .map(|addr| {
-            let (host, _) = addr.rsplit_once(':').ok_or("invalid core address")?;
-            let name = host.trim_start_matches('[').trim_end_matches(']');
-            Ok(Dialer::new(addr, name, tls.clone(), config.clone()))
+        .filter_map(|addr| match address_host(addr) {
+            Some(name) => Some(Dialer::new(addr, name, tls.clone(), config.clone())),
+            None => {
+                eprintln!("invalid core address: {addr}");
+                None
+            }
         })
-        .collect::<Result<Vec<_>, &str>>()?;
+        .collect::<Vec<_>>();
+    if dialers.is_empty() {
+        return Err("no valid core address".into());
+    }
     let hello = Hello {
         node_id: credentials.node_id.clone(),
         client_version: env!("CARGO_PKG_VERSION").into(),
@@ -57,7 +89,7 @@ async fn serve_with_capacity(
     };
     let (tx, mut rx) = mpsc::channel(outbound_capacity);
     let handler = Arc::new(Handler::new(&credentials.node_id, tx));
-    let (dispatch_tx, mut dispatch_rx) = mpsc::channel(64);
+    let (dispatch_tx, mut dispatch_rx) = mpsc::channel(QUEUE_CAPACITY);
     let dispatcher = handler.clone();
     tokio::spawn(async move {
         while let Some(envelope) = dispatch_rx.recv().await {
@@ -67,12 +99,13 @@ async fn serve_with_capacity(
     let mut permit = None;
     let mut pending = None;
     tokio::pin!(shutdown);
-    let mut backoff = Duration::from_secs(1);
+    let mut attempts = 0u32;
+    let mut diagnostics = vec![(String::new(), 0u32); dialers.len()];
     loop {
         let mut session = loop {
             let mut connected = None;
             let mut not_enrolled = false;
-            for dialer in &dialers {
+            for (index, dialer) in dialers.iter().enumerate() {
                 let result = tokio::select! {
                     _ = &mut shutdown => return Ok(()),
                     result = dialer.connect(&hello, Some(1)) => result,
@@ -87,40 +120,66 @@ async fn serve_with_capacity(
                             "core refused client certificate: {e}; re-issue or re-pair"
                         ))
                     }
-                    Err(LinkError::NotEnrolled(_)) => not_enrolled = true,
-                    Err(_) => {}
+                    Err(error) => {
+                        if matches!(error, LinkError::NotEnrolled(_)) {
+                            not_enrolled = true;
+                        }
+                        let detail = error.to_string();
+                        let kind = detail.split(':').next().unwrap_or(&detail);
+                        let (previous, count) = &mut diagnostics[index];
+                        *count = count.saturating_add(1);
+                        if previous != kind || *count >= DIAGNOSTIC_INTERVAL {
+                            eprintln!("core {}: {}", dialer.addr, kind);
+                            *previous = kind.to_owned();
+                            *count = 0;
+                        }
+                    }
                 }
             }
             if let Some(session) = connected {
                 break session;
             }
             let delay = if not_enrolled {
-                backoff.max(Duration::from_secs(60))
+                Backoff::new(ENROLLMENT_BACKOFF, MAX_ENROLLMENT_BACKOFF)
+                    .delay(attempts)
+                    .max(ENROLLMENT_BACKOFF)
             } else {
-                backoff
+                Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF).delay(attempts)
             };
+            attempts = attempts.saturating_add(1);
             tokio::select! {
                 _ = &mut shutdown => return Ok(()),
                 _ = tokio::time::sleep(delay) => {},
             }
-            backoff = (delay * 2).min(Duration::from_secs(if not_enrolled { 600 } else { 60 }));
         };
-        backoff = Duration::from_secs(1);
+        let connected_at = tokio::time::Instant::now();
         let inventory = tokio::select! {
             _ = &mut shutdown => return Ok(()),
-            report = handler.inventory_report() => report.map_err(|e| e.to_string())?,
+            report = handler.inventory_report() => report,
         };
-        if session.send(&inventory).await.is_err() {
-            continue;
+        let mut inventory_failed_to_send = false;
+        match inventory {
+            Ok(inventory) => {
+                inventory_failed_to_send = tokio::select! {
+                    _ = &mut shutdown => return Ok(()),
+                    result = session.send(&inventory) => result.is_err(),
+                };
+            }
+            Err(e) => eprintln!("inventory collection failed: {e}"),
         }
-        let interval = session
-            .heartbeat_interval()
-            .unwrap_or(Duration::from_secs(15));
+        let interval = session.heartbeat_interval().unwrap_or(DEFAULT_HEARTBEAT);
         let mut heartbeat =
             tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
         loop {
+            if inventory_failed_to_send {
+                break;
+            }
             if let Some(message) = pending.take() {
-                if session.send(&message).await.is_err() {
+                let result = tokio::select! {
+                    _ = &mut shutdown => return Ok(()),
+                    result = session.send(&message) => result,
+                };
+                if result.is_err() {
                     pending = Some(message);
                     break;
                 }
@@ -129,12 +188,17 @@ async fn serve_with_capacity(
                 _ = &mut shutdown => return Ok(()),
                 _ = heartbeat.tick() => {
                     let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-                    if session.send_heartbeat(ts).await.is_err() { break; }
+                    let result = tokio::select! {
+                        _ = &mut shutdown => return Ok(()),
+                        result = session.send_heartbeat(ts) => result,
+                    };
+                    if result.is_err() { break; }
                 },
                 message = rx.recv() => { pending = message; },
                 reserved = dispatch_tx.clone().reserve_owned(), if permit.is_none() => {
                     permit = Some(reserved.map_err(|_| "dispatcher stopped")?);
                 },
+                // nova-link retains partial reads when next() is cancelled.
                 event = session.next(), if permit.is_some() => match event {
                     Ok(Event::Message(envelope)) => {
                         if !matches!(envelope.message, Message::Heartbeat(_)) {
@@ -145,6 +209,15 @@ async fn serve_with_capacity(
                     Ok(_) => {},
                 }
             }
+        }
+        if connected_at.elapsed() >= STABLE_SESSION {
+            attempts = 0;
+        }
+        let delay = Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF).delay(attempts);
+        attempts = attempts.saturating_add(1);
+        tokio::select! {
+            _ = &mut shutdown => return Ok(()),
+            _ = tokio::time::sleep(delay) => {},
         }
     }
 }

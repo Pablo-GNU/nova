@@ -114,6 +114,7 @@ async fn falls_back_to_next_address() {
         let addr = unavailable.local_addr().unwrap();
         drop(unavailable);
         credentials.core_addrs.insert(0, addr.to_string());
+        credentials.core_addrs.insert(0, "not-an-address".into());
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let client = tokio::spawn(nova_client::run::serve(credentials, Config::new("node"), async { let _ = stopped.await; }));
         let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
@@ -123,6 +124,38 @@ async fn falls_back_to_next_address() {
         stop.send(()).unwrap();
         client.await.unwrap().unwrap();
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn immediate_disconnect_waits_before_redial() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (listener, acceptor, credentials) = fixture(CertStatus::Valid).await;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let client = tokio::spawn(nova_client::run::serve(
+            credentials,
+            Config::new("node"),
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut session = acceptor.accept(socket).await.unwrap();
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        drop(session);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(450), listener.accept())
+                .await
+                .is_err()
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        stop.send(()).unwrap();
+        client.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

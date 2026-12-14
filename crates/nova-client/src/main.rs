@@ -67,7 +67,12 @@ fn inspect(dir: &Path) -> Result<Option<Status>, String> {
         .map_err(|e| e.to_string())
 }
 
-fn execute(cli: Cli) -> Result<(), String> {
+enum ExitStatus {
+    Success,
+    Unpaired,
+}
+
+fn execute(cli: Cli) -> Result<ExitStatus, String> {
     let dir = state_dir(cli.state_dir)?;
     match cli.command {
         Command::Status => match inspect(&dir)? {
@@ -107,7 +112,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                 })
             ) {
                 println!("not bound; nothing to reset");
-                return Ok(());
+                return Ok(ExitStatus::Success);
             }
             if !yes {
                 eprint!("Forget the pinned core and rotate the identity? [y/N] ");
@@ -118,7 +123,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
                 if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
                     println!("reset cancelled");
-                    return Ok(());
+                    return Ok(ExitStatus::Success);
                 }
             }
             let info = ClientInfo {
@@ -129,7 +134,7 @@ fn execute(cli: Cli) -> Result<(), String> {
             let client = PairingClient::open(&dir, App::Client, info).map_err(|e| e.to_string())?;
             if client.state() != State::Bound {
                 println!("not bound; nothing to reset");
-                return Ok(());
+                return Ok(ExitStatus::Success);
             }
             client.reset().map_err(|e| e.to_string())?;
             println!("reset; new fingerprint: {}", client.fingerprint());
@@ -144,8 +149,8 @@ fn execute(cli: Cli) -> Result<(), String> {
             let credentials = match client.bound_credentials().map_err(|e| e.to_string())? {
                 Some(credentials) => credentials,
                 None => {
-                    eprintln!("not paired: run pairing first (next release)");
-                    std::process::exit(2);
+                    eprintln!("not paired: pairing mode is not yet available; on core use `nova node add <address>`, and check `nova-client status`");
+                    return Ok(ExitStatus::Unpaired);
                 }
             };
             let config = nova_link::Config::new(&credentials.node_id);
@@ -156,7 +161,7 @@ fn execute(cli: Cli) -> Result<(), String> {
             runtime.block_on(nova_client::run::serve(credentials, config, shutdown()))?;
         }
     }
-    Ok(())
+    Ok(ExitStatus::Success)
 }
 
 async fn shutdown() {
@@ -179,8 +184,12 @@ async fn shutdown() {
 }
 
 fn main() {
-    if let Err(e) = execute(Cli::parse()) {
-        eprintln!("{e}");
-        std::process::exit(1);
+    match execute(Cli::parse()) {
+        Ok(ExitStatus::Success) => {}
+        Ok(ExitStatus::Unpaired) => std::process::exit(2),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
     }
 }
