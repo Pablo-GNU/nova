@@ -66,6 +66,64 @@ fn ok(v: &[Envelope]) {
 }
 
 #[tokio::test]
+async fn concurrent_list_during_large_chunked_write() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        let dir = tmp.path().join("list");
+        std::fs::create_dir(&dir).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let h = RealHandler::new("node", tx);
+        let data = vec![b'x'; 5 * 1024 * 1024];
+        let chunks: Vec<_> = (0..3)
+            .map(|i| {
+                let mut message = chunk(&file, WriteMode::Create, i, i == 2, &data);
+                if i == 2 {
+                    message.id = "final".into();
+                }
+                message
+            })
+            .collect();
+        h.handle(chunks[0].clone()).await;
+        assert!(matches!(
+            rx.recv().await.unwrap().message,
+            Message::FsResult(_)
+        ));
+        let writer_handler = h.clone();
+        let writer = tokio::spawn(async move {
+            for message in chunks.into_iter().skip(1) {
+                writer_handler.handle(message).await;
+            }
+        });
+        tokio::task::yield_now().await;
+        let mut list = request(Message::FsList(FsList { path: path(&dir) }));
+        list.id = "list".into();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            h.handle(list).await;
+            loop {
+                let response = rx.recv().await.unwrap();
+                assert!(matches!(response.message, Message::FsResult(_)));
+                if response.r#ref.as_deref() == Some("list") {
+                    break;
+                }
+                assert_ne!(
+                    response.r#ref.as_deref(),
+                    Some("final"),
+                    "final result arrived before list"
+                );
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!writer.is_finished(), "final write completed before list");
+        writer.await.unwrap();
+        assert_eq!(std::fs::metadata(file).unwrap().len(), 15 * 1024 * 1024);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn filesystem_roundtrip() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let tmp = tempfile::tempdir().unwrap();
@@ -300,8 +358,19 @@ async fn idle_transfer_expires_without_another_request() {
         ));
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
         tokio::time::advance(Duration::from_secs(6)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+        let dir = tmp.path().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while std::fs::read_dir(&dir).unwrap().count() != 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "transfer did not expire"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .await
+        .unwrap();
         assert_invalid(
             &h.handle(chunk(&file, WriteMode::Create, 1, true, b"y"))
                 .await,

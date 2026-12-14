@@ -3,17 +3,31 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use nova_proto::{ErrorCode, FsEntry, FsEntryKind, FsResult, FsWrite, Message, WriteMode};
 use std::{
     collections::HashMap,
-    io::{self, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::Path,
     sync::{Arc, Mutex},
     time::UNIX_EPOCH,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncSeekExt},
-    time::Instant,
-};
+use tokio::time::Instant;
 
-pub(super) type Transfers = Arc<Mutex<HashMap<String, Transfer>>>;
+pub(super) type Transfers = Arc<Mutex<HashMap<String, Option<Transfer>>>>;
+struct Checkout {
+    transfers: Transfers,
+    key: String,
+    active: bool,
+}
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut transfers = self.transfers.lock().expect("transfer mutex poisoned");
+        if matches!(transfers.get(&self.key), Some(None)) {
+            transfers.remove(&self.key);
+        }
+    }
+}
+
 pub(super) struct Transfer {
     file: tempfile::NamedTempFile,
     path: String,
@@ -31,14 +45,25 @@ impl Handler {
         reference: &str,
         message: Message,
     ) -> Result<Vec<Message>, (ErrorCode, String)> {
+        let handler = self.clone();
+        let reference = reference.to_owned();
+        tokio::task::spawn_blocking(move || handler.dispatch_blocking(&reference, message))
+            .await
+            .map_err(|e| (ErrorCode::Internal, e.to_string()))?
+    }
+
+    fn dispatch_blocking(
+        &self,
+        reference: &str,
+        message: Message,
+    ) -> Result<Vec<Message>, (ErrorCode, String)> {
         match message {
             Message::FsList(req) => {
-                let mut dir = tokio::fs::read_dir(req.path).await.map_err(io_error)?;
+                let dir = std::fs::read_dir(req.path).map_err(io_error)?;
                 let mut entries = Vec::new();
-                while let Some(entry) = dir.next_entry().await.map_err(io_error)? {
-                    let metadata = tokio::fs::symlink_metadata(entry.path())
-                        .await
-                        .map_err(io_error)?;
+                for entry in dir {
+                    let entry = entry.map_err(io_error)?;
+                    let metadata = std::fs::symlink_metadata(entry.path()).map_err(io_error)?;
                     let mtime_ms = metadata
                         .modified()
                         .ok()
@@ -63,14 +88,12 @@ impl Handler {
                 if !metadata.is_file() {
                     return Err((ErrorCode::Invalid, "read requires a regular file".into()));
                 }
-                let mut file = open_read(Path::new(&req.path)).await?;
+                let mut file = open_read(Path::new(&req.path))?;
                 file.seek(std::io::SeekFrom::Start(req.offset))
-                    .await
                     .map_err(io_error)?;
                 let mut data = Vec::new();
                 file.take(req.length)
                     .read_to_end(&mut data)
-                    .await
                     .map_err(io_error)?;
                 let count = data.len().div_ceil(CHUNK).max(1);
                 Ok((0..count)
@@ -91,12 +114,10 @@ impl Handler {
                 Ok(vec![result(None, None, 0, true)])
             }
             Message::FsMkdir(req) => {
-                let mut builder = tokio::fs::DirBuilder::new();
+                let mut builder = std::fs::DirBuilder::new();
                 builder.recursive(req.parents);
-                builder.create(&req.path).await.map_err(io_error)?;
-                set_path_mode(Path::new(&req.path), req.unix_mode)
-                    .await
-                    .map_err(io_error)?;
+                builder.create(&req.path).map_err(io_error)?;
+                set_path_mode(Path::new(&req.path), req.unix_mode).map_err(io_error)?;
                 Ok(vec![result(None, None, 0, true)])
             }
             _ => Err((ErrorCode::Unsupported, "unsupported request".into())),
@@ -107,10 +128,56 @@ impl Handler {
         let invalid = || (ErrorCode::Invalid, "invalid write transfer".into());
         let mut transfers = self.transfers.lock().expect("transfer mutex poisoned");
         let now = Instant::now();
-        transfers.retain(|_, t| now.duration_since(t.touched) < self.idle);
-        let key = req.transfer.as_deref().unwrap_or(id);
-        let mut transfer = if req.transfer.is_some() {
-            let t = transfers.remove(key).ok_or_else(invalid)?;
+        let expired: Vec<_> = transfers
+            .iter()
+            .filter_map(|(key, value)| {
+                value
+                    .as_ref()
+                    .filter(|t| now.duration_since(t.touched) >= self.idle)
+                    .map(|_| key.clone())
+            })
+            .collect();
+        let expired: Vec<_> = expired
+            .iter()
+            .filter_map(|key| transfers.remove(key).flatten())
+            .collect();
+        let key = req.transfer.as_deref().unwrap_or(id).to_owned();
+        if matches!(transfers.get(&key), Some(None)) {
+            drop(transfers);
+            drop(expired);
+            return Err((ErrorCode::Busy, "write transfer busy".into()));
+        }
+        let existing = if req.transfer.is_some() {
+            match transfers.get_mut(&key) {
+                Some(t) => t.take(),
+                None => {
+                    drop(transfers);
+                    drop(expired);
+                    return Err(invalid());
+                }
+            }
+        } else {
+            if req.seq != 0 || transfers.contains_key(&key) {
+                drop(transfers);
+                drop(expired);
+                return Err(invalid());
+            }
+            if transfers.len() >= 8 {
+                drop(transfers);
+                drop(expired);
+                return Err((ErrorCode::Busy, "too many write transfers".into()));
+            }
+            transfers.insert(key.clone(), None);
+            None
+        };
+        drop(transfers);
+        drop(expired);
+        let mut checkout = Checkout {
+            transfers: self.transfers.clone(),
+            key: key.clone(),
+            active: true,
+        };
+        let mut transfer = if let Some(t) = existing {
             if req.seq != t.next
                 || req.path != t.path
                 || req.write_mode != t.mode
@@ -120,12 +187,6 @@ impl Handler {
             }
             t
         } else {
-            if req.seq != 0 || transfers.contains_key(key) {
-                return Err(invalid());
-            }
-            if transfers.len() >= 8 {
-                return Err((ErrorCode::Busy, "too many write transfers".into()));
-            }
             let path = Path::new(&req.path);
             let parent = path
                 .parent()
@@ -180,44 +241,50 @@ impl Handler {
         if req.last {
             publish(transfer)?;
         } else {
-            transfers.insert(key.to_owned(), transfer);
-            if req.transfer.is_none() {
-                let weak = Arc::downgrade(&self.transfers);
-                let key = key.to_owned();
-                let idle = self.idle;
-                let mut deadline = now + idle;
-                tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep_until(deadline).await;
-                        let Some(transfers) = weak.upgrade() else {
-                            break;
-                        };
-                        let mut transfers = transfers.lock().expect("transfer mutex poisoned");
-                        let Some(transfer) = transfers.get(&key) else {
-                            break;
-                        };
-                        deadline = transfer.touched + idle;
-                        if Instant::now() >= deadline {
-                            transfers.remove(&key);
-                            break;
-                        }
-                    }
-                });
+            transfer.touched = Instant::now();
+            {
+                let mut transfers = self.transfers.lock().expect("transfer mutex poisoned");
+                transfers.insert(key.clone(), Some(transfer));
+                checkout.active = false;
             }
+            let weak = Arc::downgrade(&self.transfers);
+            let idle = self.idle;
+            let deadline = Instant::now() + idle;
+            tokio::spawn(async move {
+                tokio::time::sleep_until(deadline).await;
+                if let Some(transfers) = weak.upgrade() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let mut map = transfers.lock().expect("transfer mutex poisoned");
+                        let expired = map
+                            .get(&key)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|t| Instant::now().duration_since(t.touched) >= idle);
+                        let removed = if expired {
+                            map.remove(&key).flatten()
+                        } else {
+                            None
+                        };
+                        drop(map);
+                        drop(removed);
+                    })
+                    .await;
+                }
+            });
         }
         Ok(())
     }
 }
 
-async fn open_read(path: &Path) -> Result<tokio::fs::File, (ErrorCode, String)> {
+fn open_read(path: &Path) -> Result<std::fs::File, (ErrorCode, String)> {
     #[cfg(unix)]
     {
-        let mut options = tokio::fs::OpenOptions::new();
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
         options
             .read(true)
             .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
-        let file = options.open(path).await.map_err(io_error)?;
-        if !file.metadata().await.map_err(io_error)?.is_file() {
+        let file = options.open(path).map_err(io_error)?;
+        if !file.metadata().map_err(io_error)?.is_file() {
             return Err((ErrorCode::Invalid, "read requires a regular file".into()));
         }
         // O_NONBLOCK has no effect on reads from regular files, so leave it set.
@@ -226,7 +293,7 @@ async fn open_read(path: &Path) -> Result<tokio::fs::File, (ErrorCode, String)> 
     #[cfg(not(unix))]
     {
         // The pre-open metadata check remains vulnerable to path replacement here.
-        tokio::fs::File::open(path).await.map_err(io_error)
+        std::fs::File::open(path).map_err(io_error)
     }
 }
 
@@ -246,7 +313,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 std::fs::OpenOptions::new().read(true).write(true).open(writer_path).unwrap()
             });
-            let result = open_read(&fifo).await;
+            let result = tokio::task::spawn_blocking(move || open_read(&fifo)).await.unwrap();
             let _writer = writer.join().unwrap();
             assert!(matches!(result, Err((ErrorCode::Invalid, message)) if message == "read requires a regular file"));
         }).await.expect("FIFO open blocked");
@@ -362,14 +429,14 @@ fn set_file_mode(_: &std::fs::File, _: Option<u32>) -> io::Result<()> {
     Ok(())
 }
 #[cfg(unix)]
-async fn set_path_mode(path: &Path, mode: Option<u32>) -> io::Result<()> {
+fn set_path_mode(path: &Path, mode: Option<u32>) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     if let Some(mode) = mode {
-        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     }
     Ok(())
 }
 #[cfg(not(unix))]
-async fn set_path_mode(_: &Path, _: Option<u32>) -> io::Result<()> {
+fn set_path_mode(_: &Path, _: Option<u32>) -> io::Result<()> {
     Ok(())
 }
