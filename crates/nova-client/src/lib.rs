@@ -24,7 +24,7 @@ const IDLE: Duration = Duration::from_secs(60);
 type Transfers = Arc<Mutex<HashMap<String, Transfer>>>;
 struct ExecHandle {
     stdin: Option<mpsc::Sender<(String, Vec<u8>, bool)>>,
-    cancel: mpsc::UnboundedSender<()>,
+    cancel: Option<mpsc::UnboundedSender<()>>,
 }
 type Running = Arc<Mutex<HashMap<String, ExecHandle>>>;
 #[derive(Default)]
@@ -134,7 +134,8 @@ impl Handler {
                 .lock()
                 .expect("running mutex poisoned")
                 .get(target)
-                .is_some_and(|handle| handle.cancel.send(()).is_ok());
+                .and_then(|handle| handle.cancel.as_ref())
+                .is_some_and(|cancel| cancel.send(()).is_ok());
             if !sent {
                 let _ = self
                     .outbound
@@ -266,7 +267,7 @@ impl Handler {
             reference.to_owned(),
             ExecHandle {
                 stdin: stdin_tx,
-                cancel,
+                cancel: Some(cancel),
             },
         );
         drop(running);
@@ -318,9 +319,20 @@ impl Handler {
                     _ = cancelled_rx.recv() => { cancelled = true; break; },
                 }
             }
+            // Close cancellation under the acceptance lock, accounting for a cancel
+            // accepted after the last select but before this terminal transition.
+            {
+                let mut running = handler.running.lock().expect("running mutex poisoned");
+                if let Some(handle) = running.get_mut(&reference) {
+                    handle.cancel = None;
+                }
+                cancelled |= cancelled_rx.try_recv().is_ok();
+            }
             let _ = stop_writer.send(true);
             let mut aborted = false;
-            if timed_out || cancelled {
+            if (timed_out || cancelled)
+                && (status.is_none() || out_result.is_none() || err_result.is_none())
+            {
                 if let Err(e) = kill_child(&mut child, child_id).await {
                     status = Some(Err(e));
                 } else if status.is_none() {
@@ -659,13 +671,43 @@ async fn kill_child(child: &mut tokio::process::Child, id: Option<u32>) -> io::R
 }
 #[cfg(unix)]
 fn exit_signal(status: &std::process::ExitStatus) -> Option<String> {
+    use rustix::process::Signal;
     use std::os::unix::process::ExitStatusExt;
     status.signal().map(|signal| {
-        if signal == 9 {
-            "SIGKILL".into()
-        } else {
-            format!("SIG{signal}")
-        }
+        let names = [
+            (Signal::HUP, "SIGHUP"),
+            (Signal::INT, "SIGINT"),
+            (Signal::QUIT, "SIGQUIT"),
+            (Signal::ILL, "SIGILL"),
+            (Signal::TRAP, "SIGTRAP"),
+            (Signal::ABORT, "SIGABRT"),
+            (Signal::BUS, "SIGBUS"),
+            (Signal::FPE, "SIGFPE"),
+            (Signal::KILL, "SIGKILL"),
+            (Signal::USR1, "SIGUSR1"),
+            (Signal::SEGV, "SIGSEGV"),
+            (Signal::USR2, "SIGUSR2"),
+            (Signal::PIPE, "SIGPIPE"),
+            (Signal::ALARM, "SIGALRM"),
+            (Signal::TERM, "SIGTERM"),
+            (Signal::CHILD, "SIGCHLD"),
+            (Signal::CONT, "SIGCONT"),
+            (Signal::STOP, "SIGSTOP"),
+            (Signal::TSTP, "SIGTSTP"),
+            (Signal::TTIN, "SIGTTIN"),
+            (Signal::TTOU, "SIGTTOU"),
+            (Signal::URG, "SIGURG"),
+            (Signal::XCPU, "SIGXCPU"),
+            (Signal::XFSZ, "SIGXFSZ"),
+            (Signal::VTALARM, "SIGVTALRM"),
+            (Signal::PROF, "SIGPROF"),
+            (Signal::WINCH, "SIGWINCH"),
+            (Signal::SYS, "SIGSYS"),
+        ];
+        names
+            .iter()
+            .find(|(known, _)| known.as_raw() == signal)
+            .map_or_else(|| format!("SIG{signal}"), |(_, name)| (*name).into())
     })
 }
 #[cfg(not(unix))]

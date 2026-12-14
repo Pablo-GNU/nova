@@ -232,6 +232,67 @@ async fn cancelled_command_reports_queued_input() {
 }
 
 #[tokio::test]
+async fn cancel_during_pending_result_is_not_silently_lost() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(1);
+        let h = Handler::new("node", tx);
+        h.handle(request("printf x", false)).await;
+        while rx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let cancel = Envelope::new(
+            "late",
+            "node",
+            Some("exec".into()),
+            Message::ExecCancel(ExecCancel {}),
+        );
+        let (_, (result, rejected)) = tokio::join!(h.handle(cancel), async {
+            let mut result = None;
+            let mut rejected = false;
+            while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
+                match e.message {
+                    Message::ExecStream(_) => {}
+                    Message::ExecResult(r) => result = Some(r),
+                    Message::Error(err) => {
+                        assert_eq!(e.r#ref.as_deref(), Some("late"));
+                        assert_eq!(err.r#ref, e.r#ref);
+                        assert_eq!(err.code, ErrorCode::NotFound);
+                        rejected = true;
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+                if result.is_some() && rejected {
+                    break;
+                }
+            }
+            (result.unwrap(), rejected)
+        });
+        assert!(result.cancelled || rejected, "cancel silently lost");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reports_actual_termination_signal_name() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(4);
+        let h = Handler::new("node", tx);
+        h.handle(request("kill -TERM $$", false)).await;
+        let Message::ExecResult(r) = rx.recv().await.unwrap().message else {
+            panic!("expected exec.result");
+        };
+        assert_eq!(r.signal.as_deref(), Some("SIGTERM"));
+        assert_eq!(r.exit_code, None);
+        assert!(!r.cancelled && !r.timed_out);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn unknown_stdin_is_not_found() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (tx, mut rx) = mpsc::channel(64);
