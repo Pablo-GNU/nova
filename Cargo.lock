@@ -526,6 +526,7 @@ dependencies = [
 name = "nova-core"
 version = "0.1.0"
 dependencies = [
+ "nova-proto",
  "rusqlite",
  "sha2",
  "tempfile",

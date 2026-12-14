@@ -978,6 +978,21 @@ impl Store {
         )?)
     }
 
+    /// Like [`Store::expire_queued`] but returns the tasks it expired (state `expired`,
+    /// `finished_at = now`), oldest first, in the same single statement.
+    pub fn take_expired(&self, now: i64) -> Result<Vec<Task>> {
+        let mut v = collect(
+            &self.conn,
+            "UPDATE tasks SET state = 'expired', finished_at = ?1
+             WHERE state = 'queued' AND ttl IS NOT NULL AND created_at + ttl <= ?1
+             RETURNING *",
+            [now],
+            task_row,
+        )?;
+        v.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        Ok(v)
+    }
+
     // ---------- settings ----------
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {

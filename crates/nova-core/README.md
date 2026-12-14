@@ -1,4 +1,4 @@
-# nova-core (storage)
+# nova-core (storage and runtime bookkeeping)
 
 SQLite storage for nova-core, per `docs/design/phase-1.md` §7 and §5. Library only.
 
@@ -92,3 +92,28 @@ Detecting these needs an external anchor, e.g. periodically exporting the head h
 off-host or to write-once storage and comparing it with the database (§5.3: shipping the log
 off-host is a later hardening item). Triggers can also be dropped by anyone with write access to
 the file, so they only guard against accidental or API-level misuse.
+
+## Runtime bookkeeping (`runtime`, design §6.3)
+
+`runtime::Runtime::new(&Store)`: pure bookkeeping, no sockets or timers; every call takes `now`.
+Depends on `nova-proto` only for `ErrorCode`.
+
+- `node_online(id, now)`: after `hello`. Sets status `online`, `last_seen`, audits `node.online`
+  (only on a real transition; a repeated hello just moves `last_seen`), sweeps expired tasks
+  (audited `task.expired`), then starts the node's still-valid queued tasks (`start_task(now)`,
+  audited `task.dequeued`) and returns them oldest first in `Reconnect.deliver`. Revoked or
+  unknown nodes are an `Err` and nothing changes.
+- `node_offline(id, reason, now)`: on the Offline event / EOF. Marks the node and its online
+  descendants offline (audited `node.offline` with the reason); a revoked node stays revoked.
+  `reset_all_offline(now)` does the same for every online node at core start.
+- `dispatch(DispatchRequest, now)` returns `Dispatch::Deliver(task)` (online; a `running` task row
+  is stored), `Queued(task)` (offline and `queue_ttl_secs = Some(ttl > 0)`), or
+  `Rejected { code, message }`: `ErrorCode::Offline` (offline, not queued; nothing stored, audited
+  `task.rejected`), `Invalid` (ttl <= 0), `NotFound` (unknown, revoked or control target, via
+  `Store::exec_target`).
+- `sweep(now)` expires every queued task with `created_at + ttl <= now` (all nodes) through
+  `Store::take_expired` (an `expire_queued` that returns the rows), audits each, returns them.
+- Child nodes (e.g. `win-desktop/wsl`) are ordinary rows with `parent_id`; a parent going offline takes
+  its descendants offline, a parent coming online does not bring children online.
+- Not here: deliver-now tasks are not audited (exec/fs auditing belongs to T6), and no link to
+  `nova-link` yet; the caller maps session events to these calls.
