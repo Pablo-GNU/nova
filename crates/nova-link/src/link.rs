@@ -28,8 +28,29 @@ pub(crate) enum Link {
     Lines {
         r: BufReader<ReadHalf<BoxIo>>,
         w: WriteHalf<BoxIo>,
+        /// Partial incoming line (kept across cancelled reads).
         buf: Vec<u8>,
+        /// Outgoing bytes not yet written. A write that was cancelled (or timed out) leaves
+        /// its remainder here and the next write finishes it first, so a line is never torn.
+        out: Vec<u8>,
     },
+}
+
+/// A line without its actual terminator (`\n`, or `\r\n`); nothing else is stripped.
+pub(crate) fn line_body(line: &[u8]) -> &[u8] {
+    let body = line.strip_suffix(b"\n").unwrap_or(line);
+    body.strip_suffix(b"\r").unwrap_or(body)
+}
+
+async fn drain(w: &mut WriteHalf<BoxIo>, out: &mut Vec<u8>) -> Result<(), LinkError> {
+    while !out.is_empty() {
+        let n = w.write(out).await.map_err(io)?;
+        if n == 0 {
+            return Err(LinkError::Closed);
+        }
+        out.drain(..n);
+    }
+    w.flush().await.map_err(io)
 }
 
 fn io(e: impl std::fmt::Display) -> LinkError {
@@ -43,6 +64,7 @@ impl Link {
             r: BufReader::new(r),
             w,
             buf: Vec::new(),
+            out: Vec::new(),
         }
     }
 
@@ -50,9 +72,10 @@ impl Link {
         matches!(self, Link::Ws(_))
     }
 
-    /// Read the next message. `Err(Oversize)` when it exceeds `max` bytes (the WebSocket
-    /// layer is configured with the same cap, so it never buffers more).
-    pub(crate) async fn read(&mut self, max: usize) -> Result<Raw, LinkError> {
+    /// Read the next message. `Err(Oversize)` when it exceeds the cap: for a line, `max_line`
+    /// bytes of body (terminator not counted); a WebSocket message is capped by the library
+    /// (see `ws_config`), so it never buffers more. Cancellation safe.
+    pub(crate) async fn read(&mut self, max_line: usize) -> Result<Raw, LinkError> {
         match self {
             Link::Ws(ws) => loop {
                 match ws.next().await {
@@ -72,8 +95,9 @@ impl Link {
                 }
             },
             Link::Lines { r, buf, .. } => loop {
-                // `buf` keeps partial data, so this loop is cancellation safe.
-                let room = (max + 2).saturating_sub(buf.len()) as u64;
+                // `buf` keeps partial data, so this loop is cancellation safe. Room for the
+                // body plus a CRLF; the exact check is on the body once the line is complete.
+                let room = (max_line + 2).saturating_sub(buf.len()) as u64;
                 if room == 0 {
                     return Err(LinkError::Oversize);
                 }
@@ -84,9 +108,7 @@ impl Link {
                     .map_err(io)?;
                 if buf.ends_with(b"\n") {
                     let line = std::mem::take(buf);
-                    let body = line.strip_suffix(b"\n").unwrap_or(&line);
-                    let body = body.strip_suffix(b"\r").unwrap_or(body);
-                    if body.len() > max {
+                    if line_body(&line).len() > max_line {
                         return Err(LinkError::Oversize);
                     }
                     return Ok(String::from_utf8(line).map_or(Raw::Invalid, Raw::Text));
@@ -98,12 +120,16 @@ impl Link {
         }
     }
 
+    /// Write one text message. Cancellation safe: bytes already accepted for a line stay queued
+    /// and are written before anything else, so a dropped future never leaves a torn line
+    /// followed by another message (the cancelled message itself is still delivered later).
     pub(crate) async fn write_text(&mut self, s: String) -> Result<(), LinkError> {
         match self {
             Link::Ws(ws) => ws.send(Ws::text(s)).await.map_err(io),
-            Link::Lines { w, .. } => {
-                w.write_all(s.as_bytes()).await.map_err(io)?;
-                w.flush().await.map_err(io)
+            Link::Lines { w, out, .. } => {
+                drain(w, out).await?;
+                out.extend_from_slice(s.as_bytes());
+                drain(w, out).await
             }
         }
     }

@@ -541,6 +541,7 @@ dependencies = [
  "nova-pki",
  "nova-proto",
  "rustls",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

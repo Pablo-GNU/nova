@@ -9,40 +9,53 @@ Out of scope here: offline bookkeeping and TTL queue (T4b), pairing (T5), exec/f
 | Transport | Framing | Peer identity |
 |-----------|---------|---------------|
 | WebSocket over CNSA mTLS (`Acceptor::accept`, `Dialer::connect`) | text = JSON envelope (`decode_frame`), binary = `nova-proto` frame | `nova_pki::verify_client_chain` on the client certificate: id, role, serial |
-| Unix socket (`accept_unix`) | one JSON object per LF line (`decode_line`) | kernel credentials (`SO_PEERCRED`) mapped by a **caller policy** to a `Peer`; `None` rejects before any message |
+| Unix socket (`accept_unix`, `cfg(unix)` only: absent on Windows) | one JSON object per LF line (`decode_line`) | kernel credentials (`SO_PEERCRED`) mapped by a **caller policy** to a `Peer`; `None` rejects before any message |
 | stdio / any `Io` (`Session::stdio`, `Session::from_io`) | same lines | supplied by the caller (`Some(Peer)` on the accepting side) |
 
 Binary frames exist only on WebSocket (`BinaryUnsupported` otherwise).
 
 ## Gate (every received message, in order)
 
-1. size: WebSocket/line read capped at `max(max_envelope_bytes, max_frame_bytes)`; over the cap = `error: invalid`, then the session ends (`LinkError::Oversize`). Text over `max_envelope_bytes`, JSON nesting over 64 (`MAX_JSON_DEPTH`), undecodable envelope or a frame over `max_frame_bytes` = `error: invalid`, dropped, session continues. Defaults 1 MiB / 4096.
-2. major: `v != 1` = `error: unsupported`, then `LinkError::Version`.
-3. role ACL (nova-control §5.5), role from the certificate/policy: node may send `hello`, `heartbeat`, `error`, `inventory.report`, `exec.stream|result`, `fs.result`; control may send `hello`, `heartbeat`, `error`, `control.*|notify.*|confirm.*|avatar.*` and binary frames; request kinds (`exec.request|stdin|cancel`, `fs.list|read|write|mkdir`) are accepted from nobody. Violation = `error: unauthorized` (ref = offending id), not delivered. `Session::send` applies the mirror rule: requests/node kinds only to a node peer, control kinds and frames only to a control (`AclDenied`).
-4. `Envelope::refusal()` = `error: unsupported`, not delivered. An unknown kind that has a `ref` is dropped and counted (`Session::dropped`) instead of answered.
+1. size: a line is capped at `max_envelope_bytes` of **body** (only its real `\n`/`\r\n` terminator is not counted; no slack); a WebSocket message at `max(max_envelope_bytes, max_frame_bytes)` by the library. Over the cap = `error: invalid`, then the session ends (`LinkError::Oversize`). A text over `max_envelope_bytes`, JSON nesting over 64 (`MAX_JSON_DEPTH`) or a frame over `max_frame_bytes` = `error: invalid`, dropped, session continues. Defaults 1 MiB / 4096.
+2. bounded header: only `v`, `id`, `node`, `type` are read (the payload is skipped, not typed); a repeated header key or a missing `type` = `invalid`. `v != 1` = `error: unsupported`, then `LinkError::Version`.
+3. role ACL on the **wire `type` string** (nova-control §5.5), before the payload is decoded: so an unauthorized kind answers `unauthorized` even with a malformed payload, and a `Message::Unknown` named like a known kind is classified as that kind (never a bypass). Accepting side, by the certificate/policy role: node may send `hello`, `heartbeat`, `error`, `inventory.report`, `exec.stream|result`, `fs.result`; control may send `hello`, `heartbeat`, `error`, `control.*|notify.*|confirm.*|avatar.*` and binary frames; request kinds (`exec.request|stdin|cancel`, `fs.list|read|write|mkdir`) are accepted from nobody. **Dialing side**, by its own role (`hello.app`: `control`, else node): a node accepts requests and the common kinds only (no control kinds, no node reports, no binary frames); a control accepts control kinds, common kinds and frames only (no exec/fs). Violation = `error: unauthorized` (ref = offending id), not delivered. `Session::send` applies the mirror rule on the accepting side: requests/node kinds only to a node peer, control kinds and frames only to a control (`AclDenied`).
+4. origin (accepting side): the envelope `node` must be the authenticated id, or for a **node** a child path `<id>/<child>` (design phase-1 §2, e.g. `win-desktop/wsl`) whose segments are non-empty and not `.`/`..`; a control has no children. The hello envelope's origin must be the id exactly. Mismatch = `unauthorized`, dropped.
+5. full typed decode, then `Envelope::refusal()` = `error: unsupported`, not delivered. An unknown kind that has a `ref` is dropped and counted (`Session::dropped`). `unsupported` replies are limited per session to a burst of 10 then 1 per second (nova-control §5.1); beyond that the message is dropped and counted.
 
 Only then does `Session::next()` return an `Event`. `next()` fails with `NotReady` before the hello.
 
 ## Handshake
 
-`Session::serve_hello(&HelloPolicy)` (accepting) / `client_hello(&Hello)` (dialing). `accepted_minor = min(hello.protocol_minor, PROTOCOL_MINOR)`; a different `protocol_version` is refused (`unsupported`, `LinkError::Version`). The role is never read from hello: `hello.node_id` must equal the peer id and `hello.app` must agree with the role (node: absent or `client`; control: `control`), else `unauthorized`. A control hello whose capabilities have no `audio_out`, `screen` and `leds` is `invalid`. Capabilities never grant authority.
+`Session::serve_hello(&HelloPolicy)` (accepting) / `client_hello(&Hello)` (dialing). `accepted_minor = min(hello.protocol_minor, PROTOCOL_MINOR)`; a different `protocol_version` is refused (`unsupported`, `LinkError::Version`). The role is never read from hello: `hello.node_id` must equal the peer id and `hello.app` must agree with the role (node: absent or `client`; control: `control`), else `unauthorized`. A control hello without `capabilities`, or whose capabilities have none of `audio_out`, `screen`, `leds`, is `invalid`. Capabilities never grant authority.
 
 ## Certificates and revocation
 
-`Acceptor::accept` runs the TLS handshake, `verify_client_chain` (injectable clock), then the caller's `Revocation` closure (`CertStatus::Valid | Revoked | Unknown`, same semantics as nova-core; anything but `Valid` is `LinkError::Rejected`), all before the WebSocket upgrade, so a rejected peer gets no message processing at all. The closure receives the verified `ClientIdentity` so it can also compare the role with the stored one.
+`Acceptor::accept` runs the TLS handshake, `verify_client_chain` (injectable clock), then the caller's `Revocation` closure (`CertStatus::Valid | Revoked | Unknown`, same semantics as nova-core; invoked **once** per connection), and only then lets the session read messages. A failed verification, expiry, `Revoked` or `Unknown` is `LinkError::Rejected` on the accepting side and is answered with **HTTP 403 on the WebSocket upgrade** (the only bytes read from that peer are the upgrade request), so the dialer gets `LinkError::Refused` (also for a TLS certificate alert) and never retries it. The closure receives the verified `ClientIdentity` so it can also compare the role with the stored one.
 
 ## Heartbeat
 
-`HelloPolicy::heartbeat_interval_secs` (default 15) is sent in `hello_ack` and adopted by the dialer. While waiting, `next()` yields `Event::Missed(n)` per silent interval and `Event::Offline` from the 3rd (`OFFLINE_MISSED_HEARTBEATS`); any received message resets the count. `send_heartbeat(ts)` sends one. Marking the node offline is the caller's job.
+`HelloPolicy::heartbeat_interval_secs` (default 15) is clamped to `MIN_HEARTBEAT_SECS..=MAX_HEARTBEAT_SECS` (1..=3600) and sent in `hello_ack`; the dialer adopts it and refuses (`LinkError::Handshake`) a `hello_ack` outside that range (`0` included). While waiting, `next()` yields `Event::Missed(n)` per silent interval and `Event::Offline` from the 3rd (`OFFLINE_MISSED_HEARTBEATS`); any received message resets the count. `send_heartbeat(ts)` sends one. Marking the node offline is the caller's job.
+
+## Deadlines (`Config::timeouts`, `Timeouts`)
+
+| Field | Default | Bounds |
+|-------|---------|--------|
+| `handshake` | 10 s | `Acceptor::accept`: TLS handshake + certificate checks + WebSocket upgrade (`LinkError::Timeout("handshake")`) |
+| `hello` | 10 s | waiting for the peer's hello (`serve_hello`) or hello_ack (`client_hello`), in total, junk the gate refuses included (`Timeout("hello")`) |
+| `dial` | 30 s | one whole dial attempt: TCP, TLS, upgrade, hello (`Timeout("dial")`, retried like an I/O error) |
+| `write` | 5 s | one write: a gate error reply or a `send`. On expiry the session is finished: `next()`/`send()` return `Timeout("write")`, so a peer that never reads cannot hold heartbeat/offline detection |
+
+Writes on line links are cancellation safe: bytes already accepted for a line stay queued and are written before anything else, so dropping a `next()` or `send()` future never leaves a torn line followed by another message (the cancelled message itself is still delivered later). `next()` reads are cancellation safe (partial lines are kept). WebSocket sends are queued by the library.
 
 ## Dial / reconnect
 
-`Dialer::connect(&hello, max_attempts)`: TCP + TLS + WebSocket + hello; I/O failures retry with `Backoff` (default 1 s doubling to 60 s, jitter in `[d/2, d]`); a peer refusal (version, identity, remote `error`) is final. After a drop the caller calls `connect` again.
+`Dialer::connect(&hello, max_attempts)`: TCP + TLS + WebSocket + hello; I/O failures and timeouts retry with `Backoff` (default 1 s doubling to 60 s, jitter in `[d/2, d]`); a refusal is final: the server refused our certificate (`LinkError::Refused`), or the peer refused the hello (version, identity, remote `error`). After a drop the caller calls `connect` again.
 
 ## Dependencies
 
-`tokio 1`, `tokio-rustls 0.26` (no default features), `tokio-tungstenite 0.30` (`handshake` only; TLS is ours), `rustls =0.23.49` (same pin as nova-pki), `aws-lc-rs =1.20.0` (ids, jitter), `futures-util 0.3`, `thiserror 2`.
+`serde`/`serde_json` (bounded header only), `tokio 1`, `tokio-rustls 0.26` (no default features), `tokio-tungstenite 0.30` (`handshake` only; TLS is ours), `rustls =0.23.49` (same pin as nova-pki), `aws-lc-rs =1.20.0` (ids, jitter), `futures-util 0.3`, `thiserror 2`.
 
 ## Tests
 
-`cargo test -p nova-link` (`tests/link.rs`): mTLS WebSocket loopback, minor/major negotiation, revoked/unknown, role from certificate, ACL, refusal, limits, Unix + stdio, heartbeat (paused clock), reconnect, backoff.
+`cargo test -p nova-link` (`tests/link.rs`, plus unit tests in `session.rs`): mTLS WebSocket loopback, minor/major negotiation, final certificate refusals (revoked/unknown/expired, one revocation call), role from certificate, ACL by wire type in both directions, ACL before decode, origin binding, exact caps, limits, Unix (unix only) + stdio, heartbeat (paused clock), deadlines against stalled peers, cancel safety, interval clamp, `unsupported` rate limit, reconnect, backoff.
+The crate is meant to compile for Windows (Unix-socket code is `cfg(unix)`); `cargo check --target x86_64-pc-windows-msvc` needs a Windows-capable C toolchain for `aws-lc-sys` and was not run here.

@@ -90,6 +90,16 @@ pub(crate) struct Staged {
 thread_local! {
     /// Test switch: behave as if the filesystem has no hard links.
     pub(crate) static FORCE_NO_HARD_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test switch: `hard_link` fails with this error kind.
+    pub(crate) static FORCE_LINK_ERROR: std::cell::Cell<Option<std::io::ErrorKind>> = const { std::cell::Cell::new(None) };
+}
+
+/// Errors that mean "this filesystem or user cannot make hard links" (no support, `EPERM` on
+/// links, link across devices). Only these fall back to creating the final name; anything else
+/// (no space, I/O error, missing directory, ...) is a real failure and propagates.
+fn hard_link_unsupported(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(kind, Unsupported | PermissionDenied | CrossesDevices)
 }
 
 fn create_new(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
@@ -156,7 +166,13 @@ impl Staged {
         let forced = FORCE_NO_HARD_LINK.with(|f| f.get());
         #[cfg(not(test))]
         let forced = false;
-        let linked = if forced {
+        #[cfg(test)]
+        let injected = FORCE_LINK_ERROR.with(|f| f.get());
+        #[cfg(not(test))]
+        let injected: Option<std::io::ErrorKind> = None;
+        let linked = if let Some(k) = injected {
+            Err(std::io::Error::from(k))
+        } else if forced {
             Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
         } else {
             std::fs::hard_link(&self.tmp, target)
@@ -164,7 +180,8 @@ impl Staged {
         match linked {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e.into()),
-            Err(_) => self.copy_new(target),
+            Err(e) if hard_link_unsupported(e.kind()) => self.copy_new(target),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -239,6 +256,42 @@ mod tests {
             .unwrap();
         assert!(temps(d.path()).is_empty());
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    }
+
+    #[test]
+    fn only_unsupported_link_errors_fall_back_to_a_copy() {
+        use std::io::ErrorKind::*;
+        for k in [Unsupported, PermissionDenied, CrossesDevices] {
+            assert!(hard_link_unsupported(k), "{k:?}");
+            FORCE_LINK_ERROR.with(|f| f.set(Some(k)));
+            let d = tempfile::tempdir().unwrap();
+            let target = d.path().join("x");
+            let r = stage(&target, b"fresh", 0o600).unwrap().link_new(&target);
+            FORCE_LINK_ERROR.with(|f| f.set(None));
+            r.unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"fresh", "{k:?}");
+        }
+        for k in [
+            Other,
+            NotFound,
+            StorageFull,
+            TimedOut,
+            Interrupted,
+            ReadOnlyFilesystem,
+        ] {
+            assert!(!hard_link_unsupported(k), "{k:?}");
+            FORCE_LINK_ERROR.with(|f| f.set(Some(k)));
+            let d = tempfile::tempdir().unwrap();
+            let target = d.path().join("x");
+            let r = stage(&target, b"fresh", 0o600).unwrap().link_new(&target);
+            FORCE_LINK_ERROR.with(|f| f.set(None));
+            assert!(
+                matches!(&r, Err(Error::Io(e)) if e.kind() == k),
+                "{k:?}: {r:?}"
+            );
+            assert!(!target.exists(), "no fallback copy for {k:?}");
+            assert!(temps(d.path()).is_empty(), "{k:?}");
+        }
     }
 
     #[test]

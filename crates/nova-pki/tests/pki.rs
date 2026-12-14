@@ -682,12 +682,17 @@ fn lone_key_file_is_an_incomplete_ca_for_load_and_save() {
     ] {
         assert!(matches!(e, Error::IncompleteCa(_)), "{e:?}");
         let msg = e.to_string();
-        assert!(msg.contains("ca.key") && msg.contains("remove"), "{msg}");
+        assert!(msg.contains("ca.key"), "{msg}");
+        assert!(
+            msg.contains("move") && msg.contains("back up") && msg.contains("investigate"),
+            "{msg}"
+        );
+        assert!(!msg.contains("remove") && !msg.contains("delete"), "{msg}");
         assert!(msg.contains(&dir.path().display().to_string()), "{msg}");
     }
     assert!(dir.path().join("ca.key").exists());
-    // Following the advice recovers.
-    std::fs::remove_file(dir.path().join("ca.key")).unwrap();
+    // Following the advice (move the key away) recovers.
+    std::fs::rename(dir.path().join("ca.key"), dir.path().join("ca.key.bak")).unwrap();
     ca.save(dir.path()).unwrap();
     Ca::load(dir.path()).unwrap();
 }

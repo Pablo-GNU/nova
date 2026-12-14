@@ -28,8 +28,10 @@ algorithms but not a validated cryptographic module. The build needs a C compile
   Temp files are removed on every failure path. On a filesystem without hard links the move
   falls back to creating the final name exclusively (never clobbering) and fsyncing; a crash
   there can leave a partial file. If a crash leaves `ca.key` without `ca.crt`, `Ca::load` and
-  `Ca::save` return `Error::IncompleteCa`: remove `ca.key` from the CA directory and generate
-  the CA again.
+  `Ca::save` return `Error::IncompleteCa`: move `ca.key` out of the CA directory and back it up (never delete it blindly), investigate
+  why the save was interrupted, then generate the CA again. The link fallback applies only to
+  "hard links unsupported" errors (`Unsupported`, `PermissionDenied`, `CrossesDevices`); any other
+  error (no space, I/O, ...) propagates.
 - `PkiKey`: ML-DSA-87 key pair for clients, controls and the core server. `generate`, `save`/`load`
   (`0600`), `csr_der()`, `spki_fingerprint()`.
 - `Ca::issue_client(csr_der, id, role, now)`: the client sends a **CSR** (design §4.2 step 5);

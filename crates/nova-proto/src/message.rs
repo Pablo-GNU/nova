@@ -31,6 +31,11 @@ macro_rules! messages {
         }
 
         impl Message {
+            /// Every wire `type` this crate decodes to a typed variant. A
+            /// [`Message::Unknown`] never carries one of these names when it was
+            /// decoded; consumers that classify by `type` use this to guard against drift.
+            pub const KNOWN_TYPES: &'static [&'static str] = &[$($name),*];
+
             /// The wire `type` string.
             pub fn type_name(&self) -> &str {
                 match self {

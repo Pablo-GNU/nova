@@ -52,3 +52,17 @@ fn misspelled_limits_respect_policy_and_critical_fields() {
         }
     }
 }
+
+#[test]
+fn known_types_lists_every_typed_kind_and_decodes_to_it() {
+    for t in Message::KNOWN_TYPES {
+        let line = format!(r#"{{"v":1,"id":"a","node":"n","type":"{t}","payload":{{}}}}"#);
+        // a typed kind never decodes to Unknown, even when its (empty) payload is rejected
+        if let Ok(e) = decode_frame(&line) {
+            assert_eq!(e.message.type_name(), *t);
+            assert!(!matches!(e.message, Message::Unknown(_)), "{t}");
+        }
+    }
+    assert_eq!(Message::KNOWN_TYPES.len(), 15);
+    assert!(Message::KNOWN_TYPES.contains(&"fs.result") && Message::KNOWN_TYPES.contains(&"error"));
+}

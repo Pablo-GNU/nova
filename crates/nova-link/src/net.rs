@@ -5,9 +5,15 @@ use std::time::Duration;
 
 use nova_pki::{verify_client_chain, ClientIdentity};
 use nova_proto::{Hello, HelloAck, Role};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
+use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::Error as WsError;
 
 use crate::link::{BoxIo, Io};
 use crate::{Config, LinkError, Peer, Session};
@@ -76,28 +82,39 @@ impl Acceptor {
         self
     }
 
-    /// TLS handshake, identity from the client certificate, revocation check, then the
-    /// WebSocket upgrade. Nothing is read from the peer unless every step passed; the caller
-    /// then runs [`Session::serve_hello`].
+    /// TLS handshake, identity from the client certificate, revocation check (exactly once),
+    /// then the WebSocket upgrade, all within `Timeouts::handshake`. A certificate that fails
+    /// verification or revocation is refused with HTTP 403 on the upgrade (so the dialer can
+    /// tell a refusal from a transient failure) and no message is ever read; the caller then
+    /// runs [`Session::serve_hello`].
     pub async fn accept(&self, tcp: impl Io) -> Result<Session, LinkError> {
+        timeout(self.cfg.timeouts.handshake, self.accept_inner(tcp))
+            .await
+            .map_err(|_| LinkError::Timeout("handshake"))?
+    }
+
+    async fn accept_inner(&self, tcp: impl Io) -> Result<Session, LinkError> {
         let tls = self.tls.accept(tcp).await.map_err(io)?;
-        let certs = tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .ok_or_else(|| LinkError::Rejected("no client certificate".into()))?;
-        let id = verify_client_chain(certs, &self.ca_cert_der, (self.clock)())
-            .map_err(|e| LinkError::Rejected(e.to_string()))?;
-        match (self.revocation)(&id) {
-            CertStatus::Valid => {}
-            s => return Err(LinkError::Rejected(format!("certificate {:?}", s))),
-        }
-        let ws = tokio_tungstenite::accept_async_with_config(
+        let verdict = self.verdict(&tls);
+        let refusal = verdict.as_ref().err().cloned();
+        let callback = move |_: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+            match &refusal {
+                None => Ok(resp),
+                Some(_) => {
+                    let mut r = ErrorResponse::new(Some("certificate refused".to_owned()));
+                    *r.status_mut() = StatusCode::FORBIDDEN;
+                    Err(r)
+                }
+            }
+        };
+        let ws = tokio_tungstenite::accept_hdr_async_with_config(
             Box::new(tls) as BoxIo,
+            callback,
             Some(ws_config(&self.cfg)),
         )
-        .await
-        .map_err(io)?;
+        .await;
+        let id = verdict.map_err(LinkError::Rejected)?;
+        let ws = ws.map_err(io)?;
         let role = match id.role {
             nova_pki::Role::Node => Role::Node,
             nova_pki::Role::Control => Role::Control,
@@ -112,8 +129,27 @@ impl Acceptor {
             }),
         ))
     }
+
+    /// Chain verification then the revocation closure (called here once per connection).
+    fn verdict(
+        &self,
+        tls: &tokio_rustls::server::TlsStream<impl Io>,
+    ) -> Result<ClientIdentity, String> {
+        let certs = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .ok_or_else(|| "no client certificate".to_owned())?;
+        let id = verify_client_chain(certs, &self.ca_cert_der, (self.clock)())
+            .map_err(|e| e.to_string())?;
+        match (self.revocation)(&id) {
+            CertStatus::Valid => Ok(id),
+            s => Err(format!("certificate {s:?}")),
+        }
+    }
 }
 
+#[cfg(unix)]
 /// Operating-system credentials of a Unix-socket peer (`SO_PEERCRED`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerCred {
@@ -125,6 +161,7 @@ pub struct PeerCred {
 /// Accept a Unix-socket peer. A local socket is not trusted for being local (design §4.3): the
 /// caller's `policy` maps the kernel-reported credentials to a [`Peer`] (operator uid, or the
 /// node approved for that uid) or returns `None` to reject before any message is read.
+#[cfg(unix)]
 pub fn accept_unix(
     stream: UnixStream,
     cfg: Config,
@@ -198,13 +235,24 @@ impl Dialer {
         }
     }
 
+    /// One attempt: TCP, TLS, WebSocket upgrade, hello, all within `Timeouts::dial`.
+    async fn attempt(&self, hello: &Hello) -> Result<(Session, HelloAck), LinkError> {
+        timeout(self.cfg.timeouts.dial, async {
+            let mut s = self.dial().await?;
+            let ack = s.client_hello(hello).await?;
+            Ok((s, ack))
+        })
+        .await
+        .map_err(|_| LinkError::Timeout("dial"))?
+    }
+
     async fn dial(&self) -> Result<Session, LinkError> {
         let tcp = TcpStream::connect(&self.addr).await.map_err(io)?;
         let name = rustls::pki_types::ServerName::try_from(self.server_name.clone()).map_err(io)?;
         let tls = TlsConnector::from(self.tls.clone())
             .connect(name, tcp)
             .await
-            .map_err(io)?;
+            .map_err(refusal_or_io)?;
         let url = format!("wss://{}/", self.server_name);
         let (ws, _) = tokio_tungstenite::client_async_with_config(
             url,
@@ -212,13 +260,21 @@ impl Dialer {
             Some(ws_config(&self.cfg)),
         )
         .await
-        .map_err(io)?;
+        .map_err(|e| match e {
+            WsError::Http(r) if matches!(r.status().as_u16(), 401 | 403) => {
+                LinkError::Refused(format!("HTTP {}", r.status()))
+            }
+            WsError::Io(e) => refusal_or_io(e),
+            e => io(e),
+        })?;
         Ok(Session::ws(ws, self.cfg.clone(), None))
     }
 
-    /// Dial and handshake, retrying with backoff on connection and I/O failures (core down or
-    /// restarting). A refusal by the peer (version, identity) is final and returned at once.
-    /// `max_attempts = None` retries forever.
+    /// Dial and handshake, retrying with backoff on transient failures (core down or
+    /// restarting, I/O errors, timeouts). A refusal is final and returned at once: the server
+    /// refused our certificate ([`LinkError::Refused`]), or the peer refused the hello
+    /// (version, identity, remote `error`). `max_attempts = None` retries transient failures
+    /// forever.
     pub async fn connect(
         &self,
         hello: &Hello,
@@ -226,14 +282,8 @@ impl Dialer {
     ) -> Result<(Session, HelloAck), LinkError> {
         let mut attempt = 0u32;
         loop {
-            let r = async {
-                let mut s = self.dial().await?;
-                let ack = s.client_hello(hello).await?;
-                Ok((s, ack))
-            }
-            .await;
-            match r {
-                Err(e @ (LinkError::Io(_) | LinkError::Closed)) => {
+            match self.attempt(hello).await {
+                Err(e @ (LinkError::Io(_) | LinkError::Closed | LinkError::Timeout(_))) => {
                     attempt += 1;
                     if max_attempts.is_some_and(|m| attempt >= m) {
                         return Err(e);
@@ -243,5 +293,31 @@ impl Dialer {
                 r => return r,
             }
         }
+    }
+}
+
+/// A TLS certificate alert from the server means it refused our certificate (TLS 1.3 reports
+/// it on the first read after the handshake): final, not transient.
+fn refusal_or_io(e: std::io::Error) -> LinkError {
+    use rustls::AlertDescription as A;
+    let alert = e
+        .get_ref()
+        .and_then(|i| i.downcast_ref::<rustls::Error>())
+        .and_then(|r| match r {
+            rustls::Error::AlertReceived(a) => Some(*a),
+            _ => None,
+        });
+    match alert {
+        Some(
+            a @ (A::BadCertificate
+            | A::UnsupportedCertificate
+            | A::CertificateRevoked
+            | A::CertificateExpired
+            | A::CertificateUnknown
+            | A::UnknownCA
+            | A::AccessDenied
+            | A::CertificateRequired),
+        ) => LinkError::Refused(format!("TLS alert {a:?}")),
+        _ => io(e),
     }
 }

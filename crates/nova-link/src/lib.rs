@@ -9,8 +9,14 @@ mod net;
 mod session;
 
 pub use link::{BoxIo, Io};
-pub use net::{accept_unix, Acceptor, Backoff, CertStatus, Dialer, PeerCred, Revocation};
-pub use session::{Event, HelloPolicy, Negotiated, Session};
+#[cfg(unix)]
+pub use net::{accept_unix, PeerCred};
+pub use net::{Acceptor, Backoff, CertStatus, Dialer, Revocation};
+pub use session::{
+    Event, HelloPolicy, Negotiated, Session, MAX_HEARTBEAT_SECS, MIN_HEARTBEAT_SECS,
+};
+
+use std::time::Duration;
 
 use nova_proto::{ErrorCode, Role};
 
@@ -33,11 +39,38 @@ impl Default for Limits {
 /// Maximum JSON nesting depth accepted from a peer (nova-control §5.1).
 pub const MAX_JSON_DEPTH: usize = 64;
 
-/// Per-session settings: the `node` written in envelopes this side originates, and limits.
+/// Deadlines that keep a stalled or hostile peer from holding a task forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    /// Accepting side: TLS handshake plus WebSocket upgrade (default 10 s).
+    pub handshake: Duration,
+    /// Waiting for the peer's hello (`serve_hello`) or hello_ack (`client_hello`) (default 10 s).
+    pub hello: Duration,
+    /// One whole dial attempt: TCP, TLS, WebSocket upgrade and hello (default 30 s).
+    pub dial: Duration,
+    /// One write (a gate error reply or a `send`); on expiry the session is closed with
+    /// [`LinkError::Timeout`] instead of blocking heartbeat detection (default 5 s).
+    pub write: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            handshake: Duration::from_secs(10),
+            hello: Duration::from_secs(10),
+            dial: Duration::from_secs(30),
+            write: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Per-session settings: the `node` written in envelopes this side originates, limits and
+/// deadlines.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub node: String,
     pub limits: Limits,
+    pub timeouts: Timeouts,
 }
 
 impl Config {
@@ -45,6 +78,7 @@ impl Config {
         Self {
             node: node.into(),
             limits: Limits::default(),
+            timeouts: Timeouts::default(),
         }
     }
 }
@@ -69,9 +103,17 @@ pub enum LinkError {
     Oversize,
     #[error("unsupported protocol major {0}")]
     Version(u64),
-    /// Peer refused before any message was processed (certificate, revocation, local policy).
+    /// This side refused the peer before any message was processed (certificate, revocation,
+    /// local policy).
     #[error("peer rejected: {0}")]
     Rejected(String),
+    /// Dialing side: the server refused our certificate (HTTP 403 on the upgrade or a TLS
+    /// certificate alert). Final: it is never retried.
+    #[error("refused by the server: {0}")]
+    Refused(String),
+    /// A deadline from [`Timeouts`] expired (the name says which).
+    #[error("timeout: {0}")]
+    Timeout(&'static str),
     #[error("handshake failed: {0}")]
     Handshake(String),
     /// The remote end answered the handshake with an `error`.
