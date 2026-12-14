@@ -1,9 +1,10 @@
-//! Presence-only TLS listener.
+//! TLS listener with presence and queued delivery.
 use crate::{
     runtime::Runtime,
     storage::{self, Store},
 };
 use nova_link::{Acceptor, CertStatus, Event, HelloPolicy};
+use nova_proto::Envelope;
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -13,7 +14,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{mpsc, watch},
     task::{JoinHandle, JoinSet},
 };
 
@@ -54,7 +55,10 @@ pub async fn start(config: Config) -> Result<ServeHandle, Error> {
     let listener = TcpListener::bind(config.listen).await?;
     Runtime::new(&store).reset_all_offline(now())?;
     let local_addr = listener.local_addr()?;
-    let shared = Arc::new(Mutex::new((store, HashMap::<String, usize>::new())));
+    let shared = Arc::new(Mutex::new((
+        store,
+        HashMap::<String, mpsc::Sender<Envelope>>::new(),
+    )));
     let check = shared.clone();
     let revocation = Arc::new(move |id: &nova_pki::ClientIdentity| {
         let Ok(guard) = check.lock() else {
@@ -109,7 +113,7 @@ pub async fn start(config: Config) -> Result<ServeHandle, Error> {
     })
 }
 
-type Shared = Arc<Mutex<(Store, HashMap<String, usize>)>>;
+type Shared = Arc<Mutex<(Store, HashMap<String, mpsc::Sender<Envelope>>)>>;
 async fn connection(
     tcp: TcpStream,
     acceptor: Arc<Acceptor>,
@@ -123,55 +127,78 @@ async fn connection(
     };
     let mut session = tokio::select! { _ = shutdown.changed() => return, result = setup => match result { Ok(s) => s, Err(e) => { eprintln!("connection: {e}"); return; } } };
     let id = session.peer().expect("TLS peer").id.clone();
-    {
-        let Ok(mut guard) = shared.lock() else {
-            return;
-        };
+    let (sender, mut receiver) = mpsc::channel::<Envelope>(64);
+    let own = sender.downgrade();
+    let deliver = {
+        let Ok(mut guard) = shared.lock() else { return };
         match Runtime::new(&guard.0).node_online(&id, now()) {
-            Ok(reconnect) if reconnect.deliver.is_empty() => {
-                *guard.1.entry(id.clone()).or_default() += 1;
-            }
             Ok(reconnect) => {
-                // No command delivery in this slice: restore drained work rather than lose it.
-                let rt = Runtime::new(&guard.0);
-                if let Err(e) = rt.node_offline(&id, "delivery unavailable", now()) {
-                    eprintln!("node offline: {e}");
-                    return;
-                }
-                let ids: Vec<_> = reconnect.deliver.iter().map(|t| t.id.clone()).collect();
-                if let Err(e) = rt.requeue_undelivered(&id, &ids, now()) {
-                    eprintln!("requeue: {e}");
-                }
-                return;
+                guard.1.insert(id.clone(), sender);
+                reconnect.deliver
             }
             Err(e) => {
                 eprintln!("node online: {e}");
                 return;
             }
         }
+    };
+    let mut unsent = 0;
+    while unsent < deliver.len() {
+        let envelope = nova_proto::decode_frame(&deliver[unsent].request_json);
+        let sent = match envelope {
+            Ok(envelope) => tokio::select! {
+                _ = shutdown.changed() => false,
+                message = receiver.recv() => { drop(message); false },
+                result = session.send(&envelope) => result.is_ok(),
+            },
+            Err(e) => {
+                eprintln!("queued request: {e}");
+                false
+            }
+        };
+        if !sent {
+            break;
+        }
+        unsent += 1;
     }
-    let reason = loop {
-        tokio::select! {
-            _ = shutdown.changed() => break "shutdown",
-            event = session.next() => match event {
-                Ok(Event::Message(e)) => eprintln!("node {id}: {}", e.message.type_name()),
-                Ok(Event::Frame(_)) => eprintln!("node {id}: binary frame"),
-                Ok(Event::Missed(_)) => {},
-                Ok(Event::Offline) => break "heartbeat",
-                Err(_) => break "disconnect",
+    let reason = if unsent < deliver.len() {
+        "delivery failed"
+    } else {
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break "shutdown",
+                outbound = receiver.recv() => match outbound {
+                    Some(envelope) => if session.send(&envelope).await.is_err() { break "delivery failed" },
+                    None => break "replaced",
+                },
+                event = session.next() => match event {
+                    Ok(Event::Message(e)) => eprintln!("node {id}: {}", e.message.type_name()),
+                    Ok(Event::Frame(_)) => eprintln!("node {id}: binary frame"),
+                    Ok(Event::Missed(_)) => {},
+                    Ok(Event::Offline) => break "heartbeat",
+                    Err(_) => break "disconnect",
+                }
             }
         }
     };
     if let Ok(mut guard) = shared.lock() {
-        if let Some(count) = guard.1.get_mut(&id) {
-            *count -= 1;
-            if *count > 0 {
-                return;
+        let current = own
+            .upgrade()
+            .is_some_and(|sender| guard.1.get(&id).is_some_and(|s| s.same_channel(&sender)));
+        if current {
+            guard.1.remove(&id);
+            if let Err(e) = Runtime::new(&guard.0).node_offline(&id, reason, now()) {
+                eprintln!("node offline: {e}");
             }
         }
-        guard.1.remove(&id);
-        if let Err(e) = Runtime::new(&guard.0).node_offline(&id, reason, now()) {
-            eprintln!("node offline: {e}");
+        if unsent < deliver.len() {
+            let ids: Vec<_> = deliver[unsent..]
+                .iter()
+                .map(|task| task.id.clone())
+                .collect();
+            if let Err(e) = Runtime::new(&guard.0).requeue_undelivered(&id, &ids, now()) {
+                eprintln!("requeue: {e}");
+            }
         }
     }
 }

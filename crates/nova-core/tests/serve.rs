@@ -3,9 +3,10 @@ use nova_core::{
         init,
         serve::{self, Config},
     },
+    runtime::{Dispatch, DispatchRequest, Runtime},
     storage::{Certificate, Node, NodeStatus, Role, Store},
 };
-use nova_link::{Dialer, LinkError};
+use nova_link::{Dialer, Event, LinkError};
 use nova_pki::{Ca, PkiKey};
 use nova_proto::Hello;
 use std::{
@@ -88,6 +89,11 @@ async fn presence_and_certificate_refusals() {
         .await
         .unwrap();
         assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Offline);
+        let request = serde_json::json!({"v": 1, "id": "task-1", "node": "node", "type": "exec.request", "ref": null, "payload": {"command": {"kind": "shell", "line": "echo queued"}, "env": {}, "stdin": false}});
+        assert!(matches!(Runtime::new(&store).dispatch(DispatchRequest {
+            task_id: "task-1".into(), node_id: "node".into(), kind: "exec.request".into(),
+            request_json: request.to_string(), queue_ttl_secs: Some(60),
+        }, now()).unwrap(), Dispatch::Queued(_)));
         let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
         let dial = Dialer::new(
             server.local_addr.to_string(),
@@ -95,7 +101,10 @@ async fn presence_and_certificate_refusals() {
             Arc::new(tls),
             nova_link::Config::new("node"),
         );
-        let (client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        let Event::Message(envelope) = client.next().await.unwrap() else { panic!("expected queued request") };
+        assert_eq!(envelope.id, "task-1");
+        assert_eq!(envelope.message.type_name(), "exec.request");
         wait_status(&store, NodeStatus::Online).await;
         assert!(store
             .list_audit()
