@@ -474,43 +474,56 @@ async fn expiry_rearms_after_several_chunks() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn checked_out_fifo_append_returns_busy() {
+async fn append_fifo_is_rejected_without_writing() {
     use std::{io::Read, os::unix::fs::OpenOptionsExt};
     tokio::time::timeout(Duration::from_secs(20), async {
         let tmp = tempfile::tempdir().unwrap();
         let fifo = tmp.path().join("fifo");
-        if !std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) { return; }
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        let h = RealHandler::new("node", tx);
-        h.handle(chunk(&fifo, WriteMode::Append, 0, false, b"x")).await;
-        assert!(matches!(rx.recv().await.unwrap().message, Message::FsResult(_)));
-        let writer = h.clone();
-        let last = chunk(&fifo, WriteMode::Append, 1, true, b"y");
-        let task = tokio::spawn(async move { writer.handle(last).await });
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        assert!(!task.is_finished());
-        let mut probe = chunk(&fifo, WriteMode::Append, 1, true, b"z");
-        probe.id = "probe".into();
-        h.handle(probe).await;
-        assert!(matches!(rx.recv().await.unwrap().message, Message::Error(e) if e.code == ErrorCode::Busy));
-        let reader = std::thread::spawn(move || {
-            let mut reader = std::fs::OpenOptions::new().read(true).custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32).open(fifo).unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            let mut buf = [0; 2];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(2) => return buf,
-                    Ok(0) | Err(_) => {},
-                    other => panic!("unexpected read: {other:?}"),
-                }
-                assert!(std::time::Instant::now() < deadline, "FIFO writer did not unblock");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        });
-        task.await.unwrap();
-        assert_eq!(reader.join().unwrap(), *b"xy");
-        assert!(matches!(rx.recv().await.unwrap().message, Message::Error(_) | Message::FsResult(_)));
-    }).await.unwrap();
+        if !std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return;
+        }
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(&fifo)
+            .unwrap();
+        let response = run(write(&fifo, b"bytes", WriteMode::Append, None)).await;
+        assert_invalid(&response);
+        assert_eq!(response[0].r#ref.as_deref(), Some("request"));
+        let mut bytes = [0; 16];
+        assert_eq!(reader.read(&mut bytes).unwrap(), 0);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn rearm_expires_without_another_request() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("x");
+        let h = Handler::with_idle_timeout("node", Duration::from_secs(5));
+        for seq in 0..3 {
+            let response = h
+                .handle(chunk(&file, WriteMode::Create, seq, false, b"x"))
+                .await;
+            assert!(matches!(response[0].message, Message::FsResult(_)));
+            tokio::time::advance(Duration::from_secs(4)).await;
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        while std::fs::read_dir(dir.path()).unwrap().count() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!file.exists());
+    })
+    .await
+    .unwrap();
 }
 
 #[cfg(unix)]

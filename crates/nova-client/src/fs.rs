@@ -190,6 +190,14 @@ impl Handler {
             t
         } else {
             let path = Path::new(&req.path);
+            match std::fs::metadata(path) {
+                Ok(metadata) if !metadata.is_file() => {
+                    return Err((ErrorCode::Invalid, "write requires a regular file".into()))
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_error(e)),
+            }
             let parent = path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -324,6 +332,56 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn checked_out_transfer_returns_correlated_busy() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let handler = Handler::new("node", tx);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("file").to_string_lossy().into_owned();
+        let request = |id: &str, transfer: Option<String>, seq| {
+            nova_proto::Envelope::new(
+                id,
+                "node",
+                None,
+                Message::FsWrite(FsWrite {
+                    path: path.clone(),
+                    data: STANDARD.encode(b"x"),
+                    seq,
+                    last: false,
+                    transfer,
+                    unix_mode: None,
+                    write_mode: WriteMode::Create,
+                }),
+            )
+        };
+        handler.handle(request("first", None, 0)).await;
+        assert!(matches!(
+            rx.recv().await.unwrap().message,
+            Message::FsResult(_)
+        ));
+        let held = handler
+            .transfers
+            .lock()
+            .unwrap()
+            .get_mut("first")
+            .unwrap()
+            .take()
+            .unwrap();
+        let checkout = Checkout {
+            transfers: handler.transfers.clone(),
+            key: "first".into(),
+            active: true,
+        };
+        handler
+            .handle(request("second", Some("first".into()), 1))
+            .await;
+        let response = rx.recv().await.unwrap();
+        assert!(matches!(response.message, Message::Error(e) if e.code == ErrorCode::Busy));
+        assert_eq!(response.r#ref.as_deref(), Some("second"));
+        drop(checkout);
+        drop(held);
+    }
+
+    #[tokio::test]
     async fn open_read_rejects_fifo() {
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
             let tmp = tempfile::tempdir().unwrap();
@@ -345,11 +403,17 @@ mod tests {
 fn publish(mut t: Transfer) -> Result<(), (ErrorCode, String)> {
     t.file.flush().map_err(io_error)?;
     if t.mode == WriteMode::Append {
-        let mut target = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&t.path)
-            .map_err(io_error)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        }
+        let mut target = options.open(&t.path).map_err(io_error)?;
+        if !target.metadata().map_err(io_error)?.is_file() {
+            return Err((ErrorCode::Invalid, "write requires a regular file".into()));
+        }
         set_file_mode(&target, t.unix_mode).map_err(io_error)?;
         t.file.rewind().map_err(io_error)?;
         io::copy(&mut t.file, &mut target).map_err(io_error)?;
