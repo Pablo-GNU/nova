@@ -91,6 +91,29 @@ pub struct Status {
     pub core_addrs: Vec<String>,
 }
 
+/// Verified credentials for dialing the pinned core. Treat the key as secret.
+pub struct BoundCredentials {
+    pub node_id: String,
+    pub role: String,
+    pub ca_cert_der: Vec<u8>,
+    pub core_addrs: Vec<String>,
+    pub client_cert_chain: Vec<Vec<u8>>,
+    pub key: Arc<PkiKey>,
+}
+
+impl std::fmt::Debug for BoundCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundCredentials")
+            .field("node_id", &self.node_id)
+            .field("role", &self.role)
+            .field("ca_cert_der", &self.ca_cert_der)
+            .field("core_addrs", &self.core_addrs)
+            .field("client_cert_chain", &self.client_cert_chain)
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Result of one served pairing connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Served {
@@ -452,6 +475,25 @@ impl PairingClient {
             }
         }
         Ok(())
+    }
+
+    /// Reload and verify the pin under the directory gate before exposing dial credentials.
+    /// Returns `None` only when no pin exists; corrupt or unreadable state is an error.
+    pub fn bound_credentials(&self) -> Result<Option<BoundCredentials>, PairError> {
+        let _gate = gate(&self.0.lock);
+        let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload(&mut g)?;
+        match &g.phase {
+            Phase::Bound(b) => Ok(Some(BoundCredentials {
+                node_id: b.node_id.clone(),
+                role: b.role.clone(),
+                ca_cert_der: unhex(&b.ca_cert)?,
+                core_addrs: b.core_addrs.clone(),
+                client_cert_chain: vec![unhex(&b.client_cert)?],
+                key: Arc::clone(&g.key),
+            })),
+            _ => Ok(None),
+        }
     }
 
     /// SHA-384 of the public key (`nova-client fingerprint`).

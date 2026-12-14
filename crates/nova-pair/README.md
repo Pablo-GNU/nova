@@ -17,6 +17,13 @@ closed for good, `withdraw` called). `stop()` returns Announcing → Unpaired. `
 (state, own fingerprint, node id, role, pinned core fingerprint = SHA-384 of the core CA cert, core addresses);
 `fingerprint()` = `nova-client fingerprint`. CLI status and fingerprint should instead use `PairingClient::inspect(dir, app)`, a read-only durable snapshot that takes no lock and never creates files; a missing identity is an error. It reports durable Unpaired rather than the running process's transient Announcing state. Concurrent reset may make inspection fail.
 
+`bound_credentials()` provides a verified snapshot for mTLS dialing: node id, role, core CA DER,
+core addresses, client certificate chain DER and an `Arc<PkiKey>` accepted by `nova_pki::client_config`.
+It holds the directory gate while reloading the identity and verifying the pin; unlike best-effort
+`status()`, it returns errors for corrupt or unreadable state and `None` only for an absent pin.
+Its `Debug` output redacts the private key; callers must protect the returned key and avoid logging it.
+The snapshot can outlive a subsequent reset, so callers should discard it when resetting.
+
 **One directory, one pin.** `state.lock` is an exclusive advisory lock (`std::fs::File::try_lock`: flock /
 LockFileEx, no extra dependency) held until the last handle of the process is dropped; a second process gets
 `state: state directory is in use by another process`. Handles of one process on the same directory share the lock

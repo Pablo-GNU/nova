@@ -13,7 +13,8 @@ mod wire;
 
 pub use crate::core::{connect, dial, Contact, Dialed};
 pub use client::{
-    Announcement, Announcer, ClientInfo, Listening, PairingClient, Peer, Served, State, Status,
+    Announcement, Announcer, BoundCredentials, ClientInfo, Listening, PairingClient, Peer, Served,
+    State, Status,
 };
 pub use wire::{hex, is_lan, is_lan_via, Bundle, Hello, SignedBundle};
 

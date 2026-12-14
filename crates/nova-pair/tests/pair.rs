@@ -9,6 +9,66 @@ use nova_pair::{
 };
 use nova_pki::Ca;
 
+#[tokio::test]
+async fn bound_credentials_are_verified_and_usable() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path(), App::Client);
+        let other = open(d.path(), App::Client);
+        assert!(c.bound_credentials().unwrap().is_none());
+        let (l, ep) = listening(&c).await;
+        let ca = Ca::generate(now()).unwrap();
+        let mut contact = connect(&ep, None).await.unwrap();
+        let csr = contact.fetch_csr().await.unwrap();
+        let cert = ca
+            .issue_client(&csr, "win-desktop", App::Client.role(), now())
+            .unwrap();
+        let bundle = Bundle {
+            node_id: "win-desktop".into(),
+            role: "node".into(),
+            nonce: contact.hello.nonce.clone(),
+            core_addrs: vec!["core.lan:7443".into()],
+            ca_cert: hex(ca.cert_der()),
+            client_cert: hex(&cert.der),
+        };
+        contact
+            .send_bundle(&bundle.sign(&ca).unwrap())
+            .await
+            .unwrap();
+        l.wait().await;
+        let credentials = other.bound_credentials().unwrap().unwrap();
+        assert_eq!(credentials.node_id, "win-desktop");
+        assert_eq!(credentials.role, "node");
+        assert_eq!(credentials.core_addrs, ["core.lan:7443"]);
+        assert_eq!(credentials.ca_cert_der, ca.cert_der());
+        assert_eq!(credentials.client_cert_chain, vec![cert.der.clone()]);
+        assert_eq!(
+            nova_pki::cert_spki_fingerprint(&cert.der).unwrap(),
+            credentials.key.spki_fingerprint()
+        );
+        nova_pki::client_config(
+            &credentials.ca_cert_der,
+            credentials
+                .client_cert_chain
+                .iter()
+                .cloned()
+                .map(Into::into)
+                .collect(),
+            &credentials.key,
+        )
+        .unwrap();
+        let debug = format!("{credentials:?}");
+        let key = credentials.key.private_key_der();
+        assert!(!debug.contains(&format!("{:?}", key.secret_der())));
+        assert!(!debug.contains(&hex(key.secret_der())));
+        assert!(debug.contains("[REDACTED]"));
+        std::fs::write(d.path().join("bound.json"), b"invalid").unwrap();
+        assert!(other.bound_credentials().is_err());
+    })
+    .await
+    .expect("test timed out");
+}
+
 struct Mdns;
 impl Announcer for Mdns {
     fn announce(&self, _: &Announcement) -> std::io::Result<()> {
