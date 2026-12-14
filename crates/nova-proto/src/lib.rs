@@ -107,6 +107,40 @@ impl Envelope {
     }
 }
 
+impl Envelope {
+    /// The single fail-closed gate: `Some(ErrorCode::Unsupported)` when this
+    /// receiver must answer `error: unsupported` and do nothing else.
+    ///
+    /// Refused: a non-empty [`Envelope::unsupported_crit`]; a
+    /// [`Message::Unknown`]; and any behavior-changing nested `Unknown` value
+    /// ([`ExecCommand::Unknown`], [`WriteMode::Unknown`],
+    /// [`StreamKind::Unknown`], or [`FsEntryKind::Unknown`] in an entry).
+    /// [`ErrorCode::Unknown`] is not refused: an `error` message only reports
+    /// a failure and dropping it would hide that failure.
+    ///
+    /// **Dispatchers (core T4, client T6) must call this before acting on any
+    /// received envelope**, including before [`ExecRequest::resolve_limits`].
+    /// Tolerant decoding alone never makes a message safe to execute.
+    pub fn refusal(&self) -> Option<ErrorCode> {
+        if !self.unsupported_crit().is_empty() {
+            return Some(ErrorCode::Unsupported);
+        }
+        let unknown = match &self.message {
+            Message::Unknown(_) => true,
+            Message::ExecRequest(r) => matches!(r.command, ExecCommand::Unknown),
+            Message::ExecStream(s) => s.stream == StreamKind::Unknown,
+            Message::FsWrite(w) => w.write_mode == WriteMode::Unknown,
+            Message::FsResult(r) => r
+                .entries
+                .iter()
+                .flatten()
+                .any(|e| e.kind == FsEntryKind::Unknown),
+            _ => false,
+        };
+        unknown.then_some(ErrorCode::Unsupported)
+    }
+}
+
 /// Encode as a single-line JSON object (no newline). Use as a WebSocket text frame.
 pub fn encode_frame(env: &Envelope) -> Result<String, ProtoError> {
     // serde_json compact output escapes control characters, so no raw newlines.
@@ -129,7 +163,109 @@ pub fn decode_frame(s: &str) -> Result<Envelope, ProtoError> {
             return Err(ProtoError::UnsupportedVersion(v));
         }
     }
+    if has_duplicate_limit_keys(s)? {
+        return Err(custom(
+            "duplicate `timeout_secs` or `max_output_bytes` in exec.request",
+        ));
+    }
     Ok(serde_json::from_value(value)?)
+}
+
+/// `serde_json::Value` keeps the last of a repeated key, so a safety limit
+/// repeated in an `exec.request` payload would silently resolve to the last
+/// value. Scan the raw text for that and reject it.
+fn has_duplicate_limit_keys(s: &str) -> Result<bool, ProtoError> {
+    use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    /// Whether a payload object repeats a limit key; any other shape is fine.
+    struct Payload(bool);
+    impl<'de> Deserialize<'de> for Payload {
+        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Payload;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Payload, A::Error> {
+                    let (mut timeout, mut output, mut dup) = (false, false, false);
+                    while let Some(k) = m.next_key::<String>()? {
+                        let seen = match k.as_str() {
+                            "timeout_secs" => Some(&mut timeout),
+                            "max_output_bytes" => Some(&mut output),
+                            _ => None,
+                        };
+                        if let Some(seen) = seen {
+                            dup |= std::mem::replace(seen, true);
+                        }
+                        m.next_value::<IgnoredAny>()?;
+                    }
+                    Ok(Payload(dup))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut q: A) -> Result<Payload, A::Error> {
+                    while q.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(Payload(false))
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Payload, E> {
+                    Ok(Payload(false))
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Payload, E> {
+                    Ok(Payload(false))
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Payload, E> {
+                    Ok(Payload(false))
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Payload, E> {
+                    Ok(Payload(false))
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Payload, E> {
+                    Ok(Payload(false))
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Payload, E> {
+                    Ok(Payload(false))
+                }
+            }
+            de.deserialize_any(V)
+        }
+    }
+
+    /// Top-level scan: the `type` and whether `payload` repeats a limit key.
+    struct Top {
+        exec_request: bool,
+        dup: bool,
+    }
+    impl<'de> Deserialize<'de> for Top {
+        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Top;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("an envelope object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Top, A::Error> {
+                    let (mut exec_request, mut dup) = (false, false);
+                    while let Some(k) = m.next_key::<String>()? {
+                        match k.as_str() {
+                            "type" => {
+                                exec_request = m.next_value::<Option<String>>()?.as_deref()
+                                    == Some("exec.request")
+                            }
+                            "payload" => dup |= m.next_value::<Payload>()?.0,
+                            _ => {
+                                m.next_value::<IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    Ok(Top { exec_request, dup })
+                }
+            }
+            de.deserialize_map(V)
+        }
+    }
+
+    let top: Top = serde_json::from_str(s)?;
+    Ok(top.exec_request && top.dup)
 }
 
 /// Encode as one newline-terminated line (Unix socket, stdio).

@@ -466,7 +466,10 @@ fn phase1_hello_without_new_fields_is_valid_and_serializes_compactly() {
     let v = serde_json::to_value(&h).unwrap();
     assert!(v.get("app").is_none());
     assert!(v.get("capabilities").is_none());
-    assert_eq!(v["protocol_minor"], 0);
+    assert!(
+        v.get("protocol_minor").is_none(),
+        "0 is omitted from the wire"
+    );
     let s = r#"{"v":1,"id":"A","node":"p","type":"hello_ack","ref":"B","payload":{"accepted_version":1,"heartbeat_interval_secs":15,"server_time_ms":1}}"#;
     let Message::HelloAck(a) = decode_frame(s).unwrap().message else {
         panic!()
@@ -474,6 +477,28 @@ fn phase1_hello_without_new_fields_is_valid_and_serializes_compactly() {
     assert_eq!(a.accepted_minor, 0);
     assert!(a.features.is_empty());
     assert_eq!(a.limits, None);
+    let v = serde_json::to_value(&a).unwrap();
+    assert!(
+        v.get("accepted_minor").is_none(),
+        "0 is omitted from the wire"
+    );
+}
+
+#[test]
+fn nonzero_minors_are_serialized() {
+    for m in all_messages() {
+        match &m {
+            Message::Hello(h) if h.protocol_minor != 0 => {
+                let v = serde_json::to_value(h).unwrap();
+                assert_eq!(v["protocol_minor"], h.protocol_minor);
+            }
+            Message::HelloAck(a) if a.accepted_minor != 0 => {
+                let v = serde_json::to_value(a).unwrap();
+                assert_eq!(v["accepted_minor"], a.accepted_minor);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[test]
@@ -588,4 +613,104 @@ fn unix_mode_wire_name_and_constants() {
     assert_eq!(v["unix_mode"], 0o755);
     assert!(v.get("mode").is_none());
     assert_eq!(OFFLINE_MISSED_HEARTBEATS, 3);
+}
+
+#[test]
+fn understood_lists_name_only_fields_that_are_serialized() {
+    // reverse drift guard: a list entry no variant ever serializes is a typo or a removed field
+    let mut serialized: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    let mut listed: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
+    for m in all_messages() {
+        if matches!(m, Message::Unknown(_)) {
+            continue;
+        }
+        listed.insert(m.type_name().to_string(), m.understood_fields().to_vec());
+        let v: Value = serde_json::to_value(&m).unwrap();
+        serialized
+            .entry(m.type_name().to_string())
+            .or_default()
+            .extend(v["payload"].as_object().unwrap().keys().cloned());
+    }
+    assert_eq!(listed.len(), 15, "all_messages must cover every kind");
+    for (kind, fields) in listed {
+        for f in fields {
+            assert!(
+                serialized[&kind].contains(f),
+                "{kind}: understood field `{f}` is never serialized"
+            );
+        }
+    }
+}
+
+fn dec(s: &str) -> Envelope {
+    decode_frame(s).unwrap()
+}
+
+#[test]
+fn refusal_passes_ordinary_messages() {
+    for m in all_messages() {
+        if matches!(m, Message::Unknown(_)) {
+            continue;
+        }
+        assert_eq!(env(m.clone()).refusal(), None, "{m:?}");
+    }
+}
+
+#[test]
+fn refusal_unsupported_crit() {
+    let s = r#"{"v":1,"id":"A","node":"n","type":"heartbeat","crit":["nope"],"payload":{"timestamp_ms":1}}"#;
+    assert_eq!(dec(s).refusal(), Some(ErrorCode::Unsupported));
+    let s = r#"{"v":1,"id":"A","node":"n","type":"heartbeat","crit":["timestamp_ms"],"payload":{"timestamp_ms":1}}"#;
+    assert_eq!(dec(s).refusal(), None);
+}
+
+#[test]
+fn refusal_unknown_message_and_nested_unknowns() {
+    let s = r#"{"v":1,"id":"A","node":"n","type":"future.kind","payload":{}}"#;
+    assert_eq!(dec(s).refusal(), Some(ErrorCode::Unsupported));
+    let s = r#"{"v":1,"id":"A","node":"n","type":"exec.request","payload":{"command":{"kind":"powershell","x":1},"cwd":null,"env":{},"stdin":false,"timeout_secs":null,"max_output_bytes":null}}"#;
+    assert_eq!(dec(s).refusal(), Some(ErrorCode::Unsupported));
+    let s = r#"{"v":1,"id":"A","node":"n","type":"exec.stream","payload":{"stream":"stdlog","chunk":"","seq":0}}"#;
+    assert_eq!(dec(s).refusal(), Some(ErrorCode::Unsupported));
+    let s = r#"{"v":1,"id":"A","node":"n","type":"fs.write","payload":{"path":"/x","data":"","seq":0,"unix_mode":null,"write_mode":"truncate"}}"#;
+    assert_eq!(dec(s).refusal(), Some(ErrorCode::Unsupported));
+    let s = r#"{"v":1,"id":"A","node":"n","type":"fs.result","payload":{"entries":[{"name":"a","kind":"file","size":0,"mtime_ms":0,"unix_mode":420},{"name":"b","kind":"fifo","size":0,"mtime_ms":0,"unix_mode":420}],"data":null,"seq":0,"last":true}}"#;
+    assert_eq!(dec(s).refusal(), Some(ErrorCode::Unsupported));
+}
+
+#[test]
+fn unknown_error_code_is_not_refused() {
+    // an error report only informs; dropping it would hide the failure
+    let s = r#"{"v":1,"id":"A","node":"n","type":"error","payload":{"code":"brand_new","message":"m","ref":null}}"#;
+    assert_eq!(dec(s).refusal(), None);
+}
+
+#[test]
+fn duplicate_safety_limit_keys_are_malformed() {
+    for key in ["timeout_secs", "max_output_bytes"] {
+        let s = format!(
+            r#"{{"v":1,"id":"A","node":"n","type":"exec.request","payload":{{"command":{{"kind":"shell","line":"x"}},"cwd":null,"env":{{}},"stdin":false,"{key}":5,"{key}":9}}}}"#
+        );
+        assert!(
+            matches!(decode_frame(&s), Err(ProtoError::Malformed(_))),
+            "{key}"
+        );
+        assert!(
+            matches!(decode_line(&s), Err(ProtoError::Malformed(_))),
+            "{key}"
+        );
+        // payload before type, duplicate null/value mix
+        let s = format!(
+            r#"{{"payload":{{"command":{{"kind":"shell","line":"x"}},"env":{{}},"stdin":false,"{key}":null,"{key}":0}},"type":"exec.request","v":1,"id":"A","node":"n"}}"#
+        );
+        assert!(
+            matches!(decode_frame(&s), Err(ProtoError::Malformed(_))),
+            "{key}"
+        );
+    }
+    // single occurrences still decode, and nested/other-kind duplicates are not this rule
+    let s = r#"{"v":1,"id":"A","node":"n","type":"exec.request","payload":{"command":{"kind":"shell","line":"x"},"env":{"timeout_secs":"a"},"stdin":false,"timeout_secs":5,"max_output_bytes":9}}"#;
+    assert!(decode_frame(s).is_ok());
+    let s = r#"{"v":1,"id":"A","node":"n","type":"future.kind","payload":{"timeout_secs":1,"timeout_secs":2}}"#;
+    assert!(decode_frame(s).is_ok());
 }

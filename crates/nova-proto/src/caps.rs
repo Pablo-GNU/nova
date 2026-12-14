@@ -7,8 +7,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Authority of a connection, taken from the verified certificate (never from
-/// the wire). Unlike the wire enums it has no `Unknown` fallback: an unknown
+/// Authority of a connection. It is only ever taken from the verified
+/// certificate (or from local storage that recorded it), and **never from a
+/// message a peer sent**: no wire message carries a role, and `hello.app` is
+/// informational. The `Deserialize` impl exists for storage/config, not for
+/// peer input. Unlike the wire enums it has no `Unknown` fallback: an unknown
 /// role must fail closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,7 +23,8 @@ pub enum Role {
 }
 
 impl Role {
-    /// The wire / database name (`node`, `control`).
+    /// The stable name (`node`, `control`) used in storage and logs. It is not
+    /// a wire field: a role is never read from a peer message.
     pub fn as_str(self) -> &'static str {
         match self {
             Role::Node => "node",

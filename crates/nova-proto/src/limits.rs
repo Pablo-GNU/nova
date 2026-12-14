@@ -22,7 +22,12 @@ pub struct EffectiveLimits {
     pub max_output_bytes: u64,
 }
 
-/// A limit that must be answered with `error: invalid`.
+/// Why limits could not be resolved. The two variants differ in blame and in
+/// the wire answer: [`LimitError::Zero`] is an invalid *request* (the peer
+/// sent `0`) and is answered `error: invalid` ([`ErrorCode::Invalid`]);
+/// [`LimitError::ZeroPolicy`] is an invalid *local policy* (this node is
+/// misconfigured) and is answered `error: internal` ([`ErrorCode::Internal`]),
+/// never blamed on the peer. Use [`LimitError::code`] rather than assuming.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LimitError {
     /// The request set this limit to `0`.

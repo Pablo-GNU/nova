@@ -101,6 +101,10 @@ messages! {
     Error(ErrorPayload) = "error" ["code", "message", "ref"],
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// client → core.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Hello {
@@ -109,8 +113,9 @@ pub struct Hello {
     pub protocol_version: u64,
     pub os: String,
     pub child_nodes: Vec<String>,
-    /// Sender's highest minor version; absent (phase-1 peers) means 0.
-    #[serde(default)]
+    /// Sender's highest minor version; absent (phase-1 peers) means 0, and 0
+    /// is omitted from the wire.
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub protocol_minor: u64,
     /// Which program connects (`client` or `control`). Informational only: the
     /// role comes from the certificate, never from `hello`.
@@ -128,8 +133,9 @@ pub struct HelloAck {
     pub heartbeat_interval_secs: u64,
     /// Server time, milliseconds since the Unix epoch.
     pub server_time_ms: u64,
-    /// `min(hello.protocol_minor, core's minor)`; absent means 0.
-    #[serde(default)]
+    /// `min(hello.protocol_minor, core's minor)`; absent means 0, and 0 is
+    /// omitted from the wire.
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub accepted_minor: u64,
     /// Core features the peer may use.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
