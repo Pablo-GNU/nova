@@ -1262,3 +1262,128 @@ fn invalid_stored_role_is_corrupt() {
     assert!(matches!(s.get_pending("x"), Err(Error::Corrupt(m)) if m.contains("root")));
     assert!(matches!(s.get_pending("y"), Err(Error::Corrupt(m)) if m.contains("tv")));
 }
+
+// ---------- follow-ups of 3a9cc02 ----------
+
+#[test]
+fn exec_target_resolves_online_and_offline_but_never_revoked() {
+    let s = mem();
+    for (id, st) in [
+        ("on", NodeStatus::Online),
+        ("off", NodeStatus::Offline),
+        ("rev", NodeStatus::Revoked),
+    ] {
+        let mut n = node(id);
+        n.status = st;
+        s.insert_node(&n).unwrap();
+    }
+    assert_eq!(s.exec_target("on").unwrap().status, NodeStatus::Online);
+    assert_eq!(s.exec_target("off").unwrap().status, NodeStatus::Offline);
+    assert!(matches!(
+        s.exec_target("rev"),
+        Err(Error::NotFound { entity: "node", ref key }) if key == "rev"
+    ));
+    // a status change is honoured at once, in both directions
+    s.set_node_status("on", NodeStatus::Revoked).unwrap();
+    assert!(matches!(s.exec_target("on"), Err(Error::NotFound { .. })));
+    s.set_node_status("rev", NodeStatus::Offline).unwrap();
+    assert!(s.exec_target("rev").is_ok());
+    // a revoked control is also just NotFound
+    let mut c = ctl("room");
+    c.status = NodeStatus::Revoked;
+    s.insert_node(&c).unwrap();
+    assert!(matches!(s.exec_target("room"), Err(Error::NotFound { .. })));
+}
+
+#[test]
+fn certificate_role_must_match_node_role() {
+    let s = mem();
+    s.insert_node(&node("win-desktop")).unwrap();
+    s.insert_node(&ctl("room")).unwrap();
+    let mut bad = cert("s1", "win-desktop");
+    bad.role = Role::Control;
+    assert!(matches!(
+        s.insert_certificate(&bad),
+        Err(Error::Constraint(_))
+    ));
+    let mut bad2 = cert("s2", "room");
+    bad2.role = Role::Node;
+    assert!(matches!(
+        s.insert_certificate(&bad2),
+        Err(Error::Constraint(_))
+    ));
+    assert!(s.list_certificates("win-desktop").unwrap().is_empty());
+    assert!(s.list_certificates("room").unwrap().is_empty());
+    // matching roles still work
+    s.insert_certificate(&cert("s3", "win-desktop")).unwrap();
+    let mut ok = cert("s4", "room");
+    ok.role = Role::Control;
+    s.insert_certificate(&ok).unwrap();
+    // unknown node keeps its previous error
+    assert!(matches!(
+        s.insert_certificate(&cert("s5", "ghost")),
+        Err(Error::Constraint(_))
+    ));
+}
+
+#[test]
+fn certificate_role_mismatch_is_blocked_on_a_raw_connection() {
+    let (_d, p) = file_db();
+    let s = Store::open(&p).unwrap();
+    s.insert_node(&node("win-desktop")).unwrap();
+    let c = raw(&p);
+    let ins = "INSERT INTO certificates (serial,node_id,role,fingerprint,not_before,not_after)
+               VALUES ('r1','win-desktop','control','f',0,1)";
+    assert!(c.execute(ins, []).is_err());
+    // foreign keys off on the raw connection: still blocked
+    c.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    assert!(c.execute(ins, []).is_err());
+    // changing the role of an existing certificate is blocked too
+    c.execute(
+        "INSERT INTO certificates (serial,node_id,role,fingerprint,not_before,not_after)
+         VALUES ('r2','win-desktop','node','f',0,1)",
+        [],
+    )
+    .unwrap();
+    assert!(c
+        .execute(
+            "UPDATE certificates SET role='control' WHERE serial='r2'",
+            []
+        )
+        .is_err());
+    assert_eq!(s.get_certificate("r2").unwrap().role, Role::Node);
+}
+
+#[test]
+fn schema_drift_is_detected_at_open() {
+    let (_d, p) = file_db();
+    drop(Store::open(&p).unwrap());
+    // earlier in-place v1: same user_version, `nodes` without `role`
+    raw(&p)
+        .execute_batch(
+            "DROP TRIGGER certificates_role_matches_node_ins;
+             DROP TRIGGER certificates_role_matches_node_upd;
+             ALTER TABLE nodes DROP COLUMN role;",
+        )
+        .unwrap();
+    let Err(e) = Store::open(&p) else {
+        panic!("drifted database opened")
+    };
+    assert!(matches!(e, Error::SchemaDrift(_)), "{e:?}");
+    let m = e.to_string();
+    assert!(m.contains("nodes.role") && m.contains("recreate"), "{m}");
+}
+
+#[test]
+fn schema_drift_detects_missing_table_and_missing_trigger() {
+    let (_d, p) = file_db();
+    drop(Store::open(&p).unwrap());
+    raw(&p)
+        .execute_batch("DROP TRIGGER certificates_role_matches_node_ins")
+        .unwrap();
+    assert!(matches!(Store::open(&p), Err(Error::SchemaDrift(_))));
+    let (_d2, p2) = file_db();
+    drop(Store::open(&p2).unwrap());
+    raw(&p2).execute_batch("DROP TABLE settings").unwrap();
+    assert!(matches!(Store::open(&p2), Err(Error::SchemaDrift(_))));
+}

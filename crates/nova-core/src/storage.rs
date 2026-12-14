@@ -58,6 +58,12 @@ CREATE TABLE certificates (
     revoked_at INTEGER,
     revoke_reason TEXT
 );
+CREATE TRIGGER certificates_role_matches_node_ins BEFORE INSERT ON certificates
+WHEN EXISTS (SELECT 1 FROM nodes WHERE id = NEW.node_id AND role <> NEW.role)
+BEGIN SELECT RAISE(ABORT, 'certificate role must match node role'); END;
+CREATE TRIGGER certificates_role_matches_node_upd BEFORE UPDATE OF role, node_id ON certificates
+WHEN EXISTS (SELECT 1 FROM nodes WHERE id = NEW.node_id AND role <> NEW.role)
+BEGIN SELECT RAISE(ABORT, 'certificate role must match node role'); END;
 CREATE TABLE revoked_serials (
     serial TEXT NOT NULL PRIMARY KEY,
     revoked_at INTEGER NOT NULL,
@@ -127,6 +133,11 @@ pub enum Error {
     InvalidState(String),
     #[error("database schema version {found} is newer than supported {supported}")]
     UnsupportedSchema { found: u32, supported: u32 },
+    /// The database claims the current `user_version` but its tables, columns or
+    /// triggers differ from this build's schema (e.g. made by an earlier in-place
+    /// edit of migration 1). Detected at open time.
+    #[error("database schema drift: {0}")]
+    SchemaDrift(String),
     #[error("corrupt stored value: {0}")]
     Corrupt(String),
     #[error("io: {0}")]
@@ -462,7 +473,7 @@ impl Store {
     fn migrate(&self) -> Result<()> {
         // Up to date: no write transaction, so read-only archives open.
         if self.schema_version()? == SCHEMA_VERSION {
-            return Ok(());
+            return self.check_schema();
         }
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let found = self.schema_version()?;
@@ -477,6 +488,61 @@ impl Store {
             tx.pragma_update(None, "user_version", (i + 1) as u32)?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Compares the tables (column name, type, NOT NULL, default, primary key) and
+    /// triggers of an already-current database against a reference built in memory
+    /// from [`MIGRATIONS`]. Catches a database made by an earlier in-place edit of
+    /// migration 1 at open time instead of at the first failing query.
+    fn check_schema(&self) -> Result<()> {
+        let reference = Connection::open_in_memory()?;
+        for sql in MIGRATIONS {
+            reference.execute_batch(sql)?;
+        }
+        let drift = |what: String| {
+            Error::SchemaDrift(format!(
+                "{what}; this database was created by an older development build, \
+                 recreate the dev database"
+            ))
+        };
+        let tables = |c: &Connection, kind: &str| -> Result<Vec<String>> {
+            Ok(c.prepare(
+                "SELECT name FROM sqlite_master WHERE type = ?1 AND name NOT LIKE 'sqlite_%'
+                 ORDER BY name",
+            )?
+            .query_map([kind], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+        };
+        type Col = (String, String, bool, Option<String>, i64);
+        let columns = |c: &Connection, t: &str| -> Result<Vec<Col>> {
+            Ok(c.prepare(&format!("PRAGMA table_info(\"{t}\")"))?
+                .query_map([], |r| {
+                    Ok((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        for t in tables(&reference, "table")? {
+            let have = columns(&self.conn, &t)?;
+            if have.is_empty() {
+                return Err(drift(format!("table {t} is missing")));
+            }
+            for want in columns(&reference, &t)? {
+                match have.iter().find(|h| h.0 == want.0) {
+                    None => return Err(drift(format!("column {t}.{} is missing", want.0))),
+                    Some(h) if *h != want => {
+                        return Err(drift(format!("column {t}.{} differs", want.0)))
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        let have = tables(&self.conn, "trigger")?;
+        for want in tables(&reference, "trigger")? {
+            if !have.contains(&want) {
+                return Err(drift(format!("trigger {want} is missing")));
+            }
+        }
         Ok(())
     }
 
@@ -541,13 +607,15 @@ impl Store {
         )
     }
 
-    /// Resolves an exec/fs target: only a node with role `node`. A control (or an
-    /// unknown id) yields [`Error::NotFound`], indistinguishable from each other, so a
-    /// control is never a target (nova-control §4.2). Status is not checked here.
+    /// Resolves an exec/fs target: only a node with role `node` whose status is
+    /// `online` or `offline` (design §7; an offline node still accepts queued tasks,
+    /// §4.2). A control, a `revoked` node or an unknown id yields [`Error::NotFound`],
+    /// indistinguishable from each other, so neither a control nor a revoked node is
+    /// ever a target (nova-control §4.2). [`Store::get_node`] stays unrestricted.
     pub fn exec_target(&self, id: &str) -> Result<Node> {
         self.conn
             .query_row(
-                "SELECT * FROM nodes WHERE id = ?1 AND role = 'node'",
+                "SELECT * FROM nodes WHERE id = ?1 AND role = 'node' AND status <> 'revoked'",
                 [id],
                 node_row,
             )
@@ -670,6 +738,9 @@ impl Store {
 
     // ---------- certificates ----------
 
+    /// Errors: [`Error::Constraint`] for a duplicate serial, an unknown node, or a
+    /// certificate whose role differs from its node's role (enforced by SQL triggers,
+    /// so raw inserts are blocked too).
     pub fn insert_certificate(&self, c: &Certificate) -> Result<()> {
         self.conn.execute(
             "INSERT INTO certificates (serial, node_id, role, fingerprint, bundle_sent_at,
