@@ -17,6 +17,21 @@ Deleting a node cascades to its `certificates` and `tasks`; `audit_log` has no F
 `revoked_serials` and the audit triggers to v1 without bumping `SCHEMA_VERSION`). Any development
 database created before c933bab keeps the old schema and `Store::open` will not upgrade it:
 delete and recreate it.
+**Edited in place again** (commits after c933bab, up to the role commit on `feat/phase-1`; still no
+deployed databases): v1 now also carries `nodes.role`, `certificates.role` (both `NOT NULL DEFAULT
+'node'`, `CHECK IN ('node','control')`) and `pending_nodes.app` (`'client'|'control'`, default
+`'client'`) / `pending_nodes.role` (nullable, set at approval). Any database created from
+c933bab until then must be recreated.
+
+## Roles (nova-control §4, §14)
+
+`Role::{Node, Control}` and `App::{Client, Control}` are storage-local enums (no dependency on
+`nova-proto`). `nodes.role` is authoritative; `certificates.role` is stored as given (no
+cross-table check yet). `Store::list_nodes_by_role`, `Store::list_pending_by_app` filter lists;
+`Store::exec_target(id)` returns only role `node` (a control gives `NotFound`, same as an unknown
+id) and must be used for exec/fs targeting, while `get_node` is unrestricted. Not yet added
+(later phases): `nodes.capabilities_json`, `nodes.user_id`, and the `focus`, `presence`,
+`tracked_sessions`, `notifications`, `confirmations`, `utterances`, `avatar_*` tables.
 
 ## File mode
 

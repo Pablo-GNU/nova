@@ -16,6 +16,7 @@ fn node(id: &str) -> Node {
         user: "pablo".into(),
         host: "h".into(),
         fingerprint: format!("fp-{id}"),
+        role: Role::Node,
         status: NodeStatus::Offline,
         bound_at: 100,
         last_seen: None,
@@ -33,6 +34,8 @@ fn pending(id: &str, fp: &str, expires_at: i64) -> PendingNode {
         os: "windows".into(),
         user: "u".into(),
         fingerprint: fp.into(),
+        app: App::Client,
+        role: None,
         source: PendingSource::Mdns,
         first_seen: 10,
         expires_at,
@@ -43,6 +46,7 @@ fn cert(serial: &str, node_id: &str) -> Certificate {
     Certificate {
         serial: serial.into(),
         node_id: node_id.into(),
+        role: Role::Node,
         fingerprint: "cf".into(),
         bundle_sent_at: Some(5),
         not_before: 0,
@@ -717,7 +721,8 @@ fn text_primary_keys_reject_null() {
         "INSERT INTO settings VALUES(NULL,'a')",
         "INSERT INTO nodes (id,display_name,os,user,host,fingerprint,status,bound_at)
          VALUES (NULL,'d','o','u','h','f','offline',1)",
-        "INSERT INTO pending_nodes VALUES (NULL,'n','a','e','o','u','f','mdns',1,2)",
+        "INSERT INTO pending_nodes (id,name,address,pairing_endpoint,os,user,fingerprint,source,
+            first_seen,expires_at) VALUES (NULL,'n','a','e','o','u','f','mdns',1,2)",
         "INSERT INTO certificates (serial,node_id,fingerprint,not_before,not_after)
          VALUES (NULL,'x','f',0,1)",
         "INSERT INTO tasks (id,node_id,kind,request_json,state,created_at)
@@ -831,8 +836,8 @@ fn invalid_stored_enum_is_corrupt() {
         .execute_batch(
             "DROP TABLE pending_nodes;
              CREATE TABLE pending_nodes (id, name, address, pairing_endpoint, os, user,
-                fingerprint, source, first_seen, expires_at);
-             INSERT INTO pending_nodes VALUES ('x','n','a','e','o','u','f','bogus',1,99);
+                fingerprint, app, role, source, first_seen, expires_at);
+             INSERT INTO pending_nodes VALUES ('x','n','a','e','o','u','f','client',NULL,'bogus',1,99);
              DROP TABLE tasks;
              CREATE TABLE tasks (id, node_id, kind, request_json, state, created_at,
                 started_at, finished_at, exit_code, ttl);
@@ -1055,4 +1060,205 @@ fn start_task_ttl_refusal_message_differs_from_wrong_state() {
         panic!("expected InvalidState")
     };
     assert!(m.contains("expired -> running"), "{m}");
+}
+
+// ---------- roles (nova-control §4, §14) ----------
+
+fn ctl(id: &str) -> Node {
+    let mut n = node(id);
+    n.role = Role::Control;
+    n
+}
+
+#[test]
+fn role_and_app_text_values_are_pinned() {
+    assert_eq!(Role::Node.as_str(), "node");
+    assert_eq!(Role::Control.as_str(), "control");
+    assert_eq!(App::Client.as_str(), "client");
+    assert_eq!(App::Control.as_str(), "control");
+}
+
+#[test]
+fn role_check_rejects_other_values_on_every_table() {
+    let (_d, p) = file_db();
+    let s = Store::open(&p).unwrap();
+    s.insert_node(&node("n")).unwrap();
+    let c = raw(&p);
+    let node_ins = |role: &str| {
+        format!(
+            "INSERT INTO nodes (id, display_name, os, user, host, fingerprint, role, status, bound_at)
+             VALUES ('x','d','o','u','h','f',{role},'offline',1)"
+        )
+    };
+    for bad in ["'admin'", "''", "'NODE'", "'Control'", "NULL"] {
+        assert!(
+            c.execute(&node_ins(bad), []).is_err(),
+            "nodes accepted {bad}"
+        );
+        let cert_sql = format!(
+            "INSERT INTO certificates (serial, node_id, role, fingerprint, not_before, not_after)
+             VALUES ('s','n',{bad},'f',0,1)"
+        );
+        assert!(
+            c.execute(&cert_sql, []).is_err(),
+            "certificates accepted {bad}"
+        );
+        if bad != "NULL" {
+            let pend = format!(
+                "INSERT INTO pending_nodes (id, name, address, pairing_endpoint, os, user,
+                    fingerprint, role, source, first_seen, expires_at)
+                 VALUES ('p','n','a','e','o','u','f',{bad},'mdns',1,2)"
+            );
+            assert!(c.execute(&pend, []).is_err(), "pending accepted role {bad}");
+        }
+    }
+    for bad in ["'server'", "''", "'Client'", "NULL"] {
+        let pend = format!(
+            "INSERT INTO pending_nodes (id, name, address, pairing_endpoint, os, user,
+                fingerprint, app, source, first_seen, expires_at)
+             VALUES ('p','n','a','e','o','u','f',{bad},'mdns',1,2)"
+        );
+        assert!(c.execute(&pend, []).is_err(), "pending accepted app {bad}");
+    }
+    // nothing leaked in, and the valid values are accepted
+    assert_eq!(s.list_nodes().unwrap().len(), 1);
+    assert!(s.list_pending(0).unwrap().is_empty());
+    c.execute(&node_ins("'control'"), []).unwrap();
+}
+
+#[test]
+fn absent_role_and_app_default_to_node_and_client() {
+    let (_d, p) = file_db();
+    let s = Store::open(&p).unwrap();
+    let c = raw(&p);
+    c.execute(
+        "INSERT INTO nodes (id, display_name, os, user, host, fingerprint, status, bound_at)
+         VALUES ('n','d','o','u','h','f','offline',1)",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO certificates (serial, node_id, fingerprint, not_before, not_after)
+         VALUES ('s','n','f',0,1)",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO pending_nodes (id, name, address, pairing_endpoint, os, user, fingerprint,
+            source, first_seen, expires_at) VALUES ('p','n','a','e','o','u','pf','mdns',1,99)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(s.get_node("n").unwrap().role, Role::Node);
+    assert_eq!(s.get_certificate("s").unwrap().role, Role::Node);
+    let p = s.get_pending("p").unwrap();
+    assert_eq!(p.app, App::Client);
+    assert_eq!(p.role, None);
+}
+
+#[test]
+fn role_and_app_roundtrip_on_every_function() {
+    let s = mem();
+    s.insert_node(&node("win-desktop")).unwrap();
+    s.insert_node(&ctl("win-desktop-control")).unwrap();
+    assert_eq!(s.get_node("win-desktop-control").unwrap().role, Role::Control);
+    assert_eq!(s.get_node("win-desktop").unwrap().role, Role::Node);
+    let roles: Vec<_> = s
+        .list_nodes()
+        .unwrap()
+        .into_iter()
+        .map(|n| (n.id, n.role))
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            ("win-desktop".to_string(), Role::Node),
+            ("win-desktop-control".to_string(), Role::Control)
+        ]
+    );
+
+    let mut c = cert("s1", "win-desktop-control");
+    c.role = Role::Control;
+    s.insert_certificate(&c).unwrap();
+    s.insert_certificate(&cert("s2", "win-desktop")).unwrap();
+    assert_eq!(s.get_certificate("s1").unwrap(), c);
+    assert_eq!(s.list_certificates("win-desktop-control").unwrap(), [c]);
+    assert_eq!(s.list_certificates("win-desktop").unwrap()[0].role, Role::Node);
+
+    let mut p = pending("pc", "fpc", 100);
+    p.app = App::Control;
+    p.role = Some(Role::Control);
+    s.insert_pending(&p, 0).unwrap();
+    s.insert_pending(&pending("pn", "fpn", 100), 0).unwrap();
+    assert_eq!(s.get_pending("pc").unwrap(), p);
+    assert_eq!(s.get_pending("pn").unwrap().app, App::Client);
+    assert_eq!(s.get_pending("pn").unwrap().role, None);
+    let listed = s.list_pending(0).unwrap();
+    assert_eq!(listed.iter().find(|x| x.id == "pc").unwrap(), &p);
+}
+
+#[test]
+fn list_nodes_by_role_filters() {
+    let s = mem();
+    s.insert_node(&node("b")).unwrap();
+    s.insert_node(&node("a")).unwrap();
+    s.insert_node(&ctl("room")).unwrap();
+    let ids = |v: Vec<Node>| v.into_iter().map(|n| n.id).collect::<Vec<_>>();
+    assert_eq!(ids(s.list_nodes_by_role(Role::Node).unwrap()), ["a", "b"]);
+    assert_eq!(ids(s.list_nodes_by_role(Role::Control).unwrap()), ["room"]);
+    assert_eq!(s.list_nodes().unwrap().len(), 3);
+    assert!(mem().list_nodes_by_role(Role::Control).unwrap().is_empty());
+}
+
+#[test]
+fn exec_target_only_resolves_role_node() {
+    let s = mem();
+    s.insert_node(&node("win-desktop")).unwrap();
+    s.insert_node(&ctl("room")).unwrap();
+    assert_eq!(s.exec_target("win-desktop").unwrap().id, "win-desktop");
+    // a control exists but is never a target: same error as an unknown id
+    assert!(matches!(
+        s.exec_target("room"),
+        Err(Error::NotFound { entity: "node", ref key }) if key == "room"
+    ));
+    assert!(matches!(
+        s.exec_target("ghost"),
+        Err(Error::NotFound { .. })
+    ));
+    // get_node is unrestricted
+    assert_eq!(s.get_node("room").unwrap().role, Role::Control);
+}
+
+#[test]
+fn list_pending_by_app_filters_unexpired() {
+    let s = mem();
+    let mut c = pending("c", "f1", 100);
+    c.app = App::Control;
+    s.insert_pending(&c, 0).unwrap();
+    s.insert_pending(&pending("n", "f2", 100), 0).unwrap();
+    s.insert_pending(&pending("old", "f3", 5), 0).unwrap();
+    let ids = |v: Vec<PendingNode>| v.into_iter().map(|n| n.id).collect::<Vec<_>>();
+    assert_eq!(ids(s.list_pending_by_app(App::Control, 10).unwrap()), ["c"]);
+    assert_eq!(ids(s.list_pending_by_app(App::Client, 10).unwrap()), ["n"]);
+    assert_eq!(
+        ids(s.list_pending_by_app(App::Client, 0).unwrap()),
+        ["n", "old"]
+    );
+}
+
+#[test]
+fn invalid_stored_role_is_corrupt() {
+    let (_d, p) = file_db();
+    let s = Store::open(&p).unwrap();
+    raw(&p)
+        .execute_batch(
+            "DROP TABLE pending_nodes;
+             CREATE TABLE pending_nodes (id, name, address, pairing_endpoint, os, user,
+                fingerprint, app, role, source, first_seen, expires_at);
+             INSERT INTO pending_nodes VALUES ('x','n','a','e','o','u','f','client','root','mdns',1,99);
+             INSERT INTO pending_nodes VALUES ('y','n','a','e','o','u','g','tv',NULL,'mdns',1,99);",
+        )
+        .unwrap();
+    assert!(matches!(s.get_pending("x"), Err(Error::Corrupt(m)) if m.contains("root")));
+    assert!(matches!(s.get_pending("y"), Err(Error::Corrupt(m)) if m.contains("tv")));
 }

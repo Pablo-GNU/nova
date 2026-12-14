@@ -26,6 +26,7 @@ CREATE TABLE nodes (
     user TEXT NOT NULL,
     host TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'node' CHECK (role IN ('node','control')),
     status TEXT NOT NULL CHECK (status IN ('online','offline','revoked')),
     bound_at INTEGER NOT NULL,
     last_seen INTEGER,
@@ -40,6 +41,8 @@ CREATE TABLE pending_nodes (
     os TEXT NOT NULL,
     user TEXT NOT NULL,
     fingerprint TEXT NOT NULL UNIQUE,
+    app TEXT NOT NULL DEFAULT 'client' CHECK (app IN ('client','control')),
+    role TEXT CHECK (role IS NULL OR role IN ('node','control')),
     source TEXT NOT NULL CHECK (source IN ('mdns','manual','local','relayed')),
     first_seen INTEGER NOT NULL,
     expires_at INTEGER NOT NULL
@@ -47,6 +50,7 @@ CREATE TABLE pending_nodes (
 CREATE TABLE certificates (
     serial TEXT NOT NULL PRIMARY KEY,
     node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    role TEXT NOT NULL DEFAULT 'node' CHECK (role IN ('node','control')),
     fingerprint TEXT NOT NULL,
     bundle_sent_at INTEGER,
     not_before INTEGER NOT NULL,
@@ -166,6 +170,15 @@ macro_rules! text_enum {
     };
 }
 
+text_enum!(
+    /// Identity role (nova-control §4.2). Stored in `nodes.role` / `certificates.role`;
+    /// an absent role means `Node`. Never taken from peer messages.
+    Role { Node => "node", Control => "control" }
+);
+text_enum!(
+    /// Program that announced itself for pairing (`pending_nodes.app`).
+    App { Client => "client", Control => "control" }
+);
 text_enum!(NodeStatus { Online => "online", Offline => "offline", Revoked => "revoked" });
 text_enum!(PendingSource { Mdns => "mdns", Manual => "manual", Local => "local", Relayed => "relayed" });
 text_enum!(TaskState {
@@ -182,6 +195,7 @@ pub struct Node {
     pub user: String,
     pub host: String,
     pub fingerprint: String,
+    pub role: Role,
     pub status: NodeStatus,
     pub bound_at: i64,
     pub last_seen: Option<i64>,
@@ -198,6 +212,10 @@ pub struct PendingNode {
     pub os: String,
     pub user: String,
     pub fingerprint: String,
+    /// Announced program; the default role at approval.
+    pub app: App,
+    /// Role chosen at approval; `None` while undecided.
+    pub role: Option<Role>,
     pub source: PendingSource,
     pub first_seen: i64,
     pub expires_at: i64,
@@ -207,6 +225,8 @@ pub struct PendingNode {
 pub struct Certificate {
     pub serial: String,
     pub node_id: String,
+    /// Must match the node's role (the database row is authoritative).
+    pub role: Role,
     pub fingerprint: String,
     pub bundle_sent_at: Option<i64>,
     pub not_before: i64,
@@ -477,9 +497,9 @@ impl Store {
 
     pub fn insert_node(&self, n: &Node) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO nodes (id, display_name, parent_id, os, user, host, fingerprint, status,
+            "INSERT INTO nodes (id, display_name, parent_id, os, user, host, fingerprint, role, status,
                 bound_at, last_seen, client_version, inventory_json)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![
                 n.id,
                 n.display_name,
@@ -488,6 +508,7 @@ impl Store {
                 n.user,
                 n.host,
                 n.fingerprint,
+                n.role.as_str(),
                 n.status.as_str(),
                 n.bound_at,
                 n.last_seen,
@@ -508,6 +529,30 @@ impl Store {
     /// All nodes ordered by id.
     pub fn list_nodes(&self) -> Result<Vec<Node>> {
         collect(&self.conn, "SELECT * FROM nodes ORDER BY id", [], node_row)
+    }
+
+    /// Nodes with the given role, ordered by id.
+    pub fn list_nodes_by_role(&self, role: Role) -> Result<Vec<Node>> {
+        collect(
+            &self.conn,
+            "SELECT * FROM nodes WHERE role = ?1 ORDER BY id",
+            [role.as_str()],
+            node_row,
+        )
+    }
+
+    /// Resolves an exec/fs target: only a node with role `node`. A control (or an
+    /// unknown id) yields [`Error::NotFound`], indistinguishable from each other, so a
+    /// control is never a target (nova-control §4.2). Status is not checked here.
+    pub fn exec_target(&self, id: &str) -> Result<Node> {
+        self.conn
+            .query_row(
+                "SELECT * FROM nodes WHERE id = ?1 AND role = 'node'",
+                [id],
+                node_row,
+            )
+            .optional()?
+            .ok_or_else(|| not_found("node", id))
     }
 
     pub fn set_node_status(&self, id: &str, status: NodeStatus) -> Result<()> {
@@ -556,7 +601,8 @@ impl Store {
         )?;
         tx.execute(
             "INSERT INTO pending_nodes (id, name, address, pairing_endpoint, os, user, fingerprint,
-                source, first_seen, expires_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                app, role, source, first_seen, expires_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![
                 p.id,
                 p.name,
@@ -565,6 +611,8 @@ impl Store {
                 p.os,
                 p.user,
                 p.fingerprint,
+                p.app.as_str(),
+                p.role.map(Role::as_str),
                 p.source.as_str(),
                 p.first_seen,
                 p.expires_at
@@ -595,6 +643,17 @@ impl Store {
         )
     }
 
+    /// Like [`Store::list_pending`], restricted to one announced `app`.
+    pub fn list_pending_by_app(&self, app: App, now: i64) -> Result<Vec<PendingNode>> {
+        collect(
+            &self.conn,
+            "SELECT * FROM pending_nodes WHERE expires_at > ?1 AND app = ?2
+             ORDER BY first_seen, id",
+            params![now, app.as_str()],
+            pending_row,
+        )
+    }
+
     pub fn delete_pending(&self, id: &str) -> Result<()> {
         let n = self
             .conn
@@ -613,11 +672,13 @@ impl Store {
 
     pub fn insert_certificate(&self, c: &Certificate) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO certificates (serial, node_id, fingerprint, bundle_sent_at, not_before,
-                not_after, revoked_at, revoke_reason) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO certificates (serial, node_id, role, fingerprint, bundle_sent_at,
+                not_before, not_after, revoked_at, revoke_reason)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 c.serial,
                 c.node_id,
+                c.role.as_str(),
                 c.fingerprint,
                 c.bundle_sent_at,
                 c.not_before,
@@ -981,6 +1042,21 @@ fn enum_col<T>(r: &Row, col: &str, parse: fn(&str) -> Result<T>) -> rusqlite::Re
     })
 }
 
+fn opt_enum_col<T>(
+    r: &Row,
+    col: &str,
+    parse: fn(&str) -> Result<T>,
+) -> rusqlite::Result<Option<T>> {
+    let idx = r.as_ref().column_index(col)?;
+    let raw: Option<String> = r.get(idx)?;
+    raw.map(|s| {
+        parse(&s).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+        })
+    })
+    .transpose()
+}
+
 fn node_row(r: &Row) -> rusqlite::Result<Node> {
     Ok(Node {
         id: r.get("id")?,
@@ -990,6 +1066,7 @@ fn node_row(r: &Row) -> rusqlite::Result<Node> {
         user: r.get("user")?,
         host: r.get("host")?,
         fingerprint: r.get("fingerprint")?,
+        role: enum_col(r, "role", Role::parse)?,
         status: enum_col(r, "status", NodeStatus::parse)?,
         bound_at: r.get("bound_at")?,
         last_seen: r.get("last_seen")?,
@@ -1007,6 +1084,8 @@ fn pending_row(r: &Row) -> rusqlite::Result<PendingNode> {
         os: r.get("os")?,
         user: r.get("user")?,
         fingerprint: r.get("fingerprint")?,
+        app: enum_col(r, "app", App::parse)?,
+        role: opt_enum_col(r, "role", Role::parse)?,
         source: enum_col(r, "source", PendingSource::parse)?,
         first_seen: r.get("first_seen")?,
         expires_at: r.get("expires_at")?,
@@ -1017,6 +1096,7 @@ fn cert_row(r: &Row) -> rusqlite::Result<Certificate> {
     Ok(Certificate {
         serial: r.get("serial")?,
         node_id: r.get("node_id")?,
+        role: enum_col(r, "role", Role::parse)?,
         fingerprint: r.get("fingerprint")?,
         bundle_sent_at: r.get("bundle_sent_at")?,
         not_before: r.get("not_before")?,
