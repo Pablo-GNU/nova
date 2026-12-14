@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
@@ -123,6 +124,19 @@ struct Inner {
 struct DirLock {
     _file: std::fs::File,
     gate: Mutex<()>,
+    listening: AtomicBool,
+}
+
+struct ListenerOwner(Arc<Inner>);
+
+impl Drop for ListenerOwner {
+    fn drop(&mut self) {
+        let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(g.phase, Phase::Announcing) {
+            g.phase = Phase::Unpaired;
+        }
+        self.0.lock.listening.store(false, Ordering::Release);
+    }
 }
 
 fn registry() -> &'static Mutex<HashMap<PathBuf, Weak<DirLock>>> {
@@ -156,6 +170,7 @@ fn lock_dir(dir: &Path) -> Result<Arc<DirLock>, PairError> {
     let l = Arc::new(DirLock {
         _file: file,
         gate: Mutex::new(()),
+        listening: AtomicBool::new(false),
     });
     reg.insert(canon, Arc::downgrade(&l));
     Ok(l)
@@ -318,6 +333,9 @@ async fn accept_loop<S, A, AF, H, HF>(
                     let ip = acc.peer.map(|p| p.remote.to_canonical());
                     if let Some(ip) = ip {
                         if !ips.lock().unwrap_or_else(|e| e.into_inner()).insert(ip) {
+                            let mut v = errors.lock().unwrap_or_else(|e| e.into_inner());
+                            if v.len() == MAX_ERRORS { v.remove(0); }
+                            v.push(format!("rejected: concurrent connection from {ip}"));
                             continue;
                         }
                     }
@@ -421,7 +439,7 @@ impl PairingClient {
     /// caller holds the directory gate. An Announcing handle stays Announcing unless the disk
     /// says Bound.
     fn reload(&self, g: &mut Guts) -> Result<(), PairError> {
-        let identity = load_or_create_identity(&self.0.dir.join(KEY_FILE))?;
+        let identity = PkiKey::load(&self.0.dir.join(KEY_FILE))?;
         if identity.spki_fingerprint() != g.key.spki_fingerprint() {
             g.key = Arc::new(identity);
         }
@@ -504,22 +522,18 @@ impl PairingClient {
             }
             self.reload(&mut g)?;
             match g.phase {
-                Phase::Unpaired => g.phase = Phase::Announcing,
+                Phase::Unpaired => {}
                 Phase::Announcing => return Err(PairError::State("already announcing".into())),
                 Phase::Bound(_) => return Err(PairError::AlreadyBound),
             }
-        }
-        let revert = |e: PairError| {
-            let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(g.phase, Phase::Announcing) {
-                g.phase = Phase::Unpaired;
+            if self.0.lock.listening.swap(true, Ordering::AcqRel) {
+                return Err(PairError::State("already announcing".into()));
             }
-            e
-        };
-        let listener = TcpListener::bind(bind)
-            .await
-            .map_err(|e| revert(e.into()))?;
-        let endpoint = listener.local_addr().map_err(|e| revert(e.into()))?;
+            g.phase = Phase::Announcing;
+        }
+        let owner = ListenerOwner(self.0.clone());
+        let listener = TcpListener::bind(bind).await?;
+        let endpoint = listener.local_addr()?;
         let a = Announcement {
             app: self.0.app,
             name: self.0.info.name.clone(),
@@ -528,11 +542,12 @@ impl PairingClient {
             fingerprint: self.fingerprint(),
             endpoint: endpoint.to_string(),
         };
-        announcer.announce(&a).map_err(|e| revert(e.into()))?;
+        announcer.announce(&a)?;
         let (me, stop) = (self.clone(), Arc::new(Notify::new()));
         let errors = Arc::new(Mutex::new(Vec::new()));
         let (stop2, errors2) = (stop.clone(), errors.clone());
         let task = tokio::spawn(async move {
+            let _owner = owner;
             let l = Arc::new(listener);
             let accept = {
                 let l = l.clone();
@@ -566,10 +581,6 @@ impl PairingClient {
             accept_loop(accept, serve, stop2, errors2, MAX_CONNS).await;
             drop(l);
             announcer.withdraw();
-            let mut g = me.0.guts.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(g.phase, Phase::Announcing) {
-                g.phase = Phase::Unpaired;
-            }
         });
         Ok(Listening {
             endpoint,

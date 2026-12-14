@@ -54,6 +54,12 @@ pub enum PairingError {
     IssuedKeyMismatch(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("address {addr} is unreachable: {cause}")]
+    AddUnreachable { addr: String, cause: std::io::Error },
+    #[error(
+        "fingerprint must contain exactly 96 hex characters (colons and whitespace are allowed)"
+    )]
+    InvalidFingerprint,
     #[error("{0}")]
     Pair(#[from] PairError),
     #[error("pki: {0}")]
@@ -166,27 +172,42 @@ impl<'a> Pairing<'a> {
     /// `nova node add <address>`: contacts the pairing listener without mDNS, learns its key and
     /// announcement and creates the same pending row (source `manual`). Binds nothing.
     pub async fn add(&self, address: &str, now: i64) -> Result<PendingNode> {
-        let hello = nova_pair::connect(address, None)
-            .await
-            .map_err(|e| match e {
-                PairError::Unreachable { addr, cause } => {
-                    PairingError::Conflict(format!("address {addr} is unreachable: {cause}"))
-                }
-                e => e.into(),
-            })?
-            .hello;
-        let host = address.rsplit_once(':').map_or(address, |h| h.0);
-        self.add_pending(
-            &hello.name,
-            &hello.os,
-            &hello.user,
-            app_of(hello.app),
-            &hello.fingerprint,
-            host,
-            address,
-            PendingSource::Manual,
-            now,
-        )
+        let result = async {
+            let hello = nova_pair::connect(address, None)
+                .await
+                .map_err(|e| match e {
+                    PairError::Unreachable { addr, cause } => {
+                        PairingError::AddUnreachable { addr, cause }
+                    }
+                    e => e.into(),
+                })?
+                .hello;
+            let host = address.rsplit_once(':').map_or(address, |h| h.0);
+            self.add_pending(
+                &hello.name,
+                &hello.os,
+                &hello.user,
+                app_of(hello.app),
+                &hello.fingerprint,
+                host,
+                address,
+                PendingSource::Manual,
+                now,
+            )
+        }
+        .await;
+        if let Err(e) = &result {
+            let _ = Self::audit(
+                &self.db(),
+                now,
+                "operator",
+                "node.add",
+                address,
+                serde_json::json!({"address": address}),
+                &format!("failed: {e}"),
+            );
+        }
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -209,8 +230,11 @@ impl<'a> Pairing<'a> {
             if let Some(old) = live.iter().find(|p| p.fingerprint == fp) {
                 if old.pairing_endpoint != endpoint {
                     let key = format!("pairing.fallback.{}", old.id);
-                    s.set_setting(&key, &serde_json::json!({"fingerprint": fp, "primary": old.pairing_endpoint, "expires_at": old.expires_at, "endpoint": endpoint}).to_string())?;
-                    Self::audit(s, now, "core", "pairing.pending", &old.id, serde_json::json!({"fingerprint": fp, "endpoint": endpoint}), "updated: fallback")?;
+                    let hint = serde_json::json!({"fingerprint": fp, "primary": old.pairing_endpoint, "expires_at": old.expires_at, "endpoint": endpoint}).to_string();
+                    if s.get_setting(&key)?.as_deref() != Some(&hint) {
+                        s.set_setting(&key, &hint)?;
+                        Self::audit(s, now, "core", "pairing.pending", &old.id, serde_json::json!({"fingerprint": fp, "endpoint": endpoint}), "updated: fallback")?;
+                    }
                 }
                 return Ok(old.clone());
             }
@@ -256,14 +280,36 @@ impl<'a> Pairing<'a> {
         role: Option<Role>,
         now: i64,
     ) -> Result<Node> {
-        let p = self.db().get_pending(id).map_err(|e| match e {
-            storage::Error::NotFound { .. } => PairingError::NotFound(id.into()),
-            e => e.into(),
-        })?;
+        let expected: String = expected_fingerprint
+            .chars()
+            .filter(|c| *c != ':' && !c.is_whitespace())
+            .collect();
+        if expected.len() != 96 || !expected.bytes().all(|c| c.is_ascii_hexdigit()) {
+            self.refuse(
+                id,
+                now,
+                &format!("refused: {}", PairingError::InvalidFingerprint),
+                serde_json::json!({}),
+            );
+            return Err(PairingError::InvalidFingerprint);
+        }
+        let pending = { self.db().get_pending(id) };
+        let p = match pending {
+            Ok(p) => p,
+            Err(e) => {
+                let err = match e {
+                    storage::Error::NotFound { .. } => PairingError::NotFound(id.into()),
+                    e => e.into(),
+                };
+                self.refuse(id, now, &format!("refused: {err}"), serde_json::json!({}));
+                return Err(err);
+            }
+        };
         if p.expires_at <= now {
+            self.refuse(id, now, "refused: expired", serde_json::json!({}));
             return Err(PairingError::Expired(id.into()));
         }
-        if p.fingerprint != expected_fingerprint {
+        if !p.fingerprint.eq_ignore_ascii_case(&expected) {
             self.refuse(id, now, "refused: fingerprint changed", serde_json::json!({"expected_fingerprint": expected_fingerprint, "pending_fingerprint": p.fingerprint}));
             return Err(PairingError::FingerprintChanged(id.into()));
         }
@@ -278,10 +324,11 @@ impl<'a> Pairing<'a> {
             );
             return Err(PairingError::RoleMismatch { app, role: r });
         }
-        if self.db().get_node(id).is_ok() {
-            return Err(PairingError::Conflict(format!(
-                "a node with id {id} already exists"
-            )));
+        let node_exists = { self.db().get_node(id).is_ok() };
+        if node_exists {
+            let err = PairingError::Conflict(format!("a node with id {id} already exists"));
+            self.refuse(id, now, &format!("refused: {err}"), serde_json::json!({}));
+            return Err(err);
         }
         match self.exchange(&p, role, now).await {
             Ok((issued, recovered)) => {

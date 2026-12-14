@@ -20,7 +20,7 @@ closed for good, `withdraw` called). `stop()` returns Announcing → Unpaired. `
 **One directory, one pin.** `state.lock` is an exclusive advisory lock (`std::fs::File::try_lock`: flock /
 LockFileEx, no extra dependency) held until the last handle of the process is dropped; a second process gets
 `state: state directory is in use by another process`. Handles of one process on the same directory share the lock
-and a gate, and reload key and pin from disk before `start`, `bind`, `reset` and `status`. `bound.json` is published
+and a gate, and reload key and pin from disk before `start`, `bind`, `reset` and `status`. Only one listener may be active per directory, even across handles; another `start` is refused. Reloads are load-only: a missing key is never recreated by read paths, and live `status`/`fingerprint` report the cached state if loading fails. `bound.json` is published
 as a **new** file: unique temp name (`.bound.json.<random>.tmp`), `create_new`, mode `0600`, fsync, then a hard link
 to `bound.json` (fails if anything exists there; filesystems without hard links fall back to check-then-rename under
 the lock). A pre-existing temp or pin is never reused or overwritten; the loser gets `already_bound`.
@@ -32,7 +32,7 @@ keypair is restored and memory and disk are unchanged (a crash between the two s
 A reached Bound client answers `already_bound` with SHA-384 fingerprints of the pinned CA and client certificate, never the certificate itself. `dial` returns `Dialed::Bound { core_fingerprint }`; `connect` returns `PairError::AlreadyBound`. The production listener is closed after binding, so a lost acknowledgement or failed core record requires local `nova-client reset`, not adoption. TCP failure or timeout returns `PairError::Unreachable { addr, cause }`; the caller selects wording for add versus approve.
 
 **Listener.** Up to 4 connections are served concurrently and at most one per remote IP, each under a 30 s deadline (plus 10 s per step). Multiple stalled connections from one IP cannot occupy all slots; four distinct IPs still can. `accept()` errors back off 100 ms doubling to 5 s and are returned by
-`Listening::accept_errors()` (last 32). Peers must be LAN (`is_lan_via(remote, local)`: loopback, RFC 1918,
+`Listening::accept_errors()` (last 32), as are duplicate-IP connection rejections. Peers must be LAN (`is_lan_via(remote, local)`: loopback, RFC 1918,
 link-local, ULA); a 100.64.0.0/10 peer (CGNAT, Tailscale) is accepted only when the connection's **local** address is
 in that range too (`serve_connection_from` with `Peer`; `serve_connection` without a local address refuses it).
 `is_lan(ip)` alone is the address class and still includes 100.64/10.

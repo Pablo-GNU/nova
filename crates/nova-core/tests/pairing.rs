@@ -666,6 +666,184 @@ async fn reached_same_core_unrecorded_requires_reset_and_audits() {
     }).await.expect("test timed out");
 }
 
+#[tokio::test]
+async fn all_listeners_close() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let a = e.client("pc", PApp::Client);
+        let b = e.client("pc", PApp::Client);
+        let (l, m) = listen(&a).await;
+        let n = Arc::new(FakeMdns::default());
+        let other = b.start(n.clone(), "127.0.0.1:0".parse().unwrap()).await;
+        let p = e.pairing();
+        let row = p
+            .register(&m.seen.lock().unwrap()[0], PendingSource::Mdns, now())
+            .unwrap();
+        p.approve("pc", &row.fingerprint, None, now())
+            .await
+            .unwrap();
+        l.wait().await;
+        let dir = e.dir.path().join("pc");
+        let s = PairingClient::inspect(&dir, PApp::Client).unwrap();
+        assert_eq!(s.state, State::Bound);
+        assert_eq!(s.fingerprint, row.fingerprint);
+        assert_eq!(
+            s.core_fingerprint,
+            Some(nova_pki::sha384_hex(e.ca.cert_der()))
+        );
+        if let Ok(o) = other {
+            let open = tokio::net::TcpStream::connect(o.endpoint).await.is_ok();
+            let withdrawn = *n.withdrawn.lock().unwrap();
+            o.stop().await;
+            assert_eq!((open, withdrawn), (false, true));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn expiry_has_audit() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let (l, m) = listen(&e.client("Desk._A", PApp::Control)).await;
+        let p = e.pairing();
+        let r = p
+            .register(&m.seen.lock().unwrap()[0], PendingSource::Mdns, now())
+            .unwrap();
+        l.stop().await;
+        assert_eq!(r.id, "desk--a");
+        assert_eq!(r.expires_at - r.first_seen, 86400);
+        assert!(matches!(
+            p.approve(&r.id, &r.fingerprint, None, r.expires_at).await,
+            Err(PairingError::Expired(_))
+        ));
+        assert!(audit_actions(&e)
+            .iter()
+            .any(|(a, o)| a == "node.approve" && o.contains("expired")));
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn no_key_on_read() {
+    let e = Env::new();
+    let c = e.client("pc", PApp::Client);
+    let dir = e.dir.path().join("pc");
+    let key = dir.join("identity.pem");
+    std::fs::remove_file(&key).unwrap();
+    assert!(PairingClient::inspect(&dir, PApp::Client).is_err());
+    assert!(!key.exists());
+    let _ = c.fingerprint();
+    let _ = c.status();
+    assert!(!key.exists());
+}
+
+#[test]
+fn mapped_cgnat() {
+    let local = Some("::ffff:100.64.0.0".parse().unwrap());
+    for last in ["100.64.0.0", "100.127.255.255"] {
+        let peer = format!("::ffff:{last}").parse().unwrap();
+        assert!(nova_pair::is_lan_via(peer, local));
+        assert!(!nova_pair::is_lan_via(
+            peer,
+            Some("192.0.2.1".parse().unwrap())
+        ));
+    }
+    for ip in ["100.63.255.255", "100.128.0.0"] {
+        assert!(!nova_pair::is_lan_via(ip.parse().unwrap(), local));
+    }
+}
+
+#[tokio::test]
+async fn operator_input_and_refusal_audit() {
+    let e = Env::new();
+    let c = e.client("pc", PApp::Client);
+    let (l, m) = listen(&c).await;
+    let p = e.pairing();
+    let row = p
+        .register(&m.seen.lock().unwrap()[0], PendingSource::Mdns, now())
+        .unwrap();
+    assert!(p
+        .approve("missing", &row.fingerprint, None, now())
+        .await
+        .is_err());
+    assert!(p
+        .approve("pc", "xyz", None, now())
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("96 hex"));
+    let formatted = row
+        .fingerprint
+        .as_bytes()
+        .chunks(2)
+        .map(|c| std::str::from_utf8(c).unwrap().to_uppercase())
+        .collect::<Vec<_>>()
+        .join(": ");
+    p.approve("pc", &formatted, None, now()).await.unwrap();
+    l.wait().await;
+    let audit = audit_actions(&e);
+    assert!(audit
+        .iter()
+        .any(|(a, o)| a == "node.approve" && o.contains("not found")));
+    assert!(audit
+        .iter()
+        .any(|(a, o)| a == "node.approve" && o.contains("96 hex")));
+}
+
+#[tokio::test]
+async fn repeated_fallback_and_failed_add_audit() {
+    let e = Env::new();
+    let c = e.client("pc", PApp::Client);
+    let (l, m) = listen(&c).await;
+    let mut ann = m.seen.lock().unwrap()[0].clone();
+    let p = e.pairing();
+    p.register(&ann, PendingSource::Mdns, now()).unwrap();
+    ann.endpoint = "127.0.0.1:1".into();
+    p.register(&ann, PendingSource::Mdns, now()).unwrap();
+    let count = audit_actions(&e).len();
+    p.register(&ann, PendingSource::Mdns, now()).unwrap();
+    assert_eq!(audit_actions(&e).len(), count);
+    let err = p.add("127.0.0.1:1", now()).await.unwrap_err();
+    assert!(matches!(err, PairingError::AddUnreachable { .. }));
+    assert!(audit_actions(&e)
+        .iter()
+        .any(|(a, o)| a == "node.add" && o.contains("unreachable")));
+    l.stop().await;
+}
+
+#[tokio::test]
+async fn duplicate_peer_is_visible_and_listener_can_restart() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let c = e.client("pc", PApp::Client);
+        let other = e.client("pc", PApp::Client);
+        let (l, _) = listen(&c).await;
+        assert!(other
+            .start(
+                Arc::new(FakeMdns::default()),
+                "127.0.0.1:0".parse().unwrap()
+            )
+            .await
+            .is_err());
+        let first = tokio::net::TcpStream::connect(l.endpoint).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let _second = tokio::net::TcpStream::connect(l.endpoint).await.unwrap();
+        while l.accept_errors().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(l.accept_errors()[0].contains("127.0.0.1"));
+        drop(first);
+        l.stop().await;
+        let (again, _) = listen(&other).await;
+        again.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn rollback_guard() {
     let e = Env::new();

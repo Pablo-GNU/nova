@@ -179,11 +179,12 @@ never answers stay `running` until T6 adds result handling.
 `register(&Announcement, source, now)` (mDNS/relay) and `async add(address, now)` (`nova node add`, source `manual`)
 create a `pending_nodes` row (audited `pairing.pending`; expiry 24 h). A live entry with the same fingerprint is
 returned as is, with a different endpoint saved as a fallback (audited `updated: fallback`); the original address and endpoint remain primary. The fallback is tried only if the primary is unreachable, and both are pinned to the reviewed TLS key. Fallbacks use namespaced `pairing.fallback.<id>` settings rather than a schema migration: they are optional discovery hints, not authority, and each carries the fingerprint, primary endpoint and expiry of the pending row. A hint is ignored unless all three still match. Only one hint per id is retained; stale settings may remain after expiry or approval but cannot authorize a different key, and a later re-announcement overwrites the hint.
+Repeated identical fallback hints do not cause another write or audit. Failed manual adds are best-effort audited as `node.add`; an unreachable address has its own `AddUnreachable` error.
 A live entry with the same id but **another fingerprint** (the client was reset) is replaced (audited
 `replaced: fingerprint <old> -> <new>`): it was never approved, and approval always pins the fingerprint shown at
 in `--fingerprint`, nothing transfers. A node already recorded with that id stays a `Conflict`. The id is derived from the
 name (lowercase, other characters `-`; controls only `[a-z0-9-]`).
-`async approve(id, expected_fingerprint, role, now)`: refuses a changed fingerprint (audited), an expired entry (`Expired`) and a role that differs from the announced app
+`async approve(id, expected_fingerprint, role, now)`: accepts case-insensitive hexadecimal fingerprints with colons and whitespace ignored, requiring exactly 96 hex digits. Refusals (including malformed input, missing or expired entries and changed fingerprints) are best-effort audited. It refuses an expired entry (`Expired`) and a role that differs from the announced app
 (`RoleMismatch`, nothing is sent), connects once pinned to the approved fingerprint, issues the certificate from the
 client's CSR, sends the signed bundle, and **after the client reports Bound** records pending removal, node,
 certificate and the `node.approve` audit in one transaction. That transaction verifies the issued certificate's key fingerprint and deletes the pending row only if both id and fingerprint still match; a replacement during the exchange is retained, no node or certificate is recorded, and the refusal audit includes the issued serial. If that transaction fails the issued certificate is
