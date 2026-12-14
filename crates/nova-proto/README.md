@@ -23,6 +23,7 @@ Envelope, one JSON object per WebSocket text frame or per line (Unix socket, std
 - Binary frames (WebSocket binary messages): `encode_binary_frame`/`decode_binary_frame`, header `kind u8, flags u8, stream_id u32, seq u32` big endian (10 bytes), whole frame `<= max_frame_bytes` (`DEFAULT_MAX_FRAME_BYTES` = 4096). Kinds `0x01` audio, `0x02` blob; other kinds decode as `FrameKind::Unknown` (drop them) and cannot be encoded; flag bit0 is `LAST`, other bits are ignored.
 - `decode_line` accepts one optional trailing `\n` or `\r\n`; any other `\n`/`\r` is `ProtoError::Framing`.
 - `FsWrite.last` defaults to true when absent; `transfer` identifies the first envelope on subsequent chunks. Chunked writes require negotiated minor 1 or higher; peers with accepted minor 0 must only receive single-envelope writes. The node stages chunks and publishes only the last, as described in design §6.2.
+- `exec.stdin.eof` defaults to false and closes stdin after its chunk when true. `exec.result.timed_out` and `cancelled` default to false; `signal` retains the actual termination signal. False values are omitted; these fields are wire minor 1.
 - Permission bits are `unix_mode` (`FsWrite`, `FsMkdir`, `FsEntry`); `None` = platform default/umask, ignored on Windows.
 - `OFFLINE_MISSED_HEARTBEATS` (3) next to `PROTOCOL_VERSION`; the interval comes from `hello_ack`.
 - `error` payload `ref` mirrors the envelope `ref`, which is authoritative.

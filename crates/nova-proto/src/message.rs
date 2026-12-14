@@ -92,9 +92,9 @@ messages! {
     InventoryReport(InventoryReport) = "inventory.report" ["hostname", "os", "os_version", "arch", "user", "cpu_cores", "ram_total_bytes", "disk_total_bytes", "ips", "tools"],
     ExecRequest(ExecRequest) = "exec.request" ["command", "cwd", "env", "stdin", "timeout_secs", "max_output_bytes"],
     ExecStream(ExecStream) = "exec.stream" ["stream", "chunk", "seq"],
-    ExecStdin(ExecStdin) = "exec.stdin" ["chunk"],
+    ExecStdin(ExecStdin) = "exec.stdin" ["chunk", "eof"],
     ExecCancel(ExecCancel) = "exec.cancel" [],
-    ExecResult(ExecResult) = "exec.result" ["exit_code", "signal", "duration_ms", "truncated"],
+    ExecResult(ExecResult) = "exec.result" ["exit_code", "signal", "duration_ms", "truncated", "timed_out", "cancelled"],
     FsList(FsList) = "fs.list" ["path"],
     FsRead(FsRead) = "fs.read" ["path", "offset", "length"],
     FsWrite(FsWrite) = "fs.write" ["path", "data", "seq", "unix_mode", "write_mode", "last", "transfer"],
@@ -105,6 +105,10 @@ messages! {
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// client → core.
@@ -245,6 +249,9 @@ pub struct ExecStream {
 pub struct ExecStdin {
     /// Base64.
     pub chunk: String,
+    /// Close stdin after writing this chunk.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub eof: bool,
 }
 
 /// core → client; `ref` of the envelope names the running command.
@@ -258,6 +265,10 @@ pub struct ExecResult {
     pub signal: Option<String>,
     pub duration_ms: u64,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

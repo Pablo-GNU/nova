@@ -140,6 +140,7 @@ fn all_messages() -> Vec<Message> {
         }),
         Message::ExecStdin(ExecStdin {
             chunk: "aGk=".into(),
+            eof: true,
         }),
         Message::ExecCancel(ExecCancel {}),
         Message::ExecResult(ExecResult {
@@ -147,6 +148,8 @@ fn all_messages() -> Vec<Message> {
             signal: None,
             duration_ms: 12,
             truncated: false,
+            timed_out: true,
+            cancelled: true,
         }),
         Message::FsList(FsList {
             path: "/tmp".into(),
@@ -428,6 +431,43 @@ fn unknown_enum_values_map_to_unknown() {
         panic!()
     };
     assert_eq!(p.code, ErrorCode::Unknown);
+}
+
+#[test]
+fn exec_eof_and_termination_fields_roundtrip_and_default() {
+    for (kind, legacy, updated, fields) in [
+        (
+            "exec.stdin",
+            json!({"chunk":"eA=="}),
+            json!({"chunk":"eA==","eof":true}),
+            vec!["eof"],
+        ),
+        (
+            "exec.result",
+            json!({"exit_code":null,"signal":"SIGKILL","duration_ms":1,"truncated":false}),
+            json!({"exit_code":null,"signal":"SIGKILL","duration_ms":1,"truncated":false,"timed_out":true,"cancelled":true}),
+            vec!["timed_out", "cancelled"],
+        ),
+    ] {
+        for (payload, enabled) in [(legacy, false), (updated, true)] {
+            let wire = json!({"v":1,"id":"A","node":"n","type":kind,"payload":payload});
+            let e = decode_frame(&wire.to_string()).unwrap();
+            let encoded: Value = serde_json::from_str(&encode_frame(&e).unwrap()).unwrap();
+            for field in &fields {
+                assert_eq!(
+                    encoded["payload"].get(field),
+                    enabled.then_some(&Value::Bool(true))
+                );
+            }
+            assert_eq!(decode_frame(&encode_frame(&e).unwrap()).unwrap(), e);
+            if enabled {
+                let mut critical = e.clone();
+                critical.crit = Some(fields.iter().map(|s| s.to_string()).collect());
+                assert_eq!(critical.refusal(), None);
+            }
+        }
+    }
+    assert_eq!(PROTOCOL_MINOR, 1);
 }
 
 #[test]

@@ -266,14 +266,16 @@ Child-node routing: core sends `node: "win-desktop/wsl"` to the `win-desktop` cl
 | `inventory.report` | client → core | hostname, OS/version, arch, user, CPU/RAM/disk, IPs, installed tools (git, gentle-shell, gentle-shell-server, pi, ...) with versions; sent on connect and on change |
 | `exec.request` | core → client | command + args (or shell string), cwd, env, stdin flag, timeout, max output |
 | `exec.stream` | client → core | stream (`stdout`/`stderr`), chunk (base64), sequence number |
-| `exec.stdin` / `exec.cancel` | core → client | data chunk / cancel the running command |
-| `exec.result` | client → core | exit code or signal, duration, truncated flag |
+| `exec.stdin` / `exec.cancel` | core → client | data chunk and optional `eof` / cancel the running command |
+| `exec.result` | client → core | exit code or signal, duration, truncated flag, optional `timed_out` and `cancelled` flags |
 | `fs.list` | core → client | path; reply lists name, type, size, mtime, mode |
 | `fs.read` | core → client | path, offset, length (chunked reply, size cap) |
 | `fs.write` | core → client | path, data chunk, mode, create/overwrite/append flag |
 | `fs.mkdir` | core → client | path, parents flag, mode |
 | `fs.result` | client → core | result of an fs op (or its chunks), plus metadata |
 | `error` | both | code (`not_found`, `denied`, `timeout`, `offline`, `invalid`, `already_bound`, `internal`), message, `ref` |
+
+For exec (wire minor 1), `eof` defaults to false; when true stdin closes after writing the accompanying chunk. `timed_out` and `cancelled` default to false; `signal` retains the actual termination signal.
 
 Pairing messages (CSR request, pairing bundle) use the same envelope on the pairing listener or Unix socket; they are accepted only while Unpaired. Large file transfers are chunked (e.g. 256 KiB) with sequence numbers; above the cap the result is `invalid`.
 
