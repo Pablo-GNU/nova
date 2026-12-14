@@ -253,6 +253,8 @@ impl<'a> Runtime<'a> {
             if reachable {
                 task.state = TaskState::Running;
                 task.started_at = Some(now);
+                // Keep the validated opt-in so a failed send can requeue it.
+                task.ttl_secs = r.queue_ttl_secs;
                 st.insert_task(&task)?;
                 return Ok(Dispatch::Deliver(task));
             }
@@ -287,7 +289,7 @@ impl<'a> Runtime<'a> {
     /// task (§6.3, D11):
     ///
     /// - the operator opted in to queueing (`ttl` set), the TTL has not elapsed and the
-    ///   node is not online: back to `queued` (audited `task.requeued`), delivered on
+    ///   node is not reachable (it or an ancestor is not online, as in `dispatch`): back to `queued` (audited `task.requeued`), delivered on
     ///   the next `hello`;
     /// - otherwise `failed` (audited `task.undelivered`, outcome `failed`): an
     ///   interactive task must not run hours later, and requeueing on an online node
@@ -316,8 +318,10 @@ impl<'a> Runtime<'a> {
                     continue;
                 }
                 let node = st.get_node(node_id)?;
-                let can_requeue = node.status != NodeStatus::Online
-                    && t.ttl_secs.is_some_and(|ttl| t.created_at + ttl > now);
+                let reachable =
+                    node.status == NodeStatus::Online && self.offline_ancestor(&node)?.is_none();
+                let can_requeue =
+                    !reachable && t.ttl_secs.is_some_and(|ttl| t.created_at + ttl > now);
                 if can_requeue {
                     st.requeue_task(id, now)?;
                     self.audit(now, "task.requeued", node_id, task_params(&t), "ok")?;

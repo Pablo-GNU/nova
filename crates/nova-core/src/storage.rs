@@ -490,6 +490,9 @@ impl Store {
         if depth == 0 {
             self.conn.execute_batch("BEGIN IMMEDIATE")?;
         } else {
+            // SQLite may have ended the outer transaction (RAISE(ROLLBACK), a fatal
+            // error); a savepoint here would silently start a new one.
+            self.ensure_open()?;
             self.conn.execute_batch(&format!("SAVEPOINT {sp}"))?;
         }
         self.depth.set(depth + 1);
@@ -498,38 +501,66 @@ impl Store {
         let result = match out {
             Ok(r) => r,
             Err(panic) => {
-                self.rollback(depth, &sp);
+                let _ = self.rollback(depth, &sp);
                 std::panic::resume_unwind(panic)
             }
         };
-        let finished = match result {
+        match result {
             Ok(v) => {
                 let sql = if depth == 0 {
                     "COMMIT".to_string()
                 } else {
+                    // Inside a transaction SQLite ended on its own, RELEASE would fail
+                    // or start over; report it first.
+                    self.ensure_open()?;
                     format!("RELEASE {sp}")
                 };
-                self.conn
-                    .execute_batch(&sql)
-                    .map(|()| v)
-                    .map_err(Error::from)
+                match self.conn.execute_batch(&sql) {
+                    Ok(()) => Ok(v),
+                    Err(e) => {
+                        let e = Error::from(e);
+                        match self.rollback(depth, &sp) {
+                            Ok(()) => Err(e),
+                            Err(r) => Err(Error::InvalidState(format!(
+                                "{sql} failed ({e}) and rollback failed ({r})"
+                            ))),
+                        }
+                    }
+                }
             }
-            Err(e) => Err(e),
-        };
-        if finished.is_err() {
-            self.rollback(depth, &sp);
+            Err(e) => match self.rollback(depth, &sp) {
+                Ok(()) => Err(e),
+                Err(r) => Err(Error::InvalidState(format!(
+                    "{e}; and rollback failed: {r}"
+                ))),
+            },
         }
-        finished
     }
 
-    /// Best effort: if the engine already ended the transaction there is nothing to undo.
-    fn rollback(&self, depth: u32, sp: &str) {
-        let _ = if depth == 0 {
-            self.conn.execute_batch("ROLLBACK")
-        } else {
-            self.conn
-                .execute_batch(&format!("ROLLBACK TO {sp}; RELEASE {sp}"))
-        };
+    /// Nested work needs the outer transaction still open on this connection.
+    fn ensure_open(&self) -> Result<()> {
+        if self.conn.is_autocommit() {
+            return Err(Error::InvalidState(
+                "transaction was ended by SQLite (rolled back); nothing was committed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Undoes the work of the level that failed. If SQLite already ended the
+    /// transaction there is nothing left to undo at depth 0; for a savepoint that is a
+    /// hard error because the outer work is gone too. Other failures are returned.
+    fn rollback(&self, depth: u32, sp: &str) -> std::result::Result<(), Error> {
+        if depth == 0 {
+            if self.conn.is_autocommit() {
+                return Ok(());
+            }
+            return Ok(self.conn.execute_batch("ROLLBACK")?);
+        }
+        self.ensure_open()?;
+        Ok(self
+            .conn
+            .execute_batch(&format!("ROLLBACK TO {sp}; RELEASE {sp}"))?)
     }
 
     fn migrate(&self) -> Result<()> {

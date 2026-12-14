@@ -1499,3 +1499,40 @@ fn requeue_task_only_for_running_opted_in_unexpired() {
     let t = s.get_task("r").unwrap();
     assert_eq!((t.state, t.started_at), (TaskState::Queued, None));
 }
+
+#[test]
+fn transaction_ended_by_sqlite_is_a_hard_error() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("db");
+    let s = Store::open(&p).unwrap();
+    Connection::open(&p)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER kill BEFORE INSERT ON audit_log WHEN NEW.action='boom'
+             BEGIN SELECT RAISE(ROLLBACK,'killed'); END;",
+        )
+        .unwrap();
+    s.append_audit(&audit_entry("before")).unwrap();
+    let mut swallowed = false;
+    let r = s.transaction(|s| {
+        s.append_audit(&audit_entry("outer"))?;
+        let inner = s.transaction(|s| s.append_audit(&audit_entry("boom")).map(|_| ()));
+        swallowed = inner.is_err();
+        // SQLite already ended the transaction: further writes must be refused, not
+        // silently autocommitted outside any transaction.
+        assert!(s.append_audit(&audit_entry("late")).is_err());
+        // a caller that ignores the inner error must still not commit anything
+        Ok(())
+    });
+    assert!(swallowed);
+    assert!(r.is_err(), "outer must not report success: {r:?}");
+    let actions: Vec<_> = s
+        .list_audit()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.action)
+        .collect();
+    assert_eq!(actions, ["before"]);
+    s.append_audit(&audit_entry("after")).unwrap();
+    assert_eq!(s.verify_chain().unwrap(), ChainStatus::Valid { entries: 2 });
+}

@@ -153,6 +153,18 @@ anything else is marked `failed` (audited `task.undelivered`), because an intera
 never run hours later and requeueing on an online node would strand it. Tasks no longer `running`
 are skipped; an unknown task or one of another node is an `Err` and nothing changes.
 
+**At-least-once:** a failed send may still have reached the node (the error can be a lost ack, a
+half-written frame, or a link that died after the client read it), so an opted-in task that is
+requeued can run twice. Opting in to a queue (`--queue --ttl`) therefore means accepting possible
+duplicate execution; interactive tasks (no TTL) are failed, never rerun. `dispatch` stores the
+validated TTL on a delivered task too, and a requeue keeps the original `created_at` (the TTL clock
+does not restart). "Online" here is the dispatch rule: the node and all its ancestors are online.
+
+**Transaction ended by SQLite:** if SQLite itself ends the transaction (e.g. a trigger's
+`RAISE(ROLLBACK)`), `Store::transaction` returns `Error::InvalidState` from the inner level and
+refuses further nested work instead of continuing outside a transaction; rollback failures are
+reported, never swallowed.
+
 **Limitation:** the protocol (§6.2) has no delivery acknowledgement, so core cannot tell a task that
 was sent but never read from one the client is already executing. `node_offline` therefore does
 **not** requeue running tasks (the client keeps running them and replays output after reconnect,

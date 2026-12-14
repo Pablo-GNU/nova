@@ -628,3 +628,41 @@ fn offline_does_not_requeue_running_tasks() {
     r.node_offline("win-desktop", "eof", 3).unwrap();
     assert_eq!(s.get_task("r").unwrap().state, TaskState::Running);
 }
+
+#[test]
+fn online_opt_in_survives_failed_delivery() {
+    let s = store();
+    let r = Runtime::new(&s);
+    r.node_online("win-desktop", 1).unwrap();
+    r.dispatch(req("t", "win-desktop", Some(60)), 2).unwrap();
+    r.node_offline("win-desktop", "send failed", 3).unwrap();
+    let recovered = r.requeue_undelivered("win-desktop", &["t".into()], 4).unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].state, TaskState::Queued);
+    assert_eq!(recovered[0].ttl_secs, Some(60));
+    assert_eq!(recovered[0].created_at, 2);
+    assert_eq!(recovered[0].started_at, None);
+    let reconnect = r.node_online("win-desktop", 5).unwrap();
+    assert_eq!(reconnect.deliver.len(), 1);
+    assert_eq!(reconnect.deliver[0].id, "t");
+}
+
+#[test]
+fn requeue_uses_dispatch_reachability_for_stale_online_child() {
+    let s = store();
+    let r = Runtime::new(&s);
+    r.node_online("win-desktop", 1).unwrap();
+    r.node_online("win-desktop/wsl", 2).unwrap();
+    assert!(matches!(
+        r.dispatch(req("t", "win-desktop/wsl", Some(60)), 3).unwrap(),
+        Dispatch::Deliver(_)
+    ));
+    // stale row: child still online, parent offline (child is unreachable)
+    s.set_node_status("win-desktop", NodeStatus::Offline).unwrap();
+    assert_eq!(s.get_node("win-desktop/wsl").unwrap().status, NodeStatus::Online);
+    let out = r
+        .requeue_undelivered("win-desktop/wsl", &["t".into()], 4)
+        .unwrap();
+    assert_eq!(out[0].state, TaskState::Queued);
+    assert_eq!(out[0].created_at, 3);
+}
