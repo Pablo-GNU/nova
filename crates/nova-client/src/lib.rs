@@ -2,8 +2,8 @@
 //! Node-side filesystem handling for decoded nova envelopes.
 use base64::{engine::general_purpose::STANDARD, Engine};
 use nova_proto::{
-    Envelope, ErrorCode, ErrorPayload, ExecCommand, ExecResult, FsEntry, FsEntryKind, FsResult,
-    FsWrite, Message, NodeLimits, WriteMode,
+    Envelope, ErrorCode, ErrorPayload, ExecCommand, ExecResult, ExecStream, FsEntry, FsEntryKind,
+    FsResult, FsWrite, Message, NodeLimits, StreamKind, WriteMode,
 };
 use std::{
     collections::HashMap,
@@ -12,7 +12,8 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, UNIX_EPOCH},
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tokio::time::Instant;
 
 const CHUNK: usize = 256 * 1024;
@@ -20,6 +21,8 @@ const READ_CAP: u64 = 16 * 1024 * 1024;
 
 const IDLE: Duration = Duration::from_secs(60);
 type Transfers = Arc<Mutex<HashMap<String, Transfer>>>;
+type StdinHandle = Arc<AsyncMutex<Option<tokio::process::ChildStdin>>>;
+type Running = Arc<Mutex<HashMap<String, StdinHandle>>>;
 struct Transfer {
     file: tempfile::NamedTempFile,
     path: String,
@@ -30,19 +33,24 @@ struct Transfer {
     touched: Instant,
 }
 
+#[derive(Clone)]
 pub struct Handler {
+    outbound: mpsc::Sender<Envelope>,
+    running: Running,
     node: String,
     transfers: Transfers,
     idle: Duration,
     limits: NodeLimits,
 }
 impl Handler {
-    pub fn new(node: &str) -> Self {
-        Self::with_idle_timeout(node, IDLE)
+    pub fn new(node: &str, outbound: mpsc::Sender<Envelope>) -> Self {
+        Self::with_idle_timeout(node, IDLE, outbound)
     }
     /// Configure transfer expiry; Tokio's clock can be controlled in tests.
-    pub fn with_idle_timeout(node: &str, idle: Duration) -> Self {
+    pub fn with_idle_timeout(node: &str, idle: Duration, outbound: mpsc::Sender<Envelope>) -> Self {
         Self {
+            outbound,
+            running: Arc::new(Mutex::new(HashMap::new())),
             node: node.into(),
             transfers: Arc::new(Mutex::new(HashMap::new())),
             idle,
@@ -55,26 +63,206 @@ impl Handler {
         }
     }
     /// Construct a handler with an explicit local exec policy.
-    pub fn with_limits(node: &str, limits: NodeLimits) -> Self {
-        let mut handler = Self::new(node);
+    pub fn with_limits(node: &str, limits: NodeLimits, outbound: mpsc::Sender<Envelope>) -> Self {
+        let mut handler = Self::new(node, outbound);
         handler.limits = limits;
         handler
     }
     /// Accept only envelopes decoded by nova-proto or delivered by nova-link.
-    pub async fn handle(&self, envelope: Envelope) -> Vec<Envelope> {
+    pub async fn handle(&self, envelope: Envelope) {
         let reference = envelope.id.clone();
         if let Some(code) = envelope.refusal() {
-            return vec![self.error(&reference, code, "unsupported request")];
+            let _ = self
+                .outbound
+                .send(self.error(&reference, code, "unsupported request"))
+                .await;
+            return;
         }
         if matches!(envelope.message, Message::Error(_)) {
-            return vec![];
+            return;
         }
-        match self.dispatch(&reference, envelope.message).await {
+        if let Message::ExecStdin(input) = envelope.message {
+            let target = envelope.r#ref.as_deref().unwrap_or("");
+            let stdin = self
+                .running
+                .lock()
+                .expect("running mutex poisoned")
+                .get(target)
+                .cloned();
+            let result = if let Some(stdin) = stdin {
+                let mut stdin = stdin.lock().await;
+                if let Some(writer) = stdin.as_mut() {
+                    match STANDARD.decode(&input.chunk) {
+                        Ok(data) => match writer.write_all(&data).await {
+                            Ok(()) => {
+                                if input.eof {
+                                    *stdin = None;
+                                }
+                                Ok(())
+                            }
+                            Err(e) => Err(io_error(e)),
+                        },
+                        Err(e) => Err((ErrorCode::Invalid, e.to_string())),
+                    }
+                } else {
+                    Err((ErrorCode::NotFound, "stdin closed".into()))
+                }
+            } else {
+                Err((ErrorCode::NotFound, "command not found".into()))
+            };
+            if let Err((code, message)) = result {
+                let _ = self
+                    .outbound
+                    .send(self.error(&reference, code, &message))
+                    .await;
+            }
+            return;
+        }
+        if let Message::ExecRequest(req) = envelope.message {
+            if let Err((code, message)) = self.start_exec(&reference, req) {
+                let _ = self
+                    .outbound
+                    .send(self.error(&reference, code, &message))
+                    .await;
+            }
+            return;
+        }
+        let messages = match self.dispatch(&reference, envelope.message).await {
             Ok(messages) => messages
                 .into_iter()
                 .map(|message| self.reply(&reference, message))
                 .collect(),
             Err((code, message)) => vec![self.error(&reference, code, &message)],
+        };
+        for message in messages {
+            if self.outbound.send(message).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    fn start_exec(
+        &self,
+        reference: &str,
+        req: nova_proto::ExecRequest,
+    ) -> Result<(), (ErrorCode, String)> {
+        req.resolve_limits(&self.limits)
+            .map_err(|e| (e.code(), e.to_string()))?;
+        let mut cmd = match req.command {
+            ExecCommand::Argv { program, args } => {
+                let mut cmd = tokio::process::Command::new(program);
+                cmd.args(args);
+                cmd
+            }
+            ExecCommand::Shell { line } => {
+                #[cfg(windows)]
+                let mut cmd = tokio::process::Command::new("cmd");
+                #[cfg(not(windows))]
+                let mut cmd = tokio::process::Command::new("sh");
+                #[cfg(windows)]
+                cmd.arg("/C").arg(line);
+                #[cfg(not(windows))]
+                cmd.arg("-c").arg(line);
+                cmd
+            }
+            ExecCommand::Unknown => {
+                return Err((ErrorCode::Unsupported, "unsupported request".into()))
+            }
+        };
+        if let Some(cwd) = req.cwd {
+            cmd.current_dir(cwd);
+        }
+        cmd.envs(req.env);
+        cmd.stdin(if req.stdin {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        let mut running = self.running.lock().expect("running mutex poisoned");
+        if running.contains_key(reference) {
+            return Err((ErrorCode::Invalid, "duplicate command id".into()));
+        }
+        let start = std::time::Instant::now();
+        let mut child = cmd.spawn().map_err(io_error)?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        running.insert(
+            reference.to_owned(),
+            Arc::new(AsyncMutex::new(child.stdin.take())),
+        );
+        drop(running);
+        let handler = self.clone();
+        let reference = reference.to_owned();
+        tokio::spawn(async move {
+            let out = handler.stream(&reference, StreamKind::Stdout, stdout);
+            let err = handler.stream(&reference, StreamKind::Stderr, stderr);
+            let (status, out, err) = tokio::join!(child.wait(), out, err);
+            let message = match status {
+                Ok(status) if out.is_ok() && err.is_ok() => Message::ExecResult(ExecResult {
+                    exit_code: status.code(),
+                    signal: None,
+                    duration_ms: start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                    truncated: false,
+                    timed_out: false,
+                    cancelled: false,
+                }),
+                Ok(_) => {
+                    let e = out.err().or_else(|| err.err()).expect("read error");
+                    let (code, message) = io_error(e);
+                    Message::Error(ErrorPayload {
+                        code,
+                        message,
+                        r#ref: Some(reference.clone()),
+                    })
+                }
+                Err(e) => {
+                    let (code, message) = io_error(e);
+                    Message::Error(ErrorPayload {
+                        code,
+                        message,
+                        r#ref: Some(reference.clone()),
+                    })
+                }
+            };
+            let permit = handler.outbound.reserve().await;
+            let mut running = handler.running.lock().expect("running mutex poisoned");
+            running.remove(&reference);
+            if let Ok(permit) = permit {
+                permit.send(handler.reply(&reference, message));
+            }
+        });
+        Ok(())
+    }
+
+    async fn stream<R: tokio::io::AsyncRead + Unpin>(
+        &self,
+        reference: &str,
+        stream: StreamKind,
+        mut reader: R,
+    ) -> io::Result<()> {
+        let mut buffer = vec![0; CHUNK];
+        let mut seq = 0;
+        loop {
+            let n = reader.read(&mut buffer).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            let message = Message::ExecStream(ExecStream {
+                stream,
+                chunk: STANDARD.encode(&buffer[..n]),
+                seq,
+            });
+            if self
+                .outbound
+                .send(self.reply(reference, message))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+            seq += 1;
         }
     }
     fn reply(&self, reference: &str, message: Message) -> Envelope {
@@ -115,48 +303,6 @@ impl Handler {
         message: Message,
     ) -> Result<Vec<Message>, (ErrorCode, String)> {
         match message {
-            Message::ExecRequest(req) => {
-                req.resolve_limits(&self.limits)
-                    .map_err(|e| (e.code(), e.to_string()))?;
-                let mut cmd = match req.command {
-                    ExecCommand::Argv { program, args } => {
-                        let mut cmd = tokio::process::Command::new(program);
-                        cmd.args(args);
-                        cmd
-                    }
-                    ExecCommand::Shell { line } => {
-                        #[cfg(windows)]
-                        let mut cmd = tokio::process::Command::new("cmd");
-                        #[cfg(not(windows))]
-                        let mut cmd = tokio::process::Command::new("sh");
-                        #[cfg(windows)]
-                        cmd.arg("/C").arg(line);
-                        #[cfg(not(windows))]
-                        cmd.arg("-c").arg(line);
-                        cmd
-                    }
-                    ExecCommand::Unknown => {
-                        return Err((ErrorCode::Unsupported, "unsupported request".into()))
-                    }
-                };
-                if let Some(cwd) = req.cwd {
-                    cmd.current_dir(cwd);
-                }
-                cmd.envs(req.env);
-                cmd.stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                let start = std::time::Instant::now();
-                let status = cmd.status().await.map_err(io_error)?;
-                Ok(vec![Message::ExecResult(ExecResult {
-                    exit_code: status.code(),
-                    signal: None,
-                    duration_ms: start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-                    truncated: false,
-                    timed_out: false,
-                    cancelled: false,
-                })])
-            }
             Message::FsList(req) => {
                 let mut dir = tokio::fs::read_dir(req.path).await.map_err(io_error)?;
                 let mut entries = Vec::new();

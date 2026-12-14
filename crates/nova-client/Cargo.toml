@@ -9,7 +9,7 @@ publish.workspace = true
 nova-proto = { path = "../nova-proto" }
 base64 = "0.22"
 aws-lc-rs = "=1.20.0"
-tokio = { version = "1", features = ["fs", "io-util", "rt", "macros", "time", "process"] }
+tokio = { version = "1", features = ["fs", "io-util", "rt", "macros", "time", "process", "sync"] }
 tempfile = "3"
 
 [dev-dependencies]

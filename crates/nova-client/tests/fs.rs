@@ -1,5 +1,40 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
-use nova_client::Handler;
+use nova_client::Handler as RealHandler;
+struct Handler {
+    inner: RealHandler,
+    rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Envelope>>,
+}
+impl Handler {
+    fn new(node: &str) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        Self {
+            inner: RealHandler::new(node, tx),
+            rx: tokio::sync::Mutex::new(rx),
+        }
+    }
+    fn with_idle_timeout(node: &str, idle: Duration) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        Self {
+            inner: RealHandler::with_idle_timeout(node, idle, tx),
+            rx: tokio::sync::Mutex::new(rx),
+        }
+    }
+    async fn handle(&self, envelope: Envelope) -> Vec<Envelope> {
+        self.inner.handle(envelope).await;
+        let mut rx = self.rx.lock().await;
+        let mut result = Vec::new();
+        loop {
+            let e = rx.recv().await.unwrap();
+            let done = matches!(&e.message, Message::Error(_) | Message::ExecResult(_))
+                || matches!(&e.message, Message::FsResult(r) if r.last);
+            result.push(e);
+            if done {
+                return result;
+            }
+        }
+    }
+}
+
 use nova_proto::{
     decode_frame, Envelope, ErrorCode, FsList, FsMkdir, FsRead, FsWrite, Message, WriteMode,
 };
