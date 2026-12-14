@@ -1,0 +1,247 @@
+//! Network edges: the accepting side (TLS identity + revocation) and the dialing side.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use nova_pki::{verify_client_chain, ClientIdentity};
+use nova_proto::{Hello, HelloAck, Role};
+use tokio::net::{TcpStream, UnixStream};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+use crate::link::{BoxIo, Io};
+use crate::{Config, LinkError, Peer, Session};
+
+/// Revocation state of a certificate, same semantics as nova-core's `CertStatus`. Only
+/// `Valid` is accepted; `Revoked` and `Unknown` both fail closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertStatus {
+    Valid,
+    Revoked,
+    Unknown,
+}
+
+/// Caller-supplied check run after the chain verifies and before any message is read. It gets
+/// the verified id, role and serial (so it can also compare the role with the stored one).
+pub type Revocation = Arc<dyn Fn(&ClientIdentity) -> CertStatus + Send + Sync>;
+
+fn ws_config(cfg: &Config) -> WebSocketConfig {
+    let max = cfg
+        .limits
+        .max_envelope_bytes
+        .max(cfg.limits.max_frame_bytes);
+    WebSocketConfig::default()
+        .max_message_size(Some(max))
+        .max_frame_size(Some(max))
+}
+
+fn io(e: impl std::fmt::Display) -> LinkError {
+    LinkError::Io(e.to_string())
+}
+
+/// Server side of the mTLS WebSocket listener.
+pub struct Acceptor {
+    tls: TlsAcceptor,
+    ca_cert_der: Vec<u8>,
+    cfg: Config,
+    revocation: Revocation,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+}
+
+impl Acceptor {
+    /// `tls` comes from `nova_pki::server_config`.
+    pub fn new(
+        tls: rustls::ServerConfig,
+        ca_cert_der: Vec<u8>,
+        cfg: Config,
+        revocation: Revocation,
+    ) -> Self {
+        let clock = Arc::new(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64)
+        });
+        Self {
+            tls: TlsAcceptor::from(Arc::new(tls)),
+            ca_cert_der,
+            cfg,
+            revocation,
+            clock,
+        }
+    }
+
+    /// Replace the time source used to verify certificate validity (UTC Unix seconds).
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// TLS handshake, identity from the client certificate, revocation check, then the
+    /// WebSocket upgrade. Nothing is read from the peer unless every step passed; the caller
+    /// then runs [`Session::serve_hello`].
+    pub async fn accept(&self, tcp: impl Io) -> Result<Session, LinkError> {
+        let tls = self.tls.accept(tcp).await.map_err(io)?;
+        let certs = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .ok_or_else(|| LinkError::Rejected("no client certificate".into()))?;
+        let id = verify_client_chain(certs, &self.ca_cert_der, (self.clock)())
+            .map_err(|e| LinkError::Rejected(e.to_string()))?;
+        match (self.revocation)(&id) {
+            CertStatus::Valid => {}
+            s => return Err(LinkError::Rejected(format!("certificate {:?}", s))),
+        }
+        let ws = tokio_tungstenite::accept_async_with_config(
+            Box::new(tls) as BoxIo,
+            Some(ws_config(&self.cfg)),
+        )
+        .await
+        .map_err(io)?;
+        let role = match id.role {
+            nova_pki::Role::Node => Role::Node,
+            nova_pki::Role::Control => Role::Control,
+        };
+        Ok(Session::ws(
+            ws,
+            self.cfg.clone(),
+            Some(Peer {
+                id: id.id,
+                role,
+                serial: Some(id.serial),
+            }),
+        ))
+    }
+}
+
+/// Operating-system credentials of a Unix-socket peer (`SO_PEERCRED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCred {
+    pub uid: u32,
+    pub gid: u32,
+    pub pid: Option<i32>,
+}
+
+/// Accept a Unix-socket peer. A local socket is not trusted for being local (design §4.3): the
+/// caller's `policy` maps the kernel-reported credentials to a [`Peer`] (operator uid, or the
+/// node approved for that uid) or returns `None` to reject before any message is read.
+pub fn accept_unix(
+    stream: UnixStream,
+    cfg: Config,
+    policy: impl FnOnce(&PeerCred) -> Option<Peer>,
+) -> Result<Session, LinkError> {
+    let c = stream.peer_cred().map_err(io)?;
+    let cred = PeerCred {
+        uid: c.uid(),
+        gid: c.gid(),
+        pid: c.pid(),
+    };
+    let peer = policy(&cred)
+        .ok_or_else(|| LinkError::Rejected(format!("uid {} not allowed", cred.uid)))?;
+    Ok(Session::from_io(stream, cfg, Some(peer)))
+}
+
+/// Exponential backoff with jitter: `delay(n)` is in `[d/2, d]` for `d = min(initial * 2^n, max)`.
+#[derive(Debug, Clone, Copy)]
+pub struct Backoff {
+    pub initial: Duration,
+    pub max: Duration,
+}
+
+impl Backoff {
+    pub fn new(initial: Duration, max: Duration) -> Self {
+        Self { initial, max }
+    }
+
+    pub fn delay(&self, attempt: u32) -> Duration {
+        let d = self
+            .initial
+            .saturating_mul(1u32 << attempt.min(20))
+            .min(self.max);
+        let mut r = [0u8; 4];
+        let _ = aws_lc_rs::rand::fill(&mut r);
+        let frac = f64::from(u32::from_be_bytes(r)) / f64::from(u32::MAX);
+        d.mul_f64(0.5 + 0.5 * frac)
+    }
+}
+
+impl Default for Backoff {
+    /// 1 s doubling to 60 s.
+    fn default() -> Self {
+        Self::new(Duration::from_secs(1), Duration::from_secs(60))
+    }
+}
+
+/// Client side: dial core over CNSA mTLS + WebSocket and run the hello handshake.
+pub struct Dialer {
+    pub addr: String,
+    pub server_name: String,
+    pub tls: Arc<rustls::ClientConfig>,
+    pub cfg: Config,
+    pub backoff: Backoff,
+}
+
+impl Dialer {
+    /// `tls` comes from `nova_pki::client_config`.
+    pub fn new(
+        addr: impl Into<String>,
+        server_name: impl Into<String>,
+        tls: Arc<rustls::ClientConfig>,
+        cfg: Config,
+    ) -> Self {
+        Self {
+            addr: addr.into(),
+            server_name: server_name.into(),
+            tls,
+            cfg,
+            backoff: Backoff::default(),
+        }
+    }
+
+    async fn dial(&self) -> Result<Session, LinkError> {
+        let tcp = TcpStream::connect(&self.addr).await.map_err(io)?;
+        let name = rustls::pki_types::ServerName::try_from(self.server_name.clone()).map_err(io)?;
+        let tls = TlsConnector::from(self.tls.clone())
+            .connect(name, tcp)
+            .await
+            .map_err(io)?;
+        let url = format!("wss://{}/", self.server_name);
+        let (ws, _) = tokio_tungstenite::client_async_with_config(
+            url,
+            Box::new(tls) as BoxIo,
+            Some(ws_config(&self.cfg)),
+        )
+        .await
+        .map_err(io)?;
+        Ok(Session::ws(ws, self.cfg.clone(), None))
+    }
+
+    /// Dial and handshake, retrying with backoff on connection and I/O failures (core down or
+    /// restarting). A refusal by the peer (version, identity) is final and returned at once.
+    /// `max_attempts = None` retries forever.
+    pub async fn connect(
+        &self,
+        hello: &Hello,
+        max_attempts: Option<u32>,
+    ) -> Result<(Session, HelloAck), LinkError> {
+        let mut attempt = 0u32;
+        loop {
+            let r = async {
+                let mut s = self.dial().await?;
+                let ack = s.client_hello(hello).await?;
+                Ok((s, ack))
+            }
+            .await;
+            match r {
+                Err(e @ (LinkError::Io(_) | LinkError::Closed)) => {
+                    attempt += 1;
+                    if max_attempts.is_some_and(|m| attempt >= m) {
+                        return Err(e);
+                    }
+                    tokio::time::sleep(self.backoff.delay(attempt - 1)).await;
+                }
+                r => return r,
+            }
+        }
+    }
+}
