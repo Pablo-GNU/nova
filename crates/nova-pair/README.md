@@ -7,17 +7,41 @@ Parametrized by `App` (`client` → role `node`, `control` → role `control`); 
 
 ## Client side: `PairingClient`
 
-`open(dir, app, info)` creates the directory (`0700`), the keypair (`identity.pem`, `0600`) and loads `bound.json`
-(`0600`, atomic write). States: **Unpaired** → **Announcing** (`start(announcer, bind_addr)`: binds the temporary
-listener, calls `Announcer::announce` with `Announcement` TXT records `name, os, user, fingerprint, endpoint, app`)
-→ **Bound** (one bundle accepted: `bound.json` written, listener closed for good, `withdraw` called).
-`stop()` returns Announcing → Unpaired. `status()` = `nova-client status` (state, own fingerprint, node id, role, pinned
-core fingerprint = SHA-384 of the core CA cert, core addresses); `fingerprint()` = `nova-client fingerprint`.
-`reset()` is local only: deletes `bound.json`, **replaces the keypair** (new fingerprint), back to Unpaired. A
-`bound.json` that fails verification (or belongs to the other app) makes `open` fail, never silently Unpaired.
-A Bound client answers `already_bound` to any connection (`serve_connection`), core reports
-"client already bound to another core" (§4.4). The listener serves one connection at a time and only LAN peers
-(`is_lan`: loopback, RFC 1918, link-local, ULA, and Tailscale 100.64/10).
+`open(dir, app, info)` creates the directory (`0700`), takes the **directory lock**, creates the keypair
+(`identity.pem`, `0600`) and loads `bound.json` (`0600`). Only an absent `bound.json` means Unpaired; a symlink
+(even dangling), a directory, an unreadable file or one that fails verification (or belongs to the other app) makes
+`open` fail. States: **Unpaired** → **Announcing** (`start(announcer, bind_addr)`: reloads the durable state, binds
+the temporary listener, calls `Announcer::announce` with `Announcement` TXT records
+`name, os, user, fingerprint, endpoint, app`) → **Bound** (one bundle accepted: `bound.json` published, listener
+closed for good, `withdraw` called). `stop()` returns Announcing → Unpaired. `status()` = `nova-client status`
+(state, own fingerprint, node id, role, pinned core fingerprint = SHA-384 of the core CA cert, core addresses);
+`fingerprint()` = `nova-client fingerprint`.
+
+**One directory, one pin.** `state.lock` is an exclusive advisory lock (`std::fs::File::try_lock`: flock /
+LockFileEx, no extra dependency) held until the last handle of the process is dropped; a second process gets
+`state: state directory is in use by another process`. Handles of one process on the same directory share the lock
+and a gate, and reload key and pin from disk before `start`, `bind`, `reset` and `status`. `bound.json` is published
+as a **new** file: unique temp name (`.bound.json.<random>.tmp`), `create_new`, mode `0600`, fsync, then a hard link
+to `bound.json` (fails if anything exists there; filesystems without hard links fall back to check-then-rename under
+the lock). A pre-existing temp or pin is never reused or overwritten; the loser gets `already_bound`.
+
+`reset()` is local only: saves the **new keypair first**, then removes `bound.json`; if the removal fails the previous
+keypair is restored and memory and disk are unchanged (a crash between the two steps leaves a pin for another key:
+`open` fails closed until `bound.json` is removed by hand). New fingerprint, back to Unpaired.
+
+A Bound client answers `already_bound` to any connection (`serve_connection`) carrying the SHA-384 of its pinned CA
+and its pinned client certificate (public data): the core that issued it can complete a record whose `bound`
+acknowledgement was lost (`dial` → `Dialed::Bound(BoundInfo)`; `connect` still returns `PairError::AlreadyBound`).
+A TCP connect that fails or times out is `PairError::Unreachable`: a Bound client has no listener (§4.3, user
+decision L30), so that is what a second core's approve normally meets (nova-core turns it into the "unreachable ...
+check `nova-client status`" error).
+
+**Listener.** Up to 4 connections are served concurrently, each under a 30 s deadline (plus 10 s per step), so
+stalled peers cannot block core's approve. `accept()` errors back off 100 ms doubling to 5 s and are returned by
+`Listening::accept_errors()` (last 32). Peers must be LAN (`is_lan_via(remote, local)`: loopback, RFC 1918,
+link-local, ULA); a 100.64.0.0/10 peer (CGNAT, Tailscale) is accepted only when the connection's **local** address is
+in that range too (`serve_connection_from` with `Peer`; `serve_connection` without a local address refuses it).
+`is_lan(ip)` alone is the address class and still includes 100.64/10.
 
 ## Wire (only §4.2 says "TLS", the rest is ours)
 
@@ -25,7 +49,7 @@ Pairing TLS: TLS 1.3, CNSA 2.0 suite and `MLKEM1024` (as mTLS), the client serve
 of its own key, no client authentication. Core pins that key by SHA-384 fingerprint (`pairing_client_config`);
 with `nova node add` it learns the key instead. Inside: one JSON line per message (cap 256 KiB, 10 s per step):
 `hello{name,os,user,app,fingerprint,nonce}` (fresh nonce per connection) → `csr_request` → `csr` → `bundle{bundle,sig}`
-→ `bound` | `rejected{reason}` | `already_bound`. Bytes are lowercase hex. The bundle (`Bundle`: node id, role, nonce,
+→ `bound` | `rejected{reason}` | `already_bound{core,cert}`. Bytes are lowercase hex. The bundle (`Bundle`: node id, role, nonce,
 core addresses, CA cert, issued client cert) is signed by the **CA key** (ML-DSA-87, domain `nova-pairing-bundle-v1\0`).
 The client checks: signature against the CA key inside the bundle, nonce of this connection, client certificate chains
 to that CA and carries the id, the role of this app and **its own key**. This is trust on first use (§4.4): nothing
@@ -38,8 +62,10 @@ proves who the core is.
 ## Tests
 
 `cargo test -p nova-pair` (`tests/pair.rs`, real loopback sockets and TLS): bad signature, replayed nonce, wrong role,
-certificate for another key; second bundle → `already_bound`; reset; `0600`/`0700` modes; restart keeps Bound;
-tampered state fails closed; non-LAN refused; key pinning. End-to-end with core: `crates/nova-core/tests/pairing.rs`.
+certificate for another key; second bundle → `already_bound` (with the pinned CA and certificate); reset (and failed
+reset); `0600`/`0700` modes; restart keeps Bound; tampered, dangling-symlink, directory state fails closed; one
+directory one pin (two handles, lock held by another process, stale temp); non-LAN and CGNAT-on-LAN refused; stalled
+peers; key pinning. Unit tests in `client.rs`: accept backoff. End-to-end with core: `crates/nova-core/tests/pairing.rs`.
 
 ## Not done / design silent
 

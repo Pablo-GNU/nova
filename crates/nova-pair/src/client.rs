@@ -1,25 +1,36 @@
 //! Client/control side: states, announce, listener, Bound store (§4.1-§4.4).
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use nova_pki::{pairing_server_config, PkiKey};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
-use tokio::time::timeout;
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 
-use crate::wire::{hex, is_lan, unhex, Bundle, Chan, Hello, Msg, SignedBundle, STEP_TIMEOUT};
+use crate::wire::{hex, is_lan_via, unhex, Bundle, Chan, Hello, Msg, SignedBundle, STEP_TIMEOUT};
 use crate::{now, App, PairError};
 
 /// Private key file of the client (PKCS#8 PEM, `0600`).
 const KEY_FILE: &str = "identity.pem";
 const BOUND_FILE: &str = "bound.json";
-/// Whole budget of one pairing connection; the listener serves connections one at a time.
+/// Advisory lock file: held for the lifetime of every handle on the directory.
+const LOCK_FILE: &str = "state.lock";
+/// Whole budget of one pairing connection (deadline per connection).
 const CONN_BUDGET: Duration = Duration::from_secs(30);
+/// Concurrent pairing connections: a few stalled peers cannot starve core's approve.
+const MAX_CONNS: usize = 4;
+const BACKOFF_MIN: Duration = Duration::from_millis(100);
+const BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// Accept errors kept for [`Listening::accept_errors`].
+const MAX_ERRORS: usize = 32;
 
 /// Local facts announced for review (§4.2 step 2).
 #[derive(Debug, Clone)]
@@ -101,7 +112,61 @@ struct Inner {
     dir: PathBuf,
     app: App,
     info: ClientInfo,
+    lock: Arc<DirLock>,
     guts: Mutex<Guts>,
+}
+
+/// Ownership of one state directory: an exclusive advisory lock file (`state.lock`, released
+/// when the last handle in this process is dropped) plus a gate that serializes every
+/// read-modify-write of the state files inside this process (OS file locks do not separate two
+/// handles of one process).
+struct DirLock {
+    _file: std::fs::File,
+    gate: Mutex<()>,
+}
+
+fn registry() -> &'static Mutex<HashMap<PathBuf, Weak<DirLock>>> {
+    static R: OnceLock<Mutex<HashMap<PathBuf, Weak<DirLock>>>> = OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+/// One lock per directory per process (handles share it); another process holding the
+/// directory is an error, never a second owner.
+fn lock_dir(dir: &Path) -> Result<Arc<DirLock>, PairError> {
+    let canon = dir.canonicalize()?;
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    reg.retain(|_, w| w.strong_count() > 0);
+    if let Some(l) = reg.get(&canon).and_then(Weak::upgrade) {
+        return Ok(l);
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let file = o.open(canon.join(LOCK_FILE))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(PairError::State(
+                "state directory is in use by another process".into(),
+            ))
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    let l = Arc::new(DirLock {
+        _file: file,
+        gate: Mutex::new(()),
+    });
+    reg.insert(canon, Arc::downgrade(&l));
+    Ok(l)
+}
+
+/// The peer of a pairing connection, as far as the transport knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peer {
+    pub remote: IpAddr,
+    /// Address of *our* end of the connection (the interface it arrived on).
+    pub local: Option<IpAddr>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -120,9 +185,18 @@ pub struct Listening {
     pub endpoint: SocketAddr,
     task: tokio::task::JoinHandle<()>,
     stop: Arc<Notify>,
+    errors: Arc<Mutex<Vec<String>>>,
 }
 
 impl Listening {
+    /// `accept()` failures so far (oldest dropped after 32). The listener backs off 100 ms,
+    /// doubling to 5 s, between consecutive failures instead of spinning.
+    pub fn accept_errors(&self) -> Vec<String> {
+        self.errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
     /// Closes the listener without binding (state returns to Unpaired).
     pub async fn stop(self) {
         self.stop.notify_one();
@@ -134,17 +208,140 @@ impl Listening {
     }
 }
 
-fn private_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+/// Publishes `data` as a **new** file at `path` (mode `0600`): a uniquely named temp file made
+/// with `create_new` (never reused or truncated), fsync, then a hard link to `path`, which
+/// fails if anything (file, symlink, even a dangling one) is already there.
+fn publish_new(path: &Path, data: &[u8]) -> Result<(), PairError> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", nonce()?));
     let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
+    o.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     let mut f = o.open(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)
+    let res = (|| {
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        match std::fs::hard_link(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(PairError::AlreadyBound),
+            // No hard links on this filesystem: we own the directory lock, so check then rename.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                if std::fs::symlink_metadata(path).is_ok() {
+                    Err(PairError::AlreadyBound)
+                } else {
+                    std::fs::rename(&tmp, path).map_err(Into::into)
+                }
+            }
+            Err(e) => Err(e.into()),
+        }
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    if let Some(d) = path.parent() {
+        if let Ok(d) = std::fs::File::open(d) {
+            let _ = d.sync_all();
+        }
+    }
+    res
+}
+
+/// Loads the pin: only a truly absent entry is `None` (Unpaired). A symlink, directory or
+/// unreadable file is an error, as is a file that fails verification.
+fn read_pin(dir: &Path, key: &PkiKey, app: App) -> Result<Option<Box<Bundle>>, PairError> {
+    let p = dir.join(BOUND_FILE);
+    match std::fs::symlink_metadata(&p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+        Ok(m) if !m.is_file() => Err(PairError::State(format!(
+            "{BOUND_FILE} is not a regular file"
+        ))),
+        Ok(_) => {
+            let raw = std::fs::read(&p)?;
+            let f: BoundFile = serde_json::from_slice(&raw)
+                .map_err(|e| PairError::State(format!("{BOUND_FILE} unreadable: {e}")))?;
+            let own = key.spki_fingerprint();
+            Ok(Some(Box::new(
+                f.signed.verify(None, &own, app, f.bound_at)?,
+            )))
+        }
+    }
+}
+
+/// Backoff after `failures` consecutive accept errors (>= 1): 100 ms doubling, capped at 5 s.
+fn backoff(failures: u32) -> Duration {
+    BACKOFF_MIN
+        .saturating_mul(1u32 << failures.saturating_sub(1).min(6))
+        .min(BACKOFF_MAX)
+}
+
+struct Accepted<S> {
+    stream: S,
+    peer: Option<Peer>,
+}
+
+/// Serves up to `max` connections at once until `stop` fires. `serve` returns true when the
+/// client is Bound (the loop then ends). Accept errors are recorded and retried with backoff.
+async fn accept_loop<S, A, AF, H, HF>(
+    mut accept: A,
+    serve: H,
+    stop: Arc<Notify>,
+    errors: Arc<Mutex<Vec<String>>>,
+    max: usize,
+) where
+    S: Send + 'static,
+    A: FnMut() -> AF,
+    AF: Future<Output = std::io::Result<Accepted<S>>>,
+    H: Fn(Accepted<S>) -> HF + Clone + Send + 'static,
+    HF: Future<Output = bool> + Send + 'static,
+{
+    let (slots, mut conns, mut failures) = (Arc::new(Semaphore::new(max)), JoinSet::new(), 0u32);
+    loop {
+        let permit = tokio::select! {
+            biased;
+            _ = stop.notified() => break,
+            p = slots.clone().acquire_owned() => p.expect("semaphore is never closed"),
+        };
+        tokio::select! {
+            biased;
+            _ = stop.notified() => break,
+            r = accept() => match r {
+                Ok(acc) => {
+                    failures = 0;
+                    let (serve, stop) = (serve.clone(), stop.clone());
+                    conns.spawn(async move {
+                        let _slot = permit;
+                        if serve(acc).await {
+                            stop.notify_one();
+                        }
+                    });
+                }
+                Err(e) => {
+                    drop(permit);
+                    failures = failures.saturating_add(1);
+                    {
+                        let mut v = errors.lock().unwrap_or_else(|e| e.into_inner());
+                        if v.len() == MAX_ERRORS {
+                            v.remove(0);
+                        }
+                        v.push(format!("accept: {e}"));
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = stop.notified() => break,
+                        _ = sleep(backoff(failures)) => {}
+                    }
+                }
+            },
+        }
+        while conns.try_join_next().is_some() {}
+    }
 }
 
 fn nonce() -> Result<String, PairError> {
@@ -154,53 +351,68 @@ fn nonce() -> Result<String, PairError> {
 }
 
 impl PairingClient {
-    /// Opens (creating) the state directory (`0700`) and the keypair (`0600`). A valid
-    /// `bound.json` means Bound. A state file that fails verification is an **error**, never
-    /// Unpaired: silently reopening the listener would let a LAN peer re-bind the client.
+    /// Opens (creating) the state directory (`0700`), takes the directory's exclusive lock
+    /// (`state.lock`; another process owning it is an error, handles of this process share it)
+    /// and loads the keypair (`0600`) and the pin. A valid `bound.json` means Bound; only an
+    /// absent entry means Unpaired. Anything else (a state file that fails verification, a
+    /// symlink, a directory, an unreadable file) is an **error**: silently reopening the
+    /// listener would let a LAN peer re-bind the client.
     pub fn open(dir: &Path, app: App, info: ClientInfo) -> Result<Self, PairError> {
         std::fs::create_dir_all(dir)?;
         #[cfg(unix)]
         std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-        let kp = dir.join(KEY_FILE);
-        let key = if kp.exists() {
-            PkiKey::load(&kp)?
-        } else {
-            let k = PkiKey::generate()?;
-            k.save(&kp)?;
-            k
-        };
-        let phase = match std::fs::read(dir.join(BOUND_FILE)) {
-            Ok(raw) => {
-                let f: BoundFile = serde_json::from_slice(&raw)
-                    .map_err(|e| PairError::State(format!("{BOUND_FILE} unreadable: {e}")))?;
-                let own = key.spki_fingerprint();
-                Phase::Bound(Box::new(f.signed.verify(None, &own, app, f.bound_at)?))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Phase::Unpaired,
-            Err(e) => return Err(e.into()),
+        let lock = lock_dir(dir)?;
+        let (identity, phase) = {
+            let _gate = gate(&lock);
+            let identity = load_or_create_identity(&dir.join(KEY_FILE))?;
+            let phase = read_pin(dir, &identity, app)?.map_or(Phase::Unpaired, Phase::Bound);
+            (identity, phase)
         };
         Ok(PairingClient(Arc::new(Inner {
             dir: dir.to_owned(),
             app,
             info,
+            lock,
             guts: Mutex::new(Guts {
-                key: Arc::new(key),
+                key: Arc::new(identity),
                 phase,
             }),
         })))
     }
 
+    /// Reloads the durable state (identity and pin) that another handle may have changed. The
+    /// caller holds the directory gate. An Announcing handle stays Announcing unless the disk
+    /// says Bound.
+    fn reload(&self, g: &mut Guts) -> Result<(), PairError> {
+        let identity = load_or_create_identity(&self.0.dir.join(KEY_FILE))?;
+        if identity.spki_fingerprint() != g.key.spki_fingerprint() {
+            g.key = Arc::new(identity);
+        }
+        match read_pin(&self.0.dir, &g.key, self.0.app)? {
+            Some(b) => g.phase = Phase::Bound(b),
+            None => {
+                if matches!(g.phase, Phase::Bound(_)) {
+                    g.phase = Phase::Unpaired;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// SHA-384 of the public key (`nova-client fingerprint`).
     pub fn fingerprint(&self) -> String {
-        self.0.guts.lock().unwrap().key.spki_fingerprint()
+        self.status().fingerprint
     }
 
     pub fn state(&self) -> State {
         self.status().state
     }
 
+    /// Best effort reload first; if the disk cannot be read the in-memory state is reported.
     pub fn status(&self) -> Status {
-        let g = self.0.guts.lock().unwrap();
+        let _gate = gate(&self.0.lock);
+        let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.reload(&mut g);
         let mut s = Status {
             state: State::Unpaired,
             fingerprint: g.key.spki_fingerprint(),
@@ -223,8 +435,26 @@ impl PairingClient {
         s
     }
 
-    /// Unpaired -> Announcing: binds the listener, announces, serves until one bundle is
-    /// accepted, then closes the listener for good, withdraws the announcement and is Bound.
+    /// What a Bound client says to everyone (§4.4): the pinned core's fingerprint and the
+    /// pinned client certificate. The core that issued the certificate recognizes it and
+    /// completes its record; any other core only learns that it was refused.
+    fn bound_msg(&self) -> Option<Msg> {
+        let _gate = gate(&self.0.lock);
+        let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.reload(&mut g);
+        match &g.phase {
+            Phase::Bound(b) => Some(Msg::AlreadyBound {
+                core: unhex(&b.ca_cert).ok().map(|c| nova_pki::sha384_hex(&c)),
+                cert: Some(b.client_cert.clone()),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Unpaired -> Announcing: reloads the durable state (a pin made through another handle or
+    /// process means [`PairError::AlreadyBound`]), binds the listener, announces, serves until
+    /// one bundle is accepted, then closes the listener for good, withdraws the announcement and
+    /// is Bound. Up to four connections are served at once, each under a 30 s deadline.
     /// Bind to a LAN address (never `0.0.0.0` by default, §5.2).
     pub async fn start(
         &self,
@@ -232,7 +462,12 @@ impl PairingClient {
         bind: SocketAddr,
     ) -> Result<Listening, PairError> {
         {
-            let mut g = self.0.guts.lock().unwrap();
+            let _gate = gate(&self.0.lock);
+            let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(g.phase, Phase::Announcing) {
+                return Err(PairError::State("already announcing".into()));
+            }
+            self.reload(&mut g)?;
             match g.phase {
                 Phase::Unpaired => g.phase = Phase::Announcing,
                 Phase::Announcing => return Err(PairError::State("already announcing".into())),
@@ -240,7 +475,10 @@ impl PairingClient {
             }
         }
         let revert = |e: PairError| {
-            self.0.guts.lock().unwrap().phase = Phase::Unpaired;
+            let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(g.phase, Phase::Announcing) {
+                g.phase = Phase::Unpaired;
+            }
             e
         };
         let listener = TcpListener::bind(bind)
@@ -257,21 +495,43 @@ impl PairingClient {
         };
         announcer.announce(&a).map_err(|e| revert(e.into()))?;
         let (me, stop) = (self.clone(), Arc::new(Notify::new()));
-        let stop2 = stop.clone();
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let (stop2, errors2) = (stop.clone(), errors.clone());
         let task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = stop2.notified() => break,
-                    r = listener.accept() => {
-                        let Ok((s, peer)) = r else { continue };
-                        let _ = timeout(CONN_BUDGET, me.serve_connection(s, Some(peer.ip()))).await;
-                        if me.state() == State::Bound { break }
+            let l = Arc::new(listener);
+            let accept = {
+                let l = l.clone();
+                move || {
+                    let l = l.clone();
+                    async move {
+                        let (stream, remote) = l.accept().await?;
+                        let local = stream.local_addr().ok().map(|a| a.ip());
+                        Ok(Accepted {
+                            stream,
+                            peer: Some(Peer {
+                                remote: remote.ip(),
+                                local,
+                            }),
+                        })
                     }
                 }
-            }
-            drop(listener);
+            };
+            let serve = {
+                let me = me.clone();
+                move |acc: Accepted<tokio::net::TcpStream>| {
+                    let me = me.clone();
+                    async move {
+                        let _ =
+                            timeout(CONN_BUDGET, me.serve_connection_from(acc.stream, acc.peer))
+                                .await;
+                        me.state() == State::Bound
+                    }
+                }
+            };
+            accept_loop(accept, serve, stop2, errors2, MAX_CONNS).await;
+            drop(l);
             announcer.withdraw();
-            let mut g = me.0.guts.lock().unwrap();
+            let mut g = me.0.guts.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(g.phase, Phase::Announcing) {
                 g.phase = Phase::Unpaired;
             }
@@ -280,12 +540,14 @@ impl PairingClient {
             endpoint,
             task,
             stop,
+            errors,
         })
     }
 
     /// Serves one pairing connection over TLS. `peer` is the remote IP when known; a non-LAN
-    /// peer is refused before any bytes are exchanged. A Bound client answers `already_bound`
-    /// to everything (§4.4).
+    /// peer is refused before any bytes are exchanged. Without the local address a 100.64/10
+    /// peer is refused too (see [`PairingClient::serve_connection_from`]). A Bound client
+    /// answers `already_bound` to everything (§4.4).
     pub async fn serve_connection<S>(
         &self,
         stream: S,
@@ -294,18 +556,42 @@ impl PairingClient {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     {
-        if peer.is_some_and(|p| !is_lan(p)) {
+        let peer = peer.map(|remote| Peer {
+            remote,
+            local: None,
+        });
+        self.serve_connection_from(stream, peer).await
+    }
+
+    /// Like [`PairingClient::serve_connection`] with the local address of the connection: a
+    /// 100.64.0.0/10 peer is accepted only when the connection arrived on that range too (the
+    /// Tailscale interface); on a LAN interface that range is just some provider's CGNAT.
+    pub async fn serve_connection_from<S>(
+        &self,
+        stream: S,
+        peer: Option<Peer>,
+    ) -> Result<Served, PairError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    {
+        if peer.is_some_and(|p| !is_lan_via(p.remote, p.local)) {
             return Err(PairError::NotLan);
         }
-        let key = self.0.guts.lock().unwrap().key.clone();
-        let acceptor = TlsAcceptor::from(Arc::new(pairing_server_config(&key)?));
+        let own = self
+            .0
+            .guts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .key
+            .clone();
+        let acceptor = TlsAcceptor::from(Arc::new(pairing_server_config(&own)?));
         let tls = timeout(STEP_TIMEOUT, acceptor.accept(stream))
             .await
             .map_err(|_| PairError::Timeout("tls"))?
             .map_err(|e| PairError::Tls(e.to_string()))?;
         let mut ch = Chan::new(tls);
-        if self.state() == State::Bound {
-            ch.send(&Msg::AlreadyBound).await?;
+        if let Some(m) = self.bound_msg() {
+            ch.send(&m).await?;
             return Ok(Served::AlreadyBound);
         }
         let nonce = nonce()?;
@@ -314,7 +600,7 @@ impl PairingClient {
             os: self.0.info.os.clone(),
             user: self.0.info.user.clone(),
             app: self.0.app,
-            fingerprint: key.spki_fingerprint(),
+            fingerprint: own.spki_fingerprint(),
             nonce: nonce.clone(),
         };
         ch.send(&Msg::Hello(hello)).await?;
@@ -322,7 +608,7 @@ impl PairingClient {
             match ch.recv().await? {
                 Msg::CsrRequest => {
                     ch.send(&Msg::Csr {
-                        csr: hex(&key.csr_der()?),
+                        csr: hex(&own.csr_der()?),
                     })
                     .await?
                 }
@@ -331,13 +617,17 @@ impl PairingClient {
                         bundle: unhex(&bundle)?,
                         sig: unhex(&sig)?,
                     };
-                    return match self.bind(&signed, &nonce, &key) {
+                    return match self.bind(&signed, &nonce, &own) {
                         Ok(()) => {
                             ch.send(&Msg::Bound).await?;
                             Ok(Served::Bound)
                         }
                         Err(PairError::AlreadyBound) => {
-                            ch.send(&Msg::AlreadyBound).await?;
+                            let m = self.bound_msg().unwrap_or(Msg::AlreadyBound {
+                                core: None,
+                                cert: None,
+                            });
+                            ch.send(&m).await?;
                             Ok(Served::AlreadyBound)
                         }
                         Err(e) => {
@@ -356,22 +646,31 @@ impl PairingClient {
         Err(PairError::Protocol("too many messages".into()))
     }
 
-    fn bind(&self, signed: &SignedBundle, nonce: &str, key: &Arc<PkiKey>) -> Result<(), PairError> {
+    /// Verifies, then publishes the pin as a *new* file under the directory gate and lock. An
+    /// existing pin (made by any handle or process) is never replaced.
+    fn bind(
+        &self,
+        signed: &SignedBundle,
+        nonce: &str,
+        used: &Arc<PkiKey>,
+    ) -> Result<(), PairError> {
         let t = now();
-        let bundle = signed.verify(Some(nonce), &key.spki_fingerprint(), self.0.app, t)?;
-        let mut g = self.0.guts.lock().unwrap();
+        let _gate = gate(&self.0.lock);
+        let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload(&mut g)?;
         if matches!(g.phase, Phase::Bound(_)) {
             return Err(PairError::AlreadyBound);
         }
-        if !Arc::ptr_eq(&g.key, key) {
+        if g.key.spki_fingerprint() != used.spki_fingerprint() {
             return Err(PairError::State("key changed during pairing".into()));
         }
+        let bundle = signed.verify(Some(nonce), &used.spki_fingerprint(), self.0.app, t)?;
         let raw = serde_json::to_vec(&BoundFile {
             bound_at: t,
             signed: signed.clone(),
         })
         .map_err(|e| PairError::State(e.to_string()))?;
-        private_write(&self.0.dir.join(BOUND_FILE), &raw)?;
+        publish_new(&self.0.dir.join(BOUND_FILE), &raw)?;
         g.phase = Phase::Bound(Box::new(bundle));
         Ok(())
     }
@@ -379,17 +678,101 @@ impl PairingClient {
     /// `nova-client reset` (§4.2 step 11, §4.3): local only. Forgets the pinned core and the
     /// certificate and returns to Unpaired. Design is silent on the keypair: it is **replaced**
     /// (new fingerprint), so the old certificate is useless without any revocation. No network.
-    /// Does nothing unless Bound.
+    /// Does nothing unless Bound. Order: the new keypair is saved first, then `bound.json` is
+    /// removed; if the removal fails the previous keypair is restored and memory and disk are
+    /// unchanged. (A crash between the two steps leaves a pin that does not match the keypair:
+    /// `open` then fails closed until `bound.json` is removed by hand.)
     pub fn reset(&self) -> Result<(), PairError> {
-        let mut g = self.0.guts.lock().unwrap();
+        let _gate = gate(&self.0.lock);
+        let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload(&mut g)?;
         if !matches!(g.phase, Phase::Bound(_)) {
             return Ok(());
         }
-        let key = PkiKey::generate()?;
-        std::fs::remove_file(self.0.dir.join(BOUND_FILE))?;
-        key.save(&self.0.dir.join(KEY_FILE))?;
-        g.key = Arc::new(key);
+        let path = self.0.dir.join(KEY_FILE);
+        let fresh = PkiKey::generate()?;
+        fresh.save(&path)?;
+        match std::fs::remove_file(self.0.dir.join(BOUND_FILE)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(match g.key.save(&path) {
+                    Ok(()) => e.into(),
+                    Err(r) => PairError::State(format!(
+                        "{e}; restoring the previous keypair also failed ({r}): remove {BOUND_FILE} by hand"
+                    )),
+                })
+            }
+        }
+        g.key = Arc::new(fresh);
         g.phase = Phase::Unpaired;
         Ok(())
+    }
+}
+
+fn gate(l: &DirLock) -> MutexGuard<'_, ()> {
+    l.gate.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn load_or_create_identity(path: &Path) -> Result<PkiKey, PairError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Ok(PkiKey::load(path)?),
+        Ok(_) => Err(PairError::State(format!(
+            "{KEY_FILE} is not a regular file"
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let k = PkiKey::generate()?;
+            k.save(path)?;
+            Ok(k)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::time::Instant;
+
+    #[test]
+    fn backoff_doubles_from_100ms_to_5s() {
+        let v: Vec<u128> = (1..=9).map(|n| backoff(n).as_millis()).collect();
+        assert_eq!(v, [100, 200, 400, 800, 1600, 3200, 5000, 5000, 5000]);
+        assert_eq!(backoff(u32::MAX).as_millis(), 5000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_errors_back_off_and_are_surfaced() {
+        type Fake = Accepted<tokio::io::DuplexStream>;
+        let calls = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let n = Arc::new(AtomicUsize::new(0));
+        let (stop, errors) = (Arc::new(Notify::new()), Arc::new(Mutex::new(Vec::new())));
+        let (c2, n2) = (calls.clone(), n.clone());
+        let accept = move || {
+            let (c, n) = (c2.clone(), n2.clone());
+            async move {
+                c.lock().unwrap().push(Instant::now());
+                if n.fetch_add(1, Ordering::SeqCst) < 3 {
+                    Err(std::io::Error::other("boom"))
+                } else {
+                    std::future::pending::<std::io::Result<Fake>>().await
+                }
+            }
+        };
+        let task = tokio::spawn(accept_loop(
+            accept,
+            |_: Fake| async { false },
+            stop.clone(),
+            errors.clone(),
+            MAX_CONNS,
+        ));
+        sleep(Duration::from_secs(2)).await;
+        stop.notify_one();
+        task.await.unwrap();
+        let t = calls.lock().unwrap().clone();
+        let gaps: Vec<u128> = t.windows(2).map(|w| (w[1] - w[0]).as_millis()).collect();
+        assert_eq!(gaps, [100, 200, 400]);
+        assert_eq!(*errors.lock().unwrap(), ["accept: boom"; 3]);
     }
 }

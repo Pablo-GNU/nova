@@ -11,11 +11,11 @@ mod client;
 mod core;
 mod wire;
 
-pub use crate::core::{connect, Contact};
+pub use crate::core::{connect, dial, BoundInfo, Contact, Dialed};
 pub use client::{
-    Announcement, Announcer, ClientInfo, Listening, PairingClient, Served, State, Status,
+    Announcement, Announcer, ClientInfo, Listening, PairingClient, Peer, Served, State, Status,
 };
-pub use wire::{hex, is_lan, Bundle, Hello, SignedBundle};
+pub use wire::{hex, is_lan, is_lan_via, Bundle, Hello, SignedBundle};
 
 /// mDNS service type shared by clients and controls (nova-control §4.1).
 pub const SERVICE_TYPE: &str = "_nova-client._tcp";
@@ -50,6 +50,10 @@ pub enum PairError {
     AlreadyBound,
     #[error("pairing peer is not on the LAN")]
     NotLan,
+    /// The pairing endpoint could not be reached at all (refused, no route, timeout). A Bound
+    /// client closes its listener for good, so this is also what a bound client looks like.
+    #[error("pairing endpoint unreachable: {0}")]
+    Unreachable(String),
     #[error("pairing bundle rejected: {0}")]
     BadBundle(String),
     #[error("pairing protocol error: {0}")]

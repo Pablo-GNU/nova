@@ -49,12 +49,27 @@ pub struct Hello {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub(crate) enum Msg {
     Hello(Hello),
-    AlreadyBound,
+    /// A Bound client's answer (§4.4). `core` is the SHA-384 of the pinned core CA certificate and
+    /// `cert` the pinned client certificate (DER, hex): the core that issued it can verify it
+    /// and complete a record whose `bound` acknowledgement was lost.
+    AlreadyBound {
+        #[serde(default)]
+        core: Option<String>,
+        #[serde(default)]
+        cert: Option<String>,
+    },
     CsrRequest,
-    Csr { csr: String },
-    Bundle { bundle: String, sig: String },
+    Csr {
+        csr: String,
+    },
+    Bundle {
+        bundle: String,
+        sig: String,
+    },
     Bound,
-    Rejected { reason: String },
+    Rejected {
+        reason: String,
+    },
 }
 
 /// Line channel over any async stream.
@@ -99,15 +114,17 @@ impl<S: tokio::io::AsyncRead + AsyncWrite + Unpin> Chan<S> {
     }
 }
 
-/// LAN-only (§4.1): loopback, RFC 1918, link-local, IPv6 ULA/link-local, and Tailscale's
-/// 100.64.0.0/10 (design is silent on Tailscale; §5.3 treats it as reaching the LAN).
+fn is_cgnat(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(a) if a.octets()[0] == 100 && a.octets()[1] & 0xc0 == 64)
+}
+
+/// Address class only (§4.1): loopback, RFC 1918, link-local, IPv6 ULA/link-local, and
+/// 100.64.0.0/10. That last range is CGNAT, of which Tailscale uses a part: whether a peer in
+/// it is acceptable depends on the interface it arrived on, see [`is_lan_via`].
 pub fn is_lan(ip: IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(a) => {
-            a.is_private()
-                || a.is_loopback()
-                || a.is_link_local()
-                || (a.octets()[0] == 100 && a.octets()[1] & 0xc0 == 64)
+            a.is_private() || a.is_loopback() || a.is_link_local() || is_cgnat(ip.to_canonical())
         }
         IpAddr::V6(a) => {
             a.is_loopback()
@@ -115,6 +132,16 @@ pub fn is_lan(ip: IpAddr) -> bool {
                 || a.segments()[0] & 0xffc0 == 0xfe80
         }
     }
+}
+
+/// LAN check for a connection: like [`is_lan`], but a 100.64.0.0/10 `remote` is accepted only
+/// when the connection's `local` address is in that range too (it arrived through the Tailscale
+/// interface). With an unknown or other `local` address it is refused.
+pub fn is_lan_via(remote: IpAddr, local: Option<IpAddr>) -> bool {
+    if is_cgnat(remote.to_canonical()) {
+        return local.is_some_and(|l| is_cgnat(l.to_canonical()));
+    }
+    is_lan(remote)
 }
 
 /// The content core signs (§4.2 step 6): CA certificate, core addresses, node id, issued client

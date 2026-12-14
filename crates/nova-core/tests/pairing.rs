@@ -302,7 +302,7 @@ async fn approve_reports_already_bound_and_records_nothing() {
 }
 
 #[tokio::test]
-async fn failed_record_leaves_no_node_certificate_or_audit() {
+async fn failed_record_leaves_no_node_certificate_but_audits_the_failure() {
     let e = Env::new();
     let c = e.client("win-desktop", PApp::Client);
     let (_l, mdns) = listen(&c).await;
@@ -313,7 +313,8 @@ async fn failed_record_leaves_no_node_certificate_or_audit() {
     rusqlite::Connection::open(e.dir.path().join("db"))
         .unwrap()
         .execute_batch(
-            "CREATE TRIGGER nope BEFORE INSERT ON audit_log WHEN NEW.action = 'node.approve'
+            "CREATE TRIGGER nope BEFORE INSERT ON audit_log
+             WHEN NEW.action = 'node.approve' AND NEW.outcome = 'ok'
              BEGIN SELECT RAISE(ABORT, 'nope'); END;",
         )
         .unwrap();
@@ -322,4 +323,247 @@ async fn failed_record_leaves_no_node_certificate_or_audit() {
     assert!(s.get_node("win-desktop").is_err());
     assert!(s.list_certificates("win-desktop").unwrap().is_empty());
     assert!(s.get_pending("win-desktop").is_ok());
+    // Best-effort audit of the failure, with the serial and fingerprint that were issued.
+    let rows = s.list_audit().unwrap();
+    let failed: Vec<_> = rows
+        .iter()
+        .filter(|r| r.action == "node.approve" && r.outcome.starts_with("failed: record"))
+        .collect();
+    assert_eq!(failed.len(), 1, "{rows:?}");
+    assert!(!rows
+        .iter()
+        .any(|r| r.action == "node.approve" && r.outcome == "ok"));
+    let params: serde_json::Value = serde_json::from_str(&failed[0].params_json).unwrap();
+    let serial = params["serial"].as_str().unwrap();
+    assert!(!serial.is_empty() && params["fingerprint"].as_str().unwrap().len() == 96);
+    assert_eq!(s.cert_status(serial).unwrap(), CertStatus::Unknown);
+}
+
+async fn two_cores(a: &Env, b: &Env) -> PairingClient {
+    let c = a.client("n", PApp::Client);
+    let (l, m) = listen(&c).await;
+    let ann = m.seen.lock().unwrap()[0].clone();
+    for e in [a, b] {
+        e.pairing()
+            .register(&ann, PendingSource::Mdns, now())
+            .unwrap();
+    }
+    a.pairing().approve("n", None, now()).await.unwrap();
+    l.wait().await;
+    c
+}
+
+#[tokio::test]
+async fn reset_after_other_bind() {
+    let a = Env::new();
+    let b = Env::new();
+    let c = two_cores(&a, &b).await;
+    c.reset().unwrap();
+    let (_l, m) = listen(&c).await;
+    let ann = m.seen.lock().unwrap()[0].clone();
+    let p = b
+        .pairing()
+        .register(&ann, PendingSource::Mdns, now())
+        .unwrap();
+    assert_eq!(p.fingerprint, c.fingerprint());
+    b.pairing().approve(&p.id, None, now()).await.unwrap();
+}
+
+#[test]
+fn rollback_guard() {
+    let e = Env::new();
+    let db = e.dir.path().join("db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER stop BEFORE INSERT ON settings
+         WHEN NEW.key='stop'
+         BEGIN SELECT RAISE(ROLLBACK,'stop'); END;",
+        )
+        .unwrap();
+    let hash = || nova_pki::sha384_hex(&std::fs::read(&db).unwrap());
+    let old = hash();
+    let s = e.store.lock().unwrap();
+    assert!(s
+        .transaction(|s| {
+            assert!(s.set_setting("stop", "x").is_err());
+            assert!(s.set_setting("next", "y").is_err());
+            assert!(s.expire_queued(1).is_err());
+            assert!(s.purge_expired_pending(1).is_err());
+            Ok(())
+        })
+        .is_err());
+    assert_eq!(hash(), old);
+}
+
+/// Another core approves the same pending entry after the client Bound to core A: the listener
+/// is gone for good, so core B gets the "unreachable" answer (user decision, L30), and audits it.
+#[tokio::test]
+async fn second_core_after_bind_gets_unreachable_and_audits_it() {
+    let a = Env::new();
+    let b = Env::new();
+    let _c = two_cores(&a, &b).await;
+    let err = b.pairing().approve("n", None, now()).await.unwrap_err();
+    assert!(matches!(err, PairingError::Unreachable { .. }), "{err:?}");
+    let m = err.to_string();
+    assert!(
+        m.contains("unreachable")
+            && m.contains("powered off")
+            && m.contains("already bound to another core")
+            && m.contains("nova-client status"),
+        "{m}"
+    );
+    assert!(audit_actions(&b)
+        .iter()
+        .any(|r| r.0 == "node.approve" && r.1 == "failed: unreachable"));
+    let s = b.store.lock().unwrap();
+    assert!(s.get_node("n").is_err() && s.get_pending("n").is_ok());
+}
+
+#[tokio::test]
+async fn reset_replaces_the_stale_pending_row_and_audits_it() {
+    let a = Env::new();
+    let b = Env::new();
+    let c = two_cores(&a, &b).await;
+    let old_fp = b
+        .store
+        .lock()
+        .unwrap()
+        .get_pending("n")
+        .unwrap()
+        .fingerprint;
+    c.reset().unwrap();
+    let (_l, m) = listen(&c).await;
+    let ann = m.seen.lock().unwrap()[0].clone();
+    let p = b
+        .pairing()
+        .register(&ann, PendingSource::Mdns, now())
+        .unwrap();
+    assert_eq!(p.fingerprint, c.fingerprint());
+    assert_ne!(p.fingerprint, old_fp);
+    {
+        let s = b.store.lock().unwrap();
+        assert_eq!(s.list_pending(now()).unwrap().len(), 1);
+        assert_eq!(s.get_pending("n").unwrap().fingerprint, c.fingerprint());
+    }
+    assert!(audit_actions(&b).iter().any(|r| r.0 == "pairing.pending"
+        && r.1.starts_with("replaced:")
+        && r.1.contains(&old_fp)));
+    // The same announcement again changes nothing.
+    b.pairing()
+        .register(&ann, PendingSource::Mdns, now())
+        .unwrap();
+    assert_eq!(
+        audit_actions(&b)
+            .iter()
+            .filter(|r| r.1.starts_with("replaced:"))
+            .count(),
+        1
+    );
+    // Core A already has a node "n": the new announcement stays a conflict there.
+    let err = a
+        .pairing()
+        .register(&ann, PendingSource::Mdns, now())
+        .unwrap_err();
+    assert!(matches!(err, PairingError::Conflict(_)), "{err:?}");
+    assert!(a
+        .store
+        .lock()
+        .unwrap()
+        .list_pending(now())
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn reannounce_from_a_new_endpoint_updates_the_stale_endpoint() {
+    let e = Env::new();
+    let c = e.client("win-desktop", PApp::Client);
+    let (l, mdns) = listen(&c).await;
+    let mut ann = mdns.seen.lock().unwrap()[0].clone();
+    let first = e
+        .pairing()
+        .register(&ann, PendingSource::Mdns, now())
+        .unwrap();
+    ann.endpoint = "192.168.9.9:7000".into();
+    let moved = e
+        .pairing()
+        .register(&ann, PendingSource::Mdns, now())
+        .unwrap();
+    assert_eq!(
+        (moved.pairing_endpoint.as_str(), moved.address.as_str()),
+        ("192.168.9.9:7000", "192.168.9.9")
+    );
+    assert_eq!(
+        (moved.first_seen, moved.expires_at),
+        (first.first_seen, first.expires_at)
+    );
+    assert_eq!(
+        e.store.lock().unwrap().list_pending(now()).unwrap().len(),
+        1
+    );
+    // Announcing the real endpoint again makes approve work.
+    ann.endpoint = l.endpoint.to_string();
+    e.pairing()
+        .register(&ann, PendingSource::Mdns, now())
+        .unwrap();
+    e.pairing().approve("win-desktop", None, now()).await.unwrap();
+    l.wait().await;
+}
+
+/// The client committed Bound but core's record failed (or the acknowledgement was lost). The
+/// retry reaches a client that answers `already_bound` with the certificate it holds; core
+/// verifies that it issued it for this entry and completes the record.
+#[tokio::test]
+async fn lost_bound_ack_is_completed_idempotently_by_the_same_core() {
+    let e = Env::new();
+    let c = e.client("win-desktop", PApp::Client);
+    let (l, mdns) = listen(&c).await;
+    let mut ann = mdns.seen.lock().unwrap()[0].clone();
+    e.pairing()
+        .register(&ann, PendingSource::Mdns, now())
+        .unwrap();
+    let db = rusqlite::Connection::open(e.dir.path().join("db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER nope BEFORE INSERT ON audit_log
+         WHEN NEW.action = 'node.approve' AND NEW.outcome = 'ok'
+         BEGIN SELECT RAISE(ABORT, 'nope'); END;",
+    )
+    .unwrap();
+    assert!(e.pairing().approve("win-desktop", None, now()).await.is_err());
+    l.wait().await;
+    assert_eq!(c.state(), State::Bound);
+    db.execute_batch("DROP TRIGGER nope").unwrap();
+
+    // The client's listener is closed for good; a socket that still answers stands in for the
+    // retry reaching it (as `approve_reports_already_bound...`).
+    let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    ann.endpoint = sock.local_addr().unwrap().to_string();
+    let c2 = c.clone();
+    tokio::spawn(async move {
+        let (s, _) = sock.accept().await.unwrap();
+        let _ = c2.serve_connection(s, None).await;
+    });
+    e.pairing()
+        .register(&ann, PendingSource::Mdns, now())
+        .unwrap();
+    let node = e.pairing().approve("win-desktop", None, now()).await.unwrap();
+    assert_eq!(node.id, "win-desktop");
+    let s = e.store.lock().unwrap();
+    assert!(s.get_pending("win-desktop").is_err());
+    let certs = s.list_certificates("win-desktop").unwrap();
+    assert_eq!(certs.len(), 1);
+    assert_eq!(s.cert_status(&certs[0].serial).unwrap(), CertStatus::Valid);
+    assert!(certs[0].not_after > now() + 29 * 86_400);
+    // Its serial is the one the failed attempt audited.
+    let rows = s.list_audit().unwrap();
+    let failed = rows
+        .iter()
+        .find(|r| r.outcome.starts_with("failed: record"))
+        .unwrap();
+    let params: serde_json::Value = serde_json::from_str(&failed.params_json).unwrap();
+    assert_eq!(params["serial"].as_str().unwrap(), certs[0].serial);
+    assert!(rows
+        .iter()
+        .any(|r| r.action == "node.approve" && r.outcome == "ok"));
 }

@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use nova_pair::{
-    connect, hex, Announcement, Announcer, App, Bundle, ClientInfo, PairError, PairingClient,
-    Served, State,
+    connect, dial, hex, is_lan_via, Announcement, Announcer, App, Bundle, ClientInfo, Dialed,
+    PairError, PairingClient, Peer, Served, State,
 };
 use nova_pki::Ca;
 
@@ -266,4 +266,323 @@ async fn core_pins_the_listener_key() {
     ));
     assert!(connect(&ep, Some(&c.fingerprint())).await.is_ok());
     l.stop().await;
+}
+
+#[tokio::test]
+async fn one_directory_one_pin() {
+    let d = tempfile::tempdir().unwrap();
+    let a = open(d.path(), App::Client);
+    let b = open(d.path(), App::Client);
+    let (l, ep) = listening(&a).await;
+    offer(
+        &ep,
+        &Ca::generate(now()).unwrap(),
+        "a",
+        App::Client,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    l.wait().await;
+    let hash = || nova_pki::sha384_hex(&std::fs::read(d.path().join("bound.json")).unwrap());
+    let old = hash();
+    if let Ok(l) = b
+        .start(Arc::new(Mdns), "127.0.0.1:0".parse().unwrap())
+        .await
+    {
+        let r = offer(
+            &l.endpoint.to_string(),
+            &Ca::generate(now()).unwrap(),
+            "b",
+            App::Client,
+            None,
+            None,
+        )
+        .await;
+        l.stop().await;
+        assert!(r.is_err());
+    }
+    assert_eq!(hash(), old);
+    assert_eq!(open(d.path(), App::Client).status(), a.status());
+}
+
+#[cfg(unix)]
+#[test]
+fn broken_pin() {
+    let d = tempfile::tempdir().unwrap();
+    let _ = open(d.path(), App::Client);
+    std::os::unix::fs::symlink("missing", d.path().join("bound.json")).unwrap();
+    assert!(PairingClient::open(
+        d.path(),
+        App::Client,
+        ClientInfo {
+            name: "a".into(),
+            os: "x".into(),
+            user: "u".into()
+        }
+    )
+    .is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stale_temp() {
+    use std::fs::*;
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let c = open(d.path(), App::Client);
+    let temp = d.path().join("bound.tmp");
+    write(&temp, []).unwrap();
+    set_permissions(temp, Permissions::from_mode(0o644)).unwrap();
+    let (l, ep) = listening(&c).await;
+    offer(
+        &ep,
+        &Ca::generate(now()).unwrap(),
+        "a",
+        App::Client,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    l.wait().await;
+    assert_eq!(mode(&d.path().join("bound.json")), 0o600);
+}
+
+#[tokio::test]
+async fn real_nonce() {
+    let d = tempfile::tempdir().unwrap();
+    let c = open(d.path(), App::Client);
+    let (l, ep) = listening(&c).await;
+    let old = connect(&ep, None).await.unwrap().hello.nonce;
+    let err = offer(
+        &ep,
+        &Ca::generate(now()).unwrap(),
+        "a",
+        App::Client,
+        Some(&old),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "pairing peer refused: pairing bundle rejected: nonce mismatch"
+    );
+    assert!(!d.path().join("bound.json").exists());
+    l.stop().await;
+}
+
+#[test]
+fn state_directory_lock_is_exclusive_across_processes() {
+    let d = tempfile::tempdir().unwrap();
+    drop(open(d.path(), App::Client));
+    // Another process holds the advisory lock file: simulated by an independent file handle.
+    let other = std::fs::File::create(d.path().join("state.lock")).unwrap();
+    other.lock().unwrap();
+    let info = || ClientInfo {
+        name: "a".into(),
+        os: "x".into(),
+        user: "u".into(),
+    };
+    let e = PairingClient::open(d.path(), App::Client, info()).err();
+    assert_eq!(
+        e.map(|e| e.to_string()),
+        Some("state: state directory is in use by another process".to_string())
+    );
+    other.unlock().unwrap();
+    PairingClient::open(d.path(), App::Client, info()).unwrap();
+}
+
+#[tokio::test]
+async fn second_handle_sees_the_pin_made_by_the_first() {
+    let d = tempfile::tempdir().unwrap();
+    let a = open(d.path(), App::Client);
+    let b = open(d.path(), App::Client);
+    let (l, ep) = listening(&a).await;
+    offer(
+        &ep,
+        &Ca::generate(now()).unwrap(),
+        "a",
+        App::Client,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    l.wait().await;
+    assert_eq!(b.state(), State::Bound);
+    assert!(matches!(
+        b.start(Arc::new(Mdns), "127.0.0.1:0".parse().unwrap())
+            .await,
+        Err(PairError::AlreadyBound)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_or_unreadable_pin_is_an_error_not_unpaired() {
+    use std::os::unix::fs::PermissionsExt;
+    let info = || ClientInfo {
+        name: "a".into(),
+        os: "x".into(),
+        user: "u".into(),
+    };
+    let d = tempfile::tempdir().unwrap();
+    drop(open(d.path(), App::Client));
+    std::fs::create_dir(d.path().join("bound.json")).unwrap();
+    assert!(PairingClient::open(d.path(), App::Client, info()).is_err());
+    std::fs::remove_dir(d.path().join("bound.json")).unwrap();
+    let f = d.path().join("bound.json");
+    std::fs::write(&f, b"{}").unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&f).is_err() {
+        assert!(PairingClient::open(d.path(), App::Client, info()).is_err());
+    }
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(PairingClient::open(d.path(), App::Client, info()).is_err());
+    std::fs::remove_file(&f).unwrap();
+    assert_eq!(open(d.path(), App::Client).state(), State::Unpaired);
+}
+
+#[test]
+fn cgnat_peers_need_a_cgnat_local_address() {
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    assert!(is_lan_via(ip("100.64.0.5"), Some(ip("100.100.1.1"))));
+    assert!(!is_lan_via(ip("100.64.0.5"), Some(ip("192.0.2.2"))));
+    assert!(!is_lan_via(ip("100.64.0.5"), Some(ip("0.0.0.0"))));
+    assert!(!is_lan_via(ip("100.64.0.5"), None));
+    assert!(is_lan_via(ip("192.0.2.9"), Some(ip("192.0.2.2"))));
+    assert!(is_lan_via(ip("10.0.0.9"), None));
+    assert!(!is_lan_via(ip("8.8.8.8"), Some(ip("100.100.1.1"))));
+}
+
+#[tokio::test]
+async fn cgnat_peer_on_a_lan_interface_is_refused_before_any_exchange() {
+    let d = tempfile::tempdir().unwrap();
+    let c = open(d.path(), App::Client);
+    let peer = |remote: &str, local: Option<&str>| Peer {
+        remote: remote.parse().unwrap(),
+        local: local.map(|l| l.parse().unwrap()),
+    };
+    for local in [Some("192.0.2.2"), None] {
+        let (a, _b) = tokio::io::duplex(64);
+        let r = c
+            .serve_connection_from(a, Some(peer("100.64.0.5", local)))
+            .await;
+        assert!(matches!(r, Err(PairError::NotLan)), "{local:?}: {r:?}");
+    }
+    let (a, _b) = tokio::io::duplex(64);
+    let r = c
+        .serve_connection(a, Some("100.64.0.5".parse().unwrap()))
+        .await;
+    assert!(matches!(r, Err(PairError::NotLan)), "{r:?}");
+    // On the Tailscale interface the peer passes the LAN check (the TLS exchange then fails).
+    let (a, b) = tokio::io::duplex(64);
+    drop(b);
+    let r = c
+        .serve_connection_from(a, Some(peer("100.64.0.5", Some("100.100.1.1"))))
+        .await;
+    assert!(!matches!(r, Err(PairError::NotLan)), "{r:?}");
+}
+
+#[tokio::test]
+async fn stalled_peers_do_not_block_a_real_core() {
+    let d = tempfile::tempdir().unwrap();
+    let c = open(d.path(), App::Client);
+    let (l, ep) = listening(&c).await;
+    // Three peers that connect and never speak (the cap is four concurrent connections).
+    let mut stalled = Vec::new();
+    for _ in 0..3 {
+        stalled.push(tokio::net::TcpStream::connect(&ep).await.unwrap());
+    }
+    let r = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        offer(
+            &ep,
+            &Ca::generate(now()).unwrap(),
+            "a",
+            App::Client,
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert!(matches!(r, Ok(Ok(()))), "{r:?}");
+    l.wait().await;
+    assert_eq!(c.state(), State::Bound);
+    drop(stalled);
+}
+
+#[tokio::test]
+async fn bound_client_reports_its_core_and_certificate() {
+    let d = tempfile::tempdir().unwrap();
+    let c = open(d.path(), App::Client);
+    let (l, ep) = listening(&c).await;
+    let ca = Ca::generate(now()).unwrap();
+    offer(&ep, &ca, "win-desktop", App::Client, None, None)
+        .await
+        .unwrap();
+    l.wait().await;
+
+    let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap().to_string();
+    let c2 = c.clone();
+    tokio::spawn(async move {
+        c2.serve_connection(sock.accept().await.unwrap().0, None)
+            .await
+    });
+    match dial(&addr, None).await.unwrap() {
+        Dialed::Bound(info) => {
+            assert_eq!(info.core_fingerprint, nova_pki::sha384_hex(ca.cert_der()));
+            let id =
+                nova_pki::verify_client_chain(&[info.cert.clone().into()], ca.cert_der(), now())
+                    .unwrap();
+            assert_eq!(id.id, "win-desktop");
+        }
+        Dialed::Open(_) => panic!("a bound client must not open a session"),
+    }
+    // `connect` keeps reporting the plain refusal.
+    let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap().to_string();
+    let c2 = c.clone();
+    tokio::spawn(async move {
+        c2.serve_connection(sock.accept().await.unwrap().0, None)
+            .await
+    });
+    assert!(matches!(
+        connect(&addr, None).await,
+        Err(PairError::AlreadyBound)
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_reset_leaves_memory_and_disk_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let c = open(d.path(), App::Client);
+    let (l, ep) = listening(&c).await;
+    offer(
+        &ep,
+        &Ca::generate(now()).unwrap(),
+        "win-desktop",
+        App::Client,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    l.wait().await;
+    let before = c.status();
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let writable = std::fs::File::create(d.path().join("probe")).is_ok();
+    if !writable {
+        assert!(c.reset().is_err());
+        assert_eq!(c.status(), before);
+    }
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = std::fs::remove_file(d.path().join("probe"));
+    assert_eq!(open(d.path(), App::Client).status(), before);
 }

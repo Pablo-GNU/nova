@@ -30,7 +30,8 @@ pub use error::{Error, VerifyError};
 pub use identity::Role;
 pub use key::{sha384_hex, PkiKey};
 pub use pairing::{
-    cert_spki_fingerprint, pairing_client_config, pairing_server_config, verify_ca_signature,
+    cert_spki_fingerprint, cert_validity, pairing_client_config, pairing_server_config,
+    verify_ca_signature,
 };
 pub use tls::{client_config, cnsa_provider, server_config};
 pub use verify::{verify_client_chain, ClientIdentity};

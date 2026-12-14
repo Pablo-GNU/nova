@@ -179,9 +179,9 @@ Until a client is bound, anyone on the LAN who can reach its pairing listener co
 
 | Aspect | Handling |
 |--------|----------|
-| Detection | The real core's approve fails with "client already bound to another core". `nova-client status` on the machine shows the pinned core fingerprint; compare it with `nova core status`. |
-| Recovery | `nova-client reset`, then approve again. |
-| Reduction | Keep the unpaired window short: install and approve in one sitting; announcements are LAN-only; the listener accepts only one successful bind. |
+| Detection | Once bound, the client closes its listener for good (§4.3), so the real core's approve normally fails with "node unreachable": the machine may be powered off **or** already bound to another core. The message tells the operator to run `nova-client status` on that machine and compare its pinned core fingerprint with `nova core status`. The unreachable failure is audited. "client already bound to another core" is reported only when a listener is actually reached (for example a same-host socket, or a bound client still answering) and the pinned core is not this one. |
+| Recovery | `nova-client reset`, then approve again. If the client bound to this core but core's record failed or the acknowledgement was lost, the client answers `already_bound` with its pinned CA fingerprint and certificate; core completes its record only if it issued that certificate for this entry. |
+| Reduction | Keep the unpaired window short: install and approve in one sitting; announcements are LAN-only (100.64.0.0/10 only through the Tailscale interface); the listener accepts only one successful bind. |
 
 ## 5. Identity and security model
 

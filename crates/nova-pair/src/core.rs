@@ -18,14 +18,41 @@ pub struct Contact {
     pub hello: Hello,
 }
 
+/// What a Bound client answers instead of a session (§4.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundInfo {
+    /// SHA-384 of the CA certificate the client is pinned to.
+    pub core_fingerprint: String,
+    /// The client certificate it holds (DER). Not proof of anything until the core that claims to
+    /// have issued it verifies it against its own CA.
+    pub cert: Vec<u8>,
+}
+
+/// Outcome of [`dial`].
+pub enum Dialed {
+    Open(Contact),
+    Bound(BoundInfo),
+}
+
 /// Connects once to a pairing endpoint (`host:port`). With `expected_fp` (the approved pending
 /// fingerprint) a listener presenting another key fails the TLS handshake (§4.2 step 5); with
 /// `None` (`nova node add`) the key is accepted and reported in `hello.fingerprint`.
-/// A client that is already Bound answers [`PairError::AlreadyBound`].
+/// A client that is already Bound answers [`PairError::AlreadyBound`]. A TCP connect that fails
+/// or times out is [`PairError::Unreachable`].
 pub async fn connect(endpoint: &str, expected_fp: Option<&str>) -> Result<Contact, PairError> {
+    match dial(endpoint, expected_fp).await? {
+        Dialed::Open(c) => Ok(c),
+        Dialed::Bound(_) => Err(PairError::AlreadyBound),
+    }
+}
+
+/// Like [`connect`], but a Bound client's answer is returned with what it pinned
+/// ([`Dialed::Bound`]); an answer without those details is [`PairError::AlreadyBound`].
+pub async fn dial(endpoint: &str, expected_fp: Option<&str>) -> Result<Dialed, PairError> {
     let tcp = timeout(STEP_TIMEOUT, TcpStream::connect(endpoint))
         .await
-        .map_err(|_| PairError::Timeout("connect"))??;
+        .map_err(|_| PairError::Unreachable("connect timed out".into()))?
+        .map_err(|e| PairError::Unreachable(e.to_string()))?;
     let cfg = pairing_client_config(expected_fp.map(str::to_owned))?;
     let name = ServerName::try_from("nova-pairing").expect("static name");
     let tls = timeout(
@@ -42,8 +69,15 @@ pub async fn connect(endpoint: &str, expected_fp: Option<&str>) -> Result<Contac
     };
     let mut ch = Chan::new(tls);
     match ch.recv().await? {
-        Msg::AlreadyBound => Err(PairError::AlreadyBound),
-        Msg::Hello(h) if h.fingerprint == tls_fp => Ok(Contact { ch, hello: h }),
+        Msg::AlreadyBound {
+            core: Some(core_fingerprint),
+            cert: Some(cert),
+        } => Ok(Dialed::Bound(BoundInfo {
+            core_fingerprint,
+            cert: unhex(&cert)?,
+        })),
+        Msg::AlreadyBound { .. } => Err(PairError::AlreadyBound),
+        Msg::Hello(h) if h.fingerprint == tls_fp => Ok(Dialed::Open(Contact { ch, hello: h })),
         Msg::Hello(_) => Err(PairError::Protocol(
             "hello fingerprint differs from the TLS key".into(),
         )),
@@ -65,7 +99,7 @@ impl Contact {
                 }
                 Ok(der)
             }
-            Msg::AlreadyBound => Err(PairError::AlreadyBound),
+            Msg::AlreadyBound { .. } => Err(PairError::AlreadyBound),
             _ => Err(PairError::Protocol("expected csr".into())),
         }
     }
@@ -80,7 +114,7 @@ impl Contact {
             .await?;
         match self.ch.recv().await? {
             Msg::Bound => Ok(()),
-            Msg::AlreadyBound => Err(PairError::AlreadyBound),
+            Msg::AlreadyBound { .. } => Err(PairError::AlreadyBound),
             Msg::Rejected { reason } => Err(PairError::Rejected(reason)),
             _ => Err(PairError::Protocol("expected bound".into())),
         }

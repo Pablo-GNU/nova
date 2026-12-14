@@ -239,6 +239,17 @@ fn verify_accepts_and_extracts_identity() {
 }
 
 #[test]
+fn cert_validity_matches_the_issued_window() {
+    let ca = Ca::generate(NOW).unwrap();
+    let (_, cert) = issue(&ca, "win-desktop", Role::Node, NOW);
+    assert_eq!(
+        nova_pki::cert_validity(&cert.der).unwrap(),
+        (cert.not_before, cert.not_after)
+    );
+    assert!(nova_pki::cert_validity(b"junk").is_err());
+}
+
+#[test]
 fn verify_rejects_expired_and_not_yet_valid() {
     let ca = Ca::generate(NOW).unwrap();
     let (_, cert) = issue(&ca, "n", Role::Node, NOW);

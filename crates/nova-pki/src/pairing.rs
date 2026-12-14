@@ -29,6 +29,15 @@ pub fn cert_spki_fingerprint(cert_der: &[u8]) -> Result<String, Error> {
     Ok(sha384_hex(&spki_of(cert_der)?.0))
 }
 
+/// `(not_before, not_after)` of a certificate, UTC Unix seconds (for recording a certificate
+/// that was verified with [`crate::verify_client_chain`]).
+pub fn cert_validity(cert_der: &[u8]) -> Result<(i64, i64), Error> {
+    let (_, c) = x509_parser::certificate::X509Certificate::from_der(cert_der)
+        .map_err(|_| Error::InvalidMaterial("not an X.509 certificate".into()))?;
+    let v = c.validity();
+    Ok((v.not_before.timestamp(), v.not_after.timestamp()))
+}
+
 /// Checks `sig` (made with [`crate::Ca::sign`]) over `msg` against the public key inside
 /// `ca_cert_der`. This proves the bundle was made by whoever holds that CA key, not who that is.
 pub fn verify_ca_signature(ca_cert_der: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Error> {

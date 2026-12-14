@@ -177,15 +177,26 @@ never answers stay `running` until T6 adds result handling.
 
 `pairing::Pairing::new(&Mutex<Store>, &Ca, PairingConfig)` (the mutex is never held across a network wait).
 `register(&Announcement, source, now)` (mDNS/relay) and `async add(address, now)` (`nova node add`, source `manual`)
-create a `pending_nodes` row (audited `pairing.pending`; a live entry with the same fingerprint is returned as is;
-expiry 24 h). The id is derived from the name (lowercase, other characters `-`; controls only `[a-z0-9-]`).
+create a `pending_nodes` row (audited `pairing.pending`; expiry 24 h). A live entry with the same fingerprint is
+returned as is, except that a new endpoint/address replaces the stale one (audited `updated: endpoint`, expiry kept).
+A live entry with the same id but **another fingerprint** (the client was reset) is replaced (audited
+`replaced: fingerprint <old> -> <new>`): it was never approved, and approval always pins the fingerprint shown at
+approve time, nothing transfers. A node already recorded with that id stays a `Conflict`. The id is derived from the
+name (lowercase, other characters `-`; controls only `[a-z0-9-]`).
 `async approve(id, role, now)`: refuses an expired entry (`Expired`) and a role that differs from the announced app
 (`RoleMismatch`, nothing is sent), connects once pinned to the approved fingerprint, issues the certificate from the
 client's CSR, sends the signed bundle, and **after the client reports Bound** records pending removal, node,
 certificate and the `node.approve` audit in one transaction. If that transaction fails the issued certificate is
-unknown to the store (`cert_status` = `Unknown`, rejected) and `nova-client reset` is needed. Refusals
-(`refused: ...`, `already_bound`) and failures are audited best effort. `already_bound` surfaces as
-"client already bound to another core".
+unknown to the store (`cert_status` = `Unknown`, rejected), a best-effort `node.approve` audit row
+`failed: record: ...` keeps the issued serial and fingerprint, and the operator retries `approve`:
+- **Lost acknowledgement.** A Bound client answers `already_bound` with the SHA-384 of its pinned CA and its pinned
+  client certificate. If the CA fingerprint is this core's and the certificate chains to this core's CA with this
+  entry's id, role and key, core completes the record from that certificate (audit param `recovered: true`).
+  Anything else is "client already bound to another core" (`refused: already_bound`, audited).
+- **Unreachable.** A Bound client closes its listener for good (§4.3), so a second core's approve normally gets a
+  refused/timed-out TCP connect: `PairingError::Unreachable` ("node <id> is unreachable ...: it may be powered off or
+  already bound to another core; run `nova-client status` ..."), audited `failed: unreachable`. The explicit
+  `already_bound` answers only occur when a listener is actually reached.
 
 Direct mutating `Store` methods now also refuse (`InvalidState`) when called inside `transaction` after SQLite
 ended it (`RAISE(ROLLBACK)`), instead of autocommitting.

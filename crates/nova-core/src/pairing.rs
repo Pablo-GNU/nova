@@ -4,8 +4,8 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use nova_pair::{Announcement, Bundle, PairError};
-use nova_pki::Ca;
+use nova_pair::{Announcement, Bundle, Dialed, PairError};
+use nova_pki::{Ca, IssuedCert};
 
 use crate::storage::{
     self, App, Certificate, NewAuditEntry, Node, NodeStatus, PendingNode, PendingSource, Role,
@@ -42,6 +42,10 @@ pub enum PairingError {
         app: &'static str,
         role: &'static str,
     },
+    /// The pairing endpoint did not answer. A bound client closes its listener for good (§4.3),
+    /// so "powered off" and "already bound to another core" look the same from here.
+    #[error("node {id} is unreachable ({detail}): it may be powered off or already bound to another core; run `nova-client status` on that machine and compare its pinned core fingerprint with `nova core status`")]
+    Unreachable { id: String, detail: String },
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("{0}")]
@@ -187,11 +191,30 @@ impl<'a> Pairing<'a> {
         let id = slug(name, app)
             .ok_or_else(|| PairingError::Conflict(format!("name {name:?} gives no usable id")))?;
         self.db().transaction(|s| {
-            if let Some(p) = s.list_pending(now)?.into_iter().find(|p| p.fingerprint == fp) {
+            let live = s.list_pending(now)?;
+            if let Some(old) = live.iter().find(|p| p.fingerprint == fp) {
+                // The same key announcing again, maybe from a new address: refresh the stale
+                // endpoint, keep the entry (and its expiry) otherwise.
+                if old.pairing_endpoint == endpoint && old.address == host {
+                    return Ok(old.clone());
+                }
+                let mut p = old.clone();
+                p.address = host.into();
+                p.pairing_endpoint = endpoint.into();
+                s.delete_pending(&p.id)?;
+                s.insert_pending(&p, now)?;
+                Self::audit(s, now, "core", "pairing.pending", &p.id, serde_json::json!({"fingerprint": fp, "old_endpoint": old.pairing_endpoint, "endpoint": endpoint}), "updated: endpoint")?;
                 return Ok(p);
             }
             if s.get_node(&id).is_ok() {
                 return Err(storage::Error::Constraint(format!("a node with id {id} already exists")));
+            }
+            // Same id, other key (the client was reset): the old row was never approved, so the
+            // new announcement replaces it. Approval pins whichever fingerprint is shown at
+            // approve time; nothing is transferred.
+            let replaced = live.iter().find(|p| p.id == id).map(|p| p.fingerprint.clone());
+            if replaced.is_some() {
+                s.delete_pending(&id)?;
             }
             let p = PendingNode {
                 id: id.clone(), name: name.into(), address: host.into(), pairing_endpoint: endpoint.into(),
@@ -199,7 +222,11 @@ impl<'a> Pairing<'a> {
                 first_seen: now, expires_at: now + self.cfg.pending_ttl_secs,
             };
             s.insert_pending(&p, now)?;
-            Self::audit(s, now, "core", "pairing.pending", &id, serde_json::json!({"app": app.as_str(), "fingerprint": fp, "source": source.as_str()}), "ok")?;
+            let outcome = match &replaced {
+                Some(old) => format!("replaced: fingerprint {old} -> {fp}"),
+                None => "ok".to_string(),
+            };
+            Self::audit(s, now, "core", "pairing.pending", &id, serde_json::json!({"app": app.as_str(), "fingerprint": fp, "source": source.as_str(), "replaced_fingerprint": replaced}), &outcome)?;
             Ok(p)
         })
         .map_err(|e| match e {
@@ -229,6 +256,7 @@ impl<'a> Pairing<'a> {
                 id,
                 now,
                 &format!("refused: role {r} does not match app {app}"),
+                serde_json::json!({}),
             );
             return Err(PairingError::RoleMismatch { app, role: r });
         }
@@ -238,38 +266,66 @@ impl<'a> Pairing<'a> {
             )));
         }
         match self.exchange(&p, role, now).await {
-            Ok(issued) => self.record(&p, role, &issued, now),
+            Ok((issued, recovered)) => {
+                self.record(&p, role, &issued, recovered, now)
+                    .inspect_err(|e| {
+                        // The client is Bound but the store has no record: leave a trace with
+                        // the issued serial (unknown to the store, so rejected) and fingerprint.
+                        self.refuse(
+                            id,
+                            now,
+                            &format!("failed: record: {e}"),
+                            serde_json::json!({"serial": issued.serial, "fingerprint": issued.fingerprint, "recovered": recovered}),
+                        );
+                    })
+            }
             Err(PairingError::Pair(PairError::AlreadyBound)) => {
-                self.refuse(id, now, "refused: already_bound");
+                self.refuse(id, now, "refused: already_bound", serde_json::json!({}));
                 Err(PairError::AlreadyBound.into())
             }
+            Err(e @ PairingError::Unreachable { .. }) => {
+                self.refuse(
+                    id,
+                    now,
+                    "failed: unreachable",
+                    serde_json::json!({"endpoint": p.pairing_endpoint}),
+                );
+                Err(e)
+            }
             Err(e) => {
-                self.refuse(id, now, &format!("failed: {e}"));
+                self.refuse(id, now, &format!("failed: {e}"), serde_json::json!({}));
                 Err(e)
             }
         }
     }
 
     /// Best effort: a refusal is audited, but the refusal itself is what matters.
-    fn refuse(&self, id: &str, now: i64, outcome: &str) {
+    fn refuse(&self, id: &str, now: i64, outcome: &str, params: serde_json::Value) {
         let _ = Self::audit(
             &self.db(),
             now,
             "operator",
             "node.approve",
             id,
-            serde_json::json!({}),
+            params,
             outcome,
         );
     }
 
-    async fn exchange(
-        &self,
-        p: &PendingNode,
-        role: Role,
-        now: i64,
-    ) -> Result<nova_pki::IssuedCert> {
-        let mut c = nova_pair::connect(&p.pairing_endpoint, Some(&p.fingerprint)).await?;
+    async fn exchange(&self, p: &PendingNode, role: Role, now: i64) -> Result<(IssuedCert, bool)> {
+        let dialed = nova_pair::dial(&p.pairing_endpoint, Some(&p.fingerprint))
+            .await
+            .map_err(|e| match e {
+                PairError::Unreachable(detail) => PairingError::Unreachable {
+                    id: p.id.clone(),
+                    detail,
+                },
+                e => e.into(),
+            })?;
+        let mut c = match dialed {
+            Dialed::Open(c) => c,
+            Dialed::Bound(info) => return self.adopt(p, role, &info, now).map(|c| (c, true)),
+        };
         if app_of(c.hello.app) != p.app {
             return Err(
                 PairError::Protocol("client announced another app than approved".into()).into(),
@@ -286,14 +342,47 @@ impl<'a> Pairing<'a> {
             client_cert: nova_pair::hex(&issued.der),
         };
         c.send_bundle(&bundle.sign(self.ca)?).await?;
-        Ok(issued)
+        Ok((issued, false))
+    }
+
+    /// The client is already Bound. If it holds a certificate **this core** issued for exactly
+    /// this pending entry (chains to our CA, same id, role and key, same CA fingerprint), the
+    /// earlier `bound` acknowledgement was lost and the record can be completed from that
+    /// certificate. Anything else is another core: `already_bound`.
+    fn adopt(
+        &self,
+        p: &PendingNode,
+        role: Role,
+        info: &nova_pair::BoundInfo,
+        now: i64,
+    ) -> Result<IssuedCert> {
+        let other = || PairingError::from(PairError::AlreadyBound);
+        if info.core_fingerprint != nova_pki::sha384_hex(self.ca.cert_der()) {
+            return Err(other());
+        }
+        let id =
+            nova_pki::verify_client_chain(&[info.cert.clone().into()], self.ca.cert_der(), now)
+                .map_err(|_| other())?;
+        let key_fp = nova_pki::cert_spki_fingerprint(&info.cert).map_err(|_| other())?;
+        if id.id != p.id || id.role != pki_role(role) || key_fp != p.fingerprint {
+            return Err(other());
+        }
+        let (not_before, not_after) = nova_pki::cert_validity(&info.cert)?;
+        Ok(IssuedCert {
+            der: info.cert.clone(),
+            serial: id.serial,
+            fingerprint: id.fingerprint,
+            not_before,
+            not_after,
+        })
     }
 
     fn record(
         &self,
         p: &PendingNode,
         role: Role,
-        c: &nova_pki::IssuedCert,
+        c: &IssuedCert,
+        recovered: bool,
         now: i64,
     ) -> Result<Node> {
         let node = Node {
@@ -319,7 +408,7 @@ impl<'a> Pairing<'a> {
                 bundle_sent_at: Some(now), not_before: c.not_before, not_after: c.not_after,
                 revoked_at: None, revoke_reason: None,
             })?;
-            Self::audit(s, now, "operator", "node.approve", &p.id, serde_json::json!({"role": role.as_str(), "fingerprint": p.fingerprint, "serial": c.serial}), "ok")
+            Self::audit(s, now, "operator", "node.approve", &p.id, serde_json::json!({"role": role.as_str(), "fingerprint": p.fingerprint, "serial": c.serial, "recovered": recovered}), "ok")
         })?;
         Ok(node)
     }
