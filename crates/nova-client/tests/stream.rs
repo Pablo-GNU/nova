@@ -1,7 +1,9 @@
 #![cfg(unix)]
 use base64::{engine::general_purpose::STANDARD, Engine};
 use nova_client::Handler;
-use nova_proto::{Envelope, ErrorCode, ExecCommand, ExecRequest, ExecStdin, Message, StreamKind};
+use nova_proto::{
+    Envelope, ErrorCode, ExecCancel, ExecCommand, ExecRequest, ExecStdin, Message, StreamKind,
+};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::sync::mpsc;
 
@@ -115,6 +117,46 @@ async fn stdin_eof_and_finished_request() {
     })
     .await
     .unwrap();
+}
+#[tokio::test]
+async fn blocked_stdin_does_not_block_cancel() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(64);
+        let handler = Handler::new("node", tx);
+        handler.handle(request("sleep 30", true)).await;
+        for _ in 0..4 {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                handler.handle(input("exec", &[0; 65536], false)),
+            )
+            .await
+            .unwrap();
+        }
+        handler
+            .handle(Envelope::new(
+                "cancel",
+                "node",
+                Some("exec".into()),
+                Message::ExecCancel(ExecCancel {}),
+            ))
+            .await;
+        assert!(matches!(rx.recv().await.unwrap().message, Message::ExecResult(r) if r.cancelled));
+    })
+    .await
+    .unwrap();
+}
+#[tokio::test]
+async fn full_stdin_queue_returns_busy() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(64);
+        let handler = Handler::new("node", tx);
+        handler.handle(request("sleep 30", true)).await;
+        for _ in 0..20 {
+            tokio::time::timeout(Duration::from_secs(1), handler.handle(input("exec", &[0; 65536], false))).await.unwrap();
+        }
+        assert!(matches!(rx.recv().await.unwrap().message, Message::Error(e) if e.code == ErrorCode::Busy));
+        handler.handle(Envelope::new("cancel", "node", Some("exec".into()), Message::ExecCancel(ExecCancel {}))).await;
+    }).await.unwrap();
 }
 #[tokio::test]
 async fn unknown_stdin_is_not_found() {

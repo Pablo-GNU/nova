@@ -13,7 +13,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 const CHUNK: usize = 256 * 1024;
@@ -22,9 +22,8 @@ const STREAM_GRACE: Duration = Duration::from_secs(2);
 
 const IDLE: Duration = Duration::from_secs(60);
 type Transfers = Arc<Mutex<HashMap<String, Transfer>>>;
-type StdinHandle = Arc<AsyncMutex<Option<tokio::process::ChildStdin>>>;
 struct ExecHandle {
-    stdin: StdinHandle,
+    stdin: Option<mpsc::Sender<(Vec<u8>, bool)>>,
     cancel: mpsc::UnboundedSender<()>,
 }
 type Running = Arc<Mutex<HashMap<String, ExecHandle>>>;
@@ -93,32 +92,31 @@ impl Handler {
         }
         if let Message::ExecStdin(input) = envelope.message {
             let target = envelope.r#ref.as_deref().unwrap_or("");
-            let stdin = self
-                .running
-                .lock()
-                .expect("running mutex poisoned")
-                .get(target)
-                .map(|handle| handle.stdin.clone());
-            let result = if let Some(stdin) = stdin {
-                let mut stdin = stdin.lock().await;
-                if let Some(writer) = stdin.as_mut() {
-                    match STANDARD.decode(&input.chunk) {
-                        Ok(data) => match writer.write_all(&data).await {
-                            Ok(()) => {
-                                if input.eof {
-                                    *stdin = None;
+            let result = {
+                let mut running = self.running.lock().expect("running mutex poisoned");
+                match running.get_mut(target) {
+                    None => Err((ErrorCode::NotFound, "command not found".into())),
+                    Some(handle) => match &handle.stdin {
+                        None => Err((ErrorCode::NotFound, "stdin closed".into())),
+                        Some(sender) => match STANDARD.decode(&input.chunk) {
+                            Err(e) => Err((ErrorCode::Invalid, e.to_string())),
+                            Ok(data) => match sender.try_send((data, input.eof)) {
+                                Ok(()) => {
+                                    if input.eof {
+                                        handle.stdin = None;
+                                    }
+                                    Ok(())
                                 }
-                                Ok(())
-                            }
-                            Err(e) => Err(io_error(e)),
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    Err((ErrorCode::Busy, "stdin queue full".into()))
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    Err((ErrorCode::NotFound, "stdin closed".into()))
+                                }
+                            },
                         },
-                        Err(e) => Err((ErrorCode::Invalid, e.to_string())),
-                    }
-                } else {
-                    Err((ErrorCode::NotFound, "stdin closed".into()))
+                    },
                 }
-            } else {
-                Err((ErrorCode::NotFound, "command not found".into()))
             };
             if let Err((code, message)) = result {
                 let _ = self
@@ -219,10 +217,22 @@ impl Handler {
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let (cancel, mut cancelled_rx) = mpsc::unbounded_channel();
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<(Vec<u8>, bool)>(8);
+        let stdin = child.stdin.take();
+        let stdin_tx = stdin.as_ref().map(|_| stdin_tx);
+        let writer = tokio::spawn(async move {
+            if let Some(mut stdin) = stdin {
+                while let Some((data, eof)) = stdin_rx.recv().await {
+                    if stdin.write_all(&data).await.is_err() || eof {
+                        break;
+                    }
+                }
+            }
+        });
         running.insert(
             reference.to_owned(),
             ExecHandle {
-                stdin: Arc::new(AsyncMutex::new(child.stdin.take())),
+                stdin: stdin_tx,
                 cancel,
             },
         );
@@ -340,6 +350,7 @@ impl Handler {
             if let Ok(permit) = permit {
                 permit.send(handler.reply(&reference, message));
             }
+            writer.abort();
             handler
                 .running
                 .lock()
