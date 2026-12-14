@@ -37,6 +37,7 @@ pub(super) struct Transfer {
     next: u64,
     size: u64,
     touched: Instant,
+    timer_id: Arc<()>,
 }
 
 impl Handler {
@@ -177,6 +178,7 @@ impl Handler {
             key: key.clone(),
             active: true,
         };
+        let first = existing.is_none();
         let mut transfer = if let Some(t) = existing {
             if req.seq != t.next
                 || req.path != t.path
@@ -225,6 +227,7 @@ impl Handler {
                 next: 0,
                 size: 0,
                 touched: now,
+                timer_id: Arc::new(()),
             }
         };
         let bytes = STANDARD
@@ -242,34 +245,53 @@ impl Handler {
             publish(transfer)?;
         } else {
             transfer.touched = Instant::now();
+            let timer_id = transfer.timer_id.clone();
+            let deadline = transfer.touched + self.idle;
             {
                 let mut transfers = self.transfers.lock().expect("transfer mutex poisoned");
                 transfers.insert(key.clone(), Some(transfer));
                 checkout.active = false;
             }
-            let weak = Arc::downgrade(&self.transfers);
-            let idle = self.idle;
-            let deadline = Instant::now() + idle;
-            tokio::spawn(async move {
-                tokio::time::sleep_until(deadline).await;
-                if let Some(transfers) = weak.upgrade() {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let mut map = transfers.lock().expect("transfer mutex poisoned");
-                        let expired = map
-                            .get(&key)
-                            .and_then(Option::as_ref)
-                            .is_some_and(|t| Instant::now().duration_since(t.touched) >= idle);
-                        let removed = if expired {
-                            map.remove(&key).flatten()
-                        } else {
-                            None
+            if first {
+                let weak = Arc::downgrade(&self.transfers);
+                let idle = self.idle;
+                tokio::spawn(async move {
+                    let mut deadline = deadline;
+                    loop {
+                        tokio::time::sleep_until(deadline).await;
+                        let Some(transfers) = weak.upgrade() else {
+                            break;
                         };
-                        drop(map);
-                        drop(removed);
-                    })
-                    .await;
-                }
-            });
+                        let key = key.clone();
+                        let timer_id = timer_id.clone();
+                        let next = tokio::task::spawn_blocking(move || {
+                            let mut map = transfers.lock().expect("transfer mutex poisoned");
+                            match map.get(&key) {
+                                Some(None) => Some(Instant::now() + idle),
+                                Some(Some(t)) if Arc::ptr_eq(&t.timer_id, &timer_id) => {
+                                    let deadline = t.touched + idle;
+                                    if Instant::now() < deadline {
+                                        Some(deadline)
+                                    } else {
+                                        let removed = map.remove(&key);
+                                        drop(map);
+                                        drop(removed);
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        match next {
+                            Some(next) => deadline = next,
+                            None => break,
+                        }
+                    }
+                });
+            }
         }
         Ok(())
     }
@@ -322,7 +344,6 @@ mod tests {
 
 fn publish(mut t: Transfer) -> Result<(), (ErrorCode, String)> {
     t.file.flush().map_err(io_error)?;
-    t.file.as_file().sync_all().map_err(io_error)?;
     if t.mode == WriteMode::Append {
         let mut target = std::fs::OpenOptions::new()
             .create(true)
@@ -332,6 +353,7 @@ fn publish(mut t: Transfer) -> Result<(), (ErrorCode, String)> {
         set_file_mode(&target, t.unix_mode).map_err(io_error)?;
         t.file.rewind().map_err(io_error)?;
         io::copy(&mut t.file, &mut target).map_err(io_error)?;
+        target.sync_all().map_err(io_error)?;
     } else {
         if t.unix_mode.is_none() {
             let existing = if t.mode == WriteMode::Overwrite {
@@ -352,6 +374,15 @@ fn publish(mut t: Transfer) -> Result<(), (ErrorCode, String)> {
             }
         }
         set_file_mode(t.file.as_file(), t.unix_mode).map_err(io_error)?;
+        t.file.as_file().sync_all().map_err(io_error)?;
+        #[cfg(unix)]
+        let parent_dir = std::fs::File::open(
+            Path::new(&t.path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )
+        .ok();
         match t.mode {
             WriteMode::Create => t.file.persist_noclobber(&t.path),
             WriteMode::Overwrite => t.file.persist(&t.path),
@@ -360,13 +391,9 @@ fn publish(mut t: Transfer) -> Result<(), (ErrorCode, String)> {
         .map_err(|e| io_error(e.error))?;
         #[cfg(unix)]
         {
-            let parent = Path::new(&t.path)
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            std::fs::File::open(parent)
-                .and_then(|dir| dir.sync_all())
-                .map_err(io_error)?;
+            if let Some(dir) = parent_dir {
+                let _ = dir.sync_all();
+            }
         }
     }
     Ok(())

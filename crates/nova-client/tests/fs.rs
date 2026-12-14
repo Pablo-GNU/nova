@@ -446,6 +446,99 @@ async fn idle_transfer_expires_without_another_request() {
 }
 
 #[tokio::test]
+async fn expiry_rearms_after_several_chunks() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        let h = Handler::with_idle_timeout("node", Duration::from_millis(300));
+        for seq in 0..4 {
+            assert!(matches!(
+                h.handle(chunk(&file, WriteMode::Create, seq, false, b"x"))
+                    .await[0]
+                    .message,
+                Message::FsResult(_)
+            ));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_invalid(
+            &h.handle(chunk(&file, WriteMode::Create, 4, true, b"x"))
+                .await,
+        );
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn checked_out_fifo_append_returns_busy() {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("fifo");
+        if !std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) { return; }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let h = RealHandler::new("node", tx);
+        h.handle(chunk(&fifo, WriteMode::Append, 0, false, b"x")).await;
+        assert!(matches!(rx.recv().await.unwrap().message, Message::FsResult(_)));
+        let writer = h.clone();
+        let last = chunk(&fifo, WriteMode::Append, 1, true, b"y");
+        let task = tokio::spawn(async move { writer.handle(last).await });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!task.is_finished());
+        let mut probe = chunk(&fifo, WriteMode::Append, 1, true, b"z");
+        probe.id = "probe".into();
+        h.handle(probe).await;
+        assert!(matches!(rx.recv().await.unwrap().message, Message::Error(e) if e.code == ErrorCode::Busy));
+        let reader = std::thread::spawn(move || {
+            let mut reader = std::fs::OpenOptions::new().read(true).custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32).open(fifo).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut buf = [0; 2];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(2) => return buf,
+                    Ok(0) | Err(_) => {},
+                    other => panic!("unexpected read: {other:?}"),
+                }
+                assert!(std::time::Instant::now() < deadline, "FIFO writer did not unblock");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        task.await.unwrap();
+        assert_eq!(reader.join().unwrap(), *b"xy");
+        assert!(matches!(rx.recv().await.unwrap().message, Message::Error(_) | Message::FsResult(_)));
+    }).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejected_overwrite_must_not_replace_target() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("target");
+        fs::write(&file, b"old").unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let response = run(write(&file, b"new", WriteMode::Overwrite, None)).await;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let bytes = fs::read(&file).unwrap();
+        match &response[0].message {
+            Message::Error(e) => {
+                assert_eq!(e.code, ErrorCode::Denied);
+                assert_eq!(bytes, b"old");
+            }
+            Message::FsResult(_) => assert_eq!(bytes, b"new"),
+            other => panic!("unexpected response: {other:?}"),
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn refuses_before_action() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let tmp = tempfile::tempdir().unwrap();
