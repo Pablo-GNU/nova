@@ -292,6 +292,25 @@ async fn reports_actual_termination_signal_name() {
     .unwrap();
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn linux_signal_names() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(4);
+        let h = Handler::new("node", tx);
+        for (number, name) in [(29, "SIGIO"), (30, "SIGPWR")] {
+            h.handle(request(&format!("kill -{number} $$"), false))
+                .await;
+            let Message::ExecResult(r) = rx.recv().await.unwrap().message else {
+                panic!("expected exec.result");
+            };
+            assert_eq!(r.signal.as_deref(), Some(name));
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn unknown_stdin_is_not_found() {
     tokio::time::timeout(Duration::from_secs(20), async {
