@@ -195,7 +195,7 @@ The operator wants no limits: execute anything, read/write anywhere the node's u
 
 | Layer | Control | Mitigates |
 |-------|---------|-----------|
-| Transport | mTLS on every non-local link; rustls; TLS 1.3 only | Eavesdropping, impersonation of core or node |
+| Transport | mTLS on every non-local link; rustls; TLS 1.3 only, CNSA 2.0 profile (§5.4) | Eavesdropping, impersonation of core or node |
 | Exposure | Core binds only to LAN/Tailscale interface IPs and a Unix socket; never `0.0.0.0` by default; no port forwarded to the internet | Internet-reachable attack surface |
 | Enrollment | Manual approval bound to key fingerprint; core-signed bundle; client pins core and refuses reconfiguration (§4) | Rogue clients joining; a second core taking over |
 | Operator auth | The `nova` CLI works only on the server over a Unix socket, mode `0600`, owned by `nova`; core checks peer credentials. Remote use is by SSH/Tailscale into the server. | Other local users driving core; a network-facing operator API |
@@ -213,6 +213,20 @@ The operator wants no limits: execute anything, read/write anywhere the node's u
 | CA and signing keys on disk | Protected by file mode only in phase 1. |
 | Tailscale ACLs are outside nova's control | Whoever reaches the LAN through Tailscale can reach the listener; mTLS still gates them. |
 | Same-host users are separate OS users on one machine | A local root user can read everything anyway; nova does not defend against root. |
+
+### 5.4 Cryptographic profile: CNSA 2.0 (decision D17)
+
+The operator asked for post-quantum certificates following the NSA recommendations. Profile, all in `crates/nova-pki`:
+
+| Element | Choice |
+|---------|--------|
+| Certificate and CA signatures | ML-DSA-87 (FIPS 204), CA self-signed; client certs 30 days, CA 10 years, server cert 1 year |
+| TLS | rustls 0.23.49 with the aws-lc-rs provider; TLS 1.3 only; cipher suite `TLS13_AES_256_GCM_SHA384`; key exchange group `MLKEM1024` only (pure, no hybrid, no classical share); signature verification restricted to ML-DSA-87 |
+| Hashes | SHA-384 for certificate and key fingerprints (supersedes the SHA-256 fingerprint of §4.2) |
+| Pairing | The client sends a PKCS#10 CSR (ML-DSA-87); core verifies it and takes only the public key |
+| Pinned stack | rustls `=0.23.49`, rustls-webpki `=0.103.17`, rcgen `=0.14.12`, aws-lc-rs `=1.20.0`, resolved in `Cargo.lock` |
+
+Caveats: the TLS codepoints for ML-KEM and ML-DSA are IETF drafts, so peers outside this stack may not interoperate and versions are pinned deliberately; the non-FIPS aws-lc-rs build is not a validated cryptographic module (CNSA 2.0 algorithms, not CMVP-validated code); revocation stays in core's database (`Store::cert_status`, fail closed). ESP32 cannot meet this profile today, so nova-control on ESP32 is deferred (nova-control OQC7).
 
 ## 6. Wire protocol
 
@@ -402,6 +416,7 @@ Relationships: `nodes 1—N certificates`, `nodes 1—N tasks`, `nodes 1—N nod
 | D14 | Core configures the client once with a core-signed bundle; the client binds to that core only and rejects reconfiguration until `nova-client reset` | User's pairing decision (quoted in §4). |
 | D15 | **Roles.** Pairing approves a program with a role, `node` (nova-client) or `control` (nova-control), carried in the certificate and stored in core. Remote operation through authorized control surfaces is planned; the operator CLI stays server-only (D12). | User: "la misma logica, en nova-core puedo habilitar que nova-client quiero autorizar". See [nova-control.md](nova-control.md). |
 | D16 | **Wire compatibility: tolerant + minor version** (user: "Tolerante + versión menor"). Unknown fields are ignored and `hello` negotiates a minor version; safety limits are validated explicitly. Supersedes strict unknown-field rejection (ff58dfa). | Wire changes without lockstep upgrades; see §6.2.1. |
+| D17 | **Crypto: CNSA 2.0** (user: "Todo PQ desde el inicio"): ML-DSA-87 certificates, pure ML-KEM-1024 key exchange, SHA-384+, AES-256-GCM, via rustls + aws-lc-rs (non-FIPS build). ESP32 deferred (nova-control OQC7). Supersedes ECDSA P-256. | Quantum threat to ECDSA/RSA/ECDH; see §5.4 for the stack and caveats (draft TLS codepoints, pinned versions). |
 
 ### 11.2 Risks
 

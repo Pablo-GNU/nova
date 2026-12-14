@@ -1,0 +1,384 @@
+//! Public-API tests for the CNSA 2.0 PKI: CA, issuance, verification (design phase-1 §4/§5,
+//! nova-control §4.3, odd L15/L16).
+
+use nova_pki::{
+    verify_client_chain, Ca, Error, IssuedCert, PkiKey, Role, VerifyError, CA_VALIDITY_DAYS,
+    CLIENT_CERT_DAYS,
+};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose, SanType, SignatureAlgorithm, PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_87,
+};
+use rustls_pki_types::CertificateDer;
+use x509_parser::prelude::*;
+
+const NOW: i64 = 1_800_000_000; // 2027-01-15
+const DAY: i64 = 86_400;
+const ML_DSA_87_OID: &str = "2.16.840.1.101.3.4.3.19";
+
+fn issue(ca: &Ca, id: &str, role: Role, now: i64) -> (PkiKey, IssuedCert) {
+    let key = PkiKey::generate().unwrap();
+    let csr = key.csr_der().unwrap();
+    let cert = ca.issue_client(&csr, id, role, now).unwrap();
+    (key, cert)
+}
+
+fn chain(cert: &IssuedCert) -> Vec<CertificateDer<'static>> {
+    vec![CertificateDer::from(cert.der.clone())]
+}
+
+#[test]
+fn ca_is_ml_dsa_87_self_signed_ca() {
+    let ca = Ca::generate(NOW).unwrap();
+    let der = ca.cert_der().to_vec();
+    let (_, x) = X509Certificate::from_der(&der).unwrap();
+    assert_eq!(
+        x.signature_algorithm.algorithm.to_id_string(),
+        ML_DSA_87_OID
+    );
+    assert!(x.is_ca());
+    assert_eq!(x.issuer(), x.subject());
+    let v = x.validity();
+    assert_eq!(v.not_after.timestamp() - NOW, CA_VALIDITY_DAYS * DAY);
+    assert!(v.not_before.timestamp() <= NOW);
+}
+
+#[test]
+fn ca_round_trip_and_key_file_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::generate(NOW).unwrap();
+    ca.save(dir.path()).unwrap();
+    let loaded = Ca::load(dir.path()).unwrap();
+    assert_eq!(loaded.cert_der(), ca.cert_der());
+    // The loaded CA signs certificates that verify against the original certificate.
+    let (_, cert) = issue(&loaded, "win-desktop", Role::Node, NOW);
+    let id = verify_client_chain(&chain(&cert), ca.cert_der(), NOW).unwrap();
+    assert_eq!(id.id, "win-desktop");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.path().join("ca.key"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_over_a_wide_key_file_tightens_the_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("ca.key");
+    std::fs::write(&p, b"old").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    Ca::generate(NOW).unwrap().save(dir.path()).unwrap();
+    assert_eq!(
+        std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn loading_a_missing_or_garbage_ca_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(Ca::load(dir.path()), Err(Error::Io(_))));
+    std::fs::write(dir.path().join("ca.crt"), "nope").unwrap();
+    std::fs::write(dir.path().join("ca.key"), "nope").unwrap();
+    assert!(Ca::load(dir.path()).is_err());
+}
+
+#[test]
+fn client_key_pem_round_trip_and_file_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = PkiKey::generate().unwrap();
+    let p = dir.path().join("client.key");
+    key.save(&p).unwrap();
+    let back = PkiKey::load(&p).unwrap();
+    assert_eq!(back.spki_fingerprint(), key.spki_fingerprint());
+    assert_eq!(key.spki_fingerprint().len(), 96); // SHA-384 hex
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn client_cert_fields() {
+    let ca = Ca::generate(NOW).unwrap();
+    let (key, cert) = issue(&ca, "win-desktop/wsl", Role::Node, NOW);
+    let (_, x) = X509Certificate::from_der(&cert.der).unwrap();
+    assert_eq!(
+        x.signature_algorithm.algorithm.to_id_string(),
+        ML_DSA_87_OID
+    );
+    assert_eq!(
+        x.public_key().algorithm.algorithm.to_id_string(),
+        ML_DSA_87_OID
+    );
+    assert!(!x.is_ca());
+    assert_eq!(
+        x.validity().not_after.timestamp() - NOW,
+        CLIENT_CERT_DAYS * DAY
+    );
+    assert_eq!(CLIENT_CERT_DAYS, 30);
+    let eku = x.extended_key_usage().unwrap().unwrap().value;
+    assert!(eku.client_auth && !eku.server_auth);
+    let san = x.subject_alternative_name().unwrap().unwrap().value;
+    let uris: Vec<&str> = san
+        .general_names
+        .iter()
+        .filter_map(|g| match g {
+            GeneralName::URI(u) => Some(*u),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(uris, vec!["urn:nova:id:win-desktop/wsl", "urn:nova:role:node"]);
+    // The certificate carries the key of the CSR, not a key made by the CA.
+    assert_eq!(
+        nova_pki::sha384_hex(x.public_key().raw),
+        key.spki_fingerprint()
+    );
+    // Serial: lowercase hex, 20 random bytes, differs per issuance.
+    assert_eq!(cert.serial.len(), 40);
+    assert!(cert
+        .serial
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase()));
+    assert_eq!(x.raw_serial_as_string().replace(':', ""), cert.serial);
+    let (_, cert2) = issue(&ca, "win-desktop/wsl", Role::Node, NOW);
+    assert_ne!(cert.serial, cert2.serial);
+    assert_eq!(cert.fingerprint, nova_pki::sha384_hex(&cert.der));
+    assert_eq!(
+        (cert.not_before, cert.not_after),
+        (NOW - 300, NOW + 30 * DAY)
+    );
+}
+
+#[test]
+fn control_role_san() {
+    let ca = Ca::generate(NOW).unwrap();
+    let (_, cert) = issue(&ca, "win-desktop-control", Role::Control, NOW);
+    let (_, x) = X509Certificate::from_der(&cert.der).unwrap();
+    let san = x.subject_alternative_name().unwrap().unwrap().value;
+    assert!(san
+        .general_names
+        .iter()
+        .any(|g| matches!(g, GeneralName::URI("urn:nova:role:control"))));
+}
+
+#[test]
+fn issuance_rejects_bad_ids_and_bad_csrs() {
+    let ca = Ca::generate(NOW).unwrap();
+    let key = PkiKey::generate().unwrap();
+    let csr = key.csr_der().unwrap();
+    let long = "a".repeat(129);
+    for bad in [
+        "",
+        "A",
+        "a b",
+        "a//b",
+        "/a",
+        "a/",
+        "a\0b",
+        "urn:x",
+        long.as_str(),
+    ] {
+        assert!(
+            matches!(
+                ca.issue_client(&csr, bad, Role::Node, NOW),
+                Err(Error::InvalidId(_))
+            ),
+            "id {bad:?}"
+        );
+    }
+    // controls are never child paths (nova-control §4.1)
+    assert!(matches!(
+        ca.issue_client(&csr, "a/b", Role::Control, NOW),
+        Err(Error::InvalidId(_))
+    ));
+    // garbage CSR
+    assert!(matches!(
+        ca.issue_client(b"garbage", "x", Role::Node, NOW),
+        Err(Error::InvalidCsr(_))
+    ));
+    // tampered CSR: flip a byte inside the signed part
+    let mut bad = csr.clone();
+    let n = bad.len() / 2;
+    bad[n] ^= 0xff;
+    assert!(matches!(
+        ca.issue_client(&bad, "x", Role::Node, NOW),
+        Err(Error::InvalidCsr(_))
+    ));
+    // CSR made with another algorithm
+    let ec = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let ec_csr = CertificateParams::default().serialize_request(&ec).unwrap();
+    assert!(matches!(
+        ca.issue_client(ec_csr.der(), "x", Role::Node, NOW),
+        Err(Error::InvalidCsr(_))
+    ));
+}
+
+#[test]
+fn verify_accepts_and_extracts_identity() {
+    let ca = Ca::generate(NOW).unwrap();
+    let (_, cert) = issue(&ca, "win-desktop/wsl", Role::Node, NOW);
+    let id = verify_client_chain(&chain(&cert), ca.cert_der(), NOW + DAY).unwrap();
+    assert_eq!(id.id, "win-desktop/wsl");
+    assert_eq!(id.role, Role::Node);
+    assert_eq!(id.serial, cert.serial);
+    assert_eq!(id.fingerprint, cert.fingerprint);
+    let (_, c) = issue(&ca, "ctl", Role::Control, NOW);
+    let id = verify_client_chain(&chain(&c), ca.cert_der(), NOW).unwrap();
+    assert_eq!(id.role, Role::Control);
+}
+
+#[test]
+fn verify_rejects_expired_and_not_yet_valid() {
+    let ca = Ca::generate(NOW).unwrap();
+    let (_, cert) = issue(&ca, "n", Role::Node, NOW);
+    let last = NOW + 30 * DAY;
+    assert!(verify_client_chain(&chain(&cert), ca.cert_der(), last).is_ok());
+    assert_eq!(
+        verify_client_chain(&chain(&cert), ca.cert_der(), last + 1).unwrap_err(),
+        VerifyError::Expired
+    );
+    assert!(verify_client_chain(&chain(&cert), ca.cert_der(), NOW - 300).is_ok());
+    assert_eq!(
+        verify_client_chain(&chain(&cert), ca.cert_der(), NOW - 301).unwrap_err(),
+        VerifyError::NotYetValid
+    );
+}
+
+#[test]
+fn verify_rejects_other_ca_empty_chain_and_garbage() {
+    let ca = Ca::generate(NOW).unwrap();
+    let other = Ca::generate(NOW).unwrap();
+    let (_, cert) = issue(&other, "n", Role::Node, NOW);
+    assert_eq!(
+        verify_client_chain(&chain(&cert), ca.cert_der(), NOW).unwrap_err(),
+        VerifyError::Untrusted
+    );
+    assert_eq!(
+        verify_client_chain(&[], ca.cert_der(), NOW).unwrap_err(),
+        VerifyError::Malformed
+    );
+    let junk = vec![CertificateDer::from(vec![1, 2, 3])];
+    assert_eq!(
+        verify_client_chain(&junk, ca.cert_der(), NOW).unwrap_err(),
+        VerifyError::Malformed
+    );
+}
+
+#[test]
+fn verify_rejects_server_auth_only_cert() {
+    let ca = Ca::generate(NOW).unwrap();
+    let key = PkiKey::generate().unwrap();
+    let srv = ca
+        .issue_server(&["server.example.com".to_string()], &key, NOW)
+        .unwrap();
+    assert!(verify_client_chain(&chain(&srv), ca.cert_der(), NOW).is_err());
+}
+
+/// A CA made outside `Ca`, to craft certificates `Ca::issue_client` would never produce.
+struct Rogue {
+    cert: rcgen::Certificate,
+    params: CertificateParams,
+    signer: KeyPair,
+}
+
+fn rogue_ca(alg: &'static SignatureAlgorithm) -> Rogue {
+    let signer = KeyPair::generate_for(alg).unwrap();
+    let mut params = CertificateParams::default();
+    params.distinguished_name.push(DnType::CommonName, "rogue");
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    let cert = params.self_signed(&signer).unwrap();
+    Rogue {
+        cert,
+        params,
+        signer,
+    }
+}
+
+fn leaf(
+    r: &Rogue,
+    alg: &'static SignatureAlgorithm,
+    uris: &[&str],
+) -> Vec<CertificateDer<'static>> {
+    let key = KeyPair::generate_for(alg).unwrap();
+    let mut p = CertificateParams::default();
+    p.distinguished_name.push(DnType::CommonName, "leaf");
+    p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    p.subject_alt_names = uris
+        .iter()
+        .map(|u| SanType::URI((*u).try_into().unwrap()))
+        .collect();
+    let issuer = rcgen::Issuer::from_params(&r.params, &r.signer);
+    let c = p.signed_by(&key, &issuer).unwrap();
+    vec![c.der().clone()]
+}
+
+#[test]
+fn verify_identity_san_rules() {
+    let r = rogue_ca(&PKCS_ML_DSA_87);
+    let ca = r.cert.der().to_vec();
+    let ok = |u: &[&str]| {
+        verify_client_chain(&leaf(&r, &PKCS_ML_DSA_87, u), &ca, NOW).map(|i| (i.id, i.role))
+    };
+    // positive controls; role absent = node
+    assert_eq!(ok(&["urn:nova:id:a"]).unwrap(), ("a".into(), Role::Node));
+    assert_eq!(
+        ok(&["urn:nova:id:a", "urn:nova:role:control"]).unwrap(),
+        ("a".into(), Role::Control)
+    );
+    for (name, uris) in [
+        ("no id", vec!["urn:nova:role:node"]),
+        ("no san", vec![]),
+        ("empty id", vec!["urn:nova:id:"]),
+        ("dup id", vec!["urn:nova:id:a", "urn:nova:id:b"]),
+        (
+            "dup role",
+            vec!["urn:nova:id:a", "urn:nova:role:node", "urn:nova:role:node"],
+        ),
+        (
+            "conflicting role",
+            vec![
+                "urn:nova:id:a",
+                "urn:nova:role:node",
+                "urn:nova:role:control",
+            ],
+        ),
+        ("unknown role", vec!["urn:nova:id:a", "urn:nova:role:admin"]),
+        ("empty role", vec!["urn:nova:id:a", "urn:nova:role:"]),
+        ("bad id", vec!["urn:nova:id:A b"]),
+        (
+            "control child path",
+            vec!["urn:nova:id:a/b", "urn:nova:role:control"],
+        ),
+    ] {
+        assert!(
+            matches!(ok(&uris), Err(VerifyError::Identity(_))),
+            "{name}: {:?}",
+            ok(&uris)
+        );
+    }
+}
+
+#[test]
+fn verify_rejects_non_ml_dsa_87() {
+    // ECDSA CA + ECDSA leaf
+    let e = rogue_ca(&PKCS_ECDSA_P256_SHA256);
+    let ca = e.cert.der().to_vec();
+    let c = leaf(&e, &PKCS_ECDSA_P256_SHA256, &["urn:nova:id:a"]);
+    assert!(verify_client_chain(&c, &ca, NOW).is_err());
+    // ML-DSA-87 CA, ECDSA leaf
+    let r = rogue_ca(&PKCS_ML_DSA_87);
+    let c = leaf(&r, &PKCS_ECDSA_P256_SHA256, &["urn:nova:id:a"]);
+    assert!(verify_client_chain(&c, r.cert.der(), NOW).is_err());
+}

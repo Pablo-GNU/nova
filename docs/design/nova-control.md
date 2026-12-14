@@ -228,7 +228,7 @@ Control ids match `^[a-z0-9-]+$` (no `/`, never a child path) and are unique acr
 
 ### 4.3 Role in the certificate
 
-The role is a **URI subjectAltName** of the issued client certificate: `urn:nova:role:control` (or `urn:nova:role:node`), next to `urn:nova:id:<node-id>`. Reasons: standard X.509, no private OID registry, easy with `rcgen` and with ESP-IDF's mbedTLS parser. Keys are **ECDSA P-256** everywhere (the rcgen default, supported by mbedTLS on ESP32; Ed25519 would not be). Lifetime and renewal are unchanged (30 days, renewed over the mTLS channel); revocation is unchanged (`certificates.revoked_at`, checked on every connect). A certificate without a role SAN is treated as role `node` (phase-1 certificates stay valid).
+The role is a **URI subjectAltName** of the issued client certificate: `urn:nova:role:control` (or `urn:nova:role:node`), next to `urn:nova:id:<node-id>`. Reasons: standard X.509, no private OID registry, easy with `rcgen`. Keys and signatures are **ML-DSA-87** everywhere (CNSA 2.0, phase-1 §5.4, decision D17; this supersedes the earlier ECDSA P-256 choice made for ESP32 compatibility, see OQC7). Lifetime and renewal are unchanged (30 days, renewed over the mTLS channel); revocation is unchanged (`certificates.revoked_at`, checked on every connect). A certificate without a role SAN is treated as role `node` (phase-1 certificates stay valid).
 
 ### 4.4 CLI additions (server only, D12)
 
@@ -742,7 +742,7 @@ No ESP32 is available for testing now. Consequences: the protocol and core are t
 | Area | Constraint and design response |
 |------|--------------------------------|
 | Memory | One TLS session costs ≈ 40-60 KB heap with mbedTLS (reduce `IN_CONTENT_LEN` buffers); wake-word arena ≈ 30-60 KB; pre-roll 0.5 s PCM16 16 kHz = 16 KB; jitter buffer 200 ms at 24 kHz = ≈ 10 KB; JSON buffer 4-8 KB. Frames of avatar live in flash (mmap), a full 240×240 RGB565 framebuffer is 115 KB so use PSRAM or partial blits. Hence capabilities `max_envelope_bytes` / `max_frame_bytes`, and core chunks text replies to fit. |
-| TLS | mTLS with ECDSA P-256 client cert and the pinned core CA. ESP-IDF mbedTLS support for TLS 1.3 client is newer/less proven than 1.2; phase-1 says TLS 1.3 only. Proposal: a **dedicated control listener** on its own port allowing TLS 1.3 and TLS 1.2 with ECDHE-ECDSA + AES-GCM only, node listener stays 1.3-only (OQC7). Handshake takes ≈ 1-2 s at connect, irrelevant afterwards. |
+| TLS | **Deferred (OQC7).** The core profile is CNSA 2.0 (ML-DSA-87 client cert, pure ML-KEM-1024, TLS 1.3, AES-256-GCM-SHA384, phase-1 §5.4). An ESP32 cannot meet it today: the experimental ESP-IDF PQ support (`esp-pqc`) covers only ML-KEM-768 and ML-DSA-65, and mbedTLS TLS 1.3 client support is newer/less proven than 1.2. Options when hardware exists: wait for ML-KEM-1024/ML-DSA-87 on ESP-IDF, or a separate, explicitly lower-assurance control listener (decision by the user at that time). The earlier TLS 1.2 ECDHE-ECDSA proposal is withdrawn. |
 | Time | Certificate validity needs a clock: SNTP at boot before dialing (core host can serve NTP; `hello_ack.server_time_ms` is informational). Without time the control stays `offline`. |
 | Codecs | **PCM16 16 kHz mono is the mandatory baseline** (32 KB/s, fine on Wi-Fi). Opus encode on S3 at 16 kHz/20 ms/low complexity is feasible (≈ 20-30 % of a core) but optional (`codecs`). Core accepts and produces both and transcodes. Downlink TTS: PCM16 16 kHz or Opus 24 kHz. |
 | JSON | Bounded parser within the size caps (Rust: `serde-json-core` or `serde_json`); unknown fields skipped. Sharing `nova-proto` (envelope and frame codec) with the firmware is desirable; whether it builds for the ESP target is to verify at step E. |
@@ -839,7 +839,7 @@ Added through versioned migrations; the `nodes`/`certificates`/`pending_nodes` c
 |------|-------------------------------|
 | **T1** nova-proto (committed ff58dfa; follow-up commit) | Remove unknown-field rejection (`ENVELOPE_KEYS` check and payload `deny_unknown_fields`); unknown `type` decodes to an opaque `Message::Unknown`; `ErrorCode` and other enums gain an `Unknown` fallback; add `PROTOCOL_MINOR = 0`, `Hello.protocol_minor`, `Hello.app`, `Hello.capabilities` (tolerant optional), `HelloAck.accepted_minor/features/limits`, optional `Envelope.crit`; `Role` enum; binary frame codec (`kind`, `flags`, `stream_id`, `seq`, size caps); new error codes additively; replace strict-rejection tests with tolerance tests and a positive-control test per safety limit; the ENVELOPE_KEYS drift item of L5 becomes moot. |
 | **T2** storage (reopened) | Add `role` to `nodes`, `pending_nodes` (`app`, `role`) and `certificates`; role in the persisted format (risk item 1); `exec_target` style lookups must filter by role. Other tables of §14 arrive later via migrations. |
-| **T3** PKI | ECDSA P-256 keys; issue certs with SAN URIs `urn:nova:id:<id>` and `urn:nova:role:<role>`; verification extracts role and id; role in serial table; absent role = `node`. |
+| **T3** PKI | CNSA 2.0 (L15/L16): ML-DSA-87 keys and CA, SHA-384+, ML-KEM-1024 mTLS config (phase-1 §5.4, D17); the earlier ECDSA P-256 is superseded. Issue certs with SAN URIs `urn:nova:id:<id>` and `urn:nova:role:<role>`; verification extracts role and id; role in serial table; absent role = `node`. |
 | **T4** transport | Gateway extracts role from the verified peer cert and enforces the per-kind ACL (§5.5); WebSocket binary messages pass to a frame handler; minor negotiation in the `hello` handler; envelope/frame/depth size limits; structure the dial/reconnect/hello logic as the reusable `nova-link` library; leave room for a second listener policy (OQC7). |
 | **T5** pairing | `app` TXT record; `nova node approve --role`; refuse role/app mismatch; role in the bundle/cert; pairing client logic and Bound-state store live in `nova-link` and are parametrized by app name (state dir, firewall rule name). |
 | **T6** node operations | Router resolves exec/fs targets only for role `node`; absent limits mean node default, `0` invalid, local ceilings enforced and tested explicitly (tolerant-policy requirement). |
@@ -855,7 +855,7 @@ Added through versioned migrations; the `nodes`/`certificates`/`pending_nodes` c
 |----|----------|-----------|
 | ND1-ND11 | See §3.1 | User-agreed architecture. |
 | ND12 | Controls share the `nodes` table with a `role` column; roles are disjoint and enforced at the gateway, the registry resolver and the certificate (§4.2) | One pairing/cert/revoke path; no parallel identity system. |
-| ND13 | Role is a URI SAN in an ECDSA P-256 client certificate | Standard, ESP32-compatible. |
+| ND13 | Role is a URI SAN in an ML-DSA-87 client certificate (was ECDSA P-256; superseded by phase-1 D17) | Standard X.509; ESP32 compatibility is deferred (OQC7). |
 | ND14 | All stream ids are allocated by core; binary frames have a 10-byte header | Simple, hardware-friendly, no base64. |
 | ND15 | PCM16 16 kHz is the mandatory codec baseline; Opus optional | ESP32 simplicity, LAN bandwidth is ample. |
 | ND16 | Deterministic router in core before the LLM for confirmation, cancel, presence, leave, aside | Safety and predictability of the few control phrases. |
@@ -894,7 +894,7 @@ Added through versioned migrations; the `nodes`/`certificates`/`pending_nodes` c
 |----|----------|--------------|
 | OQC1 | ESP32 Wi-Fi provisioning method (serial / BLE / captive portal); the language is decided (ND23) | Decide when hardware exists |
 | OQC3 | Phase 3: how to create a gentle-shell session: `gentle-shell-server stdio` protocol vs phone HTTP API `api/open` (OQ1), and how Pi RPC exposes permission prompts for relaying confirmations | Inspect both before phase 3; blocks `session_open` |
-| OQC7 | Separate control listener allowing TLS 1.2 (ECDHE-ECDSA/AES-GCM) for ESP32, or require TLS 1.3 on every port | Separate listener, decide at ESP step |
+| OQC7 | ESP32 cannot do the CNSA 2.0 profile today (esp-pqc: ML-KEM-768/ML-DSA-65 only, experimental). Wait for ML-KEM-1024/ML-DSA-87 on ESP-IDF, or a separate lower-assurance control listener (user decision, never a silent downgrade of the node listener) | Deferred until hardware exists |
 | OQC9 | ESP32 OTA firmware updates (via core blob stream or external) | Later |
 
 Resolved in this document: wire policy (ND11), brain location (ND6), confirmation of destructive actions (ND8), presence rule (ND7, §6.5); from the L11 answers: OQC1 language (ND23), OQC2 (ND24), OQC4 (ND25), OQC5 (ND26), OQC6 (ND27), OQC8 (ND28), OQC10 (ND29), OQC11 (ND30), OQC12 (ND31). Still open: OQC1 (provisioning only), OQC3, OQC7, OQC9.
