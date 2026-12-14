@@ -22,6 +22,10 @@ fn misspelled_limits_respect_policy_and_critical_fields() {
         wire["payload"][key] = json!(value);
         let envelope = decode_line(&wire.to_string()).unwrap();
         assert_eq!(envelope.unsupported_crit().is_empty(), value != 0);
+        assert_eq!(
+            envelope.refusal(),
+            (value == 0).then_some(ErrorCode::Unsupported)
+        );
         let Message::ExecRequest(request) = envelope.message else {
             panic!()
         };

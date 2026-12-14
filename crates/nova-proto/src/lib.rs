@@ -54,8 +54,11 @@ pub enum ProtoError {
 
 /// The wire envelope. `type` and `payload` come from [`Message`].
 ///
-/// Unknown fields are ignored by [`decode_frame`]/[`decode_line`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Unknown fields are ignored by [`decode_frame`]/[`decode_line`]. Those two
+/// are the only way to decode: `Envelope` and [`Message`] deliberately do not
+/// implement `Deserialize`, so serde cannot bypass the duplicate-key check
+/// (a repeated key at the envelope or payload top level is `Malformed`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Envelope {
     /// Protocol version.
     pub v: u64,
@@ -64,11 +67,11 @@ pub struct Envelope {
     /// Target node path (core→client) or origin node (client→core).
     pub node: String,
     /// Id of the request this message answers or streams for.
-    #[serde(rename = "ref", default)]
+    #[serde(rename = "ref")]
     pub r#ref: Option<String>,
     /// Payload fields the receiver must understand, else it answers
     /// `error: unsupported` and does nothing (see [`Envelope::unsupported_crit`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub crit: Option<Vec<String>>,
     /// `type` + `payload`.
     #[serde(flatten)]
@@ -111,18 +114,23 @@ impl Envelope {
     /// The single fail-closed gate: `Some(ErrorCode::Unsupported)` when this
     /// receiver must answer `error: unsupported` and do nothing else.
     ///
-    /// Refused: a non-empty [`Envelope::unsupported_crit`]; a
+    /// Refused: a non-empty [`Envelope::unsupported_crit`] (except on an
+    /// `error` message, which is never refused); a
     /// [`Message::Unknown`]; and any behavior-changing nested `Unknown` value
     /// ([`ExecCommand::Unknown`], [`WriteMode::Unknown`],
     /// [`StreamKind::Unknown`], or [`FsEntryKind::Unknown`] in an entry).
-    /// [`ErrorCode::Unknown`] is not refused: an `error` message only reports
-    /// a failure and dropping it would hide that failure.
+    /// An `error` message is never refused, whatever its `crit` or
+    /// [`ErrorCode::Unknown`]: it only reports a failure and dropping it would
+    /// hide that failure.
     ///
     /// **Dispatchers (core T4, client T6) must call this before acting on any
     /// received envelope**, including before [`ExecRequest::resolve_limits`].
     /// Tolerant decoding alone never makes a message safe to execute.
     pub fn refusal(&self) -> Option<ErrorCode> {
-        if !self.unsupported_crit().is_empty() {
+        // An `error` only reports a failure; refusing it (even with unknown
+        // `crit`) would hide that failure and invite `error` ping-pong.
+        let is_error = matches!(self.message, Message::Error(_));
+        if !is_error && !self.unsupported_crit().is_empty() {
             return Some(ErrorCode::Unsupported);
         }
         let unknown = match &self.message {
@@ -141,6 +149,22 @@ impl Envelope {
     }
 }
 
+/// Private wire shape; the only `Deserialize` route to an [`Envelope`].
+#[derive(Deserialize)]
+struct RawEnvelope {
+    v: u64,
+    id: String,
+    node: String,
+    #[serde(rename = "ref", default)]
+    r#ref: Option<String>,
+    #[serde(default)]
+    crit: Option<Vec<String>>,
+    #[serde(rename = "type")]
+    type_name: String,
+    #[serde(default)]
+    payload: Value,
+}
+
 /// Encode as a single-line JSON object (no newline). Use as a WebSocket text frame.
 pub fn encode_frame(env: &Envelope) -> Result<String, ProtoError> {
     // serde_json compact output escapes control characters, so no raw newlines.
@@ -152,7 +176,11 @@ fn custom(msg: impl std::fmt::Display) -> ProtoError {
 }
 
 /// Decode one JSON object, checking the version before the rest of the shape.
+///
+/// A key repeated at the envelope top level or the payload top level is
+/// [`ProtoError::Malformed`] (it would otherwise silently take the last value).
 pub fn decode_frame(s: &str) -> Result<Envelope, ProtoError> {
+    reject_duplicate_keys(s)?;
     let value: Value = serde_json::from_str(s)?;
     let obj = value
         .as_object()
@@ -163,23 +191,27 @@ pub fn decode_frame(s: &str) -> Result<Envelope, ProtoError> {
             return Err(ProtoError::UnsupportedVersion(v));
         }
     }
-    if has_duplicate_limit_keys(s)? {
-        return Err(custom(
-            "duplicate `timeout_secs` or `max_output_bytes` in exec.request",
-        ));
-    }
-    Ok(serde_json::from_value(value)?)
+    let raw: RawEnvelope = serde_json::from_value(value)?;
+    Ok(Envelope {
+        v: raw.v,
+        id: raw.id,
+        node: raw.node,
+        r#ref: raw.r#ref,
+        crit: raw.crit,
+        message: Message::from_parts(raw.type_name, raw.payload)?,
+    })
 }
 
-/// `serde_json::Value` keeps the last of a repeated key, so a safety limit
-/// repeated in an `exec.request` payload would silently resolve to the last
-/// value. Scan the raw text for that and reject it.
-fn has_duplicate_limit_keys(s: &str) -> Result<bool, ProtoError> {
+/// `serde_json::Value` keeps the last of a repeated key, so scan the raw text
+/// and reject a key repeated at the envelope top level or in the payload's top
+/// level (nested objects are not checked).
+fn reject_duplicate_keys(s: &str) -> Result<(), ProtoError> {
     use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use std::collections::HashSet;
     use std::fmt;
 
-    /// Whether a payload object repeats a limit key; any other shape is fine.
-    struct Payload(bool);
+    /// Fails on a repeated key when the value is an object; any other shape is fine.
+    struct Payload;
     impl<'de> Deserialize<'de> for Payload {
         fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
             struct V;
@@ -188,53 +220,55 @@ fn has_duplicate_limit_keys(s: &str) -> Result<bool, ProtoError> {
                 fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                     f.write_str("any JSON value")
                 }
-                fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Payload, A::Error> {
-                    let (mut timeout, mut output, mut dup) = (false, false, false);
-                    while let Some(k) = m.next_key::<String>()? {
-                        let seen = match k.as_str() {
-                            "timeout_secs" => Some(&mut timeout),
-                            "max_output_bytes" => Some(&mut output),
-                            _ => None,
-                        };
-                        if let Some(seen) = seen {
-                            dup |= std::mem::replace(seen, true);
-                        }
-                        m.next_value::<IgnoredAny>()?;
-                    }
-                    Ok(Payload(dup))
+                fn visit_map<A: MapAccess<'de>>(self, m: A) -> Result<Payload, A::Error> {
+                    no_duplicates(m, "payload")?;
+                    Ok(Payload)
                 }
                 fn visit_seq<A: SeqAccess<'de>>(self, mut q: A) -> Result<Payload, A::Error> {
                     while q.next_element::<IgnoredAny>()?.is_some() {}
-                    Ok(Payload(false))
+                    Ok(Payload)
                 }
                 fn visit_bool<E: de::Error>(self, _: bool) -> Result<Payload, E> {
-                    Ok(Payload(false))
+                    Ok(Payload)
                 }
                 fn visit_i64<E: de::Error>(self, _: i64) -> Result<Payload, E> {
-                    Ok(Payload(false))
+                    Ok(Payload)
                 }
                 fn visit_u64<E: de::Error>(self, _: u64) -> Result<Payload, E> {
-                    Ok(Payload(false))
+                    Ok(Payload)
                 }
                 fn visit_f64<E: de::Error>(self, _: f64) -> Result<Payload, E> {
-                    Ok(Payload(false))
+                    Ok(Payload)
                 }
                 fn visit_str<E: de::Error>(self, _: &str) -> Result<Payload, E> {
-                    Ok(Payload(false))
+                    Ok(Payload)
                 }
                 fn visit_unit<E: de::Error>(self) -> Result<Payload, E> {
-                    Ok(Payload(false))
+                    Ok(Payload)
                 }
             }
             de.deserialize_any(V)
         }
     }
 
-    /// Top-level scan: the `type` and whether `payload` repeats a limit key.
-    struct Top {
-        exec_request: bool,
-        dup: bool,
+    /// Walk an object; error on the first repeated key. `payload` values get the
+    /// same check one level down.
+    fn no_duplicates<'de, A: MapAccess<'de>>(mut m: A, what: &str) -> Result<(), A::Error> {
+        let mut seen = HashSet::new();
+        while let Some(k) = m.next_key::<String>()? {
+            if what == "envelope" && k == "payload" {
+                m.next_value::<Payload>()?;
+            } else {
+                m.next_value::<IgnoredAny>()?;
+            }
+            if !seen.insert(k.clone()) {
+                return Err(de::Error::custom(format!("duplicate key `{k}` in {what}")));
+            }
+        }
+        Ok(())
     }
+
+    struct Top;
     impl<'de> Deserialize<'de> for Top {
         fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
             struct V;
@@ -243,29 +277,17 @@ fn has_duplicate_limit_keys(s: &str) -> Result<bool, ProtoError> {
                 fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                     f.write_str("an envelope object")
                 }
-                fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Top, A::Error> {
-                    let (mut exec_request, mut dup) = (false, false);
-                    while let Some(k) = m.next_key::<String>()? {
-                        match k.as_str() {
-                            "type" => {
-                                exec_request = m.next_value::<Option<String>>()?.as_deref()
-                                    == Some("exec.request")
-                            }
-                            "payload" => dup |= m.next_value::<Payload>()?.0,
-                            _ => {
-                                m.next_value::<IgnoredAny>()?;
-                            }
-                        }
-                    }
-                    Ok(Top { exec_request, dup })
+                fn visit_map<A: MapAccess<'de>>(self, m: A) -> Result<Top, A::Error> {
+                    no_duplicates(m, "envelope")?;
+                    Ok(Top)
                 }
             }
             de.deserialize_map(V)
         }
     }
 
-    let top: Top = serde_json::from_str(s)?;
-    Ok(top.exec_request && top.dup)
+    serde_json::from_str::<Top>(s)?;
+    Ok(())
 }
 
 /// Encode as one newline-terminated line (Unix socket, stdio).

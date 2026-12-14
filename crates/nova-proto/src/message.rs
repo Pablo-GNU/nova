@@ -62,20 +62,17 @@ macro_rules! messages {
             }
         }
 
-        impl<'de> Deserialize<'de> for Message {
-            fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-                #[derive(Deserialize)]
-                struct Raw {
-                    #[serde(rename = "type")]
-                    type_name: String,
-                    #[serde(default)]
-                    payload: Value,
-                }
-                let Raw { type_name, payload } = Raw::deserialize(de)?;
+        impl Message {
+            /// Build a message from its wire `type` and raw payload. Crate-private:
+            /// `Message` has no public `Deserialize`, so the only way to decode
+            /// is [`decode_frame`](crate::decode_frame)/[`decode_line`](crate::decode_line),
+            /// which reject duplicate keys first.
+            pub(crate) fn from_parts(
+                type_name: String,
+                payload: Value,
+            ) -> Result<Self, serde_json::Error> {
                 match type_name.as_str() {
-                    $($name => serde_json::from_value::<$ty>(payload)
-                        .map(Message::$variant)
-                        .map_err(serde::de::Error::custom),)*
+                    $($name => serde_json::from_value::<$ty>(payload).map(Message::$variant),)*
                     _ => Ok(Message::Unknown(UnknownMessage { type_name, payload })),
                 }
             }

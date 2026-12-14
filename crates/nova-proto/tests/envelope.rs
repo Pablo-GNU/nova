@@ -486,19 +486,28 @@ fn phase1_hello_without_new_fields_is_valid_and_serializes_compactly() {
 
 #[test]
 fn nonzero_minors_are_serialized() {
-    for m in all_messages() {
-        match &m {
-            Message::Hello(h) if h.protocol_minor != 0 => {
-                let v = serde_json::to_value(h).unwrap();
-                assert_eq!(v["protocol_minor"], h.protocol_minor);
-            }
-            Message::HelloAck(a) if a.accepted_minor != 0 => {
-                let v = serde_json::to_value(a).unwrap();
-                assert_eq!(v["accepted_minor"], a.accepted_minor);
-            }
-            _ => {}
-        }
-    }
+    let hello = Message::Hello(Hello {
+        node_id: "n".into(),
+        client_version: "0.1.0".into(),
+        protocol_version: 1,
+        os: "linux".into(),
+        child_nodes: vec![],
+        protocol_minor: 3,
+        app: None,
+        capabilities: None,
+    });
+    let ack = Message::HelloAck(HelloAck {
+        accepted_version: 1,
+        heartbeat_interval_secs: 15,
+        server_time_ms: 1,
+        accepted_minor: 2,
+        features: vec![],
+        limits: None,
+    });
+    let v: Value = serde_json::from_str(&encode_frame(&env(hello)).unwrap()).unwrap();
+    assert_eq!(v["payload"]["protocol_minor"], 3);
+    let v: Value = serde_json::from_str(&encode_frame(&env(ack)).unwrap()).unwrap();
+    assert_eq!(v["payload"]["accepted_minor"], 2);
 }
 
 #[test]
@@ -686,6 +695,17 @@ fn unknown_error_code_is_not_refused() {
 }
 
 #[test]
+fn error_with_unknown_crit_is_not_refused() {
+    let s = r#"{"v":1,"id":"A","node":"n","type":"error","crit":["nope"],"payload":{"code":"denied","message":"m","ref":null}}"#;
+    let e = dec(s);
+    assert_eq!(e.unsupported_crit(), ["nope"]);
+    assert_eq!(e.refusal(), None);
+    // other kinds with the same crit are still refused
+    let s = r#"{"v":1,"id":"A","node":"n","type":"heartbeat","crit":["nope"],"payload":{"timestamp_ms":1}}"#;
+    assert_eq!(dec(s).refusal(), Some(ErrorCode::Unsupported));
+}
+
+#[test]
 fn duplicate_safety_limit_keys_are_malformed() {
     for key in ["timeout_secs", "max_output_bytes"] {
         let s = format!(
@@ -708,9 +728,44 @@ fn duplicate_safety_limit_keys_are_malformed() {
             "{key}"
         );
     }
-    // single occurrences still decode, and nested/other-kind duplicates are not this rule
+    // single occurrences still decode, and nested duplicates are not this rule
     let s = r#"{"v":1,"id":"A","node":"n","type":"exec.request","payload":{"command":{"kind":"shell","line":"x"},"env":{"timeout_secs":"a"},"stdin":false,"timeout_secs":5,"max_output_bytes":9}}"#;
     assert!(decode_frame(s).is_ok());
-    let s = r#"{"v":1,"id":"A","node":"n","type":"future.kind","payload":{"timeout_secs":1,"timeout_secs":2}}"#;
+    let s = r#"{"v":1,"id":"A","node":"n","type":"future.kind","payload":{"x":{"a":1,"a":2}}}"#;
     assert!(decode_frame(s).is_ok());
+}
+
+#[test]
+fn any_duplicate_top_level_or_payload_key_is_malformed() {
+    let cases = [
+        // envelope top level
+        r#"{"v":1,"v":1,"id":"A","node":"n","type":"heartbeat","payload":{"timestamp_ms":1}}"#,
+        r#"{"v":1,"id":"A","id":"B","node":"n","type":"heartbeat","payload":{"timestamp_ms":1}}"#,
+        r#"{"v":1,"id":"A","node":"n","node":"m","type":"heartbeat","payload":{"timestamp_ms":1}}"#,
+        r#"{"v":1,"id":"A","node":"n","ref":null,"ref":"x","type":"heartbeat","payload":{"timestamp_ms":1}}"#,
+        r#"{"v":1,"id":"A","node":"n","type":"heartbeat","type":"exec.cancel","payload":{"timestamp_ms":1}}"#,
+        r#"{"v":1,"id":"A","node":"n","type":"heartbeat","payload":{"timestamp_ms":1},"payload":{}}"#,
+        r#"{"v":1,"id":"A","node":"n","type":"heartbeat","crit":[],"crit":["timestamp_ms"],"payload":{"timestamp_ms":1}}"#,
+        r#"{"v":1,"id":"A","node":"n","extra":1,"extra":2,"type":"heartbeat","payload":{"timestamp_ms":1}}"#,
+        // a duplicate `v` must not hide behind a version error
+        r#"{"v":2,"v":1,"id":"A","node":"n","type":"heartbeat","payload":{"timestamp_ms":1}}"#,
+        // payload top level, any kind
+        r#"{"v":1,"id":"A","node":"n","type":"heartbeat","payload":{"timestamp_ms":1,"timestamp_ms":2}}"#,
+        r#"{"v":1,"id":"A","node":"n","type":"fs.read","payload":{"path":"/a","path":"/b","offset":0,"length":1}}"#,
+        r#"{"v":1,"id":"A","node":"n","type":"future.kind","payload":{"x":1,"x":2}}"#,
+        r#"{"v":1,"id":"A","node":"n","type":"error","payload":{"code":"denied","message":"a","message":"b","ref":null}}"#,
+    ];
+    for s in cases {
+        assert!(
+            matches!(decode_frame(s), Err(ProtoError::Malformed(_))),
+            "{s}"
+        );
+        assert!(
+            matches!(decode_line(s), Err(ProtoError::Malformed(_))),
+            "{s}"
+        );
+    }
+    // nested duplicates and a non-object payload are not this rule
+    let ok = r#"{"v":1,"id":"A","node":"n","type":"future.kind","payload":[{"a":1,"a":2}]}"#;
+    assert!(decode_frame(ok).is_ok());
 }
