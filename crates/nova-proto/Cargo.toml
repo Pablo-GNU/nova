@@ -1,0 +1,12 @@
+[package]
+name = "nova-proto"
+description = "nova wire protocol: envelope and phase-1 message kinds"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

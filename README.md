@@ -5,3 +5,5 @@ nova is `nova-server`: a Rust control plane for my own machines. One **core** (h
 **Status: design phase.** No code yet.
 
 - Phase 1 design: [docs/design/phase-1.md](docs/design/phase-1.md)
+
+Build: `cargo build` / `cargo test`.
