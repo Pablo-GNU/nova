@@ -5,7 +5,13 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "nova-client"
+path = "src/main.rs"
+
 [dependencies]
+clap = { version = "=4.5.60", features = ["derive"] }
+nova-pair = { path = "../nova-pair" }
 nova-proto = { path = "../nova-proto" }
 base64 = "0.22"
 aws-lc-rs = "=1.20.0"

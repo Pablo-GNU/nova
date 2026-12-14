@@ -1,8 +1,18 @@
 # nova-client (partial)
 
+## Local CLI
+
+`nova-client [--state-dir <path>] status` shows the durable pairing state and local SHA-384 key fingerprint; when bound it also shows the node id, role, pinned core fingerprint and core addresses. Connection status is unavailable until `run` is implemented. Inspection does not acquire the state lock or create an identity. Announcing is transient and cannot be observed by the current durable inspection API.
+
+`nova-client fingerprint` prints only the local fingerprint. On an empty state directory, `status` prints the uninitialized message, while `fingerprint` prints it to stderr and exits 1.
+
+`nova-client reset [--yes]` asks for confirmation before forgetting a bound core and rotating the local identity, then prints the new fingerprint. `--yes` skips confirmation. If not bound, it prints `not bound; nothing to reset`. Reset is local; it does not revoke the old certificate at core. The client cannot announce until `run` is implemented.
+
+The default state directory is `$XDG_STATE_HOME/nova-client` when XDG_STATE_HOME is absolute, otherwise `$HOME/.local/state/nova-client`; `--state-dir` overrides it. Use `--help` or `--version` for usage and version. `run [--stdio]` is not yet implemented.
+
 Exec stdin uses a bounded per-command queue; when full, `exec.stdin` returns `busy`. Acceptance into the queue does not mean the bytes have been written. Chunks are written in order, and an accepted `eof` closes stdin after its chunk. A pipe write failure asynchronously returns an `error` for the failed item and each remaining accepted item, with both envelope and payload `ref` set to that item's `exec.stdin` id; a broken pipe uses `internal` (the existing I/O error mapping). When the command finishes, including cancellation or timeout, an in-flight or queued item not yet written instead receives `not_found` with message `command finished`, correlated to its stdin id. Errors require the outbound receiver to keep draining.
 
-Node-side library for decoded nova-proto envelopes. Construct `Handler::new(node, sender)` with a bounded Tokio mpsc sender and drain its receiver concurrently into the session. `Handler::handle` accepts an envelope delivered by `nova-link::Session::next` (or decoded only with `decode_frame`/`decode_line`), runs `refusal()` first, and sends correlated responses over the channel. The `with_idle_timeout` and `with_limits` constructors likewise take a sender. No CLI or connection lifecycle is implemented yet.
+Node-side library for decoded nova-proto envelopes. Construct `Handler::new(node, sender)` with a bounded Tokio mpsc sender and drain its receiver concurrently into the session. `Handler::handle` accepts an envelope delivered by `nova-link::Session::next` (or decoded only with `decode_frame`/`decode_line`), runs `refusal()` first, and sends correlated responses over the channel. The `with_idle_timeout` and `with_limits` constructors likewise take a sender. The connection lifecycle is not implemented yet.
 
 `Handler::inventory_report()` gathers an unsolicited envelope on a blocking worker. T7 must send it after hello on each connection and again when inventory changes; there is no inventory request message or change watcher yet. On Linux, OS release and RAM come from `/etc/os-release` and `/proc/meminfo`, hostname from `/proc/sys/kernel/hostname`, root disk capacity from `statvfs`, and IPs from `hostname -I` (best effort). Architecture and available cores come from Rust, user from the environment, and a fixed set of tools is probed with bounded `--version` commands. Missing data is reported as `unknown`, zero, or an empty list. Non-Linux collection is best effort and unverified; RAM and non-Unix disk size are currently zero.
 
