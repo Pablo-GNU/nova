@@ -2,6 +2,7 @@
 //! Node-side filesystem handling for decoded nova envelopes.
 mod exec;
 mod fs;
+mod inventory;
 mod signal;
 
 use exec::Running;
@@ -82,6 +83,14 @@ impl Handler {
                 break;
             }
         }
+    }
+
+    /// Gather a fresh unsolicited inventory report without blocking the runtime.
+    pub async fn inventory_report(&self) -> Result<Envelope, tokio::task::JoinError> {
+        let report = tokio::task::spawn_blocking(inventory::gather).await?;
+        let mut envelope = self.reply("", Message::InventoryReport(report));
+        envelope.r#ref = None;
+        Ok(envelope)
     }
 
     fn reply(&self, reference: &str, message: Message) -> Envelope {
