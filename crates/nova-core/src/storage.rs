@@ -1,0 +1,856 @@
+//! SQLite storage for nova-core (design §7) and the hash-chained audit log (§5).
+//!
+//! All timestamps are UTC Unix seconds (`i64`) supplied by the caller, which keeps
+//! this module deterministic and free of clock access.
+
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+/// Schema version produced by the last migration in [`MIGRATIONS`].
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
+pub const GENESIS_PREV_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Ordered migrations; index `i` upgrades `user_version` `i` to `i + 1`.
+const MIGRATIONS: &[&str] = &[MIGRATION_1];
+
+const MIGRATION_1: &str = "
+CREATE TABLE nodes (
+    id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    parent_id TEXT REFERENCES nodes(id),
+    os TEXT NOT NULL,
+    user TEXT NOT NULL,
+    host TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('online','offline','revoked')),
+    bound_at INTEGER NOT NULL,
+    last_seen INTEGER,
+    client_version TEXT,
+    inventory_json TEXT
+);
+CREATE TABLE pending_nodes (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    address TEXT NOT NULL,
+    pairing_endpoint TEXT NOT NULL,
+    os TEXT NOT NULL,
+    user TEXT NOT NULL,
+    fingerprint TEXT NOT NULL UNIQUE,
+    source TEXT NOT NULL CHECK (source IN ('mdns','manual','local','relayed')),
+    first_seen INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE certificates (
+    serial TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL,
+    bundle_sent_at INTEGER,
+    not_before INTEGER NOT NULL,
+    not_after INTEGER NOT NULL,
+    revoked_at INTEGER,
+    revoke_reason TEXT
+);
+CREATE TABLE audit_log (
+    seq INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target_node TEXT,
+    params_json TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    prev_hash TEXT NOT NULL,
+    hash TEXT NOT NULL
+);
+CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+CREATE TABLE tasks (
+    id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    request_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued','running','done','failed','expired','cancelled')),
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    exit_code INTEGER,
+    ttl INTEGER
+);
+CREATE INDEX tasks_node_state ON tasks(node_id, state);
+CREATE TABLE settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+";
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{entity} not found: {key}")]
+    NotFound { entity: &'static str, key: String },
+    /// Unique, primary-key, foreign-key or CHECK violation.
+    #[error("constraint violated: {0}")]
+    Constraint(String),
+    #[error("invalid state: {0}")]
+    InvalidState(String),
+    #[error("database schema version {found} is newer than supported {supported}")]
+    UnsupportedSchema { found: u32, supported: u32 },
+    #[error("corrupt stored value: {0}")]
+    Corrupt(String),
+    #[error("sqlite: {0}")]
+    Sqlite(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        match &e {
+            rusqlite::Error::SqliteFailure(f, msg)
+                if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Error::Constraint(msg.clone().unwrap_or_else(|| f.to_string()))
+            }
+            _ => Error::Sqlite(e),
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+macro_rules! text_enum {
+    ($(#[$m:meta])* $name:ident { $($var:ident => $s:literal),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $name { $($var),+ }
+        impl $name {
+            pub fn as_str(self) -> &'static str { match self { $(Self::$var => $s),+ } }
+            fn parse(s: &str) -> Result<Self> {
+                match s { $($s => Ok(Self::$var),)+ _ => Err(Error::Corrupt(format!(concat!(stringify!($name), ": {}"), s))) }
+            }
+        }
+    };
+}
+
+text_enum!(NodeStatus { Online => "online", Offline => "offline", Revoked => "revoked" });
+text_enum!(PendingSource { Mdns => "mdns", Manual => "manual", Local => "local", Relayed => "relayed" });
+text_enum!(TaskState {
+    Queued => "queued", Running => "running", Done => "done",
+    Failed => "failed", Expired => "expired", Cancelled => "cancelled",
+});
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+    pub id: String,
+    pub display_name: String,
+    pub parent_id: Option<String>,
+    pub os: String,
+    pub user: String,
+    pub host: String,
+    pub fingerprint: String,
+    pub status: NodeStatus,
+    pub bound_at: i64,
+    pub last_seen: Option<i64>,
+    pub client_version: Option<String>,
+    pub inventory_json: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingNode {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub pairing_endpoint: String,
+    pub os: String,
+    pub user: String,
+    pub fingerprint: String,
+    pub source: PendingSource,
+    pub first_seen: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Certificate {
+    pub serial: String,
+    pub node_id: String,
+    pub fingerprint: String,
+    pub bundle_sent_at: Option<i64>,
+    pub not_before: i64,
+    pub not_after: i64,
+    pub revoked_at: Option<i64>,
+    pub revoke_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    /// ULID string chosen by the caller.
+    pub id: String,
+    pub node_id: String,
+    pub kind: String,
+    pub request_json: String,
+    pub state: TaskState,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub exit_code: Option<i32>,
+    /// Queue time-to-live in seconds (column `ttl`); `None` = never expires.
+    pub ttl_secs: Option<i64>,
+}
+
+/// Audit entry as supplied by the caller; `seq`, `prev_hash` and `hash` are assigned on append.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAuditEntry {
+    pub ts: i64,
+    pub actor: String,
+    pub action: String,
+    pub target_node: Option<String>,
+    pub params_json: String,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub seq: i64,
+    pub ts: i64,
+    pub actor: String,
+    pub action: String,
+    pub target_node: Option<String>,
+    pub params_json: String,
+    pub outcome: String,
+    pub prev_hash: String,
+    pub hash: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokenReason {
+    /// The row expected at this seq is absent (deleted, or seq rewritten).
+    MissingSeq,
+    /// The stored hash differs from the recomputed one (row modified or moved).
+    HashMismatch,
+    /// The row's `prev_hash` is not the previous row's hash.
+    PrevHashMismatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChainStatus {
+    Valid {
+        entries: u64,
+    },
+    /// `seq` is the first sequence number where the chain is broken.
+    Broken {
+        seq: i64,
+        reason: BrokenReason,
+    },
+}
+
+/// SHA-256 (lowercase hex) over the canonical encoding of an audit entry:
+/// `"nova-audit-v1\0"`, then `seq` and `ts` as big-endian `i64`, then `actor`,
+/// `action`, `target_node` (tag byte 0 = none, 1 = some followed by the string),
+/// `params_json`, `outcome` and `prev_hash`, each string as a big-endian `u64`
+/// byte length followed by its UTF-8 bytes.
+pub fn audit_hash(seq: i64, e: &NewAuditEntry, prev_hash: &str) -> String {
+    fn put(h: &mut Sha256, s: &str) {
+        h.update((s.len() as u64).to_be_bytes());
+        h.update(s.as_bytes());
+    }
+    let mut h = Sha256::new();
+    h.update(b"nova-audit-v1\0");
+    h.update(seq.to_be_bytes());
+    h.update(e.ts.to_be_bytes());
+    put(&mut h, &e.actor);
+    put(&mut h, &e.action);
+    match &e.target_node {
+        None => h.update([0u8]),
+        Some(t) => {
+            h.update([1u8]);
+            put(&mut h, t);
+        }
+    }
+    put(&mut h, &e.params_json);
+    put(&mut h, &e.outcome);
+    put(&mut h, prev_hash);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn not_found(entity: &'static str, key: &str) -> Error {
+    Error::NotFound {
+        entity,
+        key: key.to_string(),
+    }
+}
+
+fn expect_one(changed: usize, entity: &'static str, key: &str) -> Result<()> {
+    if changed == 0 {
+        Err(not_found(entity, key))
+    } else {
+        Ok(())
+    }
+}
+
+/// Handle to the core database.
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Opens (creating if needed) the database file and applies pending migrations.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let s = Store { conn };
+        s.migrate()?;
+        Ok(s)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let found = self.schema_version()?;
+        if found > SCHEMA_VERSION {
+            return Err(Error::UnsupportedSchema {
+                found,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(found as usize) {
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", (i + 1) as u32)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Current `PRAGMA user_version`.
+    pub fn schema_version(&self) -> Result<u32> {
+        Ok(self
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))?)
+    }
+
+    // ---------- nodes ----------
+
+    pub fn insert_node(&self, n: &Node) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO nodes (id, display_name, parent_id, os, user, host, fingerprint, status,
+                bound_at, last_seen, client_version, inventory_json)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                n.id,
+                n.display_name,
+                n.parent_id,
+                n.os,
+                n.user,
+                n.host,
+                n.fingerprint,
+                n.status.as_str(),
+                n.bound_at,
+                n.last_seen,
+                n.client_version,
+                n.inventory_json
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_node(&self, id: &str) -> Result<Node> {
+        self.conn
+            .query_row("SELECT * FROM nodes WHERE id = ?1", [id], node_row)
+            .optional()?
+            .ok_or_else(|| not_found("node", id))
+    }
+
+    /// All nodes ordered by id.
+    pub fn list_nodes(&self) -> Result<Vec<Node>> {
+        collect(&self.conn, "SELECT * FROM nodes ORDER BY id", [], node_row)
+    }
+
+    pub fn set_node_status(&self, id: &str, status: NodeStatus) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE nodes SET status = ?2 WHERE id = ?1",
+            params![id, status.as_str()],
+        )?;
+        expect_one(n, "node", id)
+    }
+
+    /// Records `last_seen`.
+    pub fn touch_node(&self, id: &str, ts: i64) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE nodes SET last_seen = ?2 WHERE id = ?1",
+            params![id, ts],
+        )?;
+        expect_one(n, "node", id)
+    }
+
+    pub fn set_node_inventory(&self, id: &str, inventory_json: &str) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE nodes SET inventory_json = ?2 WHERE id = ?1",
+            params![id, inventory_json],
+        )?;
+        expect_one(n, "node", id)
+    }
+
+    /// Deletes the node with its certificates and tasks. Fails with
+    /// [`Error::Constraint`] while child nodes reference it. Audit rows are untouched.
+    pub fn delete_node(&self, id: &str) -> Result<()> {
+        let n = self.conn.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
+        expect_one(n, "node", id)
+    }
+
+    // ---------- pending nodes ----------
+
+    pub fn insert_pending(&self, p: &PendingNode) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO pending_nodes (id, name, address, pairing_endpoint, os, user, fingerprint,
+                source, first_seen, expires_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                p.id,
+                p.name,
+                p.address,
+                p.pairing_endpoint,
+                p.os,
+                p.user,
+                p.fingerprint,
+                p.source.as_str(),
+                p.first_seen,
+                p.expires_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_pending(&self, id: &str) -> Result<PendingNode> {
+        self.conn
+            .query_row(
+                "SELECT * FROM pending_nodes WHERE id = ?1",
+                [id],
+                pending_row,
+            )
+            .optional()?
+            .ok_or_else(|| not_found("pending node", id))
+    }
+
+    /// Pending entries not yet expired at `now` (`expires_at > now`), oldest first.
+    pub fn list_pending(&self, now: i64) -> Result<Vec<PendingNode>> {
+        collect(
+            &self.conn,
+            "SELECT * FROM pending_nodes WHERE expires_at > ?1 ORDER BY first_seen, id",
+            [now],
+            pending_row,
+        )
+    }
+
+    pub fn delete_pending(&self, id: &str) -> Result<()> {
+        let n = self
+            .conn
+            .execute("DELETE FROM pending_nodes WHERE id = ?1", [id])?;
+        expect_one(n, "pending node", id)
+    }
+
+    /// Deletes entries with `expires_at <= now`; returns how many.
+    pub fn purge_expired_pending(&self, now: i64) -> Result<usize> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM pending_nodes WHERE expires_at <= ?1", [now])?)
+    }
+
+    // ---------- certificates ----------
+
+    pub fn insert_certificate(&self, c: &Certificate) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO certificates (serial, node_id, fingerprint, bundle_sent_at, not_before,
+                not_after, revoked_at, revoke_reason) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                c.serial,
+                c.node_id,
+                c.fingerprint,
+                c.bundle_sent_at,
+                c.not_before,
+                c.not_after,
+                c.revoked_at,
+                c.revoke_reason
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_certificate(&self, serial: &str) -> Result<Certificate> {
+        self.conn
+            .query_row(
+                "SELECT * FROM certificates WHERE serial = ?1",
+                [serial],
+                cert_row,
+            )
+            .optional()?
+            .ok_or_else(|| not_found("certificate", serial))
+    }
+
+    pub fn list_certificates(&self, node_id: &str) -> Result<Vec<Certificate>> {
+        collect(
+            &self.conn,
+            "SELECT * FROM certificates WHERE node_id = ?1 ORDER BY not_before, serial",
+            [node_id],
+            cert_row,
+        )
+    }
+
+    /// Marks a certificate revoked. Errors: [`Error::NotFound`] for an unknown serial,
+    /// [`Error::InvalidState`] if it is already revoked (the first revocation is kept).
+    pub fn revoke_certificate(&self, serial: &str, at: i64, reason: &str) -> Result<()> {
+        let c = self.get_certificate(serial)?;
+        if c.revoked_at.is_some() {
+            return Err(Error::InvalidState(format!(
+                "certificate {serial} already revoked"
+            )));
+        }
+        self.conn.execute(
+            "UPDATE certificates SET revoked_at = ?2, revoke_reason = ?3 WHERE serial = ?1",
+            params![serial, at, reason],
+        )?;
+        Ok(())
+    }
+
+    /// True if the serial is recorded as revoked. Unknown serials return `false`;
+    /// callers decide what an unknown serial means.
+    pub fn is_serial_revoked(&self, serial: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT revoked_at IS NOT NULL FROM certificates WHERE serial = ?1",
+                [serial],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    // ---------- tasks ----------
+
+    pub fn insert_task(&self, t: &Task) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO tasks (id, node_id, kind, request_json, state, created_at, started_at,
+                finished_at, exit_code, ttl) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                t.id,
+                t.node_id,
+                t.kind,
+                t.request_json,
+                t.state.as_str(),
+                t.created_at,
+                t.started_at,
+                t.finished_at,
+                t.exit_code,
+                t.ttl_secs
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_task(&self, id: &str) -> Result<Task> {
+        self.conn
+            .query_row("SELECT * FROM tasks WHERE id = ?1", [id], task_row)
+            .optional()?
+            .ok_or_else(|| not_found("task", id))
+    }
+
+    /// `queued -> running`.
+    pub fn start_task(&self, id: &str, at: i64) -> Result<()> {
+        self.transition(
+            id,
+            &[TaskState::Queued],
+            TaskState::Running,
+            "started_at",
+            at,
+            None,
+        )
+    }
+
+    /// `running -> done | failed`, recording the exit code.
+    pub fn finish_task(
+        &self,
+        id: &str,
+        outcome: TaskState,
+        at: i64,
+        exit_code: Option<i32>,
+    ) -> Result<()> {
+        if !matches!(outcome, TaskState::Done | TaskState::Failed) {
+            self.get_task(id)?;
+            return Err(Error::InvalidState(format!(
+                "cannot finish a task as {}",
+                outcome.as_str()
+            )));
+        }
+        self.transition(
+            id,
+            &[TaskState::Running],
+            outcome,
+            "finished_at",
+            at,
+            exit_code,
+        )
+    }
+
+    /// `queued | running -> cancelled`.
+    pub fn cancel_task(&self, id: &str, at: i64) -> Result<()> {
+        self.transition(
+            id,
+            &[TaskState::Queued, TaskState::Running],
+            TaskState::Cancelled,
+            "finished_at",
+            at,
+            None,
+        )
+    }
+
+    fn transition(
+        &self,
+        id: &str,
+        from: &[TaskState],
+        to: TaskState,
+        time_col: &str,
+        at: i64,
+        exit_code: Option<i32>,
+    ) -> Result<()> {
+        let cur = self.get_task(id)?.state;
+        if !from.contains(&cur) {
+            return Err(Error::InvalidState(format!(
+                "task {id}: {} -> {} not allowed",
+                cur.as_str(),
+                to.as_str()
+            )));
+        }
+        let sql = format!("UPDATE tasks SET state = ?2, {time_col} = ?3, exit_code = COALESCE(?4, exit_code) WHERE id = ?1");
+        self.conn
+            .execute(&sql, params![id, to.as_str(), at, exit_code])?;
+        Ok(())
+    }
+
+    /// Queued tasks of a node that have not outlived their TTL at `now`
+    /// (`created_at + ttl > now`), oldest first.
+    pub fn list_queued(&self, node_id: &str, now: i64) -> Result<Vec<Task>> {
+        collect(
+            &self.conn,
+            "SELECT * FROM tasks WHERE node_id = ?1 AND state = 'queued'
+               AND (ttl IS NULL OR created_at + ttl > ?2) ORDER BY created_at, rowid",
+            params![node_id, now],
+            task_row,
+        )
+    }
+
+    /// Marks queued tasks with `created_at + ttl <= now` as `expired`; returns how many.
+    pub fn expire_queued(&self, now: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE tasks SET state = 'expired', finished_at = ?1
+             WHERE state = 'queued' AND ttl IS NOT NULL AND created_at + ttl <= ?1",
+            [now],
+        )?)
+    }
+
+    // ---------- settings ----------
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    // ---------- audit ----------
+
+    /// Appends one entry, chaining it to the previous one. This is the only write
+    /// path for `audit_log`; there is no update or delete function (and SQL
+    /// triggers reject both).
+    pub fn append_audit(&self, e: &NewAuditEntry) -> Result<AuditEntry> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let last: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (seq, prev_hash) = match last {
+            Some((s, h)) => (s + 1, h),
+            None => (1, GENESIS_PREV_HASH.to_string()),
+        };
+        let hash = audit_hash(seq, e, &prev_hash);
+        tx.execute(
+            "INSERT INTO audit_log (seq, ts, actor, action, target_node, params_json, outcome, prev_hash, hash)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![seq, e.ts, e.actor, e.action, e.target_node, e.params_json, e.outcome, prev_hash, hash],
+        )?;
+        tx.commit()?;
+        Ok(AuditEntry {
+            seq,
+            ts: e.ts,
+            actor: e.actor.clone(),
+            action: e.action.clone(),
+            target_node: e.target_node.clone(),
+            params_json: e.params_json.clone(),
+            outcome: e.outcome.clone(),
+            prev_hash,
+            hash,
+        })
+    }
+
+    /// All audit entries in seq order.
+    pub fn list_audit(&self) -> Result<Vec<AuditEntry>> {
+        collect(
+            &self.conn,
+            "SELECT * FROM audit_log ORDER BY seq",
+            [],
+            audit_row,
+        )
+    }
+
+    /// Recomputes the whole chain. Reports the first bad seq: a gap (reported at the
+    /// missing seq), a hash that does not match the row content (modified or moved
+    /// row), or a `prev_hash` that does not match the preceding row.
+    /// Truncating the tail is not detectable from inside the database.
+    pub fn verify_chain(&self) -> Result<ChainStatus> {
+        let mut expected_seq = 1i64;
+        let mut prev = GENESIS_PREV_HASH.to_string();
+        for e in self.list_audit()? {
+            let broken = |reason| {
+                Ok(ChainStatus::Broken {
+                    seq: expected_seq,
+                    reason,
+                })
+            };
+            if e.seq != expected_seq {
+                return broken(BrokenReason::MissingSeq);
+            }
+            let new = NewAuditEntry {
+                ts: e.ts,
+                actor: e.actor,
+                action: e.action,
+                target_node: e.target_node,
+                params_json: e.params_json,
+                outcome: e.outcome,
+            };
+            if audit_hash(e.seq, &new, &e.prev_hash) != e.hash {
+                return broken(BrokenReason::HashMismatch);
+            }
+            if e.prev_hash != prev {
+                return broken(BrokenReason::PrevHashMismatch);
+            }
+            prev = e.hash;
+            expected_seq += 1;
+        }
+        Ok(ChainStatus::Valid {
+            entries: (expected_seq - 1) as u64,
+        })
+    }
+}
+
+fn collect<T, P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    p: P,
+    f: fn(&Row) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(p, f)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<T>>>()?)
+}
+
+fn enum_col<T>(r: &Row, col: &str, parse: fn(&str) -> Result<T>) -> rusqlite::Result<T> {
+    let idx = r.as_ref().column_index(col)?;
+    let raw: String = r.get(idx)?;
+    parse(&raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+fn node_row(r: &Row) -> rusqlite::Result<Node> {
+    Ok(Node {
+        id: r.get("id")?,
+        display_name: r.get("display_name")?,
+        parent_id: r.get("parent_id")?,
+        os: r.get("os")?,
+        user: r.get("user")?,
+        host: r.get("host")?,
+        fingerprint: r.get("fingerprint")?,
+        status: enum_col(r, "status", NodeStatus::parse)?,
+        bound_at: r.get("bound_at")?,
+        last_seen: r.get("last_seen")?,
+        client_version: r.get("client_version")?,
+        inventory_json: r.get("inventory_json")?,
+    })
+}
+
+fn pending_row(r: &Row) -> rusqlite::Result<PendingNode> {
+    Ok(PendingNode {
+        id: r.get("id")?,
+        name: r.get("name")?,
+        address: r.get("address")?,
+        pairing_endpoint: r.get("pairing_endpoint")?,
+        os: r.get("os")?,
+        user: r.get("user")?,
+        fingerprint: r.get("fingerprint")?,
+        source: enum_col(r, "source", PendingSource::parse)?,
+        first_seen: r.get("first_seen")?,
+        expires_at: r.get("expires_at")?,
+    })
+}
+
+fn cert_row(r: &Row) -> rusqlite::Result<Certificate> {
+    Ok(Certificate {
+        serial: r.get("serial")?,
+        node_id: r.get("node_id")?,
+        fingerprint: r.get("fingerprint")?,
+        bundle_sent_at: r.get("bundle_sent_at")?,
+        not_before: r.get("not_before")?,
+        not_after: r.get("not_after")?,
+        revoked_at: r.get("revoked_at")?,
+        revoke_reason: r.get("revoke_reason")?,
+    })
+}
+
+fn task_row(r: &Row) -> rusqlite::Result<Task> {
+    Ok(Task {
+        id: r.get("id")?,
+        node_id: r.get("node_id")?,
+        kind: r.get("kind")?,
+        request_json: r.get("request_json")?,
+        state: enum_col(r, "state", TaskState::parse)?,
+        created_at: r.get("created_at")?,
+        started_at: r.get("started_at")?,
+        finished_at: r.get("finished_at")?,
+        exit_code: r.get("exit_code")?,
+        ttl_secs: r.get("ttl")?,
+    })
+}
+
+fn audit_row(r: &Row) -> rusqlite::Result<AuditEntry> {
+    Ok(AuditEntry {
+        seq: r.get("seq")?,
+        ts: r.get("ts")?,
+        actor: r.get("actor")?,
+        action: r.get("action")?,
+        target_node: r.get("target_node")?,
+        params_json: r.get("params_json")?,
+        outcome: r.get("outcome")?,
+        prev_hash: r.get("prev_hash")?,
+        hash: r.get("hash")?,
+    })
+}

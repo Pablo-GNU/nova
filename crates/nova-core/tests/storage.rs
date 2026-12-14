@@ -1,0 +1,669 @@
+//! Public-API tests for nova-core storage (design §7, §5).
+
+use nova_core::storage::*;
+use rusqlite::Connection;
+
+fn mem() -> Store {
+    Store::open_in_memory().unwrap()
+}
+
+fn node(id: &str) -> Node {
+    Node {
+        id: id.into(),
+        display_name: format!("name-{id}"),
+        parent_id: None,
+        os: "linux".into(),
+        user: "pablo".into(),
+        host: "h".into(),
+        fingerprint: format!("fp-{id}"),
+        status: NodeStatus::Offline,
+        bound_at: 100,
+        last_seen: None,
+        client_version: Some("0.1.0".into()),
+        inventory_json: None,
+    }
+}
+
+fn pending(id: &str, fp: &str, expires_at: i64) -> PendingNode {
+    PendingNode {
+        id: id.into(),
+        name: "n".into(),
+        address: "10.0.0.2".into(),
+        pairing_endpoint: "10.0.0.2:7000".into(),
+        os: "windows".into(),
+        user: "u".into(),
+        fingerprint: fp.into(),
+        source: PendingSource::Mdns,
+        first_seen: 10,
+        expires_at,
+    }
+}
+
+fn cert(serial: &str, node_id: &str) -> Certificate {
+    Certificate {
+        serial: serial.into(),
+        node_id: node_id.into(),
+        fingerprint: "cf".into(),
+        bundle_sent_at: Some(5),
+        not_before: 0,
+        not_after: 2_592_000,
+        revoked_at: None,
+        revoke_reason: None,
+    }
+}
+
+fn task(id: &str, node_id: &str, state: TaskState, ttl: Option<i64>) -> Task {
+    Task {
+        id: id.into(),
+        node_id: node_id.into(),
+        kind: "exec.run".into(),
+        request_json: "{}".into(),
+        state,
+        created_at: 1000,
+        started_at: None,
+        finished_at: None,
+        exit_code: None,
+        ttl_secs: ttl,
+    }
+}
+
+fn new_entry(i: i64) -> NewAuditEntry {
+    NewAuditEntry {
+        ts: 1000 + i,
+        actor: "operator".into(),
+        action: format!("action-{i}"),
+        target_node: if i % 2 == 0 {
+            Some("win-desktop".into())
+        } else {
+            None
+        },
+        params_json: format!("{{\"i\":{i}}}"),
+        outcome: "ok".into(),
+    }
+}
+
+fn file_db() -> (tempfile::TempDir, std::path::PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("nova.db");
+    (d, p)
+}
+
+// ---------- migrations ----------
+
+#[test]
+fn fresh_db_is_migrated_to_current_version() {
+    let s = mem();
+    assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
+    assert_eq!(SCHEMA_VERSION, 1);
+}
+
+#[test]
+fn reopen_is_idempotent_and_keeps_data() {
+    let (_d, p) = file_db();
+    {
+        let s = Store::open(&p).unwrap();
+        s.insert_node(&node("win-desktop")).unwrap();
+        s.set_setting("k", "v").unwrap();
+    }
+    let s = Store::open(&p).unwrap();
+    assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
+    assert_eq!(s.get_node("win-desktop").unwrap().display_name, "name-win-desktop");
+    assert_eq!(s.get_setting("k").unwrap().as_deref(), Some("v"));
+}
+
+#[test]
+fn newer_schema_is_refused() {
+    let (_d, p) = file_db();
+    drop(Store::open(&p).unwrap());
+    Connection::open(&p)
+        .unwrap()
+        .pragma_update(None, "user_version", 99)
+        .unwrap();
+    match Store::open(&p) {
+        Err(Error::UnsupportedSchema {
+            found: 99,
+            supported,
+        }) => assert_eq!(supported, SCHEMA_VERSION),
+        other => panic!("unexpected: {:?}", other.map(|_| ())),
+    }
+}
+
+// ---------- nodes ----------
+
+#[test]
+fn node_roundtrip_list_and_updates() {
+    let s = mem();
+    s.insert_node(&node("win-desktop")).unwrap();
+    let mut child = node("win-desktop/wsl");
+    child.parent_id = Some("win-desktop".into());
+    s.insert_node(&child).unwrap();
+    assert_eq!(s.get_node("win-desktop/wsl").unwrap(), child);
+    let ids: Vec<_> = s.list_nodes().unwrap().into_iter().map(|n| n.id).collect();
+    assert_eq!(ids, ["win-desktop", "win-desktop/wsl"]);
+
+    s.set_node_status("win-desktop", NodeStatus::Online).unwrap();
+    s.touch_node("win-desktop", 555).unwrap();
+    s.set_node_inventory("win-desktop", "{\"cpu\":4}").unwrap();
+    let n = s.get_node("win-desktop").unwrap();
+    assert_eq!(n.status, NodeStatus::Online);
+    assert_eq!(n.last_seen, Some(555));
+    assert_eq!(n.inventory_json.as_deref(), Some("{\"cpu\":4}"));
+}
+
+#[test]
+fn node_errors() {
+    let s = mem();
+    s.insert_node(&node("a")).unwrap();
+    assert!(matches!(
+        s.insert_node(&node("a")),
+        Err(Error::Constraint(_))
+    ));
+    let mut orphan = node("b");
+    orphan.parent_id = Some("missing".into());
+    assert!(matches!(s.insert_node(&orphan), Err(Error::Constraint(_))));
+    assert!(matches!(s.get_node("zz"), Err(Error::NotFound { .. })));
+    assert!(matches!(
+        s.set_node_status("zz", NodeStatus::Online),
+        Err(Error::NotFound { .. })
+    ));
+    assert!(matches!(s.touch_node("zz", 1), Err(Error::NotFound { .. })));
+    assert!(matches!(
+        s.set_node_inventory("zz", "{}"),
+        Err(Error::NotFound { .. })
+    ));
+    assert!(matches!(s.delete_node("zz"), Err(Error::NotFound { .. })));
+}
+
+#[test]
+fn delete_node_removes_certs_and_tasks_but_keeps_audit_and_refuses_with_children() {
+    let s = mem();
+    s.insert_node(&node("p")).unwrap();
+    let mut c = node("p/wsl");
+    c.parent_id = Some("p".into());
+    s.insert_node(&c).unwrap();
+    s.insert_certificate(&cert("01", "p")).unwrap();
+    s.insert_task(&task("t1", "p", TaskState::Done, None))
+        .unwrap();
+    s.append_audit(&new_entry(1)).unwrap();
+
+    assert!(matches!(s.delete_node("p"), Err(Error::Constraint(_))));
+    s.delete_node("p/wsl").unwrap();
+    s.delete_node("p").unwrap();
+    assert!(matches!(s.get_node("p"), Err(Error::NotFound { .. })));
+    assert!(s.list_certificates("p").unwrap().is_empty());
+    assert!(matches!(s.get_task("t1"), Err(Error::NotFound { .. })));
+    assert_eq!(s.list_audit().unwrap().len(), 1);
+}
+
+// ---------- pending nodes ----------
+
+#[test]
+fn pending_lifecycle() {
+    let s = mem();
+    s.insert_pending(&pending("p1", "fpA", 200)).unwrap();
+    s.insert_pending(&pending("p2", "fpB", 50)).unwrap();
+    assert_eq!(s.get_pending("p1").unwrap().fingerprint, "fpA");
+    // listing hides expired entries
+    let ids: Vec<_> = s
+        .list_pending(100)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(ids, ["p1"]);
+    assert_eq!(s.purge_expired_pending(100).unwrap(), 1);
+    assert!(matches!(s.get_pending("p2"), Err(Error::NotFound { .. })));
+    s.delete_pending("p1").unwrap();
+    assert!(matches!(
+        s.delete_pending("p1"),
+        Err(Error::NotFound { .. })
+    ));
+}
+
+#[test]
+fn pending_errors() {
+    let s = mem();
+    s.insert_pending(&pending("p1", "fpA", 200)).unwrap();
+    assert!(matches!(
+        s.insert_pending(&pending("p1", "other", 200)),
+        Err(Error::Constraint(_))
+    ));
+    assert!(matches!(
+        s.insert_pending(&pending("p9", "fpA", 200)),
+        Err(Error::Constraint(_))
+    ));
+    assert!(matches!(s.get_pending("nope"), Err(Error::NotFound { .. })));
+    assert_eq!(s.list_pending(0).unwrap().len(), 1);
+}
+
+#[test]
+fn pending_source_variants_roundtrip() {
+    let s = mem();
+    for (i, src) in [
+        PendingSource::Mdns,
+        PendingSource::Manual,
+        PendingSource::Local,
+        PendingSource::Relayed,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut p = pending(&format!("p{i}"), &format!("f{i}"), 99);
+        p.source = src;
+        s.insert_pending(&p).unwrap();
+        assert_eq!(s.get_pending(&format!("p{i}")).unwrap().source, src);
+    }
+}
+
+// ---------- certificates ----------
+
+#[test]
+fn certificate_insert_get_list_revoke() {
+    let s = mem();
+    s.insert_node(&node("p")).unwrap();
+    s.insert_certificate(&cert("01", "p")).unwrap();
+    s.insert_certificate(&cert("02", "p")).unwrap();
+    assert_eq!(s.get_certificate("01").unwrap(), cert("01", "p"));
+    assert_eq!(s.list_certificates("p").unwrap().len(), 2);
+    assert!(!s.is_serial_revoked("01").unwrap());
+    s.revoke_certificate("01", 777, "stolen").unwrap();
+    assert!(s.is_serial_revoked("01").unwrap());
+    assert!(!s.is_serial_revoked("02").unwrap());
+    let c = s.get_certificate("01").unwrap();
+    assert_eq!(c.revoked_at, Some(777));
+    assert_eq!(c.revoke_reason.as_deref(), Some("stolen"));
+}
+
+#[test]
+fn certificate_errors() {
+    let s = mem();
+    s.insert_node(&node("p")).unwrap();
+    s.insert_certificate(&cert("01", "p")).unwrap();
+    assert!(matches!(
+        s.insert_certificate(&cert("01", "p")),
+        Err(Error::Constraint(_))
+    ));
+    assert!(matches!(
+        s.insert_certificate(&cert("09", "ghost")),
+        Err(Error::Constraint(_))
+    ));
+    assert!(matches!(
+        s.get_certificate("zz"),
+        Err(Error::NotFound { .. })
+    ));
+    assert!(matches!(
+        s.revoke_certificate("zz", 1, "x"),
+        Err(Error::NotFound { .. })
+    ));
+    s.revoke_certificate("01", 5, "a").unwrap();
+    assert!(matches!(
+        s.revoke_certificate("01", 6, "b"),
+        Err(Error::InvalidState(_))
+    ));
+    // first revocation untouched
+    assert_eq!(s.get_certificate("01").unwrap().revoked_at, Some(5));
+    // unknown serial is "not revoked" (caller decides what unknown means)
+    assert!(!s.is_serial_revoked("unknown").unwrap());
+}
+
+// ---------- tasks ----------
+
+#[test]
+fn task_lifecycle_done_and_failed() {
+    let s = mem();
+    s.insert_node(&node("p")).unwrap();
+    s.insert_task(&task("t1", "p", TaskState::Queued, Some(600)))
+        .unwrap();
+    assert_eq!(s.get_task("t1").unwrap().state, TaskState::Queued);
+    s.start_task("t1", 1010).unwrap();
+    let t = s.get_task("t1").unwrap();
+    assert_eq!((t.state, t.started_at), (TaskState::Running, Some(1010)));
+    s.finish_task("t1", TaskState::Done, 1020, Some(0)).unwrap();
+    let t = s.get_task("t1").unwrap();
+    assert_eq!(
+        (t.state, t.finished_at, t.exit_code),
+        (TaskState::Done, Some(1020), Some(0))
+    );
+
+    s.insert_task(&task("t2", "p", TaskState::Running, None))
+        .unwrap();
+    s.finish_task("t2", TaskState::Failed, 1030, Some(2))
+        .unwrap();
+    assert_eq!(s.get_task("t2").unwrap().state, TaskState::Failed);
+}
+
+#[test]
+fn task_cancel_and_errors() {
+    let s = mem();
+    s.insert_node(&node("p")).unwrap();
+    s.insert_task(&task("t1", "p", TaskState::Queued, Some(60)))
+        .unwrap();
+    s.cancel_task("t1", 1005).unwrap();
+    let t = s.get_task("t1").unwrap();
+    assert_eq!((t.state, t.finished_at), (TaskState::Cancelled, Some(1005)));
+    // terminal states cannot move
+    assert!(matches!(s.start_task("t1", 1), Err(Error::InvalidState(_))));
+    assert!(matches!(
+        s.cancel_task("t1", 1),
+        Err(Error::InvalidState(_))
+    ));
+    assert!(matches!(
+        s.finish_task("t1", TaskState::Done, 1, None),
+        Err(Error::InvalidState(_))
+    ));
+    // finish needs running, and only done/failed
+    s.insert_task(&task("t2", "p", TaskState::Queued, None))
+        .unwrap();
+    assert!(matches!(
+        s.finish_task("t2", TaskState::Done, 1, None),
+        Err(Error::InvalidState(_))
+    ));
+    s.start_task("t2", 1).unwrap();
+    assert!(matches!(
+        s.finish_task("t2", TaskState::Queued, 1, None),
+        Err(Error::InvalidState(_))
+    ));
+    assert_eq!(s.get_task("t2").unwrap().state, TaskState::Running);
+    // missing / duplicate / orphan
+    assert!(matches!(s.start_task("zz", 1), Err(Error::NotFound { .. })));
+    assert!(matches!(
+        s.cancel_task("zz", 1),
+        Err(Error::NotFound { .. })
+    ));
+    assert!(matches!(
+        s.finish_task("zz", TaskState::Done, 1, None),
+        Err(Error::NotFound { .. })
+    ));
+    assert!(matches!(s.get_task("zz"), Err(Error::NotFound { .. })));
+    assert!(matches!(
+        s.insert_task(&task("t1", "p", TaskState::Queued, None)),
+        Err(Error::Constraint(_))
+    ));
+    assert!(matches!(
+        s.insert_task(&task("t9", "ghost", TaskState::Queued, None)),
+        Err(Error::Constraint(_))
+    ));
+}
+
+#[test]
+fn queued_ttl_expiry() {
+    let s = mem();
+    s.insert_node(&node("p")).unwrap();
+    s.insert_task(&task("short", "p", TaskState::Queued, Some(60)))
+        .unwrap(); // dies at 1060
+    s.insert_task(&task("long", "p", TaskState::Queued, Some(600)))
+        .unwrap();
+    s.insert_task(&task("nottl", "p", TaskState::Queued, None))
+        .unwrap();
+    s.insert_task(&task("run", "p", TaskState::Running, Some(1)))
+        .unwrap();
+
+    // before expiry boundary
+    let ids: Vec<_> = s
+        .list_queued("p", 1059)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(ids, ["short", "long", "nottl"]);
+    assert_eq!(s.expire_queued(1059).unwrap(), 0);
+    // at the boundary the task is expired (created_at + ttl <= now)
+    assert_eq!(s.expire_queued(1060).unwrap(), 1);
+    assert_eq!(s.get_task("short").unwrap().state, TaskState::Expired);
+    assert_eq!(s.get_task("short").unwrap().finished_at, Some(1060));
+    let ids: Vec<_> = s
+        .list_queued("p", 1060)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(ids, ["long", "nottl"]);
+    // running task with a ttl is never expired
+    assert_eq!(s.get_task("run").unwrap().state, TaskState::Running);
+}
+
+#[test]
+fn list_queued_hides_due_tasks_even_before_sweep() {
+    let s = mem();
+    s.insert_node(&node("p")).unwrap();
+    s.insert_task(&task("short", "p", TaskState::Queued, Some(10)))
+        .unwrap();
+    assert!(s.list_queued("p", 5000).unwrap().is_empty());
+    assert!(s.list_queued("other", 0).unwrap().is_empty());
+}
+
+// ---------- settings ----------
+
+#[test]
+fn settings_get_set_overwrite() {
+    let s = mem();
+    assert_eq!(s.get_setting("cert_lifetime_days").unwrap(), None);
+    s.set_setting("cert_lifetime_days", "30").unwrap();
+    s.set_setting("cert_lifetime_days", "7").unwrap();
+    assert_eq!(
+        s.get_setting("cert_lifetime_days").unwrap().as_deref(),
+        Some("7")
+    );
+}
+
+// ---------- audit chain ----------
+
+fn filled(n: i64) -> (tempfile::TempDir, std::path::PathBuf, Store) {
+    let (d, p) = file_db();
+    let s = Store::open(&p).unwrap();
+    for i in 1..=n {
+        s.append_audit(&new_entry(i)).unwrap();
+    }
+    (d, p, s)
+}
+
+fn raw(p: &std::path::Path) -> Connection {
+    Connection::open(p).unwrap()
+}
+
+#[test]
+fn audit_genesis_convention_is_pinned() {
+    assert_eq!(GENESIS_PREV_HASH, "0".repeat(64));
+    let s = mem();
+    let e = s.append_audit(&new_entry(1)).unwrap();
+    assert_eq!(e.seq, 1);
+    assert_eq!(e.prev_hash, GENESIS_PREV_HASH);
+    assert_eq!(e.hash.len(), 64);
+    assert!(e
+        .hash
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    let e2 = s.append_audit(&new_entry(2)).unwrap();
+    assert_eq!((e2.seq, e2.prev_hash.as_str()), (2, e.hash.as_str()));
+    assert_eq!(s.list_audit().unwrap(), vec![e, e2]);
+}
+
+#[test]
+fn audit_hash_is_deterministic_and_covers_every_field() {
+    let base = new_entry(2);
+    let h = |e: &NewAuditEntry| audit_hash(1, e, GENESIS_PREV_HASH);
+    assert_eq!(h(&base), h(&base.clone()));
+    let mut v = base.clone();
+    v.ts += 1;
+    assert_ne!(h(&v), h(&base));
+    let mut v = base.clone();
+    v.actor = "core".into();
+    assert_ne!(h(&v), h(&base));
+    let mut v = base.clone();
+    v.action.push('x');
+    assert_ne!(h(&v), h(&base));
+    let mut v = base.clone();
+    v.target_node = None;
+    assert_ne!(h(&v), h(&base));
+    let mut v = base.clone();
+    v.target_node = Some(String::new());
+    assert_ne!(
+        h(&v),
+        h(&NewAuditEntry {
+            target_node: None,
+            ..base.clone()
+        })
+    );
+    let mut v = base.clone();
+    v.params_json.push(' ');
+    assert_ne!(h(&v), h(&base));
+    let mut v = base.clone();
+    v.outcome = "denied".into();
+    assert_ne!(h(&v), h(&base));
+    assert_ne!(audit_hash(2, &base, GENESIS_PREV_HASH), h(&base));
+    assert_ne!(audit_hash(1, &base, &"1".repeat(64)), h(&base));
+    // field boundaries are unambiguous
+    let a = NewAuditEntry {
+        actor: "ab".into(),
+        action: "c".into(),
+        ..base.clone()
+    };
+    let b = NewAuditEntry {
+        actor: "a".into(),
+        action: "bc".into(),
+        ..base.clone()
+    };
+    assert_ne!(h(&a), h(&b));
+}
+
+#[test]
+fn audit_empty_and_valid_chain_verify() {
+    let s = mem();
+    assert_eq!(s.verify_chain().unwrap(), ChainStatus::Valid { entries: 0 });
+    for i in 1..=10 {
+        s.append_audit(&new_entry(i)).unwrap();
+    }
+    assert_eq!(
+        s.verify_chain().unwrap(),
+        ChainStatus::Valid { entries: 10 }
+    );
+}
+
+#[test]
+fn audit_chain_survives_reopen() {
+    let (_d, p, s) = filled(3);
+    drop(s);
+    let s = Store::open(&p).unwrap();
+    let e = s.append_audit(&new_entry(4)).unwrap();
+    assert_eq!(e.seq, 4);
+    assert_eq!(s.verify_chain().unwrap(), ChainStatus::Valid { entries: 4 });
+}
+
+#[test]
+fn audit_update_and_delete_are_rejected_by_triggers() {
+    let (_d, p, s) = filled(3);
+    assert!(raw(&p)
+        .execute("UPDATE audit_log SET params_json='x' WHERE seq=2", [])
+        .is_err());
+    assert!(raw(&p)
+        .execute("DELETE FROM audit_log WHERE seq=2", [])
+        .is_err());
+    assert_eq!(s.verify_chain().unwrap(), ChainStatus::Valid { entries: 3 });
+}
+
+#[test]
+fn audit_tamper_details_detected_at_right_seq() {
+    let (_d, p, s) = filled(5);
+    let c = raw(&p);
+    c.execute_batch("DROP TRIGGER audit_log_no_update").unwrap();
+    c.execute(
+        "UPDATE audit_log SET params_json='{\"evil\":1}' WHERE seq=3",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        s.verify_chain().unwrap(),
+        ChainStatus::Broken {
+            seq: 3,
+            reason: BrokenReason::HashMismatch
+        }
+    );
+}
+
+#[test]
+fn audit_tamper_with_rehash_breaks_next_link() {
+    // attacker rewrites row 2 and recomputes its own hash but not the following rows
+    let (_d, p, s) = filled(4);
+    let orig = s.list_audit().unwrap();
+    let c = raw(&p);
+    c.execute_batch("DROP TRIGGER audit_log_no_update").unwrap();
+    let mut forged = new_entry(2);
+    forged.action = "forged".into();
+    let h = audit_hash(2, &forged, &orig[0].hash);
+    c.execute(
+        "UPDATE audit_log SET action='forged', hash=?1 WHERE seq=2",
+        [&h],
+    )
+    .unwrap();
+    assert_eq!(
+        s.verify_chain().unwrap(),
+        ChainStatus::Broken {
+            seq: 3,
+            reason: BrokenReason::PrevHashMismatch
+        }
+    );
+}
+
+#[test]
+fn audit_delete_middle_row_detected() {
+    let (_d, p, s) = filled(5);
+    let c = raw(&p);
+    c.execute_batch("DROP TRIGGER audit_log_no_delete").unwrap();
+    c.execute("DELETE FROM audit_log WHERE seq=3", []).unwrap();
+    assert_eq!(
+        s.verify_chain().unwrap(),
+        ChainStatus::Broken {
+            seq: 3,
+            reason: BrokenReason::MissingSeq
+        }
+    );
+}
+
+#[test]
+fn audit_delete_first_row_detected() {
+    let (_d, p, s) = filled(3);
+    let c = raw(&p);
+    c.execute_batch("DROP TRIGGER audit_log_no_delete").unwrap();
+    c.execute("DELETE FROM audit_log WHERE seq=1", []).unwrap();
+    assert_eq!(
+        s.verify_chain().unwrap(),
+        ChainStatus::Broken {
+            seq: 1,
+            reason: BrokenReason::MissingSeq
+        }
+    );
+}
+
+#[test]
+fn audit_swap_two_rows_detected() {
+    let (_d, p, s) = filled(5);
+    let c = raw(&p);
+    c.execute_batch("DROP TRIGGER audit_log_no_update").unwrap();
+    c.execute_batch(
+        "UPDATE audit_log SET seq=-1 WHERE seq=2;
+         UPDATE audit_log SET seq=2 WHERE seq=4;
+         UPDATE audit_log SET seq=4 WHERE seq=-1;",
+    )
+    .unwrap();
+    assert_eq!(
+        s.verify_chain().unwrap(),
+        ChainStatus::Broken {
+            seq: 2,
+            reason: BrokenReason::HashMismatch
+        }
+    );
+}
+
+#[test]
+fn audit_append_after_tamper_is_not_hidden() {
+    let (_d, p, s) = filled(3);
+    let c = raw(&p);
+    c.execute_batch("DROP TRIGGER audit_log_no_update").unwrap();
+    c.execute("UPDATE audit_log SET outcome='x' WHERE seq=1", [])
+        .unwrap();
+    s.append_audit(&new_entry(4)).unwrap();
+    assert!(matches!(
+        s.verify_chain().unwrap(),
+        ChainStatus::Broken { seq: 1, .. }
+    ));
+}
