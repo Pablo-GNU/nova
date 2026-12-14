@@ -64,6 +64,15 @@ fn gone(pid: u32) -> bool {
         _ => false,
     }
 }
+async fn eventually_gone(pid: u32) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !gone(pid) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
 #[tokio::test]
 async fn cancel_group() {
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -73,7 +82,7 @@ async fn cancel_group() {
         h.handle(cancel("exec")).await;
         let r = next_result(&mut rx).await;
         assert!(r.cancelled && !r.timed_out && r.signal.as_deref() == Some("SIGKILL"));
-        assert!(gone(shell) && gone(grandchild));
+        assert!(eventually_gone(shell).await && eventually_gone(grandchild).await);
         h.handle(cancel("exec")).await;
         assert!(matches!(rx.recv().await.unwrap().message, Message::Error(e) if e.code == ErrorCode::NotFound));
     }).await.unwrap();
@@ -88,7 +97,7 @@ async fn timeout_group() {
         let (shell, grandchild) = pids(&mut rx).await;
         let r = next_result(&mut rx).await;
         assert!(r.timed_out && !r.cancelled && r.signal.as_deref() == Some("SIGKILL"));
-        assert!(gone(shell) && gone(grandchild));
+        assert!(eventually_gone(shell).await && eventually_gone(grandchild).await);
     })
     .await
     .unwrap();
@@ -117,8 +126,102 @@ async fn timeout_with_escaped_descendant() {
         rustix::process::Pid::from_raw(pid).unwrap(),
         rustix::process::Signal::KILL,
     );
-    assert!(result.unwrap().timed_out);
+    let result = result.unwrap();
+    assert!(result.timed_out && result.truncated);
 }
+#[tokio::test]
+async fn timeout_after_leader_exit() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(64);
+        let h = Handler::new("node", tx);
+        h.handle(request("sleep 30 & echo $!; exit 0", Some(1), None))
+            .await;
+        let pid = loop {
+            if let Message::ExecStream(s) = rx.recv().await.unwrap().message {
+                break String::from_utf8(STANDARD.decode(s.chunk).unwrap())
+                    .unwrap()
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap();
+            }
+        };
+        let result = next_result(&mut rx).await;
+        let dead = eventually_gone(pid).await;
+        if !dead {
+            let _ = rustix::process::kill_process(
+                rustix::process::Pid::from_raw(pid as i32).unwrap(),
+                rustix::process::Signal::KILL,
+            );
+        }
+        assert!(result.timed_out && !result.cancelled);
+        assert!(dead, "background process survived timeout");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancel_after_leader_exit() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(64);
+        let h = Handler::new("node", tx);
+        h.handle(request("sleep 30 & echo $!; exit 0", Some(10), None))
+            .await;
+        let pid = loop {
+            if let Message::ExecStream(s) = rx.recv().await.unwrap().message {
+                break String::from_utf8(STANDARD.decode(s.chunk).unwrap())
+                    .unwrap()
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap();
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        h.handle(cancel("exec")).await;
+        let result = next_result(&mut rx).await;
+        let dead = eventually_gone(pid).await;
+        if !dead {
+            let _ = rustix::process::kill_process(
+                rustix::process::Pid::from_raw(pid as i32).unwrap(),
+                rustix::process::Signal::KILL,
+            );
+        }
+        assert!(result.cancelled && !result.timed_out);
+        assert!(dead, "background process survived cancellation");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn slow_output_after_leader_exit() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(64);
+        let h = Handler::new("node", tx);
+        h.handle(request(
+            "(for i in 1 2 3; do echo x; sleep 1.5; done) & exit 0",
+            Some(10),
+            None,
+        ))
+        .await;
+        let mut bytes = Vec::new();
+        loop {
+            match rx.recv().await.unwrap().message {
+                Message::ExecStream(s) => bytes.extend(STANDARD.decode(s.chunk).unwrap()),
+                Message::ExecResult(r) => {
+                    assert_eq!(bytes, b"x\nx\nx\n");
+                    assert!(!r.truncated && !r.timed_out && !r.cancelled);
+                    assert_eq!(r.exit_code, Some(0));
+                    break;
+                }
+                e => panic!("unexpected {e:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn combined_output_cap() {
     tokio::time::timeout(Duration::from_secs(20), async {

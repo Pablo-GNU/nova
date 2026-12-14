@@ -215,6 +215,7 @@ impl Handler {
         }
         let start = std::time::Instant::now();
         let mut child = cmd.spawn().map_err(io_error)?;
+        let child_id = child.id();
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let (cancel, mut cancelled_rx) = mpsc::unbounded_channel();
@@ -262,30 +263,52 @@ impl Handler {
             let mut cancelled = false;
             let deadline = tokio::time::sleep(Duration::from_secs(limits.timeout_secs));
             tokio::pin!(deadline);
-            let status = tokio::select! {
-                status = child.wait() => status,
-                _ = &mut deadline => { timed_out = true; kill_child(&mut child).await },
-                _ = cancelled_rx.recv() => { cancelled = true; kill_child(&mut child).await },
-            };
-            let streams = match tokio::time::timeout(STREAM_GRACE, async {
-                tokio::join!(&mut out, &mut err)
-            })
-            .await
-            {
-                Ok(streams) => Some(streams),
-                Err(_) => {
-                    out.abort();
-                    err.abort();
-                    None
+            let mut status = None;
+            let mut out_result = None;
+            let mut err_result = None;
+            while status.is_none() || out_result.is_none() || err_result.is_none() {
+                tokio::select! {
+                    result = child.wait(), if status.is_none() => status = Some(result),
+                    result = &mut out, if out_result.is_none() => out_result = Some(result),
+                    result = &mut err, if err_result.is_none() => err_result = Some(result),
+                    _ = &mut deadline => { timed_out = true; break; },
+                    _ = cancelled_rx.recv() => { cancelled = true; break; },
                 }
-            };
-            let (out, err) = streams.map_or((Ok(()), Ok(())), |(out, err)| {
-                (
-                    out.unwrap_or_else(|e| Err(io::Error::other(e))),
-                    err.unwrap_or_else(|e| Err(io::Error::other(e))),
-                )
-            });
-            let truncated = budget.lock().expect("output mutex poisoned").truncated;
+            }
+            let mut aborted = false;
+            if timed_out || cancelled {
+                if let Err(e) = kill_child(&mut child, child_id).await {
+                    status = Some(Err(e));
+                } else if status.is_none() {
+                    status = Some(child.wait().await);
+                }
+                if tokio::time::timeout(STREAM_GRACE, async {
+                    if out_result.is_none() {
+                        out_result = Some((&mut out).await);
+                    }
+                    if err_result.is_none() {
+                        err_result = Some((&mut err).await);
+                    }
+                })
+                .await
+                .is_err()
+                {
+                    if out_result.is_none() {
+                        out.abort();
+                        aborted = true;
+                        let _ = (&mut out).await;
+                    }
+                    if err_result.is_none() {
+                        err.abort();
+                        aborted = true;
+                        let _ = (&mut err).await;
+                    }
+                }
+            }
+            let out = out_result.map_or(Ok(()), |r| r.unwrap_or_else(|e| Err(io::Error::other(e))));
+            let err = err_result.map_or(Ok(()), |r| r.unwrap_or_else(|e| Err(io::Error::other(e))));
+            let status = status.expect("child status");
+            let truncated = aborted || budget.lock().expect("output mutex poisoned").truncated;
             let message = match status {
                 Ok(status) if out.is_ok() && err.is_ok() => Message::ExecResult(ExecResult {
                     exit_code: status.code(),
@@ -569,20 +592,26 @@ impl Handler {
     }
 }
 
-async fn kill_child(child: &mut tokio::process::Child) -> io::Result<std::process::ExitStatus> {
+async fn kill_child(child: &mut tokio::process::Child, id: Option<u32>) -> io::Result<()> {
     #[cfg(unix)]
     {
-        let id = child
-            .id()
-            .ok_or_else(|| io::Error::other("child already reaped"))?;
+        let _ = child;
+        let id = id.ok_or_else(|| io::Error::other("missing child pid"))?;
         let pid = rustix::process::Pid::from_raw(id as i32)
             .ok_or_else(|| io::Error::other("invalid child pid"))?;
-        rustix::process::kill_process_group(pid, rustix::process::Signal::KILL)
-            .map_err(io::Error::from)?;
+        match rustix::process::kill_process_group(pid, rustix::process::Signal::KILL) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Err(e) => Err(io::Error::from(e)),
+        }
     }
     #[cfg(not(unix))]
-    child.start_kill()?;
-    child.wait().await
+    {
+        let _ = id;
+        if child.id().is_some() {
+            child.start_kill()?;
+        }
+        Ok(())
+    }
 }
 #[cfg(unix)]
 fn exit_signal(status: &std::process::ExitStatus) -> Option<String> {
