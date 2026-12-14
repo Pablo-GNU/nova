@@ -59,6 +59,10 @@ impl Handler {
                 if req.length > READ_CAP {
                     return Err((ErrorCode::Invalid, "read exceeds size cap".into()));
                 }
+                let metadata = std::fs::metadata(&req.path).map_err(io_error)?;
+                if !metadata.is_file() {
+                    return Err((ErrorCode::Invalid, "read requires a regular file".into()));
+                }
                 let mut file = tokio::fs::File::open(req.path).await.map_err(io_error)?;
                 file.seek(std::io::SeekFrom::Start(req.offset))
                     .await

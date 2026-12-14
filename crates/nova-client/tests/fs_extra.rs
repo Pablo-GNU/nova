@@ -221,6 +221,86 @@ async fn multi_chunk_read() {
     .unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn read_non_regular_and_symlink() {
+    use std::os::unix::{fs::symlink, net::UnixListener};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let read = |p: &Path| {
+            Message::FsRead(FsRead {
+                path: path(p),
+                offset: 0,
+                length: 10,
+            })
+        };
+        let socket = root.join("socket");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        error(&run(read(&socket)).await, ErrorCode::Invalid);
+        error(&run(read(root)).await, ErrorCode::Invalid);
+        let file = root.join("file");
+        std::fs::write(&file, b"hello").unwrap();
+        let link = root.join("link");
+        symlink(&file, &link).unwrap();
+        let response = run(read(&link)).await;
+        let Message::FsResult(result) = &response[0].message else {
+            panic!("expected data")
+        };
+        assert_eq!(
+            STANDARD.decode(result.data.as_ref().unwrap()).unwrap(),
+            b"hello"
+        );
+        let fifo = root.join("fifo");
+        match std::process::Command::new("mkfifo").arg(&fifo).status() {
+            Ok(s) if s.success() => {
+                let response = tokio::time::timeout(Duration::from_secs(1), run(read(&fifo)))
+                    .await
+                    .expect("FIFO read blocked");
+                error(&response, ErrorCode::Invalid);
+            }
+            other => eprintln!("skipping FIFO: mkfifo unavailable or failed: {other:?}"),
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn read_cap_boundary() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        const CAP: usize = 16 * 1024 * 1024;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        let bytes = vec![42; CAP];
+        std::fs::write(&file, &bytes).unwrap();
+        let read = |length| {
+            Message::FsRead(FsRead {
+                path: path(&file),
+                offset: 0,
+                length,
+            })
+        };
+        let replies = run(read(CAP as u64)).await;
+        let mut actual = Vec::new();
+        for (i, env) in replies.iter().enumerate() {
+            let Message::FsResult(r) = &env.message else {
+                panic!("expected chunk")
+            };
+            assert_eq!(r.seq, i as u64);
+            assert_eq!(r.last, i + 1 == replies.len());
+            actual.extend(STANDARD.decode(r.data.as_ref().unwrap()).unwrap());
+        }
+        assert_eq!(actual, bytes);
+        std::fs::write(&file, vec![42; CAP + 1]).unwrap();
+        error(&run(read((CAP + 1) as u64)).await, ErrorCode::Invalid);
+        // The cap applies to requested length, not the underlying file size.
+        success(&run(read(1)).await);
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn error_codes_and_mkdir_semantics() {
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -244,7 +324,7 @@ async fn error_codes_and_mkdir_semantics() {
             })
         };
         error(&run(read(&root.join("missing"))).await, ErrorCode::NotFound);
-        error(&run(read(root)).await, ErrorCode::Internal);
+        error(&run(read(root)).await, ErrorCode::Invalid);
         error(&run(list(&file)).await, ErrorCode::Internal);
         let nested = root.join("a/b");
         error(&run(mkdir(&nested, false)).await, ErrorCode::NotFound);
