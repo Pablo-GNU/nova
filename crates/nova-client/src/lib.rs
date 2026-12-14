@@ -24,6 +24,7 @@ struct Transfer {
     path: String,
     mode: WriteMode,
     unix_mode: Option<u32>,
+    default_permissions: Option<std::fs::Permissions>,
     next: u64,
     touched: Instant,
 }
@@ -192,14 +193,36 @@ impl Handler {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
+            let mut builder = tempfile::Builder::new();
+            builder.prefix(".nova-write-");
+            #[cfg(unix)]
+            if req.unix_mode.is_none() && req.write_mode != WriteMode::Append {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o666));
+            }
+            let file = builder.tempfile_in(parent).map_err(io_error)?;
+            let default_permissions =
+                if req.unix_mode.is_none() && req.write_mode != WriteMode::Append {
+                    Some(file.as_file().metadata().map_err(io_error)?.permissions())
+                } else {
+                    None
+                };
+            if req.unix_mode.is_none() && req.write_mode == WriteMode::Overwrite {
+                match std::fs::metadata(path) {
+                    Ok(metadata) => file
+                        .as_file()
+                        .set_permissions(metadata.permissions())
+                        .map_err(io_error)?,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_error(e)),
+                }
+            }
             Transfer {
-                file: tempfile::Builder::new()
-                    .prefix(".nova-write-")
-                    .tempfile_in(parent)
-                    .map_err(io_error)?,
+                file,
                 path: req.path.clone(),
                 mode: req.write_mode,
                 unix_mode: req.unix_mode,
+                default_permissions,
                 next: 0,
                 touched: now,
             }
@@ -254,11 +277,21 @@ fn publish(mut t: Transfer) -> Result<(), (ErrorCode, String)> {
         t.file.rewind().map_err(io_error)?;
         io::copy(&mut t.file, &mut target).map_err(io_error)?;
     } else {
-        if t.unix_mode.is_none() && t.mode == WriteMode::Overwrite {
-            if let Ok(metadata) = std::fs::metadata(&t.path) {
+        if t.unix_mode.is_none() {
+            let existing = if t.mode == WriteMode::Overwrite {
+                match std::fs::metadata(&t.path) {
+                    Ok(metadata) => Some(metadata.permissions()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(io_error(e)),
+                }
+            } else {
+                None
+            };
+            let permissions = existing.or(t.default_permissions);
+            if let Some(permissions) = permissions {
                 t.file
                     .as_file()
-                    .set_permissions(metadata.permissions())
+                    .set_permissions(permissions)
                     .map_err(io_error)?;
             }
         }
