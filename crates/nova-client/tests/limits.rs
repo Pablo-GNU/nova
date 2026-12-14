@@ -94,6 +94,32 @@ async fn timeout_group() {
     .unwrap();
 }
 #[tokio::test]
+async fn timeout_with_escaped_descendant() {
+    let (tx, mut rx) = mpsc::channel(64);
+    let h = Handler::new("node", tx);
+    h.handle(request(
+        "setsid sleep 30 & echo $!; sleep 30",
+        Some(1),
+        None,
+    ))
+    .await;
+    let pid = loop {
+        if let Message::ExecStream(s) = rx.recv().await.unwrap().message {
+            break String::from_utf8(STANDARD.decode(s.chunk).unwrap())
+                .unwrap()
+                .trim()
+                .parse::<i32>()
+                .unwrap();
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(20), next_result(&mut rx)).await;
+    let _ = rustix::process::kill_process(
+        rustix::process::Pid::from_raw(pid).unwrap(),
+        rustix::process::Signal::KILL,
+    );
+    assert!(result.unwrap().timed_out);
+}
+#[tokio::test]
 async fn combined_output_cap() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (tx, mut rx) = mpsc::channel(64);

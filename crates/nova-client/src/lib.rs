@@ -18,6 +18,7 @@ use tokio::time::Instant;
 
 const CHUNK: usize = 256 * 1024;
 const READ_CAP: u64 = 16 * 1024 * 1024;
+const STREAM_GRACE: Duration = Duration::from_secs(2);
 
 const IDLE: Duration = Duration::from_secs(60);
 type Transfers = Arc<Mutex<HashMap<String, Transfer>>>;
@@ -261,33 +262,29 @@ impl Handler {
             let mut cancelled = false;
             let deadline = tokio::time::sleep(Duration::from_secs(limits.timeout_secs));
             tokio::pin!(deadline);
-            // Keep the leader unreaped until inherited pipes close, so its process
-            // group remains addressable while descendants are still running.
-            let streams = tokio::select! {
-                streams = async { tokio::join!(&mut out, &mut err) } => Some(streams),
-                _ = &mut deadline => { timed_out = true; None },
-                _ = cancelled_rx.recv() => { cancelled = true; None },
+            let status = tokio::select! {
+                status = child.wait() => status,
+                _ = &mut deadline => { timed_out = true; kill_child(&mut child).await },
+                _ = cancelled_rx.recv() => { cancelled = true; kill_child(&mut child).await },
             };
-            let status = if streams.is_none() {
-                kill_child(&mut child).await
-            } else {
-                tokio::select! {
-                    status = child.wait() => status,
-                    _ = &mut deadline => { timed_out = true; kill_child(&mut child).await },
-                    _ = cancelled_rx.recv() => { cancelled = true; kill_child(&mut child).await },
+            let streams = match tokio::time::timeout(STREAM_GRACE, async {
+                tokio::join!(&mut out, &mut err)
+            })
+            .await
+            {
+                Ok(streams) => Some(streams),
+                Err(_) => {
+                    out.abort();
+                    err.abort();
+                    None
                 }
             };
-            handler
-                .running
-                .lock()
-                .expect("running mutex poisoned")
-                .remove(&reference);
-            let (out, err) = match streams {
-                Some(streams) => streams,
-                None => tokio::join!(out, err),
-            };
-            let out = out.unwrap_or_else(|e| Err(io::Error::other(e)));
-            let err = err.unwrap_or_else(|e| Err(io::Error::other(e)));
+            let (out, err) = streams.map_or((Ok(()), Ok(())), |(out, err)| {
+                (
+                    out.unwrap_or_else(|e| Err(io::Error::other(e))),
+                    err.unwrap_or_else(|e| Err(io::Error::other(e))),
+                )
+            });
             let truncated = budget.lock().expect("output mutex poisoned").truncated;
             let message = match status {
                 Ok(status) if out.is_ok() && err.is_ok() => Message::ExecResult(ExecResult {
@@ -320,6 +317,11 @@ impl Handler {
             if let Ok(permit) = permit {
                 permit.send(handler.reply(&reference, message));
             }
+            handler
+                .running
+                .lock()
+                .expect("running mutex poisoned")
+                .remove(&reference);
         });
         Ok(())
     }
