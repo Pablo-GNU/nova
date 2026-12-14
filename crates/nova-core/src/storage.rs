@@ -19,7 +19,7 @@ const MIGRATIONS: &[&str] = &[MIGRATION_1];
 
 const MIGRATION_1: &str = "
 CREATE TABLE nodes (
-    id TEXT PRIMARY KEY,
+    id TEXT NOT NULL PRIMARY KEY,
     display_name TEXT NOT NULL,
     parent_id TEXT REFERENCES nodes(id),
     os TEXT NOT NULL,
@@ -33,7 +33,7 @@ CREATE TABLE nodes (
     inventory_json TEXT
 );
 CREATE TABLE pending_nodes (
-    id TEXT PRIMARY KEY,
+    id TEXT NOT NULL PRIMARY KEY,
     name TEXT NOT NULL,
     address TEXT NOT NULL,
     pairing_endpoint TEXT NOT NULL,
@@ -45,7 +45,7 @@ CREATE TABLE pending_nodes (
     expires_at INTEGER NOT NULL
 );
 CREATE TABLE certificates (
-    serial TEXT PRIMARY KEY,
+    serial TEXT NOT NULL PRIMARY KEY,
     node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     fingerprint TEXT NOT NULL,
     bundle_sent_at INTEGER,
@@ -54,6 +54,27 @@ CREATE TABLE certificates (
     revoked_at INTEGER,
     revoke_reason TEXT
 );
+CREATE TABLE revoked_serials (
+    serial TEXT NOT NULL PRIMARY KEY,
+    revoked_at INTEGER NOT NULL,
+    reason TEXT
+);
+CREATE TRIGGER revoked_serials_no_update BEFORE UPDATE ON revoked_serials
+BEGIN SELECT RAISE(ABORT, 'revoked_serials is append-only'); END;
+CREATE TRIGGER revoked_serials_no_delete BEFORE DELETE ON revoked_serials
+BEGIN SELECT RAISE(ABORT, 'revoked_serials is append-only'); END;
+CREATE TRIGGER certificates_record_revocation_ins AFTER INSERT ON certificates
+WHEN NEW.revoked_at IS NOT NULL
+BEGIN
+    INSERT OR IGNORE INTO revoked_serials (serial, revoked_at, reason)
+    VALUES (NEW.serial, NEW.revoked_at, NEW.revoke_reason);
+END;
+CREATE TRIGGER certificates_record_revocation_upd AFTER UPDATE OF revoked_at ON certificates
+WHEN NEW.revoked_at IS NOT NULL
+BEGIN
+    INSERT OR IGNORE INTO revoked_serials (serial, revoked_at, reason)
+    VALUES (NEW.serial, NEW.revoked_at, NEW.revoke_reason);
+END;
 CREATE TABLE audit_log (
     seq INTEGER PRIMARY KEY,
     ts INTEGER NOT NULL,
@@ -67,10 +88,13 @@ CREATE TABLE audit_log (
 );
 CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+CREATE TRIGGER audit_log_next_seq_only BEFORE INSERT ON audit_log
+WHEN NEW.seq IS NOT COALESCE((SELECT MAX(seq) FROM audit_log), 0) + 1
+BEGIN SELECT RAISE(ABORT, 'audit_log seq must be max(seq)+1'); END;
 CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 CREATE TABLE tasks (
-    id TEXT PRIMARY KEY,
+    id TEXT NOT NULL PRIMARY KEY,
     node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     kind TEXT NOT NULL,
     request_json TEXT NOT NULL,
@@ -83,7 +107,7 @@ CREATE TABLE tasks (
 );
 CREATE INDEX tasks_node_state ON tasks(node_id, state);
 CREATE TABLE settings (
-    key TEXT PRIMARY KEY,
+    key TEXT NOT NULL PRIMARY KEY,
     value TEXT NOT NULL
 );
 ";
@@ -101,6 +125,8 @@ pub enum Error {
     UnsupportedSchema { found: u32, supported: u32 },
     #[error("corrupt stored value: {0}")]
     Corrupt(String),
+    #[error("io: {0}")]
+    Io(std::io::Error),
     #[error("sqlite: {0}")]
     Sqlite(rusqlite::Error),
 }
@@ -112,6 +138,12 @@ impl From<rusqlite::Error> for Error {
                 if f.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
                 Error::Constraint(msg.clone().unwrap_or_else(|| f.to_string()))
+            }
+            rusqlite::Error::FromSqlConversionFailure(_, _, inner) => {
+                match inner.downcast_ref::<Error>() {
+                    Some(Error::Corrupt(m)) => Error::Corrupt(m.clone()),
+                    _ => Error::Sqlite(e),
+                }
             }
             _ => Error::Sqlite(e),
         }
@@ -183,6 +215,21 @@ pub struct Certificate {
     pub revoke_reason: Option<String>,
 }
 
+/// Result of [`Store::cert_status`].
+///
+/// **Authentication callers must fail closed:** accept a certificate only on
+/// [`CertStatus::Valid`]; treat [`CertStatus::Unknown`] exactly like
+/// [`CertStatus::Revoked`] (reject).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertStatus {
+    /// Issued by this core, not revoked. Says nothing about expiry or node status.
+    Valid,
+    /// Revoked. Stays revoked after the node record is removed.
+    Revoked,
+    /// Never issued by this core, or its record was removed while not revoked.
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     /// ULID string chosen by the caller.
@@ -231,6 +278,8 @@ pub enum BrokenReason {
     HashMismatch,
     /// The row's `prev_hash` is not the previous row's hash.
     PrevHashMismatch,
+    /// The row could not be decoded (a column holds a value of the wrong storage type).
+    UndecodableRow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,6 +338,30 @@ fn expect_one(changed: usize, entity: &'static str, key: &str) -> Result<()> {
     }
 }
 
+#[cfg(unix)]
+fn restrict_file_mode(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let io = Error::Io;
+    // `mode` applies only when the file is created.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .map_err(io)?;
+    let meta = std::fs::metadata(path).map_err(io)?;
+    if meta.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(io)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_file_mode(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
 /// Handle to the core database.
 pub struct Store {
     conn: Connection,
@@ -296,7 +369,12 @@ pub struct Store {
 
 impl Store {
     /// Opens (creating if needed) the database file and applies pending migrations.
+    ///
+    /// On Unix the file is created with mode `0600`, and an existing file with any
+    /// group/other permission bits is tightened to `0600` (not refused).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        restrict_file_mode(path)?;
         Self::init(Connection::open(path)?)
     }
 
@@ -399,7 +477,8 @@ impl Store {
     }
 
     /// Deletes the node with its certificates and tasks. Fails with
-    /// [`Error::Constraint`] while child nodes reference it. Audit rows are untouched.
+    /// [`Error::Constraint`] while child nodes reference it. Audit rows and the
+    /// `revoked_serials` ledger are untouched.
     pub fn delete_node(&self, id: &str) -> Result<()> {
         let n = self.conn.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
         expect_one(n, "node", id)
@@ -407,8 +486,16 @@ impl Store {
 
     // ---------- pending nodes ----------
 
-    pub fn insert_pending(&self, p: &PendingNode) -> Result<()> {
-        self.conn.execute(
+    /// Inserts a pending entry. Entries with the same `id` or `fingerprint` that already
+    /// expired at `now` (`expires_at <= now`) and were not purged yet are replaced
+    /// atomically; a live conflicting entry yields [`Error::Constraint`] and is untouched.
+    pub fn insert_pending(&self, p: &PendingNode, now: i64) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM pending_nodes WHERE expires_at <= ?3 AND (id = ?1 OR fingerprint = ?2)",
+            params![p.id, p.fingerprint, now],
+        )?;
+        tx.execute(
             "INSERT INTO pending_nodes (id, name, address, pairing_endpoint, os, user, fingerprint,
                 source, first_seen, expires_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
@@ -424,6 +511,7 @@ impl Store {
                 p.expires_at
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -503,33 +591,49 @@ impl Store {
     }
 
     /// Marks a certificate revoked. Errors: [`Error::NotFound`] for an unknown serial,
-    /// [`Error::InvalidState`] if it is already revoked (the first revocation is kept).
+    /// [`Error::InvalidState`] if it is already revoked (the first revocation is kept;
+    /// the check and the write are one atomic statement). The serial is also recorded
+    /// in the `revoked_serials` ledger (by trigger), which outlives the node.
     pub fn revoke_certificate(&self, serial: &str, at: i64, reason: &str) -> Result<()> {
-        let c = self.get_certificate(serial)?;
-        if c.revoked_at.is_some() {
+        let n = self.conn.execute(
+            "UPDATE certificates SET revoked_at = ?2, revoke_reason = ?3
+             WHERE serial = ?1 AND revoked_at IS NULL",
+            params![serial, at, reason],
+        )?;
+        if n == 0 {
+            self.get_certificate(serial)?;
             return Err(Error::InvalidState(format!(
                 "certificate {serial} already revoked"
             )));
         }
-        self.conn.execute(
-            "UPDATE certificates SET revoked_at = ?2, revoke_reason = ?3 WHERE serial = ?1",
-            params![serial, at, reason],
-        )?;
         Ok(())
     }
 
-    /// True if the serial is recorded as revoked. Unknown serials return `false`;
-    /// callers decide what an unknown serial means.
-    pub fn is_serial_revoked(&self, serial: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT revoked_at IS NOT NULL FROM certificates WHERE serial = ?1",
-                [serial],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(false))
+    /// Revocation status of a serial. Revocations are kept in a separate append-only
+    /// `revoked_serials` table, so a revoked serial stays [`CertStatus::Revoked`] after
+    /// its node (and certificate row) is deleted (design §4.2 step 10).
+    ///
+    /// Authentication callers must fail closed: accept only [`CertStatus::Valid`];
+    /// reject [`CertStatus::Revoked`] and [`CertStatus::Unknown`].
+    pub fn cert_status(&self, serial: &str) -> Result<CertStatus> {
+        let revoked: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM revoked_serials WHERE serial = ?1)",
+            [serial],
+            |r| r.get(0),
+        )?;
+        if revoked {
+            return Ok(CertStatus::Revoked);
+        }
+        let known: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM certificates WHERE serial = ?1)",
+            [serial],
+            |r| r.get(0),
+        )?;
+        Ok(if known {
+            CertStatus::Valid
+        } else {
+            CertStatus::Unknown
+        })
     }
 
     // ---------- tasks ----------
@@ -561,15 +665,18 @@ impl Store {
             .ok_or_else(|| not_found("task", id))
     }
 
-    /// `queued -> running`.
-    pub fn start_task(&self, id: &str, at: i64) -> Result<()> {
+    /// `queued -> running`, started at `now`. A queued task whose TTL has elapsed
+    /// (`created_at + ttl <= now`) is refused with [`Error::InvalidState`] even if the
+    /// expiry sweep has not run yet.
+    pub fn start_task(&self, id: &str, now: i64) -> Result<()> {
         self.transition(
             id,
             &[TaskState::Queued],
             TaskState::Running,
             "started_at",
-            at,
+            now,
             None,
+            Some(now),
         )
     }
 
@@ -595,6 +702,7 @@ impl Store {
             "finished_at",
             at,
             exit_code,
+            None,
         )
     }
 
@@ -607,9 +715,14 @@ impl Store {
             "finished_at",
             at,
             None,
+            None,
         )
     }
 
+    /// One atomic `UPDATE ... WHERE state IN (from)`; the follow-up read only
+    /// classifies a miss as `NotFound` or `InvalidState`. `ttl_now`, when set, also
+    /// requires the TTL not to have elapsed at that instant.
+    #[allow(clippy::too_many_arguments)]
     fn transition(
         &self,
         id: &str,
@@ -618,18 +731,29 @@ impl Store {
         time_col: &str,
         at: i64,
         exit_code: Option<i32>,
+        ttl_now: Option<i64>,
     ) -> Result<()> {
-        let cur = self.get_task(id)?.state;
-        if !from.contains(&cur) {
+        let states = from
+            .iter()
+            .map(|s| format!("'{}'", s.as_str()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "UPDATE tasks SET state = ?2, {time_col} = ?3, exit_code = COALESCE(?4, exit_code)
+             WHERE id = ?1 AND state IN ({states})
+               AND (?5 IS NULL OR ttl IS NULL OR created_at + ttl > ?5)"
+        );
+        let n = self
+            .conn
+            .execute(&sql, params![id, to.as_str(), at, exit_code, ttl_now])?;
+        if n == 0 {
+            let cur = self.get_task(id)?.state;
             return Err(Error::InvalidState(format!(
                 "task {id}: {} -> {} not allowed",
                 cur.as_str(),
                 to.as_str()
             )));
         }
-        let sql = format!("UPDATE tasks SET state = ?2, {time_col} = ?3, exit_code = COALESCE(?4, exit_code) WHERE id = ?1");
-        self.conn
-            .execute(&sql, params![id, to.as_str(), at, exit_code])?;
         Ok(())
     }
 
@@ -722,19 +846,27 @@ impl Store {
         )
     }
 
-    /// Recomputes the whole chain. Reports the first bad seq: a gap (reported at the
-    /// missing seq), a hash that does not match the row content (modified or moved
-    /// row), or a `prev_hash` that does not match the preceding row.
-    /// Truncating the tail is not detectable from inside the database.
+    /// Recomputes the whole chain, streaming one row at a time. Reports the first bad
+    /// seq: a gap (reported at the missing seq), a row that cannot be decoded
+    /// ([`BrokenReason::UndecodableRow`]), a hash that does not match the row content
+    /// (modified or moved row), or a `prev_hash` that does not match the preceding row.
+    ///
+    /// Not detectable from inside the database: truncating the tail, or rewriting a
+    /// whole suffix with recomputed hashes. Both need an external anchor (see README).
     pub fn verify_chain(&self) -> Result<ChainStatus> {
         let mut expected_seq = 1i64;
         let mut prev = GENESIS_PREV_HASH.to_string();
-        for e in self.list_audit()? {
+        let mut stmt = self.conn.prepare("SELECT * FROM audit_log ORDER BY seq")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
             let broken = |reason| {
                 Ok(ChainStatus::Broken {
                     seq: expected_seq,
                     reason,
                 })
+            };
+            let Ok(e) = audit_row(row) else {
+                return broken(BrokenReason::UndecodableRow);
             };
             if e.seq != expected_seq {
                 return broken(BrokenReason::MissingSeq);

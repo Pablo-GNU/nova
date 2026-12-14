@@ -8,20 +8,55 @@ Versioned with `PRAGMA user_version` (`SCHEMA_VERSION = 1`). `Store::open` appli
 migrations in one transaction, so re-opening is idempotent; a database newer than the code is
 refused (`Error::UnsupportedSchema`). Foreign keys are on.
 
-Tables: `nodes`, `pending_nodes`, `certificates`, `audit_log`, `tasks`, `settings` (columns as in §7).
+Tables: `nodes`, `pending_nodes`, `certificates`, `audit_log`, `tasks`, `settings` (columns as in §7)
+plus `revoked_serials` (implementation detail, not in §7). Every TEXT primary key is `NOT NULL`.
 Timestamps are UTC Unix seconds (INTEGER) supplied by the caller. `tasks.ttl` is in seconds.
 Deleting a node cascades to its `certificates` and `tasks`; `audit_log` has no FK and is untouched.
+
+`Store::open` creates the database file with mode `0600` on Unix and tightens an existing file
+with group/other bits to `0600` (it does not refuse).
+
+## Certificate revocation
+
+Triggers copy every revocation (on insert or update of `certificates.revoked_at`) into the
+append-only `revoked_serials` table, which has no FK to `nodes`, so a revoked serial stays revoked
+after `delete_node` (§4.2 step 10). `Store::cert_status(serial)` returns `CertStatus::{Valid,
+Revoked, Unknown}`. **Authentication code must fail closed**: accept only `Valid`; reject `Revoked`
+and `Unknown` (never issued, or removed while not revoked). `revoke_certificate` is one atomic
+`UPDATE ... AND revoked_at IS NULL`; the first revocation is kept.
+
+## Tasks and pending nodes
+
+Task transitions are single `UPDATE ... WHERE state IN (allowed sources)` statements, so concurrent
+connections cannot both win. `start_task(id, now)` also refuses a queued task whose TTL elapsed at
+`now`. `insert_pending(p, now)` atomically replaces an expired entry with the same id or
+fingerprint. Invalid enum text stored in the database surfaces as `Error::Corrupt`.
 
 ## Audit chain
 
 `audit_log` is append-only: the only write API is `Store::append_audit`, and SQL triggers
 (`audit_log_no_update`, `audit_log_no_delete`) abort UPDATE/DELETE.
 
-- `seq` starts at 1 and increases by 1 with no gaps.
+- `seq` starts at 1 and increases by 1 with no gaps; a BEFORE INSERT trigger
+  (`audit_log_next_seq_only`) rejects any `seq` other than `max(seq)+1` (genesis: 1), which also
+  blocks `INSERT OR REPLACE` (REPLACE's implicit delete does not fire DELETE triggers).
 - The first entry's `prev_hash` is `GENESIS_PREV_HASH` (64 `0` characters).
 - `hash` = lowercase hex SHA-256 of: `"nova-audit-v1\0"`, `seq` and `ts` as big-endian i64, then
   `actor`, `action`, `target_node` (byte 0 = none, byte 1 + string = some), `params_json`,
   `outcome`, `prev_hash`; each string is a big-endian u64 byte length followed by UTF-8 bytes.
-- `verify_chain()` returns `Valid { entries }` or `Broken { seq, reason }` for the first bad seq
-  (`MissingSeq`, `HashMismatch`, `PrevHashMismatch`). Dropping the tail is not detectable in-database
-  (§5.3: ship the log off-host later).
+- `verify_chain()` streams the rows and returns `Valid { entries }` or `Broken { seq, reason }` for
+  the first bad seq (`MissingSeq`, `HashMismatch`, `PrevHashMismatch`, `UndecodableRow`).
+
+### What the chain does and does not detect
+
+The chain detects edits, deletions, reordering and insertions in the middle of the log by someone
+who does not recompute hashes. It does **not** detect, from inside the database:
+
+- a **full-suffix rewrite**: an attacker with write access to the file who edits a row and
+  recomputes every later `prev_hash`/`hash` produces a chain that verifies as `Valid`;
+- **tail truncation**: removing the last N rows leaves a valid shorter chain.
+
+Detecting these needs an external anchor, e.g. periodically exporting the head hash (`seq`, `hash`)
+off-host or to write-once storage and comparing it with the database (§5.3: shipping the log
+off-host is a later hardening item). Triggers can also be dropped by anyone with write access to
+the file, so they only guard against accidental or API-level misuse.

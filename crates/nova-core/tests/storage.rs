@@ -200,8 +200,8 @@ fn delete_node_removes_certs_and_tasks_but_keeps_audit_and_refuses_with_children
 #[test]
 fn pending_lifecycle() {
     let s = mem();
-    s.insert_pending(&pending("p1", "fpA", 200)).unwrap();
-    s.insert_pending(&pending("p2", "fpB", 50)).unwrap();
+    s.insert_pending(&pending("p1", "fpA", 200), 10).unwrap();
+    s.insert_pending(&pending("p2", "fpB", 50), 10).unwrap();
     assert_eq!(s.get_pending("p1").unwrap().fingerprint, "fpA");
     // listing hides expired entries
     let ids: Vec<_> = s
@@ -223,13 +223,13 @@ fn pending_lifecycle() {
 #[test]
 fn pending_errors() {
     let s = mem();
-    s.insert_pending(&pending("p1", "fpA", 200)).unwrap();
+    s.insert_pending(&pending("p1", "fpA", 200), 10).unwrap();
     assert!(matches!(
-        s.insert_pending(&pending("p1", "other", 200)),
+        s.insert_pending(&pending("p1", "other", 200), 10),
         Err(Error::Constraint(_))
     ));
     assert!(matches!(
-        s.insert_pending(&pending("p9", "fpA", 200)),
+        s.insert_pending(&pending("p9", "fpA", 200), 10),
         Err(Error::Constraint(_))
     ));
     assert!(matches!(s.get_pending("nope"), Err(Error::NotFound { .. })));
@@ -250,7 +250,7 @@ fn pending_source_variants_roundtrip() {
     {
         let mut p = pending(&format!("p{i}"), &format!("f{i}"), 99);
         p.source = src;
-        s.insert_pending(&p).unwrap();
+        s.insert_pending(&p, 10).unwrap();
         assert_eq!(s.get_pending(&format!("p{i}")).unwrap().source, src);
     }
 }
@@ -265,10 +265,10 @@ fn certificate_insert_get_list_revoke() {
     s.insert_certificate(&cert("02", "p")).unwrap();
     assert_eq!(s.get_certificate("01").unwrap(), cert("01", "p"));
     assert_eq!(s.list_certificates("p").unwrap().len(), 2);
-    assert!(!s.is_serial_revoked("01").unwrap());
+    assert_eq!(s.cert_status("01").unwrap(), CertStatus::Valid);
     s.revoke_certificate("01", 777, "stolen").unwrap();
-    assert!(s.is_serial_revoked("01").unwrap());
-    assert!(!s.is_serial_revoked("02").unwrap());
+    assert_eq!(s.cert_status("01").unwrap(), CertStatus::Revoked);
+    assert_eq!(s.cert_status("02").unwrap(), CertStatus::Valid);
     let c = s.get_certificate("01").unwrap();
     assert_eq!(c.revoked_at, Some(777));
     assert_eq!(c.revoke_reason.as_deref(), Some("stolen"));
@@ -302,8 +302,7 @@ fn certificate_errors() {
     ));
     // first revocation untouched
     assert_eq!(s.get_certificate("01").unwrap().revoked_at, Some(5));
-    // unknown serial is "not revoked" (caller decides what unknown means)
-    assert!(!s.is_serial_revoked("unknown").unwrap());
+    assert_eq!(s.cert_status("unknown").unwrap(), CertStatus::Unknown);
 }
 
 // ---------- tasks ----------
@@ -666,4 +665,268 @@ fn audit_append_after_tamper_is_not_hidden() {
         s.verify_chain().unwrap(),
         ChainStatus::Broken { seq: 1, .. }
     ));
+}
+
+// ---------- reopened T2: hardening ----------
+
+#[test]
+fn audit_replace_is_rejected() {
+    let (_d, p, s) = filled(3);
+    let before = s.list_audit().unwrap();
+    let result = raw(&p).execute_batch(
+        "INSERT OR REPLACE INTO audit_log
+         SELECT seq, ts, actor, action, target_node, params_json,
+                'changed', prev_hash, hash
+         FROM audit_log WHERE seq = 3",
+    );
+    assert!(result.is_err());
+    assert_eq!(s.list_audit().unwrap(), before);
+}
+
+#[test]
+fn audit_insert_must_be_exactly_next_seq() {
+    let (_d, p, s) = filled(2);
+    let before = s.list_audit().unwrap();
+    let c = raw(&p);
+    let ins = |seq: &str| {
+        c.execute_batch(&format!(
+            "INSERT INTO audit_log VALUES ({seq}, 1, 'a', 'b', NULL, '{{}}', 'ok', 'p', 'h')"
+        ))
+    };
+    assert!(ins("2").is_err()); // re-insert
+    assert!(ins("4").is_err()); // gap
+    assert!(ins("NULL").is_err()); // implicit rowid
+    assert_eq!(s.list_audit().unwrap(), before);
+    // genesis must also be seq 1
+    let (_d2, p2) = file_db();
+    drop(Store::open(&p2).unwrap());
+    let c2 = raw(&p2);
+    assert!(c2
+        .execute_batch("INSERT INTO audit_log VALUES (5, 1, 'a', 'b', NULL, '{}', 'ok', 'p', 'h')")
+        .is_err());
+    c2.execute_batch("INSERT INTO audit_log VALUES (1, 1, 'a', 'b', NULL, '{}', 'ok', 'p', 'h')")
+        .unwrap();
+}
+
+#[test]
+fn text_primary_keys_reject_null() {
+    let (_d, p) = file_db();
+    drop(Store::open(&p).unwrap());
+    let c = raw(&p);
+    for sql in [
+        "INSERT INTO settings VALUES(NULL,'a')",
+        "INSERT INTO nodes (id,display_name,os,user,host,fingerprint,status,bound_at)
+         VALUES (NULL,'d','o','u','h','f','offline',1)",
+        "INSERT INTO pending_nodes VALUES (NULL,'n','a','e','o','u','f','mdns',1,2)",
+        "INSERT INTO certificates (serial,node_id,fingerprint,not_before,not_after)
+         VALUES (NULL,'x','f',0,1)",
+        "INSERT INTO tasks (id,node_id,kind,request_json,state,created_at)
+         VALUES (NULL,'x','k','{}','queued',1)",
+        "INSERT INTO revoked_serials (serial,revoked_at,reason) VALUES (NULL,1,'r')",
+    ] {
+        let err = c.execute_batch(sql).unwrap_err().to_string();
+        assert!(err.contains("NOT NULL"), "{sql}: {err}");
+    }
+}
+
+#[test]
+fn audit_hash_canonical_vectors() {
+    for (actor, action, target, expected) in [
+        (
+            "é",
+            "ab",
+            None,
+            "519fbcc54ef7a844f422782f1489ef8045003f016c0358225c1c4eb95b77f16b",
+        ),
+        (
+            "éa",
+            "b",
+            None,
+            "976b4b65c5a930a1cdb8622e3c6a13072d1138c7b0e2efd54c44fca5239b2718",
+        ),
+        (
+            "é",
+            "ab",
+            Some(String::new()),
+            "69d5c3f0b554a7889e7fc6930fac79f5176a32afd7e9ca766893626396c603be",
+        ),
+    ] {
+        let entry = NewAuditEntry {
+            ts: -1,
+            actor: actor.into(),
+            action: action.into(),
+            target_node: target,
+            params_json: "{}".into(),
+            outcome: "ok".into(),
+        };
+        assert_eq!(audit_hash(1, &entry, GENESIS_PREV_HASH), expected);
+    }
+}
+
+#[test]
+fn start_task_refuses_elapsed_ttl_and_is_atomic_across_connections() {
+    let (_d, p) = file_db();
+    let a = Store::open(&p).unwrap();
+    let b = Store::open(&p).unwrap();
+    a.insert_node(&node("p")).unwrap();
+    a.insert_task(&task("t1", "p", TaskState::Queued, Some(60)))
+        .unwrap(); // created 1000, dies at 1060
+                   // not yet swept, but TTL elapsed: refused, still queued
+    assert!(matches!(
+        a.start_task("t1", 1060),
+        Err(Error::InvalidState(_))
+    ));
+    assert_eq!(a.get_task("t1").unwrap().state, TaskState::Queued);
+    // expire via one connection, start via the other
+    assert_eq!(a.expire_queued(1060).unwrap(), 1);
+    assert!(matches!(
+        b.start_task("t1", 1000),
+        Err(Error::InvalidState(_))
+    ));
+    let t = b.get_task("t1").unwrap();
+    assert_eq!((t.state, t.started_at), (TaskState::Expired, None));
+    // inside the TTL it starts
+    a.insert_task(&task("t2", "p", TaskState::Queued, Some(60)))
+        .unwrap();
+    b.start_task("t2", 1059).unwrap();
+    assert_eq!(a.get_task("t2").unwrap().state, TaskState::Running);
+    // terminal tasks stay put via a stale view
+    assert!(matches!(
+        a.cancel_task("t1", 2000),
+        Err(Error::InvalidState(_))
+    ));
+    assert_eq!(a.get_task("t1").unwrap().state, TaskState::Expired);
+}
+
+#[test]
+fn second_revoke_keeps_first_revocation() {
+    let (_d, p) = file_db();
+    let a = Store::open(&p).unwrap();
+    let b = Store::open(&p).unwrap();
+    a.insert_node(&node("p")).unwrap();
+    a.insert_certificate(&cert("01", "p")).unwrap();
+    a.revoke_certificate("01", 5, "first").unwrap();
+    assert!(matches!(
+        b.revoke_certificate("01", 9, "second"),
+        Err(Error::InvalidState(_))
+    ));
+    let c = b.get_certificate("01").unwrap();
+    assert_eq!(
+        (c.revoked_at, c.revoke_reason.as_deref()),
+        (Some(5), Some("first"))
+    );
+    assert!(matches!(
+        b.revoke_certificate("zz", 9, "x"),
+        Err(Error::NotFound { .. })
+    ));
+}
+
+#[test]
+fn invalid_stored_enum_is_corrupt() {
+    let (_d, p) = file_db();
+    let s = Store::open(&p).unwrap();
+    s.insert_node(&node("p")).unwrap();
+    // recreate tables without their CHECK constraints, then store bad values
+    raw(&p)
+        .execute_batch(
+            "DROP TABLE pending_nodes;
+             CREATE TABLE pending_nodes (id, name, address, pairing_endpoint, os, user,
+                fingerprint, source, first_seen, expires_at);
+             INSERT INTO pending_nodes VALUES ('x','n','a','e','o','u','f','bogus',1,99);
+             DROP TABLE tasks;
+             CREATE TABLE tasks (id, node_id, kind, request_json, state, created_at,
+                started_at, finished_at, exit_code, ttl);
+             INSERT INTO tasks VALUES ('t','p','k','{}','weird',1,NULL,NULL,NULL,NULL);",
+        )
+        .unwrap();
+    assert!(matches!(s.get_pending("x"), Err(Error::Corrupt(m)) if m.contains("bogus")));
+    assert!(matches!(s.list_pending(0), Err(Error::Corrupt(_))));
+    assert!(matches!(s.get_task("t"), Err(Error::Corrupt(m)) if m.contains("weird")));
+}
+
+#[test]
+fn verify_chain_reports_undecodable_row_as_broken() {
+    let (_d, p, s) = filled(4);
+    let c = raw(&p);
+    c.execute_batch("DROP TRIGGER audit_log_no_update").unwrap();
+    c.execute("UPDATE audit_log SET ts = 'not-a-number' WHERE seq = 3", [])
+        .unwrap();
+    assert_eq!(
+        s.verify_chain().unwrap(),
+        ChainStatus::Broken {
+            seq: 3,
+            reason: BrokenReason::UndecodableRow
+        }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn database_file_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let (_d, p) = file_db();
+    drop(Store::open(&p).unwrap());
+    assert_eq!(mode(&p), 0o600);
+    // a looser existing file is tightened on open
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let s = Store::open(&p).unwrap();
+    s.set_setting("k", "v").unwrap();
+    assert_eq!(mode(&p), 0o600);
+}
+
+#[test]
+fn revocation_survives_node_removal() {
+    let s = mem();
+    s.insert_node(&node("p")).unwrap();
+    s.insert_certificate(&cert("01", "p")).unwrap();
+    s.insert_certificate(&cert("02", "p")).unwrap();
+    s.revoke_certificate("01", 5, "stolen").unwrap();
+    s.delete_node("p").unwrap();
+    assert!(matches!(
+        s.get_certificate("01"),
+        Err(Error::NotFound { .. })
+    ));
+    assert_eq!(s.cert_status("01").unwrap(), CertStatus::Revoked);
+    // an unrevoked cert of the removed node is simply unknown (fail closed)
+    assert_eq!(s.cert_status("02").unwrap(), CertStatus::Unknown);
+    assert_eq!(s.cert_status("nope").unwrap(), CertStatus::Unknown);
+}
+
+#[test]
+fn insert_of_already_revoked_cert_is_recorded_and_ledger_is_append_only() {
+    let (_d, p) = file_db();
+    let s = Store::open(&p).unwrap();
+    s.insert_node(&node("p")).unwrap();
+    let mut c = cert("07", "p");
+    c.revoked_at = Some(3);
+    c.revoke_reason = Some("pre".into());
+    s.insert_certificate(&c).unwrap();
+    s.delete_node("p").unwrap();
+    assert_eq!(s.cert_status("07").unwrap(), CertStatus::Revoked);
+    let r = raw(&p);
+    assert!(r.execute_batch("DELETE FROM revoked_serials").is_err());
+    assert!(r
+        .execute_batch("UPDATE revoked_serials SET revoked_at = 0")
+        .is_err());
+    assert_eq!(s.cert_status("07").unwrap(), CertStatus::Revoked);
+}
+
+#[test]
+fn pending_reannounce_replaces_expired_entry() {
+    let s = mem();
+    s.insert_pending(&pending("old", "fpA", 50), 10).unwrap();
+    // same fingerprint, new id, after the old entry expired but before any purge
+    s.insert_pending(&pending("new", "fpA", 500), 50).unwrap();
+    assert!(matches!(s.get_pending("old"), Err(Error::NotFound { .. })));
+    assert_eq!(s.get_pending("new").unwrap().expires_at, 500);
+    // same id after expiry also replaces
+    s.insert_pending(&pending("new", "fpA", 900), 500).unwrap();
+    assert_eq!(s.get_pending("new").unwrap().expires_at, 900);
+    // a live entry still conflicts and is left untouched
+    assert!(matches!(
+        s.insert_pending(&pending("other", "fpA", 999), 600),
+        Err(Error::Constraint(_))
+    ));
+    assert_eq!(s.get_pending("new").unwrap().expires_at, 900);
 }
