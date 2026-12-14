@@ -296,6 +296,71 @@ async fn staging_publish_modes_and_invalid_sequence() {
     .unwrap();
 }
 
+async fn rejected_continuation_discards_transfer(case: &str) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        let other = tmp.path().join("other");
+        std::fs::write(&file, b"original").unwrap();
+        let h = Handler::new("node");
+        assert!(matches!(
+            h.handle(chunk(&file, WriteMode::Overwrite, 0, false, b"staged"))
+                .await[0]
+                .message,
+            Message::FsResult(_)
+        ));
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
+
+        let mut next = chunk(&file, WriteMode::Overwrite, 1, true, b"more");
+        if let Message::FsWrite(w) = &mut next.message {
+            match case {
+                "path" => w.path = path(&other),
+                "mode" => w.unix_mode = Some(0o600),
+                "base64" => w.data = "!invalid!".into(),
+                _ => panic!("unknown case"),
+            }
+        }
+        assert_invalid(&h.handle(next).await);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
+        assert!(!other.exists());
+        assert_invalid(
+            &h.handle(chunk(&file, WriteMode::Overwrite, 1, true, b"more"))
+                .await,
+        );
+
+        assert!(matches!(
+            h.handle(chunk(&file, WriteMode::Overwrite, 0, false, b"fresh"))
+                .await[0]
+                .message,
+            Message::FsResult(_)
+        ));
+        ok(&h
+            .handle(chunk(&file, WriteMode::Overwrite, 1, true, b"!"))
+            .await);
+        assert_eq!(std::fs::read(&file).unwrap(), b"fresh!");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn changed_path_discards_transfer() {
+    rejected_continuation_discards_transfer("path").await;
+}
+
+#[tokio::test]
+async fn changed_unix_mode_discards_transfer() {
+    rejected_continuation_discards_transfer("mode").await;
+}
+
+#[tokio::test]
+async fn invalid_base64_discards_transfer() {
+    rejected_continuation_discards_transfer("base64").await;
+}
+
 #[tokio::test]
 async fn duplicate_first_chunk_preserves_existing_transfer() {
     tokio::time::timeout(Duration::from_secs(20), async {
