@@ -1,0 +1,7 @@
+# nova
+
+nova is `nova-server`: a Rust control plane for my own machines. One **core** (homelab, user `nova`) plus **`nova-client`** satellites on other users, a Windows PC and its WSL, all on the LAN. Clients announce themselves but only join after manual approval from the core CLI; core then configures each client once and the client binds to that core only. The goal is to orchestrate services and control every system and agent from one place.
+
+**Status: design phase.** No code yet.
+
+- Phase 1 design: [docs/design/phase-1.md](docs/design/phase-1.md)
