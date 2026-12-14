@@ -126,7 +126,7 @@ In short: core configures the client once with something only core can produce; 
 2. **Announce.** The unpaired client publishes mDNS (`_nova-client._tcp`) with TXT records: name, OS, user, fingerprint, pairing endpoint (`host:port`). It opens the pairing listener, serving a self-signed TLS cert made from its own key. Same-host clients write their announcement to core's Unix socket. The WSL sub-client announces through its parent: `win-desktop` relays it over stdio.
 3. **Pending.** Core sees the announcement and inserts a `pending_nodes` row. Where mDNS is unavailable, the operator runs `nova node add <address>`: core contacts the pairing listener at that address and creates the same row (manual add folds into this flow).
 4. **Review.** `nova node list --pending` shows name, address, OS, user, fingerprint. The operator compares it with `nova-client fingerprint` on the machine.
-5. **Approve.** `nova node approve <id>` makes core connect **once** to the pairing endpoint. Core checks that the TLS key of the listener matches the pending fingerprint, then fetches a **CSR** made by the client key.
+5. **Approve.** `nova node approve <id> --fingerprint <hex>` supplies the fingerprint the operator compared. Core refuses if the pending fingerprint has changed, then checks that the TLS key of the pairing listener matches that fingerprint before fetching a **CSR** made by the client key.
 6. **Issue and send.** Core issues the node's client certificate and sends a **pairing bundle signed with core's private key**: core CA certificate and public signing key, core address(es), node id, the issued client certificate, and a nonce from the client's hello to prevent replay.
 7. **Bind.** The client verifies the bundle signature against the public key inside it, stores the bundle, **pins core's key**, closes the pairing listener for good, stops mDNS, and enters **Bound**. If it is already bound, it answers `already_bound` and core reports "client already bound to another core".
 8. **Connect.** The client dials out over mTLS and sends `hello`; core marks the node online.
@@ -148,7 +148,7 @@ sequenceDiagram
     O->>K: nova node list --pending
     K-->>O: id, address, fingerprint
     O->>O: compare with nova-client fingerprint on the machine
-    O->>K: nova node approve id
+    O->>K: nova node approve id --fingerprint hex
     K->>C: connect once to pairing endpoint
     C-->>K: TLS with own key, then CSR
     K->>K: check key matches approved fingerprint, issue cert
@@ -180,7 +180,7 @@ Until a client is bound, anyone on the LAN who can reach its pairing listener co
 | Aspect | Handling |
 |--------|----------|
 | Detection | Once bound, the client closes its listener for good (§4.3), so the real core's approve normally fails with "node unreachable": the machine may be powered off **or** already bound to another core. The message tells the operator to run `nova-client status` on that machine and compare its pinned core fingerprint with `nova core status`. The unreachable failure is audited. "client already bound to another core" is reported only when a listener is actually reached (for example a same-host socket, or a bound client still answering) and the pinned core is not this one. |
-| Recovery | `nova-client reset`, then approve again. If the client bound to this core but core's record failed or the acknowledgement was lost, the client answers `already_bound` with its pinned CA fingerprint and certificate; core completes its record only if it issued that certificate for this entry. |
+| Recovery | Run `nova-client reset`, then re-announce and approve again. This also applies if core's record failed or the acknowledgement was lost after the client bound: the pairing listener is closed, so retrying approve cannot recover the certificate. |
 | Reduction | Keep the unpaired window short: install and approve in one sitting; announcements are LAN-only (100.64.0.0/10 only through the Tailscale interface); the listener accepts only one successful bind. |
 
 ## 5. Identity and security model
@@ -334,7 +334,7 @@ Relationships: `nodes 1—N certificates`, `nodes 1—N tasks`, `nodes 1—N nod
 | `nova node list [--pending]` | List approved nodes, or announced ones awaiting approval |
 | `nova node show <id>` | Show a node's details and latest inventory |
 | `nova node add <address>` | Contact a pairing listener by address (no mDNS); creates a pending row |
-| `nova node approve <id> [--role node\|control]` | Approve a pending node and configure it once (§4.2 steps 5-7); the role defaults to the announced program and is carried in the certificate |
+| `nova node approve <id> --fingerprint <hex> [--role node\|control]` | Approve the reviewed fingerprint and configure the pending node once (§4.2 steps 5-7); the role defaults to the announced program and is carried in the certificate |
 | `nova node revoke <id>` | Revoke the certificate and drop the connection |
 | `nova node remove <id>` | Revoke and delete the node record |
 | `nova inventory [<id>]` | Show inventory for one or all nodes |

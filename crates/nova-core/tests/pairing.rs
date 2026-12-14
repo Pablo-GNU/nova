@@ -84,259 +84,317 @@ fn audit_actions(e: &Env) -> Vec<(String, String)> {
 
 #[tokio::test]
 async fn node_pairs_end_to_end_and_core_records_everything() {
-    let e = Env::new();
-    let c = e.client("win-desktop", PApp::Client);
-    assert_eq!(c.state(), State::Unpaired);
-    let (l, mdns) = listen(&c).await;
-    assert_eq!(c.state(), State::Announcing);
-    let a = mdns.seen.lock().unwrap()[0].clone();
-    assert_eq!(
-        (a.app, a.fingerprint.clone()),
-        (PApp::Client, c.fingerprint())
-    );
-    assert!(a.txt().contains(&("app", "client".to_string())));
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let c = e.client("win-desktop", PApp::Client);
+        assert_eq!(c.state(), State::Unpaired);
+        let (l, mdns) = listen(&c).await;
+        assert_eq!(c.state(), State::Announcing);
+        let a = mdns.seen.lock().unwrap()[0].clone();
+        assert_eq!(
+            (a.app, a.fingerprint.clone()),
+            (PApp::Client, c.fingerprint())
+        );
+        assert!(a.txt().contains(&("app", "client".to_string())));
 
-    let p = e.pairing();
-    let pend = p.register(&a, PendingSource::Mdns, now()).unwrap();
-    assert_eq!((pend.id.as_str(), pend.app), ("win-desktop", App::Client));
-    let node = p.approve("win-desktop", None, now()).await.unwrap();
-    l.wait().await;
-
-    assert_eq!((node.role, c.state()), (Role::Node, State::Bound));
-    let st = c.status();
-    assert_eq!(st.node_id.as_deref(), Some("win-desktop"));
-    assert_eq!(
-        st.core_fingerprint,
-        Some(nova_pki::sha384_hex(e.ca.cert_der()))
-    );
-    assert!(*mdns.withdrawn.lock().unwrap());
-    assert!(
-        tokio::net::TcpStream::connect(a.endpoint.as_str())
+        let p = e.pairing();
+        let pend = p.register(&a, PendingSource::Mdns, now()).unwrap();
+        assert_eq!((pend.id.as_str(), pend.app), ("win-desktop", App::Client));
+        let node = p
+            .approve("win-desktop", &c.fingerprint(), None, now())
             .await
-            .is_err(),
-        "listener closed"
-    );
-    let s = e.store.lock().unwrap();
-    assert!(s.list_pending(now()).unwrap().is_empty());
-    let certs = s.list_certificates("win-desktop").unwrap();
-    assert_eq!(certs.len(), 1);
-    assert_eq!(s.cert_status(&certs[0].serial).unwrap(), CertStatus::Valid);
-    assert!(certs[0].bundle_sent_at.is_some());
-    drop(s);
-    let acts: Vec<_> = audit_actions(&e).into_iter().map(|a| a.0).collect();
-    assert_eq!(acts, ["pairing.pending", "node.approve"]);
-    assert!(matches!(
-        e.store.lock().unwrap().verify_chain().unwrap(),
-        ChainStatus::Valid { .. }
-    ));
+            .unwrap();
+        l.wait().await;
+
+        assert_eq!((node.role, c.state()), (Role::Node, State::Bound));
+        let st = c.status();
+        assert_eq!(st.node_id.as_deref(), Some("win-desktop"));
+        assert_eq!(
+            st.core_fingerprint,
+            Some(nova_pki::sha384_hex(e.ca.cert_der()))
+        );
+        assert!(*mdns.withdrawn.lock().unwrap());
+        assert!(
+            tokio::net::TcpStream::connect(a.endpoint.as_str())
+                .await
+                .is_err(),
+            "listener closed"
+        );
+        let s = e.store.lock().unwrap();
+        assert!(s.list_pending(now()).unwrap().is_empty());
+        let certs = s.list_certificates("win-desktop").unwrap();
+        assert_eq!(certs.len(), 1);
+        assert_eq!(s.cert_status(&certs[0].serial).unwrap(), CertStatus::Valid);
+        assert!(certs[0].bundle_sent_at.is_some());
+        drop(s);
+        let acts: Vec<_> = audit_actions(&e).into_iter().map(|a| a.0).collect();
+        assert_eq!(acts, ["pairing.pending", "node.approve"]);
+        assert!(matches!(
+            e.store.lock().unwrap().verify_chain().unwrap(),
+            ChainStatus::Valid { .. }
+        ));
+    })
+    .await
+    .expect("test timed out");
 }
 
 #[tokio::test]
 async fn control_pairs_with_control_role() {
-    let e = Env::new();
-    let c = e.client("win-desktop-control", PApp::Control);
-    let (l, mdns) = listen(&c).await;
-    let a = mdns.seen.lock().unwrap()[0].clone();
-    assert!(a.txt().contains(&("app", "control".to_string())));
-    let p = e.pairing();
-    assert_eq!(
-        p.register(&a, PendingSource::Mdns, now()).unwrap().app,
-        App::Control
-    );
-    let node = p
-        .approve("win-desktop-control", Some(Role::Control), now())
-        .await
-        .unwrap();
-    l.wait().await;
-    assert_eq!(node.role, Role::Control);
-    assert_eq!(c.status().role.as_deref(), Some("control"));
-    assert!(e
-        .store
-        .lock()
-        .unwrap()
-        .exec_target("win-desktop-control")
-        .is_err());
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let c = e.client("win-desktop-control", PApp::Control);
+        let (l, mdns) = listen(&c).await;
+        let a = mdns.seen.lock().unwrap()[0].clone();
+        assert!(a.txt().contains(&("app", "control".to_string())));
+        let p = e.pairing();
+        assert_eq!(
+            p.register(&a, PendingSource::Mdns, now()).unwrap().app,
+            App::Control
+        );
+        let node = p
+            .approve(
+                "win-desktop-control",
+                &c.fingerprint(),
+                Some(Role::Control),
+                now(),
+            )
+            .await
+            .unwrap();
+        l.wait().await;
+        assert_eq!(node.role, Role::Control);
+        assert_eq!(c.status().role.as_deref(), Some("control"));
+        assert!(e
+            .store
+            .lock()
+            .unwrap()
+            .exec_target("win-desktop-control")
+            .is_err());
+    })
+    .await
+    .expect("test timed out");
 }
 
 #[tokio::test]
 async fn control_id_follows_the_control_rule() {
-    let e = Env::new();
-    let c = e.client("Salón_PC", PApp::Control);
-    let (_l, mdns) = listen(&c).await;
-    let a = mdns.seen.lock().unwrap()[0].clone();
-    let pend = e
-        .pairing()
-        .register(&a, PendingSource::Mdns, now())
-        .unwrap();
-    assert!(
-        pend.id
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
-        "{}",
-        pend.id
-    );
-    e.pairing().approve(&pend.id, None, now()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let c = e.client("Salón_PC", PApp::Control);
+        let (_l, mdns) = listen(&c).await;
+        let a = mdns.seen.lock().unwrap()[0].clone();
+        let pend = e
+            .pairing()
+            .register(&a, PendingSource::Mdns, now())
+            .unwrap();
+        assert!(
+            pend.id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+            "{}",
+            pend.id
+        );
+        e.pairing()
+            .approve(&pend.id, &pend.fingerprint, None, now())
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("test timed out");
 }
 
 #[tokio::test]
 async fn role_mismatch_is_refused_before_contacting_the_client() {
-    let e = Env::new();
-    let c = e.client("win-desktop", PApp::Client);
-    let (l, mdns) = listen(&c).await;
-    let a = mdns.seen.lock().unwrap()[0].clone();
-    let p = e.pairing();
-    p.register(&a, PendingSource::Mdns, now()).unwrap();
-    let err = p
-        .approve("win-desktop", Some(Role::Control), now())
-        .await
-        .unwrap_err();
-    assert!(matches!(err, PairingError::RoleMismatch { .. }), "{err}");
-    assert_eq!(c.state(), State::Announcing);
-    assert!(e.store.lock().unwrap().get_node("win-desktop").is_err());
-    assert_eq!(
-        e.store.lock().unwrap().get_pending("win-desktop").unwrap().id,
-        "win-desktop"
-    );
-    assert!(audit_actions(&e)
-        .iter()
-        .any(|a| a.0 == "node.approve" && a.1.starts_with("refused")));
-    l.stop().await;
-    assert_eq!(c.state(), State::Unpaired);
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let c = e.client("win-desktop", PApp::Client);
+        let (l, mdns) = listen(&c).await;
+        let a = mdns.seen.lock().unwrap()[0].clone();
+        let p = e.pairing();
+        p.register(&a, PendingSource::Mdns, now()).unwrap();
+        let err = p
+            .approve("win-desktop", &c.fingerprint(), Some(Role::Control), now())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PairingError::RoleMismatch { .. }), "{err}");
+        assert_eq!(c.state(), State::Announcing);
+        assert!(e.store.lock().unwrap().get_node("win-desktop").is_err());
+        assert_eq!(
+            e.store.lock().unwrap().get_pending("win-desktop").unwrap().id,
+            "win-desktop"
+        );
+        assert!(audit_actions(&e)
+            .iter()
+            .any(|a| a.0 == "node.approve" && a.1.starts_with("refused")));
+        l.stop().await;
+        assert_eq!(c.state(), State::Unpaired);
+    })
+    .await
+    .expect("test timed out");
 }
 
 #[tokio::test]
 async fn expired_pending_cannot_be_approved() {
-    let e = Env::new();
-    let c = e.client("win-desktop", PApp::Client);
-    let (l, mdns) = listen(&c).await;
-    let a = mdns.seen.lock().unwrap()[0].clone();
-    let p = e.pairing();
-    let t0 = now();
-    let pend = p.register(&a, PendingSource::Mdns, t0).unwrap();
-    assert_eq!(pend.expires_at, t0 + 86_400);
-    let err = p.approve("win-desktop", None, t0 + 86_400).await.unwrap_err();
-    assert!(matches!(err, PairingError::Expired(_)), "{err}");
-    assert_eq!(c.state(), State::Announcing);
-    assert!(e.store.lock().unwrap().get_node("win-desktop").is_err());
-    l.stop().await;
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let c = e.client("win-desktop", PApp::Client);
+        let (l, mdns) = listen(&c).await;
+        let a = mdns.seen.lock().unwrap()[0].clone();
+        let p = e.pairing();
+        let t0 = now();
+        let pend = p.register(&a, PendingSource::Mdns, t0).unwrap();
+        assert_eq!(pend.expires_at, t0 + 86_400);
+        let err = p
+            .approve("win-desktop", &c.fingerprint(), None, t0 + 86_400)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PairingError::Expired(_)), "{err}");
+        assert_eq!(c.state(), State::Announcing);
+        assert!(e.store.lock().unwrap().get_node("win-desktop").is_err());
+        l.stop().await;
+    })
+    .await
+    .expect("test timed out");
 }
 
 #[tokio::test]
 async fn add_by_address_creates_the_same_pending_row() {
-    let e = Env::new();
-    let c = e.client("win-desktop", PApp::Client);
-    let (l, mdns) = listen(&c).await;
-    let ep = mdns.seen.lock().unwrap()[0].endpoint.clone();
-    let p = e.pairing();
-    let pend = p.add(&ep, now()).await.unwrap();
-    assert_eq!(
-        (pend.source, pend.fingerprint.as_str()),
-        (PendingSource::Manual, c.fingerprint().as_str())
-    );
-    assert_eq!(
-        (pend.pairing_endpoint.as_str(), pend.name.as_str()),
-        (ep.as_str(), "win-desktop")
-    );
-    assert_eq!(c.state(), State::Announcing, "add must not bind");
-    p.approve("win-desktop", None, now()).await.unwrap();
-    l.wait().await;
-    assert_eq!(c.state(), State::Bound);
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let c = e.client("win-desktop", PApp::Client);
+        let (l, mdns) = listen(&c).await;
+        let ep = mdns.seen.lock().unwrap()[0].endpoint.clone();
+        let p = e.pairing();
+        let pend = p.add(&ep, now()).await.unwrap();
+        assert_eq!(
+            (pend.source, pend.fingerprint.as_str()),
+            (PendingSource::Manual, c.fingerprint().as_str())
+        );
+        assert_eq!(
+            (pend.pairing_endpoint.as_str(), pend.name.as_str()),
+            (ep.as_str(), "win-desktop")
+        );
+        assert_eq!(c.state(), State::Announcing, "add must not bind");
+        p.approve("win-desktop", &c.fingerprint(), None, now())
+            .await
+            .unwrap();
+        l.wait().await;
+        assert_eq!(c.state(), State::Bound);
+    })
+    .await
+    .expect("test timed out");
 }
 
 #[tokio::test]
 async fn approve_reports_already_bound_and_records_nothing() {
-    let e = Env::new();
-    let c = e.client("win-desktop", PApp::Client);
-    let (l, mdns) = listen(&c).await;
-    let a = mdns.seen.lock().unwrap()[0].clone();
-    e.pairing()
-        .register(&a, PendingSource::Mdns, now())
-        .unwrap();
-    e.pairing().approve("win-desktop", None, now()).await.unwrap();
-    l.wait().await;
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let c = e.client("win-desktop", PApp::Client);
+        let (l, mdns) = listen(&c).await;
+        let a = mdns.seen.lock().unwrap()[0].clone();
+        e.pairing()
+            .register(&a, PendingSource::Mdns, now())
+            .unwrap();
+        e.pairing()
+            .approve("win-desktop", &c.fingerprint(), None, now())
+            .await
+            .unwrap();
+        l.wait().await;
 
-    // Another core, and a socket that still answers although the client is Bound.
-    let other = Env::new();
-    let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ep = sock.local_addr().unwrap().to_string();
-    let c2 = c.clone();
-    tokio::spawn(async move {
-        let (s, _) = sock.accept().await.unwrap();
-        let _ = c2.serve_connection(s, None).await;
-    });
-    let p = other.pairing();
-    let pend = PendingNode {
-        id: "win-desktop".into(),
-        name: "win-desktop".into(),
-        address: "127.0.0.1".into(),
-        pairing_endpoint: ep,
-        os: "linux".into(),
-        user: "u".into(),
-        fingerprint: c.fingerprint(),
-        app: App::Client,
-        role: None,
-        source: PendingSource::Manual,
-        first_seen: now(),
-        expires_at: now() + 100,
-    };
-    other
-        .store
-        .lock()
-        .unwrap()
-        .insert_pending(&pend, now())
-        .unwrap();
-    let err = p.approve("win-desktop", None, now()).await.unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("client already bound to another core"),
-        "{err}"
-    );
-    assert!(other.store.lock().unwrap().get_node("win-desktop").is_err());
-    assert!(audit_actions(&other)
-        .iter()
-        .any(|a| a.0 == "node.approve" && a.1 == "refused: already_bound"));
-    assert_eq!(
-        c.status().core_fingerprint,
-        Some(nova_pki::sha384_hex(e.ca.cert_der()))
-    );
+        // Another core, and a socket that still answers although the client is Bound.
+        let other = Env::new();
+        let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep = sock.local_addr().unwrap().to_string();
+        let c2 = c.clone();
+        tokio::spawn(async move {
+            let (s, _) = sock.accept().await.unwrap();
+            let _ = c2.serve_connection(s, None).await;
+        });
+        let p = other.pairing();
+        let pend = PendingNode {
+            id: "win-desktop".into(),
+            name: "win-desktop".into(),
+            address: "127.0.0.1".into(),
+            pairing_endpoint: ep,
+            os: "linux".into(),
+            user: "u".into(),
+            fingerprint: c.fingerprint(),
+            app: App::Client,
+            role: None,
+            source: PendingSource::Manual,
+            first_seen: now(),
+            expires_at: now() + 100,
+        };
+        other
+            .store
+            .lock()
+            .unwrap()
+            .insert_pending(&pend, now())
+            .unwrap();
+        let err = p
+            .approve("win-desktop", &c.fingerprint(), None, now())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("client already bound to another core"),
+            "{err}"
+        );
+        assert!(other.store.lock().unwrap().get_node("win-desktop").is_err());
+        assert!(audit_actions(&other)
+            .iter()
+            .any(|a| a.0 == "node.approve" && a.1 == "refused: already_bound"));
+        assert_eq!(
+            c.status().core_fingerprint,
+            Some(nova_pki::sha384_hex(e.ca.cert_der()))
+        );
+    })
+    .await
+    .expect("test timed out");
 }
 
 #[tokio::test]
 async fn failed_record_leaves_no_node_certificate_but_audits_the_failure() {
-    let e = Env::new();
-    let c = e.client("win-desktop", PApp::Client);
-    let (_l, mdns) = listen(&c).await;
-    let a = mdns.seen.lock().unwrap()[0].clone();
-    e.pairing()
-        .register(&a, PendingSource::Mdns, now())
-        .unwrap();
-    rusqlite::Connection::open(e.dir.path().join("db"))
-        .unwrap()
-        .execute_batch(
-            "CREATE TRIGGER nope BEFORE INSERT ON audit_log
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let c = e.client("win-desktop", PApp::Client);
+        let (_l, mdns) = listen(&c).await;
+        let a = mdns.seen.lock().unwrap()[0].clone();
+        e.pairing()
+            .register(&a, PendingSource::Mdns, now())
+            .unwrap();
+        rusqlite::Connection::open(e.dir.path().join("db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER nope BEFORE INSERT ON audit_log
              WHEN NEW.action = 'node.approve' AND NEW.outcome = 'ok'
              BEGIN SELECT RAISE(ABORT, 'nope'); END;",
-        )
-        .unwrap();
-    assert!(e.pairing().approve("win-desktop", None, now()).await.is_err());
-    let s = e.store.lock().unwrap();
-    assert!(s.get_node("win-desktop").is_err());
-    assert!(s.list_certificates("win-desktop").unwrap().is_empty());
-    assert!(s.get_pending("win-desktop").is_ok());
-    // Best-effort audit of the failure, with the serial and fingerprint that were issued.
-    let rows = s.list_audit().unwrap();
-    let failed: Vec<_> = rows
-        .iter()
-        .filter(|r| r.action == "node.approve" && r.outcome.starts_with("failed: record"))
-        .collect();
-    assert_eq!(failed.len(), 1, "{rows:?}");
-    assert!(!rows
-        .iter()
-        .any(|r| r.action == "node.approve" && r.outcome == "ok"));
-    let params: serde_json::Value = serde_json::from_str(&failed[0].params_json).unwrap();
-    let serial = params["serial"].as_str().unwrap();
-    assert!(!serial.is_empty() && params["fingerprint"].as_str().unwrap().len() == 96);
-    assert_eq!(s.cert_status(serial).unwrap(), CertStatus::Unknown);
+            )
+            .unwrap();
+        assert!(e
+            .pairing()
+            .approve("win-desktop", &c.fingerprint(), None, now())
+            .await
+            .is_err());
+        let s = e.store.lock().unwrap();
+        assert!(s.get_node("win-desktop").is_err());
+        assert!(s.list_certificates("win-desktop").unwrap().is_empty());
+        assert!(s.get_pending("win-desktop").is_ok());
+        // Best-effort audit of the failure, with the serial and fingerprint that were issued.
+        let rows = s.list_audit().unwrap();
+        let failed: Vec<_> = rows
+            .iter()
+            .filter(|r| r.action == "node.approve" && r.outcome.starts_with("failed: record"))
+            .collect();
+        assert_eq!(failed.len(), 1, "{rows:?}");
+        assert!(!rows
+            .iter()
+            .any(|r| r.action == "node.approve" && r.outcome == "ok"));
+        let params: serde_json::Value = serde_json::from_str(&failed[0].params_json).unwrap();
+        let serial = params["serial"].as_str().unwrap();
+        assert!(!serial.is_empty() && params["fingerprint"].as_str().unwrap().len() == 96);
+        assert_eq!(s.cert_status(serial).unwrap(), CertStatus::Unknown);
+    })
+    .await
+    .expect("test timed out");
 }
 
 async fn two_cores(a: &Env, b: &Env) -> PairingClient {
@@ -348,25 +406,264 @@ async fn two_cores(a: &Env, b: &Env) -> PairingClient {
             .register(&ann, PendingSource::Mdns, now())
             .unwrap();
     }
-    a.pairing().approve("n", None, now()).await.unwrap();
+    a.pairing()
+        .approve("n", &c.fingerprint(), None, now())
+        .await
+        .unwrap();
     l.wait().await;
     c
 }
 
 #[tokio::test]
 async fn reset_after_other_bind() {
-    let a = Env::new();
-    let b = Env::new();
-    let c = two_cores(&a, &b).await;
-    c.reset().unwrap();
-    let (_l, m) = listen(&c).await;
-    let ann = m.seen.lock().unwrap()[0].clone();
-    let p = b
-        .pairing()
-        .register(&ann, PendingSource::Mdns, now())
-        .unwrap();
-    assert_eq!(p.fingerprint, c.fingerprint());
-    b.pairing().approve(&p.id, None, now()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let a = Env::new();
+        let b = Env::new();
+        let c = two_cores(&a, &b).await;
+        c.reset().unwrap();
+        let (_l, m) = listen(&c).await;
+        let ann = m.seen.lock().unwrap()[0].clone();
+        let p = b
+            .pairing()
+            .register(&ann, PendingSource::Mdns, now())
+            .unwrap();
+        assert_eq!(p.fingerprint, c.fingerprint());
+        b.pairing()
+            .approve(&p.id, &p.fingerprint, None, now())
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn approval_refuses_replaced_reviewed_fingerprint() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let c = e.client("win-desktop", PApp::Client);
+        let (_l, mdns) = listen(&c).await;
+        let mut ann = mdns.seen.lock().unwrap()[0].clone();
+        let p = e.pairing();
+        let reviewed = p.register(&ann, PendingSource::Mdns, now()).unwrap();
+        ann.fingerprint = nova_pki::PkiKey::generate().unwrap().spki_fingerprint();
+        let replacement = p.register(&ann, PendingSource::Mdns, now()).unwrap();
+        let err = p
+            .approve(&reviewed.id, &reviewed.fingerprint, None, now())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("fingerprint"), "{err}");
+        let store = e.store.lock().unwrap();
+        assert_eq!(
+            store.get_pending(&reviewed.id).unwrap().fingerprint,
+            replacement.fingerprint
+        );
+        assert!(store.get_node(&reviewed.id).is_err());
+        assert!(store.list_certificates(&reviewed.id).unwrap().is_empty());
+        assert!(store
+            .list_audit()
+            .unwrap()
+            .iter()
+            .any(|a| a.action == "node.approve" && a.outcome.contains("fingerprint")));
+        assert_eq!(c.state(), State::Announcing);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn unreachable_add_does_not_suggest_bound() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap().to_string();
+        drop(sock);
+        let message = e.pairing().add(&addr, now()).await.unwrap_err().to_string();
+        assert!(
+            message.contains(&addr) && message.contains("unreachable"),
+            "{message}"
+        );
+        assert!(!message.contains("bound"), "{message}");
+        assert!(e
+            .store
+            .lock()
+            .unwrap()
+            .list_pending(now())
+            .unwrap()
+            .is_empty());
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn spoofed_fallback_cannot_bind_a_different_key() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let c = e.client("win-desktop", PApp::Client);
+        let (l, mdns) = listen(&c).await;
+        let mut ann = mdns.seen.lock().unwrap()[0].clone();
+        let p = e.pairing();
+        let pending = p.register(&ann, PendingSource::Mdns, now()).unwrap();
+        let other = e.client("rogue", PApp::Client);
+        let (other_l, other_mdns) = listen(&other).await;
+        ann.endpoint = other_mdns.seen.lock().unwrap()[0].endpoint.clone();
+        let unchanged = p.register(&ann, PendingSource::Mdns, now()).unwrap();
+        assert_eq!(unchanged.pairing_endpoint, pending.pairing_endpoint);
+        assert_eq!(unchanged.address, pending.address);
+        l.stop().await;
+        let err = p
+            .approve(&pending.id, &pending.fingerprint, None, now())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PairingError::Pair(nova_pair::PairError::Tls(_))),
+            "{err}"
+        );
+        assert!(audit_actions(&e)
+            .iter()
+            .any(|a| a.0 == "node.approve" && a.1.starts_with("failed:")));
+        assert!(e
+            .store
+            .lock()
+            .unwrap()
+            .list_certificates(&pending.id)
+            .unwrap()
+            .is_empty());
+        assert_eq!(other.state(), State::Announcing);
+        assert!(e.store.lock().unwrap().get_node(&pending.id).is_err());
+        assert_eq!(
+            e.store
+                .lock()
+                .unwrap()
+                .get_pending(&pending.id)
+                .unwrap()
+                .fingerprint,
+            pending.fingerprint
+        );
+        other_l.stop().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn replacement_during_exchange_does_not_consume_new_pending() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let c = e.client("win-desktop", PApp::Client);
+        let (l, mdns) = listen(&c).await;
+        let mut ann = mdns.seen.lock().unwrap()[0].clone();
+        let target = ann.endpoint.clone();
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        ann.endpoint = proxy.local_addr().unwrap().to_string();
+        let p = e.pairing();
+        let reviewed = p.register(&ann, PendingSource::Mdns, now()).unwrap();
+        let mut replacement = ann.clone();
+        replacement.fingerprint = nova_pki::PkiKey::generate().unwrap().spki_fingerprint();
+        let (result, ()) = tokio::join!(
+            p.approve(&reviewed.id, &reviewed.fingerprint, None, now()),
+            async {
+                let (mut client, _) = proxy.accept().await.unwrap();
+                p.register(&replacement, PendingSource::Mdns, now())
+                    .unwrap();
+                let mut upstream = tokio::net::TcpStream::connect(target).await.unwrap();
+                tokio::io::copy_bidirectional(&mut client, &mut upstream)
+                    .await
+                    .unwrap();
+            }
+        );
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("fingerprint"), "{err}");
+        l.wait().await;
+        assert_eq!(c.state(), State::Bound);
+        let s = e.store.lock().unwrap();
+        assert_eq!(
+            s.get_pending("win-desktop").unwrap().fingerprint,
+            replacement.fingerprint
+        );
+        assert!(s.get_node("win-desktop").is_err());
+        assert!(s.list_certificates("win-desktop").unwrap().is_empty());
+        let audit = s.list_audit().unwrap();
+        let failure = audit
+            .iter()
+            .find(|a| a.action == "node.approve" && a.outcome.contains("fingerprint"))
+            .unwrap();
+        let params: serde_json::Value = serde_json::from_str(&failure.params_json).unwrap();
+        let serial = params["serial"].as_str().unwrap();
+        assert!(!serial.is_empty());
+        assert_eq!(s.cert_status(serial).unwrap(), CertStatus::Unknown);
+        assert!(!audit
+            .iter()
+            .any(|a| a.action == "node.approve" && a.outcome == "ok"));
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn reachable_same_key_fallback_pairs() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let c = e.client("win-desktop", PApp::Client);
+        let (l, mdns) = listen(&c).await;
+        let mut ann = mdns.seen.lock().unwrap()[0].clone();
+        let real_endpoint = ann.endpoint.clone();
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        ann.endpoint = closed.local_addr().unwrap().to_string();
+        drop(closed);
+        let p = e.pairing();
+        let pending = p.register(&ann, PendingSource::Mdns, now()).unwrap();
+        ann.endpoint = real_endpoint;
+        p.register(&ann, PendingSource::Mdns, now()).unwrap();
+        let node = p
+            .approve(&pending.id, &pending.fingerprint, None, now())
+            .await
+            .unwrap();
+        l.wait().await;
+        assert_eq!(node.fingerprint, pending.fingerprint);
+        assert_eq!(c.state(), State::Bound);
+        let s = e.store.lock().unwrap();
+        assert!(s.get_pending(&pending.id).is_err());
+        let certs = s.list_certificates(&pending.id).unwrap();
+        assert_eq!(certs.len(), 1);
+        assert_eq!(s.cert_status(&certs[0].serial).unwrap(), CertStatus::Valid);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn reached_same_core_unrecorded_requires_reset_and_audits() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let c = e.client("win-desktop", PApp::Client);
+        let (l, mdns) = listen(&c).await;
+        let ann = mdns.seen.lock().unwrap()[0].clone();
+        let p = e.pairing();
+        p.register(&ann, PendingSource::Mdns, now()).unwrap();
+        let db = rusqlite::Connection::open(e.dir.path().join("db")).unwrap();
+        db.execute_batch("CREATE TRIGGER nope BEFORE INSERT ON audit_log WHEN NEW.action = 'node.approve' AND NEW.outcome = 'ok' BEGIN SELECT RAISE(ABORT, 'nope'); END;").unwrap();
+        assert!(p.approve("win-desktop", &c.fingerprint(), None, now()).await.is_err());
+        l.wait().await;
+        db.execute_batch("DROP TRIGGER nope").unwrap();
+        let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut retry = ann.clone();
+        retry.endpoint = sock.local_addr().unwrap().to_string();
+        p.register(&retry, PendingSource::Mdns, now()).unwrap();
+        let c2 = c.clone();
+        let served = tokio::spawn(async move { c2.serve_connection(sock.accept().await.unwrap().0, None).await });
+        let err = p.approve("win-desktop", &c.fingerprint(), None, now()).await.unwrap_err();
+        assert!(matches!(err, PairingError::BoundUnrecorded));
+        let msg = err.to_string();
+        assert!(msg.contains("bound to this core") && msg.contains("unrecorded") && msg.contains("nova-client reset") && msg.contains("re-approve"), "{msg}");
+        served.await.unwrap().unwrap();
+        let s = e.store.lock().unwrap();
+        assert!(s.get_node("win-desktop").is_err());
+        assert!(s.get_pending("win-desktop").is_ok());
+        assert!(s.list_certificates("win-desktop").unwrap().is_empty());
+        assert!(s.list_audit().unwrap().iter().any(|a| a.action == "node.approve" && a.outcome.contains("bound to this core") && a.outcome.contains("nova-client reset")));
+    }).await.expect("test timed out");
 }
 
 #[test]
@@ -400,170 +697,132 @@ fn rollback_guard() {
 /// is gone for good, so core B gets the "unreachable" answer (user decision, L30), and audits it.
 #[tokio::test]
 async fn second_core_after_bind_gets_unreachable_and_audits_it() {
-    let a = Env::new();
-    let b = Env::new();
-    let _c = two_cores(&a, &b).await;
-    let err = b.pairing().approve("n", None, now()).await.unwrap_err();
-    assert!(matches!(err, PairingError::Unreachable { .. }), "{err:?}");
-    let m = err.to_string();
-    assert!(
-        m.contains("unreachable")
-            && m.contains("powered off")
-            && m.contains("already bound to another core")
-            && m.contains("nova-client status"),
-        "{m}"
-    );
-    assert!(audit_actions(&b)
-        .iter()
-        .any(|r| r.0 == "node.approve" && r.1 == "failed: unreachable"));
-    let s = b.store.lock().unwrap();
-    assert!(s.get_node("n").is_err() && s.get_pending("n").is_ok());
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let a = Env::new();
+        let b = Env::new();
+        let c = two_cores(&a, &b).await;
+        let err = b
+            .pairing()
+            .approve("n", &c.fingerprint(), None, now())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PairingError::Unreachable { .. }), "{err:?}");
+        let m = err.to_string();
+        assert!(
+            m.contains("unreachable")
+                && m.contains("powered off")
+                && m.contains("already bound to another core")
+                && m.contains("nova-client status"),
+            "{m}"
+        );
+        assert!(audit_actions(&b)
+            .iter()
+            .any(|r| r.0 == "node.approve" && r.1 == "failed: unreachable"));
+        let s = b.store.lock().unwrap();
+        assert!(s.get_node("n").is_err() && s.get_pending("n").is_ok());
+    })
+    .await
+    .expect("test timed out");
 }
 
 #[tokio::test]
 async fn reset_replaces_the_stale_pending_row_and_audits_it() {
-    let a = Env::new();
-    let b = Env::new();
-    let c = two_cores(&a, &b).await;
-    let old_fp = b
-        .store
-        .lock()
-        .unwrap()
-        .get_pending("n")
-        .unwrap()
-        .fingerprint;
-    c.reset().unwrap();
-    let (_l, m) = listen(&c).await;
-    let ann = m.seen.lock().unwrap()[0].clone();
-    let p = b
-        .pairing()
-        .register(&ann, PendingSource::Mdns, now())
-        .unwrap();
-    assert_eq!(p.fingerprint, c.fingerprint());
-    assert_ne!(p.fingerprint, old_fp);
-    {
-        let s = b.store.lock().unwrap();
-        assert_eq!(s.list_pending(now()).unwrap().len(), 1);
-        assert_eq!(s.get_pending("n").unwrap().fingerprint, c.fingerprint());
-    }
-    assert!(audit_actions(&b).iter().any(|r| r.0 == "pairing.pending"
-        && r.1.starts_with("replaced:")
-        && r.1.contains(&old_fp)));
-    // The same announcement again changes nothing.
-    b.pairing()
-        .register(&ann, PendingSource::Mdns, now())
-        .unwrap();
-    assert_eq!(
-        audit_actions(&b)
-            .iter()
-            .filter(|r| r.1.starts_with("replaced:"))
-            .count(),
-        1
-    );
-    // Core A already has a node "n": the new announcement stays a conflict there.
-    let err = a
-        .pairing()
-        .register(&ann, PendingSource::Mdns, now())
-        .unwrap_err();
-    assert!(matches!(err, PairingError::Conflict(_)), "{err:?}");
-    assert!(a
-        .store
-        .lock()
-        .unwrap()
-        .list_pending(now())
-        .unwrap()
-        .is_empty());
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let a = Env::new();
+        let b = Env::new();
+        let c = two_cores(&a, &b).await;
+        let old_fp = b
+            .store
+            .lock()
+            .unwrap()
+            .get_pending("n")
+            .unwrap()
+            .fingerprint;
+        c.reset().unwrap();
+        let (_l, m) = listen(&c).await;
+        let ann = m.seen.lock().unwrap()[0].clone();
+        let p = b
+            .pairing()
+            .register(&ann, PendingSource::Mdns, now())
+            .unwrap();
+        assert_eq!(p.fingerprint, c.fingerprint());
+        assert_ne!(p.fingerprint, old_fp);
+        {
+            let s = b.store.lock().unwrap();
+            assert_eq!(s.list_pending(now()).unwrap().len(), 1);
+            assert_eq!(s.get_pending("n").unwrap().fingerprint, c.fingerprint());
+        }
+        assert!(audit_actions(&b).iter().any(|r| r.0 == "pairing.pending"
+            && r.1.starts_with("replaced:")
+            && r.1.contains(&old_fp)));
+        // The same announcement again changes nothing.
+        b.pairing()
+            .register(&ann, PendingSource::Mdns, now())
+            .unwrap();
+        assert_eq!(
+            audit_actions(&b)
+                .iter()
+                .filter(|r| r.1.starts_with("replaced:"))
+                .count(),
+            1
+        );
+        // Core A already has a node "n": the new announcement stays a conflict there.
+        let err = a
+            .pairing()
+            .register(&ann, PendingSource::Mdns, now())
+            .unwrap_err();
+        assert!(matches!(err, PairingError::Conflict(_)), "{err:?}");
+        assert!(a
+            .store
+            .lock()
+            .unwrap()
+            .list_pending(now())
+            .unwrap()
+            .is_empty());
+    })
+    .await
+    .expect("test timed out");
 }
 
 #[tokio::test]
-async fn reannounce_from_a_new_endpoint_updates_the_stale_endpoint() {
-    let e = Env::new();
-    let c = e.client("win-desktop", PApp::Client);
-    let (l, mdns) = listen(&c).await;
-    let mut ann = mdns.seen.lock().unwrap()[0].clone();
-    let first = e
-        .pairing()
-        .register(&ann, PendingSource::Mdns, now())
-        .unwrap();
-    ann.endpoint = "192.168.9.9:7000".into();
-    let moved = e
-        .pairing()
-        .register(&ann, PendingSource::Mdns, now())
-        .unwrap();
-    assert_eq!(
-        (moved.pairing_endpoint.as_str(), moved.address.as_str()),
-        ("192.168.9.9:7000", "192.168.9.9")
-    );
-    assert_eq!(
-        (moved.first_seen, moved.expires_at),
-        (first.first_seen, first.expires_at)
-    );
-    assert_eq!(
-        e.store.lock().unwrap().list_pending(now()).unwrap().len(),
-        1
-    );
-    // Announcing the real endpoint again makes approve work.
-    ann.endpoint = l.endpoint.to_string();
-    e.pairing()
-        .register(&ann, PendingSource::Mdns, now())
-        .unwrap();
-    e.pairing().approve("win-desktop", None, now()).await.unwrap();
-    l.wait().await;
-}
-
-/// The client committed Bound but core's record failed (or the acknowledgement was lost). The
-/// retry reaches a client that answers `already_bound` with the certificate it holds; core
-/// verifies that it issued it for this entry and completes the record.
-#[tokio::test]
-async fn lost_bound_ack_is_completed_idempotently_by_the_same_core() {
-    let e = Env::new();
-    let c = e.client("win-desktop", PApp::Client);
-    let (l, mdns) = listen(&c).await;
-    let mut ann = mdns.seen.lock().unwrap()[0].clone();
-    e.pairing()
-        .register(&ann, PendingSource::Mdns, now())
-        .unwrap();
-    let db = rusqlite::Connection::open(e.dir.path().join("db")).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER nope BEFORE INSERT ON audit_log
-         WHEN NEW.action = 'node.approve' AND NEW.outcome = 'ok'
-         BEGIN SELECT RAISE(ABORT, 'nope'); END;",
-    )
-    .unwrap();
-    assert!(e.pairing().approve("win-desktop", None, now()).await.is_err());
-    l.wait().await;
-    assert_eq!(c.state(), State::Bound);
-    db.execute_batch("DROP TRIGGER nope").unwrap();
-
-    // The client's listener is closed for good; a socket that still answers stands in for the
-    // retry reaching it (as `approve_reports_already_bound...`).
-    let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    ann.endpoint = sock.local_addr().unwrap().to_string();
-    let c2 = c.clone();
-    tokio::spawn(async move {
-        let (s, _) = sock.accept().await.unwrap();
-        let _ = c2.serve_connection(s, None).await;
-    });
-    e.pairing()
-        .register(&ann, PendingSource::Mdns, now())
-        .unwrap();
-    let node = e.pairing().approve("win-desktop", None, now()).await.unwrap();
-    assert_eq!(node.id, "win-desktop");
-    let s = e.store.lock().unwrap();
-    assert!(s.get_pending("win-desktop").is_err());
-    let certs = s.list_certificates("win-desktop").unwrap();
-    assert_eq!(certs.len(), 1);
-    assert_eq!(s.cert_status(&certs[0].serial).unwrap(), CertStatus::Valid);
-    assert!(certs[0].not_after > now() + 29 * 86_400);
-    // Its serial is the one the failed attempt audited.
-    let rows = s.list_audit().unwrap();
-    let failed = rows
-        .iter()
-        .find(|r| r.outcome.starts_with("failed: record"))
-        .unwrap();
-    let params: serde_json::Value = serde_json::from_str(&failed.params_json).unwrap();
-    assert_eq!(params["serial"].as_str().unwrap(), certs[0].serial);
-    assert!(rows
-        .iter()
-        .any(|r| r.action == "node.approve" && r.outcome == "ok"));
+async fn reannounce_keeps_primary_and_pins_fallback() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let e = Env::new();
+        let c = e.client("win-desktop", PApp::Client);
+        let (l, mdns) = listen(&c).await;
+        let mut ann = mdns.seen.lock().unwrap()[0].clone();
+        let first = e
+            .pairing()
+            .register(&ann, PendingSource::Mdns, now())
+            .unwrap();
+        ann.endpoint = "192.168.9.9:7000".into();
+        let moved = e
+            .pairing()
+            .register(&ann, PendingSource::Mdns, now())
+            .unwrap();
+        assert_eq!(
+            (moved.pairing_endpoint.as_str(), moved.address.as_str()),
+            (first.pairing_endpoint.as_str(), first.address.as_str())
+        );
+        assert_eq!(
+            (moved.first_seen, moved.expires_at),
+            (first.first_seen, first.expires_at)
+        );
+        assert_eq!(
+            e.store.lock().unwrap().list_pending(now()).unwrap().len(),
+            1
+        );
+        // Announcing the real endpoint again leaves the primary usable.
+        ann.endpoint = l.endpoint.to_string();
+        e.pairing()
+            .register(&ann, PendingSource::Mdns, now())
+            .unwrap();
+        e.pairing()
+            .approve("win-desktop", &c.fingerprint(), None, now())
+            .await
+            .unwrap();
+        l.wait().await;
+    })
+    .await
+    .expect("test timed out");
 }

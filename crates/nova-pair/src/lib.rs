@@ -11,7 +11,7 @@ mod client;
 mod core;
 mod wire;
 
-pub use crate::core::{connect, dial, BoundInfo, Contact, Dialed};
+pub use crate::core::{connect, dial, Contact, Dialed};
 pub use client::{
     Announcement, Announcer, ClientInfo, Listening, PairingClient, Peer, Served, State, Status,
 };
@@ -52,8 +52,12 @@ pub enum PairError {
     NotLan,
     /// The pairing endpoint could not be reached at all (refused, no route, timeout). A Bound
     /// client closes its listener for good, so this is also what a bound client looks like.
-    #[error("pairing endpoint unreachable: {0}")]
-    Unreachable(String),
+    #[error("pairing endpoint {addr} unreachable: {cause}")]
+    Unreachable {
+        addr: String,
+        #[source]
+        cause: std::io::Error,
+    },
     #[error("pairing bundle rejected: {0}")]
     BadBundle(String),
     #[error("pairing protocol error: {0}")]

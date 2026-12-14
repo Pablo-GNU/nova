@@ -18,20 +18,10 @@ pub struct Contact {
     pub hello: Hello,
 }
 
-/// What a Bound client answers instead of a session (§4.4).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BoundInfo {
-    /// SHA-384 of the CA certificate the client is pinned to.
-    pub core_fingerprint: String,
-    /// The client certificate it holds (DER). Not proof of anything until the core that claims to
-    /// have issued it verifies it against its own CA.
-    pub cert: Vec<u8>,
-}
-
 /// Outcome of [`dial`].
 pub enum Dialed {
     Open(Contact),
-    Bound(BoundInfo),
+    Bound { core_fingerprint: String },
 }
 
 /// Connects once to a pairing endpoint (`host:port`). With `expected_fp` (the approved pending
@@ -42,7 +32,7 @@ pub enum Dialed {
 pub async fn connect(endpoint: &str, expected_fp: Option<&str>) -> Result<Contact, PairError> {
     match dial(endpoint, expected_fp).await? {
         Dialed::Open(c) => Ok(c),
-        Dialed::Bound(_) => Err(PairError::AlreadyBound),
+        Dialed::Bound { .. } => Err(PairError::AlreadyBound),
     }
 }
 
@@ -51,8 +41,14 @@ pub async fn connect(endpoint: &str, expected_fp: Option<&str>) -> Result<Contac
 pub async fn dial(endpoint: &str, expected_fp: Option<&str>) -> Result<Dialed, PairError> {
     let tcp = timeout(STEP_TIMEOUT, TcpStream::connect(endpoint))
         .await
-        .map_err(|_| PairError::Unreachable("connect timed out".into()))?
-        .map_err(|e| PairError::Unreachable(e.to_string()))?;
+        .map_err(|_| PairError::Unreachable {
+            addr: endpoint.into(),
+            cause: std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"),
+        })?
+        .map_err(|cause| PairError::Unreachable {
+            addr: endpoint.into(),
+            cause,
+        })?;
     let cfg = pairing_client_config(expected_fp.map(str::to_owned))?;
     let name = ServerName::try_from("nova-pairing").expect("static name");
     let tls = timeout(
@@ -71,11 +67,8 @@ pub async fn dial(endpoint: &str, expected_fp: Option<&str>) -> Result<Dialed, P
     match ch.recv().await? {
         Msg::AlreadyBound {
             core: Some(core_fingerprint),
-            cert: Some(cert),
-        } => Ok(Dialed::Bound(BoundInfo {
-            core_fingerprint,
-            cert: unhex(&cert)?,
-        })),
+            ..
+        } => Ok(Dialed::Bound { core_fingerprint }),
         Msg::AlreadyBound { .. } => Err(PairError::AlreadyBound),
         Msg::Hello(h) if h.fingerprint == tls_fp => Ok(Dialed::Open(Contact { ch, hello: h })),
         Msg::Hello(_) => Err(PairError::Protocol(

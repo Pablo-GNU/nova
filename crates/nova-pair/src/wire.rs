@@ -49,14 +49,12 @@ pub struct Hello {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub(crate) enum Msg {
     Hello(Hello),
-    /// A Bound client's answer (§4.4). `core` is the SHA-384 of the pinned core CA certificate and
-    /// `cert` the pinned client certificate (DER, hex): the core that issued it can verify it
-    /// and complete a record whose `bound` acknowledgement was lost.
+    /// SHA-384 fingerprints of the pinned CA and client certificate, never the certificate.
     AlreadyBound {
         #[serde(default)]
         core: Option<String>,
         #[serde(default)]
-        cert: Option<String>,
+        cert_fingerprint: Option<String>,
     },
     CsrRequest,
     Csr {

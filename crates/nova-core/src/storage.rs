@@ -858,6 +858,15 @@ impl Store {
         expect_one(n, "pending node", id)
     }
 
+    /// Deletes a pending row only when both its id and reviewed fingerprint still match.
+    pub fn delete_pending_if_fingerprint(&self, id: &str, fingerprint: &str) -> Result<bool> {
+        self.guard_write()?;
+        Ok(self.conn.execute(
+            "DELETE FROM pending_nodes WHERE id = ?1 AND fingerprint = ?2",
+            params![id, fingerprint],
+        )? == 1)
+    }
+
     /// Deletes entries with `expires_at <= now`; returns how many.
     pub fn purge_expired_pending(&self, now: i64) -> Result<usize> {
         self.guard_write()?;

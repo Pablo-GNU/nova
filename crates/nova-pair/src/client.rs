@@ -302,6 +302,7 @@ async fn accept_loop<S, A, AF, H, HF>(
     HF: Future<Output = bool> + Send + 'static,
 {
     let (slots, mut conns, mut failures) = (Arc::new(Semaphore::new(max)), JoinSet::new(), 0u32);
+    let ips = Arc::new(Mutex::new(std::collections::HashSet::new()));
     loop {
         let permit = tokio::select! {
             biased;
@@ -314,8 +315,21 @@ async fn accept_loop<S, A, AF, H, HF>(
             r = accept() => match r {
                 Ok(acc) => {
                     failures = 0;
-                    let (serve, stop) = (serve.clone(), stop.clone());
+                    let ip = acc.peer.map(|p| p.remote.to_canonical());
+                    if let Some(ip) = ip {
+                        if !ips.lock().unwrap_or_else(|e| e.into_inner()).insert(ip) {
+                            continue;
+                        }
+                    }
+                    let (serve, stop, ips) = (serve.clone(), stop.clone(), ips.clone());
                     conns.spawn(async move {
+                        struct IpGuard(Arc<Mutex<std::collections::HashSet<IpAddr>>>, Option<IpAddr>);
+                        impl Drop for IpGuard {
+                            fn drop(&mut self) {
+                                if let Some(ip) = self.1 { self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&ip); }
+                            }
+                        }
+                        let _ip = IpGuard(ips, ip);
                         let _slot = permit;
                         if serve(acc).await {
                             stop.notify_one();
@@ -380,6 +394,29 @@ impl PairingClient {
         })))
     }
 
+    /// Read a durable status snapshot without locking, creating, or modifying state.
+    /// Concurrent reset can cause an error rather than a consistent snapshot.
+    pub fn inspect(dir: &Path, app: App) -> Result<Status, PairError> {
+        let key = PkiKey::load(&dir.join(KEY_FILE))?;
+        let pin = read_pin(dir, &key, app)?;
+        let mut status = Status {
+            state: State::Unpaired,
+            fingerprint: key.spki_fingerprint(),
+            node_id: None,
+            role: None,
+            core_fingerprint: None,
+            core_addrs: vec![],
+        };
+        if let Some(b) = pin {
+            status.state = State::Bound;
+            status.node_id = Some(b.node_id.clone());
+            status.role = Some(b.role.clone());
+            status.core_fingerprint = Some(nova_pki::sha384_hex(&unhex(&b.ca_cert)?));
+            status.core_addrs = b.core_addrs.clone();
+        }
+        Ok(status)
+    }
+
     /// Reloads the durable state (identity and pin) that another handle may have changed. The
     /// caller holds the directory gate. An Announcing handle stays Announcing unless the disk
     /// says Bound.
@@ -435,9 +472,7 @@ impl PairingClient {
         s
     }
 
-    /// What a Bound client says to everyone (§4.4): the pinned core's fingerprint and the
-    /// pinned client certificate. The core that issued the certificate recognizes it and
-    /// completes its record; any other core only learns that it was refused.
+    /// What a Bound client says to everyone (§4.4): the pinned certificate fingerprints.
     fn bound_msg(&self) -> Option<Msg> {
         let _gate = gate(&self.0.lock);
         let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
@@ -445,7 +480,7 @@ impl PairingClient {
         match &g.phase {
             Phase::Bound(b) => Some(Msg::AlreadyBound {
                 core: unhex(&b.ca_cert).ok().map(|c| nova_pki::sha384_hex(&c)),
-                cert: Some(b.client_cert.clone()),
+                cert_fingerprint: unhex(&b.client_cert).ok().map(|c| nova_pki::sha384_hex(&c)),
             }),
             _ => None,
         }
@@ -625,7 +660,7 @@ impl PairingClient {
                         Err(PairError::AlreadyBound) => {
                             let m = self.bound_msg().unwrap_or(Msg::AlreadyBound {
                                 core: None,
-                                cert: None,
+                                cert_fingerprint: None,
                             });
                             ch.send(&m).await?;
                             Ok(Served::AlreadyBound)
