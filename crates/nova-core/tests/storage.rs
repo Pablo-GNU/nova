@@ -930,3 +930,129 @@ fn pending_reannounce_replaces_expired_entry() {
     ));
     assert_eq!(s.get_pending("new").unwrap().expires_at, 900);
 }
+
+#[cfg(unix)]
+mod file_mode {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(p: &std::path::Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn new_database_is_created_0600_without_warnings() {
+        let (_d, p) = file_db();
+        let s = Store::open(&p).unwrap();
+        assert_eq!(mode(&p), 0o600);
+        assert!(s.warnings().is_empty());
+    }
+
+    #[test]
+    fn owned_0644_database_is_tightened_to_0600() {
+        let (_d, p) = file_db();
+        drop(Store::open(&p).unwrap());
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let s = Store::open(&p).unwrap();
+        assert_eq!(mode(&p), 0o600);
+        assert!(s.warnings().is_empty());
+    }
+
+    #[test]
+    fn read_only_archive_opens_and_verifies_chain() {
+        let (_d, p) = file_db();
+        {
+            let s = Store::open(&p).unwrap();
+            s.append_audit(&NewAuditEntry {
+                ts: 1,
+                actor: "a".into(),
+                action: "x".into(),
+                target_node: None,
+                params_json: "{}".into(),
+                outcome: "ok".into(),
+            })
+            .unwrap();
+        }
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let s = Store::open(&p).unwrap();
+        assert_eq!(s.verify_chain().unwrap(), ChainStatus::Valid { entries: 1 });
+        // group/other bits dropped, but the archive is not made writable
+        assert_eq!(mode(&p), 0o400);
+    }
+
+    #[test]
+    fn symlinked_database_tightens_the_target_through_the_handle() {
+        let (d, p) = file_db();
+        drop(Store::open(&p).unwrap());
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = d.path().join("link.db");
+        std::os::unix::fs::symlink(&p, &link).unwrap();
+        drop(Store::open(&link).unwrap());
+        assert_eq!(mode(&p), 0o600);
+    }
+
+    #[test]
+    fn special_names_leave_no_file_behind() {
+        let cwd = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        // run in a child with a temp cwd so a stray ":memory:" file would show up there
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "file_mode::special_names_child", "--nocapture"])
+            .envs([("NOVA_TEST_CHILD", "1")])
+            .current_dir(cwd.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        assert_eq!(std::fs::read_dir(cwd.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn special_names_child() {
+        if std::env::var_os("NOVA_TEST_CHILD").is_none() {
+            return;
+        }
+        let s = Store::open(":memory:").unwrap();
+        assert!(s.warnings().is_empty());
+        drop(s);
+        drop(Store::open("file::memory:").unwrap());
+    }
+}
+
+#[test]
+fn start_task_ttl_refusal_message_differs_from_wrong_state() {
+    let s = mem();
+    s.insert_node(&node("p")).unwrap();
+    s.insert_task(&task("t1", "p", TaskState::Queued, Some(60)))
+        .unwrap(); // created 1000, dies at 1060
+    let Err(Error::InvalidState(ttl_msg)) = s.start_task("t1", 1060) else {
+        panic!("expected InvalidState")
+    };
+    assert!(ttl_msg.contains("TTL elapsed"), "{ttl_msg}");
+    assert_eq!(s.get_task("t1").unwrap().state, TaskState::Queued);
+
+    s.insert_task(&task("t2", "p", TaskState::Queued, None))
+        .unwrap();
+    s.start_task("t2", 1).unwrap();
+    let Err(Error::InvalidState(state_msg)) = s.start_task("t2", 2) else {
+        panic!("expected InvalidState")
+    };
+    assert!(!state_msg.contains("TTL"), "{state_msg}");
+    assert!(
+        state_msg.contains("running -> running not allowed"),
+        "{state_msg}"
+    );
+
+    // an already-expired task is a wrong-state refusal, not a TTL one
+    s.insert_task(&task("t3", "p", TaskState::Queued, Some(10)))
+        .unwrap();
+    s.expire_queued(2000).unwrap();
+    let Err(Error::InvalidState(m)) = s.start_task("t3", 1) else {
+        panic!("expected InvalidState")
+    };
+    assert!(m.contains("expired -> running"), "{m}");
+}

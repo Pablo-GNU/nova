@@ -338,44 +338,90 @@ fn expect_one(changed: usize, entity: &'static str, key: &str) -> Result<()> {
     }
 }
 
-#[cfg(unix)]
-fn restrict_file_mode(path: &Path) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let io = Error::Io;
-    // `mode` applies only when the file is created.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-        .map_err(io)?;
-    let meta = std::fs::metadata(path).map_err(io)?;
-    if meta.permissions().mode() & 0o077 != 0 {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(io)?;
+/// SQLite names that are not plain filesystem paths: nothing to create or chmod.
+fn is_special_db_name(path: &Path) -> bool {
+    match path.to_str() {
+        Some(s) => s.is_empty() || s == ":memory:" || s.starts_with("file:"),
+        None => false,
     }
-    Ok(())
+}
+
+/// Makes sure the database file exists and has no group/other permission bits.
+///
+/// Everything goes through one opened handle (no path-based follow-up, so no
+/// TOCTOU window and no chmod of a swapped-in symlink). An existing file is opened
+/// read-only, so read-only archives work. Failing to tighten is not an error: it is
+/// returned as a warning.
+#[cfg(unix)]
+fn restrict_file_mode(path: &Path) -> Result<Option<String>> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if is_special_db_name(path) {
+        return Ok(None);
+    }
+    let file = match std::fs::OpenOptions::new().read(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // `mode` applies only when the file is created; `create_new` never
+            // touches a file that appeared in the meantime.
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::fs::File::open(path).map_err(Error::Io)?
+                }
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let mode = file.metadata().map_err(Error::Io)?.permissions().mode() & 0o7777;
+    if mode & 0o077 == 0 {
+        return Ok(None);
+    }
+    // Only clear group/other bits: a read-only archive stays read-only.
+    let tightened = mode & !0o077;
+    Ok(file
+        .set_permissions(std::fs::Permissions::from_mode(tightened))
+        .err()
+        .map(|e| {
+            format!(
+                "{}: mode {:04o} has group/other access and could not be tightened to {:04o}: {e}",
+                path.display(),
+                mode & 0o777,
+                tightened & 0o777
+            )
+        }))
 }
 
 #[cfg(not(unix))]
-fn restrict_file_mode(_path: &Path) -> Result<()> {
-    Ok(())
+fn restrict_file_mode(_path: &Path) -> Result<Option<String>> {
+    Ok(None)
 }
 
 /// Handle to the core database.
 pub struct Store {
     conn: Connection,
+    warnings: Vec<String>,
 }
 
 impl Store {
     /// Opens (creating if needed) the database file and applies pending migrations.
     ///
-    /// On Unix the file is created with mode `0600`, and an existing file with any
-    /// group/other permission bits is tightened to `0600` (not refused).
+    /// On Unix a new file is created with mode `0600`, and group/other bits of an
+    /// existing file are cleared through the opened handle (a read-only archive stays
+    /// read-only). If that fails the store still opens and the reason is available
+    /// from [`Store::warnings`]. `:memory:`, the empty path and `file:` URIs skip
+    /// this step.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        restrict_file_mode(path)?;
-        Self::init(Connection::open(path)?)
+        let warning = restrict_file_mode(path)?;
+        let mut store = Self::init(Connection::open(path)?)?;
+        store.warnings.extend(warning);
+        Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self> {
@@ -385,12 +431,19 @@ impl Store {
     fn init(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let s = Store { conn };
+        let s = Store {
+            conn,
+            warnings: Vec::new(),
+        };
         s.migrate()?;
         Ok(s)
     }
 
     fn migrate(&self) -> Result<()> {
+        // Up to date: no write transaction, so read-only archives open.
+        if self.schema_version()? == SCHEMA_VERSION {
+            return Ok(());
+        }
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let found = self.schema_version()?;
         if found > SCHEMA_VERSION {
@@ -405,6 +458,12 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Non-fatal problems met while opening, e.g. a database file whose group/other
+    /// access could not be removed. Empty in the normal case.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// Current `PRAGMA user_version`.
@@ -747,7 +806,16 @@ impl Store {
             .conn
             .execute(&sql, params![id, to.as_str(), at, exit_code, ttl_now])?;
         if n == 0 {
-            let cur = self.get_task(id)?.state;
+            let task = self.get_task(id)?;
+            let cur = task.state;
+            if let (Some(now), Some(ttl)) = (ttl_now, task.ttl_secs) {
+                if from.contains(&cur) && task.created_at + ttl <= now {
+                    return Err(Error::InvalidState(format!(
+                        "task {id}: TTL elapsed, cannot start (queued {}s ago, ttl {ttl}s)",
+                        now - task.created_at
+                    )));
+                }
+            }
             return Err(Error::InvalidState(format!(
                 "task {id}: {} -> {} not allowed",
                 cur.as_str(),

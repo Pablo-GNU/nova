@@ -13,8 +13,24 @@ plus `revoked_serials` (implementation detail, not in §7). Every TEXT primary k
 Timestamps are UTC Unix seconds (INTEGER) supplied by the caller. `tasks.ttl` is in seconds.
 Deleting a node cascades to its `certificates` and `tasks`; `audit_log` has no FK and is untouched.
 
-`Store::open` creates the database file with mode `0600` on Unix and tightens an existing file
-with group/other bits to `0600` (it does not refuse).
+**Migration v1 was edited in place before release** (commit c933bab added the NOT NULL keys,
+`revoked_serials` and the audit triggers to v1 without bumping `SCHEMA_VERSION`). Any development
+database created before c933bab keeps the old schema and `Store::open` will not upgrade it:
+delete and recreate it.
+
+## File mode
+
+On Unix, `Store::open(path)` works through a single opened file handle (no path-based check
+afterwards, so no TOCTOU window and no chmod of a swapped-in symlink):
+
+- a missing file is created with mode `0600`;
+- an existing file is opened read-only (never `write(true)`), so a read-only archive (e.g. `0444`)
+  opens and `verify_chain` works; it needs no write transaction when the schema is current;
+- group/other bits of an existing file are cleared (`0644` becomes `0600`; `0444` becomes `0400`,
+  it is not made writable);
+- if the bits cannot be cleared (e.g. the file belongs to another user) `open` still succeeds and
+  the reason is returned by `Store::warnings()`; callers should log it;
+- `:memory:`, the empty path and `file:` URIs skip all of this and create no file.
 
 ## Certificate revocation
 
@@ -29,7 +45,8 @@ and `Unknown` (never issued, or removed while not revoked). `revoke_certificate`
 
 Task transitions are single `UPDATE ... WHERE state IN (allowed sources)` statements, so concurrent
 connections cannot both win. `start_task(id, now)` also refuses a queued task whose TTL elapsed at
-`now`. `insert_pending(p, now)` atomically replaces an expired entry with the same id or
+`now`, with an `InvalidState` message saying "TTL elapsed" (a wrong-state refusal says
+"<from> -> <to> not allowed"). `insert_pending(p, now)` atomically replaces an expired entry with the same id or
 fingerprint. Invalid enum text stored in the database surfaces as `Error::Corrupt`.
 
 ## Audit chain
