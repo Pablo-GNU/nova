@@ -127,39 +127,35 @@ async fn connection(
     };
     let mut session = tokio::select! { _ = shutdown.changed() => return, result = setup => match result { Ok(s) => s, Err(e) => { eprintln!("connection: {e}"); return; } } };
     let id = session.peer().expect("TLS peer").id.clone();
-    let (sender, mut receiver) = mpsc::channel::<Envelope>(64);
-    let own = sender.downgrade();
     let deliver = {
-        let Ok(mut guard) = shared.lock() else { return };
+        let Ok(guard) = shared.lock() else { return };
         match Runtime::new(&guard.0).node_online(&id, now()) {
-            Ok(reconnect) => {
-                guard.1.insert(id.clone(), sender);
-                reconnect.deliver
-            }
+            Ok(reconnect) => reconnect.deliver,
             Err(e) => {
                 eprintln!("node online: {e}");
                 return;
             }
         }
     };
+    let (sender, mut receiver) = mpsc::channel::<Envelope>(64.max(deliver.len()));
+    let own = sender.downgrade();
     let mut unsent = 0;
     while unsent < deliver.len() {
-        let envelope = nova_proto::decode_frame(&deliver[unsent].request_json);
-        let sent = match envelope {
-            Ok(envelope) => tokio::select! {
-                _ = shutdown.changed() => false,
-                message = receiver.recv() => { drop(message); false },
-                result = session.send(&envelope) => result.is_ok(),
-            },
+        let envelope = match nova_proto::decode_frame(&deliver[unsent].request_json) {
+            Ok(envelope) => envelope,
             Err(e) => {
                 eprintln!("queued request: {e}");
-                false
+                break;
             }
         };
-        if !sent {
+        if sender.send(envelope).await.is_err() {
             break;
         }
         unsent += 1;
+    }
+    {
+        let Ok(mut guard) = shared.lock() else { return };
+        guard.1.insert(id.clone(), sender);
     }
     let reason = if unsent < deliver.len() {
         "delivery failed"
