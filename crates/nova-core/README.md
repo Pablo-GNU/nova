@@ -167,9 +167,11 @@ envelopes in arrival order. The sender closes after `exec.result`, final `fs.res
 Terminal results are forwarded only after their task and audit transaction commits. If persistence
 fails, core logs the failure, sends an `internal` error referring to the task (best effort), and
 closes the subscriber; the task remains `running` for later recovery. Queued tasks retain their
-subscriber across reconnect. Delivery and subscriber sends never block:
-a full or closed subscriber drops messages with a log; a failed outbound send uses the runtime's
-requeue/fail rules. Queue expiry or an undeliverable queued request closes its subscriber without
+subscriber across reconnect. Live delivery waits up to 10 seconds for session capacity, without
+holding the store lock. A timeout on a reachable node fails the task and returns `busy`, even for
+queue-opted-in tasks; a missing or closed session uses the runtime's offline requeue/fail rules.
+Subscriber sends never block: a full or closed subscriber drops messages with a log.
+Queue expiry or an undeliverable queued request closes its subscriber without
 a terminal envelope. The stream is in-memory and does not survive core restart.
 
 ### Child nodes

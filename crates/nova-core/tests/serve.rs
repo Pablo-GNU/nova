@@ -151,6 +151,86 @@ fn frame(id: &str, kind: &str, r: &str, p: serde_json::Value) -> nova_proto::Env
 }
 
 #[tokio::test]
+async fn dispatch_backpressure_times_out_busy() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, _gate, _) = gated_fixture().await;
+        let (_client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        for i in 0..63 {
+            let (request, envelope) = dispatch_request(&format!("fill-{i}"), None);
+            assert!(matches!(
+                server.dispatch(request, envelope).await.unwrap().outcome,
+                Dispatch::Deliver(_)
+            ));
+        }
+        let (request, envelope) = dispatch_request("busy", Some(60));
+        let result = server.dispatch(request, envelope).await.unwrap();
+        assert!(matches!(
+            result.outcome,
+            Dispatch::Rejected {
+                code: nova_proto::ErrorCode::Busy,
+                ..
+            }
+        ));
+        assert!(result.subscriber.is_none());
+        assert_eq!(store.get_task("busy").unwrap().state, Failed);
+        assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Online);
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn dispatch_backpressure_clears_and_delivers_result() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        for i in 0..63 {
+            let (request, envelope) = dispatch_request(&format!("fill-{i}"), None);
+            assert!(matches!(
+                server.dispatch(request, envelope).await.unwrap().outcome,
+                Dispatch::Deliver(_)
+            ));
+        }
+        let (request, envelope) = dispatch_request("waiting", None);
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            gate.send(true).unwrap();
+        };
+        let (result, ()) = tokio::join!(server.dispatch(request, envelope), release);
+        let result = result.unwrap();
+        assert!(matches!(result.outcome, Dispatch::Deliver(_)));
+        let mut subscriber = result.subscriber.unwrap();
+        for _ in 0..66 {
+            let Event::Message(e) = client.next().await.unwrap() else {
+                panic!("expected request")
+            };
+            if e.id == "waiting" {
+                client
+                    .send(&frame(
+                        "result",
+                        "exec.result",
+                        "waiting",
+                        serde_json::json!({"exit_code":0,"duration_ms":1,"truncated":false}),
+                    ))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        assert_eq!(subscriber.recv().await.unwrap().id, "result");
+        assert!(subscriber.recv().await.is_none());
+        assert_eq!(store.get_task("waiting").unwrap().state, Done);
+        assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Online);
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn probe_rollback() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (t, st, s, d, g, _) = gated_fixture().await;

@@ -19,6 +19,7 @@ use tokio::{
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+const DISPATCH_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Config {
     pub state_dir: PathBuf,
@@ -55,50 +56,74 @@ impl ServeHandle {
             )
             .into());
         }
-        let mut guard = self
-            .shared
-            .lock()
-            .map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
-        let at = now();
-        let mut outcome = Runtime::new(&guard.0).dispatch(request, at)?;
+        let (mut outcome, mut subscriber, sender) = {
+            let mut guard = self
+                .shared
+                .lock()
+                .map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
+            let outcome = Runtime::new(&guard.0).dispatch(request, now())?;
+            let subscriber = match &outcome {
+                Dispatch::Deliver(task) | Dispatch::Queued(task) => {
+                    let (sender, receiver) = mpsc::channel(64);
+                    guard.2.insert(task.id.clone(), sender);
+                    Some(receiver)
+                }
+                Dispatch::Rejected { .. } => None,
+            };
+            let sender = match &outcome {
+                Dispatch::Deliver(task) => guard.1.get(&task.node_id).map(|s| s.sender.clone()),
+                _ => None,
+            };
+            (outcome, subscriber, sender)
+        };
         if let Dispatch::Deliver(task) = &outcome {
             let id = task.id.clone();
             let node = task.node_id.clone();
-            let (sent, closed) = match guard.1.get(&node) {
-                None => (false, true),
-                Some(session) => match session.sender.try_send(envelope) {
-                    Ok(()) => (true, false),
-                    Err(mpsc::error::TrySendError::Closed(_)) => (false, true),
-                    Err(mpsc::error::TrySendError::Full(_)) => (false, false),
-                },
-            };
-            if !sent {
-                // A missing or closed session means presence is stale; a full live session remains online.
-                if closed {
-                    Runtime::new(&guard.0).node_offline(&node, "session missing", at)?;
+            let send = match &sender {
+                Some(sender) => {
+                    tokio::time::timeout(DISPATCH_SEND_TIMEOUT, sender.send(envelope)).await
                 }
-                let recovered = Runtime::new(&guard.0).requeue_undelivered(&node, &[id], at)?;
+                None => Ok(Err(mpsc::error::SendError(envelope))),
+            };
+            if !matches!(send, Ok(Ok(()))) {
+                let mut guard = self
+                    .shared
+                    .lock()
+                    .map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
+                let registered = guard.1.get(&node);
+                let closed = matches!(send, Ok(Err(_)));
+                let gone = registered.is_none()
+                    || (closed
+                        && sender.as_ref().is_some_and(|s| {
+                            registered.is_some_and(|entry| entry.sender.same_channel(s))
+                        }));
+                if gone {
+                    Runtime::new(&guard.0).node_offline(&node, "session missing", now())?;
+                }
+                let recovered = Runtime::new(&guard.0).requeue_undelivered(
+                    &node,
+                    std::slice::from_ref(&id),
+                    now(),
+                )?;
                 let task = recovered.into_iter().next().ok_or_else(|| {
                     storage::Error::InvalidState("undelivered task was not recovered".into())
                 })?;
                 outcome = if task.state == storage::TaskState::Queued {
                     Dispatch::Queued(task)
                 } else {
+                    guard.2.remove(&id);
+                    subscriber = None;
                     Dispatch::Rejected {
-                        code: nova_proto::ErrorCode::Offline,
+                        code: if gone {
+                            nova_proto::ErrorCode::Offline
+                        } else {
+                            nova_proto::ErrorCode::Busy
+                        },
                         message: format!("node {node} delivery failed"),
                     }
                 };
             }
         }
-        let subscriber = match &outcome {
-            Dispatch::Deliver(task) | Dispatch::Queued(task) => {
-                let (sender, receiver) = mpsc::channel(64);
-                guard.2.insert(task.id.clone(), sender);
-                Some(receiver)
-            }
-            Dispatch::Rejected { .. } => None,
-        };
         Ok(Dispatched {
             outcome,
             subscriber,
