@@ -6,7 +6,7 @@ use crate::{
 use nova_link::{Acceptor, CertStatus, Event, HelloPolicy};
 use nova_proto::{Envelope, Message};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -73,7 +73,7 @@ pub(super) async fn dispatch(
             storage::Error::InvalidState("dispatch request and envelope differ".into()).into(),
         );
     }
-    let (mut outcome, mut subscriber, sender) = {
+    let (mut outcome, mut subscriber, sender, mut cancellation) = {
         let mut guard = shared
             .lock()
             .map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
@@ -90,17 +90,23 @@ pub(super) async fn dispatch(
             Dispatch::Deliver(task) => guard.1.get(&task.node_id).map(|s| s.sender.clone()),
             _ => None,
         };
-        (outcome, subscriber, sender)
+        let cancellation = if let Dispatch::Deliver(task) = &outcome {
+            guard.3.insert(task.id.clone());
+            Some(DispatchGuard {
+                shared: shared.clone(),
+                id: task.id.clone(),
+                node: task.node_id.clone(),
+                armed: true,
+            })
+        } else {
+            None
+        };
+        (outcome, subscriber, sender, cancellation)
     };
     if let Dispatch::Deliver(task) = &outcome {
         let id = task.id.clone();
         let node = task.node_id.clone();
-        let mut cancellation = DispatchGuard {
-            shared: shared.clone(),
-            id: id.clone(),
-            node: node.clone(),
-            armed: true,
-        };
+        let cancellation = cancellation.as_mut().expect("deliver guard");
         let deadline = tokio::time::Instant::now() + DISPATCH_SEND_TIMEOUT;
         let mut sender = sender;
         let mut envelope = envelope;
@@ -108,7 +114,14 @@ pub(super) async fn dispatch(
             if let Some(current) = sender.take() {
                 match tokio::time::timeout_at(deadline, current.send(envelope)).await {
                     Ok(Ok(())) => {
+                        let mut guard = shared.lock().map_err(|_| {
+                            storage::Error::InvalidState("serve lock poisoned".into())
+                        })?;
+                        guard.3.remove(&id);
                         cancellation.armed = false;
+                        if !guard.1.contains_key(&node) {
+                            close_subscriber(&mut guard.2, &id, "node went offline");
+                        }
                         break None;
                     }
                     Ok(Err(error)) => {
@@ -170,6 +183,7 @@ pub(super) async fn dispatch(
                     message: format!("node {node} delivery failed"),
                 }
             };
+            guard.3.remove(&id);
             cancellation.armed = false;
         }
     }
@@ -240,6 +254,7 @@ pub async fn start_with_cleanup_interval(
         store,
         HashMap::<String, SessionEntry>::new(),
         HashMap::new(),
+        HashSet::new(),
     )));
     let handle_shared = shared.clone();
     let check = shared.clone();
@@ -371,6 +386,7 @@ pub(super) type Shared = Arc<
         Store,
         HashMap<String, SessionEntry>,
         HashMap<String, mpsc::Sender<Envelope>>,
+        HashSet<String>,
     )>,
 >;
 struct DispatchGuard {
@@ -387,6 +403,7 @@ impl Drop for DispatchGuard {
         }
         match self.shared.lock() {
             Ok(mut guard) => {
+                guard.3.remove(&self.id);
                 guard.2.remove(&self.id);
                 if let Err(error) = Runtime::new(&guard.0).requeue_undelivered(
                     &self.node,
@@ -531,11 +548,9 @@ async fn connection(
                     }
                     continue;
                 }
-                let sent = tokio::select! {
-                    _ = shutdown.changed() => { failed = Some(envelope); break "shutdown"; },
-                    _ = replaced.notified() => { failed = Some(envelope); break "replaced"; },
-                    sent = session.send(&envelope) => sent,
-                };
+                // A started write must finish on its own: cancelling it can leave a
+                // delivered frame classified as unwritten and cause duplicate execution.
+                let sent = session.send(&envelope).await;
                 if sent.is_err() {
                     failed = Some(envelope);
                     break "delivery failed";
@@ -606,11 +621,13 @@ async fn connection(
             } else {
                 let ids: Vec<_> = guard.2.keys().cloned().collect();
                 for task_id in ids {
-                    if guard.0.get_task(&task_id).is_ok_and(|task| {
-                        task.node_id == id
-                            && task.state == storage::TaskState::Running
-                            && task.ttl_secs.is_none()
-                    }) {
+                    if !guard.3.contains(&task_id)
+                        && guard.0.get_task(&task_id).is_ok_and(|task| {
+                            task.node_id == id
+                                && task.state == storage::TaskState::Running
+                                && task.ttl_secs.is_none()
+                        })
+                    {
                         close_subscriber(&mut guard.2, &task_id, "node went offline");
                     }
                 }
@@ -799,7 +816,7 @@ mod tests {
                 store.insert_task(&Task { id: id.into(), node_id: "node".into(), kind: "exec.request".into(), request_json: request.clone(), state: TaskState::Running, created_at: now(), started_at: Some(now()), finished_at: None, exit_code: None, ttl_secs: Some(60) }).unwrap();
                 envelopes.push(nova_proto::decode_frame(&request).unwrap());
             }
-            let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new())));
+            let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new())));
             let (sender, receiver) = mpsc::channel(1);
             drop(receiver);
             forward_unwritten(&shared, "node", sender, envelopes).await;

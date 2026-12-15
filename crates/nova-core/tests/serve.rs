@@ -1025,6 +1025,39 @@ async fn fill(s: &serve::ServeHandle) {
 }
 
 #[tokio::test]
+async fn disconnect_reconnect_preserves_waiting_dispatch_subscriber() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_t, store, server, dial, gate, _) = gated_fixture().await;
+        let (client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        fill(&server).await;
+        let (request, envelope) = dispatch_request("in-flight", None);
+        let (dispatched, mut replacement) = {
+        let future = server.dispatch(request, envelope);
+        tokio::pin!(future);
+        tokio::select! { biased; _ = &mut future => panic!("dispatch should wait"), _ = tokio::task::yield_now() => {} }
+        drop(client);
+        wait_status(&store, NodeStatus::Offline).await;
+        let (replacement, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        (future.await.unwrap(), replacement)
+        };
+        assert!(matches!(dispatched.outcome, Dispatch::Deliver(_)));
+        let mut subscriber = dispatched.subscriber.unwrap();
+        gate.send(true).unwrap();
+        loop {
+            let Event::Message(envelope) = replacement.next().await.unwrap() else { continue };
+            if envelope.id == "in-flight" { break; }
+        }
+        replacement.send(&frame("actual-result", "exec.result", "in-flight", serde_json::json!({"exit_code":0,"duration_ms":1,"truncated":false}))).await.unwrap();
+        assert_eq!(subscriber.recv().await.unwrap().id, "actual-result");
+        assert!(subscriber.recv().await.is_none());
+        assert_eq!(store.get_task("in-flight").unwrap().state, Done);
+        drop(replacement);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn risk4_replace() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_t, st, s, d, g, _) = gated_fixture().await;

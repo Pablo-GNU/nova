@@ -183,7 +183,9 @@ subscriber across reconnect. Live delivery waits up to 10 seconds for session ca
 holding the store lock. A timeout on a reachable node fails the task and returns `busy`, even for
 queue-opted-in tasks; a missing or closed session uses the runtime's offline requeue/fail rules.
 If a session is replaced during that wait, dispatch retries the current sender within the original
-deadline. Cancelling dispatch before hand-off removes its subscriber and applies the runtime's
+deadline; a disconnect does not close the subscriber while that dispatch remains in flight. Once a
+session write starts, it completes or reaches its own write deadline before shutdown or replacement
+is handled, avoiding cancellation of a possibly delivered frame. Cancelling dispatch before hand-off removes its subscriber and applies the runtime's
 undelivered requeue/fail rules; after hand-off the session owns delivery. Recovery on cancellation
 is best effort if storage or the shared lock fails, and such failures are logged.
 Subscriber sends never block: stream messages may be dropped under backpressure (counted in the log),
