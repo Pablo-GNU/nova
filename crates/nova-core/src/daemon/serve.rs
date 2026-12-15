@@ -217,6 +217,12 @@ pub async fn start_with_cleanup_interval(
     let operator = super::operator::bind(&config.state_dir.join("operator.sock")).await?;
     Runtime::new(&store).reset_all_offline(now())?;
     let local_addr = listener.local_addr()?;
+    #[cfg(unix)]
+    let pairing = Arc::new(super::operator::PairingState {
+        store: Mutex::new(Store::open(config.state_dir.join("core.db"))?),
+        ca: nova_pki::Ca::load(&config.state_dir.join("ca"))?,
+        config: crate::pairing::PairingConfig::new(vec![local_addr.to_string()]),
+    });
     let shared: Shared = Arc::new(Mutex::new((
         store,
         HashMap::<String, SessionEntry>::new(),
@@ -276,7 +282,7 @@ pub async fn start_with_cleanup_interval(
                     tokio::select! {
                         _ = operator_shutdown.changed() => break,
                         result = operator.accept() => match result {
-                            Ok((stream, _)) => { connections.spawn(super::operator::connection(stream, operator_shared.clone(), operator_shutdown.clone())); },
+                            Ok((stream, _)) => { connections.spawn(super::operator::connection(stream, operator_shared.clone(), pairing.clone(), operator_shutdown.clone())); },
                             Err(e) => { eprintln!("operator accept: {e}"); tokio::time::sleep(Duration::from_millis(50)).await; }
                         },
                         Some(_) = connections.join_next(), if !connections.is_empty() => {},

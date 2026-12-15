@@ -8,6 +8,14 @@ pub struct Request {
     pub op: String,
     #[serde(default)]
     pub pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Node {
@@ -28,6 +36,11 @@ pub struct PendingNode {
     pub expires_at: i64,
 }
 #[derive(Debug, Serialize, Deserialize)]
+pub struct ApprovedNode {
+    pub id: String,
+    pub role: String,
+}
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OperatorError {
     pub code: String,
     pub message: String,
@@ -41,13 +54,28 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<Vec<PendingNode>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_node: Option<PendingNode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<ApprovedNode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<OperatorError>,
 }
 
 #[cfg(unix)]
 mod server {
     use super::*;
-    use crate::daemon::serve::{now, Shared};
+    use crate::{
+        daemon::serve::{now, Shared},
+        pairing::{Pairing, PairingConfig, PairingError},
+        storage::{Role, Store},
+    };
+    use std::sync::{Arc, Mutex};
+
+    pub(crate) struct PairingState {
+        pub store: Mutex<Store>,
+        pub ca: nova_pki::Ca,
+        pub config: PairingConfig,
+    }
     use std::{
         io,
         os::unix::fs::{FileTypeExt, PermissionsExt},
@@ -90,6 +118,7 @@ mod server {
     pub(crate) async fn connection(
         stream: UnixStream,
         shared: Shared,
+        pairing: Arc<PairingState>,
         mut shutdown: watch::Receiver<bool>,
     ) {
         let (reader, mut writer) = stream.into_split();
@@ -97,7 +126,7 @@ mod server {
         loop {
             let line = tokio::select! { _ = shutdown.changed() => break, line = lines.next_line() => match line { Ok(Some(line)) => line, _ => break } };
             let response = match serde_json::from_str::<Request>(&line) {
-                Ok(request) => respond(request, &shared),
+                Ok(request) => respond(request, &shared, &pairing).await,
                 Err(e) => failure(Value::Null, "invalid", &e.to_string()),
             };
             let mut json = match serde_json::to_vec(&response) {
@@ -108,19 +137,103 @@ mod server {
             tokio::select! { _ = shutdown.changed() => break, result = writer.write_all(&json) => if result.is_err() { break } }
         }
     }
+    fn pending_node(n: crate::storage::PendingNode) -> PendingNode {
+        PendingNode {
+            id: n.id,
+            name: n.name,
+            address: n.address,
+            os: n.os,
+            user: n.user,
+            fingerprint: n.fingerprint,
+            app: n.app.as_str().into(),
+            expires_at: n.expires_at,
+        }
+    }
     fn failure(id: Value, code: &str, message: &str) -> Response {
         Response {
             id,
             ok: false,
             nodes: None,
             pending: None,
+            pending_node: None,
+            node: None,
             error: Some(OperatorError {
                 code: code.into(),
                 message: message.into(),
             }),
         }
     }
-    fn respond(request: Request, shared: &Shared) -> Response {
+    async fn respond(request: Request, shared: &Shared, state: &PairingState) -> Response {
+        if request.op == "node.add" || request.op == "node.approve" {
+            let pairing = Pairing::new(&state.store, &state.ca, state.config.clone());
+            let id = request.id;
+            let mut response = Response {
+                id: id.clone(),
+                ok: true,
+                nodes: None,
+                pending: None,
+                pending_node: None,
+                node: None,
+                error: None,
+            };
+            let result = if request.op == "node.add" {
+                let Some(address) = request.address else {
+                    return failure(id, "invalid", "missing address");
+                };
+                pairing.add(&address, now()).await.map(|p| {
+                    response.pending_node = Some(pending_node(p));
+                })
+            } else {
+                let (Some(node_id), Some(fingerprint)) = (request.node_id, request.fingerprint)
+                else {
+                    return failure(id, "invalid", "missing node_id or fingerprint");
+                };
+                let role = match request.role.as_deref() {
+                    None => None,
+                    Some("node") => Some(Role::Node),
+                    Some("control") => Some(Role::Control),
+                    _ => return failure(id, "invalid", "invalid role"),
+                };
+                pairing
+                    .approve(&node_id, &fingerprint, role, now())
+                    .await
+                    .map(|n| {
+                        response.node = Some(ApprovedNode {
+                            id: n.id,
+                            role: n.role.as_str().into(),
+                        });
+                    })
+            };
+            return match result {
+                Ok(()) => response,
+                Err(e) => {
+                    let code = match &e {
+                        PairingError::NotFound(_) => "not_found",
+                        PairingError::Expired(_)
+                        | PairingError::RoleMismatch { .. }
+                        | PairingError::FingerprintChanged(_)
+                        | PairingError::IssuedKeyMismatch(_)
+                        | PairingError::Conflict(_)
+                        | PairingError::BoundUnrecorded => "conflict",
+                        PairingError::InvalidFingerprint => "invalid",
+                        PairingError::Unreachable { .. } | PairingError::AddUnreachable { .. } => {
+                            "offline"
+                        }
+                        PairingError::Pair(nova_pair::PairError::AlreadyBound) => "already_bound",
+                        PairingError::Pair(
+                            nova_pair::PairError::NotLan
+                            | nova_pair::PairError::Rejected(_)
+                            | nova_pair::PairError::BadBundle(_),
+                        ) => "denied",
+                        PairingError::Pair(nova_pair::PairError::Timeout(_)) => "timeout",
+                        PairingError::Pair(_) | PairingError::Pki(_) | PairingError::Store(_) => {
+                            "internal"
+                        }
+                    };
+                    failure(id, code, &e.to_string())
+                }
+            };
+        }
         if request.op != "node.list" {
             return failure(request.id, "unsupported", "unsupported operation");
         }
@@ -133,26 +246,13 @@ mod server {
             ok: true,
             nodes: None,
             pending: None,
+            pending_node: None,
+            node: None,
             error: None,
         };
         if request.pending {
             match guard.0.list_pending(now()) {
-                Ok(rows) => {
-                    response.pending = Some(
-                        rows.into_iter()
-                            .map(|n| PendingNode {
-                                id: n.id,
-                                name: n.name,
-                                address: n.address,
-                                os: n.os,
-                                user: n.user,
-                                fingerprint: n.fingerprint,
-                                app: n.app.as_str().into(),
-                                expires_at: n.expires_at,
-                            })
-                            .collect(),
-                    )
-                }
+                Ok(rows) => response.pending = Some(rows.into_iter().map(pending_node).collect()),
                 Err(_) => return failure(response.id, "internal", "store unavailable"),
             }
         } else {
@@ -176,4 +276,4 @@ mod server {
     }
 }
 #[cfg(unix)]
-pub(super) use server::{bind, connection};
+pub(super) use server::{bind, connection, PairingState};

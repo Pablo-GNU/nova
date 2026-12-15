@@ -29,7 +29,7 @@ certificates are refused permanently. `daemon::serve::start` exposes an in-proce
 
 On Unix, `serve` listens at `<state-dir>/operator.sock` with mode `0600` for the core user. A stale socket is removed on startup only if connecting is refused; a live listener or non-socket path is never replaced. The socket may remain after shutdown and is recovered on the next start. State directories should remain private.
 
-The local protocol is newline-delimited JSON: each request has `id`, `op` and (for `node.list`) `pending`; each response echoes `id` and has `ok` plus `nodes`, `pending`, or an `error` with `code` and `message`. Unknown operations return `unsupported`. Use the `nova` CLI for node lists.
+The local protocol is newline-delimited JSON. `node.list` accepts `pending`; `node.add` takes `address` and returns `pending_node`; `node.approve` takes `node_id`, `fingerprint`, and optional `role`, returning `node` with id and role. Responses echo `id` and contain `ok` or an error code and message. Unknown operations return `unsupported`. Pairing uses a separate SQLite handle and the loaded CA. The bundle advertises the actual listen socket address; configure a reachable non-wildcard address for remote clients.
 
 ## Schema
 

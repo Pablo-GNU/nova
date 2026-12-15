@@ -8,6 +8,39 @@ use nova_core::{
 };
 use std::{process::Command, time::Duration};
 
+struct Noop;
+impl nova_pair::Announcer for Noop {
+    fn announce(&self, _: &nova_pair::Announcement) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn withdraw(&self) {}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn add_and_approve_output() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("core");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+        let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        let client = nova_pair::PairingClient::open(&tmp.path().join("client"), nova_pair::App::Client, nova_pair::ClientInfo { name: "Desk".into(), os: "linux".into(), user: "user".into() }).unwrap();
+        let listener = client.start(std::sync::Arc::new(Noop), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_nova")).arg("--state-dir").arg(&dir).args(args).output().unwrap();
+        let out = run(&["node", "add", &listener.endpoint.to_string()]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("ID\tNAME\tADDRESS\tOS\tUSER\tFINGERPRINT\ndesk\tDesk\t127.0.0.1\tlinux\tuser\t{}\n", client.fingerprint()));
+        assert!(out.stderr.is_empty());
+        let out = run(&["node", "approve", "desk", "--fingerprint", &client.fingerprint()]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, b"approved desk as node\n");
+        assert!(out.stderr.is_empty());
+        listener.wait().await;
+        assert_eq!(client.state(), nova_pair::State::Bound);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lists_approved_and_pending() {
     tokio::time::timeout(Duration::from_secs(20), async {

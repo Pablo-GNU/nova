@@ -1,3 +1,3 @@
 # nova CLI
 
-`nova [--state-dir DIR] node list [--pending]` lists approved or pending nodes through the local core operator socket. The default state directory is `$XDG_STATE_HOME/nova-core` when absolute, otherwise `~/.local/state/nova-core`. Run on the core host as its user.
+`nova [--state-dir DIR] node list [--pending]` lists approved or pending nodes through the local core operator socket. `nova node add <address>` contacts an unpaired client's listener and prints its pending details. Compare its fingerprint with `nova-client fingerprint`, then run `nova node approve <id> --fingerprint <hex> [--role node|control]`. Approval prints `approved <id> as <role>`; errors go to stderr. The role defaults to the announced app. The default state directory is `$XDG_STATE_HOME/nova-core` when absolute, otherwise `~/.local/state/nova-core`. Run on the core host as its user.
