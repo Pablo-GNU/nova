@@ -1195,6 +1195,170 @@ async fn operator_exec_streams_result() {
     }).await.unwrap();
 }
 
+fn add_child(store: &Store) {
+    let mut child = store.get_node("node").unwrap();
+    child.id = "node/wsl".into();
+    child.parent_id = Some("node".into());
+    child.fingerprint = "child".into();
+    store.insert_node(&child).unwrap();
+}
+
+fn child_request(id: &str, ttl: Option<i64>) -> (DispatchRequest, nova_proto::Envelope) {
+    let (mut request, mut envelope) = dispatch_request(id, ttl);
+    envelope.node = "node/wsl".into();
+    request.node_id = envelope.node.clone();
+    request.request_json = serde_json::to_string(&envelope).unwrap();
+    (request, envelope)
+}
+
+fn child_frame(
+    id: &str,
+    kind: &str,
+    reference: Option<&str>,
+    payload: serde_json::Value,
+) -> nova_proto::Envelope {
+    nova_proto::decode_frame(&serde_json::json!({"v":1,"id":id,"node":"node/wsl","type":kind,"ref":reference,"payload":payload}).to_string()).unwrap()
+}
+
+async fn child_online(client: &mut nova_link::Session, store: &Store) {
+    client.send(&child_frame("child-inventory", "inventory.report", None, serde_json::json!({"hostname":"wsl","os":"linux","os_version":"1","arch":"x","user":"u","cpu_cores":1,"ram_total_bytes":2,"disk_total_bytes":3,"ips":[],"tools":[]}))).await.unwrap();
+    while store.get_node("node/wsl").unwrap().status != NodeStatus::Online {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn child_busy_and_cancel_recover_under_child() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, _gate, _) = gated_fixture().await;
+        add_child(&store);
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        child_online(&mut client, &store).await;
+        fill(&server).await;
+        let (r, e) = child_request("child-busy", Some(60));
+        let result = tokio::time::timeout(Duration::from_secs(2), server.dispatch(r, e))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result.outcome,
+            Dispatch::Rejected {
+                code: nova_proto::ErrorCode::Busy,
+                ..
+            }
+        ));
+        assert!(result.subscriber.is_none());
+        assert_eq!(store.get_task("child-busy").unwrap().state, Failed);
+        assert_eq!(
+            store.get_node("node/wsl").unwrap().status,
+            NodeStatus::Online
+        );
+        let (r, e) = child_request("child-cancel", Some(60));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), server.dispatch(r, e))
+                .await
+                .is_err()
+        );
+        assert_eq!(store.get_task("child-cancel").unwrap().state, Failed);
+        assert!(!server.has_subscriber("child-cancel"));
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn child_revoked_and_unknown_parent_refused() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, dial, gate, _) = gated_fixture().await;
+        add_child(&store);
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        gate.send(true).unwrap();
+        for _ in 0..2 { client.next().await.unwrap(); }
+        child_online(&mut client, &store).await;
+        store.set_node_status("node/wsl", NodeStatus::Revoked).unwrap();
+        let (r, e) = child_request("revoked-child", None);
+        assert!(matches!(server.dispatch(r, e).await.unwrap().outcome, Dispatch::Rejected { code: nova_proto::ErrorCode::NotFound, .. }));
+        assert!(store.get_task("revoked-child").is_err());
+        // Construct an orphan that normal foreign-key checks prevent, to exercise fail-closed routing.
+        let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF; UPDATE nodes SET parent_id='missing', status='online' WHERE id='node/wsl';").unwrap();
+        let (r, e) = child_request("orphan-child", None);
+        assert!(matches!(server.dispatch(r, e).await.unwrap().outcome, Dispatch::Rejected { .. }));
+        assert!(store.get_task("orphan-child").is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(200), client.next()).await.is_err());
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn operator_exec_child_streams_result() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, dial, gate, _) = gated_fixture().await;
+        add_child(&store);
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        gate.send(true).unwrap();
+        for _ in 0..2 { client.next().await.unwrap(); }
+        child_online(&mut client, &store).await;
+        let socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+        let (reader, mut writer) = socket.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        writer.write_all(b"{\"id\":42,\"op\":\"exec\",\"node\":\"node/wsl\",\"argv\":[\"true\"]}\n").await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&lines.next_line().await.unwrap().unwrap()).unwrap(), serde_json::json!({"id":42,"event":"accepted"}));
+        let Event::Message(request) = client.next().await.unwrap() else { panic!("expected exec") };
+        assert_eq!(request.node, "node/wsl");
+        assert_eq!(request.message.type_name(), "exec.request");
+        client.send(&child_frame("chunk", "exec.stream", Some(&request.id), serde_json::json!({"stream":"stdout","chunk":"aGkK","seq":0}))).await.unwrap();
+        client.send(&child_frame("result", "exec.result", Some(&request.id), serde_json::json!({"exit_code":3,"duration_ms":1,"truncated":false}))).await.unwrap();
+        for expected in [serde_json::json!({"id":42,"event":"stdout","data":"hi\n"}), serde_json::json!({"id":42,"ok":true,"event":"exit","code":3,"timed_out":false,"cancelled":false})] {
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&lines.next_line().await.unwrap().unwrap()).unwrap(), expected);
+        }
+        assert!(lines.next_line().await.unwrap().is_none());
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn replacement_delivers_child_after_online_report() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, gate, handoff) = gated_fixture().await;
+        add_child(&store);
+        let (mut first, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        child_online(&mut first, &store).await;
+        let (r, e) = child_request("replacement-child", Some(60));
+        assert!(matches!(
+            server.dispatch(r, e).await.unwrap().outcome,
+            Dispatch::Deliver(_)
+        ));
+        let (mut replacement, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        handoff.notified().await;
+        assert_eq!(store.get_task("replacement-child").unwrap().state, Queued);
+        child_online(&mut replacement, &store).await;
+        gate.send(true).unwrap();
+        let mut found = false;
+        for _ in 0..3 {
+            let Event::Message(e) = replacement.next().await.unwrap() else {
+                panic!("expected request")
+            };
+            if e.id == "replacement-child" {
+                assert_eq!(e.node, "node/wsl");
+                found = true;
+            }
+        }
+        assert!(found);
+        assert_eq!(store.get_task("replacement-child").unwrap().state, Running);
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
 async fn fill(s: &serve::ServeHandle) {
     for i in 0..63 {
         let (r, e) = dispatch_request(&format!("b{i}"), None);
