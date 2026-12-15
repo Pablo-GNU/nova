@@ -82,7 +82,7 @@ mod server {
         path::Path,
     };
     use tokio::{
-        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::{UnixListener, UnixStream},
         sync::watch,
     };
@@ -115,19 +115,51 @@ mod server {
         Ok(listener)
     }
 
+    fn same_uid(peer: u32, current: u32) -> bool {
+        peer == current
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn uid_comparison() {
+        assert!(same_uid(42, 42));
+        assert!(!same_uid(43, 42));
+    }
+
     pub(crate) async fn connection(
         stream: UnixStream,
         shared: Shared,
         pairing: Arc<PairingState>,
         mut shutdown: watch::Receiver<bool>,
     ) {
+        match stream.peer_cred() {
+            Ok(cred) if same_uid(cred.uid(), rustix::process::geteuid().as_raw()) => {}
+            Ok(cred) => {
+                eprintln!("operator: refused uid {}", cred.uid());
+                return;
+            }
+            Err(error) => {
+                eprintln!("operator: peer credentials: {error}");
+                return;
+            }
+        }
         let (reader, mut writer) = stream.into_split();
-        let mut lines = BufReader::new(reader).lines();
+        let mut reader = BufReader::new(reader);
         loop {
-            let line = tokio::select! { _ = shutdown.changed() => break, line = lines.next_line() => match line { Ok(Some(line)) => line, _ => break } };
-            let response = match serde_json::from_str::<Request>(&line) {
-                Ok(request) => respond(request, &shared, &pairing).await,
-                Err(e) => failure(Value::Null, "invalid", &e.to_string()),
+            let mut line = Vec::new();
+            let mut limited = (&mut reader).take(65538);
+            let read = tokio::select! { _ = shutdown.changed() => break, result = limited.read_until(b'\n', &mut line) => match result { Ok(n) => n, Err(_) => break } };
+            if read == 0 {
+                break;
+            }
+            let too_large = line.len() - usize::from(line.last() == Some(&b'\n')) > 65536;
+            let response = if too_large {
+                failure(Value::Null, "invalid", "request too large")
+            } else {
+                match serde_json::from_slice::<Request>(&line) {
+                    Ok(request) => respond(request, &shared, &pairing).await,
+                    Err(e) => failure(Value::Null, "invalid", &e.to_string()),
+                }
             };
             let mut json = match serde_json::to_vec(&response) {
                 Ok(json) => json,
@@ -135,6 +167,9 @@ mod server {
             };
             json.push(b'\n');
             tokio::select! { _ = shutdown.changed() => break, result = writer.write_all(&json) => if result.is_err() { break } }
+            if too_large {
+                break;
+            }
         }
     }
     fn pending_node(n: crate::storage::PendingNode) -> PendingNode {

@@ -27,7 +27,7 @@ certificates are refused permanently. `daemon::serve::start` exposes an in-proce
 
 ## Operator socket
 
-On Unix, `serve` listens at `<state-dir>/operator.sock` with mode `0600` for the core user. A stale socket is removed on startup only if connecting is refused; a live listener or non-socket path is never replaced. The socket may remain after shutdown and is recovered on the next start. State directories should remain private.
+On Unix, `serve` listens at `<state-dir>/operator.sock` with mode `0600` for the core user. A stale socket is removed on startup only if connecting is refused; a live listener or non-socket path is never replaced. The socket may remain after shutdown and is recovered on the next start. Serve refuses a state directory with group or other permission bits; the private directory protects the bind-to-chmod interval. Each peer's UID must match the core's effective UID. Requests are limited to 64 KiB per line; oversized requests receive `invalid: request too large` and the connection closes.
 
 The local protocol is newline-delimited JSON. `node.list` accepts `pending`; `node.add` takes `address` and returns `pending_node`; `node.approve` takes `node_id`, `fingerprint`, and optional `role`, returning `node` with id and role; `node.revoke` takes `node_id`, atomically revokes all its certificates, marks it revoked, audits the action, and closes its live session. Responses echo `id` and contain `ok` or an error code and message. Unknown operations return `unsupported`. Pairing uses a separate SQLite handle and the loaded CA. The bundle advertises the actual listen socket address; configure a reachable non-wildcard address for remote clients.
 

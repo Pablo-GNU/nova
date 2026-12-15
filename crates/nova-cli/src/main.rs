@@ -91,10 +91,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             request.role = role.clone();
         }
     }
-    let mut stream = UnixStream::connect(dir.join("operator.sock"))?;
+    let path = dir.join("operator.sock");
+    let mut stream = UnixStream::connect(&path).map_err(|e| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        ) {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "core is not running (no operator socket at {})",
+                    path.display()
+                ),
+            )
+        } else {
+            e
+        }
+    })?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
     writeln!(stream, "{}", serde_json::to_string(&request)?)?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line)?;
+    if line.is_empty() {
+        return Err("core closed the connection".into());
+    }
     let response: Response = serde_json::from_str(&line)?;
     if response.id != request.id {
         return Err("operator response id mismatch".into());
@@ -104,7 +125,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .error
             .map_or_else(
                 || "operator request failed".into(),
-                |e| format!("{}: {}", e.code, e.message),
+                |e| format!("{}: {}", safe(&e.code), safe(&e.message)),
             )
             .into());
     }
@@ -116,7 +137,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             for n in rows {
                 println!(
                     "{}\t{}\t{}\t{}\t{}\t{}",
-                    n.id, n.name, n.address, n.os, n.user, n.fingerprint
+                    safe(&n.id),
+                    safe(&n.name),
+                    safe(&n.address),
+                    safe(&n.os),
+                    safe(&n.user),
+                    if n.fingerprint.len() == 96
+                        && n.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        n.fingerprint.as_str()
+                    } else {
+                        "<invalid>"
+                    }
                 );
             }
         }
@@ -128,7 +160,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         NodeCommand::Revoke { id } => println!("revoked {id}"),
         NodeCommand::Approve { .. } => {
             let n = response.node.ok_or("missing approved node")?;
-            println!("approved {} as {}", n.id, n.role);
+            println!("approved {} as {}", safe(&n.id), safe(&n.role));
         }
         NodeCommand::List { pending: true } => {
             print_pending(response.pending.ok_or("missing pending nodes")?)
@@ -142,9 +174,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 for n in rows {
                     println!(
                         "{}\t{}\t{}\t{}",
-                        n.id,
-                        n.role,
-                        n.status,
+                        safe(&n.id),
+                        safe(&n.role),
+                        safe(&n.status),
                         n.last_seen.map_or_else(|| "never".into(), format_utc)
                     );
                 }
@@ -152,6 +184,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+#[cfg(unix)]
+fn safe(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect()
 }
 // Proleptic Gregorian conversion from Unix days, using Euclidean division for pre-epoch dates.
 #[cfg(unix)]

@@ -203,6 +203,17 @@ pub async fn start_with_cleanup_interval(
     handoff: Option<Arc<tokio::sync::Notify>>,
     cleanup_interval: Duration,
 ) -> Result<ServeHandle, Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(&config.state_dir)?.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "state directory must be private (mode 0700): {}",
+                config.state_dir.display()
+            )
+            .into());
+        }
+    }
     let ca = pem::parse(std::fs::read(config.state_dir.join("ca/ca.crt"))?)?.into_contents();
     let cert =
         pem::parse(std::fs::read(config.state_dir.join("server/server.crt"))?)?.into_contents();

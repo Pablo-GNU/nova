@@ -119,6 +119,27 @@ async fn pairing_name_uses_hostname_and_override() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn blank_name_is_rejected_by_clap() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .arg("--state-dir")
+            .arg(dir.path())
+            .args(["run", "--name", "  "])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("name must not be empty"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn run_help_describes_pairing_listener() {
     let dir = tempfile::tempdir().unwrap();

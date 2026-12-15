@@ -8,6 +8,43 @@ use nova_core::{
 };
 use std::{process::Command, time::Duration};
 
+#[test]
+fn missing_socket_has_clear_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_nova"))
+        .arg("--state-dir")
+        .arg(tmp.path())
+        .args(["node", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!(
+            "core is not running (no operator socket at {})\n",
+            tmp.path().join("operator.sock").display()
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_fields_are_safe_for_terminal() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let store = Store::open(dir.join("core.db")).unwrap();
+        store.insert_pending(&PendingNode { id: "beta".into(), name: "\x1b[31mevil\nrow".into(), address: "host".into(), pairing_endpoint: "host:123".into(), os: "linux".into(), user: "user".into(), fingerprint: "fp".into(), app: App::Client, role: None, source: PendingSource::Manual, first_seen: 1, expires_at: i64::MAX }, 1).unwrap();
+        let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_nova")).arg("--state-dir").arg(&dir).args(["node", "list", "--pending"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "ID\tNAME\tADDRESS\tOS\tUSER\tFINGERPRINT\nbeta\t�[31mevil�row\thost\tlinux\tuser\t<invalid>\n");
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
 struct Noop;
 impl nova_pair::Announcer for Noop {
     fn announce(&self, _: &nova_pair::Announcement) -> std::io::Result<()> {
@@ -110,7 +147,7 @@ async fn lists_approved_and_pending() {
             ),
             (
                 vec!["--pending"],
-                "ID\tNAME\tADDRESS\tOS\tUSER\tFINGERPRINT\nbeta\tBeta\thost\tlinux\tuser\tfp\n",
+                "ID\tNAME\tADDRESS\tOS\tUSER\tFINGERPRINT\nbeta\tBeta\thost\tlinux\tuser\t<invalid>\n",
             ),
         ] {
             let output = Command::new(env!("CARGO_BIN_EXE_nova"))

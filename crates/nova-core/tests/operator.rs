@@ -13,6 +13,56 @@ use std::{
 };
 
 #[tokio::test(flavor = "multi_thread")]
+async fn insecure_state_directory_is_rejected() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = match serve::start(Config {
+            state_dir: dir,
+            listen: "127.0.0.1:0".parse().unwrap(),
+        })
+        .await
+        {
+            Ok(server) => {
+                server.shutdown().await;
+                panic!("insecure directory accepted")
+            }
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("state directory must be private"),
+            "{error}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_request_is_rejected_and_closed() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        let mut stream = UnixStream::connect(dir.join("operator.sock")).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        writeln!(stream, "{}", "x".repeat(65537)).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), serde_json::json!({"id":null,"ok":false,"error":{"code":"invalid","message":"request too large"}}));
+        line.clear();
+        assert_eq!(reader.read_line(&mut line).unwrap(), 0);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn operator_lists_nodes_and_rejects_unknown_operations() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let tmp = tempfile::tempdir().unwrap();

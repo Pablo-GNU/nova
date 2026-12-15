@@ -35,8 +35,8 @@ enum Command {
         /// Pairing listener address (use a reachable LAN address for manual pairing)
         #[arg(long, default_value = "0.0.0.0:0")]
         pair_listen: std::net::SocketAddr,
-        /// Override the hostname announced for pairing
-        #[arg(long)]
+        /// Override the hostname announced for pairing (must not be blank)
+        #[arg(long, value_parser = nonempty_name)]
         name: Option<String>,
     },
 }
@@ -76,6 +76,14 @@ fn inspect(dir: &Path) -> Result<Option<Status>, String> {
 
 enum ExitStatus {
     Success,
+}
+
+fn nonempty_name(value: &str) -> Result<String, &'static str> {
+    if value.trim().is_empty() {
+        Err("name must not be empty")
+    } else {
+        Ok(value.into())
+    }
 }
 
 fn pairing_name(name: Option<String>, hostname: Option<String>) -> String {
