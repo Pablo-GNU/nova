@@ -90,13 +90,14 @@ async fn gated_fixture() -> (
         .unwrap();
     let (gate, receiver) = tokio::sync::watch::channel(false);
     let handoff = Arc::new(tokio::sync::Notify::new());
-    let server = serve::start_with_outbound_gate(
+    let server = serve::start_with_cleanup_interval(
         Config {
             state_dir: dir,
             listen: "127.0.0.1:0".parse().unwrap(),
         },
         Some(receiver),
         Some(handoff.clone()),
+        Duration::from_millis(50),
     )
     .await
     .unwrap();
@@ -148,6 +149,81 @@ fn frame(id: &str, kind: &str, r: &str, p: serde_json::Value) -> nova_proto::Env
             .to_string(),
     )
     .unwrap()
+}
+
+async fn assert_offline(
+    rx: &mut tokio::sync::mpsc::Receiver<nova_proto::Envelope>,
+    id: &str,
+    message: &str,
+) {
+    let envelope = rx.recv().await.expect("offline error");
+    assert_eq!(envelope.r#ref.as_deref(), Some(id));
+    assert!(
+        matches!(envelope.message, nova_proto::Message::Error(e) if e.code == nova_proto::ErrorCode::Offline && e.message == message && e.r#ref.as_deref() == Some(id))
+    );
+    assert!(rx.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn expired_queue_closes_subscriber() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, _dial, _gate, _) = gated_fixture().await;
+        let (request, envelope) = dispatch_request("expiring", Some(1));
+        let mut rx = server
+            .dispatch(request, envelope)
+            .await
+            .unwrap()
+            .subscriber
+            .unwrap();
+        assert_offline(&mut rx, "expiring", "task expired").await;
+        assert_eq!(store.get_task("expiring").unwrap().state, Expired);
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_closes_interactive_but_keeps_queued_subscriber() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        let (request, envelope) = dispatch_request("interactive-close", None);
+        let mut rx = server
+            .dispatch(request, envelope)
+            .await
+            .unwrap()
+            .subscriber
+            .unwrap();
+        loop {
+            if let Event::Message(e) = client.next().await.unwrap() {
+                if e.id == "interactive-close" {
+                    break;
+                }
+            }
+        }
+        drop(client);
+        assert_offline(&mut rx, "interactive-close", "node went offline").await;
+        assert_eq!(store.get_task("interactive-close").unwrap().state, Running);
+        let (request, envelope) = dispatch_request("still-queued", Some(60));
+        let mut queued = server
+            .dispatch(request, envelope)
+            .await
+            .unwrap()
+            .subscriber
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), queued.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(store.get_task("still-queued").unwrap().state, Queued);
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -482,10 +558,7 @@ async fn probe_failed_sub() {
         h.notified().await;
         wait_status(&st, NodeStatus::Offline).await;
         assert_eq!(st.get_task("interactive").unwrap().state, Failed);
-        assert_eq!(
-            rx.try_recv().unwrap_err(),
-            tokio::sync::mpsc::error::TryRecvError::Disconnected
-        );
+        assert_offline(&mut rx, "interactive", "node went offline").await;
         s.shutdown().await;
     })
     .await

@@ -20,6 +20,7 @@ use tokio::{
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 const DISPATCH_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const SUBSCRIBER_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct Config {
     pub state_dir: PathBuf,
@@ -156,6 +157,16 @@ pub async fn start_with_outbound_gate(
     gate: Option<watch::Receiver<bool>>,
     handoff: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<ServeHandle, Error> {
+    start_with_cleanup_interval(config, gate, handoff, SUBSCRIBER_CLEANUP_INTERVAL).await
+}
+
+/// Test hook for a shorter subscriber cleanup interval.
+pub async fn start_with_cleanup_interval(
+    config: Config,
+    gate: Option<watch::Receiver<bool>>,
+    handoff: Option<Arc<tokio::sync::Notify>>,
+    cleanup_interval: Duration,
+) -> Result<ServeHandle, Error> {
     let ca = pem::parse(std::fs::read(config.state_dir.join("ca/ca.crt"))?)?.into_contents();
     let cert =
         pem::parse(std::fs::read(config.state_dir.join("server/server.crt"))?)?.into_contents();
@@ -168,7 +179,7 @@ pub async fn start_with_outbound_gate(
     let listener = TcpListener::bind(config.listen).await?;
     Runtime::new(&store).reset_all_offline(now())?;
     let local_addr = listener.local_addr()?;
-    let shared = Arc::new(Mutex::new((
+    let shared: Shared = Arc::new(Mutex::new((
         store,
         HashMap::<String, SessionEntry>::new(),
         HashMap::new(),
@@ -218,9 +229,29 @@ pub async fn start_with_outbound_gate(
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
         let mut delay = Duration::from_millis(50);
+        let mut cleanup = tokio::time::interval_at(
+            tokio::time::Instant::now() + cleanup_interval,
+            cleanup_interval,
+        );
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,
+                _ = cleanup.tick() => {
+                    if let Ok(mut guard) = shared.lock() {
+                        if let Err(e) = Runtime::new(&guard.0).sweep(now()) { eprintln!("subscriber sweep: {e}"); }
+                        let ids: Vec<_> = guard.2.keys().cloned().collect();
+                        for id in ids {
+                            match guard.0.get_task(&id) {
+                                Ok(task) if !matches!(task.state, storage::TaskState::Running | storage::TaskState::Queued) => {
+                                    close_subscriber(&mut guard.2, &id, &format!("task {}", task.state.as_str()));
+                                }
+                                Err(storage::Error::NotFound { .. }) => close_subscriber(&mut guard.2, &id, "task not found"),
+                                Err(e) => eprintln!("subscriber {id}: {e}"),
+                                _ => {}
+                            }
+                        }
+                    }
+                },
                 result = listener.accept() => match result {
                     Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone())); },
                     Err(e) => {
@@ -287,7 +318,7 @@ async fn connection(
         let deliver = match Runtime::new(&guard.0).node_online(&id, now()) {
             Ok(reconnect) => {
                 for task in reconnect.expired {
-                    guard.2.remove(&task.id);
+                    close_subscriber(&mut guard.2, &task.id, "task expired");
                 }
                 reconnect.deliver
             }
@@ -448,6 +479,17 @@ async fn connection(
             guard.1.remove(&id);
             if let Err(e) = Runtime::new(&guard.0).node_offline(&id, reason, now()) {
                 eprintln!("node offline: {e}");
+            } else {
+                let ids: Vec<_> = guard.2.keys().cloned().collect();
+                for task_id in ids {
+                    if guard.0.get_task(&task_id).is_ok_and(|task| {
+                        task.node_id == id
+                            && task.state == storage::TaskState::Running
+                            && task.ttl_secs.is_none()
+                    }) {
+                        close_subscriber(&mut guard.2, &task_id, "node went offline");
+                    }
+                }
             }
             let ids: Vec<_> = unwritten
                 .iter()
@@ -463,7 +505,7 @@ async fn connection(
                 Ok(tasks) => {
                     for task in tasks {
                         if task.state != storage::TaskState::Queued {
-                            guard.2.remove(&task.id);
+                            close_subscriber(&mut guard.2, &task.id, "node went offline");
                         }
                     }
                 }
@@ -481,6 +523,25 @@ async fn connection(
         if let Some(handoff) = handoff {
             handoff.notify_one();
         }
+    }
+}
+
+fn close_subscriber(
+    subscribers: &mut HashMap<String, mpsc::Sender<Envelope>>,
+    id: &str,
+    message: &str,
+) {
+    if let Some(sender) = subscribers.remove(id) {
+        let _ = sender.try_send(Envelope::new(
+            format!("{id}-offline"),
+            "core",
+            Some(id.to_string()),
+            Message::Error(nova_proto::ErrorPayload {
+                code: nova_proto::ErrorCode::Offline,
+                message: message.to_string(),
+                r#ref: Some(id.to_string()),
+            }),
+        ));
     }
 }
 
@@ -581,7 +642,7 @@ async fn forward_unwritten(
                     Ok(tasks) => {
                         for task in tasks {
                             if task.state != storage::TaskState::Queued {
-                                guard.2.remove(&task.id);
+                                close_subscriber(&mut guard.2, &task.id, "node went offline");
                             }
                         }
                     }

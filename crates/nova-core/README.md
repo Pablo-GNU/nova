@@ -173,8 +173,11 @@ queue-opted-in tasks; a missing or closed session uses the runtime's offline req
 Subscriber sends never block: stream messages may be dropped under backpressure (counted in the log),
 while one channel slot is reserved for the terminal envelope. A closed receiver cannot receive it.
 Terminals for tasks that were not running are ignored rather than closing their subscriber.
-Queue expiry or an undeliverable queued request closes its subscriber without
-a terminal envelope. The stream is in-memory and does not survive core restart.
+Every 30 seconds the daemon sweeps expired queued tasks and closes subscribers of terminal tasks
+with an `offline` error (`task expired` or `task <state>`). A node disconnect closes subscribers
+of its non-queued running tasks with `offline: node went offline`; queue-opted-in subscribers remain.
+Undeliverable queued requests can close without a terminal envelope. The stream is in-memory and
+does not survive core restart.
 
 ### Child nodes
 
