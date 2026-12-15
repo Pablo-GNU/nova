@@ -521,7 +521,7 @@ async fn forward_unwritten(
     while let Some(envelope) = envelopes.next() {
         if let Err(error) = sender.send(envelope).await {
             eprintln!("replacement delivery failed for node {id}");
-            if let Ok(guard) = shared.lock() {
+            if let Ok(mut guard) = shared.lock() {
                 let ids: Vec<_> = std::iter::once(error.0)
                     .chain(envelopes)
                     .filter_map(|envelope| match guard.0.get_task(&envelope.id) {
@@ -532,8 +532,15 @@ async fn forward_unwritten(
                         }
                     })
                     .collect();
-                if let Err(e) = Runtime::new(&guard.0).requeue_undelivered(id, &ids, now()) {
-                    eprintln!("requeue: {e}");
+                match Runtime::new(&guard.0).requeue_undelivered(id, &ids, now()) {
+                    Ok(tasks) => {
+                        for task in tasks {
+                            if task.state != storage::TaskState::Queued {
+                                guard.2.remove(&task.id);
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("requeue: {e}"),
                 }
             }
             break;

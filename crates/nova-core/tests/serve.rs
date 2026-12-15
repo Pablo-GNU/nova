@@ -258,6 +258,34 @@ async fn inbound_final_fs_errors_and_ignored_chunks() {
 }
 
 #[tokio::test]
+async fn probe_failed_sub() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_t, st, s, d, _g, h) = gated_fixture().await;
+        for i in 0..70 {
+            let (r, _) = dispatch_request(&format!("q{i:02}"), Some(60));
+            Runtime::new(&st).dispatch(r, now()).unwrap();
+        }
+        let (_a, _) = d.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&st, NodeStatus::Online).await;
+        tokio::task::yield_now().await;
+        let (r, e) = dispatch_request("interactive", None);
+        let mut rx = s.dispatch(r, e).await.unwrap().subscriber.unwrap();
+        let (b, _) = d.connect(&hello(), Some(1)).await.unwrap();
+        drop(b);
+        h.notified().await;
+        wait_status(&st, NodeStatus::Offline).await;
+        assert_eq!(st.get_task("interactive").unwrap().state, Failed);
+        assert_eq!(
+            rx.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Disconnected
+        );
+        s.shutdown().await;
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
 async fn probe_misbound() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (t, st, s, d, g, _) = gated_fixture().await;
