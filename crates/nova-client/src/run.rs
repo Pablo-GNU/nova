@@ -17,6 +17,11 @@ use tokio::sync::mpsc;
 // Bounded queues keep offline output and incoming work from consuming unlimited memory.
 const QUEUE_CAPACITY: usize = 64;
 
+fn child_terminal(env: &nova_proto::Envelope) -> bool {
+    matches!(env.message, Message::ExecResult(_) | Message::Error(_))
+        || matches!(&env.message, Message::FsResult(result) if result.last)
+}
+
 pub struct ChildConfig {
     pub name: String,
     pub program: std::path::PathBuf,
@@ -124,10 +129,16 @@ pub async fn serve_with_child(
     child: Option<ChildConfig>,
 ) -> Result<(), String> {
     let (child_tx, mut child_output) = mpsc::channel(QUEUE_CAPACITY);
-    let (forward_tx, child_rx) = mpsc::channel(QUEUE_CAPACITY);
+    let (forward_tx, child_rx) = mpsc::channel(256);
     let (online, mut state) = tokio::sync::watch::channel(false);
     let forwarding = tokio::spawn(async move {
         while let Some(message) = child_output.recv().await {
+            if child_terminal(&message) {
+                if forward_tx.send(message).await.is_err() {
+                    break;
+                }
+                continue;
+            }
             if !*state.borrow_and_update() {
                 eprintln!("dropping child output while core is offline");
                 continue;
@@ -303,9 +314,6 @@ where
             }
             Err(e) => eprintln!("inventory collection failed: {e}"),
         }
-        while child_rx.try_recv().is_ok() {
-            eprintln!("dropping child output while core is offline");
-        }
         online.send_replace(true);
         if let Some((_, _, relay)) = child {
             if let Some(inventory) = relay.last_inventory() {
@@ -341,7 +349,15 @@ where
                 },
                 message = rx.recv() => { pending = message; },
                 Some(message) = child_rx.recv() => {
-                    if session.send(&message).await.is_err() { eprintln!("dropping child output: core disconnected"); break; }
+                    if matches!(message.message, Message::InventoryReport(_))
+                        && child.is_some_and(|(_, _, relay)| relay.last_inventory().as_ref() != Some(&message)) {
+                        continue;
+                    }
+                    if session.send(&message).await.is_err() {
+                        if child_terminal(&message) { pending = Some(message); }
+                        else { eprintln!("dropping child output: core disconnected"); }
+                        break;
+                    }
                 },
                 reserved = dispatch_tx.clone().reserve_owned(), if permit.is_none() => {
                     permit = Some(reserved.map_err(|_| "dispatcher stopped")?);

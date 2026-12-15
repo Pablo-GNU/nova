@@ -70,6 +70,77 @@ async fn old_reader_cannot_forward_after_restart() {
 }
 
 #[tokio::test]
+async fn exit_clears_inventory_until_next_generation() {
+    timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(16);
+        let relay = ChildRelay::start_with_backoff(
+            ChildSpec {
+                child_id: "parent/wsl".into(),
+                program: env!("CARGO_BIN_EXE_nova-client").into(),
+                args: vec!["run".into(), "--stdio".into()],
+            },
+            tx,
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.recv().await.unwrap().message,
+            Message::InventoryReport(_)
+        ));
+        assert!(relay.last_inventory().is_some());
+        relay.restart();
+        timeout(Duration::from_secs(2), async {
+            while relay.is_running() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(relay.last_inventory().is_none());
+        assert!(matches!(
+            rx.recv().await.unwrap().message,
+            Message::InventoryReport(_)
+        ));
+        assert!(relay.last_inventory().is_some());
+        relay.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn child_exit_fails_unfinished_request() {
+    timeout(Duration::from_secs(20), async {
+        let (relay, mut rx) = start(&format!("{PID} read line; exit 0"));
+        pid(&mut rx).await;
+        let request = Envelope::new(
+            "unfinished",
+            "parent/wsl",
+            None,
+            Message::FsList(nova_proto::FsList { path: ".".into() }),
+        );
+        relay.send(&request).await.unwrap();
+        let reply = timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.node, "parent/wsl");
+        assert_eq!(reply.r#ref.as_deref(), Some("unfinished"));
+        let Message::Error(error) = reply.message else {
+            panic!("expected error")
+        };
+        assert_eq!(error.r#ref.as_deref(), Some("unfinished"));
+        assert_eq!(error.code, nova_proto::ErrorCode::Offline);
+        assert_eq!(error.message, "child wsl exited");
+        relay.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn oversized_stdout_resynchronizes() {
     timeout(Duration::from_secs(20), async {
         let script = format!(

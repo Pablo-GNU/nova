@@ -1,6 +1,7 @@
 //! Supervised local NDJSON child process; not connected to the parent session yet.
 use nova_proto::{decode_line, encode_line, Envelope, Message};
 use std::{
+    collections::HashSet,
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex},
@@ -47,6 +48,7 @@ pub struct ChildRelay {
 struct Generation {
     current: u64,
     inventory: Option<Envelope>,
+    in_flight: HashSet<String>,
 }
 struct AbortOnDrop(JoinHandle<()>);
 impl Drop for AbortOnDrop {
@@ -119,10 +121,22 @@ impl ChildRelay {
         }
         let guard = self.stdin.lock().expect("child sender lock");
         let sender = guard.as_ref().ok_or(ChildError::NotRunning)?;
+        let mut state = self.inventory.lock().expect("inventory lock");
         sender.try_send(env.clone()).map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => ChildError::Full,
             mpsc::error::TrySendError::Closed(_) => ChildError::NotRunning,
-        })
+        })?;
+        if matches!(
+            env.message,
+            Message::ExecRequest(_)
+                | Message::FsList(_)
+                | Message::FsRead(_)
+                | Message::FsWrite(_)
+                | Message::FsMkdir(_)
+        ) {
+            state.in_flight.insert(env.id.clone());
+        }
+        Ok(())
     }
     pub fn restart(&self) {
         self.restart
@@ -156,23 +170,52 @@ async fn write_requests(
     mut requests: mpsc::Receiver<Envelope>,
     errors: mpsc::Sender<Envelope>,
     child_id: String,
+    state: Arc<Mutex<Generation>>,
     broken: tokio::sync::oneshot::Sender<()>,
+    encode: fn(&Envelope) -> Result<String, nova_proto::ProtoError>,
 ) {
     while let Some(env) = requests.recv().await {
-        let result = match encode_line(&env) {
+        let result = match encode(&env) {
             Ok(line) => timeout(Duration::from_secs(5), input.write_all(line.as_bytes())).await,
-            Err(_) => continue,
+            Err(_) => {
+                state
+                    .lock()
+                    .expect("inventory lock")
+                    .in_flight
+                    .remove(&env.id);
+                let handler = crate::Handler::new(&child_id, errors.clone());
+                let name = child_id.rsplit('/').next().unwrap_or(&child_id);
+                if errors
+                    .send(handler.error(
+                        &env.id,
+                        nova_proto::ErrorCode::Invalid,
+                        &format!("child {name} rejected an invalid request"),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
         };
         if !matches!(result, Ok(Ok(()))) {
             requests.close();
+            let mut failed = vec![env];
+            while let Ok(queued) = requests.try_recv() {
+                failed.push(queued);
+            }
+            {
+                let mut state = state.lock().expect("inventory lock");
+                for env in &failed {
+                    state.in_flight.remove(&env.id);
+                }
+            }
             let _ = broken.send(());
             let handler = crate::Handler::new(&child_id, errors.clone());
             let name = child_id.rsplit('/').next().unwrap_or(&child_id);
             let message = format!("child {name} did not accept the request in time");
-            let _ = errors
-                .send(handler.error(&env.id, nova_proto::ErrorCode::Offline, &message))
-                .await;
-            while let Some(queued) = requests.recv().await {
+            for queued in failed {
                 if errors
                     .send(handler.error(&queued.id, nova_proto::ErrorCode::Offline, &message))
                     .await
@@ -224,7 +267,9 @@ async fn supervise(
                     requests,
                     to_core.clone(),
                     spec.child_id.clone(),
+                    inventory.clone(),
                     broken_tx,
+                    encode_line,
                 ));
                 let stdout = child.stdout.take().expect("piped stdout");
                 let stderr = child.stderr.take().expect("piped stderr");
@@ -286,6 +331,13 @@ async fn supervise(
                                 if matches!(env.message, Message::InventoryReport(_)) {
                                     state.inventory = Some(env.clone());
                                 }
+                                if matches!(env.message, Message::ExecResult(_) | Message::Error(_))
+                                    || matches!(&env.message, Message::FsResult(result) if result.last)
+                                {
+                                    if let Some(reference) = &env.r#ref {
+                                        state.in_flight.remove(reference);
+                                    }
+                                }
                                 permit.send(env);
                             }
                             None => eprintln!("child {id}: malformed envelope"),
@@ -313,10 +365,31 @@ async fn supervise(
                 };
                 // Drain briefly, then invalidate and abort this generation.
                 let _ = timeout(Duration::from_millis(100), &mut reader.0).await;
-                inventory.lock().expect("inventory lock").current += 1;
                 reader.0.abort();
                 drop(logger);
-                stdin.lock().expect("child sender lock").take();
+                let failed = {
+                    let mut sender = stdin.lock().expect("child sender lock");
+                    sender.take();
+                    let mut state = inventory.lock().expect("inventory lock");
+                    state.current += 1;
+                    state.inventory = None;
+                    std::mem::take(&mut state.in_flight)
+                };
+                let handler = crate::Handler::new(&spec.child_id, to_core.clone());
+                let name = spec.child_id.rsplit('/').next().unwrap_or(&spec.child_id);
+                for id in failed {
+                    if to_core
+                        .send(handler.error(
+                            &id,
+                            nova_proto::ErrorCode::Offline,
+                            &format!("child {name} exited"),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
                 if broken {
                     tokio::spawn(async move {
                         let _ = (&mut writer).await;
@@ -332,5 +405,56 @@ async fn supervise(
         }
         tokio::select! { _ = sleep(delay) => {}, _ = stop.changed() => break }
         delay = delay.saturating_mul(2).min(maximum);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn encoding_failure_replies_to_the_request() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut child = Command::new(if cfg!(windows) { "cmd" } else { "cat" })
+                .stdin(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let (requests, rx) = mpsc::channel(1);
+            let (errors, mut output) = mpsc::channel(1);
+            let (broken, _) = tokio::sync::oneshot::channel();
+            let state = Arc::new(Mutex::new(Generation::default()));
+            let task = tokio::spawn(write_requests(
+                child.stdin.take().unwrap(),
+                rx,
+                errors,
+                "parent/wsl".into(),
+                state,
+                broken,
+                |_| Err(decode_line("bad").unwrap_err()),
+            ));
+            requests
+                .send(Envelope::new(
+                    "bad",
+                    "parent/wsl",
+                    None,
+                    Message::FsList(nova_proto::FsList { path: ".".into() }),
+                ))
+                .await
+                .unwrap();
+            let reply = output.recv().await.unwrap();
+            assert_eq!(reply.node, "parent/wsl");
+            assert_eq!(reply.r#ref.as_deref(), Some("bad"));
+            let Message::Error(error) = reply.message else {
+                panic!("expected error")
+            };
+            assert_eq!(error.r#ref.as_deref(), Some("bad"));
+            assert_eq!(error.code, nova_proto::ErrorCode::Invalid);
+            assert_eq!(error.message, "child wsl rejected an invalid request");
+            drop(requests);
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }

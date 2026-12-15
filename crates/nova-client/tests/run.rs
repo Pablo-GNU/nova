@@ -285,6 +285,79 @@ async fn child_relay_inventory_exec_and_reconnect() {
 }
 
 #[tokio::test]
+async fn stalled_child_does_not_block_parent_and_reports_backpressure() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (listener, acceptor, credentials) = fixture(CertStatus::Valid).await;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let script = "printf '%s\\n' '{\"v\":1,\"id\":\"ready\",\"node\":\"x\",\"type\":\"heartbeat\",\"payload\":{\"timestamp_ms\":1}}'; exec sleep 30";
+        let child = nova_client::run::ChildConfig { name: "wsl".into(), program: "sh".into(), args: vec!["-c".into(), script.into()] };
+        let client = tokio::spawn(nova_client::run::serve_with_child(credentials, Config::new("node"), async { let _ = stopped.await; }, Some(child)));
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut session = acceptor.accept(socket).await.unwrap();
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        loop { if matches!(session.next().await.unwrap(), Event::Message(e) if e.node == "node" && matches!(e.message, Message::InventoryReport(_))) { break; } }
+        for i in 0..66 {
+            session.send(&Envelope::new(format!("child-{i}"), "node/wsl", None, Message::FsList(nova_proto::FsList { path: "x".repeat(100_000) }))).await.unwrap();
+        }
+        session.send(&Envelope::new("local", "node", None, Message::FsList(nova_proto::FsList { path: ".".into() }))).await.unwrap();
+        let mut local = false;
+        let mut busy = false;
+        let mut timed_out = 0;
+        while !local || !busy || timed_out < 65 {
+            let Event::Message(reply) = session.next().await.unwrap() else { continue };
+            if reply.r#ref.as_deref() == Some("local") {
+                assert_eq!(reply.node, "node");
+                assert!(matches!(reply.message, Message::FsResult(_)));
+                assert_eq!(timed_out, 0, "local request must finish before the child write timeout");
+                local = true;
+            } else if let Message::Error(error) = reply.message {
+                assert_eq!(reply.node, "node/wsl");
+                assert_eq!(reply.r#ref, error.r#ref);
+                if error.code == nova_proto::ErrorCode::Busy {
+                    assert_eq!(error.message, "child wsl is busy");
+                    busy = true;
+                } else {
+                    assert_eq!(error.code, nova_proto::ErrorCode::Offline);
+                    assert_eq!(error.message, "child wsl did not accept the request in time");
+                    timed_out += 1;
+                }
+            }
+        }
+        stop.send(()).unwrap();
+        client.await.unwrap().unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn child_terminal_survives_parent_disconnect() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (listener, acceptor, credentials) = fixture(CertStatus::Valid).await;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let script = "read line; sleep 2; printf '%s\\n' '{\"v\":1,\"id\":\"done\",\"node\":\"x\",\"ref\":\"request\",\"type\":\"error\",\"payload\":{\"code\":\"invalid\",\"message\":\"test\",\"ref\":\"request\"}}'; exec cat >/dev/null";
+        let child = nova_client::run::ChildConfig { name: "wsl".into(), program: "sh".into(), args: vec!["-c".into(), script.into()] };
+        let client = tokio::spawn(nova_client::run::serve_with_child(credentials, Config::new("node"), async { let _ = stopped.await; }, Some(child)));
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut session = acceptor.accept(socket).await.unwrap();
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::InventoryReport(_))));
+        session.send(&Envelope::new("request", "node/wsl", None, Message::FsList(nova_proto::FsList { path: ".".into() }))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(session);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut session = acceptor.accept(socket).await.unwrap();
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(3), async { loop { if let Event::Message(e) = session.next().await.unwrap() { if e.r#ref.as_deref() == Some("request") { break e; } } } }).await.unwrap();
+        assert_eq!(reply.node, "node/wsl");
+        let Message::Error(error) = reply.message else { panic!("expected error") };
+        assert_eq!(error.message, "test");
+        assert_eq!(error.r#ref.as_deref(), Some("request"));
+        stop.send(()).unwrap();
+        client.await.unwrap().unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn unavailable_child_returns_offline() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (listener, acceptor, credentials) = fixture(CertStatus::Valid).await;
