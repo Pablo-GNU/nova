@@ -503,7 +503,7 @@ async fn connection(
                     .collect::<Vec<_>>(),
                 Err(error) => {
                     eprintln!("replacement children: {error}");
-                    return;
+                    Vec::new()
                 }
             };
             for child in children {
@@ -515,7 +515,7 @@ async fn connection(
                     Ok(nodes) => nodes,
                     Err(error) => {
                         eprintln!("replacement child offline: {error}");
-                        return;
+                        continue;
                     }
                 };
                 for node in nodes {
@@ -640,11 +640,11 @@ async fn connection(
             event = session.next() => match event {
                 Ok(Event::Message(e)) => {
                     if let Ok(mut guard) = shared.lock() {
-                        let Some(result) = session_inbound(&guard.0, &guard.1, &own, &id, &e) else { continue };
+                        let Some((result, allowed)) = session_inbound(&guard.0, &guard.1, &own, &id, &e) else { continue };
                         if let Err(error) = &result {
                             eprintln!("node {id}: inbound: {error}");
                         }
-                        if e.node != id && !child_allowed(&guard.0, &id, &e).unwrap_or(false) {
+                        if !allowed {
                             continue;
                         }
                         if result.is_ok() && e.node != id && matches!(e.message, Message::InventoryReport(_)) {
@@ -828,7 +828,7 @@ fn recover_unwritten(
     }
     let _ = id;
 }
-fn close_subscriber(
+pub(super) fn close_subscriber(
     subscribers: &mut HashMap<String, mpsc::Sender<Envelope>>,
     id: &str,
     message: &str,
@@ -881,7 +881,7 @@ fn session_inbound(
     own: &mpsc::WeakSender<Envelope>,
     node: &str,
     envelope: &Envelope,
-) -> Option<storage::Result<bool>> {
+) -> Option<(storage::Result<bool>, bool)> {
     if envelope.node != node
         && !own.upgrade().is_some_and(|sender| {
             sessions
@@ -901,13 +901,25 @@ fn session_inbound(
         }
         return None;
     }
-    Some(process_inbound(store, node, envelope))
+    let mut allowed = envelope.node == node;
+    let result = process_inbound_authorized(store, node, envelope, &mut allowed);
+    Some((result, allowed))
 }
 
 fn process_inbound(store: &Store, node: &str, envelope: &Envelope) -> storage::Result<bool> {
+    process_inbound_authorized(store, node, envelope, &mut false)
+}
+
+fn process_inbound_authorized(
+    store: &Store,
+    node: &str,
+    envelope: &Envelope,
+    allowed: &mut bool,
+) -> storage::Result<bool> {
     let at = now();
     if envelope.node != node {
         if child_allowed(store, node, envelope)? {
+            *allowed = true;
             return store.transaction(|store| {
                 if matches!(envelope.message, Message::InventoryReport(_)) {
                     Runtime::new(store).mark_online(&envelope.node, at)?;
@@ -1133,7 +1145,7 @@ mod tests {
             assert_eq!(refused.action, "child.refused");
             assert_eq!(refused.target_node.as_deref(), Some("parent/wsl"));
             assert_eq!(serde_json::from_str::<serde_json::Value>(&refused.params_json).unwrap(), serde_json::json!({"reason":"superseded session"}));
-            session_inbound(&store, &sessions, &current.downgrade(), "parent", &report).unwrap().unwrap();
+            session_inbound(&store, &sessions, &current.downgrade(), "parent", &report).unwrap().0.unwrap();
             assert_eq!(store.get_node("parent/wsl").unwrap().status, NodeStatus::Online);
         }).await.unwrap();
     }

@@ -590,18 +590,9 @@ impl Store {
                 supported: SCHEMA_VERSION,
             });
         }
-        if found == 0 {
-            let schema = MIGRATION_1.replace(
-                "    expires_at INTEGER NOT NULL\n);",
-                "    expires_at INTEGER NOT NULL,\n    parent_id TEXT NULL\n);",
-            );
-            tx.execute_batch(&schema)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        } else {
-            for (i, sql) in MIGRATIONS.iter().enumerate().skip(found as usize) {
-                tx.execute_batch(sql)?;
-                tx.pragma_update(None, "user_version", (i + 1) as u32)?;
-            }
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(found as usize) {
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", (i + 1) as u32)?;
         }
         tx.commit()?;
         Ok(())

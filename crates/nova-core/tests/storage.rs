@@ -103,6 +103,39 @@ fn fresh_db_is_migrated_to_current_version() {
 }
 
 #[test]
+fn fresh_schema_matches_migrated_v1() {
+    let (_fresh_dir, fresh) = file_db();
+    let (_old_dir, old) = file_db();
+    drop(Store::open(&fresh).unwrap());
+    let c = Connection::open(&old).unwrap();
+    c.execute_batch(include_str!("fixtures/schema-v1.sql"))
+        .unwrap();
+    c.pragma_update(None, "user_version", 1).unwrap();
+    drop(c);
+    drop(Store::open(&old).unwrap());
+    let schema = |path: &std::path::Path| {
+        let c = Connection::open(path).unwrap();
+        let version: u32 = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        let mut stmt = c.prepare("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name").unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        (version, rows)
+    };
+    assert_eq!(schema(&fresh), schema(&old));
+}
+
+#[test]
 fn reopen_is_idempotent_and_keeps_data() {
     let (_d, p) = file_db();
     {

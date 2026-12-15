@@ -697,7 +697,7 @@ mod server {
             let Some(node_id) = request.node_id else {
                 return failure(request.id, "invalid", "missing node_id");
             };
-            let guard = match shared.lock() {
+            let mut guard = match shared.lock() {
                 Ok(guard) => guard,
                 Err(e) => {
                     eprintln!("operator {} lock: {e}", request.op);
@@ -706,6 +706,7 @@ mod server {
             };
             let result = guard.0.transaction(|store| {
                 store.get_node(&node_id)?;
+                let mut failed = Vec::new();
                 let at = now();
                 let mut ids = vec![node_id.clone()];
                 ids.extend(store.list_nodes()?.into_iter().filter_map(|node| {
@@ -718,6 +719,11 @@ mod server {
                         }
                     }
                     store.set_node_status(&id, NodeStatus::Revoked)?;
+                    if store.get_node(&id)?.parent_id.is_some() {
+                        let tasks = store.running_interactive_task_ids(&id)?;
+                        crate::runtime::Runtime::new(store).requeue_undelivered(&id, &tasks, at)?;
+                        failed.extend(tasks);
+                    }
                     store.append_audit(&storage::NewAuditEntry {
                         ts: at,
                         actor: "operator".into(),
@@ -727,10 +733,13 @@ mod server {
                         outcome: "ok".into(),
                     })?;
                 }
-                Ok(())
+                Ok(failed)
             });
             match result {
-                Ok(()) => {
+                Ok(failed) => {
+                    for task in failed {
+                        crate::daemon::serve::close_subscriber(&mut guard.2, &task, "node revoked");
+                    }
                     if let Some(session) = guard.1.get(&node_id) {
                         session.revoked.notify_one();
                     }

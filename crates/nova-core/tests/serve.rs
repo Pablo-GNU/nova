@@ -612,6 +612,69 @@ async fn corrupt_queued_child_is_audited() {
 }
 
 #[tokio::test]
+async fn replacement_with_never_reported_child() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let mut child = store.get_node("node").unwrap();
+        child.id = "node/wsl".into();
+        child.parent_id = Some("node".into());
+        child.fingerprint = "child".into();
+        store.insert_node(&child).unwrap();
+        let (_first, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        let (mut second, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        let (r, e) = dispatch_request("replacement-check", None);
+        assert!(matches!(
+            server.dispatch(r, e).await.unwrap().outcome,
+            Dispatch::Deliver(_)
+        ));
+        loop {
+            if let Event::Message(e) = second.next().await.unwrap() {
+                if e.id == "replacement-check" {
+                    break;
+                }
+            }
+        }
+        assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Online);
+        assert_eq!(store.get_node("node/wsl").unwrap().last_seen, None);
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn revoke_child_closes_running_subscriber() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let mut child = store.get_node("node").unwrap();
+        child.id = "node/wsl".into(); child.parent_id = Some("node".into()); child.fingerprint = "child".into();
+        store.insert_node(&child).unwrap();
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        for _ in 0..2 { client.next().await.unwrap(); }
+        let report = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"report","node":"node/wsl","type":"inventory.report","ref":null,"payload":{"hostname":"wsl","os":"linux","os_version":"1","arch":"x","user":"u","cpu_cores":1,"ram_total_bytes":2,"disk_total_bytes":3,"ips":[],"tools":[]}}).to_string()).unwrap();
+        client.send(&report).await.unwrap();
+        while store.get_node("node/wsl").unwrap().status != NodeStatus::Online { tokio::task::yield_now().await; }
+        let (mut r, mut e) = dispatch_request("revoked-child", None);
+        e.node = "node/wsl".into(); r.node_id = e.node.clone(); r.request_json = serde_json::to_string(&e).unwrap();
+        let mut rx = server.dispatch(r, e).await.unwrap().subscriber.unwrap();
+        assert!(matches!(client.next().await.unwrap(), Event::Message(_)));
+        let socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+        let (read, mut write) = socket.into_split();
+        write.write_all(b"{\"id\":1,\"op\":\"node.revoke\",\"node_id\":\"node/wsl\"}\n").await.unwrap();
+        let mut line = String::new(); BufReader::new(read).read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true);
+        assert_offline(&mut rx, "revoked-child", "node revoked").await;
+        assert_eq!(store.get_task("revoked-child").unwrap().state, Failed);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn child_presence_is_reset_on_parent_replacement() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, dial, _gate, handoff) = gated_fixture().await;
