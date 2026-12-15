@@ -127,6 +127,62 @@ async fn gated_fixture() -> (
     (tmp, store, server, dial, gate, handoff)
 }
 
+fn dispatch_request(id: &str, ttl: Option<i64>) -> (DispatchRequest, nova_proto::Envelope) {
+    let json = serde_json::json!({"v":1,"id":id,"node":"node","type":"exec.request","ref":null,"payload":{"command":{"kind":"shell","line":"true"},"env":{},"stdin":false}}).to_string();
+    (
+        DispatchRequest {
+            task_id: id.into(),
+            node_id: "node".into(),
+            kind: "exec.request".into(),
+            request_json: json.clone(),
+            queue_ttl_secs: ttl,
+        },
+        nova_proto::decode_frame(&json).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn dispatch_subscribes_online_and_queued_results() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let (request, envelope) = dispatch_request("rejected", None);
+        let rejected = server.dispatch(request, envelope).await.unwrap();
+        assert!(matches!(rejected.outcome, Dispatch::Rejected { code: nova_proto::ErrorCode::Offline, .. }));
+        assert!(rejected.subscriber.is_none());
+        assert!(store.get_task("rejected").is_err());
+        let (request, envelope) = dispatch_request("queued", Some(60));
+        let queued = server.dispatch(request, envelope).await.unwrap();
+        assert!(matches!(queued.outcome, Dispatch::Queued(_)));
+        let mut queued_rx = queued.subscriber.unwrap();
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        for id in ["task-1", "task-2", "queued"] {
+            let Event::Message(e) = client.next().await.unwrap() else { panic!("expected request") };
+            assert_eq!(e.id, id);
+        }
+        let send = |id: &str, kind: &str, reference: &str, payload: serde_json::Value| nova_proto::decode_frame(&serde_json::json!({"v":1,"id":id,"node":"node","type":kind,"ref":reference,"payload":payload}).to_string()).unwrap();
+        let result = serde_json::json!({"exit_code":0,"signal":null,"duration_ms":1,"truncated":false});
+        client.send(&send("queued-result", "exec.result", "queued", result.clone())).await.unwrap();
+        assert_eq!(queued_rx.recv().await.unwrap().id, "queued-result");
+        assert!(queued_rx.recv().await.is_none());
+        assert_eq!(store.get_task("queued").unwrap().state, nova_core::storage::TaskState::Done);
+        let (request, envelope) = dispatch_request("online", None);
+        let dispatched = server.dispatch(request, envelope).await.unwrap();
+        assert!(matches!(dispatched.outcome, Dispatch::Deliver(_)));
+        let mut rx = dispatched.subscriber.unwrap();
+        let Event::Message(e) = client.next().await.unwrap() else { panic!("expected request") };
+        assert_eq!(e.id, "online");
+        client.send(&send("chunk", "exec.stream", "online", serde_json::json!({"stream":"stdout","chunk":"", "seq":0}))).await.unwrap();
+        client.send(&send("result", "exec.result", "online", result)).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().id, "chunk");
+        assert_eq!(rx.recv().await.unwrap().id, "result");
+        assert!(rx.recv().await.is_none());
+        assert_eq!(store.get_task("online").unwrap().state, nova_core::storage::TaskState::Done);
+        drop(client);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
 #[tokio::test]
 async fn inbound_inventory_and_task_results() {
     tokio::time::timeout(Duration::from_secs(20), async {

@@ -1,6 +1,6 @@
 //! TLS listener with presence and queued delivery.
 use crate::{
-    runtime::Runtime,
+    runtime::{Dispatch, DispatchRequest, Runtime},
     storage::{self, Store},
 };
 use nova_link::{Acceptor, CertStatus, Event, HelloPolicy};
@@ -28,8 +28,83 @@ pub struct ServeHandle {
     pub local_addr: SocketAddr,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
+    shared: Shared,
 }
+
+/// Dispatch decision and its bounded, non-blocking result stream when accepted.
+pub struct Dispatched {
+    pub outcome: Dispatch,
+    pub subscriber: Option<mpsc::Receiver<Envelope>>,
+}
+
 impl ServeHandle {
+    /// Dispatch and subscribe atomically with respect to connection lifecycle events.
+    pub async fn dispatch(
+        &self,
+        request: DispatchRequest,
+        envelope: Envelope,
+    ) -> Result<Dispatched, Error> {
+        let saved = nova_proto::decode_frame(&request.request_json)?;
+        if request.task_id != envelope.id
+            || request.node_id != envelope.node
+            || request.kind != envelope.message.type_name()
+            || serde_json::to_value(&saved)? != serde_json::to_value(&envelope)?
+        {
+            return Err(storage::Error::InvalidState(
+                "dispatch request and envelope differ".into(),
+            )
+            .into());
+        }
+        let mut guard = self
+            .shared
+            .lock()
+            .map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
+        let at = now();
+        let mut outcome = Runtime::new(&guard.0).dispatch(request, at)?;
+        if let Dispatch::Deliver(task) = &outcome {
+            let id = task.id.clone();
+            let node = task.node_id.clone();
+            let (sent, closed) = match guard.1.get(&node) {
+                None => (false, true),
+                Some(session) => match session.sender.try_send(envelope) {
+                    Ok(()) => (true, false),
+                    Err(mpsc::error::TrySendError::Closed(_)) => (false, true),
+                    Err(mpsc::error::TrySendError::Full(_)) => (false, false),
+                },
+            };
+            if !sent {
+                // A missing or closed session means presence is stale; a full live session remains online.
+                if closed {
+                    Runtime::new(&guard.0).node_offline(&node, "session missing", at)?;
+                }
+                let recovered = Runtime::new(&guard.0).requeue_undelivered(&node, &[id], at)?;
+                let task = recovered.into_iter().next().ok_or_else(|| {
+                    storage::Error::InvalidState("undelivered task was not recovered".into())
+                })?;
+                outcome = if task.state == storage::TaskState::Queued {
+                    Dispatch::Queued(task)
+                } else {
+                    Dispatch::Rejected {
+                        code: nova_proto::ErrorCode::Offline,
+                        message: format!("node {node} delivery failed"),
+                    }
+                };
+            }
+        }
+        let subscriber = match &outcome {
+            Dispatch::Deliver(task) | Dispatch::Queued(task) => {
+                let (sender, receiver) = mpsc::channel(64);
+                guard.2.insert(task.id.clone(), sender);
+                Some(receiver)
+            }
+            Dispatch::Rejected { .. } => None,
+        };
+        Ok(Dispatched {
+            outcome,
+            subscriber,
+        })
+    }
+
     pub async fn finished(&mut self) -> Result<(), tokio::task::JoinError> {
         (&mut self.task).await
     }
@@ -68,7 +143,12 @@ pub async fn start_with_outbound_gate(
     let listener = TcpListener::bind(config.listen).await?;
     Runtime::new(&store).reset_all_offline(now())?;
     let local_addr = listener.local_addr()?;
-    let shared = Arc::new(Mutex::new((store, HashMap::<String, SessionEntry>::new())));
+    let shared = Arc::new(Mutex::new((
+        store,
+        HashMap::<String, SessionEntry>::new(),
+        HashMap::new(),
+    )));
+    let handle_shared = shared.clone();
     let check = shared.clone();
     let revocation = Arc::new(move |id: &nova_pki::ClientIdentity| {
         let guard = match check.lock() {
@@ -137,6 +217,7 @@ pub async fn start_with_outbound_gate(
         local_addr,
         stop,
         task,
+        shared: handle_shared,
     })
 }
 
@@ -153,7 +234,13 @@ struct SessionEntry {
     replaced: Arc<Notify>,
 }
 
-type Shared = Arc<Mutex<(Store, HashMap<String, SessionEntry>)>>;
+type Shared = Arc<
+    Mutex<(
+        Store,
+        HashMap<String, SessionEntry>,
+        HashMap<String, mpsc::Sender<Envelope>>,
+    )>,
+>;
 async fn connection(
     tcp: TcpStream,
     acceptor: Arc<Acceptor>,
@@ -173,7 +260,12 @@ async fn connection(
     let (own, mut receiver) = {
         let Ok(mut guard) = shared.lock() else { return };
         let deliver = match Runtime::new(&guard.0).node_online(&id, now()) {
-            Ok(reconnect) => reconnect.deliver,
+            Ok(reconnect) => {
+                for task in reconnect.expired {
+                    guard.2.remove(&task.id);
+                }
+                reconnect.deliver
+            }
             Err(e) => {
                 eprintln!("node online: {e}");
                 return;
@@ -205,6 +297,7 @@ async fn connection(
                             eprintln!("fail queued task: {e}");
                         }
                     }
+                    guard.2.remove(&task.id);
                     continue;
                 }
             };
@@ -247,9 +340,21 @@ async fn connection(
             },
             event = session.next() => match event {
                 Ok(Event::Message(e)) => {
-                    if let Ok(guard) = shared.lock() {
+                    if let Ok(mut guard) = shared.lock() {
                         if let Err(error) = process_inbound(&guard.0, &id, &e) {
                             eprintln!("node {id}: inbound: {error}");
+                        }
+                        if let Some(task_id) = &e.r#ref {
+                            if guard.0.get_task(task_id).is_ok_and(|task| task.node_id == id) {
+                                let terminal = matches!(&e.message, Message::ExecResult(_) | Message::Error(_))
+                                    || matches!(&e.message, Message::FsResult(result) if result.last);
+                                if let Some(sender) = guard.2.get(task_id) {
+                                    if let Err(error) = sender.try_send(e.clone()) {
+                                        eprintln!("subscriber {task_id}: {error}");
+                                    }
+                                }
+                                if terminal { guard.2.remove(task_id); }
+                            }
                         }
                     }
                 },
@@ -287,8 +392,15 @@ async fn connection(
                     }
                 })
                 .collect();
-            if let Err(e) = Runtime::new(&guard.0).requeue_undelivered(&id, &ids, now()) {
-                eprintln!("requeue: {e}");
+            match Runtime::new(&guard.0).requeue_undelivered(&id, &ids, now()) {
+                Ok(tasks) => {
+                    for task in tasks {
+                        if task.state != storage::TaskState::Queued {
+                            guard.2.remove(&task.id);
+                        }
+                    }
+                }
+                Err(e) => eprintln!("requeue: {e}"),
             }
             None
         } else {
@@ -428,7 +540,7 @@ mod tests {
                 store.insert_task(&Task { id: id.into(), node_id: "node".into(), kind: "exec.request".into(), request_json: request.clone(), state: TaskState::Running, created_at: now(), started_at: Some(now()), finished_at: None, exit_code: None, ttl_secs: Some(60) }).unwrap();
                 envelopes.push(nova_proto::decode_frame(&request).unwrap());
             }
-            let shared = Arc::new(Mutex::new((store, HashMap::new())));
+            let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new())));
             let (sender, receiver) = mpsc::channel(1);
             drop(receiver);
             forward_unwritten(&shared, "node", sender, envelopes).await;

@@ -157,6 +157,18 @@ changed node or task). Storage errors are returned as `Err`; they never silently
 - `sweep(now)` expires every queued task with `created_at + ttl <= now` (all nodes) through
   `Store::take_expired` (an `expire_queued` that returns the rows), audits each, returns them.
 
+### Live dispatch and subscriptions
+
+`daemon::serve::ServeHandle::dispatch(request, envelope).await` combines the runtime decision
+with delivery to the live session. The request id, node, kind and serialized envelope must agree;
+otherwise it returns an error without dispatching. `Dispatched.outcome` is `Deliver`, `Queued`,
+or `Rejected`; accepted tasks also have a bounded `subscriber` receiving matching inbound
+envelopes in arrival order. The sender closes after `exec.result`, final `fs.result`, or `error`.
+Queued tasks retain their subscriber across reconnect. Delivery and subscriber sends never block:
+a full or closed subscriber drops messages with a log; a failed outbound send uses the runtime's
+requeue/fail rules. Queue expiry or an undeliverable queued request closes its subscriber without
+a terminal envelope. The stream is in-memory and does not survive core restart.
+
 ### Child nodes
 
 A child (e.g. `win-desktop/wsl`) is an ordinary row with `parent_id`; it is reachable only through its
