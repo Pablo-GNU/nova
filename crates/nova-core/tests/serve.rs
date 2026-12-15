@@ -1,3 +1,4 @@
+use nova_core::storage::TaskState::*;
 use nova_core::{
     daemon::{
         init,
@@ -254,6 +255,23 @@ async fn inbound_final_fs_errors_and_ignored_chunks() {
         drop(client);
         server.shutdown().await;
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn probe_misbound() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (t, st, s, d, g, _) = gated_fixture().await;
+        rusqlite::Connection::open(t.path().join("state/core.db")).unwrap().execute_batch(
+            "UPDATE tasks SET request_json=(SELECT request_json FROM tasks WHERE id='task-2') WHERE id='task-1'",
+        ).unwrap();
+        let (mut c, _) = d.connect(&hello(), Some(1)).await.unwrap();
+        g.send(true).unwrap();
+        let Event::Message(e) = c.next().await.unwrap() else { panic!() };
+        assert_eq!(e.id, "task-2");
+        assert_eq!(st.get_task("task-1").unwrap().state, Failed);
+        assert!(tokio::time::timeout(Duration::from_millis(200), c.next()).await.is_err());
+        s.shutdown().await;
+    }).await.unwrap()
 }
 
 #[tokio::test]

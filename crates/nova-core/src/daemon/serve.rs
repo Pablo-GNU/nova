@@ -274,7 +274,29 @@ async fn connection(
         let (sender, receiver) = mpsc::channel::<Envelope>(64.max(deliver.len()));
         let own = sender.downgrade();
         for task in &deliver {
-            let envelope = match nova_proto::decode_frame(&task.request_json) {
+            let decoded = nova_proto::decode_frame(&task.request_json)
+                .map_err(|e| e.to_string())
+                .and_then(|envelope| {
+                    if envelope.id != task.id
+                        || envelope.node != id
+                        || envelope.message.type_name() != task.kind
+                        || !matches!(
+                            &envelope.message,
+                            Message::ExecRequest(_)
+                                | Message::ExecStdin(_)
+                                | Message::ExecCancel(_)
+                                | Message::FsList(_)
+                                | Message::FsRead(_)
+                                | Message::FsWrite(_)
+                                | Message::FsMkdir(_)
+                        )
+                    {
+                        Err("queued request does not match task".to_string())
+                    } else {
+                        Ok(envelope)
+                    }
+                });
+            let envelope = match decoded {
                 Ok(envelope) => envelope,
                 Err(e) => {
                     eprintln!("queued request: {e}");
