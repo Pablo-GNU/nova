@@ -17,13 +17,18 @@ fn probe(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
 
 fn probe_output(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let mut output = tempfile::tempfile().ok()?;
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(output.try_clone().ok()?))
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().ok()?;
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -35,6 +40,10 @@ fn probe_output(program: &str, args: &[&str], timeout: Duration) -> Option<Strin
             }
             Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(10)),
             _ => {
+                #[cfg(unix)]
+                if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
@@ -126,16 +135,39 @@ pub fn hostname() -> Option<String> {
     (!name.trim().is_empty()).then_some(name)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn release_field(release: &str, key: &str) -> Option<String> {
+    let value = release
+        .lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))?;
+    let mut chars = value.chars().peekable();
+    let quote = match chars.peek() {
+        Some('\'' | '"') => chars.next(),
+        _ => None,
+    };
+    let mut result = String::new();
+    while let Some(c) = chars.next() {
+        if Some(c) == quote {
+            return chars.peek().is_none().then_some(result);
+        }
+        if c == '\\' && quote != Some('\'') {
+            let next = chars.next()?;
+            if quote == Some('"') && !matches!(next, '$' | '`' | '"' | '\\') {
+                result.push('\\');
+            }
+            result.push(next);
+        } else {
+            result.push(c);
+        }
+    }
+    quote.is_none().then_some(result)
+}
+
 #[cfg(target_os = "linux")]
 fn linux_data() -> (String, String, String, u64, Vec<String>) {
     let release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let field = |key: &str| {
-        release
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix(key)
-                    .map(|value| value.trim_matches('"').to_owned())
-            })
+        release_field(&release, key)
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "unknown".into())
     };
@@ -159,7 +191,26 @@ fn linux_data() -> (String, String, String, u64, Vec<String>) {
         .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
         .map(|ip| ip.to_string())
         .collect();
-    (field("NAME="), field("VERSION_ID="), hostname, ram, ips)
+    (field("NAME"), field("VERSION_ID"), hostname, ram, ips)
+}
+
+fn probe_tools(names: &[&str]) -> Vec<Tool> {
+    thread::scope(|scope| {
+        names
+            .iter()
+            .map(|&name| {
+                scope.spawn(move || {
+                    probe(name, &["--version"], PROBE_TIMEOUT).map(|version| Tool {
+                        name: name.into(),
+                        version: Some(version),
+                    })
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|handle| handle.join().ok().flatten())
+            .collect()
+    })
 }
 
 pub(crate) fn gather() -> InventoryReport {
@@ -203,7 +254,7 @@ pub(crate) fn gather() -> InventoryReport {
         .and_then(|s| windows_number(&s)).unwrap_or(0);
     #[cfg(not(any(unix, windows)))]
     let disk_total_bytes = 0;
-    let tools = [
+    let tools = probe_tools(&[
         "git",
         "cargo",
         "python3",
@@ -212,15 +263,7 @@ pub(crate) fn gather() -> InventoryReport {
         "gentle-shell",
         "gentle-shell-server",
         "pi",
-    ]
-    .iter()
-    .filter_map(|name| {
-        probe(name, &["--version"], PROBE_TIMEOUT).map(|version| Tool {
-            name: (*name).into(),
-            version: Some(version),
-        })
-    })
-    .collect();
+    ]);
     InventoryReport {
         hostname,
         os,
@@ -240,6 +283,84 @@ pub(crate) fn gather() -> InventoryReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_probes_run_concurrently() {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio::task::spawn_blocking(|| {
+                use std::os::unix::fs::PermissionsExt;
+                let dir = tempfile::tempdir().unwrap();
+                let script = dir.path().join("slow");
+                std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+                let name = script.to_str().unwrap();
+                let start = Instant::now();
+                assert!(probe_tools(&[name; 8]).is_empty());
+                assert!(start.elapsed() < Duration::from_secs(2));
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timed_out_probe_kills_descendant_group() {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio::task::spawn_blocking(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let pidfile = dir.path().join("pid");
+                let script = format!("sleep 30 & echo $! > '{}'; wait", pidfile.display());
+                assert_eq!(
+                    probe("sh", &["-c", &script], Duration::from_millis(300)),
+                    None
+                );
+                let pid: i32 = std::fs::read_to_string(pidfile)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let pid = rustix::process::Pid::from_raw(pid).unwrap();
+                for _ in 0..100 {
+                    let state = std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_pid()));
+                    if state.is_err() || state.unwrap().split_whitespace().nth(2) == Some("Z") {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                panic!("descendant remains alive");
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    #[test]
+    fn os_release_quoting() {
+        let release = "PRETTY_NAME=\"A \\\"quoted\\\" \\$name\"\nNAME='Single \\\\ literal'\nVERSION_ID=one\\ two\n";
+        assert_eq!(
+            release_field(release, "PRETTY_NAME").as_deref(),
+            Some("A \"quoted\" $name")
+        );
+        assert_eq!(
+            release_field(release, "NAME").as_deref(),
+            Some("Single \\\\ literal")
+        );
+        assert_eq!(
+            release_field(release, "VERSION_ID").as_deref(),
+            Some("one two")
+        );
+        assert_eq!(release_field("NAME=\"unterminated", "NAME"), None);
+        assert_eq!(
+            release_field("NAME=\"a\\qb\"", "NAME").as_deref(),
+            Some("a\\qb")
+        );
+    }
 
     #[test]
     fn windows_registry_and_numbers() {
