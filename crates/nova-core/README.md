@@ -12,6 +12,18 @@ init refuses existing state without overwriting it. If omitted, the state direct
 §9 does not specify a default. After interrupted initialization, inspect and back up any
 existing state before manually recovering it.
 
+## Brain
+
+`nova-core brain [--state-dir <dir>] status` reports `not installed` until the
+private launcher exists; otherwise it runs `gentle-shell --version --json`.
+`nova-core brain [--state-dir <dir>] shell [args...]` launches an interactive
+Gentle Shell using `<state-dir>/brain/home`. Other arguments are forwarded to
+that launcher, for example `brain update` or `brain install npm:<extension>`.
+These commands inherit stdio and return the launcher's exit code. The child
+receives only terminal and locale variables plus private Node/npm paths, HOME,
+cache and user configuration. `brain setup` is reserved and currently exits 2;
+installation is not implemented yet.
+
 ## Daemon: serve
 
 `nova-core serve --state-dir <dir> --listen <addr>` loads the initialized identity and

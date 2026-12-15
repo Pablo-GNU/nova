@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+mod brain;
+
 use clap::{Parser, Subcommand};
 use std::{
     path::PathBuf,
@@ -13,6 +15,15 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Manage the private Gentle Shell brain
+    Brain {
+        /// State directory (default: $XDG_STATE_HOME/nova-core or ~/.local/state/nova-core)
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// setup, status, shell, or arguments forwarded to gentle-shell
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Create the core CA, server identity, and database
     Init {
         /// State directory (default: $XDG_STATE_HOME/nova-core or ~/.local/state/nova-core)
@@ -41,6 +52,12 @@ fn main() {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (state_dir, name) = match Cli::parse().command {
         Command::Init { state_dir, name } => (state_dir, name),
+        Command::Brain { state_dir, args } => {
+            let dir = state_dir
+                .or_else(nova_core::daemon::default_state_dir)
+                .ok_or("cannot determine state directory; pass --state-dir")?;
+            std::process::exit(brain::run(&dir, &args)?);
+        }
         Command::Serve { state_dir, listen } => {
             tokio::runtime::Runtime::new()?.block_on(async {
                 let mut server = nova_core::daemon::serve::start(nova_core::daemon::serve::Config { state_dir, listen }).await.map_err(|e| e.to_string())?;
