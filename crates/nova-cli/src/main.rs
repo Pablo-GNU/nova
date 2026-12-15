@@ -13,6 +13,18 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Run a command on a node and stream its output
+    Exec {
+        node: String,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[arg(long)]
+        queue: Option<i64>,
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
     /// Inspect and pair nodes
     Node {
         #[command(subcommand)]
@@ -40,13 +52,17 @@ enum NodeCommand {
     },
 }
 fn main() {
-    if let Err(e) = run() {
-        eprintln!("{e}");
-        std::process::exit(1);
+    match run() {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
     }
 }
 #[cfg(unix)]
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn run() -> Result<i32, Box<dyn std::error::Error>> {
     use nova_core::daemon::operator::{PendingNode, Request, Response};
     use std::{
         io::{BufRead, BufReader, Write},
@@ -57,7 +73,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .state_dir
         .or_else(nova_core::daemon::default_state_dir)
         .ok_or("cannot determine state directory; pass --state-dir")?;
-    let Command::Node { command } = cli.command;
+    let command = match cli.command {
+        Command::Exec {
+            node,
+            cwd,
+            timeout,
+            queue,
+            argv,
+        } => return exec(&dir, &node, cwd, timeout, queue, argv),
+        Command::Node { command } => command,
+    };
     let mut request = Request {
         id: 1.into(),
         op: String::new(),
@@ -183,7 +208,99 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    Ok(())
+    Ok(0)
+}
+#[cfg(unix)]
+fn exec(
+    dir: &std::path::Path,
+    node: &str,
+    cwd: Option<String>,
+    timeout: Option<u64>,
+    queue: Option<i64>,
+    argv: Vec<String>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixStream,
+        time::Duration,
+    };
+    let path = dir.join("operator.sock");
+    let mut stream = UnixStream::connect(&path).map_err(|e| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        ) {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "core is not running (no operator socket at {})",
+                    path.display()
+                ),
+            )
+        } else {
+            e
+        }
+    })?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    writeln!(
+        stream,
+        "{}",
+        serde_json::json!({"id":1,"op":"exec","node":node,"argv":argv,"cwd":cwd,"timeout_secs":timeout,"queue_ttl_secs":queue})
+    )?;
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Err("core closed the connection".into());
+        }
+        reader.get_ref().set_read_timeout(None)?;
+        let event: serde_json::Value = serde_json::from_str(&line)?;
+        if event["id"] != 1 {
+            return Err("operator response id mismatch".into());
+        }
+        if event["ok"] == false {
+            let error = &event["error"];
+            return Err(format!(
+                "{}: {}",
+                error["code"].as_str().unwrap_or("internal"),
+                error["message"]
+                    .as_str()
+                    .unwrap_or("operator request failed")
+            )
+            .into());
+        }
+        match event["event"].as_str() {
+            Some("accepted") => {}
+            Some("queued") => eprintln!("queued for {node}"),
+            Some("stdout") | Some("stderr") => {
+                let data = event["data"].as_str().ok_or("missing stream data")?;
+                if event["event"] == "stdout" {
+                    let mut out = std::io::stdout().lock();
+                    out.write_all(data.as_bytes())?;
+                    out.flush()?;
+                } else {
+                    let mut out = std::io::stderr().lock();
+                    out.write_all(data.as_bytes())?;
+                    out.flush()?;
+                }
+            }
+            Some("exit") => {
+                if event["timed_out"] == true {
+                    eprintln!("timed out");
+                    return Ok(124);
+                }
+                if event["cancelled"] == true {
+                    return Ok(130);
+                }
+                return Ok(event["code"]
+                    .as_i64()
+                    .and_then(|code| i32::try_from(code).ok())
+                    .ok_or("missing exit code")?);
+            }
+            _ => return Err("invalid operator event".into()),
+        }
+    }
 }
 #[cfg(unix)]
 fn safe(value: &str) -> String {
@@ -214,6 +331,6 @@ fn format_utc(seconds: i64) -> String {
     )
 }
 #[cfg(not(unix))]
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn run() -> Result<i32, Box<dyn std::error::Error>> {
     Err("operator socket requires Unix".into())
 }

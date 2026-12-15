@@ -1,0 +1,135 @@
+#![cfg(unix)]
+use std::{
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixListener,
+    process::Command,
+    time::{Duration, Instant},
+};
+
+fn run(events: &[&str], args: &[&str]) -> (std::process::Output, Option<serde_json::Value>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = UnixListener::bind(tmp.path().join("operator.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let events: Vec<String> = events.iter().map(|s| s.to_string()).collect();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(_) => return None,
+            }
+        };
+        socket
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(&socket).read_line(&mut line).unwrap();
+        let request = serde_json::from_str(&line).unwrap();
+        for event in events {
+            writeln!(socket, "{event}").unwrap();
+        }
+        Some(request)
+    });
+    let output = Command::new("timeout")
+        .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
+        .arg(tmp.path())
+        .args(args)
+        .output()
+        .unwrap();
+    (output, server.join().unwrap())
+}
+
+#[test]
+fn exec_stream_and_options() {
+    let (out, request) = run(
+        &[
+            r#"{"id":1,"event":"accepted"}"#,
+            r#"{"id":1,"event":"stdout","data":"hello\u001b[31m"}"#,
+            r#"{"id":1,"event":"stderr","data":"bad\n"}"#,
+            r#"{"id":1,"ok":true,"event":"exit","code":3,"timed_out":false,"cancelled":false}"#,
+        ],
+        &[
+            "exec",
+            "desk",
+            "--cwd",
+            "/tmp",
+            "--timeout",
+            "9",
+            "--queue",
+            "60",
+            "--",
+            "echo",
+            "--help",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"hello\x1b[31m");
+    assert_eq!(out.stderr, b"bad\n");
+    let req = request.unwrap();
+    assert_eq!(req["op"], "exec");
+    assert_eq!(req["node"], "desk");
+    assert_eq!(req["argv"], serde_json::json!(["echo", "--help"]));
+    assert_eq!(req["cwd"], "/tmp");
+    assert_eq!(req["timeout_secs"], 9);
+    assert_eq!(req["queue_ttl_secs"], 60);
+}
+
+#[test]
+fn exec_terminal_events() {
+    for (events, code, stderr) in [
+        (
+            vec![
+                r#"{"id":1,"event":"queued"}"#,
+                r#"{"id":1,"ok":true,"event":"exit","code":0,"timed_out":false,"cancelled":false}"#,
+            ],
+            0,
+            "queued for desk\n",
+        ),
+        (
+            vec![
+                r#"{"id":1,"event":"accepted"}"#,
+                r#"{"id":1,"ok":true,"event":"exit","code":null,"timed_out":true,"cancelled":false}"#,
+            ],
+            124,
+            "timed out\n",
+        ),
+        (
+            vec![
+                r#"{"id":1,"event":"accepted"}"#,
+                r#"{"id":1,"ok":true,"event":"exit","code":null,"timed_out":false,"cancelled":true}"#,
+            ],
+            130,
+            "",
+        ),
+        (
+            vec![r#"{"id":1,"ok":false,"error":{"code":"offline","message":"node offline"}}"#],
+            1,
+            "offline: node offline\n",
+        ),
+        (
+            vec![r#"{"id":1,"event":"accepted"}"#],
+            1,
+            "core closed the connection\n",
+        ),
+    ] {
+        let (out, _) = run(&events, &["exec", "desk", "--", "true"]);
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, stderr.as_bytes());
+    }
+}
