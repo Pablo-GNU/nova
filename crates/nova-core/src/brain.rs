@@ -127,46 +127,7 @@ mod install {
 #[cfg(test)]
 use install::*;
 
-struct BrainEnv {
-    root: PathBuf,
-}
-
-impl BrainEnv {
-    fn new(state: &Path) -> Self {
-        Self {
-            root: state.join("brain/root"),
-        }
-    }
-
-    fn launcher(&self) -> PathBuf {
-        self.root.join(".gentle-shell/bin/gentle-shell")
-    }
-
-    fn command<I, S>(&self, args: I) -> Command
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        let mut command = Command::new(self.launcher());
-        command.args(args);
-        self.configure(&mut command);
-        command
-    }
-
-    fn configure(&self, command: &mut Command) {
-        command.env_clear();
-        for name in ["TERM", "LANG", "LC_ALL", "COLORTERM"] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        command
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &self.root)
-            .env("ENGRAM_STARTUP_POLICY", "disabled")
-            .env("ENGRAM_DATA_DIR", self.root.join(".engram-brain"));
-    }
-}
+use nova_core::brain::{retry_busy, BrainEnv};
 
 #[allow(dead_code)]
 struct Programs {
@@ -218,18 +179,6 @@ fn resolve_node(explicit: Option<&OsStr>) -> SetupResult<PathBuf> {
     } else {
         std::env::current_dir()?.join(path)
     })
-}
-
-fn retry_busy<T>(mut spawn: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    for attempt in 0..5 {
-        match spawn() {
-            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 4 => {
-                std::thread::sleep(std::time::Duration::from_millis(20 << attempt));
-            }
-            result => return result,
-        }
-    }
-    unreachable!()
 }
 
 fn spawn_error(program: &str, step: &str, error: std::io::Error) -> std::io::Error {

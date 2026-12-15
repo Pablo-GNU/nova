@@ -57,13 +57,15 @@ impl Drop for PendingGuard {
     }
 }
 
+#[derive(Clone)]
 pub struct BrainClient {
     lines: mpsc::UnboundedSender<Value>,
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<State>>,
-    next_id: AtomicU64,
-    ask_lock: AsyncMutex<()>,
+    next_id: Arc<AtomicU64>,
+    ask_lock: Arc<AsyncMutex<()>>,
     closed: watch::Receiver<bool>,
+    stop: watch::Sender<bool>,
 }
 
 impl BrainClient {
@@ -75,10 +77,16 @@ impl BrainClient {
         let (events, _) = broadcast::channel(1024);
         let state = Arc::new(Mutex::new(State::default()));
         let (closed_tx, closed) = watch::channel(false);
+        let (stop, mut stop_rx) = watch::channel(false);
         let writer_closed = closed_tx.clone();
         let writer_state = state.clone();
         tokio::spawn(async move {
-            while let Some(value) = rx.recv().await {
+            loop {
+                let value = tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|v| *v) => break,
+                    value = rx.recv() => match value { Some(value) => value, None => break },
+                };
                 let mut bytes = value.to_string().into_bytes();
                 bytes.push(b'\n');
                 if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
@@ -155,10 +163,15 @@ impl BrainClient {
             lines,
             events,
             state,
-            next_id: AtomicU64::new(1),
-            ask_lock: AsyncMutex::new(()),
+            next_id: Arc::new(AtomicU64::new(1)),
+            ask_lock: Arc::new(AsyncMutex::new(())),
             closed,
+            stop,
         }
+    }
+
+    pub(crate) fn close_stdin(&self) {
+        let _ = self.stop.send(true);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {

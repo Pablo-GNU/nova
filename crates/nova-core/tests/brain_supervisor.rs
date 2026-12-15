@@ -1,0 +1,107 @@
+#![cfg(unix)]
+use nova_core::brain::{supervisor::BrainSupervisor, BrainEnv};
+use serde_json::json;
+use std::{fs, io::Write, os::unix::fs::PermissionsExt, time::Duration};
+use tokio::sync::watch;
+
+fn launcher(env: &BrainEnv) {
+    let path = env.launcher();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let tmp = path.with_extension("tmp");
+    let mut file = fs::File::create(&tmp).unwrap();
+    file.write_all(r##"#!/bin/sh
+printf 'spawn\n' >> "$HOME/count"
+printf '%s\n' "$@" > "$HOME/args"
+while IFS= read -r line; do
+  case "$line" in
+    *crash*) exit 7 ;;
+    *get_state*) id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); printf '{"id":%s,"type":"response","command":"get_state","success":true,"data":{}}\n' "$id" ;;
+  esac
+done
+printf 'exit\n' >> "$HOME/exits"
+"##.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o755))
+        .unwrap();
+    drop(file);
+    fs::rename(tmp, path).unwrap();
+}
+
+async fn some(rx: &mut watch::Receiver<Option<nova_core::brain::client::BrainClient>>) {
+    rx.wait_for(|v| v.is_some()).await.unwrap();
+}
+
+#[tokio::test]
+async fn not_setup_stays_idle() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(dir.path());
+        let (shutdown, rx) = watch::channel(false);
+        let supervisor = BrainSupervisor::start(env, rx);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(supervisor.client().is_none());
+        shutdown.send(true).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn starts_restarts_and_shuts_down() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(dir.path());
+        launcher(&env);
+        let root = dir.path().join("brain/root");
+        let (shutdown, rx) = watch::channel(false);
+        let supervisor = BrainSupervisor::start_with_backoff(
+            env,
+            rx,
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            Duration::from_secs(300),
+        );
+        let mut clients = supervisor.watch();
+        some(&mut clients).await;
+        let client = supervisor.client().unwrap();
+        assert_eq!(
+            client.command(json!({"type":"get_state"})).await.unwrap(),
+            json!({})
+        );
+        let _ = client.command(json!({"type":"crash"})).await;
+        clients.wait_for(|v| v.is_none()).await.unwrap();
+        some(&mut clients).await;
+        assert_eq!(
+            supervisor
+                .client()
+                .unwrap()
+                .command(json!({"type":"get_state"}))
+                .await
+                .unwrap(),
+            json!({})
+        );
+        assert!(
+            fs::read_to_string(root.join("count"))
+                .unwrap()
+                .lines()
+                .count()
+                >= 2
+        );
+        let args = fs::read_to_string(root.join("args")).unwrap();
+        assert!(args.contains("--session-dir\n"));
+        assert!(args.contains("--continue\n"));
+        shutdown.send(true).unwrap();
+        clients.wait_for(|v| v.is_none()).await.unwrap();
+        loop {
+            if root.join("exits").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let count = fs::read_to_string(root.join("count")).unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(fs::read_to_string(root.join("count")).unwrap(), count);
+    })
+    .await
+    .unwrap();
+}
