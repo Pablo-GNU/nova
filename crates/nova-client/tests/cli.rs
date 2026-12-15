@@ -75,6 +75,50 @@ async fn run_prints_manual_pairing_instructions() {
     .unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pairing_name_uses_hostname_and_override() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        for (extra, expected) in [
+            (vec![], hostname.trim()),
+            (vec!["--name", "custom-node"], "custom-node"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+                .arg("--state-dir")
+                .arg(dir.path())
+                .args(["run", "--pair-listen", "127.0.0.1:0"])
+                .args(extra)
+                .env("HOSTNAME", "wrong-environment-host")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            let endpoint = line
+                .strip_prefix("pairing: on core run `nova node add ")
+                .unwrap()
+                .split_once('`')
+                .unwrap()
+                .0;
+            let contact = nova_pair::connect(endpoint, None).await.unwrap();
+            assert_eq!(contact.hello.name, expected);
+            child.kill().await.unwrap();
+            child.wait().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn run_help_describes_pairing_listener() {
     let dir = tempfile::tempdir().unwrap();

@@ -2,7 +2,7 @@
 //! Node-side filesystem handling for decoded nova envelopes.
 mod exec;
 mod fs;
-mod inventory;
+pub mod inventory;
 pub mod run;
 mod signal;
 

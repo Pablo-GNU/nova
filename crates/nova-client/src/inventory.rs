@@ -49,6 +49,18 @@ fn env_value(keys: &[&str]) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+/// Returns the system hostname when available and non-empty.
+pub fn hostname() -> Option<String> {
+    #[cfg(unix)]
+    let name = rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned();
+    #[cfg(not(unix))]
+    let name = std::env::var("COMPUTERNAME").unwrap_or_default();
+    (!name.trim().is_empty()).then_some(name)
+}
+
 #[cfg(target_os = "linux")]
 fn linux_data() -> (String, String, String, u64, Vec<String>) {
     let release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
@@ -62,11 +74,7 @@ fn linux_data() -> (String, String, String, u64, Vec<String>) {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "unknown".into())
     };
-    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| env_value(&["HOSTNAME"]));
+    let hostname = hostname().unwrap_or_else(|| "unknown".into());
     let ram = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|s| {
@@ -96,7 +104,7 @@ pub(crate) fn gather() -> InventoryReport {
     let (os, os_version, hostname, ram_total_bytes, ips) = (
         std::env::consts::OS.to_owned(),
         "unknown".to_owned(),
-        env_value(&["HOSTNAME", "COMPUTERNAME"]),
+        hostname().unwrap_or_else(|| "unknown".into()),
         0,
         Vec::new(),
     );

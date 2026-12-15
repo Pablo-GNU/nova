@@ -35,6 +35,9 @@ enum Command {
         /// Pairing listener address (use a reachable LAN address for manual pairing)
         #[arg(long, default_value = "0.0.0.0:0")]
         pair_listen: std::net::SocketAddr,
+        /// Override the hostname announced for pairing
+        #[arg(long)]
+        name: Option<String>,
     },
 }
 
@@ -73,6 +76,12 @@ fn inspect(dir: &Path) -> Result<Option<Status>, String> {
 
 enum ExitStatus {
     Success,
+}
+
+fn pairing_name(name: Option<String>, hostname: Option<String>) -> String {
+    name.or(hostname)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "nova-client".into())
 }
 
 fn execute(cli: Cli) -> Result<ExitStatus, String> {
@@ -142,9 +151,9 @@ fn execute(cli: Cli) -> Result<ExitStatus, String> {
             client.reset().map_err(|e| e.to_string())?;
             println!("reset; new fingerprint: {}", client.fingerprint());
         }
-        Command::Run { pair_listen } => {
+        Command::Run { pair_listen, name } => {
             let info = ClientInfo {
-                name: std::env::var("HOSTNAME").unwrap_or_else(|_| "nova-client".into()),
+                name: pairing_name(name, nova_client::inventory::hostname()),
                 os: std::env::consts::OS.into(),
                 user: std::env::var("USER").unwrap_or_default(),
             };
@@ -190,5 +199,16 @@ fn main() {
             eprintln!("{e}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pairing_name;
+
+    #[test]
+    fn empty_or_missing_hostname_falls_back() {
+        assert_eq!(pairing_name(None, None), "nova-client");
+        assert_eq!(pairing_name(None, Some(String::new())), "nova-client");
     }
 }
