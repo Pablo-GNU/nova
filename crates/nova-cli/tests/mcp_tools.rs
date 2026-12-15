@@ -1,11 +1,43 @@
 #![cfg(unix)]
 use serde_json::{json, Value};
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::net::UnixListener,
     process::{Command, Stdio},
     time::Duration,
 };
+
+fn wait_with_deadline(mut child: std::process::Child) -> std::process::Output {
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let err = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("server timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    std::process::Output {
+        status,
+        stdout: out.join().unwrap(),
+        stderr: err.join().unwrap(),
+    }
+}
 
 fn run(name: &str, args: Value, response: Option<Value>) -> (Value, Option<Value>) {
     let dir = tempfile::tempdir().unwrap();
@@ -35,8 +67,8 @@ fn run(name: &str, args: Value, response: Option<Value>) -> (Value, Option<Value
             Some(serde_json::from_str(&line).unwrap())
         })
     });
-    let mut child = Command::new("timeout")
-        .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nova"))
+        .arg("--state-dir")
         .arg(dir.path())
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -44,8 +76,18 @@ fn run(name: &str, args: Value, response: Option<Value>) -> (Value, Option<Value
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
-    let out = child.wait_with_output().unwrap();
+    let params = if args.is_null() {
+        json!({"name":name})
+    } else {
+        json!({"name":name,"arguments":args})
+    };
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params})
+    )
+    .unwrap();
+    let out = wait_with_deadline(child);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -107,7 +149,7 @@ fn tools_forward_requests_and_results() {
             "fs_read",
             json!({"node":"win-desktop/wsl","path":"/x","offset":2,"length":4}),
             json!({"data_base64":"aGk="}),
-            json!({"content":"hi","encoding":"utf-8","eof":true,"size":2}),
+            json!({"content":"hi","encoding":"utf-8","eof":true,"bytes":2}),
             "fs",
             "read",
         ),
@@ -115,7 +157,7 @@ fn tools_forward_requests_and_results() {
             "fs_read",
             json!({"node":"win-desktop/wsl","path":"/x"}),
             json!({"data_base64":"/w=="}),
-            json!({"content":"/w==","encoding":"base64","eof":true,"size":1}),
+            json!({"content":"/w==","encoding":"base64","eof":true,"bytes":1}),
             "fs",
             "read",
         ),
@@ -131,6 +173,7 @@ fn tools_forward_requests_and_results() {
         );
         let request = request.unwrap();
         assert_eq!(request["op"], op);
+        assert_eq!(request["actor"], "mcp");
         if !action.is_empty() {
             assert_eq!(request["action"], action);
         }
@@ -142,6 +185,48 @@ fn tools_forward_requests_and_results() {
             assert_eq!(request["offset"], 0);
         }
     }
+}
+
+#[test]
+fn omitted_arguments_are_empty() {
+    let (result, request) = run(
+        "node_list",
+        Value::Null,
+        Some(json!({"id":1,"ok":true,"nodes":[]})),
+    );
+    assert_eq!(result["structuredContent"], json!({"nodes":[]}));
+    assert_eq!(request.unwrap()["actor"], "mcp");
+}
+
+#[test]
+fn chunked_write_and_failure() {
+    let args = json!({"node":"x","path":"/x","content":"x".repeat(65537),"overwrite":true});
+    let (result, requests) = mutating(
+        "fs_write",
+        args.clone(),
+        "--allow-write",
+        vec![vec![json!({"id":1,"ok":true})]; 3],
+    );
+    assert_eq!(result["structuredContent"]["size"], 65537);
+    assert_eq!(requests.len(), 3);
+    for (i, request) in requests.iter().enumerate() {
+        assert_eq!(request["seq"], i);
+        assert_eq!(request["last"], i == 2);
+        assert_eq!(request["transfer"], requests[0]["transfer"]);
+        assert_eq!(request["write_mode"], "overwrite");
+    }
+    let (result, requests) = mutating(
+        "fs_write",
+        args,
+        "--allow-write",
+        vec![
+            vec![json!({"id":1,"ok":true})],
+            vec![json!({"id":1,"ok":false,"error":{"code":"offline","message":"gone"}})],
+        ],
+    );
+    assert_eq!(requests.len(), 2);
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["content"][0]["text"], "offline: gone");
 }
 
 #[test]
@@ -193,8 +278,8 @@ fn mutating(
         }
         requests
     });
-    let mut child = Command::new("timeout")
-        .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nova"))
+        .arg("--state-dir")
         .arg(dir.path())
         .args(["mcp", flag])
         .stdin(Stdio::piped())
@@ -203,7 +288,7 @@ fn mutating(
         .spawn()
         .unwrap();
     writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = wait_with_deadline(child);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -226,7 +311,7 @@ fn mutating_tools_forward_and_bound_output() {
         vec![vec![
             json!({"id":1,"event":"accepted"}),
             json!({"id":1,"event":"stdout","data":"hi"}),
-            json!({"id":1,"event":"exit","code":0,"timed_out":false,"cancelled":false}),
+            json!({"id":1,"event":"exit","ok":false,"code":0,"timed_out":false,"cancelled":false}),
         ]],
     );
     assert_eq!(

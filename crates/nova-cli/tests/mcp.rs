@@ -31,6 +31,8 @@ fn stdio_protocol_without_core() {
             "{broken".to_string(),
             json!({"jsonrpc":"2.0","id":6,"method":"ping"}).to_string(),
         ] { writeln!(input, "{line}").unwrap(); }
+        input.write_all(b"\xff\n").unwrap();
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":7,"method":"ping"})).unwrap();
         drop(input);
         tx.send(child.wait_with_output().unwrap()).unwrap();
     });
@@ -49,7 +51,7 @@ fn stdio_protocol_without_core() {
         .lines()
         .map(|line| serde_json::from_str(line).expect("stdout must contain only JSON lines"))
         .collect();
-    assert_eq!(lines.len(), 7);
+    assert_eq!(lines.len(), 9);
     assert_eq!(
         lines[0],
         json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"nova","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}}})
@@ -100,4 +102,9 @@ fn stdio_protocol_without_core() {
     assert_eq!(lines[5]["error"]["code"], -32700);
     assert_eq!(lines[5]["id"], Value::Null);
     assert_eq!(lines[6], json!({"jsonrpc":"2.0","id":6,"result":{}}));
+    assert_eq!(
+        lines[7],
+        json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}})
+    );
+    assert_eq!(lines[8], json!({"jsonrpc":"2.0","id":7,"result":{}}));
 }
