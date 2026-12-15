@@ -32,6 +32,7 @@ pub struct ServeHandle {
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
     shared: Shared,
+    brain: crate::brain::supervisor::BrainSupervisor,
 }
 
 /// Dispatch decision and its bounded, non-blocking result stream when accepted.
@@ -41,6 +42,11 @@ pub struct Dispatched {
 }
 
 impl ServeHandle {
+    /// Return the current supervised brain client, if one is running.
+    pub fn brain(&self) -> Option<crate::brain::client::BrainClient> {
+        self.brain.client()
+    }
+
     /// Dispatch and subscribe atomically with respect to connection lifecycle events.
     pub async fn dispatch(
         &self,
@@ -356,6 +362,10 @@ pub async fn start_with_hello_policy(
     let heartbeat_send_timeout = link_config.timeouts.write;
     let acceptor = Arc::new(Acceptor::new(tls, ca, link_config, revocation));
     let (stop, mut shutdown) = watch::channel(false);
+    let brain = crate::brain::supervisor::BrainSupervisor::start(
+        crate::brain::BrainEnv::new(&config.state_dir),
+        shutdown.clone(),
+    );
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
         #[cfg(unix)]
@@ -450,6 +460,7 @@ pub async fn start_with_hello_policy(
         stop,
         task,
         shared: handle_shared,
+        brain,
     })
 }
 
