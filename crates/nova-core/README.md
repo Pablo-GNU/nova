@@ -209,10 +209,12 @@ Revoking a parent through the operator socket revokes its direct children in the
 with a `node.revoke` audit entry for each. Revoking a child does not revoke its parent or siblings.
 An inventory report from a valid, unapproved child over its authenticated parent session creates
 or refreshes a pending child, expiring 24 hours after the latest report. Creation is audited as
-`child.announce`; refreshes (including changed fields) are not audited. Operator approval is supported;
-routing is not yet implemented. All other relayed child envelopes, including reports from approved
-or revoked children, are dropped and audited as `child.refused`; they cannot update the parent's
-inventory or complete or stream results to the parent's tasks.
+`child.announce`; refreshes (including changed fields) are not audited. Operator approval is supported. An approved, non-revoked direct child's inventory report updates its
+inventory and presence; its streams and results are accepted only for its own tasks, with the same
+persistence and subscriber rules as direct nodes. Other child envelopes are dropped and audited as
+`child.refused`, including attempts to address a parent's or another node's task. On parent disconnect,
+online descendants go offline and their interactive subscribers receive the same offline handling.
+Outbound request routing to children is not yet implemented; child presence does not dequeue queued tasks.
 
 A child (e.g. `win-desktop/wsl`) is an ordinary row with `parent_id`; it is reachable only through its
 ancestors. Rule: a child can be `online`, and can be a dispatch target, **only while all its

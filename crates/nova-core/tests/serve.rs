@@ -590,6 +590,46 @@ async fn dispatch_subscribes_online_and_queued_results() {
 }
 
 #[tokio::test]
+async fn approved_child_inbound_and_disconnect() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let mut child = store.get_node("node").unwrap();
+        child.id = "node/wsl".into();
+        child.parent_id = Some("node".into());
+        child.fingerprint = "child".into();
+        store.insert_node(&child).unwrap();
+        let mut task = store.get_task("task-1").unwrap();
+        task.id = "child-task".into();
+        task.node_id = child.id.clone();
+        task.state = Running;
+        task.started_at = Some(now());
+        store.insert_task(&task).unwrap();
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        let send = |id: &str, kind: &str, reference: Option<&str>, payload: serde_json::Value| {
+            nova_proto::decode_frame(&serde_json::json!({"v":1,"id":id,"node":"node/wsl","type":kind,"ref":reference,"payload":payload}).to_string()).unwrap()
+        };
+        let inventory = serde_json::json!({"hostname":"wsl-host", "os":"linux", "os_version":"1", "arch":"x", "user":"u", "cpu_cores":1, "ram_total_bytes":2, "disk_total_bytes":3, "ips":[], "tools":[]});
+        client.send(&send("inventory", "inventory.report", None, inventory.clone())).await.unwrap();
+        while store.get_node("node/wsl").unwrap().status != NodeStatus::Online { tokio::time::sleep(Duration::from_millis(10)).await; }
+        let child = store.get_node("node/wsl").unwrap();
+        assert!(child.last_seen.is_some());
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&child.inventory_json.unwrap()).unwrap(), inventory);
+        let result = serde_json::json!({"exit_code":0,"duration_ms":1,"truncated":false});
+        client.send(&send("foreign", "exec.result", Some("task-1"), result.clone())).await.unwrap();
+        client.send(&send("result", "exec.result", Some("child-task"), result)).await.unwrap();
+        while store.get_task("child-task").unwrap().state == Running { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert_eq!(store.get_task("child-task").unwrap().state, Done);
+        assert_eq!(store.get_task("task-1").unwrap().state, Running);
+        assert!(store.list_audit().unwrap().iter().any(|a| a.action == "child.refused"));
+        drop(client);
+        while store.get_node("node/wsl").unwrap().status != NodeStatus::Offline { tokio::time::sleep(Duration::from_millis(10)).await; }
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn child_inventory_is_pending_and_other_messages_refused() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, dial, gate, _) = gated_fixture().await;

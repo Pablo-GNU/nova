@@ -611,13 +611,11 @@ async fn connection(
                         if let Err(error) = &result {
                             eprintln!("node {id}: inbound: {error}");
                         }
-                        // Child routing and approval are not implemented yet. Never let a
-                        // relayed child envelope reach a parent's subscribers.
-                        if e.node != id {
+                        if e.node != id && !child_allowed(&guard.0, &id, &e).unwrap_or(false) {
                             continue;
                         }
                         if let Some(task_id) = &e.r#ref {
-                            if guard.0.get_task(task_id).is_ok_and(|task| task.node_id == id) {
+                            if guard.0.get_task(task_id).is_ok_and(|task| task.node_id == e.node) {
                                 let terminal = matches!(&e.message, Message::ExecResult(_) | Message::Error(_))
                                     || matches!(&e.message, Message::FsResult(result) if result.last);
                                 if terminal && matches!(result, Ok(false)) {
@@ -676,18 +674,28 @@ async fn connection(
         });
         if current {
             guard.1.remove(&id);
-            if let Err(e) = Runtime::new(&guard.0).node_offline(&id, reason, now()) {
-                eprintln!("node offline: {e}");
-            } else {
-                match guard.0.running_interactive_task_ids(&id) {
-                    Ok(ids) => {
-                        for task_id in ids {
-                            if !guard.3.contains(&task_id) {
-                                close_subscriber(&mut guard.2, &task_id, "node went offline");
+            match Runtime::new(&guard.0).node_offline(&id, reason, now()) {
+                Err(e) => eprintln!("node offline: {e}"),
+                Ok(mut nodes) => {
+                    if !nodes.contains(&id) {
+                        nodes.push(id.clone());
+                    }
+                    for node in nodes {
+                        match guard.0.running_interactive_task_ids(&node) {
+                            Ok(ids) => {
+                                for task_id in ids {
+                                    if !guard.3.contains(&task_id) {
+                                        close_subscriber(
+                                            &mut guard.2,
+                                            &task_id,
+                                            "node went offline",
+                                        );
+                                    }
+                                }
                             }
+                            Err(e) => eprintln!("disconnect subscriber sweep: {e}"),
                         }
                     }
-                    Err(e) => eprintln!("disconnect subscriber sweep: {e}"),
                 }
             }
             let (store, _, subscribers, ..) = &mut *guard;
@@ -761,9 +769,45 @@ fn close_subscriber(
     }
 }
 
+fn child_allowed(store: &Store, parent: &str, envelope: &Envelope) -> storage::Result<bool> {
+    let child = match store.get_node(&envelope.node) {
+        Ok(child) => child,
+        Err(storage::Error::NotFound { .. }) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if child.parent_id.as_deref() != Some(parent) || child.status == storage::NodeStatus::Revoked {
+        return Ok(false);
+    }
+    if matches!(envelope.message, Message::InventoryReport(_)) {
+        return Ok(true);
+    }
+    if !matches!(
+        envelope.message,
+        Message::ExecStream(_) | Message::ExecResult(_) | Message::FsResult(_) | Message::Error(_)
+    ) {
+        return Ok(false);
+    }
+    let Some(task_id) = &envelope.r#ref else {
+        return Ok(false);
+    };
+    match store.get_task(task_id) {
+        Ok(task) => Ok(task.node_id == child.id),
+        Err(storage::Error::NotFound { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn process_inbound(store: &Store, node: &str, envelope: &Envelope) -> storage::Result<bool> {
     let at = now();
     if envelope.node != node {
+        if child_allowed(store, node, envelope)? {
+            return store.transaction(|store| {
+                if matches!(envelope.message, Message::InventoryReport(_)) {
+                    Runtime::new(store).mark_online(&envelope.node, at)?;
+                }
+                process_inbound(store, &envelope.node, envelope)
+            });
+        }
         if let Message::InventoryReport(report) = &envelope.message {
             let announced = store.transaction(|store| {
                 match store.get_node(&envelope.node) {

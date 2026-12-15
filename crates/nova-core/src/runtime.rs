@@ -87,21 +87,7 @@ impl<'a> Runtime<'a> {
     /// receive tasks.
     pub fn node_online(&self, id: &str, now: i64) -> Result<Reconnect> {
         self.store.transaction(|st| {
-            let node = st.get_node(id)?;
-            if node.status == NodeStatus::Revoked {
-                return Err(Error::InvalidState(format!("node {id} is revoked")));
-            }
-            if let Some(parent) = self.offline_ancestor(&node)? {
-                return Err(Error::InvalidState(format!(
-                    "node {id} cannot be online: ancestor {parent} is not online"
-                )));
-            }
-            let transitioned =
-                st.transition_node_status(id, NodeStatus::Offline, NodeStatus::Online)?;
-            if transitioned {
-                self.audit(now, "node.online", id, "{}".into(), "ok")?;
-            }
-            st.touch_node(id, now)?;
+            let transitioned = self.mark_online(id, now)?;
             let expired = self.sweep(now)?;
             let mut deliver = Vec::new();
             match st.exec_target(id) {
@@ -121,6 +107,28 @@ impl<'a> Runtime<'a> {
                 deliver,
                 expired,
             })
+        })
+    }
+
+    // Presence without dequeueing: relayed child request routing is not available yet.
+    pub(crate) fn mark_online(&self, id: &str, now: i64) -> Result<bool> {
+        self.store.transaction(|st| {
+            let node = st.get_node(id)?;
+            if node.status == NodeStatus::Revoked {
+                return Err(Error::InvalidState(format!("node {id} is revoked")));
+            }
+            if let Some(parent) = self.offline_ancestor(&node)? {
+                return Err(Error::InvalidState(format!(
+                    "node {id} cannot be online: ancestor {parent} is not online"
+                )));
+            }
+            let transitioned =
+                st.transition_node_status(id, NodeStatus::Offline, NodeStatus::Online)?;
+            if transitioned {
+                self.audit(now, "node.online", id, "{}".into(), "ok")?;
+            }
+            st.touch_node(id, now)?;
+            Ok(transitioned)
         })
     }
 
