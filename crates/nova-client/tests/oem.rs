@@ -1,4 +1,40 @@
-use nova_client::oem::Decoder;
+use nova_client::oem::{limit_output, Decoder};
+
+#[test]
+fn transcoded_output_respects_byte_budget_and_character_boundaries() {
+    let mut decoder = Decoder::new(850);
+    let decoded = decoder.decode(b"\xa2\xa2\xa2");
+    let (forwarded, truncated) = limit_output(&decoded, 5);
+    assert_eq!(forwarded, "óó".as_bytes());
+    assert!(truncated);
+    assert!(forwarded.len() <= 5);
+    assert!(std::str::from_utf8(forwarded).is_ok());
+}
+
+#[test]
+fn truncated_chunk_discards_pending_utf8_before_finish() {
+    let mut decoder = Decoder::new(850);
+    let decoded = decoder.decode(b"ab\xc3");
+    let (forwarded, truncated) = limit_output(&decoded, 1);
+    assert_eq!(forwarded, b"a");
+    assert!(truncated);
+    decoder.discard_pending();
+    assert!(decoder.finish().is_empty());
+}
+
+#[test]
+fn split_utf8_at_budget_boundary_does_not_become_oem() {
+    let mut decoder = Decoder::new(850);
+    let first = decoder.decode(b"x\xc3");
+    let (forwarded, truncated) = limit_output(&first, 2);
+    assert_eq!(forwarded, b"x");
+    assert!(!truncated);
+    let second = decoder.decode(b"\xb3");
+    let (forwarded, truncated) = limit_output(&second, 1);
+    assert!(forwarded.is_empty());
+    assert!(truncated);
+    assert!(decoder.finish().is_empty());
+}
 
 #[cfg(unix)]
 #[tokio::test]

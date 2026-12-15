@@ -364,23 +364,45 @@ impl Handler {
                 .await
                 .unwrap_or(437),
         );
+        #[cfg(windows)]
+        let mut stream_truncated = false;
         loop {
             let n = reader.read(&mut buffer).await?;
-            let allowed = {
-                let mut budget = budget.lock().expect("output mutex poisoned");
-                let allowed = (cap - budget.used).min(n as u64) as usize;
-                budget.used += allowed as u64;
-                budget.truncated |= allowed < n;
-                allowed
-            };
             #[cfg(windows)]
-            let data = if n == 0 {
+            if stream_truncated {
+                if n == 0 {
+                    return Ok(());
+                }
+                continue;
+            }
+            #[cfg(windows)]
+            let decoded = if n == 0 {
                 decoder.finish()
             } else {
-                decoder.decode(&buffer[..allowed])
+                decoder.decode(&buffer[..n])
             };
+            #[cfg(windows)]
+            let source = decoded.as_slice();
             #[cfg(not(windows))]
-            let data = &buffer[..allowed];
+            let source = &buffer[..n];
+            let data = {
+                let mut budget = budget.lock().expect("output mutex poisoned");
+                #[cfg(windows)]
+                let (data, truncated) = crate::oem::limit_output(source, cap - budget.used);
+                #[cfg(not(windows))]
+                let (data, truncated) = {
+                    let allowed = (cap - budget.used).min(n as u64) as usize;
+                    (&source[..allowed], allowed < n)
+                };
+                budget.used += data.len() as u64;
+                budget.truncated |= truncated;
+                #[cfg(windows)]
+                if truncated {
+                    stream_truncated = true;
+                    decoder.discard_pending();
+                }
+                data
+            };
             for chunk in data.chunks(CHUNK) {
                 let message = Message::ExecStream(ExecStream {
                     stream,

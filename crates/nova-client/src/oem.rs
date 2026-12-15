@@ -8,6 +8,18 @@ const CP850: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£�
 const CP852: &str = "ÇüéâäůćçłëŐőîŹÄĆÉĹĺôöĽľŚśÖÜŤťŁ×čáíóúĄąŽžĘę¬źČş«»░▒▓│┤ÁÂĚŞ╣║╗╝Żż┐└┴┬├─┼Ăă╚╔╩╦╠═╬¤đĐĎËďŇÍÎě┘┌█▄ŢŮ▀ÓßÔŃńňŠšŔÚŕŰýÝţ´\u{ad}˝˛ˇ˘§÷¸°¨˙űŘř■\u{a0}";
 const CP858: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑªº¿®¬½¼¡«»░▒▓│┤ÁÂÀ©╣║╗╝¢¥┐└┴┬├─┼ãÃ╚╔╩╦╠═╬¤ðÐÊËÈ€ÍÎÏ┘┌█▄¦Ì▀ÓßÔÒõÕµþÞÚÛÙýÝ¯´\u{ad}±‗¾¶§÷¸°¨·¹³²■\u{a0}";
 
+/// Limit forwarded output, preserving character boundaries when it is UTF-8.
+/// Unsupported codepages may produce arbitrary bytes and are limited as raw output.
+pub fn limit_output(data: &[u8], remaining: u64) -> (&[u8], bool) {
+    let mut end = remaining.min(data.len() as u64) as usize;
+    if let Ok(text) = std::str::from_utf8(data) {
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+    (&data[..end], end < data.len())
+}
+
 /// Stateful decoder for one process output stream.
 pub struct Decoder {
     table: Option<Vec<char>>,
@@ -51,6 +63,11 @@ impl Decoder {
             }
         }
         self.transcode(&bytes)
+    }
+
+    /// Discard a pending UTF-8 suffix when output has been truncated.
+    pub fn discard_pending(&mut self) {
+        self.pending.clear();
     }
 
     /// Flush an incomplete final sequence as OEM bytes instead of dropping it.
