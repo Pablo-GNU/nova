@@ -128,6 +128,51 @@ async fn gated_fixture() -> (
 }
 
 #[tokio::test]
+async fn corrupt_queued_request_fails_without_blocking_delivery() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, dial, gate, _handoff) = gated_fixture().await;
+        let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+        db.execute(
+            "UPDATE tasks SET request_json = ?1 WHERE id = ?2",
+            ["{", "task-1"],
+        )
+        .unwrap();
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        let Event::Message(envelope) = client.next().await.unwrap() else {
+            panic!("expected queued request")
+        };
+        assert_eq!(envelope.id, "task-2");
+        let audit = store
+            .list_audit()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.action == "task.undeliverable")
+            .unwrap();
+        let params: serde_json::Value = serde_json::from_str(&audit.params_json).unwrap();
+        assert_eq!(params["task"], "task-1");
+        assert!(params["reason"]
+            .as_str()
+            .unwrap()
+            .contains("malformed envelope"));
+        assert_eq!(audit.outcome, "failed");
+        assert_eq!(
+            format!("{:?}", store.get_task("task-1").unwrap().state),
+            "Failed"
+        );
+        assert_eq!(
+            format!("{:?}", store.get_task("task-2").unwrap().state),
+            "Running"
+        );
+        assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Online);
+        drop(client);
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn storage_failure_is_retryable_and_recovers() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (tmp, store, server, dial, _gate, _handoff) = gated_fixture().await;

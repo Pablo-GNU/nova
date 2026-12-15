@@ -188,8 +188,26 @@ async fn connection(
             Ok(envelope) => envelope,
             Err(e) => {
                 eprintln!("queued request: {e}");
-                delivery_failed = true;
-                break;
+                if let Ok(guard) = shared.lock() {
+                    let at = now();
+                    if let Err(e) = guard.0.transaction(|store| {
+                        store.finish_task(&task.id, storage::TaskState::Failed, at, None)?;
+                        store.append_audit(&storage::NewAuditEntry {
+                            ts: at,
+                            actor: "core".into(),
+                            action: "task.undeliverable".into(),
+                            target_node: Some(id.clone()),
+                            params_json:
+                                serde_json::json!({"task": task.id, "reason": e.to_string()})
+                                    .to_string(),
+                            outcome: "failed".into(),
+                        })?;
+                        Ok(())
+                    }) {
+                        eprintln!("fail queued task: {e}");
+                    }
+                }
+                continue;
             }
         };
         if sender.send(envelope).await.is_err() {
@@ -284,14 +302,39 @@ async fn connection(
         None
     };
     if let Some(sender) = replacement {
-        for envelope in unwritten {
-            if sender.send(envelope).await.is_err() {
-                eprintln!("replacement delivery failed for node {id}");
-                break;
-            }
-        }
+        forward_unwritten(&shared, &id, sender, unwritten).await;
         if let Some(handoff) = handoff {
             handoff.notify_one();
+        }
+    }
+}
+
+async fn forward_unwritten(
+    shared: &Shared,
+    id: &str,
+    sender: mpsc::Sender<Envelope>,
+    unwritten: Vec<Envelope>,
+) {
+    let mut envelopes = unwritten.into_iter();
+    while let Some(envelope) = envelopes.next() {
+        if let Err(error) = sender.send(envelope).await {
+            eprintln!("replacement delivery failed for node {id}");
+            if let Ok(guard) = shared.lock() {
+                let ids: Vec<_> = std::iter::once(error.0)
+                    .chain(envelopes)
+                    .filter_map(|envelope| match guard.0.get_task(&envelope.id) {
+                        Ok(_) => Some(envelope.id),
+                        Err(e) => {
+                            eprintln!("unknown unwritten task {}: {e}", envelope.id);
+                            None
+                        }
+                    })
+                    .collect();
+                if let Err(e) = Runtime::new(&guard.0).requeue_undelivered(id, &ids, now()) {
+                    eprintln!("requeue: {e}");
+                }
+            }
+            break;
         }
     }
 }
@@ -299,6 +342,35 @@ async fn connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closed_replacement_recovers_all_unwritten_tasks() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            use crate::storage::{Node, NodeStatus, Role, Task, TaskState};
+            let store = Store::open_in_memory().unwrap();
+            store.insert_node(&Node {
+                id: "node".into(), display_name: "node".into(), parent_id: None,
+                os: "linux".into(), user: "u".into(), host: "h".into(), fingerprint: "f".into(),
+                role: Role::Node, status: NodeStatus::Offline, bound_at: now(), last_seen: None,
+                client_version: None, inventory_json: None,
+            }).unwrap();
+            let mut envelopes = Vec::new();
+            for id in ["task-1", "task-2"] {
+                let request = serde_json::json!({"v": 1, "id": id, "node": "node", "type": "exec.request", "ref": null, "payload": {"command": {"kind": "shell", "line": "true"}, "env": {}, "stdin": false}}).to_string();
+                store.insert_task(&Task { id: id.into(), node_id: "node".into(), kind: "exec.request".into(), request_json: request.clone(), state: TaskState::Running, created_at: now(), started_at: Some(now()), finished_at: None, exit_code: None, ttl_secs: Some(60) }).unwrap();
+                envelopes.push(nova_proto::decode_frame(&request).unwrap());
+            }
+            let shared = Arc::new(Mutex::new((store, HashMap::new())));
+            let (sender, receiver) = mpsc::channel(1);
+            drop(receiver);
+            forward_unwritten(&shared, "node", sender, envelopes).await;
+            let guard = shared.lock().unwrap();
+            for id in ["task-1", "task-2"] {
+                assert_eq!(guard.0.get_task(id).unwrap().state, TaskState::Queued);
+            }
+            assert_eq!(guard.0.list_audit().unwrap().iter().filter(|a| a.action == "task.requeued").count(), 2);
+        }).await.unwrap();
+    }
 
     #[test]
     fn accept_backoff_doubles_caps_and_resets() {
