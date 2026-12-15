@@ -637,6 +637,7 @@ dependencies = [
  "clap",
  "nova-core",
  "nova-pair",
+ "nova-proto",
  "serde_json",
  "tempfile",
  "tokio",

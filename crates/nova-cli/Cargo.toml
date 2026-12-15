@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "=4.5.60", features = ["derive"] }
 nova-core = { path = "../nova-core" }
+nova-proto = { path = "../nova-proto" }
 serde_json = "1"
 
 [dev-dependencies]

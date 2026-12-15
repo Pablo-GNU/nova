@@ -13,6 +13,8 @@ pub struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -57,6 +59,8 @@ pub struct Response {
     pub pending_node: Option<PendingNode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<ApprovedNode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inventory: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<OperatorError>,
 }
@@ -344,6 +348,7 @@ mod server {
             pending: None,
             pending_node: None,
             node: None,
+            inventory: None,
             error: Some(OperatorError {
                 code: code.into(),
                 message: message.into(),
@@ -361,6 +366,7 @@ mod server {
                 pending: None,
                 pending_node: None,
                 node: None,
+                inventory: None,
                 error: None,
             };
             let result = if request.op == "node.add" {
@@ -460,6 +466,7 @@ mod server {
                         pending: None,
                         pending_node: None,
                         node: None,
+                        inventory: None,
                         error: None,
                     };
                 }
@@ -468,6 +475,39 @@ mod server {
                 }
                 Err(_) => return failure(request.id, "internal", "store unavailable"),
             }
+        }
+        if request.op == "inventory" {
+            let Some(node) = request.node else {
+                return failure(request.id, "invalid", "missing node");
+            };
+            let guard = match shared.lock() {
+                Ok(guard) => guard,
+                Err(_) => return failure(request.id, "internal", "store unavailable"),
+            };
+            let row = match guard.0.get_node(&node) {
+                Ok(row) => row,
+                Err(storage::Error::NotFound { .. }) => {
+                    return failure(request.id, "not_found", &format!("unknown node {node}"))
+                }
+                Err(_) => return failure(request.id, "internal", "store unavailable"),
+            };
+            let Some(json) = row.inventory_json else {
+                return failure(request.id, "not_found", &format!("no inventory for {node}"));
+            };
+            let inventory = match serde_json::from_str(&json) {
+                Ok(value) => value,
+                Err(_) => return failure(request.id, "internal", "invalid stored inventory"),
+            };
+            return Response {
+                id: request.id,
+                ok: true,
+                nodes: None,
+                pending: None,
+                pending_node: None,
+                node: None,
+                inventory: Some(inventory),
+                error: None,
+            };
         }
         if request.op != "node.list" {
             return failure(request.id, "unsupported", "unsupported operation");
@@ -483,6 +523,7 @@ mod server {
             pending: None,
             pending_node: None,
             node: None,
+            inventory: None,
             error: None,
         };
         if request.pending {

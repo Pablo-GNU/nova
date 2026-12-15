@@ -13,6 +13,12 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Show the inventory reported on the node's last connection
+    Inventory {
+        node: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a command on a node and stream its output
     Exec {
         node: String,
@@ -73,42 +79,58 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         .state_dir
         .or_else(nova_core::daemon::default_state_dir)
         .ok_or("cannot determine state directory; pass --state-dir")?;
-    let command = match cli.command {
-        Command::Exec {
-            node,
-            cwd,
-            timeout,
-            queue,
-            argv,
-        } => return exec(&dir, &node, cwd, timeout, queue, argv),
-        Command::Node { command } => command,
-    };
+    let command = cli.command;
+    if let Command::Exec {
+        node,
+        cwd,
+        timeout,
+        queue,
+        argv,
+    } = &command
+    {
+        return exec(&dir, node, cwd.clone(), *timeout, *queue, argv.clone());
+    }
     let mut request = Request {
         id: 1.into(),
         op: String::new(),
         pending: false,
         address: None,
         node_id: None,
+        node: None,
         fingerprint: None,
         role: None,
     };
     match &command {
-        NodeCommand::List { pending } => {
+        Command::Inventory { node, .. } => {
+            request.op = "inventory".into();
+            request.node = Some(node.clone());
+        }
+        Command::Exec { .. } => unreachable!(),
+        Command::Node {
+            command: NodeCommand::List { pending },
+        } => {
             request.op = "node.list".into();
             request.pending = *pending;
         }
-        NodeCommand::Add { address } => {
+        Command::Node {
+            command: NodeCommand::Add { address },
+        } => {
             request.op = "node.add".into();
             request.address = Some(address.clone());
         }
-        NodeCommand::Revoke { id } => {
+        Command::Node {
+            command: NodeCommand::Revoke { id },
+        } => {
             request.op = "node.revoke".into();
             request.node_id = Some(id.clone());
         }
-        NodeCommand::Approve {
-            id,
-            fingerprint,
-            role,
+        Command::Node {
+            command:
+                NodeCommand::Approve {
+                    id,
+                    fingerprint,
+                    role,
+                },
         } => {
             request.op = "node.approve".into();
             request.node_id = Some(id.clone());
@@ -179,18 +201,34 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         }
     }
     match command {
-        NodeCommand::Add { .. } => {
-            print_pending(vec![response.pending_node.ok_or("missing pending node")?])
+        Command::Inventory { json, .. } => {
+            let inventory = response.inventory.ok_or("missing inventory")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&inventory)?);
+            } else {
+                let report: nova_proto::InventoryReport = serde_json::from_value(inventory)?;
+                println!("Hostname: {}\nOS: {} {}\nArch: {}\nUser: {}\nCPU cores: {}\nMemory: {} bytes\nDisk: {} bytes\nIPs: {}\nTools: {}", safe(&report.hostname), safe(&report.os), safe(&report.os_version), safe(&report.arch), safe(&report.user), report.cpu_cores, report.ram_total_bytes, report.disk_total_bytes, report.ips.iter().map(|ip| safe(ip)).collect::<Vec<_>>().join(", "), report.tools.iter().map(|tool| match &tool.version { Some(version) => format!("{} {}", safe(&tool.name), safe(version)), None => safe(&tool.name) }).collect::<Vec<_>>().join(", "));
+            }
         }
-        NodeCommand::Revoke { id } => println!("revoked {id}"),
-        NodeCommand::Approve { .. } => {
+        Command::Exec { .. } => unreachable!(),
+        Command::Node {
+            command: NodeCommand::Add { .. },
+        } => print_pending(vec![response.pending_node.ok_or("missing pending node")?]),
+        Command::Node {
+            command: NodeCommand::Revoke { id },
+        } => println!("revoked {id}"),
+        Command::Node {
+            command: NodeCommand::Approve { .. },
+        } => {
             let n = response.node.ok_or("missing approved node")?;
             println!("approved {} as {}", safe(&n.id), safe(&n.role));
         }
-        NodeCommand::List { pending: true } => {
-            print_pending(response.pending.ok_or("missing pending nodes")?)
-        }
-        NodeCommand::List { pending: false } => {
+        Command::Node {
+            command: NodeCommand::List { pending: true },
+        } => print_pending(response.pending.ok_or("missing pending nodes")?),
+        Command::Node {
+            command: NodeCommand::List { pending: false },
+        } => {
             let rows = response.nodes.ok_or("missing nodes")?;
             if rows.is_empty() {
                 println!("no nodes");

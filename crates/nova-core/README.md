@@ -33,6 +33,8 @@ The local protocol is newline-delimited JSON. `node.list` accepts `pending`; `no
 
 `exec` takes `node`, a non-empty `argv` array, and optional `cwd`, `timeout_secs`, and `queue_ttl_secs`. It exclusively occupies the connection until completion. Responses echo the request `id`: `accepted` or `queued`, then `stdout`/`stderr` events with decoded lossy UTF-8 `data`, and one final `exit` event (`ok`, `code`, `timed_out`, `cancelled`) or `ok: false` error. A disconnected operator drops its subscription, not the task. Queued and running streams inherit the bounded subscriber semantics described below; output may be dropped under backpressure.
 
+`inventory` takes `node` and returns `inventory` as the stored JSON, or `not_found` for an unknown node or one without inventory. It is the report the node sent on its last connection; no refresh is requested.
+
 ## Schema
 
 Versioned with `PRAGMA user_version` (`SCHEMA_VERSION = 1`). `Store::open` applies pending

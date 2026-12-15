@@ -45,6 +45,47 @@ fn run(events: &[&str], args: &[&str]) -> (std::process::Output, Option<serde_js
 }
 
 #[test]
+fn inventory_summary_and_json() {
+    let inventory = serde_json::json!({"hostname":"host\u{1b}","os":"linux","os_version":"1","arch":"x86","user":"u\nser","cpu_cores":4,"ram_total_bytes":1024,"disk_total_bytes":2048,"ips":["1\t2"],"tools":[{"name":"tool\u{1b}","version":"v\n1"}],"extra":"kept"});
+    let response = serde_json::json!({"id":1,"ok":true,"inventory":inventory}).to_string();
+    let (out, request) = run(&[&response], &["inventory", "desk"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stderr, b"");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "Hostname: host�\nOS: linux 1\nArch: x86\nUser: u�ser\nCPU cores: 4\nMemory: 1024 bytes\nDisk: 2048 bytes\nIPs: 1�2\nTools: tool� v�1\n");
+    let request = request.unwrap();
+    assert_eq!(request["op"], "inventory");
+    assert_eq!(request["node"], "desk");
+    let (out, _) = run(&[&response], &["inventory", "desk", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stderr, b"");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("{}\n", serde_json::to_string_pretty(&inventory).unwrap())
+    );
+}
+
+#[test]
+fn inventory_errors() {
+    for message in ["unknown node desk", "no inventory for desk"] {
+        let response =
+            serde_json::json!({"id":1,"ok":false,"error":{"code":"not_found","message":message}})
+                .to_string();
+        let (out, _) = run(&[&response], &["inventory", "desk"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            format!("not_found: {message}\n")
+        );
+    }
+}
+
+#[test]
 fn exec_stream_and_options() {
     let (out, request) = run(
         &[

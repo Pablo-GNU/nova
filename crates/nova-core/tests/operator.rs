@@ -38,6 +38,36 @@ async fn exec_offline_unknown_and_queue() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn stored_inventory_and_missing_nodes() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let store = Store::open(dir.join("core.db")).unwrap();
+        for id in ["alpha", "empty"] {
+            store.insert_node(&Node { id: id.into(), display_name: id.into(), parent_id: None, os: "linux".into(), user: "user".into(), host: "host".into(), fingerprint: id.into(), role: Role::Node, status: NodeStatus::Offline, bound_at: 1, last_seen: None, client_version: None, inventory_json: None }).unwrap();
+        }
+        let inventory = serde_json::json!({"hostname":"host","os":"linux","extra":"retained"});
+        store.set_node_inventory("alpha", &inventory.to_string()).unwrap();
+        let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        let mut stream = UnixStream::connect(dir.join("operator.sock")).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        for (request, expected) in [
+            (serde_json::json!({"id":1,"op":"inventory","node":"alpha"}), serde_json::json!({"id":1,"ok":true,"inventory":inventory})),
+            (serde_json::json!({"id":2,"op":"inventory","node":"missing"}), serde_json::json!({"id":2,"ok":false,"error":{"code":"not_found","message":"unknown node missing"}})),
+            (serde_json::json!({"id":3,"op":"inventory","node":"empty"}), serde_json::json!({"id":3,"ok":false,"error":{"code":"not_found","message":"no inventory for empty"}})),
+        ] {
+            writeln!(stream, "{request}").unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), expected);
+        }
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn insecure_state_directory_is_rejected() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let tmp = tempfile::tempdir().unwrap();
