@@ -86,6 +86,47 @@ async fn malformed_rewrite_restart_and_shutdown() {
 }
 
 #[tokio::test]
+async fn malformed_diagnostics_include_decode_errors() {
+    if std::env::var_os("NOVA_CHILD_DIAGNOSTIC_TEST").is_some() {
+        timeout(Duration::from_secs(20), async {
+            let (tx, mut rx) = mpsc::channel(8);
+            let script = "printf '\\377\\nnot-json\\n'; printf '%s\\n' '{\"v\":1,\"id\":\"ok\",\"node\":\"x\",\"type\":\"heartbeat\",\"payload\":{\"timestamp_ms\":1}}'; exec cat >/dev/null";
+            let relay = ChildRelay::start(spec("sh", &["-c", script]), tx).unwrap();
+            assert_eq!(rx.recv().await.unwrap().id, "ok");
+            relay.shutdown().await;
+        }).await.unwrap();
+    } else {
+        let output = timeout(
+            Duration::from_secs(20),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "malformed_diagnostics_include_decode_errors",
+                    "--nocapture",
+                ])
+                .env("NOVA_CHILD_DIAGNOSTIC_TEST", "1")
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("malformed envelope: invalid utf-8"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("malformed envelope: ")
+                && stderr
+                    .lines()
+                    .any(|line| line.contains("malformed envelope:") && !line.contains("utf-8")),
+            "{stderr}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn invalid_ids_are_rejected() {
     let (tx, _) = mpsc::channel(1);
     for id in ["parent/", "parent/BAD", "parent/a/b", "/wsl", "parent"] {

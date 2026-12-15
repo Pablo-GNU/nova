@@ -141,6 +141,43 @@ async fn child_exit_fails_unfinished_request() {
 }
 
 #[tokio::test]
+async fn broken_pipe_reports_exit_not_timeout() {
+    timeout(Duration::from_secs(20), async {
+        let (relay, mut rx) = start(&format!("exec 0<&-; {PID} exec sleep 10"));
+        pid(&mut rx).await;
+        let request = Envelope::new(
+            "broken",
+            "parent/wsl",
+            None,
+            Message::FsList(nova_proto::FsList { path: ".".into() }),
+        );
+        relay.send(&request).await.unwrap();
+        let reply = rx.recv().await.unwrap();
+        assert_eq!(reply.r#ref.as_deref(), Some("broken"));
+        let Message::Error(error) = reply.message else {
+            panic!("expected error")
+        };
+        assert_eq!(error.code, nova_proto::ErrorCode::Offline);
+        assert_eq!(error.message, "child wsl exited");
+        relay.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn final_unterminated_line_is_forwarded() {
+    timeout(Duration::from_secs(20), async {
+        let (relay, mut rx) = start("printf '%s' '{\"v\":1,\"id\":\"final\",\"node\":\"x\",\"type\":\"heartbeat\",\"payload\":{\"timestamp_ms\":1}}'");
+        let reply = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(reply.id, "final");
+        assert_eq!(reply.node, "parent/wsl");
+        assert!(matches!(reply.message, Message::Heartbeat(_)));
+        relay.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn oversized_stdout_resynchronizes() {
     timeout(Duration::from_secs(20), async {
         let script = format!(
@@ -191,7 +228,13 @@ async fn stalled_write_times_out_and_shutdown_is_bounded() {
         ));
         let response = rx.recv().await.unwrap();
         assert_eq!(response.r#ref.as_deref(), Some("x"));
-        assert!(matches!(response.message, Message::Error(_)));
+        let Message::Error(error) = response.message else {
+            panic!("expected error")
+        };
+        assert_eq!(
+            error.message,
+            "child wsl did not accept the request in time"
+        );
         for i in 0..64 {
             let response = rx.recv().await.unwrap();
             assert_eq!(

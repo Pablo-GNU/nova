@@ -214,7 +214,11 @@ async fn write_requests(
             let _ = broken.send(());
             let handler = crate::Handler::new(&child_id, errors.clone());
             let name = child_id.rsplit('/').next().unwrap_or(&child_id);
-            let message = format!("child {name} did not accept the request in time");
+            let message = if result.is_err() {
+                format!("child {name} did not accept the request in time")
+            } else {
+                format!("child {name} exited")
+            };
             for queued in failed {
                 if errors
                     .send(handler.error(&queued.id, nova_proto::ErrorCode::Offline, &message))
@@ -283,24 +287,26 @@ async fn supervise(
                     let mut oversized = false;
                     let mut warned = false;
                     let limit = nova_link::Limits::default().max_envelope_bytes;
-                    loop {
-                        let available = match input.fill_buf().await {
-                            Ok(bytes) if !bytes.is_empty() => bytes,
-                            _ => break,
-                        };
-                        let count = available
-                            .iter()
-                            .position(|b| *b == b'\n')
-                            .map_or(available.len(), |i| i + 1);
-                        let ended = available[count - 1] == b'\n';
-                        if !oversized && line.len() + count <= limit + 2 {
-                            line.extend_from_slice(&available[..count]);
-                        } else {
-                            oversized = true;
+                    while let Ok(available) = input.fill_buf().await {
+                        let eof = available.is_empty();
+                        if eof && line.is_empty() && !oversized {
+                            break;
                         }
-                        input.consume(count);
-                        if !ended {
-                            continue;
+                        if !eof {
+                            let count = available
+                                .iter()
+                                .position(|b| *b == b'\n')
+                                .map_or(available.len(), |i| i + 1);
+                            let ended = available[count - 1] == b'\n';
+                            if !oversized && line.len() + count <= limit + 2 {
+                                line.extend_from_slice(&available[..count]);
+                            } else {
+                                oversized = true;
+                            }
+                            input.consume(count);
+                            if !ended {
+                                continue;
+                            }
                         }
                         while matches!(line.last(), Some(b'\n' | b'\r')) {
                             line.pop();
@@ -315,10 +321,10 @@ async fn supervise(
                             continue;
                         }
                         let decoded = std::str::from_utf8(&line)
-                            .ok()
-                            .and_then(|s| decode_line(s).ok());
+                            .map_err(|error| error.to_string())
+                            .and_then(|s| decode_line(s).map_err(|error| error.to_string()));
                         match decoded {
-                            Some(mut env) => {
+                            Ok(mut env) => {
                                 env.node.clone_from(&id);
                                 let permit = match tx.reserve().await {
                                     Ok(permit) => permit,
@@ -340,7 +346,7 @@ async fn supervise(
                                 }
                                 permit.send(env);
                             }
-                            None => eprintln!("child {id}: malformed envelope"),
+                            Err(error) => eprintln!("child {id}: malformed envelope: {error}"),
                         }
                         line.clear();
                     }
