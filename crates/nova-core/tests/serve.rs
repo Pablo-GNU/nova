@@ -238,6 +238,28 @@ async fn assert_offline(
 
 #[cfg(unix)]
 #[tokio::test]
+async fn operator_fs_stat() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        for _ in 0..2 { client.next().await.unwrap(); }
+        let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+        socket.write_all(b"{\"id\":1,\"op\":\"fs\",\"action\":\"stat\",\"node\":\"node\",\"path\":\"/tmp\"}\n").await.unwrap();
+        let Event::Message(envelope) = client.next().await.unwrap() else { panic!("expected request") };
+        assert_eq!(envelope.message.type_name(), "fs.stat");
+        let stat = serde_json::json!({"kind":"file","size":3,"mtime_ms":42,"unix_mode":420,"readonly":false});
+        client.send(&frame("stat-answer", "fs.stat.result", &envelope.id, stat.clone())).await.unwrap();
+        let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), serde_json::json!({"id":1,"ok":true,"stat":stat}));
+        drop(client); server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn operator_fs_list_and_read() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     tokio::time::timeout(Duration::from_secs(20), async {

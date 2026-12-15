@@ -712,7 +712,7 @@ async fn connection(
                         }
                         if let Some(task_id) = &e.r#ref {
                             if guard.0.get_task(task_id).is_ok_and(|task| task.node_id == e.node) {
-                                let terminal = matches!(&e.message, Message::ExecResult(_) | Message::Error(_))
+                                let terminal = matches!(&e.message, Message::ExecResult(_) | Message::FsStatResult(_) | Message::Error(_))
                                     || matches!(&e.message, Message::FsResult(result) if result.last);
                                 if terminal && matches!(result, Ok(false)) {
                                     eprintln!("subscriber {task_id}: ignoring terminal for non-running task");
@@ -950,7 +950,11 @@ fn child_allowed(store: &Store, parent: &str, envelope: &Envelope) -> storage::R
     }
     if !matches!(
         envelope.message,
-        Message::ExecStream(_) | Message::ExecResult(_) | Message::FsResult(_) | Message::Error(_)
+        Message::ExecStream(_)
+            | Message::ExecResult(_)
+            | Message::FsResult(_)
+            | Message::FsStatResult(_)
+            | Message::Error(_)
     ) {
         return Ok(false);
     }
@@ -1101,6 +1105,7 @@ fn process_inbound_authorized(
         Message::FsResult(result) if result.last => {
             (storage::TaskState::Done, None, serde_json::json!({}))
         }
+        Message::FsStatResult(_) => (storage::TaskState::Done, None, serde_json::json!({})),
         Message::Error(error) => (
             storage::TaskState::Failed,
             None,

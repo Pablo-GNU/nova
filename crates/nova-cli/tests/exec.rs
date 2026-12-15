@@ -226,6 +226,34 @@ fn cleanup_valid_fingerprint() {
 }
 
 #[test]
+fn fs_stat_output_and_error() {
+    let (out, request) = run(
+        &[
+            r#"{"id":1,"ok":true,"stat":{"kind":"file\u001b","size":3,"mtime_ms":1000,"unix_mode":420,"readonly":false}}"#,
+        ],
+        &["fs", "stat", "desk", "/tmp"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        out.stdout,
+        "KIND: file�\nSIZE: 3\nMTIME: 1970-01-01 00:00:01\nMODE: 0644\nREADONLY: false\n"
+            .as_bytes()
+    );
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        request.unwrap(),
+        serde_json::json!({"id":1,"op":"fs","action":"stat","node":"desk","path":"/tmp"})
+    );
+    let (out, _) = run(
+        &[r#"{"id":1,"ok":false,"error":{"code":"unsupported","message":"old client"}}"#],
+        &["fs", "stat", "desk", "/tmp"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"unsupported: old client\n");
+}
+
+#[test]
 fn fs_list_and_error() {
     let (out, request) = run(
         &[

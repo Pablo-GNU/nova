@@ -33,7 +33,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// List, read and write files on a node
+    /// Inspect, list, read and write files on a node
     Fs {
         #[command(subcommand)]
         command: FsCommand,
@@ -64,6 +64,8 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum FsCommand {
+    /// Show file metadata
+    Stat { node: String, path: String },
     /// List a directory
     Ls { node: String, path: String },
     /// Write file bytes to stdout without sanitizing terminal controls
@@ -127,6 +129,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         Node { command: NodeCommand },
     }
     let command = match command {
+        Command::Fs {
+            command: FsCommand::Stat { node, path },
+        } => return fs_stat(&dir, &node, &path),
         Command::Fs {
             command: FsCommand::Ls { node, path },
         } => return fs_list(&dir, &node, &path),
@@ -274,6 +279,45 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             }
         }
     }
+    Ok(0)
+}
+#[cfg(unix)]
+fn fs_stat(
+    dir: &std::path::Path,
+    node: &str,
+    path: &str,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let mut operator = Operator::connect(
+        dir,
+        &serde_json::json!({"id":1,"op":"fs","action":"stat","node":node,"path":path}),
+    )?;
+    let response = operator.read()?;
+    let stat = response.get("stat").ok_or("missing stat")?;
+    stdoutln!("KIND: {}", safe(stat["kind"].as_str().unwrap_or("unknown")));
+    stdoutln!(
+        "SIZE: {}",
+        stat["size"]
+            .as_u64()
+            .map_or_else(|| "-".into(), |v| v.to_string())
+    );
+    stdoutln!(
+        "MTIME: {}",
+        stat["mtime_ms"]
+            .as_u64()
+            .map_or_else(|| "-".into(), |v| format_utc((v / 1000) as i64))
+    );
+    stdoutln!(
+        "MODE: {}",
+        stat["unix_mode"]
+            .as_u64()
+            .map_or_else(|| "-".into(), |v| format!("{v:04o}"))
+    );
+    stdoutln!(
+        "READONLY: {}",
+        stat["readonly"]
+            .as_bool()
+            .map_or_else(|| "-".into(), |v| v.to_string())
+    );
     Ok(0)
 }
 #[cfg(unix)]

@@ -103,7 +103,8 @@ mod server {
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use nova_proto::{
-        Envelope, ExecCommand, ExecRequest, FsList, FsRead, FsWrite, Message, StreamKind, WriteMode,
+        Envelope, ExecCommand, ExecRequest, FsList, FsRead, FsStat, FsWrite, Message, StreamKind,
+        WriteMode,
     };
     use std::sync::{Arc, Mutex};
 
@@ -282,6 +283,7 @@ mod server {
         };
         let message = match request["action"].as_str() {
             Some("list") => Message::FsList(FsList { path: path.into() }),
+            Some("stat") => Message::FsStat(FsStat { path: path.into() }),
             Some("read") => {
                 let (Some(offset), Some(length)) =
                     (request["offset"].as_u64(), request["length"].as_u64())
@@ -386,6 +388,9 @@ mod server {
                 message = subscriber.recv() => message,
             };
             match message.map(|e| e.message) {
+                Some(Message::FsStatResult(stat)) if request["action"] == "stat" => {
+                    break serde_json::json!({"id":id,"ok":true,"stat":stat});
+                }
                 Some(Message::FsResult(result)) if request["action"] == "read" => {
                     let chunk = result
                         .data
