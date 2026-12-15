@@ -831,3 +831,133 @@ async fn presence_and_certificate_refusals() {
     .await
     .unwrap();
 }
+
+async fn fill(s: &serve::ServeHandle) {
+    for i in 0..63 {
+        let (r, e) = dispatch_request(&format!("b{i}"), None);
+        assert!(matches!(
+            s.dispatch(r, e).await.unwrap().outcome,
+            Dispatch::Deliver(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn risk4_replace() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_t, st, s, d, g, _) = gated_fixture().await;
+        let (_a, _) = d.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&st, NodeStatus::Online).await;
+        fill(&s).await;
+        let (r, e) = dispatch_request("race", Some(60));
+        let (res, _b) = tokio::join!(biased; s.dispatch(r,e), async {
+            let (b, _) = d.connect(&hello(), Some(1)).await.unwrap();
+            g.send(true).unwrap();
+            b
+        });
+        assert!(matches!(res.unwrap().outcome, Dispatch::Deliver(_)));
+        s.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn risk4_cancel() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_t, st, s, d, _g, _) = gated_fixture().await;
+        let (a, _) = d.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&st, NodeStatus::Online).await;
+        fill(&s).await;
+        let (r, e) = dispatch_request("cancel", Some(60));
+        let _ = tokio::time::timeout(Duration::from_millis(100), s.dispatch(r, e)).await;
+        drop(a);
+        wait_status(&st, NodeStatus::Offline).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_ne!(st.get_task("cancel").unwrap().state, Running);
+        s.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn risk4_close() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_t, st, s, d, _g, _) = gated_fixture().await;
+        let (a, _) = d.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&st, NodeStatus::Online).await;
+        fill(&s).await;
+        let (r, e) = dispatch_request("defer", Some(60));
+        let (q, f) = dispatch_request("now", None);
+        let (one, two, ()) =
+            tokio::join!(biased; s.dispatch(r,e), s.dispatch(q,f), async { drop(a) });
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert!(matches!(one.outcome, Dispatch::Queued(_)));
+        assert!(one.subscriber.is_some());
+        assert!(matches!(
+            two.outcome,
+            Dispatch::Rejected {
+                code: nova_proto::ErrorCode::Offline,
+                ..
+            }
+        ));
+        assert!(two.subscriber.is_none());
+        assert_eq!(st.get_task("now").unwrap().state, Failed);
+        s.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn risk4_duplicate() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_t, st, s, d, g, _) = gated_fixture().await;
+        let (mut a, _) = d.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&st, NodeStatus::Online).await;
+        g.send(true).unwrap();
+        let (r, e) = dispatch_request("dup", None);
+        let mut rx = s.dispatch(r, e).await.unwrap().subscriber.unwrap();
+        for i in 0..65 {
+            a.send(&frame(
+                &format!("c{i}"),
+                "exec.stream",
+                "dup",
+                serde_json::json!({"stream":"stdout","chunk":"","seq":i}),
+            ))
+            .await
+            .unwrap();
+        }
+        for id in ["first", "second"] {
+            a.send(&frame(
+                id,
+                "error",
+                "dup",
+                serde_json::json!({"code":"denied","message":"no","ref":"dup"}),
+            ))
+            .await
+            .unwrap();
+        }
+        while !rx.is_closed() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(rx.len(), 64);
+        for _ in 0..63 {
+            rx.recv().await.unwrap();
+        }
+        assert_eq!(rx.recv().await.unwrap().id, "first");
+        assert!(rx.recv().await.is_none());
+        assert_eq!(
+            st.list_audit()
+                .unwrap()
+                .iter()
+                .filter(|a| a.action == "task.result")
+                .count(),
+            1
+        );
+        s.shutdown().await;
+    })
+    .await
+    .unwrap();
+}

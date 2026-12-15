@@ -170,6 +170,10 @@ closes the subscriber; the task remains `running` for later recovery. Queued tas
 subscriber across reconnect. Live delivery waits up to 10 seconds for session capacity, without
 holding the store lock. A timeout on a reachable node fails the task and returns `busy`, even for
 queue-opted-in tasks; a missing or closed session uses the runtime's offline requeue/fail rules.
+If a session is replaced during that wait, dispatch retries the current sender within the original
+deadline. Cancelling dispatch before hand-off removes its subscriber and applies the runtime's
+undelivered requeue/fail rules; after hand-off the session owns delivery. Recovery on cancellation
+is best effort if storage or the shared lock fails, and such failures are logged.
 Subscriber sends never block: stream messages may be dropped under backpressure (counted in the log),
 while one channel slot is reserved for the terminal envelope. A closed receiver cannot receive it.
 Terminals for tasks that were not running are ignored rather than closing their subscriber.

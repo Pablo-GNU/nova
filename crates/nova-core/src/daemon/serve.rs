@@ -80,24 +80,59 @@ impl ServeHandle {
         if let Dispatch::Deliver(task) = &outcome {
             let id = task.id.clone();
             let node = task.node_id.clone();
-            let send = match &sender {
-                Some(sender) => {
-                    tokio::time::timeout(DISPATCH_SEND_TIMEOUT, sender.send(envelope)).await
-                }
-                None => Ok(Err(mpsc::error::SendError(envelope))),
+            let mut cancellation = DispatchGuard {
+                shared: self.shared.clone(),
+                id: id.clone(),
+                node: node.clone(),
+                armed: true,
             };
-            if !matches!(send, Ok(Ok(()))) {
-                let mut guard = self
-                    .shared
-                    .lock()
-                    .map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
-                let registered = guard.1.get(&node);
-                let closed = matches!(send, Ok(Err(_)));
-                let gone = registered.is_none()
-                    || (closed
-                        && sender.as_ref().is_some_and(|s| {
-                            registered.is_some_and(|entry| entry.sender.same_channel(s))
-                        }));
+            let deadline = tokio::time::Instant::now() + DISPATCH_SEND_TIMEOUT;
+            let mut sender = sender;
+            let mut envelope = envelope;
+            let failure = loop {
+                if let Some(current) = sender.take() {
+                    match tokio::time::timeout_at(deadline, current.send(envelope)).await {
+                        Ok(Ok(())) => {
+                            cancellation.armed = false;
+                            break None;
+                        }
+                        Ok(Err(error)) => {
+                            envelope = error.0;
+                            let guard = self.shared.lock().map_err(|_| {
+                                storage::Error::InvalidState("serve lock poisoned".into())
+                            })?;
+                            match guard.1.get(&node) {
+                                Some(entry) if !entry.sender.same_channel(&current) => {
+                                    sender = Some(entry.sender.clone());
+                                }
+                                _ => break Some((guard, true)),
+                            }
+                        }
+                        Err(_) => {
+                            let guard = self.shared.lock().map_err(|_| {
+                                storage::Error::InvalidState("serve lock poisoned".into())
+                            })?;
+                            let gone = guard
+                                .1
+                                .get(&node)
+                                .is_none_or(|entry| entry.sender.is_closed());
+                            break Some((guard, gone));
+                        }
+                    }
+                } else {
+                    let guard = self
+                        .shared
+                        .lock()
+                        .map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
+                    match guard.1.get(&node) {
+                        Some(entry) if !entry.sender.is_closed() => {
+                            sender = Some(entry.sender.clone())
+                        }
+                        _ => break Some((guard, true)),
+                    }
+                }
+            };
+            if let Some((mut guard, gone)) = failure {
                 if gone {
                     Runtime::new(&guard.0).node_offline(&node, "session missing", now())?;
                 }
@@ -123,6 +158,7 @@ impl ServeHandle {
                         message: format!("node {node} delivery failed"),
                     }
                 };
+                cancellation.armed = false;
             }
         }
         Ok(Dispatched {
@@ -297,6 +333,34 @@ type Shared = Arc<
         HashMap<String, mpsc::Sender<Envelope>>,
     )>,
 >;
+struct DispatchGuard {
+    shared: Shared,
+    id: String,
+    node: String,
+    armed: bool,
+}
+
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        match self.shared.lock() {
+            Ok(mut guard) => {
+                guard.2.remove(&self.id);
+                if let Err(error) = Runtime::new(&guard.0).requeue_undelivered(
+                    &self.node,
+                    std::slice::from_ref(&self.id),
+                    now(),
+                ) {
+                    eprintln!("cancelled dispatch {}: {error}", self.id);
+                }
+            }
+            Err(error) => eprintln!("cancelled dispatch {} lock: {error}", self.id),
+        }
+    }
+}
+
 async fn connection(
     tcp: TcpStream,
     acceptor: Arc<Acceptor>,
