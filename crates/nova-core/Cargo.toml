@@ -31,6 +31,7 @@ thiserror = "2"
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
+nova-client = { path = "../nova-client" }
 rustls-pki-types = "1"
 webpki = { package = "rustls-webpki", version = "=0.103.17", features = ["aws-lc-rs"] }
 tempfile = "3"

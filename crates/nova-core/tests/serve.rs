@@ -196,6 +196,60 @@ async fn operator_fs_list_and_read() {
     }).await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn operator_fs_write_and_read() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let mut h = hello(); h.protocol_minor = 1;
+        let (mut client, _) = dial.connect(&h, Some(1)).await.unwrap();
+        gate.send(true).unwrap(); wait_status(&store, NodeStatus::Online).await;
+        for _ in 0..2 { client.next().await.unwrap(); }
+        let file = tmp.path().join("output");
+        let path = file.to_str().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let handler = nova_client::Handler::new("node", tx);
+        for (seq, data, last) in [(0, "aGVs", false), (1, "bG8=", true)] {
+            let request = serde_json::json!({"id":1,"op":"fs","action":"write","node":"node","path":path,"transfer":"test-transfer","seq":seq,"data_base64":data,"last":last,"write_mode":"create"});
+            let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+            socket.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let Event::Message(envelope) = client.next().await.unwrap() else { panic!("expected write") };
+            assert_eq!(envelope.message.type_name(), "fs.write");
+            handler.handle(envelope).await;
+            client.send(&rx.recv().await.unwrap()).await.unwrap();
+            let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true);
+        }
+        let request = serde_json::json!({"id":2,"op":"fs","action":"read","node":"node","path":path,"offset":0,"length":5});
+        let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+        socket.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        let Event::Message(envelope) = client.next().await.unwrap() else { panic!("expected read") };
+        handler.handle(envelope).await; client.send(&rx.recv().await.unwrap()).await.unwrap();
+        let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), serde_json::json!({"id":2,"ok":true,"data_base64":"aGVsbG8="}));
+        drop(client); server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn operator_fs_write_refuses_minor_zero() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap(); wait_status(&store, NodeStatus::Online).await;
+        for _ in 0..2 { client.next().await.unwrap(); }
+        let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+        let request = serde_json::json!({"id":1,"op":"fs","action":"write","node":"node","path":"/file","transfer":"minor-zero","seq":0,"data_base64":"eA==","last":false,"write_mode":"create"});
+        socket.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), serde_json::json!({"id":1,"ok":false,"error":{"code":"unsupported","message":"chunked writes require protocol minor 1"}}));
+        drop(client); server.shutdown().await;
+    }).await.unwrap();
+}
+
 #[tokio::test]
 async fn expired_queue_closes_subscriber() {
     tokio::time::timeout(Duration::from_secs(20), async {

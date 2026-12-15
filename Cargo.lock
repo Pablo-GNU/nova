@@ -636,6 +636,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
+ "getrandom 0.4.4",
  "nova-core",
  "nova-pair",
  "nova-proto",
@@ -668,6 +669,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "getrandom 0.4.4",
+ "nova-client",
  "nova-link",
  "nova-pair",
  "nova-pki",

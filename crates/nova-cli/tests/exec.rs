@@ -149,6 +149,99 @@ fn fs_cat_chunks_empty_and_error() {
 }
 
 #[test]
+fn fs_put_chunks_empty_and_error() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("input");
+    let listener = UnixListener::bind(tmp.path().join("operator.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for index in 0..4 {
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&socket).read_line(&mut line).unwrap();
+            requests.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+            let response = if index == 3 {
+                serde_json::json!({"id":1,"ok":false,"error":{"code":"denied","message":"no access"}})
+            } else {
+                serde_json::json!({"id":1,"ok":true})
+            };
+            writeln!(socket, "{response}").unwrap();
+        }
+        requests
+    });
+    let invoke = |overwrite: bool| {
+        let mut command = Command::new("timeout");
+        command
+            .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
+            .arg(tmp.path())
+            .args(["fs", "put", "desk"])
+            .arg(&file)
+            .arg("/file");
+        if overwrite {
+            command.arg("--overwrite");
+        }
+        command.output().unwrap()
+    };
+    std::fs::write(&file, vec![7; 32769]).unwrap();
+    let out = invoke(true);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"wrote 32769 bytes to desk:/file\n");
+    assert!(out.stderr.is_empty());
+    std::fs::write(&file, []).unwrap();
+    let out = invoke(false);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, b"wrote 0 bytes to desk:/file\n");
+    assert!(out.stderr.is_empty());
+    std::fs::write(&file, vec![9; 32769]).unwrap();
+    let out = invoke(false);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"denied: no access\n");
+    let requests = server.join().unwrap();
+    for (i, request) in requests.iter().enumerate() {
+        assert_eq!(request["action"], "write");
+        assert_eq!(request["node"], "desk");
+        assert_eq!(request["path"], "/file");
+        assert_eq!(request["seq"], if i == 1 { 1 } else { 0 });
+        assert_eq!(request["last"], i == 1 || i == 2);
+        assert_eq!(
+            request["write_mode"],
+            if i < 2 { "overwrite" } else { "create" }
+        );
+        assert_eq!(
+            STANDARD
+                .decode(request["data_base64"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            [32768, 1, 0, 32768][i]
+        );
+    }
+    assert_eq!(requests[0]["transfer"], requests[1]["transfer"]);
+}
+
+#[test]
 fn inventory_summary_and_json() {
     let inventory = serde_json::json!({"hostname":"host\u{1b}","os":"linux","os_version":"1","arch":"x86","user":"u\nser","cpu_cores":4,"ram_total_bytes":1024,"disk_total_bytes":2048,"ips":["1\t2"],"tools":[{"name":"tool\u{1b}","version":"v\n1"}],"extra":"kept"});
     let response = serde_json::json!({"id":1,"ok":true,"inventory":inventory}).to_string();

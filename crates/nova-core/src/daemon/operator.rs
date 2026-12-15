@@ -75,7 +75,9 @@ mod server {
         storage::{self, NodeStatus, Role, Store},
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use nova_proto::{Envelope, ExecCommand, ExecRequest, FsList, FsRead, Message, StreamKind};
+    use nova_proto::{
+        Envelope, ExecCommand, ExecRequest, FsList, FsRead, FsWrite, Message, StreamKind, WriteMode,
+    };
     use std::sync::{Arc, Mutex};
 
     #[derive(Deserialize)]
@@ -245,6 +247,34 @@ mod server {
                     length,
                 })
             }
+            Some("write") => {
+                let (Some(transfer), Some(seq), Some(data), Some(last)) = (
+                    request["transfer"].as_str().filter(|s| !s.is_empty()),
+                    request["seq"].as_u64(),
+                    request["data_base64"].as_str(),
+                    request["last"].as_bool(),
+                ) else {
+                    let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":"missing or invalid write fields"}})).await;
+                    return;
+                };
+                let write_mode = match request["write_mode"].as_str() {
+                    Some("create") => WriteMode::Create,
+                    Some("overwrite") => WriteMode::Overwrite,
+                    _ => {
+                        let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":"invalid write mode"}})).await;
+                        return;
+                    }
+                };
+                Message::FsWrite(FsWrite {
+                    path: path.into(),
+                    data: data.into(),
+                    seq,
+                    last,
+                    transfer: (seq != 0).then(|| transfer.to_owned()),
+                    unix_mode: None,
+                    write_mode,
+                })
+            }
             _ => {
                 let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"unsupported","message":"unsupported fs action"}})).await;
                 return;
@@ -256,8 +286,16 @@ mod server {
             let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"task id generation failed"}})).await;
             return;
         }
-        let task_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        let envelope = Envelope::new(task_id.clone(), node.to_owned(), None, message);
+        let task_id: String = if matches!(&message, Message::FsWrite(write) if write.seq == 0) {
+            request["transfer"].as_str().unwrap().to_owned()
+        } else {
+            random.iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let mut envelope = Envelope::new(task_id.clone(), node.to_owned(), None, message);
+        if matches!(&envelope.message, Message::FsWrite(write) if !write.last || write.transfer.is_some())
+        {
+            envelope.crit = Some(vec!["last".into(), "transfer".into()]);
+        }
         let result = dispatch(
             shared,
             DispatchRequest {
@@ -313,6 +351,9 @@ mod server {
                     if result.last {
                         break serde_json::json!({"id":id,"ok":true,"data_base64":STANDARD.encode(&read_data)});
                     }
+                }
+                Some(Message::FsResult(result)) if result.last && request["action"] == "write" => {
+                    break serde_json::json!({"id":id,"ok":true,"seq":result.seq,"last":result.last});
                 }
                 Some(Message::FsResult(result)) if result.last => {
                     let entries: Vec<Value> = result.entries.unwrap_or_default().into_iter().map(|e| serde_json::json!({"name":e.name,"kind":e.kind,"size":e.size,"mtime":e.mtime_ms})).collect();

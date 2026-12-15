@@ -48,6 +48,14 @@ enum FsCommand {
     Ls { node: String, path: String },
     /// Write file bytes to stdout without sanitizing terminal controls
     Cat { node: String, path: String },
+    /// Upload a local file, creating the destination unless --overwrite is given
+    Put {
+        node: String,
+        local_file: PathBuf,
+        remote_path: String,
+        #[arg(long)]
+        overwrite: bool,
+    },
 }
 #[derive(Subcommand)]
 enum NodeCommand {
@@ -103,6 +111,18 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     } = &command
     {
         return fs_cat(&dir, node, path);
+    }
+    if let Command::Fs {
+        command:
+            FsCommand::Put {
+                node,
+                local_file,
+                remote_path,
+                overwrite,
+            },
+    } = &command
+    {
+        return fs_put(&dir, node, local_file, remote_path, *overwrite);
     }
     if let Command::Exec {
         node,
@@ -383,6 +403,82 @@ fn fs_cat(
         }
         offset = offset.checked_add(CHUNK).ok_or("read offset overflow")?;
     }
+    Ok(0)
+}
+#[cfg(unix)]
+fn fs_put(
+    dir: &std::path::Path,
+    node: &str,
+    local: &std::path::Path,
+    path: &str,
+    overwrite: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        os::unix::net::UnixStream,
+        time::Duration,
+    };
+    const CHUNK: u64 = 32 * 1024;
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random)
+        .map_err(|e| format!("internal: transfer id generation failed: {e}"))?;
+    let transfer: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let io_error = |e: std::io::Error| format!("internal: {e}");
+    let mut file = BufReader::new(std::fs::File::open(local).map_err(io_error)?);
+    let mut seq = 0u64;
+    let mut total = 0u64;
+    loop {
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(CHUNK)
+            .read_to_end(&mut bytes)
+            .map_err(io_error)?;
+        let last = file.fill_buf().map_err(io_error)?.is_empty();
+        let mut stream = UnixStream::connect(dir.join("operator.sock")).map_err(io_error)?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .map_err(io_error)?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(30)))
+            .map_err(io_error)?;
+        writeln!(
+            stream,
+            "{}",
+            serde_json::json!({"id":1,"op":"fs","action":"write","node":node,"path":path,"transfer":transfer,"seq":seq,"data_base64":STANDARD.encode(&bytes),"last":last,"write_mode":if overwrite { "overwrite" } else { "create" }})
+        ).map_err(io_error)?;
+        let mut line = String::new();
+        if BufReader::new(stream)
+            .read_line(&mut line)
+            .map_err(io_error)?
+            == 0
+        {
+            return Err("internal: core closed the connection".into());
+        }
+        let response: serde_json::Value =
+            serde_json::from_str(&line).map_err(|e| format!("internal: {e}"))?;
+        if response["id"] != 1 {
+            return Err("internal: operator response id mismatch".into());
+        }
+        if response["ok"] != true {
+            return Err(format!(
+                "{}: {}",
+                response["error"]["code"].as_str().unwrap_or("internal"),
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap_or("operator request failed")
+            )
+            .into());
+        }
+        total += bytes.len() as u64;
+        if last {
+            break;
+        }
+        seq = seq
+            .checked_add(1)
+            .ok_or("internal: write sequence overflow")?;
+    }
+    println!("wrote {total} bytes to {node}:{path}");
     Ok(0)
 }
 #[cfg(unix)]

@@ -411,10 +411,10 @@ async fn connection(
 ) {
     let setup = async {
         let mut session = acceptor.accept(tcp).await?;
-        session.serve_hello(&HelloPolicy::default()).await?;
-        Ok::<_, nova_link::LinkError>(session)
+        let negotiated = session.serve_hello(&HelloPolicy::default()).await?;
+        Ok::<_, nova_link::LinkError>((session, negotiated.accepted_minor))
     };
-    let mut session = tokio::select! { _ = shutdown.changed() => return, result = setup => match result { Ok(s) => s, Err(e) => { eprintln!("connection: {e}"); return; } } };
+    let (mut session, accepted_minor) = tokio::select! { _ = shutdown.changed() => return, result = setup => match result { Ok(s) => s, Err(e) => { eprintln!("connection: {e}"); return; } } };
     let id = session.peer().expect("TLS peer").id.clone();
     let replaced = Arc::new(Notify::new());
     let (own, mut receiver) = {
@@ -516,6 +516,21 @@ async fn connection(
                 }
             }, if !pending.is_empty() => {
                 let envelope = pending.pop_front().expect("pending envelope");
+                if accepted_minor == 0 && matches!(&envelope.message, Message::FsWrite(write) if !write.last || write.transfer.is_some()) {
+                    let error = Envelope::new("unsupported-write", id.clone(), Some(envelope.id.clone()), Message::Error(nova_proto::ErrorPayload {
+                        code: nova_proto::ErrorCode::Unsupported,
+                        message: "chunked writes require protocol minor 1".into(),
+                        r#ref: Some(envelope.id.clone()),
+                    }));
+                    if let Ok(mut guard) = shared.lock() {
+                        match process_inbound(&guard.0, &id, &error) {
+                            Ok(true) => if let Some(subscriber) = guard.2.remove(&envelope.id) { let _ = subscriber.try_send(error); },
+                            Ok(false) => {},
+                            Err(e) => { eprintln!("node {id}: unsupported write: {e}"); guard.2.remove(&envelope.id); },
+                        }
+                    }
+                    continue;
+                }
                 let sent = tokio::select! {
                     _ = shutdown.changed() => { failed = Some(envelope); break "shutdown"; },
                     _ = replaced.notified() => { failed = Some(envelope); break "replaced"; },
