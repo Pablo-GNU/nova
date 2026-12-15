@@ -4,6 +4,10 @@ param(
     [Parameter(Mandatory=$true)][string]$PairListen,
     [string]$Name = $env:COMPUTERNAME,
     [string]$Root = $env:LOCALAPPDATA,
+    [string]$WslChild,
+    [string]$WslDistro,
+    [string]$WslUser,
+    [string]$WslClientPath,
     [switch]$Enable,
     [switch]$DryRun
 )
@@ -13,6 +17,11 @@ $ErrorActionPreference = 'Stop'
 
 if (-not (Test-Path -LiteralPath $BinPath -PathType Leaf)) { throw "Binary not found: $BinPath" }
 if ([string]::IsNullOrWhiteSpace($Root) -or [string]::IsNullOrWhiteSpace($Name)) { throw 'Root and Name must not be empty' }
+if ($PSBoundParameters.ContainsKey('WslChild')) {
+    if ([string]::IsNullOrWhiteSpace($WslChild) -or [string]::IsNullOrWhiteSpace($WslDistro) -or [string]::IsNullOrWhiteSpace($WslUser)) { throw 'WslChild requires a non-empty name, WslDistro and WslUser' }
+    if (-not $PSBoundParameters.ContainsKey('WslClientPath')) { $WslClientPath = "/home/$WslUser/.local/bin/nova-client" }
+    if ([string]::IsNullOrWhiteSpace($WslClientPath)) { throw 'WslClientPath must not be empty' }
+}
 $endpoint = $PairListen -match '^(?:\[[^\]]+\]|[^:]+):([0-9]+)$'
 if (-not $endpoint) { throw 'PairListen must be an address and TCP port' }
 $port = [int]$Matches[1]
@@ -71,6 +80,13 @@ function Quote-Argument([string]$value) {
     return '"' + [regex]::Replace($value, '(\\*)"|(\\+)$', { param($m) if ($m.Groups[2].Success) { return $m.Groups[2].Value * 2 }; return ($m.Groups[1].Value * 2) + '\"' }) + '"'
 }
 $argsLine = '--state-dir ' + (Quote-Argument $state) + ' run --pair-listen ' + (Quote-Argument $PairListen) + ' --name ' + (Quote-Argument $Name)
+if ($PSBoundParameters.ContainsKey('WslChild')) {
+    $argsLine += ' --child ' + (Quote-Argument $WslChild) + ' --child-cmd ' + (Quote-Argument 'wsl.exe')
+    foreach ($arg in @('-d', $WslDistro, '-u', $WslUser, '--', $WslClientPath, 'run', '--stdio')) {
+        $argsLine += ' --child-arg ' + (Quote-Argument $arg)
+    }
+    Write-Host "Configured WSL child: $Name/$WslChild (distro $WslDistro, user $WslUser)"
+}
 $command = (Quote-Argument $exe) + ' ' + $argsLine
 # A VBScript literal represents each embedded quote by two quotes.
 $literal = $command.Replace('"', '""')

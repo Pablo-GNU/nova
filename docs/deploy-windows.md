@@ -1,6 +1,6 @@
 # Windows client deployment
 
-The logon task runs as the interactive user, with that user's file and command access; approve only a trusted core. It does not run before login. This installs only the Windows client; the WSL sub-client is not implemented. The explicit state directory below is required on every manual client command: the client's default is different. Windows client key files do not themselves get Unix-style permissions. The installer protects the state directory and existing contents for the current user and SYSTEM before starting the client. Keep backups private and avoid placing state on a filesystem without Windows ACL support.
+The logon task runs as the interactive user, with that user's file and command access; approve only a trusted core. It does not run before login. The Windows client can also relay a WSL sub-client. The explicit state directory below is required on every manual client command: the client's default is different. Windows client key files do not themselves get Unix-style permissions. The installer protects the state directory and existing contents for the current user and SYSTEM before starting the client. Keep backups private and avoid placing state on a filesystem without Windows ACL support.
 
 ## Build and install
 
@@ -59,6 +59,31 @@ Remove-NetFirewallRule -DisplayName 'nova-client pairing'
 ```
 
 The listener closes permanently after binding. Core-to-client operations use the client's outbound connection to core at `192.0.2.20:7443`, not an inbound client rule. Compare the client's pinned core fingerprint with the core's securely recorded fingerprint.
+
+## WSL child
+
+In the selected WSL distro, build or copy the Linux `nova-client` binary, then install it for the WSL user (replace the source path):
+
+```sh
+mkdir -p ~/.local/bin
+cp /path/to/linux/nova-client ~/.local/bin/nova-client
+chmod +x ~/.local/bin/nova-client
+```
+
+After pairing the Windows parent, re-run the installer in Windows PowerShell to configure and restart its task:
+
+```powershell
+.\install.ps1 -BinPath 'C:\path\to\nova-client.exe' -PairListen '192.0.2.113:7446' -Name 'win-desktop' -WslChild 'wsl' -WslDistro 'Debian' -WslUser 'wsl' -Enable
+```
+
+The default Linux path is `/home/<WslUser>/.local/bin/nova-client`; override it with `-WslClientPath` if needed. The child runs as the specified WSL user, shares the parent's trust, and has no separate certificate or network listener. On the core, inspect pending nodes and approve the child without a fingerprint:
+
+```sh
+nova node list --pending
+nova node approve win-desktop/wsl
+```
+
+Use the actual `<parent>/<child>` name if different. Include the same `-Wsl*` arguments on future installer runs to retain the child configuration; omitting `-WslChild` removes it from the regenerated launcher.
 
 ## Status, upgrade, uninstall
 

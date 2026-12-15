@@ -17,6 +17,23 @@ if (-not (Test-Path -LiteralPath $vbs)) { throw 'Launcher missing' }
 $content = Get-Content -LiteralPath $vbs -Raw
 if ($content -notmatch 'Run\(cmd, 0, True\)' -or $content -notmatch 'WScript\.Quit rc') { throw 'Launcher does not wait and propagate exit code' }
 if (-not $content.Contains('--name ""test \""quoted\""""')) { throw 'Quoted name missing from launcher' }
+if ($content.Contains('--child')) { throw 'Unexpected child in default launcher' }
+& $Installer -BinPath $source -PairListen '127.0.0.1:7446' -Name 'test' -Root $root -WslChild 'wsl' -WslDistro 'Debian' -WslUser 'wsl'
+$childContent = Get-Content -LiteralPath $vbs -Raw
+$expected = '--child ""wsl"" --child-cmd ""wsl.exe"" --child-arg ""-d"" --child-arg ""Debian"" --child-arg ""-u"" --child-arg ""wsl"" --child-arg ""--"" --child-arg ""/home/wsl/.local/bin/nova-client"" --child-arg ""run"" --child-arg ""--stdio""'
+if (-not $childContent.Contains($expected)) { throw "Child arguments missing from launcher: $childContent" }
+& $Installer -BinPath $source -PairListen '127.0.0.1:7446' -Name 'test' -Root $root -WslChild 'wsl' -WslDistro 'Debian' -WslUser 'wsl' -WslClientPath '/opt/nova client'
+$childContent = Get-Content -LiteralPath $vbs -Raw
+if (-not $childContent.Contains('--child-arg ""/opt/nova client""')) { throw 'Custom WSL client path missing' }
+foreach ($missing in @('distro', 'user')) {
+    $rejected = $false
+    try {
+        if ($missing -eq 'distro') { & $Installer -BinPath $source -PairListen '127.0.0.1:7446' -Root $root -WslChild 'wsl' -WslUser 'wsl' }
+        else { & $Installer -BinPath $source -PairListen '127.0.0.1:7446' -Root $root -WslChild 'wsl' -WslDistro 'Debian' }
+    } catch { $rejected = $true }
+    if (-not $rejected) { throw "Missing WSL $missing was accepted" }
+}
+Write-Host 'WSL child launcher: PASS'
 $exe = Join-Path $root 'nova\bin\nova-client.exe'
 $state = Join-Path $testRoot 'uninitialized state'
 foreach ($case in @(@('fingerprint', 1), @('status', 0))) {
