@@ -1,0 +1,264 @@
+//! Asynchronous JSONL client for a separately managed brain RPC stream.
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{broadcast, mpsc, oneshot, watch, Mutex as AsyncMutex},
+};
+
+const MAX_LINE: usize = 8 * 1024 * 1024;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, thiserror::Error)]
+pub enum BrainError {
+    #[error("brain connection closed")]
+    Closed,
+    #[error("brain command failed: {0}")]
+    Command(String),
+    #[error("brain operation timed out")]
+    Timeout,
+    #[error("invalid brain protocol: {0}")]
+    Protocol(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AskOutcome {
+    pub text: String,
+    pub aborted: bool,
+    pub tools: Vec<String>,
+}
+
+type Pending = HashMap<u64, oneshot::Sender<Value>>;
+#[derive(Default)]
+struct State {
+    closed: bool,
+    pending: Pending,
+}
+fn close(state: &Mutex<State>, closed: &watch::Sender<bool>) {
+    let mut state = state.lock().unwrap();
+    state.closed = true;
+    state.pending.clear();
+    let _ = closed.send(true);
+}
+struct PendingGuard {
+    state: Arc<Mutex<State>>,
+    id: u64,
+}
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().pending.remove(&self.id);
+    }
+}
+
+pub struct BrainClient {
+    lines: mpsc::UnboundedSender<Value>,
+    events: broadcast::Sender<Value>,
+    state: Arc<Mutex<State>>,
+    next_id: AtomicU64,
+    ask_lock: AsyncMutex<()>,
+    closed: watch::Receiver<bool>,
+}
+
+impl BrainClient {
+    pub fn new<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'static>(
+        mut reader: R,
+        mut writer: W,
+    ) -> Self {
+        let (lines, mut rx) = mpsc::unbounded_channel::<Value>();
+        let (events, _) = broadcast::channel(1024);
+        let state = Arc::new(Mutex::new(State::default()));
+        let (closed_tx, closed) = watch::channel(false);
+        let writer_closed = closed_tx.clone();
+        let writer_state = state.clone();
+        tokio::spawn(async move {
+            while let Some(value) = rx.recv().await {
+                let mut bytes = value.to_string().into_bytes();
+                bytes.push(b'\n');
+                if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
+                    break;
+                }
+            }
+            close(&writer_state, &writer_closed);
+        });
+        let reader_state = state.clone();
+        let reader_events = events.clone();
+        let reader_lines = lines.clone();
+        tokio::spawn(async move {
+            let mut chunk = [0; 8192];
+            let mut line = Vec::new();
+            let mut oversized = false;
+            loop {
+                let n = match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                for &byte in &chunk[..n] {
+                    if byte == b'\n' {
+                        if oversized {
+                            let _ = reader_events.send(
+                                json!({"type":"error", "error":"brain RPC line exceeds 8 MiB"}),
+                            );
+                        } else {
+                            if line.last() == Some(&b'\r') {
+                                line.pop();
+                            }
+                            match serde_json::from_slice::<Value>(&line) {
+                                Ok(value) => {
+                                    if value["type"] == "response" {
+                                        if let Some(id) = value["id"].as_u64() {
+                                            if let Some(tx) =
+                                                reader_state.lock().unwrap().pending.remove(&id)
+                                            {
+                                                let _ = tx.send(value);
+                                            }
+                                        }
+                                    } else {
+                                        if value["type"] == "extension_ui_request"
+                                            && matches!(
+                                                value["method"].as_str(),
+                                                Some("select" | "confirm" | "input" | "editor")
+                                            )
+                                        {
+                                            let _ = reader_lines.send(json!({"type":"extension_ui_response", "id":value["id"], "cancelled":true}));
+                                        }
+                                        let _ = reader_events.send(value);
+                                    }
+                                }
+                                Err(error) => {
+                                    let _ = reader_events
+                                        .send(json!({"type":"error", "error":error.to_string()}));
+                                }
+                            }
+                        }
+                        line.clear();
+                        oversized = false;
+                    } else if !oversized {
+                        if line.len() == MAX_LINE {
+                            line.clear();
+                            oversized = true;
+                        } else {
+                            line.push(byte);
+                        }
+                    }
+                }
+            }
+            close(&reader_state, &closed_tx);
+        });
+        Self {
+            lines,
+            events,
+            state,
+            next_id: AtomicU64::new(1),
+            ask_lock: AsyncMutex::new(()),
+            closed,
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Value> {
+        self.events.subscribe()
+    }
+
+    pub async fn command(&self, mut cmd: Value) -> Result<Value, BrainError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let object = cmd
+            .as_object_mut()
+            .ok_or_else(|| BrainError::Protocol("command must be an object".into()))?;
+        object.insert("id".into(), json!(id));
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                return Err(BrainError::Closed);
+            }
+            state.pending.insert(id, tx);
+            if self.lines.send(cmd).is_err() {
+                state.pending.remove(&id);
+                return Err(BrainError::Closed);
+            }
+        }
+        let _pending = PendingGuard {
+            state: self.state.clone(),
+            id,
+        };
+        let result = tokio::time::timeout(COMMAND_TIMEOUT, rx).await;
+        let response = result
+            .map_err(|_| BrainError::Timeout)?
+            .map_err(|_| BrainError::Closed)?;
+        if response["success"] == true {
+            Ok(response.get("data").cloned().unwrap_or(Value::Null))
+        } else {
+            Err(BrainError::Command(
+                response["error"]
+                    .as_str()
+                    .unwrap_or("unknown error")
+                    .to_owned(),
+            ))
+        }
+    }
+
+    pub async fn ask(&self, message: &str, timeout: Duration) -> Result<AskOutcome, BrainError> {
+        let _guard = self.ask_lock.lock().await;
+        let mut events = self.subscribe();
+        let mut closed = self.closed.clone();
+        let operation = async {
+            let disposition = self
+                .command(json!({"type":"prompt", "message":message}))
+                .await?;
+            let mut outcome = AskOutcome {
+                text: String::new(),
+                aborted: false,
+                tools: Vec::new(),
+            };
+            if disposition["disposition"] != "handled" {
+                loop {
+                    let event = tokio::select! {
+                        event = events.recv() => event.map_err(|e| BrainError::Protocol(e.to_string()))?,
+                        _ = closed.wait_for(|closed| *closed) => return Err(BrainError::Closed),
+                    };
+                    match event["type"].as_str() {
+                        Some("message_update")
+                            if event["assistantMessageEvent"]["type"] == "text_delta" =>
+                        {
+                            if let Some(delta) = event["assistantMessageEvent"]["delta"].as_str() {
+                                outcome.text.push_str(delta);
+                            }
+                        }
+                        Some("tool_execution_start") => {
+                            if let Some(name) = event["toolName"].as_str() {
+                                outcome.tools.push(name.to_owned());
+                            }
+                        }
+                        Some("agent_settled") => {
+                            outcome.aborted = event["aborted"].as_bool().unwrap_or(false);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let last = self
+                .command(json!({"type":"get_last_assistant_text"}))
+                .await?;
+            if let Some(text) = last["text"].as_str() {
+                outcome.text = text.to_owned();
+            }
+            Ok(outcome)
+        };
+        match tokio::time::timeout(timeout, operation).await {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(error)) if !matches!(error, BrainError::Timeout) => Err(error),
+            Ok(Err(_)) | Err(_) => {
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let _ = self.lines.send(json!({"type":"abort", "id":id}));
+                Err(BrainError::Timeout)
+            }
+        }
+    }
+}
