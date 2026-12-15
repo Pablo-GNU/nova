@@ -3,6 +3,9 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[cfg(unix)]
+mod mcp;
+
+#[cfg(unix)]
 #[derive(Debug)]
 struct StdoutError(std::io::Error);
 #[cfg(unix)]
@@ -33,6 +36,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Serve MCP over standard input and output
+    Mcp,
     /// Inspect, list, read and write files on a node
     Fs {
         #[command(subcommand)]
@@ -137,6 +142,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         },
     }
     let command = match command {
+        Command::Mcp => return mcp::serve(),
         Command::Fs {
             command: FsCommand::Stat { node, path },
         } => return fs_stat(&dir, &node, &path),

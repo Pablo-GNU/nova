@@ -1,5 +1,15 @@
 # nova CLI
 
+## MCP server
+
+Run `nova mcp` on the core host as its user, optionally with `--state-dir DIR` to select the core state directory. It serves newline-delimited MCP JSON-RPC on stdin/stdout, keeps diagnostics on stderr, and can start even when core is stopped. This skeleton advertises an empty tool list; operator-backed tools will follow.
+
+For a remote MCP client, configure an SSH command, for example:
+
+```json
+{"mcpServers":{"nova":{"command":"ssh","args":["server","nova","mcp"]}}}
+```
+
 If stdout is closed, nova stops writing and exits silently with status 141. For `exec`, the remote task continues independently after the CLI exits.
 
 `nova [--state-dir DIR] node list [--pending]` lists approved or pending nodes through the local core operator socket. `nova node add <address>` contacts an unpaired client's listener and prints its pending details. Compare its fingerprint with `nova-client fingerprint`, then run `nova node approve <id> --fingerprint <hex> [--role node|control]`. For a relayed child, run `nova node approve <parent>/<child>` without a fingerprint; the parent must already be approved and non-revoked. Approved lists show a PARENT column (`-` for top-level nodes), and pending children show `via <parent>` instead of a fingerprint. Approval prints `approved <id> as <role>`. `nova node revoke <id>` revokes its certificates and disconnects it, printing `revoked <id>`. Approved-node last-seen times are UTC (`YYYY-MM-DD HH:MM:SS`), or `never`. Errors go to stderr with a nonzero exit. The role defaults to the announced app. The default state directory is `$XDG_STATE_HOME/nova-core` when absolute, otherwise `~/.local/state/nova-core`. Run on the core host as its user. Socket reads and writes time out after 30 seconds, except that exec reads have no timeout after the first event. Server-provided table fields and operator error codes and messages have control characters replaced with U+FFFD, and malformed fingerprints display as `<invalid>`. A missing or refused operator socket reports that core is not running; an empty response reports that core closed the connection.
