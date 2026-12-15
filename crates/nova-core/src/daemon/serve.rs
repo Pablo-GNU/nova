@@ -640,7 +640,7 @@ async fn connection(
             event = session.next() => match event {
                 Ok(Event::Message(e)) => {
                     if let Ok(mut guard) = shared.lock() {
-                        let result = process_inbound(&guard.0, &id, &e);
+                        let Some(result) = session_inbound(&guard.0, &guard.1, &own, &id, &e) else { continue };
                         if let Err(error) = &result {
                             eprintln!("node {id}: inbound: {error}");
                         }
@@ -875,6 +875,35 @@ fn child_allowed(store: &Store, parent: &str, envelope: &Envelope) -> storage::R
     }
 }
 
+fn session_inbound(
+    store: &Store,
+    sessions: &HashMap<String, SessionEntry>,
+    own: &mpsc::WeakSender<Envelope>,
+    node: &str,
+    envelope: &Envelope,
+) -> Option<storage::Result<bool>> {
+    if envelope.node != node
+        && !own.upgrade().is_some_and(|sender| {
+            sessions
+                .get(node)
+                .is_some_and(|entry| entry.sender.same_channel(&sender))
+        })
+    {
+        if let Err(error) = store.append_audit(&storage::NewAuditEntry {
+            ts: now(),
+            actor: node.into(),
+            action: "child.refused".into(),
+            target_node: Some(envelope.node.clone()),
+            params_json: serde_json::json!({"reason": "superseded session"}).to_string(),
+            outcome: "refused".into(),
+        }) {
+            eprintln!("node {node}: child refusal audit: {error}");
+        }
+        return None;
+    }
+    Some(process_inbound(store, node, envelope))
+}
+
 fn process_inbound(store: &Store, node: &str, envelope: &Envelope) -> storage::Result<bool> {
     let at = now();
     if envelope.node != node {
@@ -1075,6 +1104,37 @@ mod tests {
                 assert_eq!(guard.0.get_task(id).unwrap().state, TaskState::Queued);
             }
             assert_eq!(guard.0.list_audit().unwrap().iter().filter(|a| a.action == "task.requeued").count(), 2);
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn superseded_session_refuses_child_inventory() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            use crate::storage::{Node, NodeStatus, Role};
+            let store = Store::open_in_memory().unwrap();
+            for (id, parent) in [("parent", None), ("parent/wsl", Some("parent"))] {
+                store.insert_node(&Node {
+                    id: id.into(), display_name: id.into(), parent_id: parent.map(str::to_owned),
+                    os: "linux".into(), user: "u".into(), host: "h".into(), fingerprint: id.into(),
+                    role: Role::Node, status: NodeStatus::Offline, bound_at: now(), last_seen: None,
+                    client_version: None, inventory_json: None,
+                }).unwrap();
+            }
+            Runtime::new(&store).node_online("parent", now()).unwrap();
+            let (old, _old_rx) = mpsc::channel(1);
+            let (current, _current_rx) = mpsc::channel(1);
+            let mut sessions = HashMap::new();
+            sessions.insert("parent".into(), SessionEntry { sender: current.clone(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()) });
+            let report = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"report","node":"parent/wsl","type":"inventory.report","ref":null,"payload":{"hostname":"wsl","os":"linux","os_version":"1","arch":"x","user":"u","cpu_cores":1,"ram_total_bytes":2,"disk_total_bytes":3,"ips":[],"tools":[]}}).to_string()).unwrap();
+            assert!(session_inbound(&store, &sessions, &old.downgrade(), "parent", &report).is_none());
+            assert_eq!(store.get_node("parent/wsl").unwrap().status, NodeStatus::Offline);
+            let audit = store.list_audit().unwrap();
+            let refused = audit.last().unwrap();
+            assert_eq!(refused.action, "child.refused");
+            assert_eq!(refused.target_node.as_deref(), Some("parent/wsl"));
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&refused.params_json).unwrap(), serde_json::json!({"reason":"superseded session"}));
+            session_inbound(&store, &sessions, &current.downgrade(), "parent", &report).unwrap().unwrap();
+            assert_eq!(store.get_node("parent/wsl").unwrap().status, NodeStatus::Online);
         }).await.unwrap();
     }
 
