@@ -220,6 +220,18 @@ fn resolve_node(explicit: Option<&OsStr>) -> SetupResult<PathBuf> {
     })
 }
 
+fn retry_busy<T>(mut spawn: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for attempt in 0..5 {
+        match spawn() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 4 => {
+                std::thread::sleep(std::time::Duration::from_millis(20 << attempt));
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
 fn spawn_error(program: &str, step: &str, error: std::io::Error) -> std::io::Error {
     std::io::Error::new(error.kind(), format!("running {program} ({step}): {error}"))
 }
@@ -254,12 +266,14 @@ fn fetch_installer_with_integrity(
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     let archive = tmp.join("gentle-pi-5.3.0.tgz");
-    let status = Command::new(&programs.curl)
-        .args(["--proto", "=https", "--tlsv1.2", "-fsSL", "-o"])
-        .arg(&archive)
-        .arg(INSTALLER_URL)
-        .status()
-        .map_err(|e| spawn_error("curl", "installer download", e))?;
+    let status = retry_busy(|| {
+        Command::new(&programs.curl)
+            .args(["--proto", "=https", "--tlsv1.2", "-fsSL", "-o"])
+            .arg(&archive)
+            .arg(INSTALLER_URL)
+            .status()
+    })
+    .map_err(|e| spawn_error("curl", "installer download", e))?;
     if !status.success() {
         return Err(format!("curl failed: {status}").into());
     }
@@ -278,11 +292,13 @@ fn fetch_installer_with_integrity(
         fs::remove_file(&archive).map_err(|e| io::Error::other(format!("integrity mismatch: expected {expected}, actual {actual}; removing archive failed: {e}")))?;
         return Err(format!("integrity mismatch: expected {expected}, actual {actual}").into());
     }
-    let listing = Command::new(&programs.tar)
-        .arg("-tzf")
-        .arg(&archive)
-        .output()
-        .map_err(|e| spawn_error("tar", "archive listing", e))?;
+    let listing = retry_busy(|| {
+        Command::new(&programs.tar)
+            .arg("-tzf")
+            .arg(&archive)
+            .output()
+    })
+    .map_err(|e| spawn_error("tar", "archive listing", e))?;
     if !listing.status.success() {
         return Err(format!("tar listing failed: {}", listing.status).into());
     }
@@ -295,13 +311,15 @@ fn fetch_installer_with_integrity(
         Err(e) => return Err(e.into()),
     }
     fs::create_dir_all(&extract)?;
-    let status = Command::new(&programs.tar)
-        .arg("-xzf")
-        .arg(&archive)
-        .args(["--no-same-owner", "-C"])
-        .arg(&extract)
-        .status()
-        .map_err(|e| spawn_error("tar", "archive extraction", e))?;
+    let status = retry_busy(|| {
+        Command::new(&programs.tar)
+            .arg("-xzf")
+            .arg(&archive)
+            .args(["--no-same-owner", "-C"])
+            .arg(&extract)
+            .status()
+    })
+    .map_err(|e| spawn_error("tar", "archive extraction", e))?;
     if !status.success() {
         return Err(format!("tar extraction failed: {status}").into());
     }
@@ -314,9 +332,7 @@ fn fetch_installer_with_integrity(
 
 #[allow(dead_code)]
 fn node_version_ok(programs: &Programs) -> SetupResult<()> {
-    let output = Command::new(&programs.node)
-        .arg("--version")
-        .output()
+    let output = retry_busy(|| Command::new(&programs.node).arg("--version").output())
         .map_err(|e| spawn_error("node", "version check", e))?;
     let version = std::str::from_utf8(&output.stdout)?.trim();
     let major = version
@@ -338,9 +354,7 @@ fn setup_with(
     use std::{fs, process::Stdio};
     node_version_ok(programs)?;
     let already = env.launcher().is_file()
-        && env
-            .command(["--version", "--json"])
-            .output()
+        && retry_busy(|| env.command(["--version", "--json"]).output())
             .ok()
             .is_some_and(|o| {
                 o.status.success()
@@ -366,12 +380,9 @@ fn setup_with(
             let path = std::env::join_paths([dir, Path::new("/usr/bin"), Path::new("/bin")])?;
             cmd.env("PATH", path);
         }
-        let output = cmd
-            .arg(&driver)
-            .arg(scripts)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| spawn_error("node", "installer driver", e))?;
+        cmd.arg(&driver).arg(scripts).stdin(Stdio::null());
+        let output =
+            retry_busy(|| cmd.output()).map_err(|e| spawn_error("node", "installer driver", e))?;
         let mut last_failure = None;
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
@@ -396,10 +407,7 @@ fn setup_with(
                 .collect();
             return Err(format!("bundled driver failed: {}", last_failure.unwrap_or(tail)).into());
         }
-        let status = env
-            .command(["setup"])
-            .stdin(Stdio::null())
-            .status()
+        let status = retry_busy(|| env.command(["setup"]).stdin(Stdio::null()).status())
             .map_err(|e| spawn_error("gentle-shell", "setup", e))?;
         if !status.success() {
             return Err(format!("gentle-shell setup failed: {status}").into());
@@ -489,7 +497,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<i32, Box<dyn std::error::E
         } else {
             println!("brain set up: gentleShell 5.3.0");
         }
-        if let Ok(output) = env.command(["--version", "--json"]).output() {
+        if let Ok(output) = retry_busy(|| env.command(["--version", "--json"]).output()) {
             if output.status.success() {
                 print!("{}", String::from_utf8_lossy(&output.stdout));
             }
@@ -512,12 +520,50 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<i32, Box<dyn std::error::E
     } else {
         args.to_vec()
     };
-    Ok(env.command(forwarded).status()?.code().unwrap_or(1))
+    Ok(retry_busy(|| env.command(&forwarded).status())?
+        .code()
+        .unwrap_or(1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_busy_succeeds_after_transient_errors() {
+        let mut attempts = 0;
+        let result = retry_busy(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::from_raw_os_error(26))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn retry_busy_stops_at_limit_and_does_not_retry_other_errors() {
+        let mut attempts = 0;
+        let error = retry_busy::<()>(|| {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(26))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(26));
+        assert_eq!(attempts, 5);
+
+        let mut attempts = 0;
+        let error = retry_busy::<()>(|| {
+            attempts += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(attempts, 1);
+    }
 
     #[cfg(unix)]
     fn write_script(path: &Path, body: &str) {
