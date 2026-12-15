@@ -239,3 +239,71 @@ async fn bound_client_serves_and_reconnects() {
         client.await.unwrap().unwrap();
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn child_relay_inventory_exec_and_reconnect() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (listener, acceptor, credentials) = fixture(CertStatus::Valid).await;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let child = nova_client::run::ChildConfig {
+            name: "wsl".into(),
+            program: env!("CARGO_BIN_EXE_nova-client").into(),
+            args: vec!["run".into(), "--stdio".into()],
+        };
+        let client = tokio::spawn(nova_client::run::serve_with_child(credentials, Config::new("node"), async { let _ = stopped.await; }, Some(child)));
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut session = acceptor.accept(socket).await.unwrap();
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        loop {
+            if let Event::Message(e) = session.next().await.unwrap() {
+                if e.node == "node/wsl" && matches!(e.message, Message::InventoryReport(_)) { break; }
+            }
+        }
+        session.send(&Envelope::new("child-exec", "node/wsl", None, Message::ExecRequest(ExecRequest { command: ExecCommand::Shell { line: "echo hello".into() }, cwd: None, env: BTreeMap::new(), stdin: false, timeout_secs: None, max_output_bytes: None }))).await.unwrap();
+        let mut output = Vec::new();
+        loop {
+            if let Event::Message(e) = session.next().await.unwrap() {
+                assert_eq!(e.node, "node/wsl");
+                assert_eq!(e.r#ref.as_deref(), Some("child-exec"));
+                match e.message {
+                    Message::ExecStream(stream) => output.extend(STANDARD.decode(stream.chunk).unwrap()),
+                    Message::ExecResult(result) => { assert_eq!(result.exit_code, Some(0)); break; },
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+        assert_eq!(output, b"hello\n");
+        drop(session);
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut session = acceptor.accept(socket).await.unwrap();
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        assert!(matches!(session.next().await.unwrap(), Event::Message(e) if e.node == "node" && matches!(e.message, Message::InventoryReport(_))));
+        assert!(matches!(session.next().await.unwrap(), Event::Message(e) if e.node == "node/wsl" && matches!(e.message, Message::InventoryReport(_))));
+        stop.send(()).unwrap();
+        client.await.unwrap().unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn unavailable_child_returns_offline() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (listener, acceptor, credentials) = fixture(CertStatus::Valid).await;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let child = nova_client::run::ChildConfig { name: "wsl".into(), program: "/nonexistent/nova-child".into(), args: vec![] };
+        let client = tokio::spawn(nova_client::run::serve_with_child(credentials, Config::new("node"), async { let _ = stopped.await; }, Some(child)));
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut session = acceptor.accept(socket).await.unwrap();
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::InventoryReport(_))));
+        session.send(&Envelope::new("missing", "node/wsl", None, Message::ExecRequest(ExecRequest { command: ExecCommand::Shell { line: "echo wrong".into() }, cwd: None, env: BTreeMap::new(), stdin: false, timeout_secs: None, max_output_bytes: None }))).await.unwrap();
+        let Event::Message(reply) = session.next().await.unwrap() else { panic!("missing reply") };
+        assert_eq!(reply.node, "node/wsl");
+        assert_eq!(reply.r#ref.as_deref(), Some("missing"));
+        let Message::Error(error) = reply.message else { panic!("expected error") };
+        assert_eq!(error.code, nova_proto::ErrorCode::Offline);
+        assert_eq!(error.message, "child wsl is not running");
+        assert_eq!(error.r#ref.as_deref(), Some("missing"));
+        stop.send(()).unwrap();
+        client.await.unwrap().unwrap();
+    }).await.unwrap();
+}

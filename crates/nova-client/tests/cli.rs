@@ -154,29 +154,36 @@ fn run_help_describes_child_relay_options() {
 }
 
 #[tokio::test]
-async fn child_relay_unavailable_fails_without_creating_state() {
+async fn child_configuration_waits_for_pairing() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let dir = tempfile::tempdir().unwrap();
-        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+        let mut process = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
             .arg("--state-dir")
             .arg(dir.path())
             .args([
                 "run",
+                "--pair-listen",
+                "127.0.0.1:0",
                 "--child",
                 "wsl",
                 "--child-cmd",
-                "wsl.exe",
-                "--child-arg",
-                "-d",
+                "no-such-child",
             ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .output()
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(process.stdout.take().unwrap())
+            .read_line(&mut line)
             .await
             .unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
-        assert_eq!(output.stderr, b"child relay is not yet implemented\n");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(line.starts_with("pairing: on core run"), "{line:?}");
+        process.kill().await.unwrap();
+        process.wait().await.unwrap();
     })
     .await
     .unwrap();
@@ -348,4 +355,19 @@ fn help_and_unknown_command() {
     assert!(!unknown.status.success());
     assert!(unknown.stdout.is_empty());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("Usage:"));
+}
+
+#[test]
+fn child_options_require_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    for (args, required) in [
+        (vec!["run", "--child", "wsl"], "--child-cmd"),
+        (vec!["run", "--child-cmd", "wsl.exe"], "--child"),
+    ] {
+        let output = command(dir.path(), &args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(required));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 }

@@ -41,7 +41,7 @@ enum Command {
         /// Override the hostname announced for pairing (must not be blank)
         #[arg(long, value_parser = nonempty_name)]
         name: Option<String>,
-        /// Configure a child node (relay is not yet available)
+        /// Configure a child node relayed over this client's session
         #[arg(long, requires = "child_cmd", conflicts_with = "stdio")]
         child: Option<String>,
         /// Child executable, without shell parsing
@@ -183,11 +183,17 @@ fn execute(cli: Cli) -> Result<ExitStatus, String> {
             pair_listen,
             name,
             child,
+            child_cmd,
+            child_arg,
             ..
         } => {
-            if child.is_some() {
-                return Err("child relay is not yet implemented".into());
-            }
+            let child = child
+                .zip(child_cmd)
+                .map(|(name, program)| nova_client::run::ChildConfig {
+                    name,
+                    program: program.into(),
+                    args: child_arg,
+                });
             let info = ClientInfo {
                 name: pairing_name(name, nova_client::inventory::hostname()),
                 os: std::env::consts::OS.into(),
@@ -201,11 +207,12 @@ fn execute(cli: Cli) -> Result<ExitStatus, String> {
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
-            runtime.block_on(nova_client::run::run_unpaired_then_serve(
+            runtime.block_on(nova_client::run::run_unpaired_then_serve_with_child(
                 client,
                 pair_listen,
                 std::sync::Arc::new(nova_client::run::ManualAnnouncer),
                 shutdown(),
+                child,
             ))?;
         }
     }

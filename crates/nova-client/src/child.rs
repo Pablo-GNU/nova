@@ -39,6 +39,7 @@ pub struct ChildRelay {
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
     inventory: Arc<Mutex<Generation>>,
     stop: watch::Sender<bool>,
+    restart: watch::Sender<u64>,
     task: Option<JoinHandle<()>>,
 }
 #[derive(Default)]
@@ -91,12 +92,14 @@ impl ChildRelay {
         let stdin = Arc::new(AsyncMutex::new(None));
         let inventory = Arc::new(Mutex::new(Generation::default()));
         let (stop, stop_rx) = watch::channel(false);
+        let (restart, restart_rx) = watch::channel(0);
         let task = tokio::spawn(supervise(
             spec,
             to_core,
             stdin.clone(),
             inventory.clone(),
             stop_rx,
+            restart_rx,
             initial,
             maximum,
             healthy,
@@ -105,6 +108,7 @@ impl ChildRelay {
             stdin,
             inventory,
             stop,
+            restart,
             task: Some(task),
         })
     }
@@ -122,6 +126,10 @@ impl ChildRelay {
                 input.write_all(line.as_bytes()).await.map_err(ChildError::Io)
             }) => result.unwrap_or(Err(ChildError::Timeout)),
         }
+    }
+    pub fn restart(&self) {
+        self.restart
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
     pub fn is_running(&self) -> bool {
         self.stdin.try_lock().map(|g| g.is_some()).unwrap_or(true)
@@ -149,6 +157,7 @@ async fn supervise(
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
     inventory: Arc<Mutex<Generation>>,
     mut stop: watch::Receiver<bool>,
+    mut restart: watch::Receiver<u64>,
     initial: Duration,
     maximum: Duration,
     healthy: Duration,
@@ -209,6 +218,7 @@ async fn supervise(
                 }));
                 tokio::select! {
                     _ = child.wait() => {},
+                    _ = restart.changed() => { let _ = child.kill().await; },
                     _ = stop.changed() => {
                         if let Ok(mut input) = stdin.try_lock() { input.take(); }
                         if timeout(Duration::from_secs(3), child.wait()).await.is_err() { let _ = child.kill().await; }

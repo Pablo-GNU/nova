@@ -1,5 +1,8 @@
 //! Bound client connection lifecycle.
-use crate::Handler;
+use crate::{
+    child::{ChildError, ChildRelay, ChildSpec},
+    Handler,
+};
 use nova_link::{Backoff, Dialer, Event, LinkError};
 use nova_pair::{Announcement, Announcer, BoundCredentials, PairingClient};
 use nova_proto::{Hello, Message, PROTOCOL_MINOR, PROTOCOL_VERSION};
@@ -13,6 +16,12 @@ use tokio::sync::mpsc;
 
 // Bounded queues keep offline output and incoming work from consuming unlimited memory.
 const QUEUE_CAPACITY: usize = 64;
+
+pub struct ChildConfig {
+    pub name: String,
+    pub program: std::path::PathBuf,
+    pub args: Vec<String>,
+}
 // A brief successful hello must not reset outage backoff.
 const STABLE_SESSION: Duration = Duration::from_secs(30);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1); // Avoid hot redials.
@@ -66,6 +75,16 @@ pub async fn run_unpaired_then_serve(
     announcer: Arc<dyn Announcer>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
+    run_unpaired_then_serve_with_child(client, bind, announcer, shutdown, None).await
+}
+
+pub async fn run_unpaired_then_serve_with_child(
+    client: PairingClient,
+    bind: SocketAddr,
+    announcer: Arc<dyn Announcer>,
+    shutdown: impl Future<Output = ()>,
+    child: Option<ChildConfig>,
+) -> Result<(), String> {
     tokio::pin!(shutdown);
     let mut credentials = client.bound_credentials().map_err(|e| e.to_string())?;
     if credentials.is_none() {
@@ -86,7 +105,7 @@ pub async fn run_unpaired_then_serve(
     }
     let credentials = credentials.ok_or("pairing listener closed without credentials")?;
     let config = nova_link::Config::new(&credentials.node_id);
-    serve(credentials, config, shutdown).await
+    serve_with_child(credentials, config, shutdown, child).await
 }
 
 /// Serve a verified credential snapshot until shutdown or a final refusal.
@@ -95,21 +114,74 @@ pub async fn serve(
     config: nova_link::Config,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
-    serve_with_capacity(
+    serve_with_child(credentials, config, shutdown, None).await
+}
+
+pub async fn serve_with_child(
+    credentials: BoundCredentials,
+    config: nova_link::Config,
+    shutdown: impl Future<Output = ()>,
+    child: Option<ChildConfig>,
+) -> Result<(), String> {
+    let (child_tx, mut child_output) = mpsc::channel(QUEUE_CAPACITY);
+    let (forward_tx, child_rx) = mpsc::channel(QUEUE_CAPACITY);
+    let (online, mut state) = tokio::sync::watch::channel(false);
+    let forwarding = tokio::spawn(async move {
+        while let Some(message) = child_output.recv().await {
+            if !*state.borrow_and_update() {
+                eprintln!("dropping child output while core is offline");
+                continue;
+            }
+            tokio::select! {
+                result = forward_tx.send(message) => if result.is_err() { break; },
+                _ = state.changed() => eprintln!("dropping child output while core is offline"),
+            }
+        }
+    });
+    let relay = child
+        .map(|child| {
+            let id = format!("{}/{}", credentials.node_id, child.name);
+            ChildRelay::start(
+                ChildSpec {
+                    child_id: id.clone(),
+                    program: child.program,
+                    args: child.args,
+                },
+                child_tx,
+            )
+            .map(|relay| (id, child.name, relay))
+            .map_err(|e| e.to_string())
+        })
+        .transpose()?;
+    let result = serve_with_capacity(
         credentials,
         config,
         shutdown,
         QUEUE_CAPACITY,
+        relay
+            .as_ref()
+            .map(|(id, name, relay)| (id.as_str(), name.as_str(), relay)),
+        child_rx,
+        online,
         |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) },
     )
-    .await
+    .await;
+    if let Some((_, _, relay)) = relay {
+        relay.shutdown().await;
+    }
+    forwarding.abort();
+    result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_with_capacity<F, Fut>(
     credentials: BoundCredentials,
     config: nova_link::Config,
     shutdown: impl Future<Output = ()>,
     outbound_capacity: usize,
+    child: Option<(&str, &str, &ChildRelay)>,
+    mut child_rx: mpsc::Receiver<nova_proto::Envelope>,
+    online: tokio::sync::watch::Sender<bool>,
     inventory_provider: F,
 ) -> Result<(), String>
 where
@@ -231,6 +303,15 @@ where
             }
             Err(e) => eprintln!("inventory collection failed: {e}"),
         }
+        while child_rx.try_recv().is_ok() {
+            eprintln!("dropping child output while core is offline");
+        }
+        online.send_replace(true);
+        if let Some((_, _, relay)) = child {
+            if let Some(inventory) = relay.last_inventory() {
+                inventory_failed_to_send |= tokio::select! { _ = &mut shutdown => return Ok(()), result = session.send(&inventory) => result.is_err() };
+            }
+        }
         let interval = session.heartbeat_interval().unwrap_or(DEFAULT_HEARTBEAT);
         let mut heartbeat =
             tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
@@ -259,13 +340,25 @@ where
                     if result.is_err() { break; }
                 },
                 message = rx.recv() => { pending = message; },
+                Some(message) = child_rx.recv() => {
+                    if session.send(&message).await.is_err() { eprintln!("dropping child output: core disconnected"); break; }
+                },
                 reserved = dispatch_tx.clone().reserve_owned(), if permit.is_none() => {
                     permit = Some(reserved.map_err(|_| "dispatcher stopped")?);
                 },
                 // nova-link retains partial reads when next() is cancelled.
                 event = session.next(), if permit.is_some() => match event {
                     Ok(Event::Message(envelope)) => {
-                        if !matches!(envelope.message, Message::Heartbeat(_)) {
+                        if let Some((id, name, relay)) = child.filter(|(id, _, _)| envelope.node == *id) {
+                            if let Err(error) = relay.send(&envelope).await {
+                                let message = match error {
+                                    ChildError::Timeout => { relay.restart(); format!("child {name} did not accept the request in time") },
+                                    _ => format!("child {name} is not running"),
+                                };
+                                let reply = Handler::new(id, mpsc::channel(1).0).error(&envelope.id, nova_proto::ErrorCode::Offline, &message);
+                                if session.send(&reply).await.is_err() { break; }
+                            }
+                        } else if !matches!(envelope.message, Message::Heartbeat(_)) {
                             permit.take().expect("dispatcher permit").send(envelope);
                         }
                     },
@@ -274,6 +367,7 @@ where
                 }
             }
         }
+        online.send_replace(false);
         if connected_at.elapsed() >= STABLE_SESSION {
             attempts = 0;
         }
@@ -312,7 +406,7 @@ mod tests {
             let attempts = Arc::new(AtomicUsize::new(0));
             let calls = attempts.clone();
             let (stop, stopped) = tokio::sync::oneshot::channel();
-            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, move |handler| {
+            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, move |handler| {
                 let calls = calls.clone();
                 async move {
                     if calls.fetch_add(1, Ordering::SeqCst) == 0 { Err("injected failure".into()) }
@@ -351,7 +445,7 @@ mod tests {
             let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
             let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
             let (stop, stopped) = tokio::sync::oneshot::channel();
-            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 1, |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
+            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 1, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
             let (socket, _) = listener.accept().await.unwrap();
             let mut session = acceptor.accept(socket).await.unwrap();
             session.serve_hello(&HelloPolicy::default()).await.unwrap();
