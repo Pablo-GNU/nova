@@ -214,7 +214,7 @@ inventory and presence; its streams and results are accepted only for its own ta
 persistence and subscriber rules as direct nodes. Other child envelopes are dropped and audited as
 `child.refused`, including attempts to address a parent's or another node's task. On parent disconnect,
 online descendants go offline and their interactive subscribers receive the same offline handling.
-Outbound request routing to children is not yet implemented; child presence does not dequeue queued tasks.
+Child-targeted requests retain the full child path and are sent through the parent's session. A child inventory report brings it online and drains its queued requests.
 
 A child (e.g. `win-desktop/wsl`) is an ordinary row with `parent_id`; it is reachable only through its
 ancestors. Rule: a child can be `online`, and can be a dispatch target, **only while all its

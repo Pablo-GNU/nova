@@ -590,6 +590,58 @@ async fn dispatch_subscribes_online_and_queued_results() {
 }
 
 #[tokio::test]
+async fn child_dispatch_and_queue() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let mut child = store.get_node("node").unwrap();
+        child.id = "node/wsl".into();
+        child.parent_id = Some("node".into());
+        child.fingerprint = "child".into();
+        store.insert_node(&child).unwrap();
+        let request = |id: &str, ttl| {
+            let (mut r, mut e) = dispatch_request(id, ttl);
+            e.node = "node/wsl".into();
+            r.node_id = e.node.clone();
+            r.request_json = serde_json::to_string(&e).unwrap();
+            (r, e)
+        };
+        let (r, e) = request("disconnected", None);
+        assert!(matches!(server.dispatch(r, e).await.unwrap().outcome, Dispatch::Rejected { code: nova_proto::ErrorCode::Offline, .. }));
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        gate.send(true).unwrap();
+        for _ in 0..2 { client.next().await.unwrap(); }
+        let (r, e) = request("offline", None);
+        assert!(matches!(server.dispatch(r, e).await.unwrap().outcome, Dispatch::Rejected { code: nova_proto::ErrorCode::Offline, .. }));
+        let (r, e) = request("queued-child", Some(60));
+        let mut queued = server.dispatch(r, e).await.unwrap();
+        assert!(matches!(queued.outcome, Dispatch::Queued(_)));
+        let inventory = serde_json::json!({"hostname":"wsl","os":"linux","os_version":"1","arch":"x86_64","user":"u","cpu_cores":1,"ram_total_bytes":2,"disk_total_bytes":3,"ips":[],"tools":[]});
+        let report = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"inventory","node":"node/wsl","type":"inventory.report","ref":null,"payload":inventory}).to_string()).unwrap();
+        client.send(&report).await.unwrap();
+        let Event::Message(e) = client.next().await.unwrap() else { panic!("queued request") };
+        assert_eq!((e.id.as_str(), e.node.as_str()), ("queued-child", "node/wsl"));
+        let (r, e) = request("live-child", None);
+        let mut live = server.dispatch(r, e).await.unwrap();
+        assert!(matches!(live.outcome, Dispatch::Deliver(_)));
+        let Event::Message(e) = client.next().await.unwrap() else { panic!("live request") };
+        assert_eq!((e.id.as_str(), e.node.as_str()), ("live-child", "node/wsl"));
+        for id in ["queued-child", "live-child"] {
+            let result = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":format!("result-{id}"),"node":"node/wsl","type":"exec.result","ref":id,"payload":{"exit_code":0,"duration_ms":0,"truncated":false}}).to_string()).unwrap();
+            client.send(&result).await.unwrap();
+        }
+        for (id, dispatch) in [("queued-child", &mut queued), ("live-child", &mut live)] {
+            let rx = dispatch.subscriber.as_mut().unwrap();
+            assert_eq!(rx.recv().await.unwrap().r#ref.as_deref(), Some(id));
+            assert!(rx.recv().await.is_none());
+            assert_eq!(store.get_task(id).unwrap().state, Done);
+        }
+        drop(client);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn approved_child_inbound_and_disconnect() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, dial, gate, _) = gated_fixture().await;

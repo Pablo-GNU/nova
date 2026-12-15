@@ -79,7 +79,7 @@ pub(super) async fn dispatch(
             storage::Error::InvalidState("dispatch request and envelope differ".into()).into(),
         );
     }
-    let (mut outcome, mut subscriber, sender, mut cancellation, send_timeout) = {
+    let (mut outcome, mut subscriber, sender, mut cancellation, send_timeout, session_node) = {
         let mut guard = shared
             .lock()
             .map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
@@ -92,10 +92,14 @@ pub(super) async fn dispatch(
             }
             Dispatch::Rejected { .. } => None,
         };
-        let sender = match &outcome {
-            Dispatch::Deliver(task) => guard.1.get(&task.node_id).map(|s| s.sender.clone()),
-            _ => None,
+        let session_node = match &outcome {
+            Dispatch::Deliver(task) => {
+                let node = guard.0.get_node(&task.node_id)?;
+                node.parent_id.unwrap_or(node.id)
+            }
+            _ => String::new(),
         };
+        let sender = guard.1.get(&session_node).map(|s| s.sender.clone());
         let cancellation = if let Dispatch::Deliver(task) = &outcome {
             guard.3.insert(task.id.clone());
             Some(DispatchGuard {
@@ -107,7 +111,14 @@ pub(super) async fn dispatch(
         } else {
             None
         };
-        (outcome, subscriber, sender, cancellation, guard.4)
+        (
+            outcome,
+            subscriber,
+            sender,
+            cancellation,
+            guard.4,
+            session_node,
+        )
     };
     if let Dispatch::Deliver(task) = &outcome {
         let id = task.id.clone();
@@ -125,7 +136,7 @@ pub(super) async fn dispatch(
                         })?;
                         guard.3.remove(&id);
                         cancellation.armed = false;
-                        if !guard.1.contains_key(&node) {
+                        if !guard.1.contains_key(&session_node) {
                             close_subscriber(&mut guard.2, &id, "node went offline");
                         }
                         break None;
@@ -135,7 +146,7 @@ pub(super) async fn dispatch(
                         let guard = shared.lock().map_err(|_| {
                             storage::Error::InvalidState("serve lock poisoned".into())
                         })?;
-                        match guard.1.get(&node) {
+                        match guard.1.get(&session_node) {
                             Some(entry) if !entry.sender.same_channel(&current) => {
                                 sender = Some(entry.sender.clone());
                             }
@@ -148,7 +159,7 @@ pub(super) async fn dispatch(
                         })?;
                         let gone = guard
                             .1
-                            .get(&node)
+                            .get(&session_node)
                             .is_none_or(|entry| entry.sender.is_closed());
                         break Some((guard, gone));
                     }
@@ -157,7 +168,7 @@ pub(super) async fn dispatch(
                 let guard = shared
                     .lock()
                     .map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
-                match guard.1.get(&node) {
+                match guard.1.get(&session_node) {
                     Some(entry) if !entry.sender.is_closed() => sender = Some(entry.sender.clone()),
                     _ => break Some((guard, true)),
                 }
@@ -614,6 +625,25 @@ async fn connection(
                         if e.node != id && !child_allowed(&guard.0, &id, &e).unwrap_or(false) {
                             continue;
                         }
+                        if result.is_ok() && e.node != id && matches!(e.message, Message::InventoryReport(_)) {
+                            match Runtime::new(&guard.0).node_online(&e.node, now()) {
+                                Ok(reconnect) => {
+                                    for task in reconnect.expired {
+                                        close_subscriber(&mut guard.2, &task.id, "task expired");
+                                    }
+                                    for task in reconnect.deliver {
+                                        match nova_proto::decode_frame(&task.request_json) {
+                                            Ok(envelope) if envelope.id == task.id && envelope.node == task.node_id && envelope.message.type_name() == task.kind && matches!(envelope.message, Message::ExecRequest(_) | Message::ExecStdin(_) | Message::ExecCancel(_) | Message::FsList(_) | Message::FsRead(_) | Message::FsWrite(_) | Message::FsMkdir(_)) => pending.push_back(envelope),
+                                            _ => {
+                                                if let Err(error) = guard.0.finish_task(&task.id, storage::TaskState::Failed, now(), None) { eprintln!("invalid queued child task: {error}"); }
+                                                guard.2.remove(&task.id);
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(error) => eprintln!("child online: {error}"),
+                            }
+                        }
                         if let Some(task_id) = &e.r#ref {
                             if guard.0.get_task(task_id).is_ok_and(|task| task.node_id == e.node) {
                                 let terminal = matches!(&e.message, Message::ExecResult(_) | Message::Error(_))
@@ -739,16 +769,23 @@ fn recover_unwritten(
             }
         })
         .collect();
-    match Runtime::new(store).requeue_undelivered(id, &ids, now()) {
-        Ok(tasks) => {
-            for task in tasks {
-                if task.state != storage::TaskState::Queued {
-                    close_subscriber(subscribers, &task.id, "node went offline");
+    for task_id in ids {
+        let node = match store.get_task(&task_id) {
+            Ok(task) => task.node_id,
+            Err(_) => continue,
+        };
+        match Runtime::new(store).requeue_undelivered(&node, &[task_id], now()) {
+            Ok(tasks) => {
+                for task in tasks {
+                    if task.state != storage::TaskState::Queued {
+                        close_subscriber(subscribers, &task.id, "node went offline");
+                    }
                 }
             }
+            Err(e) => eprintln!("requeue: {e}"),
         }
-        Err(e) => eprintln!("requeue: {e}"),
     }
+    let _ = id;
 }
 fn close_subscriber(
     subscribers: &mut HashMap<String, mpsc::Sender<Envelope>>,
