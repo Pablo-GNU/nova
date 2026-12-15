@@ -217,7 +217,19 @@ impl BrainClient {
     }
 
     pub async fn ask(&self, message: &str, timeout: Duration) -> Result<AskOutcome, BrainError> {
-        let _guard = self.ask_lock.lock().await;
+        self.ask_with_events(message, timeout, |_| {}).await
+    }
+
+    pub async fn ask_with_events<F: FnMut(&Value)>(
+        &self,
+        message: &str,
+        timeout: Duration,
+        mut on_event: F,
+    ) -> Result<AskOutcome, BrainError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let _guard = tokio::time::timeout_at(deadline, self.ask_lock.lock())
+            .await
+            .map_err(|_| BrainError::Timeout)?;
         let mut events = self.subscribe();
         let mut closed = self.closed.clone();
         let operation = async {
@@ -235,6 +247,7 @@ impl BrainClient {
                         event = events.recv() => event.map_err(|e| BrainError::Protocol(e.to_string()))?,
                         _ = closed.wait_for(|closed| *closed) => return Err(BrainError::Closed),
                     };
+                    on_event(&event);
                     match event["type"].as_str() {
                         Some("message_update")
                             if event["assistantMessageEvent"]["type"] == "text_delta" =>
@@ -264,7 +277,7 @@ impl BrainClient {
             }
             Ok(outcome)
         };
-        match tokio::time::timeout(timeout, operation).await {
+        match tokio::time::timeout_at(deadline, operation).await {
             Ok(Ok(outcome)) => Ok(outcome),
             Ok(Err(error)) if !matches!(error, BrainError::Timeout) => Err(error),
             Ok(Err(_)) | Err(_) => {

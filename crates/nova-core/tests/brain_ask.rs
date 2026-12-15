@@ -1,0 +1,141 @@
+#![cfg(unix)]
+use nova_core::{
+    brain::client::BrainClient,
+    daemon::{
+        init,
+        serve::{self, Config},
+    },
+    storage::Store,
+};
+use serde_json::{json, Value};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+async fn request(dir: &std::path::Path, value: Value) -> Vec<Value> {
+    let mut socket = tokio::net::UnixStream::connect(dir.join("operator.sock"))
+        .await
+        .unwrap();
+    socket
+        .write_all(format!("{value}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut lines = BufReader::new(socket).lines();
+    let mut result = Vec::new();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        result.push(serde_json::from_str(&line).unwrap());
+    }
+    result
+}
+
+#[tokio::test]
+async fn brain_ask_socket() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        let store = Store::open(dir.join("core.db")).unwrap();
+        let response = request(&dir, json!({"id":1,"op":"brain.ask","message":"hello"})).await;
+        assert_eq!(response, vec![json!({"id":1,"ok":false,"error":{"code":"unavailable","message":"brain is not running (run nova-core brain setup, then restart nova-core)"}})]);
+        let response = request(&dir, json!({"id":2,"op":"brain.ask","message":""})).await;
+        assert_eq!(response[0]["error"]["code"], "invalid");
+        let (client, fake) = tokio::io::duplex(8192);
+        let (r,w) = tokio::io::split(client);
+        server.set_brain_for_test(BrainClient::new(r,w));
+        tokio::spawn(async move {
+            let (r,mut w) = tokio::io::split(fake);
+            let mut lines = BufReader::new(r).lines();
+            let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(prompt["message"], "secret message");
+            for value in [json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}), json!({"type":"tool_execution_start","toolName":"search"}), json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hel"}}), json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"lo"}}), json!({"type":"agent_settled","aborted":false})] { w.write_all(format!("{value}\n").as_bytes()).await.unwrap(); }
+            let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(last["type"], "get_last_assistant_text");
+            w.write_all(format!("{}\n",json!({"type":"response","id":last["id"],"success":true,"data":{"text":"hello"}})).as_bytes()).await.unwrap();
+        });
+        let response = request(&dir, json!({"id":3,"op":"brain.ask","message":"secret message","actor":"mcp"})).await;
+        assert_eq!(response, vec![json!({"id":3,"event":"tool","name":"search"}),json!({"id":3,"event":"text","delta":"hel"}),json!({"id":3,"event":"text","delta":"lo"}),json!({"id":3,"ok":true,"event":"answer","text":"hello","aborted":false})]);
+        let audit = store.list_audit().unwrap();
+        let last = audit.last().unwrap();
+        assert_eq!(last.actor, "mcp");
+        assert_eq!(last.action, "brain.ask");
+        assert_eq!(last.outcome, "ok");
+        assert_eq!(serde_json::from_str::<Value>(&last.params_json).unwrap(), json!({"message_sha256":"bb0b57005f01018b","chars":14}));
+        assert!(!last.params_json.contains("secret message"));
+        let (client, fake) = tokio::io::duplex(8192);
+        let (r,w) = tokio::io::split(client);
+        server.set_brain_for_test(BrainClient::new(r,w));
+        let _fake = fake;
+        let response = request(&dir, json!({"id":4,"op":"brain.ask","message":"wait","timeout_secs":1})).await;
+        assert_eq!(response, vec![json!({"id":4,"ok":false,"error":{"code":"timeout","message":"brain operation timed out"}})]);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn brain_limits_and_non_brain_read_limit() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        let (client, fake) = tokio::io::duplex(100_000);
+        let (r, w) = tokio::io::split(client);
+        server.set_brain_for_test(BrainClient::new(r, w));
+        let task = tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(fake);
+            let mut lines = BufReader::new(r).lines();
+            let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(prompt["message"].as_str().unwrap().len(), 48 * 1024);
+            w.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"handled"}})).as_bytes()).await.unwrap();
+            let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            w.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"ok"}})).as_bytes()).await.unwrap();
+        });
+        assert_eq!(request(&dir, json!({"id":1,"op":"brain.ask","message":"x".repeat(48 * 1024)})).await, vec![json!({"id":1,"ok":true,"event":"answer","text":"ok","aborted":false})]);
+        task.await.unwrap();
+        assert_eq!(request(&dir, json!({"id":2,"op":"brain.ask","message":"x".repeat(48 * 1024 + 1)})).await, vec![json!({"id":2,"ok":false,"error":{"code":"invalid","message":"message too large (max 49152 bytes)"}})]);
+        assert_eq!(request(&dir, json!({"id":3,"op":"brain.ask","message":"x","timeout_secs":1801})).await, vec![json!({"id":3,"ok":false,"error":{"code":"invalid","message":"invalid message or timeout_secs"}})]);
+        let mut socket = tokio::net::UnixStream::connect(dir.join("operator.sock")).await.unwrap();
+        socket.write_all(&vec![b'x'; 65_538]).await.unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), BufReader::new(socket).read_line(&mut line)).await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"id":null,"ok":false,"error":{"code":"invalid","message":"request too large"}}));
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_brain_ask_timeout_does_not_abort_active_ask() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        let (client, fake) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(client);
+        server.set_brain_for_test(BrainClient::new(r, w));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let fake_task = tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(fake);
+            let mut lines = BufReader::new(r).lines();
+            let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(prompt["message"], "first");
+            w.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+            started_tx.send(()).unwrap();
+            finish_rx.await.unwrap();
+            w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
+            let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(last["type"], "get_last_assistant_text");
+            w.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"done"}})).as_bytes()).await.unwrap();
+        });
+        let first_dir = dir.clone();
+        let first = tokio::spawn(async move { request(&first_dir, json!({"id":1,"op":"brain.ask","message":"first","timeout_secs":10})).await });
+        started_rx.await.unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(3), request(&dir, json!({"id":2,"op":"brain.ask","message":"second","timeout_secs":1}))).await.unwrap();
+        assert_eq!(second, vec![json!({"id":2,"ok":false,"error":{"code":"timeout","message":"brain operation timed out"}})]);
+        finish_tx.send(()).unwrap();
+        assert_eq!(first.await.unwrap(), vec![json!({"id":1,"ok":true,"event":"answer","text":"done","aborted":false})]);
+        fake_task.await.unwrap();
+        server.shutdown().await;
+    }).await.unwrap();
+}

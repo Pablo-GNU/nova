@@ -33,6 +33,7 @@ pub struct ServeHandle {
     task: JoinHandle<()>,
     shared: Shared,
     brain: crate::brain::supervisor::BrainSupervisor,
+    brain_override: Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
 }
 
 /// Dispatch decision and its bounded, non-blocking result stream when accepted.
@@ -45,6 +46,12 @@ impl ServeHandle {
     /// Return the current supervised brain client, if one is running.
     pub fn brain(&self) -> Option<crate::brain::client::BrainClient> {
         self.brain.client()
+    }
+
+    /// Inject a client for operator integration tests.
+    #[doc(hidden)]
+    pub fn set_brain_for_test(&self, client: crate::brain::client::BrainClient) {
+        *self.brain_override.lock().unwrap() = Some(client);
     }
 
     /// Dispatch and subscribe atomically with respect to connection lifecycle events.
@@ -366,6 +373,9 @@ pub async fn start_with_hello_policy(
         crate::brain::BrainEnv::new(&config.state_dir),
         shutdown.clone(),
     );
+    let brain_watch = brain.watch();
+    let brain_override = Arc::new(Mutex::new(None));
+    let handle_brain_override = brain_override.clone();
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
         #[cfg(unix)]
@@ -380,7 +390,7 @@ pub async fn start_with_hello_policy(
                     tokio::select! {
                         _ = operator_shutdown.changed() => break,
                         result = operator.accept() => match result {
-                            Ok((stream, _)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, operator_shared.clone(), pairing.clone(), operator_shutdown.clone())); },
+                            Ok((stream, _)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_override.clone())); },
                             Err(e) => {
                                 if last_log.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(1)) {
                                     eprintln!("operator accept: {e}");
@@ -461,6 +471,7 @@ pub async fn start_with_hello_policy(
         task,
         shared: handle_shared,
         brain,
+        brain_override: handle_brain_override,
     })
 }
 
