@@ -886,6 +886,16 @@ impl Store {
         })
     }
 
+    /// Save the latest relayed child's inventory in its otherwise unused pairing endpoint.
+    pub fn set_pending_child_inventory(&self, id: &str, inventory: &str) -> Result<()> {
+        self.guard_write()?;
+        let n = self.conn.execute(
+            "UPDATE pending_nodes SET pairing_endpoint = ?2 WHERE id = ?1 AND parent_id IS NOT NULL",
+            params![id, inventory],
+        )?;
+        expect_one(n, "pending child", id)
+    }
+
     pub fn get_pending(&self, id: &str) -> Result<PendingNode> {
         self.conn
             .query_row(

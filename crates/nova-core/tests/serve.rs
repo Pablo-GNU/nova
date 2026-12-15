@@ -589,6 +589,41 @@ async fn dispatch_subscribes_online_and_queued_results() {
     }).await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn approve_announced_child_presence() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for connected in [true, false] {
+            let (tmp, store, server, dial, gate, _) = gated_fixture().await;
+            let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+            gate.send(true).unwrap();
+            wait_status(&store, NodeStatus::Online).await;
+            let payload = serde_json::json!({"hostname":"wsl","os":"linux","os_version":"1","arch":"x","user":"u","cpu_cores":1,"ram_total_bytes":2,"disk_total_bytes":3,"ips":[],"tools":[]});
+            let report = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"report","node":"node/wsl","type":"inventory.report","ref":null,"payload":payload}).to_string()).unwrap();
+            client.send(&report).await.unwrap();
+            while store.get_pending("node/wsl").is_err() { tokio::task::yield_now().await; }
+            if !connected {
+                drop(client);
+                wait_status(&store, NodeStatus::Offline).await;
+            }
+            let socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut reader = BufReader::new(read);
+            write.write_all(b"{\"id\":1,\"op\":\"node.approve\",\"node_id\":\"node/wsl\"}\n").await.unwrap();
+            let mut line = String::new(); reader.read_line(&mut line).await.unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true);
+            assert_eq!(store.get_node("node/wsl").unwrap().status, if connected { NodeStatus::Online } else { NodeStatus::Offline });
+            if connected {
+                write.write_all(b"{\"id\":2,\"op\":\"inventory\",\"node\":\"node/wsl\"}\n").await.unwrap();
+                line.clear(); reader.read_line(&mut line).await.unwrap();
+                assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["inventory"], payload);
+            }
+            server.shutdown().await;
+        }
+    }).await.unwrap();
+}
+
 #[tokio::test]
 async fn corrupt_queued_child_is_audited() {
     tokio::time::timeout(Duration::from_secs(20), async {

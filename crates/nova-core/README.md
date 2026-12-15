@@ -31,7 +31,7 @@ On Unix, `serve` listens at `<state-dir>/operator.sock` with mode `0600` for the
 
 An operator socket path exceeding the platform Unix socket limit is refused before bind with a path-and-limit diagnostic. Accept failures use capped exponential backoff; shutdown interrupts that wait and cancels in-flight operator requests, including pairing. Storage failures are logged with their operation and cause; only a poisoned store lock is reported as `store unavailable`.
 
-The local protocol is newline-delimited JSON. `node.list` accepts `pending`; `node.add` takes `address` and returns `pending_node`; `node.approve` takes `node_id`, `fingerprint` for ordinary nodes, and optional `role`, returning `node` with id and role; children instead require no fingerprint and an approved, non-revoked parent. Child approval atomically records the offline child and audit entry and consumes the pending row without issuing a certificate. Lists include `parent` (null for top-level nodes); `node.revoke` takes `node_id`, atomically revokes all its certificates, marks it revoked, audits the action, and closes its live session. Responses echo `id` and contain `ok` or an error code and message. Unknown operations return `unsupported`. Pairing uses a separate SQLite handle and the loaded CA. The bundle advertises the actual listen socket address; configure a reachable non-wildcard address for remote clients.
+The local protocol is newline-delimited JSON. `node.list` accepts `pending`; `node.add` takes `address` and returns `pending_node`; `node.approve` takes `node_id`, `fingerprint` for ordinary nodes, and optional `role`, returning `node` with id and role; children instead require no fingerprint and an approved, non-revoked parent. Child approval atomically records the child and audit entry and consumes the pending row without issuing a certificate. An announcement from the current live parent session makes the child online immediately and triggers queued delivery; otherwise it stays offline until its next report. The latest pending inventory is retained on approval. Lists include `parent` (null for top-level nodes); `node.revoke` takes `node_id`, atomically revokes all its certificates, marks it revoked, audits the action, and closes its live session. Responses echo `id` and contain `ok` or an error code and message. Unknown operations return `unsupported`. Pairing uses a separate SQLite handle and the loaded CA. The bundle advertises the actual listen socket address; configure a reachable non-wildcard address for remote clients.
 
 `exec` takes `node`, a non-empty `argv` array, and optional `cwd`, `timeout_secs`, and `queue_ttl_secs`. It exclusively occupies the connection until completion. Responses echo the request `id`: `accepted` or `queued`, then `stdout`/`stderr` events with decoded lossy UTF-8 `data`, and one final `exit` event (`ok`, `code`, `timed_out`, `cancelled`) or `ok: false` error. A disconnected operator drops its subscription, not the task. Queued and running streams inherit the bounded subscriber semantics described below; output may be dropped under backpressure.
 
@@ -101,9 +101,9 @@ connections cannot both win. `start_task(id, now)` also refuses a queued task wh
 `now`, with an `InvalidState` message saying "TTL elapsed" (a wrong-state refusal says
 "<from> -> <to> not allowed"). `insert_pending(p, now)` atomically replaces an expired entry with the same id or
 fingerprint. `upsert_pending_child` inserts or refreshes a relayed child of an approved,
-non-revoked node. It uses address `via <parent>`, an empty pairing endpoint, and the synthetic
+non-revoked node. It uses address `via <parent>`, the otherwise unused pairing endpoint to retain the latest relayed inventory JSON, and the synthetic
 fingerprint `child:<parent>/<child>`; refresh preserves `first_seen`. This is storage support
-and operator approval records the child, but does not yet route it. Invalid enum text stored in the database surfaces as `Error::Corrupt`.
+and operator approval records the child; requests route through the parent session. Invalid enum text stored in the database surfaces as `Error::Corrupt`.
 
 ## Audit chain
 

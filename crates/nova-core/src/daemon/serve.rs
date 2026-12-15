@@ -431,21 +431,22 @@ fn next_accept_delay(delay: Duration, success: bool) -> Duration {
 }
 
 pub(super) struct SessionEntry {
-    sender: mpsc::Sender<Envelope>,
+    pub(super) sender: mpsc::Sender<Envelope>,
     pub(super) replaced: Arc<Notify>,
     pub(super) revoked: Arc<Notify>,
+    pub(super) announced: HashSet<String>,
+    pub(super) child_online: mpsc::UnboundedSender<String>,
 }
 
-pub(super) type Shared = Arc<
-    Mutex<(
-        Store,
-        HashMap<String, SessionEntry>,
-        HashMap<String, mpsc::Sender<Envelope>>,
-        HashSet<String>,
-        Duration,
-        HashMap<String, u64>,
-    )>,
->;
+type SharedState = (
+    Store,
+    HashMap<String, SessionEntry>,
+    HashMap<String, mpsc::Sender<Envelope>>,
+    HashSet<String>,
+    Duration,
+    HashMap<String, u64>,
+);
+pub(super) type Shared = Arc<Mutex<SharedState>>;
 struct DispatchGuard {
     shared: Shared,
     id: String,
@@ -492,6 +493,7 @@ async fn connection(
     let id = session.peer().expect("TLS peer").id.clone();
     let replaced = Arc::new(Notify::new());
     let revoked = Arc::new(Notify::new());
+    let (child_online, mut child_events) = mpsc::unbounded_channel();
     let (own, mut receiver) = {
         let Ok(mut guard) = shared.lock() else { return };
         if guard.1.contains_key(&id) {
@@ -591,6 +593,8 @@ async fn connection(
                 sender,
                 replaced: replaced.clone(),
                 revoked: revoked.clone(),
+                announced: HashSet::new(),
+                child_online,
             },
         );
         (own, receiver)
@@ -602,6 +606,12 @@ async fn connection(
             _ = shutdown.changed() => break "shutdown",
             _ = revoked.notified() => break "revoked",
             _ = replaced.notified() => break "replaced",
+            Some(child) = child_events.recv() => {
+                if let Ok(mut guard) = shared.lock() {
+                    let current = own.upgrade().is_some_and(|sender| guard.1.get(&id).is_some_and(|entry| entry.sender.same_channel(&sender)));
+                    if current { drain_child(&mut guard, &child, &mut pending); }
+                }
+            },
             outbound = receiver.recv(), if pending.is_empty() => match outbound {
                 Some(envelope) => pending.push_back(envelope),
                 None => break "replaced",
@@ -644,30 +654,15 @@ async fn connection(
                         if let Err(error) = &result {
                             eprintln!("node {id}: inbound: {error}");
                         }
+                        if result.is_ok() && e.node != id && matches!(e.message, Message::InventoryReport(_)) {
+                            if allowed {
+                                drain_child(&mut guard, &e.node, &mut pending);
+                            } else if guard.0.get_pending(&e.node).is_ok_and(|p| p.parent_id.as_deref() == Some(&id)) {
+                                if let Some(entry) = guard.1.get_mut(&id) { entry.announced.insert(e.node.clone()); }
+                            }
+                        }
                         if !allowed {
                             continue;
-                        }
-                        if result.is_ok() && e.node != id && matches!(e.message, Message::InventoryReport(_)) {
-                            match Runtime::new(&guard.0).node_online(&e.node, now()) {
-                                Ok(reconnect) => {
-                                    for task in reconnect.expired {
-                                        close_subscriber(&mut guard.2, &task.id, "task expired");
-                                    }
-                                    for task in reconnect.deliver {
-                                        let decoded = nova_proto::decode_frame(&task.request_json).map_err(|e| e.to_string()).and_then(|envelope| {
-                                            if envelope.id == task.id && envelope.node == task.node_id && envelope.message.type_name() == task.kind && matches!(envelope.message, Message::ExecRequest(_) | Message::ExecStdin(_) | Message::ExecCancel(_) | Message::FsList(_) | Message::FsRead(_) | Message::FsWrite(_) | Message::FsMkdir(_)) { Ok(envelope) } else { Err("queued request does not match task".to_string()) }
-                                        });
-                                        match decoded {
-                                            Ok(envelope) => pending.push_back(envelope),
-                                            Err(reason) => {
-                                                if let Err(error) = fail_queued_request(&guard.0, &task, &reason) { eprintln!("fail queued task: {error}"); }
-                                                guard.2.remove(&task.id);
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(error) => eprintln!("child online: {error}"),
-                            }
                         }
                         if let Some(task_id) = &e.r#ref {
                             if guard.0.get_task(task_id).is_ok_and(|task| task.node_id == e.node) {
@@ -775,6 +770,54 @@ async fn connection(
         if let Some(handoff) = handoff {
             handoff.notify_one();
         }
+    }
+}
+
+fn drain_child(
+    guard: &mut std::sync::MutexGuard<'_, SharedState>,
+    child: &str,
+    pending: &mut VecDeque<Envelope>,
+) {
+    match Runtime::new(&guard.0).node_online(child, now()) {
+        Ok(reconnect) => {
+            for task in reconnect.expired {
+                close_subscriber(&mut guard.2, &task.id, "task expired");
+            }
+            for task in reconnect.deliver {
+                let decoded = nova_proto::decode_frame(&task.request_json)
+                    .map_err(|e| e.to_string())
+                    .and_then(|envelope| {
+                        if envelope.id == task.id
+                            && envelope.node == task.node_id
+                            && envelope.message.type_name() == task.kind
+                            && matches!(
+                                envelope.message,
+                                Message::ExecRequest(_)
+                                    | Message::ExecStdin(_)
+                                    | Message::ExecCancel(_)
+                                    | Message::FsList(_)
+                                    | Message::FsRead(_)
+                                    | Message::FsWrite(_)
+                                    | Message::FsMkdir(_)
+                            )
+                        {
+                            Ok(envelope)
+                        } else {
+                            Err("queued request does not match task".to_string())
+                        }
+                    });
+                match decoded {
+                    Ok(envelope) => pending.push_back(envelope),
+                    Err(reason) => {
+                        if let Err(error) = fail_queued_request(&guard.0, &task, &reason) {
+                            eprintln!("fail queued task: {error}");
+                        }
+                        guard.2.remove(&task.id);
+                    }
+                }
+            }
+        }
+        Err(error) => eprintln!("child online: {error}"),
     }
 }
 
@@ -954,6 +997,10 @@ fn process_inbound_authorized(
                     }
                     Err(error) => return Err(error),
                 }
+                store.set_pending_child_inventory(
+                    &envelope.node,
+                    &serde_json::json!(report).to_string(),
+                )?;
                 if created {
                     store.append_audit(&storage::NewAuditEntry {
                         ts: at,
@@ -1136,7 +1183,7 @@ mod tests {
             let (old, _old_rx) = mpsc::channel(1);
             let (current, _current_rx) = mpsc::channel(1);
             let mut sessions = HashMap::new();
-            sessions.insert("parent".into(), SessionEntry { sender: current.clone(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()) });
+            sessions.insert("parent".into(), SessionEntry { sender: current.clone(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), announced: HashSet::new(), child_online: mpsc::unbounded_channel().0 });
             let report = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"report","node":"parent/wsl","type":"inventory.report","ref":null,"payload":{"hostname":"wsl","os":"linux","os_version":"1","arch":"x","user":"u","cpu_cores":1,"ram_total_bytes":2,"disk_total_bytes":3,"ips":[],"tools":[]}}).to_string()).unwrap();
             assert!(session_inbound(&store, &sessions, &old.downgrade(), "parent", &report).is_none());
             assert_eq!(store.get_node("parent/wsl").unwrap().status, NodeStatus::Offline);
