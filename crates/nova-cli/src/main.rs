@@ -38,9 +38,11 @@ enum Command {
         #[command(subcommand)]
         command: FsCommand,
     },
-    /// Show the inventory reported on the node's last connection
+    /// Show stored inventory, optionally refreshing it from the node
     Inventory {
         node: String,
+        #[arg(long)]
+        refresh: bool,
         #[arg(long)]
         json: bool,
     },
@@ -125,8 +127,14 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         .ok_or("cannot determine state directory; pass --state-dir")?;
     let command = cli.command;
     enum Regular {
-        Inventory { node: String, json: bool },
-        Node { command: NodeCommand },
+        Inventory {
+            node: String,
+            json: bool,
+            refresh: bool,
+        },
+        Node {
+            command: NodeCommand,
+        },
     }
     let command = match command {
         Command::Fs {
@@ -155,12 +163,21 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             argv,
         } => return exec(&dir, &node, cwd, timeout, queue, argv),
         Command::Node { command } => Regular::Node { command },
-        Command::Inventory { node, json } => Regular::Inventory { node, json },
+        Command::Inventory {
+            node,
+            json,
+            refresh,
+        } => Regular::Inventory {
+            node,
+            json,
+            refresh,
+        },
     };
     let mut request = Request {
         id: 1.into(),
         op: String::new(),
         pending: false,
+        refresh: false,
         address: None,
         node_id: None,
         node: None,
@@ -168,9 +185,10 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         role: None,
     };
     match &command {
-        Regular::Inventory { node, .. } => {
+        Regular::Inventory { node, refresh, .. } => {
             request.op = "inventory".into();
             request.node = Some(node.clone());
+            request.refresh = *refresh;
         }
         Regular::Node {
             command: NodeCommand::List { pending },
@@ -240,6 +258,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             if json {
                 stdoutln!("{}", serde_json::to_string_pretty(&inventory)?);
             } else {
+                if let Some(ts) = response.updated_at.flatten() {
+                    stdoutln!("Updated: {}", format_utc(ts));
+                }
                 print_inventory(&inventory)?;
             }
         }

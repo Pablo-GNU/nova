@@ -35,13 +35,13 @@ The local protocol is newline-delimited JSON. `node.list` accepts `pending`; `no
 
 `exec` takes `node`, a non-empty `argv` array, and optional `cwd`, `timeout_secs`, and `queue_ttl_secs`. It exclusively occupies the connection until completion. Responses echo the request `id`: `accepted` or `queued`, then `stdout`/`stderr` events with decoded lossy UTF-8 `data`, and one final `exit` event (`ok`, `code`, `timed_out`, `cancelled`) or `ok: false` error. A disconnected operator drops its subscription, not the task. Queued and running streams inherit the bounded subscriber semantics described below; output may be dropped under backpressure.
 
-`inventory` takes `node` and returns `inventory` as the stored JSON, or `not_found` for an unknown node or one without inventory. It is the report the node sent on its last connection; no refresh is requested.
+`inventory` takes `node` and returns `inventory` as stored JSON and `updated_at` as UTC Unix seconds (null if unknown), or `not_found` for an unknown node or one without inventory. With `refresh: true`, it dispatches an interactive inventory request and returns the correlated report; an offline node is rejected.
 
 The operator socket accepts `{"id":1,"op":"fs","action":"list","node":"desk","path":"/tmp"}` for an interactive directory listing. The final response contains `entries` with `name`, `kind`, `size` and `mtime` (Unix milliseconds); unknown kinds are reported as `unknown`. For reading, `{"id":1,"op":"fs","action":"read","node":"desk","path":"/tmp/file","offset":0,"length":262144}` returns one final response with `data_base64`, or an error. A decoded chunk shorter than the requested length indicates EOF. For writing, `action: "write"` takes `node`, `path`, a random `transfer` id shared by all chunks, zero-based `seq`, `data_base64`, `last`, and `write_mode` (`create` or `overwrite`). Each chunk has its own interactive response; the first envelope uses the transfer id and subsequent envelopes reference it. Chunked writes require wire minor 1 and are never queued; abandoned staged transfers expire on the node. Requests remain subject to the 64 KiB line limit. Other filesystem operator actions are not implemented yet.
 
 ## Schema
 
-Versioned with `PRAGMA user_version` (`SCHEMA_VERSION = 3`). Version 3 adds nullable `pending_nodes.inventory_json`, moving legacy child JSON out of `pairing_endpoint`. Version 2 adds nullable
+Versioned with `PRAGMA user_version` (`SCHEMA_VERSION = 4`). Version 4 adds nullable `nodes.inventory_updated_at`; existing inventory retains an unknown timestamp. Version 3 adds nullable `pending_nodes.inventory_json`, moving legacy child JSON out of `pairing_endpoint`. Version 2 adds nullable
 `pending_nodes.parent_id` without rebuilding the table; existing rows retain NULL. `Store::open` applies pending
 migrations in one transaction, so re-opening is idempotent; a database newer than the code is
 refused (`Error::UnsupportedSchema`). Foreign keys are on.

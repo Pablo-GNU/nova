@@ -100,7 +100,7 @@ fn file_db() -> (tempfile::TempDir, std::path::PathBuf) {
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 3);
+    assert_eq!(SCHEMA_VERSION, 4);
 }
 
 #[test]
@@ -142,6 +142,44 @@ fn fresh_schema_matches_migrated_v1() {
     drop(c);
     drop(Store::open(&v2).unwrap());
     assert_eq!(schema(&fresh), schema(&v2));
+    let (_v3_dir, v3) = file_db();
+    let c = Connection::open(&v3).unwrap();
+    c.execute_batch(include_str!("fixtures/schema-v2.sql"))
+        .unwrap();
+    c.execute_batch("ALTER TABLE pending_nodes ADD COLUMN inventory_json TEXT NULL;")
+        .unwrap();
+    c.pragma_update(None, "user_version", 3).unwrap();
+    drop(c);
+    drop(Store::open(&v3).unwrap());
+    assert_eq!(schema(&fresh), schema(&v3));
+}
+
+#[test]
+fn migrated_v3_keeps_inventory_and_adds_timestamp() {
+    let (_d, path) = file_db();
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(include_str!("fixtures/schema-v2.sql"))
+        .unwrap();
+    c.execute_batch("ALTER TABLE pending_nodes ADD COLUMN inventory_json TEXT NULL;")
+        .unwrap();
+    c.pragma_update(None, "user_version", 3).unwrap();
+    c.execute_batch("INSERT INTO nodes (id,display_name,os,user,host,fingerprint,status,bound_at,inventory_json) VALUES ('old','Old','linux','u','h','fp','offline',1,'{}');").unwrap();
+    drop(c);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(
+        store.get_node("old").unwrap().inventory_json.as_deref(),
+        Some("{}")
+    );
+    let c = Connection::open(&path).unwrap();
+    let ts: Option<i64> = c
+        .query_row(
+            "SELECT inventory_updated_at FROM nodes WHERE id='old'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ts, None);
 }
 
 #[test]
@@ -157,7 +195,7 @@ fn migrated_v2_moves_child_inventory() {
                ('normal','normal','host','host:123','linux','u','normal','manual',1,999,NULL);"#).unwrap();
     drop(c);
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 3);
+    assert_eq!(s.schema_version().unwrap(), 4);
     let child = s.get_pending("parent/wsl").unwrap();
     assert_eq!(child.pairing_endpoint, "");
     let c = Connection::open(&path).unwrap();
@@ -221,7 +259,8 @@ fn node_roundtrip_list_and_updates() {
 
     s.set_node_status("win-desktop", NodeStatus::Online).unwrap();
     s.touch_node("win-desktop", 555).unwrap();
-    s.set_node_inventory("win-desktop", "{\"cpu\":4}").unwrap();
+    s.set_node_inventory("win-desktop", "{\"cpu\":4}", 556).unwrap();
+    assert_eq!(s.inventory_updated_at("win-desktop").unwrap(), Some(556));
     let n = s.get_node("win-desktop").unwrap();
     assert_eq!(n.status, NodeStatus::Online);
     assert_eq!(n.last_seen, Some(555));
@@ -246,7 +285,7 @@ fn node_errors() {
     ));
     assert!(matches!(s.touch_node("zz", 1), Err(Error::NotFound { .. })));
     assert!(matches!(
-        s.set_node_inventory("zz", "{}"),
+        s.set_node_inventory("zz", "{}", 1),
         Err(Error::NotFound { .. })
     ));
     assert!(matches!(s.delete_node("zz"), Err(Error::NotFound { .. })));
@@ -1641,7 +1680,7 @@ fn migrate_exact_v1_preserves_records_and_chain() {
     drop(c);
     for _ in 0..2 {
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 3);
+        assert_eq!(s.schema_version().unwrap(), 4);
         assert_eq!(s.get_node("win-desktop").unwrap().display_name, "name-win-desktop");
         let p = s.get_pending("old").unwrap();
         assert_eq!(p.fingerprint, "old-fp");

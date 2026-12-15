@@ -476,6 +476,21 @@ fn inventory_summary_and_json() {
 }
 
 #[test]
+fn inventory_refresh_updated_time() {
+    let (out, request) = run(
+        &[r#"{"id":1,"ok":true,"updated_at":1,"inventory":{"hostname":"host"}}"#],
+        &["inventory", "desk", "--refresh"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        out.stdout,
+        b"Updated: 1970-01-01 00:00:01\nHostname: host\n"
+    );
+    assert!(out.stderr.is_empty());
+    assert_eq!(request.unwrap()["refresh"], true);
+}
+
+#[test]
 fn inventory_errors() {
     for message in ["unknown node desk", "no inventory for desk"] {
         let response =

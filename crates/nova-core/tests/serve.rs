@@ -260,6 +260,39 @@ async fn operator_fs_stat() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn operator_refresh_and_stat_unsupported() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap(); wait_status(&store, NodeStatus::Online).await;
+        for _ in 0..2 { client.next().await.unwrap(); }
+        for (request, kind, response_kind, payload) in [
+            (serde_json::json!({"id":1,"op":"inventory","node":"node","refresh":true}), "inventory.request", "inventory.report", serde_json::json!({"hostname":"new","os":"linux","os_version":"1","arch":"x","user":"u","cpu_cores":1,"ram_total_bytes":2,"disk_total_bytes":3,"ips":[],"tools":[]})),
+            (serde_json::json!({"id":2,"op":"fs","action":"stat","node":"node","path":"/"}), "fs.stat", "error", serde_json::json!({"code":"unsupported","message":"old client","ref":null})),
+        ] {
+            let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+            socket.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let Event::Message(envelope) = tokio::time::timeout(Duration::from_secs(3), client.next()).await.unwrap().unwrap() else { panic!("expected request") };
+            assert_eq!(envelope.message.type_name(), kind);
+            client.send(&frame("reply", response_kind, &envelope.id, payload.clone())).await.unwrap();
+            let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+            let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if kind == "inventory.request" {
+                assert_eq!(response["inventory"], payload);
+                assert!(response["updated_at"].as_i64().is_some());
+                assert_eq!(serde_json::from_str::<serde_json::Value>(&store.get_node("node").unwrap().inventory_json.unwrap()).unwrap(), payload);
+                assert_eq!(store.get_task(&envelope.id).unwrap().state, nova_core::storage::TaskState::Done);
+            } else {
+                assert_eq!(response, serde_json::json!({"id":2,"ok":false,"error":{"code":"unsupported","message":"old client"}}));
+            }
+        }
+        drop(client); server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn operator_fs_list_and_read() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     tokio::time::timeout(Duration::from_secs(20), async {

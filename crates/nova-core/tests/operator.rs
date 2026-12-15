@@ -243,15 +243,16 @@ async fn stored_inventory_and_missing_nodes() {
             store.insert_node(&Node { id: id.into(), display_name: id.into(), parent_id: None, os: "linux".into(), user: "user".into(), host: "host".into(), fingerprint: id.into(), role: Role::Node, status: NodeStatus::Offline, bound_at: 1, last_seen: None, client_version: None, inventory_json: None }).unwrap();
         }
         let inventory = serde_json::json!({"hostname":"host","os":"linux","extra":"retained"});
-        store.set_node_inventory("alpha", &inventory.to_string()).unwrap();
+        store.set_node_inventory("alpha", &inventory.to_string(), 42).unwrap();
         let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
         let mut stream = UnixStream::connect(dir.join("operator.sock")).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         for (request, expected) in [
-            (serde_json::json!({"id":1,"op":"inventory","node":"alpha"}), serde_json::json!({"id":1,"ok":true,"inventory":inventory})),
+            (serde_json::json!({"id":1,"op":"inventory","node":"alpha"}), serde_json::json!({"id":1,"ok":true,"inventory":inventory,"updated_at":42})),
             (serde_json::json!({"id":2,"op":"inventory","node":"missing"}), serde_json::json!({"id":2,"ok":false,"error":{"code":"not_found","message":"unknown node missing"}})),
             (serde_json::json!({"id":3,"op":"inventory","node":"empty"}), serde_json::json!({"id":3,"ok":false,"error":{"code":"not_found","message":"no inventory for empty"}})),
+            (serde_json::json!({"id":4,"op":"inventory","node":"alpha","refresh":true}), serde_json::json!({"id":4,"ok":false,"error":{"code":"offline","message":"node alpha is offline"}})),
         ] {
             writeln!(stream, "{request}").unwrap();
             let mut line = String::new();

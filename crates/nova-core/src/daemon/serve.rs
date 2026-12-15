@@ -711,9 +711,10 @@ async fn connection(
                             continue;
                         }
                         if let Some(task_id) = &e.r#ref {
-                            if guard.0.get_task(task_id).is_ok_and(|task| task.node_id == e.node) {
+                            if guard.0.get_task(task_id).is_ok_and(|task| task.node_id == e.node && (!matches!(&e.message, Message::InventoryReport(_)) || task.kind == "inventory.request")) {
                                 let terminal = matches!(&e.message, Message::ExecResult(_) | Message::FsStatResult(_) | Message::Error(_))
-                                    || matches!(&e.message, Message::FsResult(result) if result.last);
+                                    || matches!(&e.message, Message::FsResult(result) if result.last)
+                                    || (matches!(&e.message, Message::InventoryReport(_)) && guard.0.get_task(task_id).is_ok_and(|task| task.kind == "inventory.request"));
                                 if terminal && matches!(result, Ok(false)) {
                                     eprintln!("subscriber {task_id}: ignoring terminal for non-running task");
                                     continue;
@@ -1080,7 +1081,7 @@ fn process_inbound_authorized(
     if let Message::InventoryReport(report) = &envelope.message {
         let payload = serde_json::json!(report).to_string();
         return store.transaction(|store| {
-            store.set_node_inventory(node, &payload)?;
+            store.set_node_inventory(node, &payload, at)?;
             store.append_audit(&storage::NewAuditEntry {
                 ts: at,
                 actor: node.into(),
@@ -1089,7 +1090,30 @@ fn process_inbound_authorized(
                 params_json: "{}".into(),
                 outcome: "ok".into(),
             })?;
-            Ok(false)
+            let Some(task_id) = &envelope.r#ref else {
+                return Ok(false);
+            };
+            let task = match store.get_task(task_id) {
+                Ok(task) => task,
+                Err(storage::Error::NotFound { .. }) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            if task.node_id != node
+                || task.kind != "inventory.request"
+                || task.state != storage::TaskState::Running
+            {
+                return Ok(false);
+            }
+            store.finish_task(task_id, storage::TaskState::Done, at, None)?;
+            store.append_audit(&storage::NewAuditEntry {
+                ts: at,
+                actor: node.into(),
+                action: "task.result".into(),
+                target_node: Some(node.into()),
+                params_json: serde_json::json!({"task": task_id, "details": {}}).to_string(),
+                outcome: "ok".into(),
+            })?;
+            Ok(true)
         });
     }
     let (state, exit_code, details) = match &envelope.message {

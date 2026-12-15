@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -22,6 +22,7 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE pending_nodes ADD COLUMN inventory_json TEXT NULL;
      UPDATE pending_nodes SET inventory_json = pairing_endpoint, pairing_endpoint = ''
      WHERE parent_id IS NOT NULL AND pairing_endpoint LIKE '{%';",
+    "ALTER TABLE nodes ADD COLUMN inventory_updated_at INTEGER NULL;",
 ];
 
 const MIGRATION_1: &str = "
@@ -676,8 +677,8 @@ impl Store {
         self.guard_write()?;
         self.conn.execute(
             "INSERT INTO nodes (id, display_name, parent_id, os, user, host, fingerprint, role, status,
-                bound_at, last_seen, client_version, inventory_json)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                bound_at, last_seen, client_version, inventory_json, inventory_updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![
                 n.id,
                 n.display_name,
@@ -691,7 +692,8 @@ impl Store {
                 n.bound_at,
                 n.last_seen,
                 n.client_version,
-                n.inventory_json
+                n.inventory_json,
+                n.inventory_json.as_ref().map(|_| n.bound_at)
             ],
         )?;
         Ok(())
@@ -773,13 +775,24 @@ impl Store {
         expect_one(n, "node", id)
     }
 
-    pub fn set_node_inventory(&self, id: &str, inventory_json: &str) -> Result<()> {
+    pub fn set_node_inventory(&self, id: &str, inventory_json: &str, ts: i64) -> Result<()> {
         self.guard_write()?;
         let n = self.conn.execute(
-            "UPDATE nodes SET inventory_json = ?2 WHERE id = ?1",
-            params![id, inventory_json],
+            "UPDATE nodes SET inventory_json = ?2, inventory_updated_at = ?3 WHERE id = ?1",
+            params![id, inventory_json, ts],
         )?;
         expect_one(n, "node", id)
+    }
+
+    pub fn inventory_updated_at(&self, id: &str) -> Result<Option<i64>> {
+        self.conn
+            .query_row(
+                "SELECT inventory_updated_at FROM nodes WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| not_found("node", id))
     }
 
     /// Deletes the node with its certificates and tasks. Fails with

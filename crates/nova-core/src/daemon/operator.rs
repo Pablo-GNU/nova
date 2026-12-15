@@ -31,6 +31,8 @@ pub struct Request {
     pub op: String,
     #[serde(default)]
     pub pending: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,6 +90,8 @@ pub struct Response {
     pub node: Option<ApprovedNode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inventory: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Option<i64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<OperatorError>,
 }
@@ -103,8 +107,8 @@ mod server {
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use nova_proto::{
-        Envelope, ExecCommand, ExecRequest, FsList, FsRead, FsStat, FsWrite, Message, StreamKind,
-        WriteMode,
+        Envelope, ExecCommand, ExecRequest, FsList, FsRead, FsStat, FsWrite, InventoryRequest,
+        Message, StreamKind, WriteMode,
     };
     use std::sync::{Arc, Mutex};
 
@@ -563,6 +567,7 @@ mod server {
             pending_node: None,
             node: None,
             inventory: None,
+            updated_at: None,
             error: Some(OperatorError {
                 code: code.into(),
                 message: message.into(),
@@ -582,6 +587,7 @@ mod server {
                 pending_node: None,
                 node: None,
                 inventory: None,
+                updated_at: None,
                 error: None,
             };
             let result = if op == Some(Op::NodeAdd) {
@@ -815,6 +821,7 @@ mod server {
                         pending_node: None,
                         node: None,
                         inventory: None,
+                        updated_at: None,
                         error: None,
                     };
                 }
@@ -831,6 +838,79 @@ mod server {
             let Some(node) = request.node else {
                 return failure(request.id, "invalid", "missing node");
             };
+            let mut fresh = None;
+            if request.refresh {
+                let mut random = [0u8; 16];
+                if getrandom::fill(&mut random).is_err() {
+                    return failure(request.id, "internal", "task id generation failed");
+                }
+                let task_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+                let envelope = Envelope::new(
+                    task_id.clone(),
+                    node.clone(),
+                    None,
+                    Message::InventoryRequest(InventoryRequest {}),
+                );
+                let result = dispatch(
+                    shared,
+                    DispatchRequest {
+                        task_id,
+                        node_id: node.clone(),
+                        kind: "inventory.request".into(),
+                        request_json: serde_json::to_string(&envelope).expect("serialize envelope"),
+                        queue_ttl_secs: None,
+                    },
+                    envelope,
+                )
+                .await;
+                let mut subscriber = match result {
+                    Ok(result) => match result.outcome {
+                        Dispatch::Rejected { code, message } => {
+                            return failure(
+                                request.id,
+                                serde_json::to_value(code)
+                                    .ok()
+                                    .and_then(|v| v.as_str().map(str::to_owned))
+                                    .as_deref()
+                                    .unwrap_or("internal"),
+                                &message,
+                            )
+                        }
+                        _ => result.subscriber,
+                    },
+                    Err(error) => return failure(request.id, "internal", &error.to_string()),
+                };
+                let Some(subscriber) = &mut subscriber else {
+                    return failure(request.id, "internal", "subscriber closed without result");
+                };
+                loop {
+                    match subscriber.recv().await.map(|e| e.message) {
+                        Some(Message::InventoryReport(report)) => {
+                            fresh = Some(serde_json::json!(report));
+                            break;
+                        }
+                        Some(Message::Error(error)) => {
+                            return failure(
+                                request.id,
+                                serde_json::to_value(error.code)
+                                    .ok()
+                                    .and_then(|v| v.as_str().map(str::to_owned))
+                                    .as_deref()
+                                    .unwrap_or("internal"),
+                                &error.message,
+                            )
+                        }
+                        None => {
+                            return failure(
+                                request.id,
+                                "internal",
+                                "subscriber closed without result",
+                            )
+                        }
+                        _ => continue,
+                    }
+                }
+            }
             let guard = match shared.lock() {
                 Ok(guard) => guard,
                 Err(e) => {
@@ -851,9 +931,13 @@ mod server {
             let Some(json) = row.inventory_json else {
                 return failure(request.id, "not_found", &format!("no inventory for {node}"));
             };
-            let inventory = match serde_json::from_str(&json) {
-                Ok(value) => value,
-                Err(_) => return failure(request.id, "internal", "invalid stored inventory"),
+            let inventory = match fresh.or_else(|| serde_json::from_str(&json).ok()) {
+                Some(value) => value,
+                None => return failure(request.id, "internal", "invalid stored inventory"),
+            };
+            let updated_at = match guard.0.inventory_updated_at(&node) {
+                Ok(ts) => ts,
+                Err(e) => return failure(request.id, "internal", &e.to_string()),
             };
             return Response {
                 id: request.id,
@@ -863,6 +947,7 @@ mod server {
                 pending_node: None,
                 node: None,
                 inventory: Some(inventory),
+                updated_at: Some(updated_at),
                 error: None,
             };
         }
@@ -884,6 +969,7 @@ mod server {
             pending_node: None,
             node: None,
             inventory: None,
+            updated_at: None,
             error: None,
         };
         if request.pending {
