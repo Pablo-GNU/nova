@@ -40,6 +40,152 @@ async fn wait_status(store: &Store, status: NodeStatus) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+async fn gated_fixture() -> (
+    tempfile::TempDir,
+    Store,
+    serve::ServeHandle,
+    Dialer,
+    tokio::sync::watch::Sender<bool>,
+    Arc<tokio::sync::Notify>,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], now()).unwrap();
+    let ca = Ca::load(&dir.join("ca")).unwrap();
+    let key = PkiKey::generate().unwrap();
+    let cert = ca
+        .issue_client(&key.csr_der().unwrap(), "node", nova_pki::Role::Node, now())
+        .unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    store
+        .insert_node(&Node {
+            id: "node".into(),
+            display_name: "node".into(),
+            parent_id: None,
+            os: "linux".into(),
+            user: "u".into(),
+            host: "h".into(),
+            fingerprint: key.spki_fingerprint(),
+            role: Role::Node,
+            status: NodeStatus::Offline,
+            bound_at: now(),
+            last_seen: None,
+            client_version: None,
+            inventory_json: None,
+        })
+        .unwrap();
+    store
+        .insert_certificate(&Certificate {
+            serial: cert.serial.clone(),
+            node_id: "node".into(),
+            role: Role::Node,
+            fingerprint: key.spki_fingerprint(),
+            bundle_sent_at: Some(now()),
+            not_before: cert.not_before,
+            not_after: cert.not_after,
+            revoked_at: None,
+            revoke_reason: None,
+        })
+        .unwrap();
+    let (gate, receiver) = tokio::sync::watch::channel(false);
+    let handoff = Arc::new(tokio::sync::Notify::new());
+    let server = serve::start_with_outbound_gate(
+        Config {
+            state_dir: dir,
+            listen: "127.0.0.1:0".parse().unwrap(),
+        },
+        Some(receiver),
+        Some(handoff.clone()),
+    )
+    .await
+    .unwrap();
+    for id in ["task-1", "task-2"] {
+        let request = serde_json::json!({"v": 1, "id": id, "node": "node", "type": "exec.request", "ref": null, "payload": {"command": {"kind": "shell", "line": "echo queued"}, "env": {}, "stdin": false}});
+        assert!(matches!(
+            Runtime::new(&store)
+                .dispatch(
+                    DispatchRequest {
+                        task_id: id.into(),
+                        node_id: "node".into(),
+                        kind: "exec.request".into(),
+                        request_json: request.to_string(),
+                        queue_ttl_secs: Some(60),
+                    },
+                    now()
+                )
+                .unwrap(),
+            Dispatch::Queued(_)
+        ));
+    }
+    let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+    let dial = Dialer::new(
+        server.local_addr.to_string(),
+        "127.0.0.1",
+        Arc::new(tls),
+        nova_link::Config::new("node"),
+    );
+    (tmp, store, server, dial, gate, handoff)
+}
+
+#[tokio::test]
+async fn disconnect_requeues_unwritten_tasks() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, _gate, _handoff) = gated_fixture().await;
+        let (client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        for id in ["task-1", "task-2"] {
+            assert_eq!(
+                format!("{:?}", store.get_task(id).unwrap().state),
+                "Running"
+            );
+        }
+        drop(client);
+        wait_status(&store, NodeStatus::Offline).await;
+        for id in ["task-1", "task-2"] {
+            assert_eq!(format!("{:?}", store.get_task(id).unwrap().state), "Queued");
+        }
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn replacement_hands_off_unwritten_tasks() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, gate, handoff) = gated_fixture().await;
+        let (client_a, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        let (mut client_b, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        handoff.notified().await;
+        gate.send(true).unwrap();
+        for id in ["task-1", "task-2"] {
+            let Event::Message(envelope) = client_b.next().await.unwrap() else {
+                panic!("expected queued request")
+            };
+            assert_eq!(envelope.id, id);
+            assert_eq!(envelope.message.type_name(), "exec.request");
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), client_b.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Online);
+        for id in ["task-1", "task-2"] {
+            assert_eq!(
+                format!("{:?}", store.get_task(id).unwrap().state),
+                "Running"
+            );
+        }
+        drop(client_a);
+        drop(client_b);
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn presence_and_certificate_refusals() {
     tokio::time::timeout(Duration::from_secs(20), async {

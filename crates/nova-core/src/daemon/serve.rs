@@ -6,7 +6,7 @@ use crate::{
 use nova_link::{Acceptor, CertStatus, Event, HelloPolicy};
 use nova_proto::Envelope;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -14,7 +14,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{mpsc, watch},
+    sync::{mpsc, watch, Notify},
     task::{JoinHandle, JoinSet},
 };
 
@@ -43,6 +43,15 @@ fn now() -> i64 {
 
 /// Start the listener and reset stale presence before accepting connections.
 pub async fn start(config: Config) -> Result<ServeHandle, Error> {
+    start_with_outbound_gate(config, None, None).await
+}
+
+/// Test-only hook: pause outbound requests while still handling disconnects and replacements.
+pub async fn start_with_outbound_gate(
+    config: Config,
+    gate: Option<watch::Receiver<bool>>,
+    handoff: Option<Arc<tokio::sync::Notify>>,
+) -> Result<ServeHandle, Error> {
     let ca = pem::parse(std::fs::read(config.state_dir.join("ca/ca.crt"))?)?.into_contents();
     let cert =
         pem::parse(std::fs::read(config.state_dir.join("server/server.crt"))?)?.into_contents();
@@ -55,10 +64,7 @@ pub async fn start(config: Config) -> Result<ServeHandle, Error> {
     let listener = TcpListener::bind(config.listen).await?;
     Runtime::new(&store).reset_all_offline(now())?;
     let local_addr = listener.local_addr()?;
-    let shared = Arc::new(Mutex::new((
-        store,
-        HashMap::<String, mpsc::Sender<Envelope>>::new(),
-    )));
+    let shared = Arc::new(Mutex::new((store, HashMap::<String, SessionEntry>::new())));
     let check = shared.clone();
     let revocation = Arc::new(move |id: &nova_pki::ClientIdentity| {
         let Ok(guard) = check.lock() else {
@@ -94,7 +100,7 @@ pub async fn start(config: Config) -> Result<ServeHandle, Error> {
             tokio::select! {
                 _ = shutdown.changed() => break,
                 result = listener.accept() => match result {
-                    Ok((tcp, _)) => { tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone())); },
+                    Ok((tcp, _)) => { tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone())); },
                     Err(e) => { eprintln!("accept: {e}"); break; }
                 },
                 Some(result) = tasks.join_next(), if !tasks.is_empty() => { if let Err(e) = result { eprintln!("connection task: {e}"); } }
@@ -113,12 +119,19 @@ pub async fn start(config: Config) -> Result<ServeHandle, Error> {
     })
 }
 
-type Shared = Arc<Mutex<(Store, HashMap<String, mpsc::Sender<Envelope>>)>>;
+struct SessionEntry {
+    sender: mpsc::Sender<Envelope>,
+    replaced: Arc<Notify>,
+}
+
+type Shared = Arc<Mutex<(Store, HashMap<String, SessionEntry>)>>;
 async fn connection(
     tcp: TcpStream,
     acceptor: Arc<Acceptor>,
     shared: Shared,
     mut shutdown: watch::Receiver<bool>,
+    mut gate: Option<watch::Receiver<bool>>,
+    handoff: Option<Arc<tokio::sync::Notify>>,
 ) {
     let setup = async {
         let mut session = acceptor.accept(tcp).await?;
@@ -139,6 +152,7 @@ async fn connection(
     };
     let (sender, mut receiver) = mpsc::channel::<Envelope>(64.max(deliver.len()));
     let own = sender.downgrade();
+    let replaced = Arc::new(Notify::new());
     let mut delivery_failed = false;
     for task in &deliver {
         let envelope = match nova_proto::decode_frame(&task.request_json) {
@@ -156,8 +170,18 @@ async fn connection(
     }
     {
         let Ok(mut guard) = shared.lock() else { return };
-        guard.1.insert(id.clone(), sender);
+        if let Some(old) = guard.1.get(&id) {
+            old.replaced.notify_one();
+        }
+        guard.1.insert(
+            id.clone(),
+            SessionEntry {
+                sender,
+                replaced: replaced.clone(),
+            },
+        );
     }
+    let mut pending = VecDeque::new();
     let mut failed = None;
     let reason = if delivery_failed {
         "delivery failed"
@@ -165,12 +189,23 @@ async fn connection(
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break "shutdown",
-                outbound = receiver.recv() => match outbound {
-                    Some(envelope) => if session.send(&envelope).await.is_err() {
+                _ = replaced.notified() => break "replaced",
+                outbound = receiver.recv(), if pending.is_empty() => match outbound {
+                    Some(envelope) => pending.push_back(envelope),
+                    None => break "replaced",
+                },
+                () = async {
+                    if let Some(gate) = &mut gate {
+                        while !*gate.borrow_and_update() {
+                            if gate.changed().await.is_err() { break; }
+                        }
+                    }
+                }, if !pending.is_empty() => {
+                    let envelope = pending.pop_front().expect("pending envelope");
+                    if session.send(&envelope).await.is_err() {
                         failed = Some(envelope);
                         break "delivery failed";
-                    },
-                    None => break "replaced",
+                    }
                 },
                 event = session.next() => match event {
                     Ok(Event::Message(e)) => eprintln!("node {id}: {}", e.message.type_name()),
@@ -183,14 +218,17 @@ async fn connection(
         }
     };
     receiver.close();
-    let mut unwritten: Vec<_> = failed.into_iter().collect();
+    let mut unwritten: Vec<_> = failed.into_iter().chain(pending).collect();
     while let Ok(envelope) = receiver.try_recv() {
         unwritten.push(envelope);
     }
     let replacement = if let Ok(mut guard) = shared.lock() {
-        let current = own
-            .upgrade()
-            .is_some_and(|sender| guard.1.get(&id).is_some_and(|s| s.same_channel(&sender)));
+        let current = own.upgrade().is_some_and(|sender| {
+            guard
+                .1
+                .get(&id)
+                .is_some_and(|s| s.sender.same_channel(&sender))
+        });
         if current {
             guard.1.remove(&id);
             if let Err(e) = Runtime::new(&guard.0).node_offline(&id, reason, now()) {
@@ -211,7 +249,7 @@ async fn connection(
             }
             None
         } else {
-            guard.1.get(&id).cloned()
+            guard.1.get(&id).map(|entry| entry.sender.clone())
         }
     } else {
         None
@@ -222,6 +260,9 @@ async fn connection(
                 eprintln!("replacement delivery failed for node {id}");
                 break;
             }
+        }
+        if let Some(handoff) = handoff {
+            handoff.notify_one();
         }
     }
 }
