@@ -238,6 +238,24 @@ impl<'a> Runtime<'a> {
                 }
                 Err(e) => return Err(e),
             };
+            let mut ancestor = node.parent_id.clone();
+            let mut seen = vec![node.id.clone()];
+            while let Some(id) = ancestor {
+                if seen.contains(&id) {
+                    return Err(Error::Corrupt(format!("parent cycle at node {id}")));
+                }
+                seen.push(id.clone());
+                match st.exec_target(&id) {
+                    Ok(parent) => ancestor = parent.parent_id,
+                    Err(Error::NotFound { .. }) => {
+                        return Ok(Dispatch::Rejected {
+                            code: ErrorCode::NotFound,
+                            message: format!("node not found: {}", r.node_id),
+                        });
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             if let Some(ttl) = r.queue_ttl_secs.filter(|t| *t <= 0) {
                 return Ok(Dispatch::Rejected {
                     code: ErrorCode::Invalid,

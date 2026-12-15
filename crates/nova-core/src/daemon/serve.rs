@@ -494,6 +494,44 @@ async fn connection(
     let revoked = Arc::new(Notify::new());
     let (own, mut receiver) = {
         let Ok(mut guard) = shared.lock() else { return };
+        if guard.1.contains_key(&id) {
+            let children = match guard.0.list_nodes() {
+                Ok(nodes) => nodes
+                    .into_iter()
+                    .filter(|node| node.parent_id.as_deref() == Some(&id))
+                    .map(|node| node.id)
+                    .collect::<Vec<_>>(),
+                Err(error) => {
+                    eprintln!("replacement children: {error}");
+                    return;
+                }
+            };
+            for child in children {
+                let nodes = match Runtime::new(&guard.0).node_offline(
+                    &child,
+                    "parent session replaced",
+                    now(),
+                ) {
+                    Ok(nodes) => nodes,
+                    Err(error) => {
+                        eprintln!("replacement child offline: {error}");
+                        return;
+                    }
+                };
+                for node in nodes {
+                    match guard.0.running_interactive_task_ids(&node) {
+                        Ok(ids) => {
+                            for task_id in ids {
+                                if !guard.3.contains(&task_id) {
+                                    close_subscriber(&mut guard.2, &task_id, "node went offline");
+                                }
+                            }
+                        }
+                        Err(error) => eprintln!("replacement subscriber sweep: {error}"),
+                    }
+                }
+            }
+        }
         let deliver = match Runtime::new(&guard.0).node_online(&id, now()) {
             Ok(reconnect) => {
                 for task in reconnect.expired {

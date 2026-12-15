@@ -590,6 +590,28 @@ async fn dispatch_subscribes_online_and_queued_results() {
 }
 
 #[tokio::test]
+async fn child_presence_is_reset_on_parent_replacement() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, _gate, handoff) = gated_fixture().await;
+        let mut child = store.get_node("node").unwrap();
+        child.id = "node/wsl".into();
+        child.parent_id = Some("node".into());
+        child.fingerprint = "child".into();
+        store.insert_node(&child).unwrap();
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        let report = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"report","node":"node/wsl","type":"inventory.report","ref":null,"payload":{"hostname":"wsl","os":"linux","os_version":"1","arch":"x","user":"u","cpu_cores":1,"ram_total_bytes":2,"disk_total_bytes":3,"ips":[],"tools":[]}}).to_string()).unwrap();
+        client.send(&report).await.unwrap();
+        while store.get_node("node/wsl").unwrap().status != NodeStatus::Online { tokio::task::yield_now().await; }
+        let (_replacement, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        handoff.notified().await;
+        assert_eq!(store.get_node("node/wsl").unwrap().status, NodeStatus::Offline);
+        drop(client);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn child_dispatch_and_queue() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, dial, gate, _) = gated_fixture().await;

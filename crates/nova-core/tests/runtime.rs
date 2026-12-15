@@ -451,6 +451,26 @@ fn child_hello_refused_while_parent_offline_changes_nothing() {
 }
 
 #[test]
+fn child_of_revoked_parent_is_not_a_target_even_with_queue() {
+    let s = store();
+    s.set_node_status("win-desktop", NodeStatus::Revoked).unwrap();
+    let before = s.list_audit().unwrap().len();
+    for (id, ttl) in [("interactive", None), ("queued", Some(60))] {
+        assert_eq!(
+            Runtime::new(&s)
+                .dispatch(req(id, "win-desktop/wsl", ttl), 3)
+                .unwrap(),
+            Dispatch::Rejected {
+                code: ErrorCode::NotFound,
+                message: "node not found: win-desktop/wsl".into()
+            }
+        );
+        assert!(s.get_task(id).is_err());
+    }
+    assert_eq!(s.list_audit().unwrap().len(), before);
+}
+
+#[test]
 fn child_is_target_only_while_all_ancestors_online() {
     let s = store();
     let r = Runtime::new(&s);
