@@ -226,6 +226,8 @@ async fn replacement_hands_off_unwritten_tasks() {
         wait_status(&store, NodeStatus::Online).await;
         let (mut client_b, _) = dial.connect(&hello(), Some(1)).await.unwrap();
         handoff.notified().await;
+        drop(client_a);
+        assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Online);
         gate.send(true).unwrap();
         for id in ["task-1", "task-2"] {
             let Event::Message(envelope) = client_b.next().await.unwrap() else {
@@ -246,7 +248,6 @@ async fn replacement_hands_off_unwritten_tasks() {
                 "Running"
             );
         }
-        drop(client_a);
         drop(client_b);
         server.shutdown().await;
     })

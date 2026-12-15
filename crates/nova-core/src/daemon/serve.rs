@@ -169,54 +169,47 @@ async fn connection(
     };
     let mut session = tokio::select! { _ = shutdown.changed() => return, result = setup => match result { Ok(s) => s, Err(e) => { eprintln!("connection: {e}"); return; } } };
     let id = session.peer().expect("TLS peer").id.clone();
-    let deliver = {
-        let Ok(guard) = shared.lock() else { return };
-        match Runtime::new(&guard.0).node_online(&id, now()) {
+    let replaced = Arc::new(Notify::new());
+    let (own, mut receiver) = {
+        let Ok(mut guard) = shared.lock() else { return };
+        let deliver = match Runtime::new(&guard.0).node_online(&id, now()) {
             Ok(reconnect) => reconnect.deliver,
             Err(e) => {
                 eprintln!("node online: {e}");
                 return;
             }
-        }
-    };
-    let (sender, mut receiver) = mpsc::channel::<Envelope>(64.max(deliver.len()));
-    let own = sender.downgrade();
-    let replaced = Arc::new(Notify::new());
-    let mut delivery_failed = false;
-    for task in &deliver {
-        let envelope = match nova_proto::decode_frame(&task.request_json) {
-            Ok(envelope) => envelope,
-            Err(e) => {
-                eprintln!("queued request: {e}");
-                if let Ok(guard) = shared.lock() {
-                    let at = now();
-                    if let Err(e) = guard.0.transaction(|store| {
-                        store.finish_task(&task.id, storage::TaskState::Failed, at, None)?;
-                        store.append_audit(&storage::NewAuditEntry {
-                            ts: at,
-                            actor: "core".into(),
-                            action: "task.undeliverable".into(),
-                            target_node: Some(id.clone()),
-                            params_json:
-                                serde_json::json!({"task": task.id, "reason": e.to_string()})
-                                    .to_string(),
-                            outcome: "failed".into(),
-                        })?;
-                        Ok(())
-                    }) {
-                        eprintln!("fail queued task: {e}");
-                    }
-                }
-                continue;
-            }
         };
-        if sender.send(envelope).await.is_err() {
-            delivery_failed = true;
-            break;
+        let (sender, receiver) = mpsc::channel::<Envelope>(64.max(deliver.len()));
+        let own = sender.downgrade();
+        for task in &deliver {
+            let envelope = match nova_proto::decode_frame(&task.request_json) {
+                Ok(envelope) => envelope,
+                Err(e) => {
+                    eprintln!("queued request: {e}");
+                    {
+                        let at = now();
+                        if let Err(e) = guard.0.transaction(|store| {
+                            store.finish_task(&task.id, storage::TaskState::Failed, at, None)?;
+                            store.append_audit(&storage::NewAuditEntry {
+                                ts: at,
+                                actor: "core".into(),
+                                action: "task.undeliverable".into(),
+                                target_node: Some(id.clone()),
+                                params_json:
+                                    serde_json::json!({"task": task.id, "reason": e.to_string()})
+                                        .to_string(),
+                                outcome: "failed".into(),
+                            })?;
+                            Ok(())
+                        }) {
+                            eprintln!("fail queued task: {e}");
+                        }
+                    }
+                    continue;
+                }
+            };
+            sender.try_send(envelope).expect("queued delivery capacity");
         }
-    }
-    {
-        let Ok(mut guard) = shared.lock() else { return };
         if let Some(old) = guard.1.get(&id) {
             old.replaced.notify_one();
         }
@@ -227,40 +220,37 @@ async fn connection(
                 replaced: replaced.clone(),
             },
         );
-    }
+        (own, receiver)
+    };
     let mut pending = VecDeque::new();
     let mut failed = None;
-    let reason = if delivery_failed {
-        "delivery failed"
-    } else {
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => break "shutdown",
-                _ = replaced.notified() => break "replaced",
-                outbound = receiver.recv(), if pending.is_empty() => match outbound {
-                    Some(envelope) => pending.push_back(envelope),
-                    None => break "replaced",
-                },
-                () = async {
-                    if let Some(gate) = &mut gate {
-                        while !*gate.borrow_and_update() {
-                            if gate.changed().await.is_err() { break; }
-                        }
+    let reason = loop {
+        tokio::select! {
+            _ = shutdown.changed() => break "shutdown",
+            _ = replaced.notified() => break "replaced",
+            outbound = receiver.recv(), if pending.is_empty() => match outbound {
+                Some(envelope) => pending.push_back(envelope),
+                None => break "replaced",
+            },
+            () = async {
+                if let Some(gate) = &mut gate {
+                    while !*gate.borrow_and_update() {
+                        if gate.changed().await.is_err() { break; }
                     }
-                }, if !pending.is_empty() => {
-                    let envelope = pending.pop_front().expect("pending envelope");
-                    if session.send(&envelope).await.is_err() {
-                        failed = Some(envelope);
-                        break "delivery failed";
-                    }
-                },
-                event = session.next() => match event {
-                    Ok(Event::Message(e)) => eprintln!("node {id}: {}", e.message.type_name()),
-                    Ok(Event::Frame(_)) => eprintln!("node {id}: binary frame"),
-                    Ok(Event::Missed(_)) => {},
-                    Ok(Event::Offline) => break "heartbeat",
-                    Err(_) => break "disconnect",
                 }
+            }, if !pending.is_empty() => {
+                let envelope = pending.pop_front().expect("pending envelope");
+                if session.send(&envelope).await.is_err() {
+                    failed = Some(envelope);
+                    break "delivery failed";
+                }
+            },
+            event = session.next() => match event {
+                Ok(Event::Message(e)) => eprintln!("node {id}: {}", e.message.type_name()),
+                Ok(Event::Frame(_)) => eprintln!("node {id}: binary frame"),
+                Ok(Event::Missed(_)) => {},
+                Ok(Event::Offline) => break "heartbeat",
+                Err(_) => break "disconnect",
             }
         }
     };
