@@ -128,6 +128,29 @@ async fn gated_fixture() -> (
 }
 
 #[tokio::test]
+async fn storage_failure_is_retryable_and_recovers() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, dial, _gate, _handoff) = gated_fixture().await;
+        let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+        db.execute_batch("ALTER TABLE certificates RENAME TO certificates_unavailable;")
+            .unwrap();
+        assert!(matches!(
+            dial.connect(&hello(), Some(1)).await,
+            Err(LinkError::NotEnrolled(_))
+        ));
+        assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Offline);
+        db.execute_batch("ALTER TABLE certificates_unavailable RENAME TO certificates;")
+            .unwrap();
+        let (client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        drop(client);
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn disconnect_requeues_unwritten_tasks() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, dial, _gate, _handoff) = gated_fixture().await;

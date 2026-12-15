@@ -71,8 +71,12 @@ pub async fn start_with_outbound_gate(
     let shared = Arc::new(Mutex::new((store, HashMap::<String, SessionEntry>::new())));
     let check = shared.clone();
     let revocation = Arc::new(move |id: &nova_pki::ClientIdentity| {
-        let Ok(guard) = check.lock() else {
-            return CertStatus::Revoked;
+        let guard = match check.lock() {
+            Ok(guard) => guard,
+            Err(e) => {
+                eprintln!("revocation store lock: {e}");
+                return CertStatus::Unknown;
+            }
         };
         match guard.0.cert_status(&id.serial) {
             Ok(storage::CertStatus::Valid) => match guard.0.get_node(&id.id) {
@@ -85,10 +89,18 @@ pub async fn start_with_outbound_gate(
                 {
                     CertStatus::Valid
                 }
-                _ => CertStatus::Revoked,
+                Ok(_) => CertStatus::Revoked,
+                Err(e) => {
+                    eprintln!("revocation node lookup: {e}");
+                    CertStatus::Unknown
+                }
             },
             Ok(storage::CertStatus::Unknown) => CertStatus::Unknown,
-            _ => CertStatus::Revoked,
+            Ok(storage::CertStatus::Revoked) => CertStatus::Revoked,
+            Err(e) => {
+                eprintln!("revocation certificate lookup: {e}");
+                CertStatus::Unknown
+            }
         }
     });
     let acceptor = Arc::new(Acceptor::new(
