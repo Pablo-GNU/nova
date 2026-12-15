@@ -9,6 +9,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
 
 if (-not (Test-Path -LiteralPath $BinPath -PathType Leaf)) { throw "Binary not found: $BinPath" }
 if ([string]::IsNullOrWhiteSpace($Root) -or [string]::IsNullOrWhiteSpace($Name)) { throw 'Root and Name must not be empty' }
@@ -60,6 +61,8 @@ if (-not $DryRun) {
         }
         if (-not $seen.ContainsKey($sid) -or -not $seen.ContainsKey($systemSid)) { throw "Missing ACL grant on $($item.FullName)" }
     }
+    $isolated = [IO.Path]::GetFullPath($Root).TrimEnd('\') -ne [IO.Path]::GetFullPath($env:LOCALAPPDATA).TrimEnd('\')
+    Stop-NovaClient -ExePath $exe -SkipTask:$isolated
     Copy-Item -LiteralPath $BinPath -Destination $exe -Force
 }
 

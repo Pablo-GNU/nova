@@ -29,3 +29,37 @@ foreach ($case in @(@('fingerprint', 1), @('status', 0))) {
     Write-Host "$($case[0]): exit $actual (expected $($case[1]))"
     if ($actual -ne $case[1]) { throw 'Wrong propagated exit code' }
 }
+
+# Exercise the generated hidden launcher and path-scoped stop without the real task.
+$other = Join-Path $sourceDir 'nova-client.exe'
+$otherState = Join-Path $testRoot 'other state'
+$cmd = '"' + $exe + '" --state-dir "' + $state + '" run --pair-listen 127.0.0.1:0'
+$variant = $content -replace '(?m)^cmd = .*$', ('cmd = "' + $cmd.Replace('"', '""') + '"')
+$variantPath = Join-Path $testRoot 'long-lived.vbs'
+Set-Content -LiteralPath $variantPath -Value $variant -Encoding Unicode
+$wrapper = $null
+$otherProcess = $null
+try {
+    $wrapper = Start-Process wscript.exe -ArgumentList ('//B //NoLogo "' + $variantPath + '"') -PassThru
+    $otherProcess = Start-Process $other -ArgumentList ('--state-dir "' + $otherState + '" run --pair-listen 127.0.0.1:0') -PassThru
+    $deadline = (Get-Date).AddSeconds(10)
+    do {
+        $target = @(Get-Process nova-client -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
+        if ($target.Count -gt 0 -and -not $otherProcess.HasExited) { break }
+        Start-Sleep -Milliseconds 100
+        $otherProcess.Refresh()
+    } while ((Get-Date) -lt $deadline)
+    if ($target.Count -eq 0 -or $otherProcess.HasExited) { throw 'Test clients did not start' }
+    . (Join-Path (Split-Path $Installer) 'common.ps1')
+    Stop-NovaClient -ExePath $exe -SkipTask
+    if (@(Get-Process nova-client -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }).Count -ne 0) { throw 'Target client still running' }
+    $otherProcess.Refresh()
+    if ($otherProcess.HasExited) { throw 'Unrelated client was stopped' }
+    Stop-NovaClient -ExePath $other -SkipTask
+    $otherProcess.WaitForExit()
+    Write-Host 'Path-scoped stop: PASS (unrelated client preserved, then stopped)'
+} finally {
+    if ($null -ne $wrapper -and -not $wrapper.HasExited) { Stop-Process -Id $wrapper.Id -ErrorAction SilentlyContinue }
+    if ($null -ne $otherProcess -and -not $otherProcess.HasExited) { Stop-Process -Id $otherProcess.Id -ErrorAction SilentlyContinue }
+    Get-Process nova-client -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Stop-Process -ErrorAction SilentlyContinue
+}
