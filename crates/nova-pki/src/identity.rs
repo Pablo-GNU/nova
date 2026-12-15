@@ -30,6 +30,10 @@ const MAX_ID_LEN: usize = 128;
 /// Node ids: 1-128 chars of `[a-z0-9._-]` with `/` separating non-empty segments (child nodes
 /// such as `win-desktop/wsl`, design §2). A control id matches `^[a-z0-9-]+$` (nova-control §4.1:
 /// one segment, no `.`, `_` or `/`), at most 128 chars.
+pub fn validate_node_id(id: &str) -> Result<(), String> {
+    validate_id(id, Role::Node)
+}
+
 pub(crate) fn validate_id(id: &str, role: Role) -> Result<(), String> {
     if id.is_empty() || id.len() > MAX_ID_LEN {
         return Err(format!("id must be 1-{MAX_ID_LEN} characters"));
