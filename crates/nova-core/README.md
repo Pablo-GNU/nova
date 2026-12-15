@@ -1,4 +1,8 @@
-# nova-core (storage and runtime bookkeeping)
+# nova-core
+
+`nova-core brain setup [--node <path>]` uses Node.js 22 or newer to bootstrap the
+private brain. By default it finds `node` on the invoking PATH; pass `--node` to
+select a specific executable. The installer runs with an isolated environment. (storage and runtime bookkeeping)
 
 SQLite storage and bootstrap for nova-core, per `docs/design/phase-1.md` §7 and §5.
 

@@ -191,6 +191,39 @@ const INSTALLER_INTEGRITY: &str = "sha512-tdxM6HCgRGUKhnmCSjKkEOIv2ukeDiWRezmjys
 
 type SetupResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+fn resolve_node(explicit: Option<&OsStr>) -> SetupResult<PathBuf> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    let path = if let Some(path) = explicit {
+        PathBuf::from(path)
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join("node"))
+            .find(|path| {
+                std::fs::metadata(path).is_ok_and(|m| {
+                    #[cfg(unix)]
+                    {
+                        m.is_file() && m.permissions().mode() & 0o111 != 0
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        m.is_file()
+                    }
+                })
+            })
+            .ok_or("node >= 22 not found; install it or pass --node <path>")?
+    };
+    Ok(if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()?.join(path)
+    })
+}
+
+fn spawn_error(program: &str, step: &str, error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(error.kind(), format!("running {program} ({step}): {error}"))
+}
+
 #[allow(dead_code)]
 fn fetch_installer(env: &BrainEnv, programs: &Programs) -> SetupResult<PathBuf> {
     fetch_installer_with_integrity(env, programs, INSTALLER_INTEGRITY)
@@ -225,7 +258,8 @@ fn fetch_installer_with_integrity(
         .args(["--proto", "=https", "--tlsv1.2", "-fsSL", "-o"])
         .arg(&archive)
         .arg(INSTALLER_URL)
-        .status()?;
+        .status()
+        .map_err(|e| spawn_error("curl", "installer download", e))?;
     if !status.success() {
         return Err(format!("curl failed: {status}").into());
     }
@@ -247,7 +281,8 @@ fn fetch_installer_with_integrity(
     let listing = Command::new(&programs.tar)
         .arg("-tzf")
         .arg(&archive)
-        .output()?;
+        .output()
+        .map_err(|e| spawn_error("tar", "archive listing", e))?;
     if !listing.status.success() {
         return Err(format!("tar listing failed: {}", listing.status).into());
     }
@@ -265,7 +300,8 @@ fn fetch_installer_with_integrity(
         .arg(&archive)
         .args(["--no-same-owner", "-C"])
         .arg(&extract)
-        .status()?;
+        .status()
+        .map_err(|e| spawn_error("tar", "archive extraction", e))?;
     if !status.success() {
         return Err(format!("tar extraction failed: {status}").into());
     }
@@ -278,7 +314,10 @@ fn fetch_installer_with_integrity(
 
 #[allow(dead_code)]
 fn node_version_ok(programs: &Programs) -> SetupResult<()> {
-    let output = Command::new(&programs.node).arg("--version").output()?;
+    let output = Command::new(&programs.node)
+        .arg("--version")
+        .output()
+        .map_err(|e| spawn_error("node", "version check", e))?;
     let version = std::str::from_utf8(&output.stdout)?.trim();
     let major = version
         .strip_prefix('v')
@@ -323,11 +362,16 @@ fn setup_with(
         )?;
         let mut cmd = Command::new(&programs.node);
         env.configure(&mut cmd);
+        if let Some(dir) = programs.node.parent().filter(|p| p.is_absolute()) {
+            let path = std::env::join_paths([dir, Path::new("/usr/bin"), Path::new("/bin")])?;
+            cmd.env("PATH", path);
+        }
         let output = cmd
             .arg(&driver)
             .arg(scripts)
             .stdin(Stdio::null())
-            .output()?;
+            .output()
+            .map_err(|e| spawn_error("node", "installer driver", e))?;
         let mut last_failure = None;
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
@@ -352,7 +396,11 @@ fn setup_with(
                 .collect();
             return Err(format!("bundled driver failed: {}", last_failure.unwrap_or(tail)).into());
         }
-        let status = env.command(["setup"]).stdin(Stdio::null()).status()?;
+        let status = env
+            .command(["setup"])
+            .stdin(Stdio::null())
+            .status()
+            .map_err(|e| spawn_error("gentle-shell", "setup", e))?;
         if !status.success() {
             return Err(format!("gentle-shell setup failed: {status}").into());
         }
@@ -425,8 +473,17 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<i32, Box<dyn std::error::E
     let env = BrainEnv::new(&state);
     let first = args.first().map(OsString::as_os_str);
     if first == Some(OsStr::new("setup")) {
+        let node = match &args[1..] {
+            [] => None,
+            [flag, path] if flag == "--node" => Some(path.as_os_str()),
+            _ => return Err("usage: brain setup [--node <path>]".into()),
+        };
+        let programs = Programs {
+            node: resolve_node(node)?,
+            ..Programs::default()
+        };
         let nova = std::env::current_exe()?.with_file_name("nova");
-        let already = setup_with(&env, &Programs::default(), INSTALLER_INTEGRITY, &nova)?;
+        let already = setup_with(&env, &programs, INSTALLER_INTEGRITY, &nova)?;
         if already {
             println!("brain already set up");
         } else {
@@ -463,11 +520,21 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    fn write_script(path: &Path, body: &str) {
+        use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+        write!(file, "#!/bin/sh\n{body}\n").unwrap();
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))
+            .unwrap();
+        file.as_file().sync_all().unwrap();
+        file.into_temp_path().persist(path).unwrap();
+    }
+
+    #[cfg(unix)]
     fn fake(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::{fs, os::unix::fs::PermissionsExt};
         let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        write_script(&path, body);
         path
     }
 
@@ -507,19 +574,19 @@ mod tests {
                 & 0o777,
             0o700
         );
-        fs::write(&tar, "#!/bin/sh\nprintf 'package/\\nother/evil\\n'\n").unwrap();
+        write_script(&tar, "printf 'package/\\nother/evil\\n'");
         let err = fetch_installer_with_integrity(&env, &programs, &actual)
             .unwrap_err()
             .to_string();
         assert!(err.contains("other/evil"), "{err}");
-        fs::write(&tar, "#!/bin/sh\nif [ \"$1\" = -tzf ]; then printf 'package/\\npackage/scripts/bundled-install.mjs\\n'; else [ \"$1\" = -xzf ] && [ \"$3\" = --no-same-owner ] && [ \"$4\" = -C ] || exit 12; mkdir -p \"$5/package/scripts\"; : > \"$5/package/scripts/bundled-install.mjs\"; fi\n").unwrap();
+        write_script(&tar, "if [ \"$1\" = -tzf ]; then printf 'package/\\npackage/scripts/bundled-install.mjs\\n'; else [ \"$1\" = -xzf ] && [ \"$3\" = --no-same-owner ] && [ \"$4\" = -C ] || exit 12; mkdir -p \"$5/package/scripts\"; : > \"$5/package/scripts/bundled-install.mjs\"; fi");
         let scripts = fetch_installer_with_integrity(&env, &programs, &actual).unwrap();
         assert_eq!(
             scripts,
             dir.path().join("brain/tmp/extract/package/scripts")
         );
         assert!(scripts.join("bundled-install.mjs").is_file());
-        fs::write(&tar, "#!/bin/sh\n[ \"$1\" != -tzf ] || echo package/\n").unwrap();
+        write_script(&tar, "[ \"$1\" != -tzf ] || echo package/");
         let err = fetch_installer_with_integrity(&env, &programs, &actual)
             .unwrap_err()
             .to_string();
@@ -591,18 +658,13 @@ mod tests {
         .unwrap();
         let launcher = env.launcher();
         fs::create_dir_all(launcher.parent().unwrap()).unwrap();
-        fs::write(
-            &launcher,
-            "#!/bin/sh\n[ \"$1\" = setup ] && exit 1\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(&node, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo v22.22.1; else echo '{\"step\":\"ensureLauncher\",\"status\":\"done\"}'; fi\n").unwrap();
+        write_script(&launcher, "[ \"$1\" = setup ] && exit 1\nexit 1");
+        write_script(&node, "if [ \"$1\" = --version ]; then echo v22.22.1; else echo '{\"step\":\"ensureLauncher\",\"status\":\"done\"}'; fi");
         let err = setup_with(&env, &programs, &integrity, &nova)
             .unwrap_err()
             .to_string();
         assert!(err.contains("setup"), "{err}");
-        fs::write(&launcher, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{\"gentleShell\":\"5.3.0\",\"pi\":\"1.6.0\"}'; else exit 0; fi\n").unwrap();
+        write_script(&launcher, "if [ \"$1\" = --version ]; then echo '{\"gentleShell\":\"5.3.0\",\"pi\":\"1.6.0\"}'; else exit 0; fi");
         let err = setup_with(&env, &programs, &integrity, &nova)
             .unwrap_err()
             .to_string();
@@ -633,11 +695,7 @@ mod tests {
             0o600
         );
         assert!(!d.path().join("brain/tmp").exists());
-        fs::write(
-            &launcher,
-            "#!/bin/sh\n[ \"$1\" = setup ] && exit 0\nexit 1\n",
-        )
-        .unwrap();
+        write_script(&launcher, "[ \"$1\" = setup ] && exit 0\nexit 1");
         assert!(!setup_with(&env, &programs, &integrity, &nova).unwrap());
         assert_ne!(fs::read_to_string(&marker).unwrap(), before);
         assert!(!d.path().join("brain/tmp").exists());

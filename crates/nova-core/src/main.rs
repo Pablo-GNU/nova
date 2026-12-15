@@ -20,7 +20,7 @@ enum Command {
         /// State directory (default: $XDG_STATE_HOME/nova-core or ~/.local/state/nova-core)
         #[arg(long)]
         state_dir: Option<PathBuf>,
-        /// setup, status, shell, or arguments forwarded to gentle-shell
+        /// setup [--node <path>], status, shell, or arguments forwarded to gentle-shell
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<std::ffi::OsString>,
     },

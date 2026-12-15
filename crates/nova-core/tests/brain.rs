@@ -1,5 +1,69 @@
 use std::process::Command;
 
+#[cfg(unix)]
+fn write_script(path: &std::path::Path, body: &str) {
+    use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+    file.write_all(body.as_bytes()).unwrap();
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o755))
+        .unwrap();
+    file.as_file().sync_all().unwrap();
+    file.into_temp_path().persist(path).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_resolves_node_and_reports_spawn_errors() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let path_dir = tmp.path().join("path");
+    fs::create_dir(&path_dir).unwrap();
+    let make_node = |path: &std::path::Path, version: &str| {
+        write_script(path, &format!("#!/bin/sh\necho {version}\n"));
+    };
+    make_node(&path_dir.join("node"), "v20.0.0");
+    let explicit = tmp.path().join("explicit-node");
+    make_node(&explicit, "v21.0.0");
+    let run = |args: &[&std::ffi::OsStr], path: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_nova-core"))
+            .args(["brain", "--state-dir"])
+            .arg(tmp.path().join("state"))
+            .arg("setup")
+            .args(args)
+            .env("PATH", path)
+            .output()
+            .unwrap()
+    };
+    let flag = run(&["--node".as_ref(), explicit.as_os_str()], &path_dir);
+    assert_eq!(flag.status.code(), Some(1));
+    assert!(flag.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&flag.stderr).trim(),
+        "node >= 22 required (reported \"v21.0.0\")"
+    );
+    let found = run(&[], &path_dir);
+    assert_eq!(found.status.code(), Some(1));
+    assert!(found.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&found.stderr).trim(),
+        "node >= 22 required (reported \"v20.0.0\")"
+    );
+    let missing = run(&[], tmp.path());
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&missing.stderr).trim(),
+        "node >= 22 not found; install it or pass --node <path>"
+    );
+    let absent = tmp.path().join("absent-node");
+    let failed = run(&["--node".as_ref(), absent.as_os_str()], &path_dir);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(failed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr)
+        .contains("running node (version check): No such file or directory"));
+}
+
 #[test]
 fn brain_status_and_passthrough_without_setup() {
     let state = tempfile::tempdir().unwrap();
@@ -33,14 +97,13 @@ fn brain_status_and_passthrough_without_setup() {
 #[cfg(unix)]
 #[test]
 fn launcher_receives_arguments_and_isolated_environment() {
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
     let state = tempfile::tempdir().unwrap();
     let brain = state.path().join("brain/root");
     let bin = brain.join(".gentle-shell/bin");
     fs::create_dir_all(&bin).unwrap();
     let launcher = bin.join("gentle-shell");
-    fs::write(&launcher, "#!/bin/sh\nprintf '%s\\n' \"$@\" \"PATH=$PATH\" \"HOME=$HOME\" \"POLICY=$ENGRAM_STARTUP_POLICY\" \"DATA=$ENGRAM_DATA_DIR\" \"LEAK=${NOVA_TEST_SECRET-unset}\"\nexit 7\n").unwrap();
-    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    write_script(&launcher, "#!/bin/sh\nprintf '%s\\n' \"$@\" \"PATH=$PATH\" \"HOME=$HOME\" \"POLICY=$ENGRAM_STARTUP_POLICY\" \"DATA=$ENGRAM_DATA_DIR\" \"LEAK=${NOVA_TEST_SECRET-unset}\"\nexit 7\n");
     let out = Command::new(env!("CARGO_BIN_EXE_nova-core"))
         .args(["brain", "--state-dir"])
         .arg(state.path())
