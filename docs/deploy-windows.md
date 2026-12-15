@@ -17,7 +17,7 @@ Copy `target/x86_64-pc-windows-gnu/release/nova-client.exe` and the `deploy/wind
 .\install.ps1 -BinPath 'C:\path\to\nova-client.exe' -PairListen '192.0.2.113:7446' -Name 'win-desktop'
 ```
 
-The first command only previews; the second copies the executable to `$env:LOCALAPPDATA\nova\bin` and secures `$env:LOCALAPPDATA\nova\state`. Neither registers a task. Inspect the ACL with `icacls "$env:LOCALAPPDATA\nova\state"`. Existing state is retained; reparse points in it are rejected. `-Root` overrides LOCALAPPDATA for isolated testing. Installation fails if ACL hardening or verification fails. Secure any pre-existing copies or backups separately.
+The first command only previews; the second copies the executable and creates `nova-client-hidden.vbs` in `$env:LOCALAPPDATA\nova\bin`, and secures `$env:LOCALAPPDATA\nova\state`. Neither registers a task. Inspect the ACL with `icacls "$env:LOCALAPPDATA\nova\state"`. Existing state is retained; reparse points in it are rejected. `-Root` overrides LOCALAPPDATA for isolated testing. Installation fails if ACL hardening or verification fails. Secure any pre-existing copies or backups separately.
 
 ## Pair
 
@@ -67,9 +67,9 @@ Get-ScheduledTask -TaskName 'nova-client' | Get-ScheduledTaskInfo
 & "$env:LOCALAPPDATA\nova\bin\nova-client.exe" --state-dir "$env:LOCALAPPDATA\nova\state" status
 ```
 
-Status reports durable pairing, not live connectivity. For upgrades, back up state securely, stop the task (`Stop-ScheduledTask nova-client`), rerun the installer with the new binary and `-Enable` to update and start the task. State is never deleted by install. Without `-Enable` the installer does not change an existing task or stop it; stop it first to replace a running executable.
+The task runs the client hidden through `wscript.exe` and its installed VBScript launcher. The launcher waits for the client and returns its exit code so Task Scheduler can restart it on failure. Status reports durable pairing, not live connectivity. For upgrades, back up state securely, stop the task (`Stop-ScheduledTask nova-client`), rerun the installer with the new binary and `-Enable` to update and start the task. State is never deleted by install. Without `-Enable` the installer does not change an existing task or stop it; stop it first to replace a running executable.
 
-Run `.\uninstall.ps1` to remove the task and binary while retaining state. `.\uninstall.ps1 -PurgeState` also deletes identity and pairing state irreversibly; use only deliberately after backing it up. Remove the firewall rule separately if it remains. Reset rotates the identity locally but does not revoke the old certificate at core; see the client README before recovery.
+Run `.\uninstall.ps1` to remove the task, binary and launcher while retaining state. `.\uninstall.ps1 -PurgeState` also deletes identity and pairing state irreversibly; use only deliberately after backing it up. Remove the firewall rule separately if it remains. Reset rotates the identity locally but does not revoke the old certificate at core; see the client README before recovery.
 
 ## Troubleshooting
 

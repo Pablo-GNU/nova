@@ -20,6 +20,7 @@ $base = Join-Path $Root 'nova'
 $binDir = Join-Path $base 'bin'
 $state = Join-Path $base 'state'
 $exe = Join-Path $binDir 'nova-client.exe'
+$launcher = Join-Path $binDir 'nova-client-hidden.vbs'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $systemSid = 'S-1-5-18'
 
@@ -67,11 +68,23 @@ function Quote-Argument([string]$value) {
     return '"' + [regex]::Replace($value, '(\\*)"|(\\+)$', { param($m) if ($m.Groups[2].Success) { return $m.Groups[2].Value * 2 }; return ($m.Groups[1].Value * 2) + '\"' }) + '"'
 }
 $argsLine = '--state-dir ' + (Quote-Argument $state) + ' run --pair-listen ' + (Quote-Argument $PairListen) + ' --name ' + (Quote-Argument $Name)
+$command = (Quote-Argument $exe) + ' ' + $argsLine
+# A VBScript literal represents each embedded quote by two quotes.
+$literal = $command.Replace('"', '""')
+$script = @"
+Option Explicit
+Dim cmd, rc
+cmd = "$literal"
+rc = CreateObject("WScript.Shell").Run(cmd, 0, True)
+WScript.Quit rc
+"@
+if (-not $DryRun) { Set-Content -LiteralPath $launcher -Value $script -Encoding Unicode }
+$actionArgs = '//B //NoLogo ' + (Quote-Argument $launcher)
 if ($Enable) {
-    Write-Host "Register and start logon task nova-client: $exe $argsLine"
+    Write-Host "Register and start logon task nova-client: wscript.exe $actionArgs"
     if (-not $DryRun) {
         $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-        $action = New-ScheduledTaskAction -Execute $exe -Argument $argsLine
+        $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument $actionArgs
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
         $settings = New-ScheduledTaskSettingsSet -Hidden -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
         $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited

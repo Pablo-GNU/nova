@@ -1,0 +1,31 @@
+param([string]$Installer, [string]$Binary)
+$ErrorActionPreference = 'Stop'
+$testRoot = Join-Path $env:TEMP ('nova hidden test ' + [guid]::NewGuid().ToString('N'))
+Write-Host "Test directory: $testRoot"
+New-Item -ItemType Directory -Path $testRoot | Out-Null
+$sourceDir = Join-Path $testRoot 'source with space'
+New-Item -ItemType Directory -Path $sourceDir | Out-Null
+$source = Join-Path $sourceDir 'nova-client.exe'
+Copy-Item -LiteralPath $Binary -Destination $source
+$root = Join-Path $testRoot 'install root'
+$preview = & $Installer -BinPath $source -PairListen '127.0.0.1:7446' -Name 'test' -Root $root -Enable -DryRun 6>&1 | Out-String -Width 4096
+if ($preview -notmatch 'wscript\.exe //B //NoLogo .*nova-client-hidden\.vbs') { throw "DryRun action missing: $preview" }
+Write-Host 'DryRun action: PASS'
+& $Installer -BinPath $source -PairListen '127.0.0.1:7446' -Name 'test "quoted"' -Root $root
+$vbs = Join-Path $root 'nova\bin\nova-client-hidden.vbs'
+if (-not (Test-Path -LiteralPath $vbs)) { throw 'Launcher missing' }
+$content = Get-Content -LiteralPath $vbs -Raw
+if ($content -notmatch 'Run\(cmd, 0, True\)' -or $content -notmatch 'WScript\.Quit rc') { throw 'Launcher does not wait and propagate exit code' }
+if (-not $content.Contains('--name ""test \""quoted\""""')) { throw 'Quoted name missing from launcher' }
+$exe = Join-Path $root 'nova\bin\nova-client.exe'
+$state = Join-Path $testRoot 'uninitialized state'
+foreach ($case in @(@('fingerprint', 1), @('status', 0))) {
+    $cmd = '"' + $exe + '" --state-dir "' + $state + '" ' + $case[0]
+    $variant = $content -replace '(?m)^cmd = .*$', ('cmd = "' + $cmd.Replace('"', '""') + '"')
+    $variantPath = Join-Path $testRoot ($case[0] + '.vbs')
+    Set-Content -LiteralPath $variantPath -Value $variant -Encoding Unicode
+    $process = Start-Process -FilePath 'wscript.exe' -ArgumentList ('//B //NoLogo "' + $variantPath + '"') -Wait -PassThru
+    $actual = $process.ExitCode
+    Write-Host "$($case[0]): exit $actual (expected $($case[1]))"
+    if ($actual -ne $case[1]) { throw 'Wrong propagated exit code' }
+}
