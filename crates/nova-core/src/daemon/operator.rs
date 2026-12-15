@@ -854,7 +854,7 @@ mod server {
                 let result = dispatch(
                     shared,
                     DispatchRequest {
-                        task_id,
+                        task_id: task_id.clone(),
                         node_id: node.clone(),
                         kind: "inventory.request".into(),
                         request_json: serde_json::to_string(&envelope).expect("serialize envelope"),
@@ -883,8 +883,58 @@ mod server {
                 let Some(subscriber) = &mut subscriber else {
                     return failure(request.id, "internal", "subscriber closed without result");
                 };
+                let timeout = match shared.lock() {
+                    Ok(guard) => guard.6,
+                    Err(_) => return failure(request.id, "internal", "store unavailable"),
+                };
+                let deadline = tokio::time::Instant::now() + timeout;
                 loop {
-                    match subscriber.recv().await.map(|e| e.message) {
+                    let message = match tokio::time::timeout_at(deadline, subscriber.recv()).await {
+                        Ok(message) => message,
+                        Err(_) => {
+                            let mut guard = match shared.lock() {
+                                Ok(guard) => guard,
+                                Err(_) => {
+                                    return failure(request.id, "internal", "store unavailable")
+                                }
+                            };
+                            let result = guard.0.get_task(&task_id).and_then(|task| {
+                                if task.state != storage::TaskState::Running {
+                                    return Ok(false);
+                                }
+                                crate::daemon::serve::fail_queued_request(
+                                    &guard.0,
+                                    &task,
+                                    "inventory timeout",
+                                )?;
+                                Ok(true)
+                            });
+                            match result {
+                                Ok(true) => {
+                                    guard.2.remove(&task_id);
+                                    return failure(
+                                        request.id,
+                                        "timeout",
+                                        &format!("no inventory report from {node}"),
+                                    );
+                                }
+                                Ok(false) => match subscriber.try_recv() {
+                                    Ok(message) => Some(message),
+                                    Err(_) => {
+                                        return failure(
+                                            request.id,
+                                            "internal",
+                                            "subscriber closed without result",
+                                        )
+                                    }
+                                },
+                                Err(error) => {
+                                    return failure(request.id, "internal", &error.to_string())
+                                }
+                            }
+                        }
+                    };
+                    match message.map(|e| e.message) {
                         Some(Message::InventoryReport(report)) => {
                             fresh = Some(serde_json::json!(report));
                             break;

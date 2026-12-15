@@ -293,6 +293,61 @@ async fn operator_refresh_and_stat_unsupported() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn operator_refresh_timeout() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, dial, gate, _) = gated_fixture().await;
+        server.set_inventory_timeout(Duration::from_millis(300));
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        for _ in 0..2 { client.next().await.unwrap(); }
+        let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+        socket.write_all(b"{\"id\":1,\"op\":\"inventory\",\"node\":\"node\",\"refresh\":true}\n").await.unwrap();
+        let Event::Message(request) = client.next().await.unwrap() else { panic!("expected request") };
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), BufReader::new(socket).read_line(&mut line)).await.expect("refresh deadline").unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), serde_json::json!({"id":1,"ok":false,"error":{"code":"timeout","message":"no inventory report from node"}}));
+        assert_eq!(store.get_task(&request.id).unwrap().state, Failed);
+        assert!(!server.has_subscriber(&request.id));
+        assert!(store.list_audit().unwrap().iter().any(|a| a.outcome == "failed" && a.params_json.contains(&request.id)));
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn operator_child_refresh_and_shutdown() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let mut child = store.get_node("node").unwrap();
+        child.id = "node/wsl".into(); child.parent_id = Some("node".into()); child.fingerprint = "child".into();
+        store.insert_node(&child).unwrap();
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        for _ in 0..2 { client.next().await.unwrap(); }
+        let payload = serde_json::json!({"hostname":"wsl","os":"linux","os_version":"1","arch":"x","user":"u","cpu_cores":1,"ram_total_bytes":2,"disk_total_bytes":3,"ips":[],"tools":[]});
+        let report = |reference: Option<&str>| nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"report","node":"node/wsl","type":"inventory.report","ref":reference,"payload":payload}).to_string()).unwrap();
+        client.send(&report(None)).await.unwrap();
+        while store.get_node("node/wsl").unwrap().status != NodeStatus::Online { tokio::task::yield_now().await; }
+        let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+        socket.write_all(b"{\"id\":1,\"op\":\"inventory\",\"node\":\"node/wsl\",\"refresh\":true}\n").await.unwrap();
+        let Event::Message(request) = client.next().await.unwrap() else { panic!("expected refresh") };
+        client.send(&report(Some(&request.id))).await.unwrap();
+        let mut reader = BufReader::new(socket); let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["inventory"], payload);
+        assert_eq!(store.get_task(&request.id).unwrap().state, Done);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&store.get_node("node/wsl").unwrap().inventory_json.unwrap()).unwrap(), payload);
+        reader.get_mut().write_all(b"{\"id\":2,\"op\":\"inventory\",\"node\":\"node/wsl\",\"refresh\":true}\n").await.unwrap();
+        assert!(matches!(client.next().await.unwrap(), Event::Message(_)));
+        tokio::time::timeout(Duration::from_secs(2), server.shutdown()).await.expect("shutdown during refresh");
+    }).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn operator_fs_list_and_read() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     tokio::time::timeout(Duration::from_secs(20), async {

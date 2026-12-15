@@ -21,6 +21,7 @@ use tokio::{
 type Error = Box<dyn std::error::Error + Send + Sync>;
 const DISPATCH_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const SUBSCRIBER_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
+const INVENTORY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Config {
     pub state_dir: PathBuf,
@@ -47,6 +48,12 @@ impl ServeHandle {
         envelope: Envelope,
     ) -> Result<Dispatched, Error> {
         dispatch(&self.shared, request, envelope).await
+    }
+
+    /// Test hook for shortening the inventory response deadline.
+    #[doc(hidden)]
+    pub fn set_inventory_timeout(&self, timeout: Duration) {
+        self.shared.lock().unwrap().6 = timeout;
     }
 
     /// Test hook for inspecting cancellation cleanup.
@@ -307,6 +314,7 @@ pub async fn start_with_hello_policy(
         HashSet::new(),
         send_timeout,
         HashMap::<String, u64>::new(),
+        INVENTORY_TIMEOUT,
     )));
     let handle_shared = shared.clone();
     let check = shared.clone();
@@ -467,6 +475,7 @@ type SharedState = (
     HashSet<String>,
     Duration,
     HashMap<String, u64>,
+    Duration,
 );
 pub(super) type Shared = Arc<Mutex<SharedState>>;
 struct DispatchGuard {
@@ -868,7 +877,11 @@ fn drain_child(
     }
 }
 
-fn fail_queued_request(store: &Store, task: &storage::Task, reason: &str) -> storage::Result<()> {
+pub(super) fn fail_queued_request(
+    store: &Store,
+    task: &storage::Task,
+    reason: &str,
+) -> storage::Result<()> {
     let at = now();
     store.transaction(|store| {
         store.finish_task(&task.id, storage::TaskState::Failed, at, None)?;
@@ -1229,7 +1242,7 @@ mod tests {
                 store.insert_task(&Task { id: id.into(), node_id: "node".into(), kind: "exec.request".into(), request_json: request.clone(), state: TaskState::Running, created_at: now(), started_at: Some(now()), finished_at: None, exit_code: None, ttl_secs: Some(60) }).unwrap();
                 envelopes.push(nova_proto::decode_frame(&request).unwrap());
             }
-            let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new())));
+            let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT)));
             let (sender, receiver) = mpsc::channel(1);
             drop(receiver);
             forward_unwritten(&shared, "node", sender, envelopes).await;
