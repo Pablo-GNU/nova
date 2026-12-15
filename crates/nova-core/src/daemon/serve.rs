@@ -685,35 +685,18 @@ async fn connection(
                     Err(e) => eprintln!("disconnect subscriber sweep: {e}"),
                 }
             }
-            let ids: Vec<_> = unwritten
-                .iter()
-                .filter_map(|envelope| match guard.0.get_task(&envelope.id) {
-                    Ok(_) => Some(envelope.id.clone()),
-                    Err(e) => {
-                        eprintln!("unknown unwritten task {}: {e}", envelope.id);
-                        None
-                    }
-                })
-                .collect();
-            match Runtime::new(&guard.0).requeue_undelivered(&id, &ids, now()) {
-                Ok(tasks) => {
-                    for task in tasks {
-                        if task.state != storage::TaskState::Queued {
-                            close_subscriber(&mut guard.2, &task.id, "node went offline");
-                        }
-                    }
-                }
-                Err(e) => eprintln!("requeue: {e}"),
-            }
+            let (store, _, subscribers, ..) = &mut *guard;
+            recover_unwritten(store, subscribers, &id, &unwritten);
             None
-        } else if reason == "replaced"
-            && guard
-                .0
-                .get_node(&id)
-                .is_ok_and(|node| node.status != storage::NodeStatus::Revoked)
+        } else if guard
+            .0
+            .get_node(&id)
+            .is_ok_and(|node| node.status != storage::NodeStatus::Revoked)
         {
             guard.1.get(&id).map(|entry| entry.sender.clone())
         } else {
+            let (store, _, subscribers, ..) = &mut *guard;
+            recover_unwritten(store, subscribers, &id, &unwritten);
             None
         }
     } else {
@@ -727,6 +710,33 @@ async fn connection(
     }
 }
 
+fn recover_unwritten(
+    store: &Store,
+    subscribers: &mut HashMap<String, mpsc::Sender<Envelope>>,
+    id: &str,
+    unwritten: &[Envelope],
+) {
+    let ids: Vec<_> = unwritten
+        .iter()
+        .filter_map(|envelope| match store.get_task(&envelope.id) {
+            Ok(_) => Some(envelope.id.clone()),
+            Err(e) => {
+                eprintln!("unknown unwritten task {}: {e}", envelope.id);
+                None
+            }
+        })
+        .collect();
+    match Runtime::new(store).requeue_undelivered(id, &ids, now()) {
+        Ok(tasks) => {
+            for task in tasks {
+                if task.state != storage::TaskState::Queued {
+                    close_subscriber(subscribers, &task.id, "node went offline");
+                }
+            }
+        }
+        Err(e) => eprintln!("requeue: {e}"),
+    }
+}
 fn close_subscriber(
     subscribers: &mut HashMap<String, mpsc::Sender<Envelope>>,
     id: &str,
