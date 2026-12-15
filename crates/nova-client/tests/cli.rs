@@ -46,7 +46,7 @@ async fn run_prints_manual_pairing_instructions() {
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
             .arg("--state-dir")
             .arg(dir.path())
-            .args(["run", "--pair-listen", "127.0.0.1:0"])
+            .arg("run")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -215,7 +215,10 @@ fn run_help_describes_pairing_listener() {
     let dir = tempfile::tempdir().unwrap();
     let output = command(dir.path(), &["run", "--help"]);
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("--pair-listen"));
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("--pair-listen"));
+    assert!(help.contains("127.0.0.1:0"));
+    assert!(help.contains("LAN pairing needs an explicit address"));
     assert!(output.stderr.is_empty());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }

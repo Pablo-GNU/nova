@@ -35,8 +35,8 @@ enum Command {
         /// Serve newline-delimited envelopes over stdin/stdout (trusted parent only)
         #[arg(long)]
         stdio: bool,
-        /// Pairing listener address (use a reachable LAN address for manual pairing)
-        #[arg(long, default_value = "0.0.0.0:0")]
+        /// Pairing listener address; LAN pairing needs an explicit address
+        #[arg(long, default_value = "127.0.0.1:0")]
         pair_listen: std::net::SocketAddr,
         /// Override the hostname announced for pairing (must not be blank)
         #[arg(long, value_parser = nonempty_name)]
@@ -86,10 +86,6 @@ fn inspect(dir: &Path) -> Result<Option<Status>, String> {
         .map_err(|e| e.to_string())
 }
 
-enum ExitStatus {
-    Success,
-}
-
 fn child_name(value: &str) -> Result<String, String> {
     nova_pki::validate_node_id(value).map_err(|e| format!("invalid --child name: {e}"))?;
     if value.contains('/') {
@@ -112,14 +108,14 @@ fn pairing_name(name: Option<String>, hostname: Option<String>) -> String {
         .unwrap_or_else(|| "nova-client".into())
 }
 
-fn execute(cli: Cli) -> Result<ExitStatus, String> {
+fn execute(cli: Cli) -> Result<(), String> {
     if let Command::Run { stdio: true, .. } = &cli.command {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
         runtime.block_on(nova_client::stdio::serve())?;
-        return Ok(ExitStatus::Success);
+        return Ok(());
     }
     let dir = state_dir(cli.state_dir)?;
     match cli.command {
@@ -160,7 +156,7 @@ fn execute(cli: Cli) -> Result<ExitStatus, String> {
                 })
             ) {
                 println!("not bound; nothing to reset");
-                return Ok(ExitStatus::Success);
+                return Ok(());
             }
             if !yes {
                 eprint!("Forget the pinned core and rotate the identity? [y/N] ");
@@ -171,7 +167,7 @@ fn execute(cli: Cli) -> Result<ExitStatus, String> {
                     .map_err(|e| e.to_string())?;
                 if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
                     println!("reset cancelled");
-                    return Ok(ExitStatus::Success);
+                    return Ok(());
                 }
             }
             let info = ClientInfo {
@@ -182,7 +178,7 @@ fn execute(cli: Cli) -> Result<ExitStatus, String> {
             let client = PairingClient::open(&dir, App::Client, info).map_err(|e| e.to_string())?;
             if client.state() != State::Bound {
                 println!("not bound; nothing to reset");
-                return Ok(ExitStatus::Success);
+                return Ok(());
             }
             client.reset().map_err(|e| e.to_string())?;
             println!("reset; new fingerprint: {}", client.fingerprint());
@@ -215,7 +211,7 @@ fn execute(cli: Cli) -> Result<ExitStatus, String> {
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
-            runtime.block_on(nova_client::run::run_unpaired_then_serve_with_child(
+            runtime.block_on(nova_client::run::pair_then_serve_with_child(
                 client,
                 pair_listen,
                 std::sync::Arc::new(nova_client::run::ManualAnnouncer),
@@ -224,7 +220,7 @@ fn execute(cli: Cli) -> Result<ExitStatus, String> {
             ))?;
         }
     }
-    Ok(ExitStatus::Success)
+    Ok(())
 }
 
 async fn shutdown() {
@@ -248,7 +244,7 @@ async fn shutdown() {
 
 fn main() {
     match execute(Cli::parse()) {
-        Ok(ExitStatus::Success) => {}
+        Ok(()) => {}
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);

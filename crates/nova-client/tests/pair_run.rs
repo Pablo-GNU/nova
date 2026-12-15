@@ -32,7 +32,7 @@ async fn shutdown_stops_unpaired_listener() {
         .unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel();
-        let running = tokio::spawn(nova_client::run::run_unpaired_then_serve(
+        let running = tokio::spawn(nova_client::run::pair_then_serve(
             client.clone(),
             "127.0.0.1:0".parse().unwrap(),
             Arc::new(Capture(tx)),
@@ -64,7 +64,7 @@ async fn pairs_then_sends_hello_and_inventory() {
         let core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel();
-        let running = tokio::spawn(nova_client::run::run_unpaired_then_serve(client.clone(), "127.0.0.1:0".parse().unwrap(), Arc::new(Capture(tx)), async { let _ = stopped.await; }));
+        let running = tokio::spawn(nova_client::run::pair_then_serve(client.clone(), "127.0.0.1:0".parse().unwrap(), Arc::new(Capture(tx)), async { let _ = stopped.await; }));
         let a = rx.recv().await.unwrap();
         assert_eq!(nova_client::run::pairing_message(&a), format!("pairing: on core run `nova node add {}` then `nova node approve <id> --fingerprint {}`", a.endpoint, a.fingerprint));
         assert_eq!(a.fingerprint, client.fingerprint());

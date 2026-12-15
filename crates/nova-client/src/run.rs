@@ -74,16 +74,16 @@ impl Announcer for ManualAnnouncer {
 }
 
 /// Pair if necessary, then serve with the verified credentials until shutdown.
-pub async fn run_unpaired_then_serve(
+pub async fn pair_then_serve(
     client: PairingClient,
     bind: SocketAddr,
     announcer: Arc<dyn Announcer>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
-    run_unpaired_then_serve_with_child(client, bind, announcer, shutdown, None).await
+    pair_then_serve_with_child(client, bind, announcer, shutdown, None).await
 }
 
-pub async fn run_unpaired_then_serve_with_child(
+pub async fn pair_then_serve_with_child(
     client: PairingClient,
     bind: SocketAddr,
     announcer: Arc<dyn Announcer>,
@@ -101,12 +101,22 @@ pub async fn run_unpaired_then_serve_with_child(
             tokio::select! {
                 _ = &mut shutdown => { listener.stop().await; return Ok(()); }
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                    credentials = client.bound_credentials().map_err(|e| e.to_string())?;
+                    match client.bound_credentials() {
+                        Ok(found) => credentials = found,
+                        Err(error) => { listener.stop().await; return Err(error.to_string()); }
+                    }
                     if credentials.is_some() { break; }
                 }
             }
         }
-        listener.wait().await;
+        // Stop explicitly, without letting listener cleanup mask shutdown.
+        let stopping = listener.stop();
+        tokio::pin!(stopping);
+        tokio::select! {
+            biased;
+            _ = &mut stopping => {}
+            _ = &mut shutdown => return Ok(()),
+        }
     }
     let credentials = credentials.ok_or("pairing listener closed without credentials")?;
     let config = nova_link::Config::new(&credentials.node_id);
@@ -132,10 +142,22 @@ pub async fn serve_with_child(
     let (forward_tx, child_rx) = mpsc::channel(256);
     let (online, mut state) = tokio::sync::watch::channel(false);
     let forwarding = tokio::spawn(async move {
+        let mut last_terminal_drop = None;
         while let Some(message) = child_output.recv().await {
             if child_terminal(&message) {
-                if forward_tx.send(message).await.is_err() {
-                    break;
+                match forward_tx.try_send(message) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        // Drop the newest terminal when the bounded offline queue is full.
+                        let now = tokio::time::Instant::now();
+                        if last_terminal_drop
+                            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(10))
+                        {
+                            eprintln!("dropping child terminal: output queue full");
+                            last_terminal_drop = Some(now);
+                        }
+                    }
                 }
                 continue;
             }
@@ -272,12 +294,11 @@ where
                             not_enrolled = true;
                         }
                         let detail = error.to_string();
-                        let kind = detail.split(':').next().unwrap_or(&detail);
                         let (previous, count) = &mut diagnostics[index];
                         *count = count.saturating_add(1);
-                        if previous != kind || *count >= DIAGNOSTIC_INTERVAL {
-                            eprintln!("core {}: {}", dialer.addr, kind);
-                            *previous = kind.to_owned();
+                        if *previous != detail || *count >= DIAGNOSTIC_INTERVAL {
+                            eprintln!("core {}: {}", dialer.addr, detail);
+                            *previous = detail;
                             *count = 0;
                         }
                     }
