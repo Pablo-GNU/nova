@@ -26,6 +26,7 @@ pub enum ChildError {
     NotRunning,
     Io(std::io::Error),
     Encoding(nova_proto::ProtoError),
+    Timeout,
 }
 impl std::fmt::Display for ChildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,9 +37,27 @@ impl std::error::Error for ChildError {}
 
 pub struct ChildRelay {
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
-    inventory: Arc<Mutex<Option<Envelope>>>,
+    inventory: Arc<Mutex<Generation>>,
     stop: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
+}
+#[derive(Default)]
+struct Generation {
+    current: u64,
+    inventory: Option<Envelope>,
+}
+struct AbortOnDrop(JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+impl Drop for ChildRelay {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
 }
 impl ChildRelay {
     pub fn start(spec: ChildSpec, to_core: mpsc::Sender<Envelope>) -> Result<Self, ChildError> {
@@ -70,7 +89,7 @@ impl ChildRelay {
             return Err(ChildError::InvalidId(spec.child_id));
         }
         let stdin = Arc::new(AsyncMutex::new(None));
-        let inventory = Arc::new(Mutex::new(None));
+        let inventory = Arc::new(Mutex::new(Generation::default()));
         let (stop, stop_rx) = watch::channel(false);
         let task = tokio::spawn(supervise(
             spec,
@@ -86,27 +105,40 @@ impl ChildRelay {
             stdin,
             inventory,
             stop,
-            task,
+            task: Some(task),
         })
     }
     pub async fn send(&self, env: &Envelope) -> Result<(), ChildError> {
         let line = encode_line(env).map_err(ChildError::Encoding)?;
-        let mut guard = self.stdin.lock().await;
-        let input = guard.as_mut().ok_or(ChildError::NotRunning)?;
-        input
-            .write_all(line.as_bytes())
-            .await
-            .map_err(ChildError::Io)
+        let mut stop = self.stop.subscribe();
+        if *stop.borrow() {
+            return Err(ChildError::NotRunning);
+        }
+        tokio::select! {
+            _ = stop.changed() => Err(ChildError::NotRunning),
+            result = timeout(Duration::from_secs(5), async {
+                let mut guard = self.stdin.lock().await;
+                let input = guard.as_mut().ok_or(ChildError::NotRunning)?;
+                input.write_all(line.as_bytes()).await.map_err(ChildError::Io)
+            }) => result.unwrap_or(Err(ChildError::Timeout)),
+        }
     }
     pub fn is_running(&self) -> bool {
         self.stdin.try_lock().map(|g| g.is_some()).unwrap_or(true)
     }
     pub fn last_inventory(&self) -> Option<Envelope> {
-        self.inventory.lock().expect("inventory lock").clone()
+        self.inventory
+            .lock()
+            .expect("inventory lock")
+            .inventory
+            .clone()
     }
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         let _ = self.stop.send(true);
-        let _ = self.task.await;
+        if let Some(task) = self.task.as_mut() {
+            let _ = task.await;
+        }
+        self.task.take();
     }
 }
 
@@ -115,7 +147,7 @@ async fn supervise(
     spec: ChildSpec,
     to_core: mpsc::Sender<Envelope>,
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
-    inventory: Arc<Mutex<Option<Envelope>>>,
+    inventory: Arc<Mutex<Generation>>,
     mut stop: watch::Receiver<bool>,
     initial: Duration,
     maximum: Duration,
@@ -144,43 +176,53 @@ async fn supervise(
                 let id = spec.child_id.clone();
                 let tx = to_core.clone();
                 let cache = inventory.clone();
-                let reader = tokio::spawn(async move {
+                let generation = inventory.lock().expect("inventory lock").current;
+                let mut reader = AbortOnDrop(tokio::spawn(async move {
                     let mut lines = BufReader::new(stdout).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         match decode_line(&line) {
                             Ok(mut env) => {
                                 env.node.clone_from(&id);
-                                if matches!(env.message, Message::InventoryReport(_)) {
-                                    *cache.lock().expect("inventory lock") = Some(env.clone());
-                                }
-                                if tx.send(env).await.is_err() {
+                                let permit = match tx.reserve().await {
+                                    Ok(permit) => permit,
+                                    Err(_) => break,
+                                };
+                                let mut state = cache.lock().expect("inventory lock");
+                                if state.current != generation {
                                     break;
                                 }
+                                if matches!(env.message, Message::InventoryReport(_)) {
+                                    state.inventory = Some(env.clone());
+                                }
+                                permit.send(env);
                             }
                             Err(e) => eprintln!("child {id}: malformed envelope: {e}"),
                         }
                     }
-                });
+                }));
                 let id = spec.child_id.clone();
-                let logger = tokio::spawn(async move {
+                let logger = AbortOnDrop(tokio::spawn(async move {
                     let mut lines = BufReader::new(stderr).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         eprintln!("child {id}: {line}");
                     }
-                });
+                }));
                 tokio::select! {
                     _ = child.wait() => {},
                     _ = stop.changed() => {
-                        stdin.lock().await.take();
+                        if let Ok(mut input) = stdin.try_lock() { input.take(); }
                         if timeout(Duration::from_secs(3), child.wait()).await.is_err() { let _ = child.kill().await; }
-                        reader.abort(); logger.abort();
                         break;
                     }
                 }
-                stdin.lock().await.take();
-                // Allow buffered stdout to drain without delaying supervision indefinitely.
-                let _ = timeout(Duration::from_millis(100), reader).await;
-                logger.abort();
+                // Drain briefly, then invalidate and abort this generation.
+                let _ = timeout(Duration::from_millis(100), &mut reader.0).await;
+                inventory.lock().expect("inventory lock").current += 1;
+                reader.0.abort();
+                drop(logger);
+                if let Ok(mut input) = stdin.try_lock() {
+                    input.take();
+                }
                 if started.elapsed() >= healthy {
                     delay = initial;
                 }
