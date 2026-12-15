@@ -2,6 +2,10 @@ pub mod init;
 pub mod operator;
 pub mod serve;
 
+pub(crate) fn is_chunked(write: &nova_proto::FsWrite) -> bool {
+    !write.last || write.transfer.is_some()
+}
+
 /// Default state directory shared by core and its local operator client.
 pub fn default_state_dir() -> Option<std::path::PathBuf> {
     let xdg = std::env::var_os("XDG_STATE_HOME")

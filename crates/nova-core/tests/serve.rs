@@ -175,7 +175,7 @@ async fn operator_fs_list_and_read() {
         wait_status(&store, NodeStatus::Online).await;
         for _ in 0..2 { client.next().await.unwrap(); }
         for (request, expected_message, payload, expected) in [
-            (serde_json::json!({"id":1,"op":"fs","action":"list","node":"node","path":"/tmp"}), "fs.list", serde_json::json!({"entries":[{"name":"x","kind":"file","size":3,"mtime_ms":42,"unix_mode":420}],"data":null,"seq":0,"last":true}), serde_json::json!({"id":1,"ok":true,"entries":[{"name":"x","kind":"file","size":3,"mtime":42}]})),
+            (serde_json::json!({"id":1,"op":"fs","action":"list","node":"node","path":"/tmp"}), "fs.list", serde_json::json!({"entries":[{"name":"x","kind":"file","size":3,"mtime_ms":42,"unix_mode":420}],"data":null,"seq":0,"last":true}), serde_json::json!({"id":1,"ok":true,"entries":[{"name":"first","kind":"file","size":1,"mtime":41},{"name":"x","kind":"file","size":3,"mtime":42}]})),
             (serde_json::json!({"id":2,"op":"fs","action":"read","node":"node","path":"/file","offset":7,"length":3}), "fs.read", serde_json::json!({"entries":null,"data":"AP8K","seq":0,"last":true}), serde_json::json!({"id":2,"ok":true,"data_base64":"AP8K"})),
         ] {
             let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
@@ -187,9 +187,38 @@ async fn operator_fs_list_and_read() {
                 client.send(&frame("fs-part", "fs.result", &envelope.id, serde_json::json!({"entries":null,"data":"AA==","seq":0,"last":false}))).await.unwrap();
                 client.send(&frame("fs-answer", "fs.result", &envelope.id, serde_json::json!({"entries":null,"data":"/wo=","seq":1,"last":true}))).await.unwrap();
             } else {
+                client.send(&frame("fs-first", "fs.result", &envelope.id, serde_json::json!({"entries":[{"name":"first","kind":"file","size":1,"mtime_ms":41,"unix_mode":420}],"data":null,"seq":0,"last":false}))).await.unwrap();
                 client.send(&frame("fs-answer", "fs.result", &envelope.id, payload)).await.unwrap();
             }
             let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), expected);
+        }
+        drop(client); server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn operator_half_close_keeps_fs_and_exec_responses() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap(); wait_status(&store, NodeStatus::Online).await;
+        for _ in 0..2 { client.next().await.unwrap(); }
+        for (request, kind, payload, expected) in [
+            (serde_json::json!({"id":1,"op":"fs","action":"list","node":"node","path":"/tmp"}), "fs.result", serde_json::json!({"entries":[],"data":null,"seq":0,"last":true}), serde_json::json!({"id":1,"ok":true,"entries":[]})),
+            (serde_json::json!({"id":2,"op":"exec","node":"node","argv":["true"]}), "exec.result", serde_json::json!({"exit_code":0,"duration_ms":1,"truncated":false,"timed_out":false,"cancelled":false}), serde_json::json!({"id":2,"ok":true,"event":"exit","code":0,"timed_out":false,"cancelled":false})),
+        ] {
+            let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+            socket.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+            let Event::Message(envelope) = client.next().await.unwrap() else { panic!("expected request") };
+            client.send(&frame("half-answer", kind, &envelope.id, payload)).await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            if kind == "exec.result" { reader.read_line(&mut line).await.unwrap(); assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["event"], "accepted"); line.clear(); }
+            reader.read_line(&mut line).await.unwrap();
             assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), expected);
         }
         drop(client); server.shutdown().await;
@@ -241,11 +270,13 @@ async fn operator_fs_write_refuses_minor_zero() {
         let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
         gate.send(true).unwrap(); wait_status(&store, NodeStatus::Online).await;
         for _ in 0..2 { client.next().await.unwrap(); }
-        let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
-        let request = serde_json::json!({"id":1,"op":"fs","action":"write","node":"node","path":"/file","transfer":"minor-zero","seq":0,"data_base64":"eA==","last":false,"write_mode":"create"});
-        socket.write_all(format!("{request}\n").as_bytes()).await.unwrap();
-        let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), serde_json::json!({"id":1,"ok":false,"error":{"code":"unsupported","message":"chunked writes require protocol minor 1"}}));
+        for (id, transfer) in [(1, "minor-zero-1"), (2, "minor-zero-2")] {
+            let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+            let request = serde_json::json!({"id":id,"op":"fs","action":"write","node":"node","path":"/file","transfer":transfer,"seq":0,"data_base64":"eA==","last":false,"write_mode":"create"});
+            socket.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), serde_json::json!({"id":id,"ok":false,"error":{"code":"unsupported","message":"chunked writes require protocol minor 1"}}));
+        }
         drop(client); server.shutdown().await;
     }).await.unwrap();
 }

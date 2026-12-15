@@ -516,18 +516,18 @@ async fn connection(
                 }
             }, if !pending.is_empty() => {
                 let envelope = pending.pop_front().expect("pending envelope");
-                if accepted_minor == 0 && matches!(&envelope.message, Message::FsWrite(write) if !write.last || write.transfer.is_some()) {
-                    let error = Envelope::new("unsupported-write", id.clone(), Some(envelope.id.clone()), Message::Error(nova_proto::ErrorPayload {
+                if accepted_minor == 0 && matches!(&envelope.message, Message::FsWrite(write) if super::is_chunked(write)) {
+                    let error = Envelope::new(format!("unsupported-write-{}", envelope.id), id.clone(), Some(envelope.id.clone()), Message::Error(nova_proto::ErrorPayload {
                         code: nova_proto::ErrorCode::Unsupported,
                         message: "chunked writes require protocol minor 1".into(),
                         r#ref: Some(envelope.id.clone()),
                     }));
-                    if let Ok(mut guard) = shared.lock() {
-                        match process_inbound(&guard.0, &id, &error) {
-                            Ok(true) => if let Some(subscriber) = guard.2.remove(&envelope.id) { let _ = subscriber.try_send(error); },
-                            Ok(false) => {},
-                            Err(e) => { eprintln!("node {id}: unsupported write: {e}"); guard.2.remove(&envelope.id); },
-                        }
+                    let mut guard = shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Err(e) = process_inbound(&guard.0, &id, &error) {
+                        eprintln!("node {id}: unsupported write: {e}");
+                    }
+                    if let Some(subscriber) = guard.2.remove(&envelope.id) {
+                        let _ = subscriber.try_send(error);
                     }
                     continue;
                 }

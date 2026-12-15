@@ -80,6 +80,9 @@ mod server {
     };
     use std::sync::{Arc, Mutex};
 
+    const MAX_REQUEST_BYTES: usize = 65_536;
+    const REQUEST_READ_LIMIT: u64 = MAX_REQUEST_BYTES as u64 + 2;
+
     #[derive(Deserialize)]
     struct OperatorExec {
         id: Value,
@@ -166,24 +169,22 @@ mod server {
         let mut reader = BufReader::new(reader);
         loop {
             let mut line = Vec::new();
-            let mut limited = (&mut reader).take(65538);
+            let mut limited = (&mut reader).take(REQUEST_READ_LIMIT);
             let read = tokio::select! { _ = shutdown.changed() => break, result = limited.read_until(b'\n', &mut line) => match result { Ok(n) => n, Err(_) => break } };
             if read == 0 {
                 break;
             }
-            let too_large = line.len() - usize::from(line.last() == Some(&b'\n')) > 65536;
+            let too_large =
+                line.len() - usize::from(line.last() == Some(&b'\n')) > MAX_REQUEST_BYTES;
             if !too_large {
                 if let Ok(value) = serde_json::from_slice::<Value>(&line) {
                     if value.get("op").and_then(Value::as_str) == Some("fs") {
-                        fs_list(value, &shared, &mut reader, &mut writer, &mut shutdown).await;
+                        fs_request(value, &shared, &mut writer, &mut shutdown).await;
                         break;
                     }
                     if value.get("op").and_then(Value::as_str) == Some("exec") {
                         match serde_json::from_value::<OperatorExec>(value) {
-                            Ok(request) => {
-                                exec(request, &shared, &mut reader, &mut writer, &mut shutdown)
-                                    .await
-                            }
+                            Ok(request) => exec(request, &shared, &mut writer, &mut shutdown).await,
                             Err(error) => {
                                 let _ = write_json(&mut writer, &serde_json::json!({"id":null,"ok":false,"error":{"code":"invalid","message":error.to_string()}})).await;
                             }
@@ -220,10 +221,9 @@ mod server {
         writer.write_all(&bytes).await
     }
 
-    async fn fs_list(
+    async fn fs_request(
         request: Value,
         shared: &Shared,
-        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
         writer: &mut tokio::net::unix::OwnedWriteHalf,
         shutdown: &mut watch::Receiver<bool>,
     ) {
@@ -281,18 +281,23 @@ mod server {
             }
         };
         let kind = message.type_name().to_owned();
-        let mut random = [0u8; 16];
-        if getrandom::fill(&mut random).is_err() {
-            let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"task id generation failed"}})).await;
-            return;
-        }
-        let task_id: String = if matches!(&message, Message::FsWrite(write) if write.seq == 0) {
-            request["transfer"].as_str().unwrap().to_owned()
+        // The node identifies a transfer by the first (seq 0) envelope's id.
+        let first_transfer = match &message {
+            Message::FsWrite(write) if write.seq == 0 => request["transfer"].as_str(),
+            _ => None,
+        };
+        let task_id = if let Some(transfer) = first_transfer {
+            transfer.to_owned()
         } else {
+            let mut random = [0u8; 16];
+            if getrandom::fill(&mut random).is_err() {
+                let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"task id generation failed"}})).await;
+                return;
+            }
             random.iter().map(|b| format!("{b:02x}")).collect()
         };
         let mut envelope = Envelope::new(task_id.clone(), node.to_owned(), None, message);
-        if matches!(&envelope.message, Message::FsWrite(write) if !write.last || write.transfer.is_some())
+        if matches!(&envelope.message, Message::FsWrite(write) if crate::daemon::is_chunked(write))
         {
             envelope.crit = Some(vec!["last".into(), "transfer".into()]);
         }
@@ -324,13 +329,12 @@ mod server {
         let Some(subscriber) = &mut subscriber else {
             return;
         };
-        let mut byte = [0u8; 1];
+        let mut entries = Vec::new();
         let mut read_data = Vec::new();
         let mut read_seq = 0u64;
         let response = loop {
             let message = tokio::select! {
                 _ = shutdown.changed() => return,
-                _ = reader.read(&mut byte) => return,
                 message = subscriber.recv() => message,
             };
             match message.map(|e| e.message) {
@@ -355,9 +359,11 @@ mod server {
                 Some(Message::FsResult(result)) if result.last && request["action"] == "write" => {
                     break serde_json::json!({"id":id,"ok":true,"seq":result.seq,"last":result.last});
                 }
-                Some(Message::FsResult(result)) if result.last => {
-                    let entries: Vec<Value> = result.entries.unwrap_or_default().into_iter().map(|e| serde_json::json!({"name":e.name,"kind":e.kind,"size":e.size,"mtime":e.mtime_ms})).collect();
-                    break serde_json::json!({"id":id,"ok":true,"entries":entries});
+                Some(Message::FsResult(result)) if request["action"] == "list" => {
+                    entries.extend(result.entries.unwrap_or_default().into_iter().map(|e| serde_json::json!({"name":e.name,"kind":e.kind,"size":e.size,"mtime":e.mtime_ms})));
+                    if result.last {
+                        break serde_json::json!({"id":id,"ok":true,"entries":entries});
+                    }
                 }
                 Some(Message::Error(error)) => {
                     break serde_json::json!({"id":id,"ok":false,"error":{"code":error.code,"message":error.message}})
@@ -374,7 +380,6 @@ mod server {
     async fn exec(
         request: OperatorExec,
         shared: &Shared,
-        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
         writer: &mut tokio::net::unix::OwnedWriteHalf,
         shutdown: &mut watch::Receiver<bool>,
     ) {
@@ -440,11 +445,9 @@ mod server {
         let Some(subscriber) = &mut subscriber else {
             return;
         };
-        let mut byte = [0u8; 1];
         loop {
             let message = tokio::select! {
                 _ = shutdown.changed() => return,
-                _ = reader.read(&mut byte) => return,
                 message = subscriber.recv() => message,
             };
             let (response, terminal) = match message.map(|e| e.message) {
