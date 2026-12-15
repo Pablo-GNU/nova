@@ -83,7 +83,19 @@ pub(super) async fn dispatch(
         let mut guard = shared
             .lock()
             .map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
-        let outcome = Runtime::new(&guard.0).dispatch(request, now())?;
+        // Keep the node lookup in the same transaction as dispatch: a lookup
+        // failure must roll back a newly Running task before a guard exists.
+        let (outcome, session_node) = guard.0.transaction(|store| {
+            let outcome = Runtime::new(store).dispatch(request, now())?;
+            let session_node = match &outcome {
+                Dispatch::Deliver(task) => {
+                    let node = store.get_node(&task.node_id)?;
+                    node.parent_id.unwrap_or(node.id)
+                }
+                _ => String::new(),
+            };
+            Ok((outcome, session_node))
+        })?;
         let subscriber = match &outcome {
             Dispatch::Deliver(task) | Dispatch::Queued(task) => {
                 let (sender, receiver) = mpsc::channel(64);
@@ -91,13 +103,6 @@ pub(super) async fn dispatch(
                 Some(receiver)
             }
             Dispatch::Rejected { .. } => None,
-        };
-        let session_node = match &outcome {
-            Dispatch::Deliver(task) => {
-                let node = guard.0.get_node(&task.node_id)?;
-                node.parent_id.unwrap_or(node.id)
-            }
-            _ => String::new(),
         };
         let sender = guard.1.get(&session_node).map(|s| s.sender.clone());
         let cancellation = if let Dispatch::Deliver(task) = &outcome {
@@ -131,11 +136,10 @@ pub(super) async fn dispatch(
             if let Some(current) = sender.take() {
                 match tokio::time::timeout_at(deadline, current.send(envelope)).await {
                     Ok(Ok(())) => {
-                        let mut guard = shared.lock().map_err(|_| {
-                            storage::Error::InvalidState("serve lock poisoned".into())
-                        })?;
-                        guard.3.remove(&id);
+                        // The session owns the envelope now, even if the lock is poisoned.
                         cancellation.armed = false;
+                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.3.remove(&id);
                         if !guard.1.contains_key(&session_node) {
                             close_subscriber(&mut guard.2, &id, "node went offline");
                         }
@@ -339,12 +343,9 @@ pub async fn start_with_hello_policy(
             }
         }
     });
-    let acceptor = Arc::new(Acceptor::new(
-        tls,
-        ca,
-        nova_link::Config::new("core"),
-        revocation,
-    ));
+    let link_config = nova_link::Config::new("core");
+    let heartbeat_send_timeout = link_config.timeouts.write;
+    let acceptor = Arc::new(Acceptor::new(tls, ca, link_config, revocation));
     let (stop, mut shutdown) = watch::channel(false);
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
@@ -419,7 +420,7 @@ pub async fn start_with_hello_policy(
                     }));
                 },
                 result = listener.accept() => match result {
-                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), policy.clone())); },
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout))); },
                     Err(e) => {
                         eprintln!("accept: {e}");
                         tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
@@ -504,7 +505,7 @@ async fn connection(
     mut shutdown: watch::Receiver<bool>,
     mut gate: Option<watch::Receiver<bool>>,
     handoff: Option<Arc<tokio::sync::Notify>>,
-    policy: HelloPolicy,
+    (policy, heartbeat_send_timeout): (HelloPolicy, Duration),
 ) {
     let setup = async {
         let mut session = acceptor.accept(tcp).await?;
@@ -621,9 +622,12 @@ async fn connection(
         );
         (own, receiver)
     };
-    let mut heartbeat = session
-        .heartbeat_interval()
-        .map(|interval| tokio::time::interval_at(tokio::time::Instant::now() + interval, interval));
+    let mut heartbeat = session.heartbeat_interval().map(|interval| {
+        let mut heartbeat =
+            tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat
+    });
     let mut pending = VecDeque::new();
     let mut failed = None;
     let reason = loop {
@@ -638,7 +642,15 @@ async fn connection(
                 }
             } => {
                 let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-                if session.send_heartbeat(ts).await.is_err() { break "heartbeat send failed"; }
+                // Unlike a task envelope, a heartbeat is safe to cancel on teardown.
+                tokio::select! {
+                    _ = shutdown.changed() => break "shutdown",
+                    _ = revoked.notified() => break "revoked",
+                    _ = replaced.notified() => break "replaced",
+                    result = tokio::time::timeout(heartbeat_send_timeout, session.send_heartbeat(ts)) => {
+                        if !matches!(result, Ok(Ok(()))) { break "heartbeat send failed"; }
+                    }
+                }
             },
             Some(child) = child_events.recv() => {
                 if let Ok(mut guard) = shared.lock() {

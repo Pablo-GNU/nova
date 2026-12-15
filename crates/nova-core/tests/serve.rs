@@ -178,6 +178,29 @@ async fn idle_client_receives_core_heartbeats_and_stays_online() {
     }).await.unwrap();
 }
 
+#[tokio::test]
+async fn heartbeat_disabled_policy_sends_none() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let policy = nova_link::HelloPolicy {
+            heartbeat_interval_secs: None,
+            ..Default::default()
+        };
+        let (_tmp, store, server, dial, _gate, _) = gated_fixture_with_policy(policy).await;
+        let (mut client, ack) = dial.connect(&hello(), Some(1)).await.unwrap();
+        assert_eq!(ack.heartbeat_interval_secs, nova_link::MAX_HEARTBEAT_SECS);
+        wait_status(&store, NodeStatus::Online).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1500), client.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Online);
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
 fn dispatch_request(id: &str, ttl: Option<i64>) -> (DispatchRequest, nova_proto::Envelope) {
     let json = serde_json::json!({"v":1,"id":id,"node":"node","type":"exec.request","ref":null,"payload":{"command":{"kind":"shell","line":"true"},"env":{},"stdin":false}}).to_string();
     (
