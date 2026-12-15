@@ -13,6 +13,11 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// List files on a node
+    Fs {
+        #[command(subcommand)]
+        command: FsCommand,
+    },
     /// Show the inventory reported on the node's last connection
     Inventory {
         node: String,
@@ -36,6 +41,11 @@ enum Command {
         #[command(subcommand)]
         command: NodeCommand,
     },
+}
+#[derive(Subcommand)]
+enum FsCommand {
+    /// List a directory
+    Ls { node: String, path: String },
 }
 #[derive(Subcommand)]
 enum NodeCommand {
@@ -80,6 +90,12 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         .or_else(nova_core::daemon::default_state_dir)
         .ok_or("cannot determine state directory; pass --state-dir")?;
     let command = cli.command;
+    if let Command::Fs {
+        command: FsCommand::Ls { node, path },
+    } = &command
+    {
+        return fs_list(&dir, node, path);
+    }
     if let Command::Exec {
         node,
         cwd,
@@ -105,7 +121,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             request.op = "inventory".into();
             request.node = Some(node.clone());
         }
-        Command::Exec { .. } => unreachable!(),
+        Command::Exec { .. } | Command::Fs { .. } => unreachable!(),
         Command::Node {
             command: NodeCommand::List { pending },
         } => {
@@ -210,7 +226,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 println!("Hostname: {}\nOS: {} {}\nArch: {}\nUser: {}\nCPU cores: {}\nMemory: {} bytes\nDisk: {} bytes\nIPs: {}\nTools: {}", safe(&report.hostname), safe(&report.os), safe(&report.os_version), safe(&report.arch), safe(&report.user), report.cpu_cores, report.ram_total_bytes, report.disk_total_bytes, report.ips.iter().map(|ip| safe(ip)).collect::<Vec<_>>().join(", "), report.tools.iter().map(|tool| match &tool.version { Some(version) => format!("{} {}", safe(&tool.name), safe(version)), None => safe(&tool.name) }).collect::<Vec<_>>().join(", "));
             }
         }
-        Command::Exec { .. } => unreachable!(),
+        Command::Exec { .. } | Command::Fs { .. } => unreachable!(),
         Command::Node {
             command: NodeCommand::Add { .. },
         } => print_pending(vec![response.pending_node.ok_or("missing pending node")?]),
@@ -245,6 +261,60 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 }
             }
         }
+    }
+    Ok(0)
+}
+#[cfg(unix)]
+fn fs_list(
+    dir: &std::path::Path,
+    node: &str,
+    path: &str,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixStream,
+        time::Duration,
+    };
+    let mut stream = UnixStream::connect(dir.join("operator.sock"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    writeln!(
+        stream,
+        "{}",
+        serde_json::json!({"id":1,"op":"fs","action":"list","node":node,"path":path})
+    )?;
+    let mut line = String::new();
+    if BufReader::new(stream).read_line(&mut line)? == 0 {
+        return Err("core closed the connection".into());
+    }
+    let response: serde_json::Value = serde_json::from_str(&line)?;
+    if response["id"] != 1 {
+        return Err("operator response id mismatch".into());
+    }
+    if response["ok"] == false {
+        return Err(format!(
+            "{}: {}",
+            response["error"]["code"].as_str().unwrap_or("internal"),
+            response["error"]["message"]
+                .as_str()
+                .unwrap_or("operator request failed")
+        )
+        .into());
+    }
+    let entries = response["entries"].as_array().ok_or("missing entries")?;
+    println!("KIND\tNAME\tSIZE\tMTIME");
+    for entry in entries {
+        println!(
+            "{}\t{}\t{}\t{}",
+            safe(entry["kind"].as_str().unwrap_or("unknown")),
+            safe(entry["name"].as_str().unwrap_or("")),
+            entry["size"]
+                .as_u64()
+                .map_or_else(|| "-".into(), |v| v.to_string()),
+            entry["mtime"]
+                .as_u64()
+                .map_or_else(|| "-".into(), |v| v.to_string())
+        );
     }
     Ok(0)
 }

@@ -12,7 +12,7 @@ fn run(events: &[&str], args: &[&str]) -> (std::process::Output, Option<serde_js
     listener.set_nonblocking(true).unwrap();
     let events: Vec<String> = events.iter().map(|s| s.to_string()).collect();
     let server = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(2);
         let mut socket = loop {
             match listener.accept() {
                 Ok((socket, _)) => break socket,
@@ -42,6 +42,34 @@ fn run(events: &[&str], args: &[&str]) -> (std::process::Output, Option<serde_js
         .output()
         .unwrap();
     (output, server.join().unwrap())
+}
+
+#[test]
+fn fs_list_and_error() {
+    let (out, request) = run(
+        &[
+            r#"{"id":1,"ok":true,"entries":[{"name":"bad\u001b","kind":"unknown","size":3,"mtime":42}]}"#,
+        ],
+        &["fs", "ls", "desk", "/tmp"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        out.stdout,
+        "KIND\tNAME\tSIZE\tMTIME\nunknown\tbad�\t3\t42\n".as_bytes()
+    );
+    assert!(out.stderr.is_empty());
+    let request = request.unwrap();
+    assert_eq!(request["op"], "fs");
+    assert_eq!(request["action"], "list");
+    assert_eq!(request["node"], "desk");
+    assert_eq!(request["path"], "/tmp");
+    let (out, _) = run(
+        &[r#"{"id":1,"ok":false,"error":{"code":"denied","message":"no access"}}"#],
+        &["fs", "ls", "desk", "/tmp"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"denied: no access\n");
 }
 
 #[test]

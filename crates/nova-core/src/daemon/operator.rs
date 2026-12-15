@@ -75,7 +75,7 @@ mod server {
         storage::{self, NodeStatus, Role, Store},
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use nova_proto::{Envelope, ExecCommand, ExecRequest, Message, StreamKind};
+    use nova_proto::{Envelope, ExecCommand, ExecRequest, FsList, Message, StreamKind};
     use std::sync::{Arc, Mutex};
 
     #[derive(Deserialize)]
@@ -172,6 +172,10 @@ mod server {
             let too_large = line.len() - usize::from(line.last() == Some(&b'\n')) > 65536;
             if !too_large {
                 if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+                    if value.get("op").and_then(Value::as_str) == Some("fs") {
+                        fs_list(value, &shared, &mut reader, &mut writer, &mut shutdown).await;
+                        break;
+                    }
                     if value.get("op").and_then(Value::as_str) == Some("exec") {
                         match serde_json::from_value::<OperatorExec>(value) {
                             Ok(request) => {
@@ -212,6 +216,86 @@ mod server {
         let mut bytes = serde_json::to_vec(value)?;
         bytes.push(b'\n');
         writer.write_all(&bytes).await
+    }
+
+    async fn fs_list(
+        request: Value,
+        shared: &Shared,
+        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        writer: &mut tokio::net::unix::OwnedWriteHalf,
+        shutdown: &mut watch::Receiver<bool>,
+    ) {
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let (Some(node), Some(path)) = (request["node"].as_str(), request["path"].as_str()) else {
+            let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":"missing node or path"}})).await;
+            return;
+        };
+        if request["action"] != "list" {
+            let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"unsupported","message":"unsupported fs action"}})).await;
+            return;
+        }
+        let mut random = [0u8; 16];
+        if getrandom::fill(&mut random).is_err() {
+            let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"task id generation failed"}})).await;
+            return;
+        }
+        let task_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let envelope = Envelope::new(
+            task_id.clone(),
+            node.to_owned(),
+            None,
+            Message::FsList(FsList { path: path.into() }),
+        );
+        let result = dispatch(
+            shared,
+            DispatchRequest {
+                task_id,
+                node_id: node.into(),
+                kind: "fs.list".into(),
+                request_json: serde_json::to_string(&envelope).expect("serialize envelope"),
+                queue_ttl_secs: None,
+            },
+            envelope,
+        )
+        .await;
+        let mut subscriber = match result {
+            Ok(result) => match result.outcome {
+                Dispatch::Rejected { code, message } => {
+                    let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}})).await;
+                    return;
+                }
+                _ => result.subscriber,
+            },
+            Err(error) => {
+                let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":error.to_string()}})).await;
+                return;
+            }
+        };
+        let Some(subscriber) = &mut subscriber else {
+            return;
+        };
+        let mut byte = [0u8; 1];
+        let response = loop {
+            let message = tokio::select! {
+                _ = shutdown.changed() => return,
+                _ = reader.read(&mut byte) => return,
+                message = subscriber.recv() => message,
+            };
+            match message.map(|e| e.message) {
+                Some(Message::FsResult(result)) if result.last => {
+                    let entries: Vec<Value> = result.entries.unwrap_or_default().into_iter().map(|e| serde_json::json!({"name":e.name,"kind":e.kind,"size":e.size,"mtime":e.mtime_ms})).collect();
+                    break serde_json::json!({"id":id,"ok":true,"entries":entries});
+                }
+                Some(Message::Error(error)) => {
+                    break serde_json::json!({"id":id,"ok":false,"error":{"code":error.code,"message":error.message}})
+                }
+                None => {
+                    break serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"subscriber closed without result"}})
+                }
+                _ => continue,
+            }
+        };
+        let _ = write_json(writer, &response).await;
     }
 
     async fn exec(
