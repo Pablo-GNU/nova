@@ -590,6 +590,38 @@ async fn dispatch_subscribes_online_and_queued_results() {
 }
 
 #[tokio::test]
+async fn child_inventory_is_pending_and_other_messages_refused() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        let send = |id: &str, node: &str, kind: &str, reference: Option<&str>, payload: serde_json::Value| {
+            nova_proto::decode_frame(&serde_json::json!({"v":1,"id":id,"node":node,"type":kind,"ref":reference,"payload":payload}).to_string()).unwrap()
+        };
+        let mut inventory = serde_json::json!({"hostname":"wsl-host", "os":"linux", "os_version":"1", "arch":"x", "user":"first", "cpu_cores":1, "ram_total_bytes":2, "disk_total_bytes":3, "ips":[], "tools":[]});
+        client.send(&send("one", "node/wsl", "inventory.report", None, inventory.clone())).await.unwrap();
+        while store.get_pending("node/wsl").is_err() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        let first = store.get_pending("node/wsl").unwrap();
+        assert_eq!(first.parent_id.as_deref(), Some("node"));
+        assert_eq!(first.fingerprint, "child:node/wsl");
+        assert_eq!((&*first.name, &*first.os, &*first.user), ("wsl-host", "linux", "first"));
+        inventory["user"] = "second".into();
+        client.send(&send("two", "node/wsl", "inventory.report", None, inventory.clone())).await.unwrap();
+        while store.get_pending("node/wsl").unwrap().user != "second" { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert_eq!(store.get_pending("node/wsl").unwrap().first_seen, first.first_seen);
+        client.send(&send("nested", "node/wsl/nested", "inventory.report", None, inventory)).await.unwrap();
+        client.send(&send("result", "node/wsl", "exec.result", Some("task-1"), serde_json::json!({"exit_code":0,"duration_ms":1,"truncated":false}))).await.unwrap();
+        while store.list_audit().unwrap().iter().filter(|a| a.action == "child.refused").count() < 2 { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert!(store.get_pending("node/wsl/nested").is_err());
+        assert_eq!(store.get_task("task-1").unwrap().state, Running);
+        assert!(store.get_node("node").unwrap().inventory_json.is_none());
+        assert_eq!(store.list_audit().unwrap().iter().filter(|a| a.action == "child.announce").count(), 1);
+        drop(client);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn inbound_inventory_and_task_results() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, dial, gate, _) = gated_fixture().await;

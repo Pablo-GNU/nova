@@ -764,6 +764,49 @@ fn close_subscriber(
 fn process_inbound(store: &Store, node: &str, envelope: &Envelope) -> storage::Result<bool> {
     let at = now();
     if envelope.node != node {
+        if let Message::InventoryReport(report) = &envelope.message {
+            let announced = store.transaction(|store| {
+                match store.get_node(&envelope.node) {
+                    Ok(_) => return Ok(false),
+                    Err(storage::Error::NotFound { .. }) => {}
+                    Err(error) => return Err(error),
+                }
+                let created = match store.get_pending(&envelope.node) {
+                    Ok(_) => false,
+                    Err(storage::Error::NotFound { .. }) => true,
+                    Err(error) => return Err(error),
+                };
+                match store.upsert_pending_child(
+                    &envelope.node,
+                    node,
+                    &report.hostname,
+                    &report.os,
+                    &report.user,
+                    at,
+                    at + crate::pairing::PENDING_TTL_SECS,
+                ) {
+                    Ok(()) => {}
+                    Err(storage::Error::InvalidState(_) | storage::Error::Constraint(_)) => {
+                        return Ok(false)
+                    }
+                    Err(error) => return Err(error),
+                }
+                if created {
+                    store.append_audit(&storage::NewAuditEntry {
+                        ts: at,
+                        actor: node.into(),
+                        action: "child.announce".into(),
+                        target_node: Some(envelope.node.clone()),
+                        params_json: "{}".into(),
+                        outcome: "pending".into(),
+                    })?;
+                }
+                Ok(true)
+            })?;
+            if announced {
+                return Ok(false);
+            }
+        }
         store.append_audit(&storage::NewAuditEntry {
             ts: at,
             actor: node.into(),
