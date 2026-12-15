@@ -58,6 +58,17 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Ask the brain a question (use - to read stdin)
+    Ask {
+        #[arg(required = true)]
+        message: Vec<String>,
+        /// Maximum time in seconds
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Print raw NDJSON events
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a command on a node and stream its output
     Exec {
         node: String,
@@ -171,6 +182,11 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     overwrite,
                 },
         } => return fs_put(&dir, &node, &local_file, &remote_path, overwrite),
+        Command::Ask {
+            message,
+            timeout,
+            json,
+        } => return ask(&dir, message, timeout, json),
         Command::Exec {
             node,
             cwd,
@@ -462,6 +478,107 @@ fn fs_put(
     }
     stdoutln!("wrote {total} bytes to {node}:{path}");
     Ok(0)
+}
+#[cfg(unix)]
+fn ask(
+    dir: &std::path::Path,
+    words: Vec<String>,
+    timeout: Option<u64>,
+    json: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    use std::io::{BufRead, Read, Write};
+    const MAX: usize = 48 * 1024;
+    let message = if words == ["-"] {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take((MAX + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX {
+            return Err("message too large (max 49152 bytes)".into());
+        }
+        String::from_utf8(bytes)?
+    } else {
+        words.join(" ")
+    };
+    if message.len() > MAX {
+        return Err("message too large (max 49152 bytes)".into());
+    }
+    let mut request = serde_json::json!({"id":1,"op":"brain.ask","message":message});
+    if let Some(timeout) = timeout {
+        request["timeout_secs"] = timeout.into();
+    }
+    let mut operator = Operator::connect(dir, &request)?;
+    let mut had_delta = false;
+    let mut ends_newline = false;
+    loop {
+        let mut line = String::new();
+        if operator.reader.read_line(&mut line)? == 0 {
+            return Err("core closed the connection".into());
+        }
+        let event: serde_json::Value = serde_json::from_str(&line)?;
+        if event["id"] != 1 {
+            return Err("operator response id mismatch".into());
+        }
+        operator.reader.get_ref().set_read_timeout(None)?;
+        if json {
+            let mut out = std::io::stdout().lock();
+            out.write_all(line.as_bytes()).map_err(StdoutError)?;
+            out.flush().map_err(StdoutError)?;
+        }
+        if event["ok"] == false {
+            let error = &event["error"];
+            let code = error["code"].as_str().unwrap_or("internal");
+            eprintln!(
+                "{}: {}",
+                safe(code),
+                safe(
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("operator request failed")
+                )
+            );
+            return Ok(if code == "timeout" { 124 } else { 1 });
+        }
+        match event["event"].as_str() {
+            Some("tool") => {
+                if !json {
+                    eprintln!(
+                        "· {}",
+                        safe(event["name"].as_str().ok_or("missing tool name")?)
+                    );
+                }
+            }
+            Some("text") => {
+                let delta = event["delta"].as_str().ok_or("missing text delta")?;
+                had_delta = true;
+                if !delta.is_empty() {
+                    ends_newline = delta.ends_with('\n');
+                }
+                if !json {
+                    let mut out = std::io::stdout().lock();
+                    out.write_all(delta.as_bytes()).map_err(StdoutError)?;
+                    out.flush().map_err(StdoutError)?;
+                }
+            }
+            Some("answer") if event["ok"] == true => {
+                if !json {
+                    let mut out = std::io::stdout().lock();
+                    if !had_delta {
+                        let text = event["text"].as_str().ok_or("missing answer text")?;
+                        out.write_all(text.as_bytes()).map_err(StdoutError)?;
+                        ends_newline = text.ends_with('\n');
+                    }
+                    if !ends_newline {
+                        out.write_all(b"\n").map_err(StdoutError)?;
+                    }
+                    out.flush().map_err(StdoutError)?;
+                }
+                return Ok(0);
+            }
+            _ => return Err("invalid operator event".into()),
+        }
+    }
 }
 #[cfg(unix)]
 fn exec(
