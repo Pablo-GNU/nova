@@ -1,0 +1,179 @@
+//! Local operator protocol: one JSON request and response per line.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Request {
+    pub id: Value,
+    pub op: String,
+    #[serde(default)]
+    pub pending: bool,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Node {
+    pub id: String,
+    pub role: String,
+    pub status: String,
+    pub last_seen: Option<i64>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PendingNode {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub os: String,
+    pub user: String,
+    pub fingerprint: String,
+    pub app: String,
+    pub expires_at: i64,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OperatorError {
+    pub code: String,
+    pub message: String,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Response {
+    pub id: Value,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<Vec<Node>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Vec<PendingNode>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<OperatorError>,
+}
+
+#[cfg(unix)]
+mod server {
+    use super::*;
+    use crate::daemon::serve::{now, Shared};
+    use std::{
+        io,
+        os::unix::fs::{FileTypeExt, PermissionsExt},
+        path::Path,
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{UnixListener, UnixStream},
+        sync::watch,
+    };
+
+    pub(crate) async fn bind(path: &Path) -> io::Result<UnixListener> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_socket() => match UnixStream::connect(path).await {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "operator socket is in use",
+                    ))
+                }
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(path)?
+                }
+                Err(e) => return Err(e),
+            },
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "operator path is not a socket",
+                ))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let listener = UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(listener)
+    }
+
+    pub(crate) async fn connection(
+        stream: UnixStream,
+        shared: Shared,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        loop {
+            let line = tokio::select! { _ = shutdown.changed() => break, line = lines.next_line() => match line { Ok(Some(line)) => line, _ => break } };
+            let response = match serde_json::from_str::<Request>(&line) {
+                Ok(request) => respond(request, &shared),
+                Err(e) => failure(Value::Null, "invalid", &e.to_string()),
+            };
+            let mut json = match serde_json::to_vec(&response) {
+                Ok(json) => json,
+                Err(_) => break,
+            };
+            json.push(b'\n');
+            tokio::select! { _ = shutdown.changed() => break, result = writer.write_all(&json) => if result.is_err() { break } }
+        }
+    }
+    fn failure(id: Value, code: &str, message: &str) -> Response {
+        Response {
+            id,
+            ok: false,
+            nodes: None,
+            pending: None,
+            error: Some(OperatorError {
+                code: code.into(),
+                message: message.into(),
+            }),
+        }
+    }
+    fn respond(request: Request, shared: &Shared) -> Response {
+        if request.op != "node.list" {
+            return failure(request.id, "unsupported", "unsupported operation");
+        }
+        let guard = match shared.lock() {
+            Ok(guard) => guard,
+            Err(_) => return failure(request.id, "internal", "store unavailable"),
+        };
+        let mut response = Response {
+            id: request.id,
+            ok: true,
+            nodes: None,
+            pending: None,
+            error: None,
+        };
+        if request.pending {
+            match guard.0.list_pending(now()) {
+                Ok(rows) => {
+                    response.pending = Some(
+                        rows.into_iter()
+                            .map(|n| PendingNode {
+                                id: n.id,
+                                name: n.name,
+                                address: n.address,
+                                os: n.os,
+                                user: n.user,
+                                fingerprint: n.fingerprint,
+                                app: n.app.as_str().into(),
+                                expires_at: n.expires_at,
+                            })
+                            .collect(),
+                    )
+                }
+                Err(_) => return failure(response.id, "internal", "store unavailable"),
+            }
+        } else {
+            match guard.0.list_nodes() {
+                Ok(rows) => {
+                    response.nodes = Some(
+                        rows.into_iter()
+                            .map(|n| Node {
+                                id: n.id,
+                                role: n.role.as_str().into(),
+                                status: n.status.as_str().into(),
+                                last_seen: n.last_seen,
+                            })
+                            .collect(),
+                    )
+                }
+                Err(_) => return failure(response.id, "internal", "store unavailable"),
+            }
+        }
+        response
+    }
+}
+#[cfg(unix)]
+pub(super) use server::{bind, connection};

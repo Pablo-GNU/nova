@@ -60,14 +60,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let dir = match state_dir {
         Some(p) => p,
-        None => {
-            let xdg = std::env::var_os("XDG_STATE_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute());
-            xdg.or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-                .ok_or("cannot determine state directory; pass --state-dir")?
-                .join("nova-core")
-        }
+        None => nova_core::daemon::default_state_dir()
+            .ok_or("cannot determine state directory; pass --state-dir")?,
     };
     let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
     let report = nova_core::daemon::init::init(&dir, &name, now)?;

@@ -176,7 +176,7 @@ impl ServeHandle {
         let _ = self.task.await;
     }
 }
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -213,6 +213,8 @@ pub async fn start_with_cleanup_interval(
         eprintln!("store: {warning}");
     }
     let listener = TcpListener::bind(config.listen).await?;
+    #[cfg(unix)]
+    let operator = super::operator::bind(&config.state_dir.join("operator.sock")).await?;
     Runtime::new(&store).reset_all_offline(now())?;
     let local_addr = listener.local_addr()?;
     let shared: Shared = Arc::new(Mutex::new((
@@ -264,6 +266,25 @@ pub async fn start_with_cleanup_interval(
     let (stop, mut shutdown) = watch::channel(false);
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
+        #[cfg(unix)]
+        {
+            let operator_shared = shared.clone();
+            let mut operator_shutdown = shutdown.clone();
+            tasks.spawn(async move {
+                let mut connections = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        _ = operator_shutdown.changed() => break,
+                        result = operator.accept() => match result {
+                            Ok((stream, _)) => { connections.spawn(super::operator::connection(stream, operator_shared.clone(), operator_shutdown.clone())); },
+                            Err(e) => { eprintln!("operator accept: {e}"); tokio::time::sleep(Duration::from_millis(50)).await; }
+                        },
+                        Some(_) = connections.join_next(), if !connections.is_empty() => {},
+                    }
+                }
+                while connections.join_next().await.is_some() {}
+            });
+        }
         let mut delay = Duration::from_millis(50);
         let mut cleanup = tokio::time::interval_at(
             tokio::time::Instant::now() + cleanup_interval,
@@ -321,12 +342,12 @@ fn next_accept_delay(delay: Duration, success: bool) -> Duration {
     }
 }
 
-struct SessionEntry {
+pub(super) struct SessionEntry {
     sender: mpsc::Sender<Envelope>,
     replaced: Arc<Notify>,
 }
 
-type Shared = Arc<
+pub(super) type Shared = Arc<
     Mutex<(
         Store,
         HashMap<String, SessionEntry>,

@@ -25,6 +25,12 @@ because tasks have no result field. Stream output and non-final fs results are i
 Unknown certificates are rejected as not enrolled (the link dialer can retry); revoked
 certificates are refused permanently. `daemon::serve::start` exposes an in-process handle.
 
+## Operator socket
+
+On Unix, `serve` listens at `<state-dir>/operator.sock` with mode `0600` for the core user. A stale socket is removed on startup only if connecting is refused; a live listener or non-socket path is never replaced. The socket may remain after shutdown and is recovered on the next start. State directories should remain private.
+
+The local protocol is newline-delimited JSON: each request has `id`, `op` and (for `node.list`) `pending`; each response echoes `id` and has `ok` plus `nodes`, `pending`, or an `error` with `code` and `message`. Unknown operations return `unsupported`. Use the `nova` CLI for node lists.
+
 ## Schema
 
 Versioned with `PRAGMA user_version` (`SCHEMA_VERSION = 1`). `Store::open` applies pending

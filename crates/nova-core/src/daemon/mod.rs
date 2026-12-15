@@ -1,2 +1,14 @@
 pub mod init;
+pub mod operator;
 pub mod serve;
+
+/// Default state directory shared by core and its local operator client.
+pub fn default_state_dir() -> Option<std::path::PathBuf> {
+    let xdg = std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute());
+    xdg.or_else(|| {
+        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state"))
+    })
+    .map(|p| p.join("nova-core"))
+}

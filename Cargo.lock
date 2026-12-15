@@ -631,6 +631,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "nova-core",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "nova-client"
 version = "0.1.0"
 dependencies = [
@@ -660,6 +671,7 @@ dependencies = [
  "rusqlite",
  "rustls-pki-types",
  "rustls-webpki",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
