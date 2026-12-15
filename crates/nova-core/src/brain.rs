@@ -163,6 +163,123 @@ impl BrainEnv {
     }
 }
 
+#[allow(dead_code)]
+struct Programs {
+    curl: PathBuf,
+    tar: PathBuf,
+    node: PathBuf,
+}
+
+impl Default for Programs {
+    fn default() -> Self {
+        Self {
+            curl: "curl".into(),
+            tar: "tar".into(),
+            node: "node".into(),
+        }
+    }
+}
+
+const INSTALLER_URL: &str = "https://registry.npmjs.org/gentle-pi/-/gentle-pi-5.3.0.tgz";
+#[allow(dead_code)]
+const INSTALLER_INTEGRITY: &str = "sha512-tdxM6HCgRGUKhnmCSjKkEOIv2ukeDiWRezmjysTIZeveV+Bl+PyXIICYjj5JC4bhNcjJ1XSkVIzpwB34hsgLow==";
+
+type SetupResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+#[allow(dead_code)]
+fn fetch_installer(env: &BrainEnv, programs: &Programs) -> SetupResult<PathBuf> {
+    fetch_installer_with_integrity(env, programs, INSTALLER_INTEGRITY)
+}
+
+fn fetch_installer_with_integrity(
+    env: &BrainEnv,
+    programs: &Programs,
+    expected: &str,
+) -> SetupResult<PathBuf> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use sha2::{Digest, Sha512};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::{
+        fs,
+        io::{self, Read},
+    };
+
+    let tmp = env
+        .root
+        .parent()
+        .ok_or("brain root has no parent")?
+        .join("tmp");
+    for dir in [&env.root, &tmp] {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let archive = tmp.join("gentle-pi-5.3.0.tgz");
+    let status = Command::new(&programs.curl)
+        .args(["--proto", "=https", "--tlsv1.2", "-fsSL", "-o"])
+        .arg(&archive)
+        .arg(INSTALLER_URL)
+        .status()?;
+    if !status.success() {
+        return Err(format!("curl failed: {status}").into());
+    }
+    let mut file = fs::File::open(&archive)?;
+    let mut hash = Sha512::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    let actual = format!("sha512-{}", STANDARD.encode(hash.finalize()));
+    if actual != expected {
+        fs::remove_file(&archive).map_err(|e| io::Error::other(format!("integrity mismatch: expected {expected}, actual {actual}; removing archive failed: {e}")))?;
+        return Err(format!("integrity mismatch: expected {expected}, actual {actual}").into());
+    }
+    let listing = Command::new(&programs.tar)
+        .arg("-tzf")
+        .arg(&archive)
+        .output()?;
+    if !listing.status.success() {
+        return Err(format!("tar listing failed: {}", listing.status).into());
+    }
+    let text = std::str::from_utf8(&listing.stdout)?;
+    install::validate_tar_entries(&text.lines().collect::<Vec<_>>(), "package")?;
+    let extract = tmp.join("extract");
+    fs::create_dir_all(&extract)?;
+    let status = Command::new(&programs.tar)
+        .arg("-xzf")
+        .arg(&archive)
+        .args(["--no-same-owner", "-C"])
+        .arg(&extract)
+        .status()?;
+    if !status.success() {
+        return Err(format!("tar extraction failed: {status}").into());
+    }
+    let scripts = extract.join("package/scripts");
+    if !scripts.join("bundled-install.mjs").is_file() {
+        return Err("installer missing package/scripts/bundled-install.mjs".into());
+    }
+    Ok(scripts)
+}
+
+#[allow(dead_code)]
+fn node_version_ok(programs: &Programs) -> SetupResult<()> {
+    let output = Command::new(&programs.node).arg("--version").output()?;
+    let version = std::str::from_utf8(&output.stdout)?.trim();
+    let major = version
+        .strip_prefix('v')
+        .and_then(|v| v.split('.').next())
+        .and_then(|v| v.parse::<u64>().ok());
+    if !output.status.success() || !major.is_some_and(|v| v >= 22) {
+        return Err(format!("node >= 22 required (reported {version:?})").into());
+    }
+    Ok(())
+}
+
 pub fn run(state: &Path, args: &[OsString]) -> Result<i32, Box<dyn std::error::Error>> {
     let env = BrainEnv::new(state);
     let first = args.first().map(OsString::as_os_str);
@@ -192,6 +309,94 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<i32, Box<dyn std::error::E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn fake(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_checks_integrity_entries_and_extracts() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use sha2::{Digest, Sha512};
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(dir.path());
+        let curl = fake(dir.path(), "curl", "[ \"$1 $2 $3 $4 $5\" = '--proto =https --tlsv1.2 -fsSL -o' ] || exit 11\nprintf abc > \"$6\"");
+        let tar = fake(dir.path(), "tar", "if [ \"$1\" = -tzf ]; then printf 'package/\\npackage/scripts/bundled-install.mjs\\n'; else [ \"$1\" = -xzf ] && [ \"$3\" = --no-same-owner ] && [ \"$4\" = -C ] || exit 12; mkdir -p \"$5/package/scripts\"; : > \"$5/package/scripts/bundled-install.mjs\"; fi");
+        let programs = Programs {
+            curl,
+            tar: tar.clone(),
+            ..Programs::default()
+        };
+        let actual = format!("sha512-{}", STANDARD.encode(Sha512::digest(b"abc")));
+        let err = fetch_installer_with_integrity(&env, &programs, "sha512-wrong")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("sha512-wrong") && err.contains(&actual),
+            "{err}"
+        );
+        assert!(!dir.path().join("brain/tmp/gentle-pi-5.3.0.tgz").exists());
+        assert_eq!(
+            fs::metadata(&env.root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(dir.path().join("brain/tmp"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        fs::write(&tar, "#!/bin/sh\nprintf 'package/\\nother/evil\\n'\n").unwrap();
+        let err = fetch_installer_with_integrity(&env, &programs, &actual)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("other/evil"), "{err}");
+        fs::write(&tar, "#!/bin/sh\nif [ \"$1\" = -tzf ]; then printf 'package/\\npackage/scripts/bundled-install.mjs\\n'; else [ \"$1\" = -xzf ] && [ \"$3\" = --no-same-owner ] && [ \"$4\" = -C ] || exit 12; mkdir -p \"$5/package/scripts\"; : > \"$5/package/scripts/bundled-install.mjs\"; fi\n").unwrap();
+        let scripts = fetch_installer_with_integrity(&env, &programs, &actual).unwrap();
+        assert_eq!(
+            scripts,
+            dir.path().join("brain/tmp/extract/package/scripts")
+        );
+        assert!(scripts.join("bundled-install.mjs").is_file());
+        let empty = tempfile::tempdir().unwrap();
+        fs::write(&tar, "#!/bin/sh\n[ \"$1\" != -tzf ] || echo package/\n").unwrap();
+        let err = fetch_installer_with_integrity(&BrainEnv::new(empty.path()), &programs, &actual)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bundled-install.mjs"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn requires_node_22_or_newer() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let node = fake(
+            dir.path(),
+            "node",
+            "[ \"$1\" = --version ] || exit 1; echo v20.0.0",
+        );
+        let programs = Programs {
+            node: node.clone(),
+            ..Programs::default()
+        };
+        assert!(node_version_ok(&programs).is_err());
+        fs::write(
+            node,
+            "#!/bin/sh\n[ \"$1\" = --version ] || exit 1; echo v22.22.1\n",
+        )
+        .unwrap();
+        node_version_ok(&programs).unwrap();
+    }
 
     #[test]
     fn verifies_file_hash_and_reports_mismatch() {
