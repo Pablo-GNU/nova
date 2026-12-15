@@ -204,6 +204,8 @@ does not survive core restart.
 Revoking a parent through the operator socket revokes its direct children in the same transaction,
 with a `node.revoke` audit entry for each. Revoking a child does not revoke its parent or siblings.
 Child announcement and operator approval through the parent session are not yet implemented.
+Until then, relayed child envelopes are dropped and audited as `child.refused`; they cannot
+update the parent's inventory or complete or stream results to the parent's tasks.
 
 A child (e.g. `win-desktop/wsl`) is an ordinary row with `parent_id`; it is reachable only through its
 ancestors. Rule: a child can be `online`, and can be a dispatch target, **only while all its

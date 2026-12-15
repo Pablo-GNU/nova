@@ -611,6 +611,11 @@ async fn connection(
                         if let Err(error) = &result {
                             eprintln!("node {id}: inbound: {error}");
                         }
+                        // Child routing and approval are not implemented yet. Never let a
+                        // relayed child envelope reach a parent's subscribers.
+                        if e.node != id {
+                            continue;
+                        }
                         if let Some(task_id) = &e.r#ref {
                             if guard.0.get_task(task_id).is_ok_and(|task| task.node_id == id) {
                                 let terminal = matches!(&e.message, Message::ExecResult(_) | Message::Error(_))
@@ -758,6 +763,17 @@ fn close_subscriber(
 
 fn process_inbound(store: &Store, node: &str, envelope: &Envelope) -> storage::Result<bool> {
     let at = now();
+    if envelope.node != node {
+        store.append_audit(&storage::NewAuditEntry {
+            ts: at,
+            actor: node.into(),
+            action: "child.refused".into(),
+            target_node: Some(envelope.node.clone()),
+            params_json: "{}".into(),
+            outcome: "refused".into(),
+        })?;
+        return Ok(false);
+    }
     if let Message::InventoryReport(report) = &envelope.message {
         let payload = serde_json::json!(report).to_string();
         return store.transaction(|store| {
@@ -896,6 +912,50 @@ mod tests {
             }
             assert_eq!(guard.0.list_audit().unwrap().iter().filter(|a| a.action == "task.requeued").count(), 2);
         }).await.unwrap();
+    }
+
+    #[test]
+    fn unapproved_child_result_cannot_complete_parent_task() {
+        use crate::storage::{Node, NodeStatus, Role, Task, TaskState};
+        let store = Store::open_in_memory().unwrap();
+        store
+            .insert_node(&Node {
+                id: "parent".into(),
+                display_name: "parent".into(),
+                parent_id: None,
+                os: "linux".into(),
+                user: "u".into(),
+                host: "h".into(),
+                fingerprint: "f".into(),
+                role: Role::Node,
+                status: NodeStatus::Online,
+                bound_at: now(),
+                last_seen: None,
+                client_version: None,
+                inventory_json: None,
+            })
+            .unwrap();
+        store
+            .insert_task(&Task {
+                id: "task".into(),
+                node_id: "parent".into(),
+                kind: "exec.request".into(),
+                request_json: "{}".into(),
+                state: TaskState::Running,
+                created_at: now(),
+                started_at: Some(now()),
+                finished_at: None,
+                exit_code: None,
+                ttl_secs: None,
+            })
+            .unwrap();
+        let envelope = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"result","node":"parent/wsl","type":"exec.result","ref":"task","payload":{"exit_code":0,"duration_ms":1,"truncated":false}}).to_string()).unwrap();
+        assert!(!process_inbound(&store, "parent", &envelope).unwrap());
+        assert_eq!(store.get_task("task").unwrap().state, TaskState::Running);
+        assert_eq!(
+            store.list_audit().unwrap().last().unwrap().action,
+            "child.refused"
+        );
     }
 
     #[test]
