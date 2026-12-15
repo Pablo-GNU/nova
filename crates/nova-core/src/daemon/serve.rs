@@ -363,15 +363,27 @@ async fn connection(
             event = session.next() => match event {
                 Ok(Event::Message(e)) => {
                     if let Ok(mut guard) = shared.lock() {
-                        if let Err(error) = process_inbound(&guard.0, &id, &e) {
+                        let result = process_inbound(&guard.0, &id, &e);
+                        if let Err(error) = &result {
                             eprintln!("node {id}: inbound: {error}");
                         }
                         if let Some(task_id) = &e.r#ref {
                             if guard.0.get_task(task_id).is_ok_and(|task| task.node_id == id) {
                                 let terminal = matches!(&e.message, Message::ExecResult(_) | Message::Error(_))
                                     || matches!(&e.message, Message::FsResult(result) if result.last);
+                                let forwarded = match (terminal, result) {
+                                    (true, Err(error)) => Envelope::new(
+                                        e.id.clone(), "core", Some(task_id.clone()),
+                                        Message::Error(nova_proto::ErrorPayload {
+                                            code: nova_proto::ErrorCode::Internal,
+                                            message: format!("result persistence failed: {error}"),
+                                            r#ref: Some(task_id.clone()),
+                                        }),
+                                    ),
+                                    _ => e.clone(),
+                                };
                                 if let Some(sender) = guard.2.get(task_id) {
-                                    if let Err(error) = sender.try_send(e.clone()) {
+                                    if let Err(error) = sender.try_send(forwarded) {
                                         eprintln!("subscriber {task_id}: {error}");
                                     }
                                 }

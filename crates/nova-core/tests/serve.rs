@@ -142,6 +142,49 @@ fn dispatch_request(id: &str, ttl: Option<i64>) -> (DispatchRequest, nova_proto:
     )
 }
 
+fn frame(id: &str, kind: &str, r: &str, p: serde_json::Value) -> nova_proto::Envelope {
+    nova_proto::decode_frame(
+        &serde_json::json!({"v":1,"id":id,"node":"node","type":kind,"ref":r,"payload":p})
+            .to_string(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn probe_rollback() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (t, st, s, d, g, _) = gated_fixture().await;
+        let mut receivers = Vec::new();
+        for id in ["exec", "fs", "error"] {
+            let (r, e) = dispatch_request(id, Some(60));
+            receivers.push(s.dispatch(r, e).await.unwrap().subscriber.unwrap());
+        }
+        let (mut c, _) = d.connect(&hello(), Some(1)).await.unwrap();
+        g.send(true).unwrap();
+        for _ in 0..5 { c.next().await.unwrap(); }
+        rusqlite::Connection::open(t.path().join("state/core.db")).unwrap().execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON audit_log WHEN NEW.action='task.result'
+             BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;").unwrap();
+        for ((id, kind, payload), mut rx) in [
+            ("exec", "exec.result", serde_json::json!({"exit_code":0,"duration_ms":1,"truncated":false})),
+            ("fs", "fs.result", serde_json::json!({"entries":null,"data":null,"seq":0,"last":true})),
+            ("error", "error", serde_json::json!({"code":"denied","message":"no","ref":"error"})),
+        ].into_iter().zip(receivers) {
+            c.send(&frame("res", kind, id, payload)).await.unwrap();
+            let e = rx.recv().await.expect("persistence error");
+            assert_eq!(e.r#ref.as_deref(), Some(id));
+            assert!(matches!(e.message, nova_proto::Message::Error(ref error) if error.code == nova_proto::ErrorCode::Internal && error.message.contains("audit unavailable")));
+            assert!(rx.recv().await.is_none());
+            let task = st.get_task(id).unwrap();
+            assert_eq!(task.state, Running);
+            assert_eq!(task.finished_at, None);
+            assert_eq!(task.exit_code, None);
+        }
+        assert_eq!(st.list_audit().unwrap().iter().filter(|a| a.action == "task.result").count(), 0);
+        s.shutdown().await;
+    }).await.unwrap()
+}
+
 #[tokio::test]
 async fn dispatch_subscribes_online_and_queued_results() {
     tokio::time::timeout(Duration::from_secs(20), async {

@@ -164,7 +164,10 @@ with delivery to the live session. The request id, node, kind and serialized env
 otherwise it returns an error without dispatching. `Dispatched.outcome` is `Deliver`, `Queued`,
 or `Rejected`; accepted tasks also have a bounded `subscriber` receiving matching inbound
 envelopes in arrival order. The sender closes after `exec.result`, final `fs.result`, or `error`.
-Queued tasks retain their subscriber across reconnect. Delivery and subscriber sends never block:
+Terminal results are forwarded only after their task and audit transaction commits. If persistence
+fails, core logs the failure, sends an `internal` error referring to the task (best effort), and
+closes the subscriber; the task remains `running` for later recovery. Queued tasks retain their
+subscriber across reconnect. Delivery and subscriber sends never block:
 a full or closed subscriber drops messages with a log; a failed outbound send uses the runtime's
 requeue/fail rules. Queue expiry or an undeliverable queued request closes its subscriber without
 a terminal envelope. The stream is in-memory and does not survive core restart.
