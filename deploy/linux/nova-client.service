@@ -1,0 +1,14 @@
+[Unit]
+Description=Nova desktop client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/nova/client.env
+ExecStart=%h/.local/bin/nova-client --state-dir %h/.local/state/nova-client run --pair-listen ${NOVA_PAIR_LISTEN} $NOVA_CLIENT_ARGS
+Restart=always
+RestartSec=10s
+UMask=0077
+
+[Install]
+WantedBy=default.target

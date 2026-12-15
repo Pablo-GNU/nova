@@ -1,0 +1,70 @@
+# Linux deployment
+
+This slice uses **user** units for both daemons, as in design §9. Run core as the homelab operator (e.g. `nova`); the operator socket is private to that UID. Run each client as the desktop user whose files and commands it must access: a client can execute commands and read/write files with all that user's permissions. Only approve trusted cores and clients. The units use fixed `~/.local/state/nova-core` and `~/.local/state/nova-client`, even if `XDG_STATE_HOME` is set; pass `--state-dir` to manual CLI commands when necessary.
+
+The core unit protects the rest of the filesystem, while allowing writes to its state directory. The installer creates that directory mode 0700; core refuses group/other access and creates `operator.sock` mode 0600, checking that each peer UID matches its own. Do not share that socket or relax the directory permissions. `ProtectHome=read-only` leaves the state directory writable via `ReadWritePaths`. The client intentionally has no filesystem sandbox: it must perform requested operations as its user.
+
+## Homelab core
+
+1. Build the workspace for Linux using your normal build process. Copy the built `nova-core` and `nova` executables into a build directory on the homelab. Set `BIN_DIR` below to that directory. Choose a stable LAN/Tailscale IP or DNS name which clients will use; the server certificate must identify that address. Choose a specific local interface IP, not `0.0.0.0`, and do not forward this port to the internet.
+2. As the core user, from this checkout:
+
+   ```sh
+   sh deploy/linux/install.sh --core --bin-dir "$BIN_DIR" --name 192.0.2.10
+   ```
+
+   This initializes only if `~/.local/state/nova-core/core.db` is absent. If initialization was interrupted, inspect and back up the partial state first; do not remove or overwrite it blindly. The core binary refuses existing partial identity material. To include multiple certificate names, initialize manually with repeated `--name` arguments before installing.
+3. Edit `~/.config/nova/core.env`: set `NOVA_LISTEN=192.0.2.10:7443` to the actual local LAN/Tailscale address and port matching the certificate name. The example uses loopback deliberately and is not reachable remotely. Restrict the host firewall to trusted client addresses, allowing inbound TCP 7443 (or the configured port). The installer does not change firewall rules.
+4. After editing, enable and start explicitly:
+
+   ```sh
+   systemctl --user daemon-reload
+   systemctl --user enable --now nova-core.service
+   loginctl enable-linger "$USER"  # may require an administrator
+   ```
+
+   Alternatively, rerun the installer with `--enable` **after** editing the env file. Without `--enable` the installer never enables or starts a service. Linger starts the user manager at boot without login; arrange it separately with an administrator.
+
+## Each Linux client
+
+1. As the target desktop user, install the built `nova-client`:
+
+   ```sh
+   sh deploy/linux/install.sh --client --bin-dir "$BIN_DIR"
+   ```
+
+2. Edit `~/.config/nova/client.env`: set `NOVA_PAIR_LISTEN` to a reachable client LAN IP and fixed port, e.g. `192.0.2.20:7444`. The client defaults to the machine hostname as its node name; optionally set `NOVA_CLIENT_ARGS=--name linux-2` for a unique override. The unit uses standalone `$NOVA_CLIENT_ARGS`, which systemd splits into zero or more arguments; an empty value adds no argument (see `systemd.service(5)`, command lines). The example is loopback-only. Temporarily allow inbound TCP 7444 from the core in the client's firewall. Unpaired listeners can be claimed by any reachable LAN peer; restrict access and complete pairing immediately. Once bound, the listener closes; remove the temporary firewall rule. The client then connects outbound to core's configured TCP port.
+3. Start the user unit and optionally enable linger as for core:
+
+   ```sh
+   systemctl --user daemon-reload
+   systemctl --user enable --now nova-client.service
+   loginctl enable-linger "$USER"  # may require an administrator
+   ```
+
+4. On the core host, as its user, add the client and inspect the pending entry:
+
+   ```sh
+   ~/.local/bin/nova --state-dir "$HOME/.local/state/nova-core" node add 192.0.2.20:7444
+   ~/.local/bin/nova --state-dir "$HOME/.local/state/nova-core" node list --pending
+   ```
+
+   On the client, independently obtain `~/.local/bin/nova-client --state-dir "$HOME/.local/state/nova-client" fingerprint`. Compare the complete fingerprint with the pending entry over a trusted channel. Only if they match, on core run:
+
+   ```sh
+   ~/.local/bin/nova --state-dir "$HOME/.local/state/nova-core" node approve NODE_ID --fingerprint FINGERPRINT
+   ```
+
+   Substitute the displayed ID and compared fingerprint. Client status reports the pinned core fingerprint; compare it to the core fingerprint printed by init (save it securely). The current `nova` CLI has no `core status` command. The service reconnects automatically. The client currently uses manual TCP pairing even on the same host; mDNS and same-host client Unix transport are not implemented.
+
+## Upgrade and uninstall
+
+Rebuild and rerun the corresponding installer with the new `--bin-dir`; unchanged files are not recopied, env files are preserved, and an existing `core.db` prevents reinitialization. Reload the user manager if units changed and restart the corresponding unit with `systemctl --user restart nova-core.service` or `nova-client.service`. Restart is manual unless explicitly using `--enable`. Back up state securely before upgrades.
+
+For uninstall, stop and disable the relevant user unit with `systemctl --user disable --now nova-core.service` (or `nova-client.service`), remove that unit from `~/.config/systemd/user/`, run `systemctl --user daemon-reload`, and remove the relevant executables and env file if desired. Keep `~/.local/state/nova-core` and `~/.local/state/nova-client` to retain identities and database. Do not disable linger if other services need it.
+
+## Troubleshooting
+
+Use `journalctl --user -u nova-core.service -b` or `journalctl --user -u nova-client.service -b`; check env addresses, certificate names, firewall and `systemctl --user status`. On a client, `nova-client --state-dir "$HOME/.local/state/nova-client" status` reports durable pairing state and fingerprints, not live connectivity. If the listener is unreachable it may already be bound to another core: compare its pinned fingerprint. If recovery is required, review the security consequences before `nova-client reset`; it rotates identity locally and does not revoke the old core certificate. See the client README for recovery. A stopped user manager may need linger or an active login.
+
+For a non-mutating preview use `sh deploy/linux/install.sh --core --bin-dir "$BIN_DIR" --name 192.0.2.10 --dry-run` (or `--client`). The script never deletes state. It installs under the invoking user's HOME only; it does not install system units or require root.

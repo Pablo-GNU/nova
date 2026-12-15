@@ -1,0 +1,20 @@
+[Unit]
+Description=Nova core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/nova/core.env
+ExecStart=%h/.local/bin/nova-core serve --state-dir %h/.local/state/nova-core --listen ${NOVA_LISTEN}
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/nova-core
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=default.target
