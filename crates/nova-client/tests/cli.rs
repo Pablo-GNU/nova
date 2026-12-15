@@ -299,13 +299,7 @@ fn help_and_unknown_command() {
     let help = command(dir.path(), &["--help"]);
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout).unwrap();
-    for word in [
-        "status",
-        "fingerprint",
-        "reset",
-        "run",
-        "not yet implemented",
-    ] {
+    for word in ["status", "fingerprint", "reset", "run"] {
         assert!(help.contains(word), "{word}: {help}");
     }
     let unknown = command(dir.path(), &["no-such-command"]);

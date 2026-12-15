@@ -18,7 +18,7 @@ rustls = { version = "=0.23.49", default-features = false }
 nova-proto = { path = "../nova-proto" }
 base64 = "0.22"
 aws-lc-rs = "=1.20.0"
-tokio = { version = "1", features = ["fs", "io-util", "rt", "macros", "time", "process", "sync", "signal"] }
+tokio = { version = "1", features = ["fs", "io-util", "io-std", "rt", "macros", "time", "process", "sync", "signal"] }
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]

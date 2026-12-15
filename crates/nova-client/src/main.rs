@@ -30,8 +30,11 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
-    /// Pair if needed, then run the client (WSL stdio mode not yet implemented)
+    /// Pair if needed, then run the client
     Run {
+        /// Serve newline-delimited envelopes over stdin/stdout (trusted parent only)
+        #[arg(long)]
+        stdio: bool,
         /// Pairing listener address (use a reachable LAN address for manual pairing)
         #[arg(long, default_value = "0.0.0.0:0")]
         pair_listen: std::net::SocketAddr,
@@ -93,6 +96,14 @@ fn pairing_name(name: Option<String>, hostname: Option<String>) -> String {
 }
 
 fn execute(cli: Cli) -> Result<ExitStatus, String> {
+    if let Command::Run { stdio: true, .. } = &cli.command {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        runtime.block_on(nova_client::stdio::serve())?;
+        return Ok(ExitStatus::Success);
+    }
     let dir = state_dir(cli.state_dir)?;
     match cli.command {
         Command::Status => match inspect(&dir)? {
@@ -159,7 +170,9 @@ fn execute(cli: Cli) -> Result<ExitStatus, String> {
             client.reset().map_err(|e| e.to_string())?;
             println!("reset; new fingerprint: {}", client.fingerprint());
         }
-        Command::Run { pair_listen, name } => {
+        Command::Run {
+            pair_listen, name, ..
+        } => {
             let info = ClientInfo {
                 name: pairing_name(name, nova_client::inventory::hostname()),
                 os: std::env::consts::OS.into(),

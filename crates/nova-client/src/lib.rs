@@ -5,6 +5,7 @@ mod fs;
 pub mod inventory;
 pub mod run;
 mod signal;
+pub mod stdio;
 
 use exec::Running;
 use fs::Transfers;
@@ -92,6 +93,15 @@ impl Handler {
         let mut envelope = self.reply("", Message::InventoryReport(report));
         envelope.r#ref = None;
         Ok(envelope)
+    }
+
+    fn cancel_all(&self) {
+        let running = self.running.lock().expect("running mutex poisoned");
+        for handle in running.values() {
+            if let Some(cancel) = &handle.cancel {
+                let _ = cancel.send(());
+            }
+        }
     }
 
     fn reply(&self, reference: &str, message: Message) -> Envelope {
