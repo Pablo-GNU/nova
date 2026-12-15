@@ -832,6 +832,37 @@ async fn presence_and_certificate_refusals() {
     .unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_revoke_online_and_unknown() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, dial, _gate, _) = gated_fixture().await;
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        let serial = store.list_certificates("node").unwrap()[0].serial.clone();
+        let socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+        let (reader, mut writer) = socket.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        let audits = store.list_audit().unwrap().len();
+        writer.write_all(b"{\"id\":1,\"op\":\"node.revoke\",\"node_id\":\"missing\"}\n").await.unwrap();
+        let response: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(response, serde_json::json!({"id":1,"ok":false,"error":{"code":"not_found","message":"unknown node missing"}}));
+        assert_eq!(store.list_audit().unwrap().len(), audits);
+        assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Online);
+        assert_eq!(store.cert_status(&serial).unwrap(), nova_core::storage::CertStatus::Valid);
+        writer.write_all(b"{\"id\":2,\"op\":\"node.revoke\",\"node_id\":\"node\"}\n").await.unwrap();
+        let response: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(response, serde_json::json!({"id":2,"ok":true}));
+        assert!(matches!(client.next().await, Err(_) | Ok(Event::Offline)));
+        assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Revoked);
+        assert_eq!(store.cert_status(&serial).unwrap(), nova_core::storage::CertStatus::Revoked);
+        assert!(store.list_audit().unwrap().iter().any(|a| a.action == "node.revoke" && a.target_node.as_deref() == Some("node") && a.outcome == "ok"));
+        assert!(matches!(dial.connect(&hello(), Some(1)).await, Err(LinkError::Refused(_))));
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
 async fn fill(s: &serve::ServeHandle) {
     for i in 0..63 {
         let (r, e) = dispatch_request(&format!("b{i}"), None);

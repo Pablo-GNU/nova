@@ -37,6 +37,14 @@ async fn add_and_approve_output() {
         assert!(out.stderr.is_empty());
         listener.wait().await;
         assert_eq!(client.state(), nova_pair::State::Bound);
+        let out = run(&["node", "revoke", "desk"]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(out.stdout, b"revoked desk\n");
+        assert!(out.stderr.is_empty());
+        let out = run(&["node", "revoke", "missing"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, b"not_found: unknown node missing\n");
         server.shutdown().await;
     }).await.unwrap();
 }
@@ -65,6 +73,11 @@ async fn lists_approved_and_pending() {
                 inventory_json: None,
             })
             .unwrap();
+        let mut unseen = store.get_node("alpha").unwrap();
+        unseen.id = "omega".into();
+        unseen.fingerprint = "other".into();
+        unseen.last_seen = None;
+        store.insert_node(&unseen).unwrap();
         store
             .insert_pending(
                 &PendingNode {
@@ -93,7 +106,7 @@ async fn lists_approved_and_pending() {
         for (extra, expected) in [
             (
                 vec![],
-                "ID\tROLE\tSTATUS\tLAST SEEN\nalpha\tnode\toffline\t42\n",
+                "ID\tROLE\tSTATUS\tLAST SEEN\nalpha\tnode\toffline\t1970-01-01 00:00:42\nomega\tnode\toffline\tnever\n",
             ),
             (
                 vec!["--pending"],

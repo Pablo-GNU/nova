@@ -350,7 +350,7 @@ fn next_accept_delay(delay: Duration, success: bool) -> Duration {
 
 pub(super) struct SessionEntry {
     sender: mpsc::Sender<Envelope>,
-    replaced: Arc<Notify>,
+    pub(super) replaced: Arc<Notify>,
 }
 
 pub(super) type Shared = Arc<
@@ -503,7 +503,12 @@ async fn connection(
                 }
             }, if !pending.is_empty() => {
                 let envelope = pending.pop_front().expect("pending envelope");
-                if session.send(&envelope).await.is_err() {
+                let sent = tokio::select! {
+                    _ = shutdown.changed() => { failed = Some(envelope); break "shutdown"; },
+                    _ = replaced.notified() => { failed = Some(envelope); break "replaced"; },
+                    sent = session.send(&envelope) => sent,
+                };
+                if sent.is_err() {
                     failed = Some(envelope);
                     break "delivery failed";
                 }

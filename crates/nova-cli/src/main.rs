@@ -28,6 +28,8 @@ enum NodeCommand {
     },
     /// Contact an unpaired client and add it to the pending list
     Add { address: String },
+    /// Revoke a node's certificates and disconnect it
+    Revoke { id: String },
     /// Approve a pending client using its reviewed fingerprint
     Approve {
         id: String,
@@ -74,6 +76,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             request.op = "node.add".into();
             request.address = Some(address.clone());
         }
+        NodeCommand::Revoke { id } => {
+            request.op = "node.revoke".into();
+            request.node_id = Some(id.clone());
+        }
         NodeCommand::Approve {
             id,
             fingerprint,
@@ -119,6 +125,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         NodeCommand::Add { .. } => {
             print_pending(vec![response.pending_node.ok_or("missing pending node")?])
         }
+        NodeCommand::Revoke { id } => println!("revoked {id}"),
         NodeCommand::Approve { .. } => {
             let n = response.node.ok_or("missing approved node")?;
             println!("approved {} as {}", n.id, n.role);
@@ -138,13 +145,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         n.id,
                         n.role,
                         n.status,
-                        n.last_seen.map_or_else(|| "-".into(), |s| s.to_string())
+                        n.last_seen.map_or_else(|| "never".into(), format_utc)
                     );
                 }
             }
         }
     }
     Ok(())
+}
+// Proleptic Gregorian conversion from Unix days, using Euclidean division for pre-epoch dates.
+#[cfg(unix)]
+fn format_utc(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400) as i128 + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    year += i128::from(month <= 2);
+    let time = seconds.rem_euclid(86_400);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        time / 3600,
+        time % 3600 / 60,
+        time % 60
+    )
 }
 #[cfg(not(unix))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {

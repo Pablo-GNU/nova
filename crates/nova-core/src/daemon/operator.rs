@@ -67,7 +67,7 @@ mod server {
     use crate::{
         daemon::serve::{now, Shared},
         pairing::{Pairing, PairingConfig, PairingError},
-        storage::{Role, Store},
+        storage::{self, NodeStatus, Role, Store},
     };
     use std::sync::{Arc, Mutex};
 
@@ -233,6 +233,54 @@ mod server {
                     failure(id, code, &e.to_string())
                 }
             };
+        }
+        if request.op == "node.revoke" {
+            let Some(node_id) = request.node_id else {
+                return failure(request.id, "invalid", "missing node_id");
+            };
+            let guard = match shared.lock() {
+                Ok(guard) => guard,
+                Err(_) => return failure(request.id, "internal", "store unavailable"),
+            };
+            let result = guard.0.transaction(|store| {
+                store.get_node(&node_id)?;
+                let at = now();
+                for cert in store.list_certificates(&node_id)? {
+                    if cert.revoked_at.is_none() {
+                        store.revoke_certificate(&cert.serial, at, "operator")?;
+                    }
+                }
+                store.set_node_status(&node_id, NodeStatus::Revoked)?;
+                store.append_audit(&storage::NewAuditEntry {
+                    ts: at,
+                    actor: "operator".into(),
+                    action: "node.revoke".into(),
+                    target_node: Some(node_id.clone()),
+                    params_json: "{}".into(),
+                    outcome: "ok".into(),
+                })?;
+                Ok(())
+            });
+            match result {
+                Ok(()) => {
+                    if let Some(session) = guard.1.get(&node_id) {
+                        session.replaced.notify_one();
+                    }
+                    return Response {
+                        id: request.id,
+                        ok: true,
+                        nodes: None,
+                        pending: None,
+                        pending_node: None,
+                        node: None,
+                        error: None,
+                    };
+                }
+                Err(storage::Error::NotFound { .. }) => {
+                    return failure(request.id, "not_found", &format!("unknown node {node_id}"))
+                }
+                Err(_) => return failure(request.id, "internal", "store unavailable"),
+            }
         }
         if request.op != "node.list" {
             return failure(request.id, "unsupported", "unsupported operation");
