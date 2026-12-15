@@ -41,6 +41,15 @@ enum Command {
         /// Override the hostname announced for pairing (must not be blank)
         #[arg(long, value_parser = nonempty_name)]
         name: Option<String>,
+        /// Configure a child node (relay is not yet available)
+        #[arg(long, requires = "child_cmd", conflicts_with = "stdio")]
+        child: Option<String>,
+        /// Child executable, without shell parsing
+        #[arg(long, requires = "child", conflicts_with = "stdio")]
+        child_cmd: Option<String>,
+        /// Argument passed verbatim to the child executable (repeatable)
+        #[arg(long, requires = "child_cmd", allow_hyphen_values = true)]
+        child_arg: Vec<String>,
     },
 }
 
@@ -171,8 +180,14 @@ fn execute(cli: Cli) -> Result<ExitStatus, String> {
             println!("reset; new fingerprint: {}", client.fingerprint());
         }
         Command::Run {
-            pair_listen, name, ..
+            pair_listen,
+            name,
+            child,
+            ..
         } => {
+            if child.is_some() {
+                return Err("child relay is not yet implemented".into());
+            }
             let info = ClientInfo {
                 name: pairing_name(name, nova_client::inventory::hostname()),
                 os: std::env::consts::OS.into(),

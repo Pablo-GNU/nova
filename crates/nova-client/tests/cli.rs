@@ -141,6 +141,48 @@ async fn blank_name_is_rejected_by_clap() {
 }
 
 #[test]
+fn run_help_describes_child_relay_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = command(dir.path(), &["run", "--help"]);
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    for option in ["--child", "--child-cmd", "--child-arg"] {
+        assert!(help.contains(option), "missing {option}: {help}");
+    }
+    assert!(output.stderr.is_empty());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn child_relay_unavailable_fails_without_creating_state() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .arg("--state-dir")
+            .arg(dir.path())
+            .args([
+                "run",
+                "--child",
+                "wsl",
+                "--child-cmd",
+                "wsl.exe",
+                "--child-arg",
+                "-d",
+            ])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, b"child relay is not yet implemented\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
 fn run_help_describes_pairing_listener() {
     let dir = tempfile::tempdir().unwrap();
     let output = command(dir.path(), &["run", "--help"]);
