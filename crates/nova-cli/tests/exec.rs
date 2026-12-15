@@ -45,6 +45,61 @@ fn run(events: &[&str], args: &[&str]) -> (std::process::Output, Option<serde_js
 }
 
 #[test]
+fn closed_stdout_exits_quietly() {
+    use std::process::Stdio;
+    for (args, response) in [
+        (
+            vec!["inventory", "desk"],
+            serde_json::json!({"id":1,"ok":true,"inventory":{"hostname":"x".repeat(65536)}}),
+        ),
+        (
+            vec!["exec", "desk", "--", "true"],
+            serde_json::json!({"id":1,"event":"stdout","data":"x".repeat(65536)}),
+        ),
+        (
+            vec!["fs", "cat", "desk", "/"],
+            serde_json::json!({"id":1,"ok":true,"data_base64":"eA=="}),
+        ),
+        (
+            vec!["fs", "ls", "desk", "/"],
+            serde_json::json!({"id":1,"ok":true,"entries":[]}),
+        ),
+        (
+            vec!["node", "list"],
+            serde_json::json!({"id":1,"ok":true,"nodes":[]}),
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(tmp.path().join("operator.sock")).unwrap();
+        let mut child = Command::new("timeout")
+            .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
+            .arg(tmp.path())
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = String::new();
+        BufReader::new(&socket).read_line(&mut request).unwrap();
+        writeln!(socket, "{response}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(141),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn cleanup_responses() {
     for (event, expected) in [
         (

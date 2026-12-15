@@ -2,6 +2,26 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+#[cfg(unix)]
+#[derive(Debug)]
+struct StdoutError(std::io::Error);
+#[cfg(unix)]
+impl std::fmt::Display for StdoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+#[cfg(unix)]
+impl std::error::Error for StdoutError {}
+
+#[cfg(unix)]
+macro_rules! stdoutln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        writeln!(std::io::stdout().lock(), $($arg)*).map_err(StdoutError)?
+    }};
+}
+
 #[derive(Parser)]
 #[command(version, about = "Operate the local nova core")]
 struct Cli {
@@ -82,6 +102,12 @@ fn main() {
         Ok(0) => {}
         Ok(code) => std::process::exit(code),
         Err(e) => {
+            #[cfg(unix)]
+            if e.downcast_ref::<StdoutError>()
+                .is_some_and(|e| e.0.kind() == std::io::ErrorKind::BrokenPipe)
+            {
+                std::process::exit(141);
+            }
             eprintln!("{e}");
             std::process::exit(1);
         }
@@ -176,13 +202,13 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let mut operator = Operator::connect(&dir, &serde_json::to_value(&request)?)?;
     let response: Response = serde_json::from_value(operator.read()?)?;
     const FINGERPRINT_HEX_LEN: usize = 96;
-    fn print_pending(rows: Vec<PendingNode>) {
+    fn print_pending(rows: Vec<PendingNode>) -> Result<(), StdoutError> {
         if rows.is_empty() {
-            println!("no pending nodes");
+            stdoutln!("no pending nodes");
         } else {
-            println!("ID\tNAME\tADDRESS\tOS\tUSER\tFINGERPRINT");
+            stdoutln!("ID\tNAME\tADDRESS\tOS\tUSER\tFINGERPRINT");
             for n in rows {
-                println!(
+                stdoutln!(
                     "{}\t{}\t{}\t{}\t{}\t{}",
                     safe(&n.id),
                     safe(&n.name),
@@ -199,41 +225,42 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 );
             }
         }
+        Ok(())
     }
     match command {
         Regular::Inventory { json, .. } => {
             let inventory = response.inventory.ok_or("missing inventory")?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&inventory)?);
+                stdoutln!("{}", serde_json::to_string_pretty(&inventory)?);
             } else {
-                print_inventory(&inventory);
+                print_inventory(&inventory)?;
             }
         }
         Regular::Node {
             command: NodeCommand::Add { .. },
-        } => print_pending(vec![response.pending_node.ok_or("missing pending node")?]),
+        } => print_pending(vec![response.pending_node.ok_or("missing pending node")?])?,
         Regular::Node {
             command: NodeCommand::Revoke { id },
-        } => println!("revoked {id}"),
+        } => stdoutln!("revoked {id}"),
         Regular::Node {
             command: NodeCommand::Approve { .. },
         } => {
             let n = response.node.ok_or("missing approved node")?;
-            println!("approved {} as {}", safe(&n.id), safe(&n.role));
+            stdoutln!("approved {} as {}", safe(&n.id), safe(&n.role));
         }
         Regular::Node {
             command: NodeCommand::List { pending: true },
-        } => print_pending(response.pending.ok_or("missing pending nodes")?),
+        } => print_pending(response.pending.ok_or("missing pending nodes")?)?,
         Regular::Node {
             command: NodeCommand::List { pending: false },
         } => {
             let rows = response.nodes.ok_or("missing nodes")?;
             if rows.is_empty() {
-                println!("no nodes");
+                stdoutln!("no nodes");
             } else {
-                println!("ID\tROLE\tSTATUS\tLAST SEEN");
+                stdoutln!("ID\tROLE\tSTATUS\tLAST SEEN");
                 for n in rows {
-                    println!(
+                    stdoutln!(
                         "{}\t{}\t{}\t{}",
                         safe(&n.id),
                         safe(&n.role),
@@ -258,9 +285,9 @@ fn fs_list(
     )?;
     let response = operator.read()?;
     let entries = response["entries"].as_array().ok_or("missing entries")?;
-    println!("KIND\tNAME\tSIZE\tMTIME");
+    stdoutln!("KIND\tNAME\tSIZE\tMTIME");
     for entry in entries {
-        println!(
+        stdoutln!(
             "{}\t{}\t{}\t{}",
             safe(entry["kind"].as_str().unwrap_or("unknown")),
             safe(entry["name"].as_str().unwrap_or("")),
@@ -300,12 +327,13 @@ fn fs_cat(
         if bytes.len() as u64 > CHUNK {
             return Err("read response exceeds requested length".into());
         }
-        output.write_all(&bytes)?;
+        output.write_all(&bytes).map_err(StdoutError)?;
         if bytes.len() as u64 != CHUNK {
             break;
         }
         offset = offset.checked_add(CHUNK).ok_or("read offset overflow")?;
     }
+    output.flush().map_err(StdoutError)?;
     Ok(0)
 }
 #[cfg(unix)]
@@ -347,7 +375,7 @@ fn fs_put(
             .checked_add(1)
             .ok_or("internal: write sequence overflow")?;
     }
-    println!("wrote {total} bytes to {node}:{path}");
+    stdoutln!("wrote {total} bytes to {node}:{path}");
     Ok(0)
 }
 #[cfg(unix)]
@@ -374,8 +402,8 @@ fn exec(
                 let data = event["data"].as_str().ok_or("missing stream data")?;
                 if event["event"] == "stdout" {
                     let mut out = std::io::stdout().lock();
-                    out.write_all(data.as_bytes())?;
-                    out.flush()?;
+                    out.write_all(data.as_bytes()).map_err(StdoutError)?;
+                    out.flush().map_err(StdoutError)?;
                 } else {
                     let mut out = std::io::stderr().lock();
                     out.write_all(data.as_bytes())?;
@@ -465,7 +493,7 @@ impl Operator {
     }
 }
 #[cfg(unix)]
-fn print_inventory(value: &serde_json::Value) {
+fn print_inventory(value: &serde_json::Value) -> Result<(), StdoutError> {
     for (key, label, suffix) in [
         ("hostname", "Hostname", ""),
         ("arch", "Arch", ""),
@@ -476,7 +504,7 @@ fn print_inventory(value: &serde_json::Value) {
     ] {
         if let Some(v) = value.get(key).filter(|v| !v.is_null()) {
             let text = v.as_str().map_or_else(|| v.to_string(), safe);
-            println!("{label}: {text}{suffix}");
+            stdoutln!("{label}: {text}{suffix}");
         }
         if key == "hostname" {
             let parts: Vec<_> = ["os", "os_version"]
@@ -485,12 +513,12 @@ fn print_inventory(value: &serde_json::Value) {
                 .map(safe)
                 .collect();
             if !parts.is_empty() {
-                println!("OS: {}", parts.join(" "));
+                stdoutln!("OS: {}", parts.join(" "));
             }
         }
     }
     if let Some(ips) = value["ips"].as_array() {
-        println!(
+        stdoutln!(
             "IPs: {}",
             ips.iter()
                 .filter_map(|v| v.as_str())
@@ -500,7 +528,7 @@ fn print_inventory(value: &serde_json::Value) {
         );
     }
     if let Some(tools) = value["tools"].as_array() {
-        println!(
+        stdoutln!(
             "Tools: {}",
             tools
                 .iter()
@@ -514,6 +542,7 @@ fn print_inventory(value: &serde_json::Value) {
                 .join(", ")
         );
     }
+    Ok(())
 }
 #[cfg(unix)]
 fn safe(value: &str) -> String {
