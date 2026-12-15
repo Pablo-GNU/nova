@@ -2,6 +2,29 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Op {
+    #[serde(rename = "node.list")]
+    NodeList,
+    #[serde(rename = "node.add")]
+    NodeAdd,
+    #[serde(rename = "node.approve")]
+    NodeApprove,
+    #[serde(rename = "node.revoke")]
+    NodeRevoke,
+    Exec,
+    Fs,
+    Inventory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OperatorRole {
+    Node,
+    Control,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
     pub id: Value,
@@ -118,9 +141,9 @@ mod server {
 
     pub(crate) async fn bind(path: &Path) -> io::Result<UnixListener> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        const MAX_PATH: usize = 107;
+        const MAX_PATH: usize = 108 - 1;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        const MAX_PATH: usize = 103;
+        const MAX_PATH: usize = 104 - 1;
         if path.as_os_str().as_bytes().len() > MAX_PATH {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -198,11 +221,14 @@ mod server {
                 line.len() - usize::from(line.last() == Some(&b'\n')) > MAX_REQUEST_BYTES;
             if !too_large {
                 if let Ok(value) = serde_json::from_slice::<Value>(&line) {
-                    if value.get("op").and_then(Value::as_str) == Some("fs") {
+                    let op = value
+                        .get("op")
+                        .and_then(|op| serde_json::from_value::<Op>(op.clone()).ok());
+                    if op == Some(Op::Fs) {
                         fs_request(value, &shared, &mut writer, &mut shutdown).await;
                         break;
                     }
-                    if value.get("op").and_then(Value::as_str) == Some("exec") {
+                    if op == Some(Op::Exec) {
                         match serde_json::from_value::<OperatorExec>(value) {
                             Ok(request) => exec(request, &shared, &mut writer, &mut shutdown).await,
                             Err(error) => {
@@ -539,7 +565,8 @@ mod server {
         }
     }
     async fn respond(request: Request, shared: &Shared, state: &PairingState) -> Response {
-        if request.op == "node.add" || request.op == "node.approve" {
+        let op = serde_json::from_value::<Op>(Value::String(request.op.clone())).ok();
+        if matches!(op, Some(Op::NodeAdd | Op::NodeApprove)) {
             let pairing = Pairing::new(&state.store, &state.ca, state.config.clone());
             let id = request.id;
             let mut response = Response {
@@ -552,7 +579,7 @@ mod server {
                 inventory: None,
                 error: None,
             };
-            let result = if request.op == "node.add" {
+            let result = if op == Some(Op::NodeAdd) {
                 let Some(address) = request.address else {
                     return failure(id, "invalid", "missing address");
                 };
@@ -578,7 +605,11 @@ mod server {
                                         .into(),
                                 ));
                             }
-                            if request.role.as_deref().is_some_and(|role| role != "node") {
+                            if request.role.as_deref().is_some_and(|role| {
+                                serde_json::from_value::<OperatorRole>(Value::String(role.into()))
+                                    .ok()
+                                    != Some(OperatorRole::Node)
+                            }) {
                                 return Err(storage::Error::InvalidState(
                                     "child role must be node".into(),
                                 ));
@@ -670,11 +701,14 @@ mod server {
                 let Some(fingerprint) = request.fingerprint else {
                     return failure(id, "invalid", "missing node_id or fingerprint");
                 };
-                let role = match request.role.as_deref() {
+                let role = match request.role {
                     None => None,
-                    Some("node") => Some(Role::Node),
-                    Some("control") => Some(Role::Control),
-                    _ => return failure(id, "invalid", "invalid role"),
+                    Some(role) => match serde_json::from_value::<OperatorRole>(Value::String(role))
+                    {
+                        Ok(OperatorRole::Node) => Some(Role::Node),
+                        Ok(OperatorRole::Control) => Some(Role::Control),
+                        Err(_) => return failure(id, "invalid", "invalid role"),
+                    },
                 };
                 pairing
                     .approve(&node_id, &fingerprint, role, now())
@@ -718,7 +752,7 @@ mod server {
                 }
             };
         }
-        if request.op == "node.revoke" {
+        if op == Some(Op::NodeRevoke) {
             let Some(node_id) = request.node_id else {
                 return failure(request.id, "invalid", "missing node_id");
             };
@@ -788,7 +822,7 @@ mod server {
                 }
             }
         }
-        if request.op == "inventory" {
+        if op == Some(Op::Inventory) {
             let Some(node) = request.node else {
                 return failure(request.id, "invalid", "missing node");
             };
@@ -827,7 +861,7 @@ mod server {
                 error: None,
             };
         }
-        if request.op != "node.list" {
+        if op != Some(Op::NodeList) {
             return failure(request.id, "unsupported", "unsupported operation");
         }
         let guard = match shared.lock() {

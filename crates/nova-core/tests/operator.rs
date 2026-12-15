@@ -12,6 +12,26 @@ use std::{
     time::Duration,
 };
 
+#[test]
+fn operator_op_wire_roundtrip() {
+    use nova_core::daemon::operator::Op;
+    for (op, wire) in [
+        (Op::NodeList, "node.list"),
+        (Op::NodeAdd, "node.add"),
+        (Op::NodeApprove, "node.approve"),
+        (Op::NodeRevoke, "node.revoke"),
+        (Op::Exec, "exec"),
+        (Op::Fs, "fs"),
+        (Op::Inventory, "inventory"),
+    ] {
+        assert_eq!(serde_json::to_value(op).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<Op>(serde_json::json!(wire)).unwrap(),
+            op
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn child_approval_and_listing() {
     tokio::time::timeout(Duration::from_secs(20), async {

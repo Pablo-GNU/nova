@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_cancels_inflight_add() {
@@ -23,6 +23,11 @@ async fn shutdown_cancels_inflight_add() {
         operator.write_all(format!("{}\n", json!({"id":1,"op":"node.add","address":listener.local_addr().unwrap().to_string()})).as_bytes()).await.unwrap();
         let (_peer, _) = listener.accept().await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), server.shutdown()).await.expect("shutdown must cancel pairing");
+        let mut response = Vec::new();
+        operator.read_to_end(&mut response).await.unwrap();
+        assert!(response.is_empty(), "partial response: {response:?}");
+        let store = nova_core::storage::Store::open(dir.join("core.db")).unwrap();
+        assert!(store.list_pending(0).unwrap().is_empty());
     }).await.unwrap();
 }
 
@@ -41,13 +46,54 @@ async fn long_operator_path_is_diagnostic() {
             Ok(_) => panic!("long socket path accepted"),
             Err(e) => e.to_string(),
         };
+        let max = if cfg!(any(target_os = "linux", target_os = "android")) {
+            108 - 1
+        } else {
+            104 - 1
+        };
         assert_eq!(
             error,
             format!(
-                "operator socket path too long: {} (max 107 bytes)",
+                "operator socket path too long: {} (max {max} bytes)",
                 dir.join("operator.sock").display()
             )
         );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stale_socket_is_replaced_and_live_socket_refused() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("core");
+        init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+        let path = dir.join("operator.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let config = || Config {
+            state_dir: dir.clone(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        };
+        let error = match serve::start(config()).await {
+            Ok(_) => panic!("live listener accepted"),
+            Err(e) => e,
+        };
+        assert_eq!(error.to_string(), "operator socket is in use");
+        drop(listener);
+        let server = serve::start(config()).await.unwrap();
+        let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+        stream
+            .write_all(b"{\"id\":1,\"op\":\"node.list\"}\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({"id":1,"ok":true,"nodes":[]})
+        );
+        server.shutdown().await;
     })
     .await
     .unwrap();
