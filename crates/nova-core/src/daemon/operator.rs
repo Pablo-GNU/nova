@@ -29,6 +29,8 @@ enum OperatorRole {
 pub struct Request {
     pub id: Value,
     pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
     #[serde(default)]
     pub pending: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -123,6 +125,7 @@ mod server {
         cwd: Option<String>,
         timeout_secs: Option<u64>,
         queue_ttl_secs: Option<i64>,
+        actor: Option<String>,
     }
 
     pub(crate) struct PairingState {
@@ -226,6 +229,13 @@ mod server {
                 line.len() - usize::from(line.last() == Some(&b'\n')) > MAX_REQUEST_BYTES;
             if !too_large {
                 if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+                    if value
+                        .get("actor")
+                        .is_some_and(|actor| !matches!(actor.as_str(), Some("operator" | "mcp")))
+                    {
+                        let _ = write_json(&mut writer, &serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"invalid","message":"invalid actor"}})).await;
+                        break;
+                    }
                     let op = value
                         .get("op")
                         .and_then(|op| serde_json::from_value::<Op>(op.clone()).ok());
@@ -365,6 +375,7 @@ mod server {
                 queue_ttl_secs: None,
             },
             envelope,
+            request["actor"].as_str().unwrap_or("operator"),
         )
         .await;
         let mut subscriber = match result {
@@ -478,7 +489,13 @@ mod server {
             request_json: serde_json::to_string(&envelope).expect("serialize envelope"),
             queue_ttl_secs: request.queue_ttl_secs,
         };
-        let result = dispatch(shared, dispatch_request, envelope).await;
+        let result = dispatch(
+            shared,
+            dispatch_request,
+            envelope,
+            request.actor.as_deref().unwrap_or("operator"),
+        )
+        .await;
         let (event, mut subscriber) = match result {
             Ok(result) => match result.outcome {
                 Dispatch::Rejected { code, message } => {
@@ -861,6 +878,7 @@ mod server {
                         queue_ttl_secs: None,
                     },
                     envelope,
+                    request.actor.as_deref().unwrap_or("operator"),
                 )
                 .await;
                 let mut subscriber = match result {

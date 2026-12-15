@@ -182,6 +182,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let mut request = Request {
         id: 1.into(),
         op: String::new(),
+        actor: None,
         pending: false,
         refresh: false,
         address: None,

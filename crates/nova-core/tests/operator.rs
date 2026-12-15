@@ -12,6 +12,43 @@ use std::{
     time::Duration,
 };
 
+#[tokio::test(flavor = "multi_thread")]
+async fn dispatch_audit_uses_operator_actor() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let store = Store::open(dir.join("core.db")).unwrap();
+        store.insert_node(&Node { id: "alpha".into(), display_name: "Alpha".into(), parent_id: None, os: "linux".into(), user: "user".into(), host: "host".into(), fingerprint: "fingerprint".into(), role: Role::Node, status: NodeStatus::Offline, bound_at: 1, last_seen: None, client_version: None, inventory_json: None }).unwrap();
+        let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        for (request, actor) in [
+            (serde_json::json!({"id":1,"op":"exec","node":"alpha","argv":["true"],"actor":"mcp"}), "mcp"),
+            (serde_json::json!({"id":1,"op":"exec","node":"alpha","argv":["true"]}), "operator"),
+            (serde_json::json!({"id":1,"op":"fs","action":"stat","node":"alpha","path":"/","actor":"mcp"}), "mcp"),
+            (serde_json::json!({"id":1,"op":"inventory","node":"alpha","refresh":true,"actor":"mcp"}), "mcp"),
+        ] {
+            let mut stream = UnixStream::connect(dir.join("operator.sock")).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            writeln!(stream, "{request}").unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(response["error"]["code"], "offline");
+            assert_eq!(store.list_audit().unwrap().last().unwrap().actor, actor);
+        }
+        let before = store.list_audit().unwrap().len();
+        let mut stream = UnixStream::connect(dir.join("operator.sock")).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        writeln!(stream, "{}", serde_json::json!({"id":1,"op":"exec","node":"alpha","argv":["true"],"actor":"bogus"})).unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["error"]["code"], "invalid");
+        assert_eq!(store.list_audit().unwrap().len(), before);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
 #[test]
 fn operator_op_wire_roundtrip() {
     use nova_core::daemon::operator::Op;

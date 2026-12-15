@@ -51,11 +51,19 @@ pub struct Reconnect {
 
 pub struct Runtime<'a> {
     store: &'a Store,
+    actor: &'a str,
 }
 
 impl<'a> Runtime<'a> {
     pub fn new(store: &'a Store) -> Self {
-        Self { store }
+        Self {
+            store,
+            actor: ACTOR,
+        }
+    }
+
+    pub(crate) fn for_actor(store: &'a Store, actor: &'a str) -> Self {
+        Self { store, actor }
     }
 
     fn audit(
@@ -68,7 +76,7 @@ impl<'a> Runtime<'a> {
     ) -> Result<()> {
         self.store.append_audit(&NewAuditEntry {
             ts,
-            actor: ACTOR.into(),
+            actor: self.actor.into(),
             action: action.into(),
             target_node: Some(node.into()),
             params_json: params,
@@ -282,6 +290,9 @@ impl<'a> Runtime<'a> {
                 // Keep the validated opt-in so a failed send can requeue it.
                 task.ttl_secs = r.queue_ttl_secs;
                 st.insert_task(&task)?;
+                if self.actor != ACTOR {
+                    self.audit(now, "task.dispatched", &node.id, task_params(&task), "ok")?;
+                }
                 return Ok(Dispatch::Deliver(task));
             }
             match r.queue_ttl_secs {

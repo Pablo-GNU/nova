@@ -47,7 +47,7 @@ impl ServeHandle {
         request: DispatchRequest,
         envelope: Envelope,
     ) -> Result<Dispatched, Error> {
-        dispatch(&self.shared, request, envelope).await
+        dispatch(&self.shared, request, envelope, "core").await
     }
 
     /// Test hook for shortening the inventory response deadline.
@@ -75,6 +75,7 @@ pub(super) async fn dispatch(
     shared: &Shared,
     request: DispatchRequest,
     envelope: Envelope,
+    actor: &str,
 ) -> Result<Dispatched, Error> {
     let saved = nova_proto::decode_frame(&request.request_json)?;
     if request.task_id != envelope.id
@@ -93,7 +94,7 @@ pub(super) async fn dispatch(
         // Keep the node lookup in the same transaction as dispatch: a lookup
         // failure must roll back a newly Running task before a guard exists.
         let (outcome, session_node) = guard.0.transaction(|store| {
-            let outcome = Runtime::new(store).dispatch(request, now())?;
+            let outcome = Runtime::for_actor(store, actor).dispatch(request, now())?;
             let session_node = match &outcome {
                 Dispatch::Deliver(task) => {
                     let node = store.get_node(&task.node_id)?;
