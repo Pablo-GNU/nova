@@ -310,6 +310,7 @@ async fn approve_reports_already_bound_and_records_nothing() {
         });
         let p = other.pairing();
         let pend = PendingNode {
+            parent_id: None,
             id: "win-desktop".into(),
             name: "win-desktop".into(),
             address: "127.0.0.1".into(),

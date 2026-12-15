@@ -9,14 +9,17 @@ use std::cell::Cell;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Ordered migrations; index `i` upgrades `user_version` `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[MIGRATION_1];
+const MIGRATIONS: &[&str] = &[
+    MIGRATION_1,
+    "ALTER TABLE pending_nodes ADD COLUMN parent_id TEXT NULL;",
+];
 
 const MIGRATION_1: &str = "
 CREATE TABLE nodes (
@@ -218,6 +221,7 @@ pub struct Node {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingNode {
     pub id: String,
+    pub parent_id: Option<String>,
     pub name: String,
     pub address: String,
     pub pairing_endpoint: String,
@@ -586,9 +590,18 @@ impl Store {
                 supported: SCHEMA_VERSION,
             });
         }
-        for (i, sql) in MIGRATIONS.iter().enumerate().skip(found as usize) {
-            tx.execute_batch(sql)?;
-            tx.pragma_update(None, "user_version", (i + 1) as u32)?;
+        if found == 0 {
+            let schema = MIGRATION_1.replace(
+                "    expires_at INTEGER NOT NULL\n);",
+                "    expires_at INTEGER NOT NULL,\n    parent_id TEXT NULL\n);",
+            );
+            tx.execute_batch(&schema)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        } else {
+            for (i, sql) in MIGRATIONS.iter().enumerate().skip(found as usize) {
+                tx.execute_batch(sql)?;
+                tx.pragma_update(None, "user_version", (i + 1) as u32)?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -797,8 +810,8 @@ impl Store {
         )?;
             tx.execute(
             "INSERT INTO pending_nodes (id, name, address, pairing_endpoint, os, user, fingerprint,
-                app, role, source, first_seen, expires_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                app, role, source, first_seen, expires_at, parent_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![
                 p.id,
                 p.name,
@@ -811,10 +824,74 @@ impl Store {
                 p.role.map(Role::as_str),
                 p.source.as_str(),
                 p.first_seen,
-                p.expires_at
+                p.expires_at,
+                p.parent_id
             ],
         )?;
             Ok(())
+        })
+    }
+
+    /// Insert or refresh a relayed child. The address is `via <parent>`; no pairing
+    /// endpoint or certificate is associated with this pending record.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_pending_child(
+        &self,
+        id: &str,
+        parent_id: &str,
+        name: &str,
+        os: &str,
+        user: &str,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<()> {
+        let Some((parent, child)) = id.split_once('/') else {
+            return Err(Error::InvalidState("invalid child id".into()));
+        };
+        if parent != parent_id
+            || parent.is_empty()
+            || child.is_empty()
+            || id.len() > 128
+            || !id
+                .chars()
+                .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '.' | '_' | '-' | '/'))
+            || child.contains('/')
+        {
+            return Err(Error::InvalidState("invalid child id".into()));
+        }
+        self.transaction(|s| {
+            s.exec_target(parent_id)?;
+            let fingerprint = format!("child:{id}");
+            let first_seen = match s.get_pending(id) {
+                Ok(old)
+                    if old.parent_id.as_deref() == Some(parent_id)
+                        && old.fingerprint == fingerprint =>
+                {
+                    s.delete_pending(id)?;
+                    old.first_seen
+                }
+                Ok(_) => return Err(Error::Constraint("pending id already in use".into())),
+                Err(Error::NotFound { .. }) => now,
+                Err(e) => return Err(e),
+            };
+            s.insert_pending(
+                &PendingNode {
+                    id: id.into(),
+                    parent_id: Some(parent_id.into()),
+                    name: name.into(),
+                    address: format!("via {parent_id}"),
+                    pairing_endpoint: String::new(),
+                    os: os.into(),
+                    user: user.into(),
+                    fingerprint,
+                    app: App::Client,
+                    role: None,
+                    source: PendingSource::Relayed,
+                    first_seen,
+                    expires_at,
+                },
+                now,
+            )
         })
     }
 
@@ -1341,6 +1418,7 @@ fn node_row(r: &Row) -> rusqlite::Result<Node> {
 fn pending_row(r: &Row) -> rusqlite::Result<PendingNode> {
     Ok(PendingNode {
         id: r.get("id")?,
+        parent_id: r.get("parent_id")?,
         name: r.get("name")?,
         address: r.get("address")?,
         pairing_endpoint: r.get("pairing_endpoint")?,

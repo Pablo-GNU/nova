@@ -41,7 +41,8 @@ The operator socket accepts `{"id":1,"op":"fs","action":"list","node":"desk","pa
 
 ## Schema
 
-Versioned with `PRAGMA user_version` (`SCHEMA_VERSION = 1`). `Store::open` applies pending
+Versioned with `PRAGMA user_version` (`SCHEMA_VERSION = 2`). Version 2 adds nullable
+`pending_nodes.parent_id` without rebuilding the table; existing rows retain NULL. `Store::open` applies pending
 migrations in one transaction, so re-opening is idempotent; a database newer than the code is
 refused (`Error::UnsupportedSchema`). Foreign keys are on.
 
@@ -99,7 +100,10 @@ Task transitions are single `UPDATE ... WHERE state IN (allowed sources)` statem
 connections cannot both win. `start_task(id, now)` also refuses a queued task whose TTL elapsed at
 `now`, with an `InvalidState` message saying "TTL elapsed" (a wrong-state refusal says
 "<from> -> <to> not allowed"). `insert_pending(p, now)` atomically replaces an expired entry with the same id or
-fingerprint. Invalid enum text stored in the database surfaces as `Error::Corrupt`.
+fingerprint. `upsert_pending_child` inserts or refreshes a relayed child of an approved,
+non-revoked node. It uses address `via <parent>`, an empty pairing endpoint, and the synthetic
+fingerprint `child:<parent>/<child>`; refresh preserves `first_seen`. This is storage support
+only and does not approve or route the child. Invalid enum text stored in the database surfaces as `Error::Corrupt`.
 
 ## Audit chain
 

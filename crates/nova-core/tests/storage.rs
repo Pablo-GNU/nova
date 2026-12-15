@@ -27,6 +27,7 @@ fn node(id: &str) -> Node {
 
 fn pending(id: &str, fp: &str, expires_at: i64) -> PendingNode {
     PendingNode {
+        parent_id: None,
         id: id.into(),
         name: "n".into(),
         address: "10.0.0.2".into(),
@@ -98,7 +99,7 @@ fn file_db() -> (tempfile::TempDir, std::path::PathBuf) {
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(SCHEMA_VERSION, 2);
 }
 
 #[test]
@@ -836,8 +837,8 @@ fn invalid_stored_enum_is_corrupt() {
         .execute_batch(
             "DROP TABLE pending_nodes;
              CREATE TABLE pending_nodes (id, name, address, pairing_endpoint, os, user,
-                fingerprint, app, role, source, first_seen, expires_at);
-             INSERT INTO pending_nodes VALUES ('x','n','a','e','o','u','f','client',NULL,'bogus',1,99);
+                fingerprint, app, role, source, first_seen, expires_at, parent_id);
+             INSERT INTO pending_nodes VALUES ('x','n','a','e','o','u','f','client',NULL,'bogus',1,99,NULL);
              DROP TABLE tasks;
              CREATE TABLE tasks (id, node_id, kind, request_json, state, created_at,
                 started_at, finished_at, exit_code, ttl);
@@ -1254,9 +1255,9 @@ fn invalid_stored_role_is_corrupt() {
         .execute_batch(
             "DROP TABLE pending_nodes;
              CREATE TABLE pending_nodes (id, name, address, pairing_endpoint, os, user,
-                fingerprint, app, role, source, first_seen, expires_at);
-             INSERT INTO pending_nodes VALUES ('x','n','a','e','o','u','f','client','root','mdns',1,99);
-             INSERT INTO pending_nodes VALUES ('y','n','a','e','o','u','g','tv',NULL,'mdns',1,99);",
+                fingerprint, app, role, source, first_seen, expires_at, parent_id);
+             INSERT INTO pending_nodes VALUES ('x','n','a','e','o','u','f','client','root','mdns',1,99,NULL);
+             INSERT INTO pending_nodes VALUES ('y','n','a','e','o','u','g','tv',NULL,'mdns',1,99,NULL);",
         )
         .unwrap();
     assert!(matches!(s.get_pending("x"), Err(Error::Corrupt(m)) if m.contains("root")));
@@ -1535,4 +1536,99 @@ fn transaction_ended_by_sqlite_is_a_hard_error() {
     assert_eq!(actions, ["before"]);
     s.append_audit(&audit_entry("after")).unwrap();
     assert_eq!(s.verify_chain().unwrap(), ChainStatus::Valid { entries: 2 });
+}
+
+#[test]
+fn migrate_exact_v1_preserves_records_and_chain() {
+    let (_d, path) = file_db();
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(include_str!("fixtures/schema-v1.sql"))
+        .unwrap();
+    c.pragma_update(None, "user_version", 1).unwrap();
+    c.execute_batch("INSERT INTO nodes (id,display_name,os,user,host,fingerprint,status,bound_at)
+        VALUES ('win-desktop','name-win-desktop','linux','pablo','h','fp-win-desktop','offline',100);
+        INSERT INTO pending_nodes (id,name,address,pairing_endpoint,os,user,fingerprint,source,first_seen,expires_at)
+        VALUES ('old','n','a','e','o','u','old-fp','mdns',10,200);").unwrap();
+    let e = new_entry(1);
+    let hash = audit_hash(1, &e, GENESIS_PREV_HASH);
+    c.execute(
+        "INSERT INTO audit_log VALUES (1,?1,?2,?3,?4,?5,?6,?7,?8)",
+        rusqlite::params![
+            e.ts,
+            e.actor,
+            e.action,
+            e.target_node,
+            e.params_json,
+            e.outcome,
+            GENESIS_PREV_HASH,
+            hash
+        ],
+    )
+    .unwrap();
+    drop(c);
+    for _ in 0..2 {
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 2);
+        assert_eq!(s.get_node("win-desktop").unwrap().display_name, "name-win-desktop");
+        let p = s.get_pending("old").unwrap();
+        assert_eq!(p.fingerprint, "old-fp");
+        assert_eq!(p.parent_id, None);
+        assert_eq!(s.verify_chain().unwrap(), ChainStatus::Valid { entries: 1 });
+        assert_eq!(s.list_audit().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn pending_children_refresh_coexist_and_validate() {
+    let s = mem();
+    s.insert_node(&node("win-desktop")).unwrap();
+    s.upsert_pending_child("win-desktop/wsl", "win-desktop", "old", "linux", "u", 10, 100)
+        .unwrap();
+    s.upsert_pending_child("win-desktop/wsl", "win-desktop", "new", "debian", "v", 20, 200)
+        .unwrap();
+    s.upsert_pending_child("win-desktop/other", "win-desktop", "other", "linux", "u", 20, 200)
+        .unwrap();
+    let p = s.get_pending("win-desktop/wsl").unwrap();
+    assert_eq!(
+        (
+            p.parent_id.as_deref(),
+            p.name.as_str(),
+            p.os.as_str(),
+            p.user.as_str()
+        ),
+        (Some("win-desktop"), "new", "debian", "v")
+    );
+    assert_eq!(
+        (
+            p.fingerprint.as_str(),
+            p.address.as_str(),
+            p.first_seen,
+            p.expires_at
+        ),
+        ("child:win-desktop/wsl", "via win-desktop", 10, 200)
+    );
+    let before = s.list_pending(20).unwrap();
+    assert_eq!(before.len(), 2);
+    for (id, parent) in [
+        ("win-desktop", "win-desktop"),
+        ("win-desktop/", "win-desktop"),
+        ("/wsl", ""),
+        ("win-desktop/a/b", "win-desktop"),
+        ("other/wsl", "win-desktop"),
+        ("win-desktop/W", "win-desktop"),
+        ("missing/x", "missing"),
+    ] {
+        assert!(
+            s.upsert_pending_child(id, parent, "x", "x", "x", 20, 200)
+                .is_err(),
+            "{id}"
+        );
+        assert_eq!(s.list_pending(20).unwrap(), before);
+    }
+    s.set_node_status("win-desktop", NodeStatus::Revoked).unwrap();
+    assert!(matches!(
+        s.upsert_pending_child("win-desktop/wsl", "win-desktop", "x", "x", "x", 20, 200),
+        Err(Error::NotFound { .. })
+    ));
+    assert_eq!(s.list_pending(20).unwrap(), before);
 }
