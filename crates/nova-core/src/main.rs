@@ -43,15 +43,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Init { state_dir, name } => (state_dir, name),
         Command::Serve { state_dir, listen } => {
             tokio::runtime::Runtime::new()?.block_on(async {
-                let server = nova_core::daemon::serve::start(nova_core::daemon::serve::Config { state_dir, listen }).await.map_err(|e| e.to_string())?;
+                let mut server = nova_core::daemon::serve::start(nova_core::daemon::serve::Config { state_dir, listen }).await.map_err(|e| e.to_string())?;
                 eprintln!("listening on {}", server.local_addr);
                 #[cfg(unix)]
                 {
                     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
-                    tokio::select! { result = tokio::signal::ctrl_c() => { result.map_err(|e| e.to_string())?; }, _ = term.recv() => {} }
+                    tokio::select! { result = tokio::signal::ctrl_c() => { result.map_err(|e| e.to_string())?; }, _ = term.recv() => {}, result = server.finished() => return Err(format!("server stopped unexpectedly: {result:?}")) }
                 }
                 #[cfg(not(unix))]
-                tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
+                tokio::select! { result = tokio::signal::ctrl_c() => { result.map_err(|e| e.to_string())?; }, result = server.finished() => return Err(format!("server stopped unexpectedly: {result:?}")) }
                 server.shutdown().await;
                 Ok::<(), String>(())
             })?;

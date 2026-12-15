@@ -10,7 +10,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -30,6 +30,10 @@ pub struct ServeHandle {
     task: JoinHandle<()>,
 }
 impl ServeHandle {
+    pub async fn finished(&mut self) -> Result<(), tokio::task::JoinError> {
+        (&mut self.task).await
+    }
+
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
         let _ = self.task.await;
@@ -96,12 +100,17 @@ pub async fn start_with_outbound_gate(
     let (stop, mut shutdown) = watch::channel(false);
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
+        let mut delay = Duration::from_millis(50);
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,
                 result = listener.accept() => match result {
-                    Ok((tcp, _)) => { tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone())); },
-                    Err(e) => { eprintln!("accept: {e}"); break; }
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone())); },
+                    Err(e) => {
+                        eprintln!("accept: {e}");
+                        tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
+                        delay = next_accept_delay(delay, false);
+                    }
                 },
                 Some(result) = tasks.join_next(), if !tasks.is_empty() => { if let Err(e) = result { eprintln!("connection task: {e}"); } }
             }
@@ -117,6 +126,14 @@ pub async fn start_with_outbound_gate(
         stop,
         task,
     })
+}
+
+fn next_accept_delay(delay: Duration, success: bool) -> Duration {
+    if success {
+        Duration::from_millis(50)
+    } else {
+        (delay * 2).min(Duration::from_secs(1))
+    }
 }
 
 struct SessionEntry {
@@ -264,5 +281,28 @@ async fn connection(
         if let Some(handoff) = handoff {
             handoff.notify_one();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_backoff_doubles_caps_and_resets() {
+        let initial = Duration::from_millis(50);
+        assert_eq!(
+            next_accept_delay(initial, false),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            next_accept_delay(Duration::from_millis(800), false),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            next_accept_delay(Duration::from_secs(1), false),
+            Duration::from_secs(1)
+        );
+        assert_eq!(next_accept_delay(Duration::from_secs(1), true), initial);
     }
 }
