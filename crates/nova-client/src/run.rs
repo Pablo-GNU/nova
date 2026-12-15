@@ -138,39 +138,10 @@ pub async fn serve_with_child(
     shutdown: impl Future<Output = ()>,
     child: Option<ChildConfig>,
 ) -> Result<(), String> {
-    let (child_tx, mut child_output) = mpsc::channel(QUEUE_CAPACITY);
+    let (child_tx, child_output) = mpsc::channel(QUEUE_CAPACITY);
     let (forward_tx, child_rx) = mpsc::channel(256);
-    let (online, mut state) = tokio::sync::watch::channel(false);
-    let forwarding = tokio::spawn(async move {
-        let mut last_terminal_drop = None;
-        while let Some(message) = child_output.recv().await {
-            if child_terminal(&message) {
-                match forward_tx.try_send(message) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Closed(_)) => break,
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        // Drop the newest terminal when the bounded offline queue is full.
-                        let now = tokio::time::Instant::now();
-                        if last_terminal_drop
-                            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(10))
-                        {
-                            eprintln!("dropping child terminal: output queue full");
-                            last_terminal_drop = Some(now);
-                        }
-                    }
-                }
-                continue;
-            }
-            if !*state.borrow_and_update() {
-                eprintln!("dropping child output while core is offline");
-                continue;
-            }
-            tokio::select! {
-                result = forward_tx.send(message) => if result.is_err() { break; },
-                _ = state.changed() => eprintln!("dropping child output while core is offline"),
-            }
-        }
-    });
+    let (online, state) = tokio::sync::watch::channel(false);
+    let forwarding = tokio::spawn(forward_child_output(child_output, forward_tx, state));
     let relay = child
         .map(|child| {
             let id = format!("{}/{}", credentials.node_id, child.name);
@@ -204,6 +175,59 @@ pub async fn serve_with_child(
     }
     forwarding.abort();
     result
+}
+
+async fn forward_child_output(
+    mut child_output: mpsc::Receiver<nova_proto::Envelope>,
+    forward_tx: mpsc::Sender<nova_proto::Envelope>,
+    mut state: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut last_terminal_drop = None;
+    while let Some(message) = child_output.recv().await {
+        if child_terminal(&message) {
+            let mut message = message;
+            loop {
+                if *state.borrow_and_update() {
+                    tokio::select! {
+                        permit = forward_tx.reserve() => match permit {
+                            Ok(permit) => { permit.send(message); break; }
+                            Err(_) => return,
+                        },
+                        changed = state.changed() => if changed.is_err() { return; },
+                    }
+                } else {
+                    match forward_tx.try_send(message) {
+                        Ok(()) => break,
+                        Err(mpsc::error::TrySendError::Closed(_)) => return,
+                        Err(mpsc::error::TrySendError::Full(rejected)) => {
+                            // Recheck the state if the connection changed during try_send.
+                            if *state.borrow_and_update() {
+                                message = rejected;
+                                continue;
+                            }
+                            let now = tokio::time::Instant::now();
+                            if last_terminal_drop.is_none_or(|last| {
+                                now.duration_since(last) >= Duration::from_secs(10)
+                            }) {
+                                eprintln!("dropping child terminal while offline: output queue full; task ref: {}", rejected.r#ref.as_deref().unwrap_or("<none>"));
+                                last_terminal_drop = Some(now);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if !*state.borrow_and_update() {
+            eprintln!("dropping child output while core is offline");
+            continue;
+        }
+        tokio::select! {
+            result = forward_tx.send(message) => if result.is_err() { break; },
+            _ = state.changed() => eprintln!("dropping child output while core is offline"),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -269,7 +293,7 @@ where
     let mut pending = None;
     tokio::pin!(shutdown);
     let mut attempts = 0u32;
-    let mut diagnostics = vec![(String::new(), 0u32); dialers.len()];
+    let mut diagnostics = vec![(None, 0u32); dialers.len()];
     loop {
         let mut session = loop {
             let mut connected = None;
@@ -293,12 +317,12 @@ where
                         if matches!(error, LinkError::NotEnrolled(_)) {
                             not_enrolled = true;
                         }
-                        let detail = error.to_string();
+                        let kind = std::mem::discriminant(&error);
                         let (previous, count) = &mut diagnostics[index];
                         *count = count.saturating_add(1);
-                        if *previous != detail || *count >= DIAGNOSTIC_INTERVAL {
-                            eprintln!("core {}: {}", dialer.addr, detail);
-                            *previous = detail;
+                        if *previous != Some(kind) || *count >= DIAGNOSTIC_INTERVAL {
+                            eprintln!("core {}: {}", dialer.addr, error);
+                            *previous = Some(kind);
                             *count = 0;
                         }
                     }
@@ -425,6 +449,34 @@ mod tests {
     use nova_pki::{Ca, PkiKey, Role};
     use nova_proto::{Envelope, FsList};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn connected_child_terminals_wait_for_capacity() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (input, output) = mpsc::channel(2);
+            let (forward, mut received) = mpsc::channel(1);
+            let (_online, state) = tokio::sync::watch::channel(true);
+            let handler = Handler::new("node/child", mpsc::channel(1).0);
+            let first = handler.error("first", nova_proto::ErrorCode::Invalid, "first");
+            let second = handler.error("second", nova_proto::ErrorCode::Invalid, "second");
+            forward.send(first).await.unwrap();
+            let task = tokio::spawn(forward_child_output(output, forward, state));
+            input.send(second).await.unwrap();
+            drop(input);
+            tokio::task::yield_now().await;
+            assert_eq!(
+                received.recv().await.unwrap().r#ref.as_deref(),
+                Some("first")
+            );
+            assert_eq!(
+                received.recv().await.unwrap().r#ref.as_deref(),
+                Some("second")
+            );
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn inventory_error_keeps_serving_and_retries_on_reconnect() {

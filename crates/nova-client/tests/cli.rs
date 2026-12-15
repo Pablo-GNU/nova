@@ -401,6 +401,106 @@ fn reset_recovers_missing_or_corrupt_identity() {
 }
 
 #[test]
+fn reset_refuses_damaged_pin_with_loadable_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = PairingClient::open(
+        dir.path(),
+        App::Client,
+        ClientInfo {
+            name: "test".into(),
+            os: "test".into(),
+            user: "test".into(),
+        },
+    )
+    .unwrap();
+    let fingerprint = client.fingerprint();
+    drop(client);
+    std::fs::write(dir.path().join("bound.json"), b"damaged pin").unwrap();
+    let output = command(dir.path(), &["reset"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.is_empty());
+    assert_eq!(
+        std::fs::read(dir.path().join("bound.json")).unwrap(),
+        b"damaged pin"
+    );
+    std::fs::remove_file(dir.path().join("bound.json")).unwrap();
+    assert_eq!(
+        command(dir.path(), &["fingerprint"]).stdout,
+        format!("{fingerprint}\n").as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn reset_refuses_wrong_app_even_with_yes() {
+    use std::sync::Arc;
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let client = PairingClient::open(
+            dir.path(),
+            App::Control,
+            ClientInfo {
+                name: "test".into(),
+                os: "test".into(),
+                user: "test".into(),
+            },
+        )
+        .unwrap();
+        let fingerprint = client.fingerprint();
+        let listener = client
+            .start(Arc::new(NoopAnnouncer), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let ca = nova_pki::Ca::generate(now).unwrap();
+        let mut contact = nova_pair::connect(&listener.endpoint.to_string(), None)
+            .await
+            .unwrap();
+        let cert = ca
+            .issue_client(
+                &contact.fetch_csr().await.unwrap(),
+                "control",
+                App::Control.role(),
+                now,
+            )
+            .unwrap();
+        let bundle = nova_pair::Bundle {
+            node_id: "control".into(),
+            role: "control".into(),
+            nonce: contact.hello.nonce.clone(),
+            core_addrs: vec!["127.0.0.1:7443".into()],
+            ca_cert: nova_pair::hex(ca.cert_der()),
+            client_cert: nova_pair::hex(&cert.der),
+        };
+        contact
+            .send_bundle(&bundle.sign(&ca).unwrap())
+            .await
+            .unwrap();
+        listener.wait().await;
+        drop(client);
+        let pin = std::fs::read(dir.path().join("bound.json")).unwrap();
+        for args in [&["reset"][..], &["reset", "--yes"][..]] {
+            let output = command(dir.path(), args);
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            assert!(!output.stderr.is_empty());
+            assert_eq!(std::fs::read(dir.path().join("bound.json")).unwrap(), pin);
+            assert_eq!(
+                PairingClient::inspect(dir.path(), App::Control)
+                    .unwrap()
+                    .fingerprint,
+                fingerprint
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
 fn help_and_unknown_command() {
     let dir = tempfile::tempdir().unwrap();
     let help = command(dir.path(), &["--help"]);

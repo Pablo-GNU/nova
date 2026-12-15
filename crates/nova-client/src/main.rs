@@ -160,6 +160,19 @@ fn execute(cli: Cli) -> Result<(), String> {
                 println!("not bound; nothing to reset");
                 return Ok(());
             }
+            if let Err(error) = &snapshot {
+                // Only an absent or unparseable identity is eligible for automatic recovery.
+                // A loadable identity with an invalid pin may belong to a different app.
+                match nova_pki::PkiKey::load(&dir.join("identity.pem")) {
+                    Err(nova_pki::Error::Io(e))
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                        ) => {}
+                    Err(nova_pki::Error::InvalidMaterial(_)) => {}
+                    _ => return Err(format!("cannot inspect state; refusing reset: {error}")),
+                }
+            }
             if !yes && snapshot.is_ok() {
                 eprint!("Forget the pinned core and rotate the identity? [y/N] ");
                 io::stderr().flush().map_err(|e| e.to_string())?;
