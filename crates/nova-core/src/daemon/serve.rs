@@ -670,10 +670,18 @@ async fn connection(
                                         close_subscriber(&mut guard.2, &task.id, "task expired");
                                     }
                                     for task in reconnect.deliver {
-                                        match nova_proto::decode_frame(&task.request_json) {
-                                            Ok(envelope) if envelope.id == task.id && envelope.node == task.node_id && envelope.message.type_name() == task.kind && matches!(envelope.message, Message::ExecRequest(_) | Message::ExecStdin(_) | Message::ExecCancel(_) | Message::FsList(_) | Message::FsRead(_) | Message::FsWrite(_) | Message::FsMkdir(_)) => pending.push_back(envelope),
-                                            _ => {
-                                                if let Err(error) = guard.0.finish_task(&task.id, storage::TaskState::Failed, now(), None) { eprintln!("invalid queued child task: {error}"); }
+                                        let decoded = nova_proto::decode_frame(&task.request_json).map_err(|e| e.to_string()).and_then(|envelope| {
+                                            if envelope.id == task.id && envelope.node == task.node_id && envelope.message.type_name() == task.kind && matches!(envelope.message, Message::ExecRequest(_) | Message::ExecStdin(_) | Message::ExecCancel(_) | Message::FsList(_) | Message::FsRead(_) | Message::FsWrite(_) | Message::FsMkdir(_)) { Ok(envelope) } else { Err("queued request does not match task".to_string()) }
+                                        });
+                                        match decoded {
+                                            Ok(envelope) => pending.push_back(envelope),
+                                            Err(reason) => {
+                                                let at = now();
+                                                if let Err(error) = guard.0.transaction(|store| {
+                                                    store.finish_task(&task.id, storage::TaskState::Failed, at, None)?;
+                                                    store.append_audit(&storage::NewAuditEntry { ts: at, actor: "core".into(), action: "task.undeliverable".into(), target_node: Some(task.node_id.clone()), params_json: serde_json::json!({"task": task.id, "reason": reason}).to_string(), outcome: "failed".into() })?;
+                                                    Ok(())
+                                                }) { eprintln!("fail queued task: {error}"); }
                                                 guard.2.remove(&task.id);
                                             }
                                         }
@@ -1014,29 +1022,28 @@ async fn forward_unwritten(
 ) {
     let mut envelopes = unwritten.into_iter();
     while let Some(envelope) = envelopes.next() {
+        if envelope.node != id {
+            let Ok(mut guard) = shared.lock() else { return };
+            let online = guard
+                .1
+                .get(id)
+                .is_some_and(|entry| entry.sender.same_channel(&sender))
+                && guard.0.get_node(&envelope.node).is_ok_and(|node| {
+                    node.parent_id.as_deref() == Some(id)
+                        && node.status == storage::NodeStatus::Online
+                });
+            if !online {
+                let (store, _, subscribers, ..) = &mut *guard;
+                recover_unwritten(store, subscribers, id, &[envelope]);
+                continue;
+            }
+        }
         if let Err(error) = sender.send(envelope).await {
             eprintln!("replacement delivery failed for node {id}");
             if let Ok(mut guard) = shared.lock() {
-                let ids: Vec<_> = std::iter::once(error.0)
-                    .chain(envelopes)
-                    .filter_map(|envelope| match guard.0.get_task(&envelope.id) {
-                        Ok(_) => Some(envelope.id),
-                        Err(e) => {
-                            eprintln!("unknown unwritten task {}: {e}", envelope.id);
-                            None
-                        }
-                    })
-                    .collect();
-                match Runtime::new(&guard.0).requeue_undelivered(id, &ids, now()) {
-                    Ok(tasks) => {
-                        for task in tasks {
-                            if task.state != storage::TaskState::Queued {
-                                close_subscriber(&mut guard.2, &task.id, "node went offline");
-                            }
-                        }
-                    }
-                    Err(e) => eprintln!("requeue: {e}"),
-                }
+                let remaining: Vec<_> = std::iter::once(error.0).chain(envelopes).collect();
+                let (store, _, subscribers, ..) = &mut *guard;
+                recover_unwritten(store, subscribers, id, &remaining);
             }
             break;
         }

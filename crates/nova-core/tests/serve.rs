@@ -590,6 +590,28 @@ async fn dispatch_subscribes_online_and_queued_results() {
 }
 
 #[tokio::test]
+async fn corrupt_queued_child_is_audited() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let mut child = store.get_node("node").unwrap();
+        child.id = "node/wsl".into(); child.parent_id = Some("node".into()); child.fingerprint = "child".into();
+        store.insert_node(&child).unwrap();
+        let (mut r, mut e) = dispatch_request("bad-child", Some(60));
+        e.node = child.id.clone(); r.node_id = e.node.clone(); r.request_json = serde_json::to_string(&e).unwrap();
+        assert!(matches!(server.dispatch(r, e).await.unwrap().outcome, Dispatch::Queued(_)));
+        let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+        db.execute("UPDATE tasks SET request_json = '{' WHERE id = 'bad-child'", []).unwrap();
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        let report = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"report","node":"node/wsl","type":"inventory.report","ref":null,"payload":{"hostname":"wsl","os":"linux","os_version":"1","arch":"x","user":"u","cpu_cores":1,"ram_total_bytes":2,"disk_total_bytes":3,"ips":[],"tools":[]}}).to_string()).unwrap();
+        client.send(&report).await.unwrap();
+        while store.get_task("bad-child").unwrap().state != Failed { tokio::task::yield_now().await; }
+        assert!(store.list_audit().unwrap().iter().any(|a| a.action == "task.undeliverable" && a.target_node.as_deref() == Some("node/wsl") && a.params_json.contains("malformed envelope")));
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn child_presence_is_reset_on_parent_replacement() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, dial, _gate, handoff) = gated_fixture().await;
@@ -603,9 +625,13 @@ async fn child_presence_is_reset_on_parent_replacement() {
         let report = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"report","node":"node/wsl","type":"inventory.report","ref":null,"payload":{"hostname":"wsl","os":"linux","os_version":"1","arch":"x","user":"u","cpu_cores":1,"ram_total_bytes":2,"disk_total_bytes":3,"ips":[],"tools":[]}}).to_string()).unwrap();
         client.send(&report).await.unwrap();
         while store.get_node("node/wsl").unwrap().status != NodeStatus::Online { tokio::task::yield_now().await; }
+        let (mut request, mut envelope) = dispatch_request("unwritten-child", Some(60));
+        envelope.node = "node/wsl".into(); request.node_id = envelope.node.clone(); request.request_json = serde_json::to_string(&envelope).unwrap();
+        assert!(matches!(server.dispatch(request, envelope).await.unwrap().outcome, Dispatch::Deliver(_)));
         let (_replacement, _) = dial.connect(&hello(), Some(1)).await.unwrap();
         handoff.notified().await;
         assert_eq!(store.get_node("node/wsl").unwrap().status, NodeStatus::Offline);
+        assert_eq!(store.get_task("unwritten-child").unwrap().state, Queued);
         drop(client);
         server.shutdown().await;
     }).await.unwrap();
