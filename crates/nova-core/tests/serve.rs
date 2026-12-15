@@ -98,6 +98,7 @@ async fn gated_fixture() -> (
         Some(receiver),
         Some(handoff.clone()),
         Duration::from_millis(50),
+        Duration::from_millis(300),
     )
     .await
     .unwrap();
@@ -441,7 +442,11 @@ async fn dispatch_backpressure_times_out_busy() {
             ));
         }
         let (request, envelope) = dispatch_request("busy", Some(60));
-        let result = server.dispatch(request, envelope).await.unwrap();
+        let result =
+            tokio::time::timeout(Duration::from_secs(2), server.dispatch(request, envelope))
+                .await
+                .expect("dispatch must use the injected short deadline")
+                .unwrap();
         assert!(matches!(
             result.outcome,
             Dispatch::Rejected {
@@ -1085,7 +1090,13 @@ async fn risk4_cancel() {
         wait_status(&st, NodeStatus::Online).await;
         fill(&s).await;
         let (r, e) = dispatch_request("cancel", Some(60));
-        let _ = tokio::time::timeout(Duration::from_millis(100), s.dispatch(r, e)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), s.dispatch(r, e))
+                .await
+                .is_err()
+        );
+        assert_eq!(st.get_task("cancel").unwrap().state, Failed);
+        assert!(!s.has_subscriber("cancel"));
         drop(a);
         wait_status(&st, NodeStatus::Offline).await;
         tokio::time::sleep(Duration::from_millis(150)).await;

@@ -188,7 +188,7 @@ session write starts, it completes or reaches its own write deadline before shut
 is handled, avoiding cancellation of a possibly delivered frame. Cancelling dispatch before hand-off removes its subscriber and applies the runtime's
 undelivered requeue/fail rules; after hand-off the session owns delivery. Recovery on cancellation
 is best effort if storage or the shared lock fails, and such failures are logged.
-Subscriber sends never block: stream messages may be dropped under backpressure (counted in the log),
+Subscriber sends never block: stream messages may be dropped under backpressure (the first drop and final per-task count are logged),
 while one channel slot is reserved for the terminal envelope. A closed receiver cannot receive it.
 Terminals for tasks that were not running are ignored rather than closing their subscriber.
 Every 30 seconds the daemon sweeps expired queued tasks and closes subscribers of terminal tasks

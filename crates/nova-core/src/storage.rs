@@ -991,6 +991,15 @@ impl Store {
         Ok(())
     }
 
+    /// Running interactive tasks whose subscribers should close on node disconnect.
+    pub(crate) fn running_interactive_task_ids(&self, node: &str) -> Result<Vec<String>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id FROM tasks WHERE node_id = ?1 AND state = 'running' AND ttl IS NULL",
+        )?;
+        let ids = statement.query_map([node], |row| row.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn get_task(&self, id: &str) -> Result<Task> {
         self.conn
             .query_row("SELECT * FROM tasks WHERE id = ?1", [id], task_row)

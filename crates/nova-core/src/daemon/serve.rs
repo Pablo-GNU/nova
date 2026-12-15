@@ -49,6 +49,12 @@ impl ServeHandle {
         dispatch(&self.shared, request, envelope).await
     }
 
+    /// Test hook for inspecting cancellation cleanup.
+    #[doc(hidden)]
+    pub fn has_subscriber(&self, id: &str) -> bool {
+        self.shared.lock().unwrap().2.contains_key(id)
+    }
+
     pub async fn finished(&mut self) -> Result<(), tokio::task::JoinError> {
         (&mut self.task).await
     }
@@ -73,7 +79,7 @@ pub(super) async fn dispatch(
             storage::Error::InvalidState("dispatch request and envelope differ".into()).into(),
         );
     }
-    let (mut outcome, mut subscriber, sender, mut cancellation) = {
+    let (mut outcome, mut subscriber, sender, mut cancellation, send_timeout) = {
         let mut guard = shared
             .lock()
             .map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
@@ -101,13 +107,13 @@ pub(super) async fn dispatch(
         } else {
             None
         };
-        (outcome, subscriber, sender, cancellation)
+        (outcome, subscriber, sender, cancellation, guard.4)
     };
     if let Dispatch::Deliver(task) = &outcome {
         let id = task.id.clone();
         let node = task.node_id.clone();
         let cancellation = cancellation.as_mut().expect("deliver guard");
-        let deadline = tokio::time::Instant::now() + DISPATCH_SEND_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + send_timeout;
         let mut sender = sender;
         let mut envelope = envelope;
         let failure = loop {
@@ -209,7 +215,14 @@ pub async fn start_with_outbound_gate(
     gate: Option<watch::Receiver<bool>>,
     handoff: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<ServeHandle, Error> {
-    start_with_cleanup_interval(config, gate, handoff, SUBSCRIBER_CLEANUP_INTERVAL).await
+    start_with_cleanup_interval(
+        config,
+        gate,
+        handoff,
+        SUBSCRIBER_CLEANUP_INTERVAL,
+        DISPATCH_SEND_TIMEOUT,
+    )
+    .await
 }
 
 /// Test hook for a shorter subscriber cleanup interval.
@@ -218,6 +231,7 @@ pub async fn start_with_cleanup_interval(
     gate: Option<watch::Receiver<bool>>,
     handoff: Option<Arc<tokio::sync::Notify>>,
     cleanup_interval: Duration,
+    send_timeout: Duration,
 ) -> Result<ServeHandle, Error> {
     #[cfg(unix)]
     {
@@ -255,6 +269,8 @@ pub async fn start_with_cleanup_interval(
         HashMap::<String, SessionEntry>::new(),
         HashMap::new(),
         HashSet::new(),
+        send_timeout,
+        HashMap::<String, u64>::new(),
     )));
     let handle_shared = shared.clone();
     let check = shared.clone();
@@ -328,7 +344,12 @@ pub async fn start_with_cleanup_interval(
             tokio::select! {
                 _ = shutdown.changed() => break,
                 _ = cleanup.tick() => {
-                    if let Ok(mut guard) = shared.lock() {
+                    let shared = shared.clone();
+                    tasks.spawn_blocking(move || {
+                        let mut guard = match shared.lock() {
+                            Ok(guard) => guard,
+                            Err(_) => { eprintln!("subscriber cleanup: lock poisoned"); return; }
+                        };
                         if let Err(e) = Runtime::new(&guard.0).sweep(now()) { eprintln!("subscriber sweep: {e}"); }
                         let ids: Vec<_> = guard.2.keys().cloned().collect();
                         for id in ids {
@@ -341,7 +362,13 @@ pub async fn start_with_cleanup_interval(
                                 _ => {}
                             }
                         }
-                    }
+                        let finished: Vec<_> = guard.5.keys().filter(|id| !guard.2.contains_key(*id)).cloned().collect();
+                        for id in finished {
+                            if let Some(count) = guard.5.remove(&id) {
+                                eprintln!("subscriber {id}: total stream messages dropped: {count}");
+                            }
+                        }
+                    });
                 },
                 result = listener.accept() => match result {
                     Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone())); },
@@ -387,6 +414,8 @@ pub(super) type Shared = Arc<
         HashMap<String, SessionEntry>,
         HashMap<String, mpsc::Sender<Envelope>>,
         HashSet<String>,
+        Duration,
+        HashMap<String, u64>,
     )>,
 >;
 struct DispatchGuard {
@@ -516,7 +545,6 @@ async fn connection(
     };
     let mut pending = VecDeque::new();
     let mut failed = None;
-    let mut dropped_streams = 0_u64;
     let reason = loop {
         tokio::select! {
             _ = shutdown.changed() => break "shutdown",
@@ -584,13 +612,19 @@ async fn connection(
                                 };
                                 if let Some(sender) = guard.2.get(task_id) {
                                     if !terminal && sender.capacity() <= 1 {
-                                        dropped_streams = dropped_streams.saturating_add(1);
-                                        eprintln!("subscriber {task_id}: stream messages dropped on this connection: {dropped_streams}");
+                                        let count = guard.5.entry(task_id.clone()).or_default();
+                                        *count = count.saturating_add(1);
+                                        if *count == 1 { eprintln!("subscriber {task_id}: stream messages dropped"); }
                                     } else if let Err(error) = sender.try_send(forwarded) {
                                         eprintln!("subscriber {task_id}: {error}");
                                     }
                                 }
-                                if terminal { guard.2.remove(task_id); }
+                                if terminal {
+                                    guard.2.remove(task_id);
+                                    if let Some(count) = guard.5.remove(task_id) {
+                                        eprintln!("subscriber {task_id}: total stream messages dropped: {count}");
+                                    }
+                                }
                             }
                         }
                     }
@@ -619,17 +653,15 @@ async fn connection(
             if let Err(e) = Runtime::new(&guard.0).node_offline(&id, reason, now()) {
                 eprintln!("node offline: {e}");
             } else {
-                let ids: Vec<_> = guard.2.keys().cloned().collect();
-                for task_id in ids {
-                    if !guard.3.contains(&task_id)
-                        && guard.0.get_task(&task_id).is_ok_and(|task| {
-                            task.node_id == id
-                                && task.state == storage::TaskState::Running
-                                && task.ttl_secs.is_none()
-                        })
-                    {
-                        close_subscriber(&mut guard.2, &task_id, "node went offline");
+                match guard.0.running_interactive_task_ids(&id) {
+                    Ok(ids) => {
+                        for task_id in ids {
+                            if !guard.3.contains(&task_id) {
+                                close_subscriber(&mut guard.2, &task_id, "node went offline");
+                            }
+                        }
                     }
+                    Err(e) => eprintln!("disconnect subscriber sweep: {e}"),
                 }
             }
             let ids: Vec<_> = unwritten
@@ -816,7 +848,7 @@ mod tests {
                 store.insert_task(&Task { id: id.into(), node_id: "node".into(), kind: "exec.request".into(), request_json: request.clone(), state: TaskState::Running, created_at: now(), started_at: Some(now()), finished_at: None, exit_code: None, ttl_secs: Some(60) }).unwrap();
                 envelopes.push(nova_proto::decode_frame(&request).unwrap());
             }
-            let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new())));
+            let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new())));
             let (sender, receiver) = mpsc::channel(1);
             drop(receiver);
             forward_unwritten(&shared, "node", sender, envelopes).await;
