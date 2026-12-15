@@ -13,7 +13,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// List files on a node
+    /// List, read and write files on a node
     Fs {
         #[command(subcommand)]
         command: FsCommand,
@@ -90,50 +90,42 @@ fn main() {
 #[cfg(unix)]
 fn run() -> Result<i32, Box<dyn std::error::Error>> {
     use nova_core::daemon::operator::{PendingNode, Request, Response};
-    use std::{
-        io::{BufRead, BufReader, Write},
-        os::unix::net::UnixStream,
-    };
     let cli = Cli::parse();
     let dir = cli
         .state_dir
         .or_else(nova_core::daemon::default_state_dir)
         .ok_or("cannot determine state directory; pass --state-dir")?;
     let command = cli.command;
-    if let Command::Fs {
-        command: FsCommand::Ls { node, path },
-    } = &command
-    {
-        return fs_list(&dir, node, path);
+    enum Regular {
+        Inventory { node: String, json: bool },
+        Node { command: NodeCommand },
     }
-    if let Command::Fs {
-        command: FsCommand::Cat { node, path },
-    } = &command
-    {
-        return fs_cat(&dir, node, path);
-    }
-    if let Command::Fs {
-        command:
-            FsCommand::Put {
-                node,
-                local_file,
-                remote_path,
-                overwrite,
-            },
-    } = &command
-    {
-        return fs_put(&dir, node, local_file, remote_path, *overwrite);
-    }
-    if let Command::Exec {
-        node,
-        cwd,
-        timeout,
-        queue,
-        argv,
-    } = &command
-    {
-        return exec(&dir, node, cwd.clone(), *timeout, *queue, argv.clone());
-    }
+    let command = match command {
+        Command::Fs {
+            command: FsCommand::Ls { node, path },
+        } => return fs_list(&dir, &node, &path),
+        Command::Fs {
+            command: FsCommand::Cat { node, path },
+        } => return fs_cat(&dir, &node, &path),
+        Command::Fs {
+            command:
+                FsCommand::Put {
+                    node,
+                    local_file,
+                    remote_path,
+                    overwrite,
+                },
+        } => return fs_put(&dir, &node, &local_file, &remote_path, overwrite),
+        Command::Exec {
+            node,
+            cwd,
+            timeout,
+            queue,
+            argv,
+        } => return exec(&dir, &node, cwd, timeout, queue, argv),
+        Command::Node { command } => Regular::Node { command },
+        Command::Inventory { node, json } => Regular::Inventory { node, json },
+    };
     let mut request = Request {
         id: 1.into(),
         op: String::new(),
@@ -145,30 +137,29 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         role: None,
     };
     match &command {
-        Command::Inventory { node, .. } => {
+        Regular::Inventory { node, .. } => {
             request.op = "inventory".into();
             request.node = Some(node.clone());
         }
-        Command::Exec { .. } | Command::Fs { .. } => unreachable!(),
-        Command::Node {
+        Regular::Node {
             command: NodeCommand::List { pending },
         } => {
             request.op = "node.list".into();
             request.pending = *pending;
         }
-        Command::Node {
+        Regular::Node {
             command: NodeCommand::Add { address },
         } => {
             request.op = "node.add".into();
             request.address = Some(address.clone());
         }
-        Command::Node {
+        Regular::Node {
             command: NodeCommand::Revoke { id },
         } => {
             request.op = "node.revoke".into();
             request.node_id = Some(id.clone());
         }
-        Command::Node {
+        Regular::Node {
             command:
                 NodeCommand::Approve {
                     id,
@@ -182,44 +173,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             request.role = role.clone();
         }
     }
-    let path = dir.join("operator.sock");
-    let mut stream = UnixStream::connect(&path).map_err(|e| {
-        if matches!(
-            e.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-        ) {
-            std::io::Error::new(
-                e.kind(),
-                format!(
-                    "core is not running (no operator socket at {})",
-                    path.display()
-                ),
-            )
-        } else {
-            e
-        }
-    })?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
-    stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
-    writeln!(stream, "{}", serde_json::to_string(&request)?)?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line)?;
-    if line.is_empty() {
-        return Err("core closed the connection".into());
-    }
-    let response: Response = serde_json::from_str(&line)?;
-    if response.id != request.id {
-        return Err("operator response id mismatch".into());
-    }
-    if !response.ok {
-        return Err(response
-            .error
-            .map_or_else(
-                || "operator request failed".into(),
-                |e| format!("{}: {}", safe(&e.code), safe(&e.message)),
-            )
-            .into());
-    }
+    let mut operator = Operator::connect(&dir, &serde_json::to_value(&request)?)?;
+    let response: Response = serde_json::from_value(operator.read()?)?;
+    const FINGERPRINT_HEX_LEN: usize = 96;
     fn print_pending(rows: Vec<PendingNode>) {
         if rows.is_empty() {
             println!("no pending nodes");
@@ -233,7 +189,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     safe(&n.address),
                     safe(&n.os),
                     safe(&n.user),
-                    if n.fingerprint.len() == 96
+                    if n.fingerprint.len() == FINGERPRINT_HEX_LEN
                         && n.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
                     {
                         n.fingerprint.as_str()
@@ -245,32 +201,30 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         }
     }
     match command {
-        Command::Inventory { json, .. } => {
+        Regular::Inventory { json, .. } => {
             let inventory = response.inventory.ok_or("missing inventory")?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&inventory)?);
             } else {
-                let report: nova_proto::InventoryReport = serde_json::from_value(inventory)?;
-                println!("Hostname: {}\nOS: {} {}\nArch: {}\nUser: {}\nCPU cores: {}\nMemory: {} bytes\nDisk: {} bytes\nIPs: {}\nTools: {}", safe(&report.hostname), safe(&report.os), safe(&report.os_version), safe(&report.arch), safe(&report.user), report.cpu_cores, report.ram_total_bytes, report.disk_total_bytes, report.ips.iter().map(|ip| safe(ip)).collect::<Vec<_>>().join(", "), report.tools.iter().map(|tool| match &tool.version { Some(version) => format!("{} {}", safe(&tool.name), safe(version)), None => safe(&tool.name) }).collect::<Vec<_>>().join(", "));
+                print_inventory(&inventory);
             }
         }
-        Command::Exec { .. } | Command::Fs { .. } => unreachable!(),
-        Command::Node {
+        Regular::Node {
             command: NodeCommand::Add { .. },
         } => print_pending(vec![response.pending_node.ok_or("missing pending node")?]),
-        Command::Node {
+        Regular::Node {
             command: NodeCommand::Revoke { id },
         } => println!("revoked {id}"),
-        Command::Node {
+        Regular::Node {
             command: NodeCommand::Approve { .. },
         } => {
             let n = response.node.ok_or("missing approved node")?;
             println!("approved {} as {}", safe(&n.id), safe(&n.role));
         }
-        Command::Node {
+        Regular::Node {
             command: NodeCommand::List { pending: true },
         } => print_pending(response.pending.ok_or("missing pending nodes")?),
-        Command::Node {
+        Regular::Node {
             command: NodeCommand::List { pending: false },
         } => {
             let rows = response.nodes.ok_or("missing nodes")?;
@@ -298,37 +252,11 @@ fn fs_list(
     node: &str,
     path: &str,
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    use std::{
-        io::{BufRead, BufReader, Write},
-        os::unix::net::UnixStream,
-        time::Duration,
-    };
-    let mut stream = UnixStream::connect(dir.join("operator.sock"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    writeln!(
-        stream,
-        "{}",
-        serde_json::json!({"id":1,"op":"fs","action":"list","node":node,"path":path})
+    let mut operator = Operator::connect(
+        dir,
+        &serde_json::json!({"id":1,"op":"fs","action":"list","node":node,"path":path}),
     )?;
-    let mut line = String::new();
-    if BufReader::new(stream).read_line(&mut line)? == 0 {
-        return Err("core closed the connection".into());
-    }
-    let response: serde_json::Value = serde_json::from_str(&line)?;
-    if response["id"] != 1 {
-        return Err("operator response id mismatch".into());
-    }
-    if response["ok"] == false {
-        return Err(format!(
-            "{}: {}",
-            response["error"]["code"].as_str().unwrap_or("internal"),
-            response["error"]["message"]
-                .as_str()
-                .unwrap_or("operator request failed")
-        )
-        .into());
-    }
+    let response = operator.read()?;
     let entries = response["entries"].as_array().ok_or("missing entries")?;
     println!("KIND\tNAME\tSIZE\tMTIME");
     for entry in entries {
@@ -353,42 +281,17 @@ fn fs_cat(
     path: &str,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use std::{
-        io::{BufRead, BufReader, Write},
-        os::unix::net::UnixStream,
-        time::Duration,
-    };
+    use std::io::Write;
     const CHUNK: u64 = 256 * 1024;
     let mut offset = 0u64;
     let stdout = std::io::stdout();
     let mut output = stdout.lock();
     loop {
-        let mut stream = UnixStream::connect(dir.join("operator.sock"))?;
-        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-        writeln!(
-            stream,
-            "{}",
-            serde_json::json!({"id":1,"op":"fs","action":"read","node":node,"path":path,"offset":offset,"length":CHUNK})
+        let mut operator = Operator::connect(
+            dir,
+            &serde_json::json!({"id":1,"op":"fs","action":"read","node":node,"path":path,"offset":offset,"length":CHUNK}),
         )?;
-        let mut line = String::new();
-        if BufReader::new(stream).read_line(&mut line)? == 0 {
-            return Err("core closed the connection".into());
-        }
-        let response: serde_json::Value = serde_json::from_str(&line)?;
-        if response["id"] != 1 {
-            return Err("operator response id mismatch".into());
-        }
-        if response["ok"] == false {
-            return Err(format!(
-                "{}: {}",
-                response["error"]["code"].as_str().unwrap_or("internal"),
-                response["error"]["message"]
-                    .as_str()
-                    .unwrap_or("operator request failed")
-            )
-            .into());
-        }
+        let response = operator.read()?;
         let bytes = STANDARD.decode(
             response["data_base64"]
                 .as_str()
@@ -414,17 +317,13 @@ fn fs_put(
     overwrite: bool,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use std::{
-        io::{BufRead, BufReader, Read, Write},
-        os::unix::net::UnixStream,
-        time::Duration,
-    };
+    use std::io::{BufRead, BufReader, Read};
     const CHUNK: u64 = 32 * 1024;
     let mut random = [0u8; 16];
     getrandom::fill(&mut random)
         .map_err(|e| format!("internal: transfer id generation failed: {e}"))?;
     let transfer: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let io_error = |e: std::io::Error| format!("internal: {e}");
+    let io_error = |e: std::io::Error| format!("cannot read {}: {e}", local.display());
     let mut file = BufReader::new(std::fs::File::open(local).map_err(io_error)?);
     let mut seq = 0u64;
     let mut total = 0u64;
@@ -435,41 +334,11 @@ fn fs_put(
             .read_to_end(&mut bytes)
             .map_err(io_error)?;
         let last = file.fill_buf().map_err(io_error)?.is_empty();
-        let mut stream = UnixStream::connect(dir.join("operator.sock")).map_err(io_error)?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(30)))
-            .map_err(io_error)?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(30)))
-            .map_err(io_error)?;
-        writeln!(
-            stream,
-            "{}",
-            serde_json::json!({"id":1,"op":"fs","action":"write","node":node,"path":path,"transfer":transfer,"seq":seq,"data_base64":STANDARD.encode(&bytes),"last":last,"write_mode":if overwrite { "overwrite" } else { "create" }})
-        ).map_err(io_error)?;
-        let mut line = String::new();
-        if BufReader::new(stream)
-            .read_line(&mut line)
-            .map_err(io_error)?
-            == 0
-        {
-            return Err("internal: core closed the connection".into());
-        }
-        let response: serde_json::Value =
-            serde_json::from_str(&line).map_err(|e| format!("internal: {e}"))?;
-        if response["id"] != 1 {
-            return Err("internal: operator response id mismatch".into());
-        }
-        if response["ok"] != true {
-            return Err(format!(
-                "{}: {}",
-                response["error"]["code"].as_str().unwrap_or("internal"),
-                response["error"]["message"]
-                    .as_str()
-                    .unwrap_or("operator request failed")
-            )
-            .into());
-        }
+        let mut operator = Operator::connect(
+            dir,
+            &serde_json::json!({"id":1,"op":"fs","action":"write","node":node,"path":path,"transfer":transfer,"seq":seq,"data_base64":STANDARD.encode(&bytes),"last":last,"write_mode":if overwrite { "overwrite" } else { "create" }}),
+        )?;
+        operator.read()?;
         total += bytes.len() as u64;
         if last {
             break;
@@ -490,57 +359,14 @@ fn exec(
     queue: Option<i64>,
     argv: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    use std::{
-        io::{BufRead, BufReader, Write},
-        os::unix::net::UnixStream,
-        time::Duration,
-    };
-    let path = dir.join("operator.sock");
-    let mut stream = UnixStream::connect(&path).map_err(|e| {
-        if matches!(
-            e.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-        ) {
-            std::io::Error::new(
-                e.kind(),
-                format!(
-                    "core is not running (no operator socket at {})",
-                    path.display()
-                ),
-            )
-        } else {
-            e
-        }
-    })?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    writeln!(
-        stream,
-        "{}",
-        serde_json::json!({"id":1,"op":"exec","node":node,"argv":argv,"cwd":cwd,"timeout_secs":timeout,"queue_ttl_secs":queue})
+    use std::io::Write;
+    let mut operator = Operator::connect(
+        dir,
+        &serde_json::json!({"id":1,"op":"exec","node":node,"argv":argv,"cwd":cwd,"timeout_secs":timeout,"queue_ttl_secs":queue}),
     )?;
-    let mut reader = BufReader::new(stream);
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            return Err("core closed the connection".into());
-        }
-        reader.get_ref().set_read_timeout(None)?;
-        let event: serde_json::Value = serde_json::from_str(&line)?;
-        if event["id"] != 1 {
-            return Err("operator response id mismatch".into());
-        }
-        if event["ok"] == false {
-            let error = &event["error"];
-            return Err(format!(
-                "{}: {}",
-                error["code"].as_str().unwrap_or("internal"),
-                error["message"]
-                    .as_str()
-                    .unwrap_or("operator request failed")
-            )
-            .into());
-        }
+        let event = operator.read()?;
+        operator.reader.get_ref().set_read_timeout(None)?;
         match event["event"].as_str() {
             Some("accepted") => {}
             Some("queued") => eprintln!("queued for {node}"),
@@ -564,13 +390,129 @@ fn exec(
                 if event["cancelled"] == true {
                     return Ok(130);
                 }
-                return Ok(event["code"]
-                    .as_i64()
-                    .and_then(|code| i32::try_from(code).ok())
-                    .ok_or("missing exit code")?);
+                if event["code"].is_null() {
+                    return Err("remote process ended without an exit code".into());
+                }
+                let code = event["code"].as_i64().ok_or("invalid exit code")?;
+                if (0..=255).contains(&code) {
+                    return Ok(code as i32);
+                }
+                return Err(format!("remote exit code {code}").into());
             }
             _ => return Err("invalid operator event".into()),
         }
+    }
+}
+#[cfg(unix)]
+struct Operator {
+    reader: std::io::BufReader<std::os::unix::net::UnixStream>,
+}
+#[cfg(unix)]
+impl Operator {
+    fn connect(
+        dir: &std::path::Path,
+        request: &serde_json::Value,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        use std::io::Write;
+        let path = dir.join("operator.sock");
+        let mut stream = std::os::unix::net::UnixStream::connect(&path).map_err(|e| {
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) {
+                std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "core is not running (no operator socket at {})",
+                        path.display()
+                    ),
+                )
+            } else {
+                e
+            }
+        })?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
+        writeln!(stream, "{request}")?;
+        Ok(Self {
+            reader: std::io::BufReader::new(stream),
+        })
+    }
+    fn read(&mut self) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        use std::io::BufRead;
+        let mut line = String::new();
+        if self.reader.read_line(&mut line)? == 0 {
+            return Err("core closed the connection".into());
+        }
+        let value: serde_json::Value = serde_json::from_str(&line)?;
+        if value["id"] != 1 {
+            return Err("operator response id mismatch".into());
+        }
+        if value["ok"] == false || (value["ok"].is_null() && value["event"].is_null()) {
+            let error = &value["error"];
+            return Err(format!(
+                "{}: {}",
+                safe(error["code"].as_str().unwrap_or("internal")),
+                safe(
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("operator request failed")
+                )
+            )
+            .into());
+        }
+        Ok(value)
+    }
+}
+#[cfg(unix)]
+fn print_inventory(value: &serde_json::Value) {
+    for (key, label, suffix) in [
+        ("hostname", "Hostname", ""),
+        ("arch", "Arch", ""),
+        ("user", "User", ""),
+        ("cpu_cores", "CPU cores", ""),
+        ("ram_total_bytes", "Memory", " bytes"),
+        ("disk_total_bytes", "Disk", " bytes"),
+    ] {
+        if let Some(v) = value.get(key).filter(|v| !v.is_null()) {
+            let text = v.as_str().map_or_else(|| v.to_string(), safe);
+            println!("{label}: {text}{suffix}");
+        }
+        if key == "hostname" {
+            let parts: Vec<_> = ["os", "os_version"]
+                .iter()
+                .filter_map(|k| value[*k].as_str())
+                .map(safe)
+                .collect();
+            if !parts.is_empty() {
+                println!("OS: {}", parts.join(" "));
+            }
+        }
+    }
+    if let Some(ips) = value["ips"].as_array() {
+        println!(
+            "IPs: {}",
+            ips.iter()
+                .filter_map(|v| v.as_str())
+                .map(safe)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if let Some(tools) = value["tools"].as_array() {
+        println!(
+            "Tools: {}",
+            tools
+                .iter()
+                .filter_map(|v| v["name"].as_str().map(|name| {
+                    match v["version"].as_str() {
+                        Some(version) => format!("{} {}", safe(name), safe(version)),
+                        None => safe(name),
+                    }
+                }))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 }
 #[cfg(unix)]

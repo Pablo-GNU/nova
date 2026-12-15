@@ -45,6 +45,102 @@ fn run(events: &[&str], args: &[&str]) -> (std::process::Output, Option<serde_js
 }
 
 #[test]
+fn cleanup_responses() {
+    for (event, expected) in [
+        (
+            r#"{"id":1,"ok":true,"event":"exit","code":256}"#,
+            "remote exit code 256\n",
+        ),
+        (
+            r#"{"id":1,"ok":true,"event":"exit","code":null}"#,
+            "remote process ended without an exit code\n",
+        ),
+    ] {
+        let (out, _) = run(&[event], &["exec", "desk", "--", "true"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, expected.as_bytes());
+    }
+    let (out, _) = run(
+        &[r#"{"id":1,"ok":false,"error":{"code":"bad\u001b","message":"no\u001b"}}"#],
+        &["fs", "ls", "desk", "/"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, "bad�: no�\n".as_bytes());
+    let (out, _) = run(
+        &[r#"{"id":1,"ok":true,"inventory":{"hostname":"host"}}"#],
+        &["inventory", "desk"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, b"Hostname: host\n");
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn cleanup_missing_socket_and_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("input");
+    std::fs::write(&file, b"hello").unwrap();
+    for args in [
+        vec!["fs", "ls", "desk", "/"],
+        vec!["fs", "cat", "desk", "/"],
+        vec!["fs", "put", "desk", file.to_str().unwrap(), "/"],
+    ] {
+        let out = Command::new("timeout")
+            .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
+            .arg(tmp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            format!(
+                "core is not running (no operator socket at {})\n",
+                tmp.path().join("operator.sock").display()
+            )
+        );
+    }
+    let missing = tmp.path().join("missing");
+    let out = Command::new("timeout")
+        .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
+        .arg(tmp.path())
+        .args(["fs", "put", "desk"])
+        .arg(&missing)
+        .arg("/")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "cannot read {}: {}\n",
+            missing.display(),
+            std::fs::File::open(&missing).unwrap_err()
+        )
+    );
+}
+
+#[test]
+fn cleanup_valid_fingerprint() {
+    let fingerprint = "a".repeat(96);
+    let response = serde_json::json!({"id":1,"ok":true,"pending":[{"id":"desk","name":"Desk","address":"host","os":"linux","user":"u","fingerprint":fingerprint,"app":"client","expires_at":1}]}).to_string();
+    let (out, _) = run(&[&response], &["node", "list", "--pending"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!(
+            "ID\tNAME\tADDRESS\tOS\tUSER\tFINGERPRINT\ndesk\tDesk\thost\tlinux\tu\t{}\n",
+            fingerprint
+        )
+    );
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
 fn fs_list_and_error() {
     let (out, request) = run(
         &[
