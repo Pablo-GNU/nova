@@ -201,6 +201,10 @@ does not survive core restart.
 
 ### Child nodes
 
+Revoking a parent through the operator socket revokes its direct children in the same transaction,
+with a `node.revoke` audit entry for each. Revoking a child does not revoke its parent or siblings.
+Child announcement and operator approval through the parent session are not yet implemented.
+
 A child (e.g. `win-desktop/wsl`) is an ordinary row with `parent_id`; it is reachable only through its
 ancestors. Rule: a child can be `online`, and can be a dispatch target, **only while all its
 ancestors are online**. A parent going offline takes its descendants offline; a parent coming online

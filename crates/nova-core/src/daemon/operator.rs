@@ -621,20 +621,26 @@ mod server {
             let result = guard.0.transaction(|store| {
                 store.get_node(&node_id)?;
                 let at = now();
-                for cert in store.list_certificates(&node_id)? {
-                    if cert.revoked_at.is_none() {
-                        store.revoke_certificate(&cert.serial, at, "operator")?;
+                let mut ids = vec![node_id.clone()];
+                ids.extend(store.list_nodes()?.into_iter().filter_map(|node| {
+                    (node.parent_id.as_deref() == Some(node_id.as_str())).then_some(node.id)
+                }));
+                for id in ids {
+                    for cert in store.list_certificates(&id)? {
+                        if cert.revoked_at.is_none() {
+                            store.revoke_certificate(&cert.serial, at, "operator")?;
+                        }
                     }
+                    store.set_node_status(&id, NodeStatus::Revoked)?;
+                    store.append_audit(&storage::NewAuditEntry {
+                        ts: at,
+                        actor: "operator".into(),
+                        action: "node.revoke".into(),
+                        target_node: Some(id),
+                        params_json: "{}".into(),
+                        outcome: "ok".into(),
+                    })?;
                 }
-                store.set_node_status(&node_id, NodeStatus::Revoked)?;
-                store.append_audit(&storage::NewAuditEntry {
-                    ts: at,
-                    actor: "operator".into(),
-                    action: "node.revoke".into(),
-                    target_node: Some(node_id.clone()),
-                    params_json: "{}".into(),
-                    outcome: "ok".into(),
-                })?;
                 Ok(())
             });
             match result {

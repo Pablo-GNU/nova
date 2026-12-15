@@ -13,6 +13,83 @@ use std::{
 };
 
 #[tokio::test(flavor = "multi_thread")]
+async fn revoke_parent_revokes_children_but_child_revoke_is_local() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let store = Store::open(dir.join("core.db")).unwrap();
+        for (id, parent) in [
+            ("parent", None),
+            ("parent/a", Some("parent")),
+            ("parent/b", Some("parent")),
+        ] {
+            store
+                .insert_node(&Node {
+                    id: id.into(),
+                    display_name: id.into(),
+                    parent_id: parent.map(str::to_string),
+                    os: "linux".into(),
+                    user: "user".into(),
+                    host: "host".into(),
+                    fingerprint: id.into(),
+                    role: Role::Node,
+                    status: NodeStatus::Offline,
+                    bound_at: 1,
+                    last_seen: None,
+                    client_version: None,
+                    inventory_json: None,
+                })
+                .unwrap();
+        }
+        let server = serve::start(Config {
+            state_dir: dir.clone(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        })
+        .await
+        .unwrap();
+        for id in ["parent/a", "parent"] {
+            let mut stream = UnixStream::connect(dir.join("operator.sock")).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            writeln!(
+                stream,
+                "{}",
+                serde_json::json!({"id":1,"op":"node.revoke","node_id":id})
+            )
+            .unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(response["ok"], true, "{response}");
+            if id == "parent/a" {
+                assert_eq!(
+                    store.get_node("parent").unwrap().status,
+                    NodeStatus::Offline
+                );
+                assert_eq!(
+                    store.get_node("parent/b").unwrap().status,
+                    NodeStatus::Offline
+                );
+            }
+        }
+        assert_eq!(
+            store.get_node("parent/b").unwrap().status,
+            NodeStatus::Revoked
+        );
+        assert!(store
+            .list_audit()
+            .unwrap()
+            .iter()
+            .any(|a| a.action == "node.revoke" && a.target_node.as_deref() == Some("parent/b")));
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn store_errors_include_cause() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let tmp = tempfile::tempdir().unwrap();
