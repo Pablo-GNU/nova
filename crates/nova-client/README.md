@@ -18,7 +18,7 @@ A bound parent can relay a child with `run --child <name> --child-cmd <program> 
 nova-client run --child wsl --child-cmd wsl.exe --child-arg -d --child-arg Debian --child-arg -u --child-arg wsl --child-arg -- --child-arg nova-client --child-arg run --child-arg --stdio
 ```
 
-The parent supervises the process and resends its cached inventory after reconnecting; other child output is dropped while disconnected. A child shares the parent's trust and has no separate TLS identity.
+The child name must be a single valid node-id segment; invalid names are rejected before pairing. The combined `<parent>/<name>` id must be at most 128 characters and is checked when the parent id becomes known. The parent supervises the process and resends its cached inventory after reconnecting; other child output is dropped while disconnected. A child shares the parent's trust and has no separate TLS identity.
 
 `nova-client run --stdio` serves NDJSON envelopes on stdin/stdout without state, pairing, TLS, or a network listener. Its parent authenticates and authorizes requests: anyone able to write to the pipe has the client's full OS privileges. The child has no separate TLS identity; the parent must relay only approved child traffic over its authenticated session. Stdout contains only flushed envelopes and diagnostics go to stderr. The first envelope is an inventory report; hello is a network-link handshake and is not sent on this pipe. The provisional local node name is `wsl`; the parent is responsible for child routing. Malformed or oversized lines receive uncorrelated errors; EOF cancels running work and exits. The parent relay forwards this traffic over its bound session; the operator must approve the child at core.
 

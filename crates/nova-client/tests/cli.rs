@@ -140,6 +140,27 @@ async fn blank_name_is_rejected_by_clap() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn invalid_child_name_is_rejected_before_pairing() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .arg("--state-dir")
+            .arg(dir.path())
+            .args(["run", "--child", "BAD/name", "--child-cmd", "unused"])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("invalid --child name:"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn run_help_describes_child_relay_options() {
     let dir = tempfile::tempdir().unwrap();

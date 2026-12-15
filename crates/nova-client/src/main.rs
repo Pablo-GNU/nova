@@ -42,7 +42,7 @@ enum Command {
         #[arg(long, value_parser = nonempty_name)]
         name: Option<String>,
         /// Configure a child node relayed over this client's session
-        #[arg(long, requires = "child_cmd", conflicts_with = "stdio")]
+        #[arg(long, requires = "child_cmd", conflicts_with = "stdio", value_parser = child_name)]
         child: Option<String>,
         /// Child executable, without shell parsing
         #[arg(long, requires = "child", conflicts_with = "stdio")]
@@ -88,6 +88,14 @@ fn inspect(dir: &Path) -> Result<Option<Status>, String> {
 
 enum ExitStatus {
     Success,
+}
+
+fn child_name(value: &str) -> Result<String, String> {
+    nova_pki::validate_node_id(value).map_err(|e| format!("invalid --child name: {e}"))?;
+    if value.contains('/') {
+        return Err("invalid --child name: must be a single path segment".into());
+    }
+    Ok(value.into())
 }
 
 fn nonempty_name(value: &str) -> Result<String, &'static str> {
