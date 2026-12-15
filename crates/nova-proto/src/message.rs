@@ -89,6 +89,7 @@ messages! {
     Hello(Hello) = "hello" ["node_id", "client_version", "protocol_version", "protocol_minor", "os", "child_nodes", "app", "capabilities"],
     HelloAck(HelloAck) = "hello_ack" ["accepted_version", "accepted_minor", "heartbeat_interval_secs", "server_time_ms", "features", "limits"],
     Heartbeat(Heartbeat) = "heartbeat" ["timestamp_ms"],
+    InventoryRequest(InventoryRequest) = "inventory.request" [],
     InventoryReport(InventoryReport) = "inventory.report" ["hostname", "os", "os_version", "arch", "user", "cpu_cores", "ram_total_bytes", "disk_total_bytes", "ips", "tools"],
     ExecRequest(ExecRequest) = "exec.request" ["command", "cwd", "env", "stdin", "timeout_secs", "max_output_bytes"],
     ExecStream(ExecStream) = "exec.stream" ["stream", "chunk", "seq"],
@@ -96,6 +97,8 @@ messages! {
     ExecCancel(ExecCancel) = "exec.cancel" [],
     ExecResult(ExecResult) = "exec.result" ["exit_code", "signal", "duration_ms", "truncated", "timed_out", "cancelled"],
     FsList(FsList) = "fs.list" ["path"],
+    FsStat(FsStat) = "fs.stat" ["path"],
+    FsStatResult(FsStatResult) = "fs.stat.result" ["kind", "size", "mtime_ms", "unix_mode", "readonly"],
     FsRead(FsRead) = "fs.read" ["path", "offset", "length"],
     FsWrite(FsWrite) = "fs.write" ["path", "data", "seq", "unix_mode", "write_mode", "last", "transfer"],
     FsMkdir(FsMkdir) = "fs.mkdir" ["path", "parents", "unix_mode"],
@@ -254,6 +257,10 @@ pub struct ExecStdin {
     pub eof: bool,
 }
 
+/// core → node; the node replies with `inventory.report` referencing this request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InventoryRequest {}
+
 /// core → client; `ref` of the envelope names the running command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecCancel {}
@@ -274,6 +281,24 @@ pub struct ExecResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FsList {
     pub path: String,
+}
+
+/// core → node; request metadata for a path.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FsStat {
+    pub path: String,
+}
+
+/// node → core; envelope `ref` names the request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FsStatResult {
+    pub kind: FsEntryKind,
+    pub size: u64,
+    /// Milliseconds since the Unix epoch, as in `FsEntry`.
+    pub mtime_ms: u64,
+    /// Unix permission bits, synthesized on Windows as for `FsEntry`.
+    pub unix_mode: u32,
+    pub readonly: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

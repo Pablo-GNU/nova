@@ -8,7 +8,7 @@ Envelope, one JSON object per WebSocket text frame or per line (Unix socket, std
 {"v":1,"id":"<ULID>","node":"win-desktop/wsl","type":"exec.request","ref":null,"payload":{}}
 ```
 
-- `v`: protocol **major** (only `1`); other values decode to `ProtoError::UnsupportedVersion`. `PROTOCOL_MINOR` is `1` (wire 1.1); `hello.protocol_minor` is the sender's highest minor and `hello_ack.accepted_minor` is `min(both)`. Both fields are omitted from the wire when `0` and default to `0` when absent (phase-1 peers).
+- `v`: protocol **major** (only `1`); other values decode to `ProtoError::UnsupportedVersion`. `PROTOCOL_MINOR` is `2` (wire 1.2); `hello.protocol_minor` is the sender's highest minor and `hello_ack.accepted_minor` is `min(both)`. Both fields are omitted from the wire when `0` and default to `0` when absent (phase-1 peers).
 - `ref`: id of the request answered/streamed for, else `null`.
 - `type`/`payload`: `Message` variants (`hello`, `hello_ack`, `heartbeat`, `inventory.report`, `exec.*`, `fs.*`, `error`). Any other `type` (including the `control.*` kinds, not defined in phase 1) decodes to `Message::Unknown` keeping the raw type string and payload.
 - Optional envelope `crit`: payload fields the receiver must understand; `Envelope::unsupported_crit()` lists those it does not (non-empty = answer `error: unsupported`, do nothing). Prefer the single gate below.
@@ -24,6 +24,7 @@ Envelope, one JSON object per WebSocket text frame or per line (Unix socket, std
 - `decode_line` accepts one optional trailing `\n` or `\r\n`; any other `\n`/`\r` is `ProtoError::Framing`.
 - `FsWrite.last` defaults to true when absent; `transfer` identifies the first envelope on subsequent chunks. Chunked writes require negotiated minor 1 or higher; peers with accepted minor 0 must only receive single-envelope writes. The node stages chunks and publishes only the last, as described in design §6.2.
 - `exec.stdin.eof` defaults to false and closes stdin after its chunk when true. `exec.result.timed_out` and `cancelled` default to false; `signal` retains the actual termination signal. False values are omitted; these fields are wire minor 1.
+- Wire minor 2 adds node requests `fs.stat` (`{ "path": "/a" }`) and `inventory.request` (`{}`). A stat reply is `fs.stat.result` (`{ "kind": "file", "size": 3, "mtime_ms": 42, "unix_mode": 420, "readonly": false }`); inventory replies use the existing `inventory.report`. Both replies set the envelope `ref` to the request id. Stat kinds and metadata follow `FsEntry`; unknown kinds are display-only. Older peers answer unknown requests with `unsupported`.
 - Permission bits are `unix_mode` (`FsWrite`, `FsMkdir`, `FsEntry`); `None` = platform default/umask, ignored on Windows.
 - `OFFLINE_MISSED_HEARTBEATS` (3) next to `PROTOCOL_VERSION`; the interval comes from `hello_ack`.
 - `error` payload `ref` mirrors the envelope `ref`, which is authoritative.

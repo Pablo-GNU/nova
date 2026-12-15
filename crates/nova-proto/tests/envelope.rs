@@ -97,6 +97,7 @@ fn all_messages() -> Vec<Message> {
             payload: json!({"phrase": "hola nova"}),
         }),
         Message::Heartbeat(Heartbeat { timestamp_ms: 5 }),
+        Message::InventoryRequest(InventoryRequest {}),
         Message::InventoryReport(InventoryReport {
             hostname: "h".into(),
             os: "linux".into(),
@@ -153,6 +154,16 @@ fn all_messages() -> Vec<Message> {
         }),
         Message::FsList(FsList {
             path: "/tmp".into(),
+        }),
+        Message::FsStat(FsStat {
+            path: "/tmp".into(),
+        }),
+        Message::FsStatResult(FsStatResult {
+            kind: FsEntryKind::File,
+            size: 3,
+            mtime_ms: 42,
+            unix_mode: 0o644,
+            readonly: false,
         }),
         Message::FsRead(FsRead {
             path: "/a".into(),
@@ -228,6 +239,7 @@ fn exact_field_names_and_type_strings() {
         "control.wake",
         "heartbeat",
         "inventory.report",
+        "inventory.request",
         "exec.request",
         "exec.request",
         "exec.stream",
@@ -235,6 +247,8 @@ fn exact_field_names_and_type_strings() {
         "exec.cancel",
         "exec.result",
         "fs.list",
+        "fs.stat",
+        "fs.stat.result",
         "fs.read",
         "fs.write",
         "fs.mkdir",
@@ -467,7 +481,7 @@ fn exec_eof_and_termination_fields_roundtrip_and_default() {
             }
         }
     }
-    assert_eq!(PROTOCOL_MINOR, 1);
+    assert_eq!(PROTOCOL_MINOR, 2);
 }
 
 #[test]
@@ -482,12 +496,12 @@ fn chunked_write_wire_fields_and_legacy_default() {
     let value: Value = serde_json::from_str(&encode_frame(&e).unwrap()).unwrap();
     assert_eq!(value["payload"]["last"], false);
     assert_eq!(value["payload"]["transfer"], "A");
-    assert_eq!(PROTOCOL_MINOR, 1);
+    assert_eq!(PROTOCOL_MINOR, 2);
 }
 
 #[test]
 fn higher_minor_is_tolerated() {
-    assert_eq!(PROTOCOL_MINOR, 1);
+    assert_eq!(PROTOCOL_MINOR, 2);
     let s = r#"{"v":1,"id":"A","node":"c","type":"hello","ref":null,"payload":{"node_id":"c","client_version":"9","protocol_version":1,"protocol_minor":7,"os":"linux","child_nodes":[],"app":"control","new_thing":true}}"#;
     let Message::Hello(h) = decode_frame(s).unwrap().message else {
         panic!()
@@ -697,7 +711,7 @@ fn understood_lists_name_only_fields_that_are_serialized() {
             .or_default()
             .extend(v["payload"].as_object().unwrap().keys().cloned());
     }
-    assert_eq!(listed.len(), 15, "all_messages must cover every kind");
+    assert_eq!(listed.len(), 18, "all_messages must cover every kind");
     for (kind, fields) in listed {
         for f in fields {
             assert!(
