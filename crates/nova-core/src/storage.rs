@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -19,6 +19,9 @@ pub const GENESIS_PREV_HASH: &str =
 const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
     "ALTER TABLE pending_nodes ADD COLUMN parent_id TEXT NULL;",
+    "ALTER TABLE pending_nodes ADD COLUMN inventory_json TEXT NULL;
+     UPDATE pending_nodes SET inventory_json = pairing_endpoint, pairing_endpoint = ''
+     WHERE parent_id IS NOT NULL AND pairing_endpoint LIKE '{%';",
 ];
 
 const MIGRATION_1: &str = "
@@ -225,6 +228,7 @@ pub struct PendingNode {
     pub name: String,
     pub address: String,
     pub pairing_endpoint: String,
+    pub inventory_json: Option<String>,
     pub os: String,
     pub user: String,
     pub fingerprint: String,
@@ -801,8 +805,8 @@ impl Store {
         )?;
             tx.execute(
             "INSERT INTO pending_nodes (id, name, address, pairing_endpoint, os, user, fingerprint,
-                app, role, source, first_seen, expires_at, parent_id)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                app, role, source, first_seen, expires_at, parent_id, inventory_json)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![
                 p.id,
                 p.name,
@@ -816,7 +820,8 @@ impl Store {
                 p.source.as_str(),
                 p.first_seen,
                 p.expires_at,
-                p.parent_id
+                p.parent_id,
+                p.inventory_json
             ],
         )?;
             Ok(())
@@ -872,6 +877,7 @@ impl Store {
                     name: name.into(),
                     address: format!("via {parent_id}"),
                     pairing_endpoint: String::new(),
+                    inventory_json: None,
                     os: os.into(),
                     user: user.into(),
                     fingerprint,
@@ -886,11 +892,11 @@ impl Store {
         })
     }
 
-    /// Save the latest relayed child's inventory in its otherwise unused pairing endpoint.
+    /// Save the latest relayed child's inventory separately from pairing endpoints.
     pub fn set_pending_child_inventory(&self, id: &str, inventory: &str) -> Result<()> {
         self.guard_write()?;
         let n = self.conn.execute(
-            "UPDATE pending_nodes SET pairing_endpoint = ?2 WHERE id = ?1 AND parent_id IS NOT NULL",
+            "UPDATE pending_nodes SET inventory_json = ?2 WHERE id = ?1 AND parent_id IS NOT NULL",
             params![id, inventory],
         )?;
         expect_one(n, "pending child", id)
@@ -1423,6 +1429,7 @@ fn pending_row(r: &Row) -> rusqlite::Result<PendingNode> {
         name: r.get("name")?,
         address: r.get("address")?,
         pairing_endpoint: r.get("pairing_endpoint")?,
+        inventory_json: r.get("inventory_json")?,
         os: r.get("os")?,
         user: r.get("user")?,
         fingerprint: r.get("fingerprint")?,

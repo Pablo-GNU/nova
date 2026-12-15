@@ -315,6 +315,7 @@ async fn approve_reports_already_bound_and_records_nothing() {
             name: "win-desktop".into(),
             address: "127.0.0.1".into(),
             pairing_endpoint: ep,
+            inventory_json: None,
             os: "linux".into(),
             user: "u".into(),
             fingerprint: c.fingerprint(),

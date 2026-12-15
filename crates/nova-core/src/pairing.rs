@@ -249,7 +249,7 @@ impl<'a> Pairing<'a> {
                 s.delete_pending(&id)?;
             }
             let p = PendingNode { parent_id: None,
-                id: id.clone(), name: name.into(), address: host.into(), pairing_endpoint: endpoint.into(),
+                id: id.clone(), name: name.into(), address: host.into(), pairing_endpoint: endpoint.into(), inventory_json: None,
                 os: os.into(), user: user.into(), fingerprint: fp.into(), app, role: None, source,
                 first_seen: now, expires_at: now + self.cfg.pending_ttl_secs,
             };

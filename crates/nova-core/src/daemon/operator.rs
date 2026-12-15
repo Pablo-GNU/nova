@@ -611,8 +611,7 @@ mod server {
                                 bound_at: now(),
                                 last_seen: None,
                                 client_version: None,
-                                inventory_json: (!pending.pairing_endpoint.is_empty())
-                                    .then_some(pending.pairing_endpoint),
+                                inventory_json: pending.inventory_json,
                             };
                             store.insert_node(&node)?;
                             if guard.1.get(parent).is_some_and(|session| {

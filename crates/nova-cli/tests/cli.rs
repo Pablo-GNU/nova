@@ -35,7 +35,7 @@ async fn pending_fields_are_safe_for_terminal() {
         let dir = tmp.path().join("state");
         init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
         let store = Store::open(dir.join("core.db")).unwrap();
-        store.insert_pending(&PendingNode { parent_id: None, id: "beta".into(), name: "\x1b[31mevil\nrow".into(), address: "host".into(), pairing_endpoint: "host:123".into(), os: "linux".into(), user: "user".into(), fingerprint: "fp".into(), app: App::Client, role: None, source: PendingSource::Manual, first_seen: 1, expires_at: i64::MAX }, 1).unwrap();
+        store.insert_pending(&PendingNode { parent_id: None, id: "beta".into(), name: "\x1b[31mevil\nrow".into(), address: "host".into(), pairing_endpoint: "host:123".into(), os: "linux".into(), user: "user".into(), fingerprint: "fp".into(), app: App::Client, role: None, source: PendingSource::Manual, first_seen: 1, expires_at: i64::MAX, inventory_json: None }, 1).unwrap();
         let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_nova")).arg("--state-dir").arg(&dir).args(["node", "list", "--pending"]).output().unwrap();
         assert_eq!(output.status.code(), Some(0));
@@ -130,6 +130,7 @@ async fn lists_approved_and_pending() {
                     source: PendingSource::Manual,
                     first_seen: 1,
                     expires_at: i64::MAX,
+                    inventory_json: None,
                 },
                 1,
             )

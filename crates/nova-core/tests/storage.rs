@@ -32,6 +32,7 @@ fn pending(id: &str, fp: &str, expires_at: i64) -> PendingNode {
         name: "n".into(),
         address: "10.0.0.2".into(),
         pairing_endpoint: "10.0.0.2:7000".into(),
+        inventory_json: None,
         os: "windows".into(),
         user: "u".into(),
         fingerprint: fp.into(),
@@ -99,7 +100,7 @@ fn file_db() -> (tempfile::TempDir, std::path::PathBuf) {
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(SCHEMA_VERSION, 3);
 }
 
 #[test]
@@ -133,6 +134,45 @@ fn fresh_schema_matches_migrated_v1() {
         (version, rows)
     };
     assert_eq!(schema(&fresh), schema(&old));
+    let (_v2_dir, v2) = file_db();
+    let c = Connection::open(&v2).unwrap();
+    c.execute_batch(include_str!("fixtures/schema-v2.sql"))
+        .unwrap();
+    c.pragma_update(None, "user_version", 2).unwrap();
+    drop(c);
+    drop(Store::open(&v2).unwrap());
+    assert_eq!(schema(&fresh), schema(&v2));
+}
+
+#[test]
+fn migrated_v2_moves_child_inventory() {
+    let (_d, path) = file_db();
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(include_str!("fixtures/schema-v2.sql"))
+        .unwrap();
+    c.pragma_update(None, "user_version", 2).unwrap();
+    c.execute_batch(r#"INSERT INTO pending_nodes
+        (id,name,address,pairing_endpoint,os,user,fingerprint,source,first_seen,expires_at,parent_id)
+        VALUES ('parent/wsl','wsl','via parent','{"hostname":"wsl"}','linux','u','child:parent/wsl','relayed',1,999,'parent'),
+               ('normal','normal','host','host:123','linux','u','normal','manual',1,999,NULL);"#).unwrap();
+    drop(c);
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), 3);
+    let child = s.get_pending("parent/wsl").unwrap();
+    assert_eq!(child.pairing_endpoint, "");
+    let c = Connection::open(&path).unwrap();
+    let inventory: String = c
+        .query_row(
+            "SELECT inventory_json FROM pending_nodes WHERE id='parent/wsl'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(inventory, r#"{"hostname":"wsl"}"#);
+    assert_eq!(
+        s.get_pending("normal").unwrap().pairing_endpoint,
+        "host:123"
+    );
 }
 
 #[test]
@@ -870,8 +910,8 @@ fn invalid_stored_enum_is_corrupt() {
         .execute_batch(
             "DROP TABLE pending_nodes;
              CREATE TABLE pending_nodes (id, name, address, pairing_endpoint, os, user,
-                fingerprint, app, role, source, first_seen, expires_at, parent_id);
-             INSERT INTO pending_nodes VALUES ('x','n','a','e','o','u','f','client',NULL,'bogus',1,99,NULL);
+                fingerprint, app, role, source, first_seen, expires_at, parent_id, inventory_json);
+             INSERT INTO pending_nodes VALUES ('x','n','a','e','o','u','f','client',NULL,'bogus',1,99,NULL,NULL);
              DROP TABLE tasks;
              CREATE TABLE tasks (id, node_id, kind, request_json, state, created_at,
                 started_at, finished_at, exit_code, ttl);
@@ -1288,9 +1328,9 @@ fn invalid_stored_role_is_corrupt() {
         .execute_batch(
             "DROP TABLE pending_nodes;
              CREATE TABLE pending_nodes (id, name, address, pairing_endpoint, os, user,
-                fingerprint, app, role, source, first_seen, expires_at, parent_id);
-             INSERT INTO pending_nodes VALUES ('x','n','a','e','o','u','f','client','root','mdns',1,99,NULL);
-             INSERT INTO pending_nodes VALUES ('y','n','a','e','o','u','g','tv',NULL,'mdns',1,99,NULL);",
+                fingerprint, app, role, source, first_seen, expires_at, parent_id, inventory_json);
+             INSERT INTO pending_nodes VALUES ('x','n','a','e','o','u','f','client','root','mdns',1,99,NULL,NULL);
+             INSERT INTO pending_nodes VALUES ('y','n','a','e','o','u','g','tv',NULL,'mdns',1,99,NULL,NULL);",
         )
         .unwrap();
     assert!(matches!(s.get_pending("x"), Err(Error::Corrupt(m)) if m.contains("root")));
@@ -1601,7 +1641,7 @@ fn migrate_exact_v1_preserves_records_and_chain() {
     drop(c);
     for _ in 0..2 {
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 2);
+        assert_eq!(s.schema_version().unwrap(), 3);
         assert_eq!(s.get_node("win-desktop").unwrap().display_name, "name-win-desktop");
         let p = s.get_pending("old").unwrap();
         assert_eq!(p.fingerprint, "old-fp");

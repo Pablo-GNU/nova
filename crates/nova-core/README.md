@@ -41,7 +41,7 @@ The operator socket accepts `{"id":1,"op":"fs","action":"list","node":"desk","pa
 
 ## Schema
 
-Versioned with `PRAGMA user_version` (`SCHEMA_VERSION = 2`). Version 2 adds nullable
+Versioned with `PRAGMA user_version` (`SCHEMA_VERSION = 3`). Version 3 adds nullable `pending_nodes.inventory_json`, moving legacy child JSON out of `pairing_endpoint`. Version 2 adds nullable
 `pending_nodes.parent_id` without rebuilding the table; existing rows retain NULL. `Store::open` applies pending
 migrations in one transaction, so re-opening is idempotent; a database newer than the code is
 refused (`Error::UnsupportedSchema`). Foreign keys are on.
@@ -101,7 +101,7 @@ connections cannot both win. `start_task(id, now)` also refuses a queued task wh
 `now`, with an `InvalidState` message saying "TTL elapsed" (a wrong-state refusal says
 "<from> -> <to> not allowed"). `insert_pending(p, now)` atomically replaces an expired entry with the same id or
 fingerprint. `upsert_pending_child` inserts or refreshes a relayed child of an approved,
-non-revoked node. It uses address `via <parent>`, the otherwise unused pairing endpoint to retain the latest relayed inventory JSON, and the synthetic
+non-revoked node. It uses address `via <parent>`, a separate inventory column for the latest relayed inventory JSON, and the synthetic
 fingerprint `child:<parent>/<child>`; refresh preserves `first_seen`. This is storage support
 and operator approval records the child; requests route through the parent session. Invalid enum text stored in the database surfaces as `Error::Corrupt`.
 

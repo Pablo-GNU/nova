@@ -18,11 +18,17 @@ async fn child_approval_and_listing() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("state");
         init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let old = tmp.path().join("v2.db");
+        let db = rusqlite::Connection::open(&old).unwrap();
+        db.execute_batch(include_str!("fixtures/schema-v2.sql")).unwrap();
+        db.pragma_update(None, "user_version", 2).unwrap();
+        db.execute_batch(r#"INSERT INTO pending_nodes (id,name,address,pairing_endpoint,os,user,fingerprint,source,first_seen,expires_at,parent_id) VALUES ('parent/wsl','WSL','via parent','{"hostname":"wsl"}','linux','user','child:parent/wsl','relayed',1,9223372036854775807,'parent');"#).unwrap();
+        drop(db);
+        std::fs::copy(&old, dir.join("core.db")).unwrap();
         let store = Store::open(dir.join("core.db")).unwrap();
         store.insert_node(&Node { id: "parent".into(), display_name: "Parent".into(), parent_id: None, os: "windows".into(), user: "u".into(), host: "host".into(), fingerprint: "fp".into(), role: Role::Node, status: NodeStatus::Offline, bound_at: 1, last_seen: None, client_version: None, inventory_json: None }).unwrap();
-        for id in ["parent/wsl", "parent/other"] {
-            store.upsert_pending_child(id, "parent", "WSL", "linux", "user", 1, i64::MAX).unwrap();
-        }
+        store.upsert_pending_child("parent/other", "parent", "WSL", "linux", "user", 1, i64::MAX).unwrap();
+        let inventory = r#"{"hostname":"wsl"}"#;
         let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
         let mut stream = UnixStream::connect(dir.join("operator.sock")).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -34,6 +40,9 @@ async fn child_approval_and_listing() {
         };
         let pending = request(serde_json::json!({"id":1,"op":"node.list","pending":true}));
         assert_eq!(pending["pending"][0]["parent"], "parent");
+        let child = pending["pending"].as_array().unwrap().iter().find(|n| n["id"] == "parent/wsl").unwrap();
+        assert_eq!(child["address"], "via parent");
+        assert!(child.get("pairing_endpoint").is_none());
         let before = store.list_audit().unwrap().len();
         let refused = request(serde_json::json!({"id":2,"op":"node.approve","node_id":"parent/wsl","fingerprint":"abc"}));
         assert_eq!(refused["error"], serde_json::json!({"code":"invalid","message":"children are approved through their parent; no fingerprint"}));
@@ -44,6 +53,7 @@ async fn child_approval_and_listing() {
         assert_eq!(approved["node"], serde_json::json!({"id":"parent/wsl","role":"node"}));
         let node = store.get_node("parent/wsl").unwrap();
         assert_eq!(node.parent_id.as_deref(), Some("parent"));
+        assert_eq!(node.inventory_json.as_deref(), Some(inventory));
         assert_eq!((node.display_name.as_str(), node.os.as_str(), node.user.as_str(), node.status), ("WSL", "linux", "user", NodeStatus::Offline));
         assert!(store.get_pending("parent/wsl").is_err());
         assert!(store.list_certificates("parent/wsl").unwrap().is_empty());
@@ -290,7 +300,7 @@ async fn operator_lists_nodes_and_rejects_unknown_operations() {
         init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
         let store = Store::open(dir.join("core.db")).unwrap();
         store.insert_node(&Node { id: "alpha".into(), display_name: "Alpha".into(), parent_id: None, os: "linux".into(), user: "user".into(), host: "host".into(), fingerprint: "fingerprint".into(), role: Role::Node, status: NodeStatus::Offline, bound_at: 1, last_seen: Some(42), client_version: None, inventory_json: None }).unwrap();
-        store.insert_pending(&PendingNode { parent_id: None, id: "beta".into(), name: "Beta".into(), address: "host".into(), pairing_endpoint: "host:123".into(), os: "linux".into(), user: "user".into(), fingerprint: "fp".into(), app: App::Client, role: None, source: PendingSource::Manual, first_seen: 1, expires_at: i64::MAX }, 1).unwrap();
+        store.insert_pending(&PendingNode { parent_id: None, id: "beta".into(), name: "Beta".into(), address: "host".into(), pairing_endpoint: "host:123".into(), inventory_json: None, os: "linux".into(), user: "user".into(), fingerprint: "fp".into(), app: App::Client, role: None, source: PendingSource::Manual, first_seen: 1, expires_at: i64::MAX }, 1).unwrap();
         let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
         let path = dir.join("operator.sock");
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
