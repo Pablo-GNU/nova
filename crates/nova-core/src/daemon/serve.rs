@@ -364,6 +364,7 @@ async fn connection(
     };
     let mut pending = VecDeque::new();
     let mut failed = None;
+    let mut dropped_streams = 0_u64;
     let reason = loop {
         tokio::select! {
             _ = shutdown.changed() => break "shutdown",
@@ -396,6 +397,10 @@ async fn connection(
                             if guard.0.get_task(task_id).is_ok_and(|task| task.node_id == id) {
                                 let terminal = matches!(&e.message, Message::ExecResult(_) | Message::Error(_))
                                     || matches!(&e.message, Message::FsResult(result) if result.last);
+                                if terminal && matches!(result, Ok(false)) {
+                                    eprintln!("subscriber {task_id}: ignoring terminal for non-running task");
+                                    continue;
+                                }
                                 let forwarded = match (terminal, result) {
                                     (true, Err(error)) => Envelope::new(
                                         e.id.clone(), "core", Some(task_id.clone()),
@@ -408,7 +413,10 @@ async fn connection(
                                     _ => e.clone(),
                                 };
                                 if let Some(sender) = guard.2.get(task_id) {
-                                    if let Err(error) = sender.try_send(forwarded) {
+                                    if !terminal && sender.capacity() <= 1 {
+                                        dropped_streams = dropped_streams.saturating_add(1);
+                                        eprintln!("subscriber {task_id}: stream messages dropped on this connection: {dropped_streams}");
+                                    } else if let Err(error) = sender.try_send(forwarded) {
                                         eprintln!("subscriber {task_id}: {error}");
                                     }
                                 }
@@ -476,7 +484,7 @@ async fn connection(
     }
 }
 
-fn process_inbound(store: &Store, node: &str, envelope: &Envelope) -> storage::Result<()> {
+fn process_inbound(store: &Store, node: &str, envelope: &Envelope) -> storage::Result<bool> {
     let at = now();
     if let Message::InventoryReport(report) = &envelope.message {
         let payload = serde_json::json!(report).to_string();
@@ -490,7 +498,7 @@ fn process_inbound(store: &Store, node: &str, envelope: &Envelope) -> storage::R
                 params_json: "{}".into(),
                 outcome: "ok".into(),
             })?;
-            Ok(())
+            Ok(false)
         });
     }
     let (state, exit_code, details) = match &envelope.message {
@@ -511,24 +519,24 @@ fn process_inbound(store: &Store, node: &str, envelope: &Envelope) -> storage::R
             None,
             serde_json::json!({"code": error.code}),
         ),
-        _ => return Ok(()),
+        _ => return Ok(false),
     };
     let Some(task_id) = &envelope.r#ref else {
         eprintln!("node {node}: result without ref");
-        return Ok(());
+        return Ok(false);
     };
     store.transaction(|store| {
         let task = match store.get_task(task_id) {
             Ok(task) => task,
             Err(storage::Error::NotFound { .. }) => {
                 eprintln!("node {node}: unknown task {task_id}");
-                return Ok(());
+                return Ok(false);
             }
             Err(error) => return Err(error),
         };
         if task.node_id != node || task.state != storage::TaskState::Running {
             eprintln!("node {node}: task {task_id} not owned or not running");
-            return Ok(());
+            return Ok(false);
         }
         store.finish_task(task_id, state, at, exit_code)?;
         store.append_audit(&storage::NewAuditEntry {
@@ -544,7 +552,7 @@ fn process_inbound(store: &Store, node: &str, envelope: &Envelope) -> storage::R
             }
             .into(),
         })?;
-        Ok(())
+        Ok(true)
     })
 }
 

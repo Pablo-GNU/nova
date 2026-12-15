@@ -170,7 +170,9 @@ closes the subscriber; the task remains `running` for later recovery. Queued tas
 subscriber across reconnect. Live delivery waits up to 10 seconds for session capacity, without
 holding the store lock. A timeout on a reachable node fails the task and returns `busy`, even for
 queue-opted-in tasks; a missing or closed session uses the runtime's offline requeue/fail rules.
-Subscriber sends never block: a full or closed subscriber drops messages with a log.
+Subscriber sends never block: stream messages may be dropped under backpressure (counted in the log),
+while one channel slot is reserved for the terminal envelope. A closed receiver cannot receive it.
+Terminals for tasks that were not running are ignored rather than closing their subscriber.
 Queue expiry or an undeliverable queued request closes its subscriber without
 a terminal envelope. The stream is in-memory and does not survive core restart.
 

@@ -151,6 +151,90 @@ fn frame(id: &str, kind: &str, r: &str, p: serde_json::Value) -> nova_proto::Env
 }
 
 #[tokio::test]
+async fn slow_subscriber_receives_terminal() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        let (request, envelope) = dispatch_request("slow", None);
+        let mut rx = server
+            .dispatch(request, envelope)
+            .await
+            .unwrap()
+            .subscriber
+            .unwrap();
+        for i in 0..100 {
+            client
+                .send(&frame(
+                    &format!("chunk-{i}"),
+                    "exec.stream",
+                    "slow",
+                    serde_json::json!({"stream":"stdout","chunk":"", "seq":i}),
+                ))
+                .await
+                .unwrap();
+        }
+        client
+            .send(&frame(
+                "final",
+                "exec.result",
+                "slow",
+                serde_json::json!({"exit_code":0,"duration_ms":1,"truncated":false}),
+            ))
+            .await
+            .unwrap();
+        while store.get_task("slow").unwrap().state == Running {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut terminal = false;
+        while let Some(e) = rx.recv().await {
+            terminal |= e.id == "final";
+        }
+        assert!(terminal);
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn non_running_terminal_is_ignored() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let (request, envelope) = dispatch_request("waiting", Some(60));
+        let mut rx = server
+            .dispatch(request, envelope)
+            .await
+            .unwrap()
+            .subscriber
+            .unwrap();
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        while store.get_task("waiting").unwrap().state != Running {
+            tokio::task::yield_now().await;
+        }
+        store.requeue_task("waiting", now()).unwrap();
+        client
+            .send(&frame(
+                "invalid",
+                "exec.result",
+                "waiting",
+                serde_json::json!({"exit_code":0,"duration_ms":1,"truncated":false}),
+            ))
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .is_err());
+        assert_eq!(store.get_task("waiting").unwrap().state, Queued);
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn dispatch_backpressure_times_out_busy() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, dial, _gate, _) = gated_fixture().await;
