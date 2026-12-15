@@ -38,11 +38,11 @@ fn brain_status_and_passthrough_without_setup() {
 fn launcher_receives_arguments_and_isolated_environment() {
     use std::{fs, os::unix::fs::PermissionsExt};
     let state = tempfile::tempdir().unwrap();
-    let brain = state.path().join("brain");
-    let bin = brain.join("npm/bin");
+    let brain = state.path().join("brain/root");
+    let bin = brain.join(".gentle-shell/bin");
     fs::create_dir_all(&bin).unwrap();
     let launcher = bin.join("gentle-shell");
-    fs::write(&launcher, "#!/bin/sh\nprintf '%s\\n' \"$@\" \"PATH=$PATH\" \"HOME=$HOME\" \"CACHE=$npm_config_cache\" \"CONFIG=$npm_config_userconfig\" \"LEAK=${NOVA_TEST_SECRET-unset}\"\nexit 7\n").unwrap();
+    fs::write(&launcher, "#!/bin/sh\nprintf '%s\\n' \"$@\" \"PATH=$PATH\" \"HOME=$HOME\" \"POLICY=$ENGRAM_STARTUP_POLICY\" \"DATA=$ENGRAM_DATA_DIR\" \"LEAK=${NOVA_TEST_SECRET-unset}\"\nexit 7\n").unwrap();
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_nova-core"))
         .args(["brain", "--state-dir"])
@@ -54,8 +54,8 @@ fn launcher_receives_arguments_and_isolated_environment() {
     assert_eq!(out.status.code(), Some(7));
     assert!(out.stderr.is_empty());
     assert_eq!(String::from_utf8(out.stdout).unwrap(), format!(
-        "--home\n{}\ninstall\nnpm:foo\n--force\nPATH={}/runtime/current/bin:/usr/bin:/bin\nHOME={}/home-npm\nCACHE={}/npm-cache\nCONFIG={}/npmrc\nLEAK=unset\n",
-        brain.join("home").display(), brain.display(), brain.display(), brain.display(), brain.display()));
+        "install\nnpm:foo\n--force\nPATH=/usr/bin:/bin\nHOME={}\nPOLICY=disabled\nDATA={}/.engram-brain\nLEAK=unset\n",
+        brain.display(), brain.display()));
     for (input, expected) in [
         (vec!["shell", "--help"], "--help"),
         (vec!["status"], "--version\n--json"),
@@ -68,11 +68,6 @@ fn launcher_receives_arguments_and_isolated_environment() {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(7));
-        assert!(
-            String::from_utf8_lossy(&output.stdout).starts_with(&format!(
-                "--home\n{}\n{expected}\n",
-                brain.join("home").display()
-            ))
-        );
+        assert!(String::from_utf8_lossy(&output.stdout).starts_with(&format!("{expected}\n")));
     }
 }
