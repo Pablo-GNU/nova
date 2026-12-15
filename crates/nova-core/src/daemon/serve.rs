@@ -573,24 +573,8 @@ async fn connection(
                 Ok(envelope) => envelope,
                 Err(e) => {
                     eprintln!("queued request: {e}");
-                    {
-                        let at = now();
-                        if let Err(e) = guard.0.transaction(|store| {
-                            store.finish_task(&task.id, storage::TaskState::Failed, at, None)?;
-                            store.append_audit(&storage::NewAuditEntry {
-                                ts: at,
-                                actor: "core".into(),
-                                action: "task.undeliverable".into(),
-                                target_node: Some(id.clone()),
-                                params_json:
-                                    serde_json::json!({"task": task.id, "reason": e.to_string()})
-                                        .to_string(),
-                                outcome: "failed".into(),
-                            })?;
-                            Ok(())
-                        }) {
-                            eprintln!("fail queued task: {e}");
-                        }
+                    if let Err(error) = fail_queued_request(&guard.0, task, &e) {
+                        eprintln!("fail queued task: {error}");
                     }
                     guard.2.remove(&task.id);
                     continue;
@@ -676,12 +660,7 @@ async fn connection(
                                         match decoded {
                                             Ok(envelope) => pending.push_back(envelope),
                                             Err(reason) => {
-                                                let at = now();
-                                                if let Err(error) = guard.0.transaction(|store| {
-                                                    store.finish_task(&task.id, storage::TaskState::Failed, at, None)?;
-                                                    store.append_audit(&storage::NewAuditEntry { ts: at, actor: "core".into(), action: "task.undeliverable".into(), target_node: Some(task.node_id.clone()), params_json: serde_json::json!({"task": task.id, "reason": reason}).to_string(), outcome: "failed".into() })?;
-                                                    Ok(())
-                                                }) { eprintln!("fail queued task: {error}"); }
+                                                if let Err(error) = fail_queued_request(&guard.0, &task, &reason) { eprintln!("fail queued task: {error}"); }
                                                 guard.2.remove(&task.id);
                                             }
                                         }
@@ -797,6 +776,22 @@ async fn connection(
             handoff.notify_one();
         }
     }
+}
+
+fn fail_queued_request(store: &Store, task: &storage::Task, reason: &str) -> storage::Result<()> {
+    let at = now();
+    store.transaction(|store| {
+        store.finish_task(&task.id, storage::TaskState::Failed, at, None)?;
+        store.append_audit(&storage::NewAuditEntry {
+            ts: at,
+            actor: "core".into(),
+            action: "task.undeliverable".into(),
+            target_node: Some(task.node_id.clone()),
+            params_json: serde_json::json!({"task": task.id, "reason": reason}).to_string(),
+            outcome: "failed".into(),
+        })?;
+        Ok(())
+    })
 }
 
 fn recover_unwritten(
