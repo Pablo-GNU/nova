@@ -1,6 +1,8 @@
 use crate::{io_error, Handler, CHUNK, READ_CAP};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use nova_proto::{ErrorCode, FsEntry, FsEntryKind, FsResult, FsWrite, Message, WriteMode};
+use nova_proto::{
+    ErrorCode, FsEntry, FsEntryKind, FsResult, FsStatResult, FsWrite, Message, WriteMode,
+};
 use std::{
     collections::HashMap,
     io::{self, Read, Seek, Write},
@@ -65,21 +67,29 @@ impl Handler {
                 for entry in dir {
                     let entry = entry.map_err(io_error)?;
                     let metadata = std::fs::symlink_metadata(entry.path()).map_err(io_error)?;
-                    let mtime_ms = metadata
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0, |t| t.as_millis().min(u128::from(u64::MAX)) as u64);
                     entries.push(FsEntry {
                         name: entry.file_name().to_string_lossy().into_owned(),
                         kind: kind(metadata.file_type()),
                         size: metadata.len(),
-                        mtime_ms,
+                        mtime_ms: mtime_ms(&metadata),
                         unix_mode: mode(&metadata),
                     });
                 }
                 entries.sort_by(|a, b| a.name.cmp(&b.name));
                 Ok(vec![result(Some(entries), None, 0, true)])
+            }
+            Message::FsStat(req) => {
+                let metadata = std::fs::symlink_metadata(req.path).map_err(io_error)?;
+                Ok(vec![Message::FsStatResult(FsStatResult {
+                    kind: kind(metadata.file_type()),
+                    size: metadata.len(),
+                    mtime_ms: mtime_ms(&metadata),
+                    unix_mode: mode(&metadata),
+                    readonly: metadata.permissions().readonly(),
+                })])
+            }
+            Message::InventoryRequest(_) => {
+                Ok(vec![Message::InventoryReport(crate::inventory::gather())])
             }
             Message::FsRead(req) => {
                 if req.length > READ_CAP {
@@ -469,6 +479,13 @@ fn result(entries: Option<Vec<FsEntry>>, data: Option<String>, seq: u64, last: b
         seq,
         last,
     })
+}
+fn mtime_ms(metadata: &std::fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |t| t.as_millis().min(u128::from(u64::MAX)) as u64)
 }
 fn kind(t: std::fs::FileType) -> FsEntryKind {
     if t.is_file() {
