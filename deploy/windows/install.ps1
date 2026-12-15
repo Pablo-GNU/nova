@@ -19,7 +19,13 @@ if (-not (Test-Path -LiteralPath $BinPath -PathType Leaf)) { throw "Binary not f
 if ([string]::IsNullOrWhiteSpace($Root) -or [string]::IsNullOrWhiteSpace($Name)) { throw 'Root and Name must not be empty' }
 if ($PSBoundParameters.ContainsKey('WslChild')) {
     if ([string]::IsNullOrWhiteSpace($WslChild) -or [string]::IsNullOrWhiteSpace($WslDistro) -or [string]::IsNullOrWhiteSpace($WslUser)) { throw 'WslChild requires a non-empty name, WslDistro and WslUser' }
-    if (-not $PSBoundParameters.ContainsKey('WslClientPath')) { $WslClientPath = "/home/$WslUser/.local/bin/nova-client" }
+    if (-not $PSBoundParameters.ContainsKey('WslClientPath')) {
+        try {
+            $wslHome = @(& wsl.exe -d $WslDistro -u $WslUser -- sh -c 'printf %s "$HOME"')
+            if ($LASTEXITCODE -ne 0 -or $wslHome.Count -ne 1 -or [string]::IsNullOrWhiteSpace($wslHome[0]) -or -not $wslHome[0].StartsWith('/')) { throw 'Invalid or missing home directory' }
+            $WslClientPath = $wslHome[0].TrimEnd('/') + '/.local/bin/nova-client'
+        } catch { throw "Unable to determine WSL home for distro '$WslDistro', user '$WslUser'; check WSL or specify -WslClientPath. $_" }
+    }
     if ([string]::IsNullOrWhiteSpace($WslClientPath)) { throw 'WslClientPath must not be empty' }
 }
 $endpoint = $PairListen -match '^(?:\[[^\]]+\]|[^:]+):([0-9]+)$'

@@ -18,11 +18,32 @@ $content = Get-Content -LiteralPath $vbs -Raw
 if ($content -notmatch 'Run\(cmd, 0, True\)' -or $content -notmatch 'WScript\.Quit rc') { throw 'Launcher does not wait and propagate exit code' }
 if (-not $content.Contains('--name ""test \""quoted\""""')) { throw 'Quoted name missing from launcher' }
 if ($content.Contains('--child')) { throw 'Unexpected child in default launcher' }
-& $Installer -BinPath $source -PairListen '127.0.0.1:7446' -Name 'test' -Root $root -WslChild 'wsl' -WslDistro 'Debian' -WslUser 'wsl'
-$childContent = Get-Content -LiteralPath $vbs -Raw
-$expected = '--child ""wsl"" --child-cmd ""wsl.exe"" --child-arg ""--cd"" --child-arg ""~"" --child-arg ""-d"" --child-arg ""Debian"" --child-arg ""-u"" --child-arg ""wsl"" --child-arg ""--"" --child-arg ""/home/wsl/.local/bin/nova-client"" --child-arg ""run"" --child-arg ""--stdio""'
-if (-not $childContent.Contains($expected)) { throw "Child arguments missing from launcher: $childContent" }
+# Mock only the install-time home lookup; never start the real WSL child.
+$global:lookupHome = '/root'
+$global:lookupExit = 0
+$global:lookupCalls = 0
+function global:wsl.exe {
+    $global:lookupCalls++
+    if (($args -join '|') -ne '-d|Debian|-u|root|sh|-c|printf %s "$HOME"') { throw "Unexpected WSL lookup arguments: $args" }
+    $global:LASTEXITCODE = $global:lookupExit
+    if ($global:lookupExit -eq 0) { $global:lookupHome }
+}
+foreach ($linuxHome in @('/root', '/srv/home/custom user')) {
+    $global:lookupHome = $linuxHome
+    & $Installer -BinPath $source -PairListen '127.0.0.1:7446' -Name 'test' -Root $root -WslChild 'wsl' -WslDistro 'Debian' -WslUser 'root'
+    $childContent = Get-Content -LiteralPath $vbs -Raw
+    $expected = '--child ""wsl"" --child-cmd ""wsl.exe"" --child-arg ""--cd"" --child-arg ""~"" --child-arg ""-d"" --child-arg ""Debian"" --child-arg ""-u"" --child-arg ""root"" --child-arg ""--"" --child-arg ""' + $linuxHome + '/.local/bin/nova-client"" --child-arg ""run"" --child-arg ""--stdio""'
+    if (-not $childContent.Contains($expected)) { throw "Child arguments missing from launcher: $childContent" }
+}
+$beforeFailure = Get-Content -LiteralPath $vbs -Raw
+$global:lookupExit = 1
+$rejected = $false
+try { & $Installer -BinPath $source -PairListen '127.0.0.1:7446' -Name 'test' -Root $root -WslChild 'wsl' -WslDistro 'Debian' -WslUser 'root' } catch { $rejected = $_.Exception.Message -match 'WSL.*home' }
+if (-not $rejected) { throw 'Failed WSL home lookup was not clearly rejected' }
+if ((Get-Content -LiteralPath $vbs -Raw) -ne $beforeFailure) { throw 'Failed lookup changed the launcher' }
+$calls = $global:lookupCalls
 & $Installer -BinPath $source -PairListen '127.0.0.1:7446' -Name 'test' -Root $root -WslChild 'wsl' -WslDistro 'Debian' -WslUser 'wsl' -WslClientPath '/opt/nova client'
+if ($global:lookupCalls -ne $calls) { throw 'Explicit path unexpectedly queried WSL' }
 $childContent = Get-Content -LiteralPath $vbs -Raw
 if (-not $childContent.Contains('--child-arg ""/opt/nova client""')) { throw 'Custom WSL client path missing' }
 foreach ($missing in @('distro', 'user')) {
