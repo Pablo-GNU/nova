@@ -37,7 +37,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Serve MCP over standard input and output
-    Mcp,
+    Mcp {
+        /// Enable audited commands that modify nodes
+        #[arg(long)]
+        allow_exec: bool,
+        /// Enable audited file writes that modify nodes
+        #[arg(long)]
+        allow_write: bool,
+    },
     /// Inspect, list, read and write files on a node
     Fs {
         #[command(subcommand)]
@@ -142,7 +149,10 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         },
     }
     let command = match command {
-        Command::Mcp => return mcp::serve(&dir),
+        Command::Mcp {
+            allow_exec,
+            allow_write,
+        } => return mcp::serve(&dir, allow_exec, allow_write),
         Command::Fs {
             command: FsCommand::Stat { node, path },
         } => return fs_stat(&dir, &node, &path),

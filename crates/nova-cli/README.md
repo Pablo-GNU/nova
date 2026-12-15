@@ -4,6 +4,8 @@
 
 Run `nova mcp` on the core host as its user, optionally with `--state-dir DIR` to select the core state directory. It serves newline-delimited MCP JSON-RPC on stdin/stdout, keeps diagnostics on stderr, and can start even when core is stopped. The read-only tools are `node_list` (approved or pending), `inventory` (optionally refresh), `fs_list`, `fs_stat`, and `fs_read`. Node IDs may include children such as `win-desktop/wsl`. Reads accept a byte offset and a length up to 1 MiB (default 1 MiB), returning UTF-8 text or base64, the returned byte count and an EOF indication. Results are JSON in MCP text content and structured content; operator failures are tool errors.
 
+Mutating tools are disabled by default. `nova mcp --allow-exec` enables `exec` (non-empty `argv`, optional `cwd` and `timeout_secs`, default 60 seconds, maximum 3600); stdout and stderr are each bounded to 256 KiB and `truncated` indicates discarded output. `nova mcp --allow-write` enables `fs_write` (`node`, `path`, `content`, optional `encoding` of `utf-8` or `base64`, and `overwrite`, default false). Writes use chunked transfers. Both tools modify nodes and their dispatches are audited as actor `mcp`.
+
 For a remote MCP client, configure an SSH command, for example:
 
 ```json

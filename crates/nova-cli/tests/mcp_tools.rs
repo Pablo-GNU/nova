@@ -145,6 +145,154 @@ fn tools_forward_requests_and_results() {
 }
 
 #[test]
+fn mutating_tools_are_disabled_by_default() {
+    for (name, flag) in [("exec", "--allow-exec"), ("fs_write", "--allow-write")] {
+        let (result, _) = run(name, json!({}), None);
+        assert_eq!(result["isError"], true);
+        assert_eq!(
+            result["content"][0]["text"],
+            format!("tool {name} is disabled; start nova mcp with {flag}")
+        );
+    }
+}
+
+fn mutating(
+    name: &str,
+    args: Value,
+    flag: &str,
+    responses: Vec<Vec<Value>>,
+) -> (Value, Vec<Value>) {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for events in responses {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(_) => return requests,
+                }
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&socket).read_line(&mut line).unwrap();
+            requests.push(serde_json::from_str::<Value>(&line).unwrap());
+            for event in events {
+                writeln!(socket, "{event}").unwrap();
+            }
+        }
+        requests
+    });
+    let mut child = Command::new("timeout")
+        .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
+        .arg(dir.path())
+        .args(["mcp", flag])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    (
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["result"].clone(),
+        server.join().unwrap(),
+    )
+}
+
+#[test]
+fn mutating_tools_forward_and_bound_output() {
+    let (result, requests) = mutating(
+        "exec",
+        json!({"node":"win-desktop","argv":["echo","hi"]}),
+        "--allow-exec",
+        vec![vec![
+            json!({"id":1,"event":"accepted"}),
+            json!({"id":1,"event":"stdout","data":"hi"}),
+            json!({"id":1,"event":"exit","code":0,"timed_out":false,"cancelled":false}),
+        ]],
+    );
+    assert_eq!(
+        result["structuredContent"],
+        json!({"stdout":"hi","stderr":"","exit_code":0,"timed_out":false,"cancelled":false,"truncated":false})
+    );
+    assert_eq!(requests[0]["actor"], "mcp");
+    assert_eq!(requests[0]["timeout_secs"], 60);
+    let (result, _) = mutating(
+        "exec",
+        json!({"node":"x","argv":["x"]}),
+        "--allow-exec",
+        vec![vec![
+            json!({"id":1,"event":"stdout","data":"x".repeat(262145)}),
+            json!({"id":1,"event":"exit","code":0,"timed_out":false,"cancelled":false}),
+        ]],
+    );
+    assert_eq!(
+        result["structuredContent"]["stdout"]
+            .as_str()
+            .unwrap()
+            .len(),
+        262144
+    );
+    assert_eq!(result["structuredContent"]["truncated"], true);
+    let (result, _) = mutating(
+        "exec",
+        json!({"node":"win-desktop","argv":["x"]}),
+        "--allow-exec",
+        vec![vec![
+            json!({"id":1,"ok":false,"error":{"code":"offline","message":"node win-desktop is offline"}}),
+        ]],
+    );
+    assert_eq!(
+        result["content"][0]["text"],
+        "offline: node win-desktop is offline"
+    );
+    assert_eq!(result["isError"], true);
+    for (content, encoding, expected) in
+        [("hello", "utf-8", "aGVsbG8="), ("/w==", "base64", "/w==")]
+    {
+        let (result, requests) = mutating(
+            "fs_write",
+            json!({"node":"x","path":"/x","content":content,"encoding":encoding}),
+            "--allow-write",
+            vec![vec![json!({"id":1,"ok":true})]],
+        );
+        assert_ne!(result["isError"], true);
+        assert_eq!(requests[0]["actor"], "mcp");
+        assert_eq!(requests[0]["data_base64"], expected);
+        assert_eq!(requests[0]["write_mode"], "create");
+        assert_eq!(requests[0]["last"], true);
+    }
+    let (result, _) = mutating(
+        "fs_write",
+        json!({"node":"x","path":"/x","content":"hello"}),
+        "--allow-write",
+        vec![vec![
+            json!({"id":1,"ok":false,"error":{"code":"exists","message":"already exists"}}),
+        ]],
+    );
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["content"][0]["text"], "exists: already exists");
+}
+
+#[test]
 fn errors_are_tool_results() {
     for (name, args) in [
         ("node_list", json!({})),
