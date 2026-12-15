@@ -12,7 +12,7 @@ Parametrized by `App` (`client` → role `node`, `control` → role `control`); 
 (even dangling), a directory, an unreadable file or one that fails verification (or belongs to the other app) makes
 `open` fail. States: **Unpaired** → **Announcing** (`start(announcer, bind_addr)`: reloads the durable state, binds
 the temporary listener, calls `Announcer::announce` with `Announcement` TXT records
-`name, os, user, fingerprint, endpoint, app`) → **Bound** (one bundle accepted: `bound.json` published, listener
+`name, os, user, fingerprint, endpoint, app`; an announce failure is logged and the listener remains available for manual `nova node add`) → **Bound** (one bundle accepted: `bound.json` published, listener
 closed for good, `withdraw` called). `stop()` returns Announcing → Unpaired. `status()` = `nova-client status`
 (state, own fingerprint, node id, role, pinned core fingerprint = SHA-384 of the core CA cert, core addresses);
 `fingerprint()` = `nova-client fingerprint`. CLI status and fingerprint should instead use `PairingClient::inspect(dir, app)`, a read-only durable snapshot that takes no lock and never creates files; a missing identity is an error. It reports durable Unpaired rather than the running process's transient Announcing state. Concurrent reset may make inspection fail.
@@ -27,14 +27,15 @@ The snapshot can outlive a subsequent reset, so callers should discard it when r
 **One directory, one pin.** `state.lock` is an exclusive advisory lock (`std::fs::File::try_lock`: flock /
 LockFileEx, no extra dependency) held until the last handle of the process is dropped; a second process gets
 `state: state directory is in use by another process`. Handles of one process on the same directory share the lock
-and a gate, and reload key and pin from disk before `start`, `bind`, `reset` and `status`. Only one listener may be active per directory, even across handles; another `start` is refused. Reloads are load-only: a missing key is never recreated by read paths, and live `status`/`fingerprint` report the cached state if loading fails. `bound.json` is published
+and a gate, and reload key and pin from disk before `start`, `bind` and `status`; `reset` also attempts a reload but can recover without it. Only one listener may be active per directory, even across handles; another `start` is refused. Reloads are load-only: a missing key is never recreated by read paths, and live `status`/`fingerprint` report the cached state if loading fails. `bound.json` is published
 as a **new** file: unique temp name (`.bound.json.<random>.tmp`), `create_new`, mode `0600`, fsync, then a hard link
 to `bound.json` (fails if anything exists there; filesystems without hard links fall back to check-then-rename under
 the lock). A pre-existing temp or pin is never reused or overwritten; the loser gets `already_bound`.
 
-`reset()` is local only: saves the **new keypair first**, then removes `bound.json`; if the removal fails the previous
-keypair is restored and memory and disk are unchanged (a crash between the two steps leaves a pin for another key:
-`open` fails closed until `bound.json` is removed by hand). New fingerprint, back to Unpaired.
+`reset()` is local only: saves the **new keypair first**, then removes `bound.json`; if the removal fails the cached
+keypair is restored. A live handle can reset even when the identity or pin is missing or corrupt. A crash between the
+two steps leaves a pin for another key, so `open` fails closed. New fingerprint, back to Unpaired; a valid Unpaired
+state is unchanged.
 
 A reached Bound client answers `already_bound` with SHA-384 fingerprints of the pinned CA and client certificate, never the certificate itself. `dial` returns `Dialed::Bound { core_fingerprint }`; `connect` returns `PairError::AlreadyBound`. The production listener is closed after binding, so a lost acknowledgement or failed core record requires local `nova-client reset`, not adoption. TCP failure or timeout returns `PairError::Unreachable { addr, cause }`; the caller selects wording for add versus approve.
 

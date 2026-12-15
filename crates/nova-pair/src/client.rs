@@ -584,7 +584,10 @@ impl PairingClient {
             fingerprint: self.fingerprint(),
             endpoint: endpoint.to_string(),
         };
-        announcer.announce(&a)?;
+        if let Err(e) = announcer.announce(&a) {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "pairing announcement failed: {e}");
+        }
         let (me, stop) = (self.clone(), Arc::new(Notify::new()));
         let errors = Arc::new(Mutex::new(Vec::new()));
         let (stop2, errors2) = (stop.clone(), errors.clone());
@@ -766,15 +769,14 @@ impl PairingClient {
     /// `nova-client reset` (§4.2 step 11, §4.3): local only. Forgets the pinned core and the
     /// certificate and returns to Unpaired. Design is silent on the keypair: it is **replaced**
     /// (new fingerprint), so the old certificate is useless without any revocation. No network.
-    /// Does nothing unless Bound. Order: the new keypair is saved first, then `bound.json` is
-    /// removed; if the removal fails the previous keypair is restored and memory and disk are
-    /// unchanged. (A crash between the two steps leaves a pin that does not match the keypair:
-    /// `open` then fails closed until `bound.json` is removed by hand.)
+    /// Does nothing when the durable state is valid and Unpaired. Missing or corrupt identity or
+    /// pin is also recoverable on a live handle. The new keypair is saved first, then `bound.json`
+    /// is removed; if removal fails the cached keypair is restored. A crash between the two steps
+    /// leaves a mismatched pin, so `open` fails closed.
     pub fn reset(&self) -> Result<(), PairError> {
         let _gate = gate(&self.0.lock);
         let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload(&mut g)?;
-        if !matches!(g.phase, Phase::Bound(_)) {
+        if self.reload(&mut g).is_ok() && !matches!(g.phase, Phase::Bound(_)) {
             return Ok(());
         }
         let path = self.0.dir.join(KEY_FILE);

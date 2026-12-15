@@ -69,6 +69,14 @@ async fn bound_credentials_are_verified_and_usable() {
     .expect("test timed out");
 }
 
+struct FailingAnnouncer;
+impl Announcer for FailingAnnouncer {
+    fn announce(&self, _: &Announcement) -> std::io::Result<()> {
+        Err(std::io::Error::other("announcement failed"))
+    }
+    fn withdraw(&self) {}
+}
+
 struct Mdns;
 impl Announcer for Mdns {
     fn announce(&self, _: &Announcement) -> std::io::Result<()> {
@@ -302,6 +310,92 @@ async fn reset_returns_to_unpaired_locally_and_bound_files_are_private() {
         assert_eq!(open(d.path(), App::Client).state(), State::Unpaired);
         let (l, _) = listening(&c).await; // announces again
         l.stop().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[test]
+fn reset_valid_unpaired_keeps_identity() {
+    let d = tempfile::tempdir().unwrap();
+    let c = open(d.path(), App::Client);
+    let before = c.fingerprint();
+    c.reset().unwrap();
+    assert_eq!(c.state(), State::Unpaired);
+    assert_eq!(c.fingerprint(), before);
+}
+
+#[tokio::test]
+async fn reset_recovers_missing_or_corrupt_identity() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        for corrupt in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let c = open(d.path(), App::Client);
+            let old = c.fingerprint();
+            let (l, ep) = listening(&c).await;
+            offer(
+                &ep,
+                &Ca::generate(now()).unwrap(),
+                "win-desktop",
+                App::Client,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            l.wait().await;
+            let key = d.path().join("identity.pem");
+            if corrupt {
+                std::fs::write(&key, b"corrupt").unwrap();
+            } else {
+                std::fs::remove_file(&key).unwrap();
+            }
+            c.reset().unwrap();
+            assert_eq!(c.state(), State::Unpaired);
+            assert!(!d.path().join("bound.json").exists());
+            assert_ne!(c.fingerprint(), old);
+            assert_eq!(open(d.path(), App::Client).state(), State::Unpaired);
+            let (l, ep) = listening(&c).await;
+            offer(
+                &ep,
+                &Ca::generate(now()).unwrap(),
+                "win-desktop",
+                App::Client,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            l.wait().await;
+            assert_eq!(c.state(), State::Bound);
+        }
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn failed_announce_still_allows_manual_pairing() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path(), App::Client);
+        let l = c
+            .start(Arc::new(FailingAnnouncer), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(c.state(), State::Announcing);
+        offer(
+            &l.endpoint.to_string(),
+            &Ca::generate(now()).unwrap(),
+            "win-desktop",
+            App::Client,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        l.wait().await;
+        assert_eq!(c.state(), State::Bound);
     })
     .await
     .expect("test timed out");
