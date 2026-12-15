@@ -4,7 +4,7 @@ use crate::{
     storage::{self, Store},
 };
 use nova_link::{Acceptor, CertStatus, Event, HelloPolicy};
-use nova_proto::Envelope;
+use nova_proto::{Envelope, Message};
 use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddr,
@@ -246,7 +246,13 @@ async fn connection(
                 }
             },
             event = session.next() => match event {
-                Ok(Event::Message(e)) => eprintln!("node {id}: {}", e.message.type_name()),
+                Ok(Event::Message(e)) => {
+                    if let Ok(guard) = shared.lock() {
+                        if let Err(error) = process_inbound(&guard.0, &id, &e) {
+                            eprintln!("node {id}: inbound: {error}");
+                        }
+                    }
+                },
                 Ok(Event::Frame(_)) => eprintln!("node {id}: binary frame"),
                 Ok(Event::Missed(_)) => {},
                 Ok(Event::Offline) => break "heartbeat",
@@ -297,6 +303,78 @@ async fn connection(
             handoff.notify_one();
         }
     }
+}
+
+fn process_inbound(store: &Store, node: &str, envelope: &Envelope) -> storage::Result<()> {
+    let at = now();
+    if let Message::InventoryReport(report) = &envelope.message {
+        let payload = serde_json::json!(report).to_string();
+        return store.transaction(|store| {
+            store.set_node_inventory(node, &payload)?;
+            store.append_audit(&storage::NewAuditEntry {
+                ts: at,
+                actor: node.into(),
+                action: "node.inventory".into(),
+                target_node: Some(node.into()),
+                params_json: "{}".into(),
+                outcome: "ok".into(),
+            })?;
+            Ok(())
+        });
+    }
+    let (state, exit_code, details) = match &envelope.message {
+        Message::ExecResult(result) => (
+            if result.exit_code == Some(0) && !result.timed_out && !result.cancelled {
+                storage::TaskState::Done
+            } else {
+                storage::TaskState::Failed
+            },
+            result.exit_code,
+            serde_json::json!({"result": result}),
+        ),
+        Message::FsResult(result) if result.last => {
+            (storage::TaskState::Done, None, serde_json::json!({}))
+        }
+        Message::Error(error) => (
+            storage::TaskState::Failed,
+            None,
+            serde_json::json!({"code": error.code}),
+        ),
+        _ => return Ok(()),
+    };
+    let Some(task_id) = &envelope.r#ref else {
+        eprintln!("node {node}: result without ref");
+        return Ok(());
+    };
+    store.transaction(|store| {
+        let task = match store.get_task(task_id) {
+            Ok(task) => task,
+            Err(storage::Error::NotFound { .. }) => {
+                eprintln!("node {node}: unknown task {task_id}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if task.node_id != node || task.state != storage::TaskState::Running {
+            eprintln!("node {node}: task {task_id} not owned or not running");
+            return Ok(());
+        }
+        store.finish_task(task_id, state, at, exit_code)?;
+        store.append_audit(&storage::NewAuditEntry {
+            ts: at,
+            actor: node.into(),
+            action: "task.result".into(),
+            target_node: Some(node.into()),
+            params_json: serde_json::json!({"task": task_id, "details": details}).to_string(),
+            outcome: if state == storage::TaskState::Done {
+                "ok"
+            } else {
+                "failed"
+            }
+            .into(),
+        })?;
+        Ok(())
+    })
 }
 
 async fn forward_unwritten(

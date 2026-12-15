@@ -128,6 +128,79 @@ async fn gated_fixture() -> (
 }
 
 #[tokio::test]
+async fn inbound_inventory_and_task_results() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let mut other = store.get_node("node").unwrap();
+        other.id = "other".into();
+        other.fingerprint = "other".into();
+        store.insert_node(&other).unwrap();
+        let mut foreign = store.get_task("task-1").unwrap();
+        foreign.id = "foreign".into();
+        foreign.node_id = "other".into();
+        foreign.state = nova_core::storage::TaskState::Running;
+        foreign.started_at = Some(now());
+        store.insert_task(&foreign).unwrap();
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        let inventory = serde_json::json!({"hostname":"h", "os":"linux", "os_version":"1", "arch":"x", "user":"u", "cpu_cores":1, "ram_total_bytes":2, "disk_total_bytes":3, "ips":[], "tools":[]});
+        let send = |id: &str, kind: &str, reference: Option<&str>, payload: serde_json::Value| {
+            nova_proto::decode_frame(&serde_json::json!({"v":1,"id":id,"node":"node","type":kind,"ref":reference,"payload":payload}).to_string()).unwrap()
+        };
+        client.send(&send("inventory", "inventory.report", None, inventory.clone())).await.unwrap();
+        let result = |exit| serde_json::json!({"exit_code":exit,"signal":null,"duration_ms":1,"truncated":false});
+        client.send(&send("foreign-result", "exec.result", Some("foreign"), result(0))).await.unwrap();
+        for (id, exit) in [("task-1", 0), ("task-2", 1)] {
+            let Event::Message(request) = client.next().await.unwrap() else { panic!("expected request") };
+            assert_eq!(request.id, id);
+            client.send(&send(&format!("result-{id}"), "exec.result", Some(id), result(exit))).await.unwrap();
+        }
+        while store.get_task("task-2").unwrap().state == nova_core::storage::TaskState::Running {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&store.get_node("node").unwrap().inventory_json.unwrap()).unwrap(), inventory);
+        assert_eq!(store.get_task("task-1").unwrap().state, nova_core::storage::TaskState::Done);
+        assert_eq!(store.get_task("task-1").unwrap().exit_code, Some(0));
+        assert_eq!(store.get_task("task-2").unwrap().state, nova_core::storage::TaskState::Failed);
+        assert_eq!(store.get_task("task-2").unwrap().exit_code, Some(1));
+        assert_eq!(store.get_task("foreign").unwrap().state, nova_core::storage::TaskState::Running);
+        let audit = store.list_audit().unwrap();
+        assert_eq!(audit.iter().filter(|a| a.action == "node.inventory").count(), 1);
+        assert_eq!(audit.iter().filter(|a| a.action == "task.result").count(), 2);
+        drop(client);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn inbound_final_fs_errors_and_ignored_chunks() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        for _ in 0..2 { assert!(matches!(client.next().await.unwrap(), Event::Message(_))); }
+        let send = |id: &str, kind: &str, reference: &str, payload: serde_json::Value| {
+            nova_proto::decode_frame(&serde_json::json!({"v":1,"id":id,"node":"node","type":kind,"ref":reference,"payload":payload}).to_string()).unwrap()
+        };
+        let fs = |last| serde_json::json!({"entries":null,"data":null,"seq":0,"last":last});
+        client.send(&send("chunk", "fs.result", "task-1", fs(false))).await.unwrap();
+        client.send(&send("stream", "exec.stream", "task-1", serde_json::json!({"stream":"stdout","chunk":"", "seq":0}))).await.unwrap();
+        client.send(&send("unknown", "exec.result", "missing", serde_json::json!({"exit_code":0,"signal":null,"duration_ms":0,"truncated":false}))).await.unwrap();
+        client.send(&send("final", "fs.result", "task-1", fs(true))).await.unwrap();
+        client.send(&send("error", "error", "task-2", serde_json::json!({"code":"denied","message":"no","ref":"task-2"}))).await.unwrap();
+        while store.get_task("task-2").unwrap().state == nova_core::storage::TaskState::Running { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert_eq!(store.get_task("task-1").unwrap().state, nova_core::storage::TaskState::Done);
+        assert_eq!(store.get_task("task-2").unwrap().state, nova_core::storage::TaskState::Failed);
+        let audit = store.list_audit().unwrap();
+        let results: Vec<_> = audit.iter().filter(|a| a.action == "task.result").collect();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().any(|a| a.params_json.contains("denied")));
+        drop(client);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn corrupt_queued_request_fails_without_blocking_delivery() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (tmp, store, server, dial, gate, _handoff) = gated_fixture().await;

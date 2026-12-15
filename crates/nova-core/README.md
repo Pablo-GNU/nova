@@ -17,9 +17,11 @@ existing state before manually recovering it.
 `nova-core serve --state-dir <dir> --listen <addr>` loads the initialized identity and
 store, resets stale online presence, and accepts approved nodes over CNSA mTLS. Bind only
 LAN/Tailscale addresses; the listener does not enforce a network range. Hello and disconnect
-transitions are audited; SIGINT/SIGTERM stop the listener and active sessions. This slice
-logs inbound message kinds but does not process inventory or command results. Queued work
-cannot yet be delivered: a connection that would drain it is closed and the work requeued.
+transitions are audited; SIGINT/SIGTERM stop the listener and active sessions. Queued work
+is delivered on reconnect. Inventory reports update `nodes.inventory_json` and are audited;
+final exec/fs results and correlated errors finish running tasks owned by the reporting node
+and are audited. Exit codes are stored on tasks; result details and error codes are in the audit
+because tasks have no result field. Stream output and non-final fs results are ignored for now.
 Unknown certificates are rejected as not enrolled (the link dialer can retry); revoked
 certificates are refused permanently. `daemon::serve::start` exposes an in-process handle.
 
@@ -190,9 +192,8 @@ reported, never swallowed.
 was sent but never read from one the client is already executing. `node_offline` therefore does
 **not** requeue running tasks (the client keeps running them and replays output after reconnect,
 §6.3); only the caller, which knows a send failed, can recover them. Tasks `running` for a client that
-never answers stay `running` until T6 adds result handling.
-- Deliver-now tasks are not audited here (exec/fs auditing belongs to a later integration).
-  The presence-only daemon maps link events to these calls.
+never answers stay `running` until a result arrives.
+- Deliver-now tasks are not audited here; the daemon audits received results.
 
 ## Pairing (`pairing`, design §4.2-§4.3, nova-control §4.1)
 
