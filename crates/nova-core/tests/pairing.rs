@@ -693,12 +693,8 @@ async fn all_listeners_close() {
             s.core_fingerprint,
             Some(nova_pki::sha384_hex(e.ca.cert_der()))
         );
-        if let Ok(o) = other {
-            let open = tokio::net::TcpStream::connect(o.endpoint).await.is_ok();
-            let withdrawn = *n.withdrawn.lock().unwrap();
-            o.stop().await;
-            assert_eq!((open, withdrawn), (false, true));
-        }
+        assert!(other.is_err(), "second listener must be refused");
+        assert!(n.seen.lock().unwrap().is_empty());
     })
     .await
     .unwrap();
@@ -734,11 +730,12 @@ fn no_key_on_read() {
     let c = e.client("pc", PApp::Client);
     let dir = e.dir.path().join("pc");
     let key = dir.join("identity.pem");
+    let expected = c.status();
     std::fs::remove_file(&key).unwrap();
     assert!(PairingClient::inspect(&dir, PApp::Client).is_err());
     assert!(!key.exists());
-    let _ = c.fingerprint();
-    let _ = c.status();
+    assert_eq!(c.fingerprint(), expected.fingerprint);
+    assert_eq!(c.status(), expected);
     assert!(!key.exists());
 }
 
@@ -952,6 +949,10 @@ async fn reset_replaces_the_stale_pending_row_and_audits_it() {
             .register(&ann, PendingSource::Mdns, now())
             .unwrap_err();
         assert!(matches!(err, PairingError::Conflict(_)), "{err:?}");
+        assert!(audit_actions(&a)
+            .iter()
+            .any(|(action, outcome)| action == "pairing.pending"
+                && outcome == "refused: conflict: a node with id n already exists"));
         assert!(a
             .store
             .lock()

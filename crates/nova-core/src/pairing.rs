@@ -225,7 +225,7 @@ impl<'a> Pairing<'a> {
     ) -> Result<PendingNode> {
         let id = slug(name, app)
             .ok_or_else(|| PairingError::Conflict(format!("name {name:?} gives no usable id")))?;
-        self.db().transaction(|s| {
+        let result = self.db().transaction(|s| {
             let live = s.list_pending(now)?;
             if let Some(old) = live.iter().find(|p| p.fingerprint == fp) {
                 if old.pairing_endpoint != endpoint {
@@ -264,7 +264,19 @@ impl<'a> Pairing<'a> {
         .map_err(|e| match e {
             storage::Error::Constraint(m) => PairingError::Conflict(m),
             e => e.into(),
-        })
+        });
+        if let Err(e @ PairingError::Conflict(_)) = &result {
+            let _ = Self::audit(
+                &self.db(),
+                now,
+                "core",
+                "pairing.pending",
+                &id,
+                serde_json::json!({"fingerprint": fp, "source": source.as_str()}),
+                &format!("refused: {e}"),
+            );
+        }
+        result
     }
 
     /// `nova node approve <id> [--role]`: refuses an expired entry and a role that disagrees
