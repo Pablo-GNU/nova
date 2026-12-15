@@ -13,6 +13,60 @@ use std::{
 };
 
 #[tokio::test(flavor = "multi_thread")]
+async fn child_approval_and_listing() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let store = Store::open(dir.join("core.db")).unwrap();
+        store.insert_node(&Node { id: "parent".into(), display_name: "Parent".into(), parent_id: None, os: "windows".into(), user: "u".into(), host: "host".into(), fingerprint: "fp".into(), role: Role::Node, status: NodeStatus::Offline, bound_at: 1, last_seen: None, client_version: None, inventory_json: None }).unwrap();
+        for id in ["parent/wsl", "parent/other"] {
+            store.upsert_pending_child(id, "parent", "WSL", "linux", "user", 1, i64::MAX).unwrap();
+        }
+        let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        let mut stream = UnixStream::connect(dir.join("operator.sock")).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request = |value: serde_json::Value| -> serde_json::Value {
+            writeln!(stream, "{value}").unwrap();
+            let mut line = String::new(); reader.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+        let pending = request(serde_json::json!({"id":1,"op":"node.list","pending":true}));
+        assert_eq!(pending["pending"][0]["parent"], "parent");
+        let before = store.list_audit().unwrap().len();
+        let refused = request(serde_json::json!({"id":2,"op":"node.approve","node_id":"parent/wsl","fingerprint":"abc"}));
+        assert_eq!(refused["error"], serde_json::json!({"code":"invalid","message":"children are approved through their parent; no fingerprint"}));
+        assert!(store.get_node("parent/wsl").is_err());
+        assert!(store.get_pending("parent/wsl").is_ok());
+        assert_eq!(store.list_audit().unwrap().len(), before);
+        let approved = request(serde_json::json!({"id":3,"op":"node.approve","node_id":"parent/wsl"}));
+        assert_eq!(approved["node"], serde_json::json!({"id":"parent/wsl","role":"node"}));
+        let node = store.get_node("parent/wsl").unwrap();
+        assert_eq!(node.parent_id.as_deref(), Some("parent"));
+        assert_eq!((node.display_name.as_str(), node.os.as_str(), node.user.as_str(), node.status), ("WSL", "linux", "user", NodeStatus::Offline));
+        assert!(store.get_pending("parent/wsl").is_err());
+        assert!(store.list_certificates("parent/wsl").unwrap().is_empty());
+        let audit = store.list_audit().unwrap();
+        assert_eq!(audit.len(), before + 1);
+        assert_eq!(audit.last().unwrap().action, "node.approve");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&audit.last().unwrap().params_json).unwrap(), serde_json::json!({"parent":"parent"}));
+        let list = request(serde_json::json!({"id":4,"op":"node.list"}));
+        assert!(list["nodes"].as_array().unwrap().iter().any(|n| n["id"] == "parent/wsl" && n["parent"] == "parent"));
+        store.set_node_status("parent", NodeStatus::Revoked).unwrap();
+        let before = store.list_audit().unwrap().len();
+        let refused = request(serde_json::json!({"id":5,"op":"node.approve","node_id":"parent/other"}));
+        assert_eq!(refused["error"]["code"], "conflict");
+        assert!(store.get_pending("parent/other").is_ok());
+        assert!(store.get_node("parent/other").is_err());
+        assert_eq!(store.list_audit().unwrap().len(), before);
+        let normal = request(serde_json::json!({"id":6,"op":"node.approve","node_id":"normal"}));
+        assert_eq!(normal["error"], serde_json::json!({"code":"invalid","message":"missing node_id or fingerprint"}));
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn revoke_parent_revokes_children_but_child_revoke_is_local() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let tmp = tempfile::tempdir().unwrap();
@@ -244,8 +298,8 @@ async fn operator_lists_nodes_and_rejects_unknown_operations() {
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         for (request, expected) in [
-            (serde_json::json!({"id":1,"op":"node.list","pending":false}), serde_json::json!({"id":1,"ok":true,"nodes":[{"id":"alpha","role":"node","status":"offline","last_seen":42}]})),
-            (serde_json::json!({"id":2,"op":"node.list","pending":true}), serde_json::json!({"id":2,"ok":true,"pending":[{"id":"beta","name":"Beta","address":"host","os":"linux","user":"user","fingerprint":"fp","app":"client","expires_at":i64::MAX}]})),
+            (serde_json::json!({"id":1,"op":"node.list","pending":false}), serde_json::json!({"id":1,"ok":true,"nodes":[{"id":"alpha","parent":null,"role":"node","status":"offline","last_seen":42}]})),
+            (serde_json::json!({"id":2,"op":"node.list","pending":true}), serde_json::json!({"id":2,"ok":true,"pending":[{"id":"beta","parent":null,"name":"Beta","address":"host","os":"linux","user":"user","fingerprint":"fp","app":"client","expires_at":i64::MAX}]})),
             (serde_json::json!({"id":3,"op":"unknown"}), serde_json::json!({"id":3,"ok":false,"error":{"code":"unsupported","message":"unsupported operation"}})),
         ] {
             writeln!(stream, "{request}").unwrap();

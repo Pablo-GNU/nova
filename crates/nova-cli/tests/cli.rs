@@ -143,7 +143,7 @@ async fn lists_approved_and_pending() {
         for (extra, expected) in [
             (
                 vec![],
-                "ID\tROLE\tSTATUS\tLAST SEEN\nalpha\tnode\toffline\t1970-01-01 00:00:42\nomega\tnode\toffline\tnever\n",
+                "ID\tPARENT\tROLE\tSTATUS\tLAST SEEN\nalpha\t-\tnode\toffline\t1970-01-01 00:00:42\nomega\t-\tnode\toffline\tnever\n",
             ),
             (
                 vec!["--pending"],

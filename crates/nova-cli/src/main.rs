@@ -88,11 +88,11 @@ enum NodeCommand {
     Add { address: String },
     /// Revoke a node's certificates and disconnect it
     Revoke { id: String },
-    /// Approve a pending client using its reviewed fingerprint
+    /// Approve a pending client (reviewed fingerprint required except for children)
     Approve {
         id: String,
         #[arg(long)]
-        fingerprint: String,
+        fingerprint: Option<String>,
         #[arg(long, value_parser = ["node", "control"])]
         role: Option<String>,
     },
@@ -195,7 +195,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         } => {
             request.op = "node.approve".into();
             request.node_id = Some(id.clone());
-            request.fingerprint = Some(fingerprint.clone());
+            request.fingerprint = fingerprint.clone();
             request.role = role.clone();
         }
     }
@@ -215,12 +215,14 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     safe(&n.address),
                     safe(&n.os),
                     safe(&n.user),
-                    if n.fingerprint.len() == FINGERPRINT_HEX_LEN
+                    if let Some(parent) = &n.parent {
+                        format!("via {}", safe(parent))
+                    } else if n.fingerprint.len() == FINGERPRINT_HEX_LEN
                         && n.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
                     {
-                        n.fingerprint.as_str()
+                        n.fingerprint.clone()
                     } else {
-                        "<invalid>"
+                        "<invalid>".into()
                     }
                 );
             }
@@ -258,11 +260,12 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             if rows.is_empty() {
                 stdoutln!("no nodes");
             } else {
-                stdoutln!("ID\tROLE\tSTATUS\tLAST SEEN");
+                stdoutln!("ID\tPARENT\tROLE\tSTATUS\tLAST SEEN");
                 for n in rows {
                     stdoutln!(
-                        "{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}",
                         safe(&n.id),
+                        n.parent.as_deref().map_or_else(|| "-".into(), safe),
                         safe(&n.role),
                         safe(&n.status),
                         n.last_seen.map_or_else(|| "never".into(), format_utc)

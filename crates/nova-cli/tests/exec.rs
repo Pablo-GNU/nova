@@ -180,6 +180,36 @@ fn cleanup_missing_socket_and_file() {
 }
 
 #[test]
+fn child_list_and_approve() {
+    let (out, _) = run(
+        &[
+            r#"{"id":1,"ok":true,"nodes":[{"id":"parent/wsl","parent":"parent\u001b","role":"node","status":"offline","last_seen":null},{"id":"parent","parent":null,"role":"node","status":"online","last_seen":null}]}"#,
+        ],
+        &["node", "list"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, "ID\tPARENT\tROLE\tSTATUS\tLAST SEEN\nparent/wsl\tparent�\tnode\toffline\tnever\nparent\t-\tnode\tonline\tnever\n".as_bytes());
+    assert!(out.stderr.is_empty());
+    let (out, _) = run(
+        &[
+            r#"{"id":1,"ok":true,"pending":[{"id":"parent/wsl","parent":"parent\u001b","name":"WSL","address":"via parent","os":"linux","user":"u","fingerprint":"child:parent/wsl","app":"client","expires_at":1}]}"#,
+        ],
+        &["node", "list", "--pending"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, "ID\tNAME\tADDRESS\tOS\tUSER\tFINGERPRINT\nparent/wsl\tWSL\tvia parent\tlinux\tu\tvia parent�\n".as_bytes());
+    assert!(out.stderr.is_empty());
+    let (out, req) = run(
+        &[r#"{"id":1,"ok":true,"node":{"id":"parent/wsl","role":"node"}}"#],
+        &["node", "approve", "parent/wsl"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, b"approved parent/wsl as node\n");
+    assert!(out.stderr.is_empty());
+    assert!(req.unwrap().get("fingerprint").is_none());
+}
+
+#[test]
 fn cleanup_valid_fingerprint() {
     let fingerprint = "a".repeat(96);
     let response = serde_json::json!({"id":1,"ok":true,"pending":[{"id":"desk","name":"Desk","address":"host","os":"linux","user":"u","fingerprint":fingerprint,"app":"client","expires_at":1}]}).to_string();

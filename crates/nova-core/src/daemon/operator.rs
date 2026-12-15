@@ -22,6 +22,8 @@ pub struct Request {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Node {
     pub id: String,
+    #[serde(default)]
+    pub parent: Option<String>,
     pub role: String,
     pub status: String,
     pub last_seen: Option<i64>,
@@ -29,6 +31,8 @@ pub struct Node {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PendingNode {
     pub id: String,
+    #[serde(default)]
+    pub parent: Option<String>,
     pub name: String,
     pub address: String,
     pub os: String,
@@ -509,6 +513,7 @@ mod server {
     fn pending_node(n: crate::storage::PendingNode) -> PendingNode {
         PendingNode {
             id: n.id,
+            parent: n.parent_id,
             name: n.name,
             address: n.address,
             os: n.os,
@@ -555,8 +560,89 @@ mod server {
                     response.pending_node = Some(pending_node(p));
                 })
             } else {
-                let (Some(node_id), Some(fingerprint)) = (request.node_id, request.fingerprint)
-                else {
+                let Some(node_id) = request.node_id else {
+                    return failure(id, "invalid", "missing node_id or fingerprint");
+                };
+                let child = match state.store.lock() {
+                    Ok(store) => store.transaction(|store| {
+                        let pending = match store.get_pending(&node_id) {
+                            Ok(p) if p.parent_id.is_some() => p,
+                            Ok(_) | Err(storage::Error::NotFound { .. }) => return Ok(None),
+                            Err(e) => return Err(e),
+                        };
+                        if request.fingerprint.is_some() {
+                            return Err(storage::Error::InvalidState(
+                                "children are approved through their parent; no fingerprint".into(),
+                            ));
+                        }
+                        if request.role.as_deref().is_some_and(|role| role != "node") {
+                            return Err(storage::Error::InvalidState(
+                                "child role must be node".into(),
+                            ));
+                        }
+                        let parent = pending.parent_id.as_ref().expect("child parent");
+                        if pending.expires_at <= now() {
+                            return Err(storage::Error::Constraint("pending child expired".into()));
+                        }
+                        match store.exec_target(parent) {
+                            Ok(_) => {}
+                            Err(storage::Error::NotFound { .. }) => {
+                                return Err(storage::Error::Constraint(
+                                    "parent must be an approved, non-revoked node".into(),
+                                ))
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        let node = storage::Node {
+                            id: pending.id.clone(),
+                            display_name: pending.name,
+                            parent_id: pending.parent_id.clone(),
+                            os: pending.os,
+                            user: pending.user,
+                            host: pending.address,
+                            fingerprint: pending.fingerprint,
+                            role: Role::Node,
+                            status: NodeStatus::Offline,
+                            bound_at: now(),
+                            last_seen: None,
+                            client_version: None,
+                            inventory_json: None,
+                        };
+                        store.insert_node(&node)?;
+                        store.delete_pending(&node_id)?;
+                        store.append_audit(&storage::NewAuditEntry {
+                            ts: now(),
+                            actor: "operator".into(),
+                            action: "node.approve".into(),
+                            target_node: Some(node_id.clone()),
+                            params_json: serde_json::json!({"parent": parent}).to_string(),
+                            outcome: "ok".into(),
+                        })?;
+                        Ok(Some(node))
+                    }),
+                    Err(_) => return failure(id, "internal", "store unavailable"),
+                };
+                match child {
+                    Ok(Some(node)) => {
+                        response.node = Some(ApprovedNode {
+                            id: node.id,
+                            role: node.role.as_str().into(),
+                        });
+                        return response;
+                    }
+                    Ok(None) => {}
+                    Err(storage::Error::InvalidState(message)) => {
+                        return failure(id, "invalid", &message)
+                    }
+                    Err(storage::Error::Constraint(message)) => {
+                        return failure(id, "conflict", &message)
+                    }
+                    Err(e) => {
+                        eprintln!("operator node.approve: {e}");
+                        return failure(id, "internal", &e.to_string());
+                    }
+                }
+                let Some(fingerprint) = request.fingerprint else {
                     return failure(id, "invalid", "missing node_id or fingerprint");
                 };
                 let role = match request.role.as_deref() {
@@ -742,6 +828,7 @@ mod server {
                         rows.into_iter()
                             .map(|n| Node {
                                 id: n.id,
+                                parent: n.parent_id,
                                 role: n.role.as_str().into(),
                                 status: n.status.as_str().into(),
                                 last_seen: n.last_seen,

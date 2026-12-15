@@ -31,7 +31,7 @@ On Unix, `serve` listens at `<state-dir>/operator.sock` with mode `0600` for the
 
 An operator socket path exceeding the platform Unix socket limit is refused before bind with a path-and-limit diagnostic. Accept failures use capped exponential backoff; shutdown interrupts that wait and cancels in-flight operator requests, including pairing. Storage failures are logged with their operation and cause; only a poisoned store lock is reported as `store unavailable`.
 
-The local protocol is newline-delimited JSON. `node.list` accepts `pending`; `node.add` takes `address` and returns `pending_node`; `node.approve` takes `node_id`, `fingerprint`, and optional `role`, returning `node` with id and role; `node.revoke` takes `node_id`, atomically revokes all its certificates, marks it revoked, audits the action, and closes its live session. Responses echo `id` and contain `ok` or an error code and message. Unknown operations return `unsupported`. Pairing uses a separate SQLite handle and the loaded CA. The bundle advertises the actual listen socket address; configure a reachable non-wildcard address for remote clients.
+The local protocol is newline-delimited JSON. `node.list` accepts `pending`; `node.add` takes `address` and returns `pending_node`; `node.approve` takes `node_id`, `fingerprint` for ordinary nodes, and optional `role`, returning `node` with id and role; children instead require no fingerprint and an approved, non-revoked parent. Child approval atomically records the offline child and audit entry and consumes the pending row without issuing a certificate. Lists include `parent` (null for top-level nodes); `node.revoke` takes `node_id`, atomically revokes all its certificates, marks it revoked, audits the action, and closes its live session. Responses echo `id` and contain `ok` or an error code and message. Unknown operations return `unsupported`. Pairing uses a separate SQLite handle and the loaded CA. The bundle advertises the actual listen socket address; configure a reachable non-wildcard address for remote clients.
 
 `exec` takes `node`, a non-empty `argv` array, and optional `cwd`, `timeout_secs`, and `queue_ttl_secs`. It exclusively occupies the connection until completion. Responses echo the request `id`: `accepted` or `queued`, then `stdout`/`stderr` events with decoded lossy UTF-8 `data`, and one final `exit` event (`ok`, `code`, `timed_out`, `cancelled`) or `ok: false` error. A disconnected operator drops its subscription, not the task. Queued and running streams inherit the bounded subscriber semantics described below; output may be dropped under backpressure.
 
@@ -103,7 +103,7 @@ connections cannot both win. `start_task(id, now)` also refuses a queued task wh
 fingerprint. `upsert_pending_child` inserts or refreshes a relayed child of an approved,
 non-revoked node. It uses address `via <parent>`, an empty pairing endpoint, and the synthetic
 fingerprint `child:<parent>/<child>`; refresh preserves `first_seen`. This is storage support
-only and does not approve or route the child. Invalid enum text stored in the database surfaces as `Error::Corrupt`.
+and operator approval records the child, but does not yet route it. Invalid enum text stored in the database surfaces as `Error::Corrupt`.
 
 ## Audit chain
 
@@ -209,8 +209,8 @@ Revoking a parent through the operator socket revokes its direct children in the
 with a `node.revoke` audit entry for each. Revoking a child does not revoke its parent or siblings.
 An inventory report from a valid, unapproved child over its authenticated parent session creates
 or refreshes a pending child, expiring 24 hours after the latest report. Creation is audited as
-`child.announce`; refreshes (including changed fields) are not audited. Operator approval and
-routing are not yet implemented. All other relayed child envelopes, including reports from approved
+`child.announce`; refreshes (including changed fields) are not audited. Operator approval is supported;
+routing is not yet implemented. All other relayed child envelopes, including reports from approved
 or revoked children, are dropped and audited as `child.refused`; they cannot update the parent's
 inventory or complete or stream results to the parent's tasks.
 
