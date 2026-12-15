@@ -6,7 +6,7 @@
 
 `nova-client fingerprint` prints only the local fingerprint. On an empty state directory, `status` prints the uninitialized message, while `fingerprint` prints it to stderr and exits 1.
 
-`nova-client reset [--yes]` asks for confirmation before forgetting a bound core and rotating the local identity, then prints the new fingerprint. `--yes` skips confirmation. If not bound, it prints `not bound; nothing to reset`. Reset is local; it does not revoke the old certificate at core. Run the client again to enter pairing mode.
+`nova-client reset [--yes]` asks for confirmation before forgetting a bound core and rotating the local identity, then prints the new fingerprint. `--yes` skips confirmation. If not bound, it prints `not bound; nothing to reset`. If the identity or pin is missing or corrupt, reset recovers without confirmation because bound status cannot be verified. Reset is local; it does not revoke the old certificate at core. Run the client again to enter pairing mode.
 
 For pairing, the announced name defaults to the system hostname (or `nova-client` if unavailable or empty). Use `nova-client run --name <name>` to override it (blank or whitespace-only names are rejected); the name is used when core derives the node ID. On non-Unix systems the hostname is taken from `COMPUTERNAME` on a best-effort basis.
 

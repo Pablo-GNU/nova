@@ -316,6 +316,30 @@ async fn reset_returns_to_unpaired_locally_and_bound_files_are_private() {
 }
 
 #[test]
+fn reset_dir_recovers_missing_or_corrupt_identity() {
+    for corrupt in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path(), App::Client);
+        let old = c.fingerprint();
+        drop(c);
+        std::fs::write(d.path().join("bound.json"), b"damaged pin").unwrap();
+        if corrupt {
+            std::fs::write(d.path().join("identity.pem"), b"damaged identity").unwrap();
+        } else {
+            std::fs::remove_file(d.path().join("identity.pem")).unwrap();
+        }
+        let fp = PairingClient::reset_dir(d.path(), App::Client)
+            .unwrap()
+            .unwrap();
+        assert_ne!(fp, old);
+        assert!(!d.path().join("bound.json").exists());
+        let status = PairingClient::inspect(d.path(), App::Client).unwrap();
+        assert_eq!(status.state, State::Unpaired);
+        assert_eq!(status.fingerprint, fp);
+    }
+}
+
+#[test]
 fn reset_valid_unpaired_keeps_identity() {
     let d = tempfile::tempdir().unwrap();
     let c = open(d.path(), App::Client);

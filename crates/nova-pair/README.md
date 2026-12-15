@@ -35,7 +35,7 @@ the lock). A pre-existing temp or pin is never reused or overwritten; the loser 
 `reset()` is local only: saves the **new keypair first**, then removes `bound.json`; if the removal fails the cached
 keypair is restored. A live handle can reset even when the identity or pin is missing or corrupt. A crash between the
 two steps leaves a pin for another key, so `open` fails closed. New fingerprint, back to Unpaired; a valid Unpaired
-state is unchanged.
+state is unchanged. `reset_dir(dir, app)` performs the same operation without opening a client, including recovery when the identity cannot be loaded; it returns the new fingerprint or `None` for valid Unpaired state. If removal fails and the old identity was unavailable, it cannot restore that identity.
 
 A reached Bound client answers `already_bound` with SHA-384 fingerprints of the pinned CA and client certificate, never the certificate itself. `dial` returns `Dialed::Bound { core_fingerprint }`; `connect` returns `PairError::AlreadyBound`. The production listener is closed after binding, so a lost acknowledgement or failed core record requires local `nova-client reset`, not adoption. TCP failure or timeout returns `PairError::Unreachable { addr, cause }`; the caller selects wording for add versus approve.
 

@@ -148,17 +148,19 @@ fn execute(cli: Cli) -> Result<(), String> {
             None => return Err(UNINITIALIZED.into()),
         },
         Command::Reset { yes } => {
-            if !matches!(
-                inspect(&dir)?,
-                Some(Status {
-                    state: State::Bound,
-                    ..
-                })
+            let snapshot = inspect(&dir);
+            if matches!(
+                snapshot,
+                Ok(None)
+                    | Ok(Some(Status {
+                        state: State::Unpaired,
+                        ..
+                    }))
             ) {
                 println!("not bound; nothing to reset");
                 return Ok(());
             }
-            if !yes {
+            if !yes && snapshot.is_ok() {
                 eprint!("Forget the pinned core and rotate the identity? [y/N] ");
                 io::stderr().flush().map_err(|e| e.to_string())?;
                 let mut answer = String::new();
@@ -170,18 +172,10 @@ fn execute(cli: Cli) -> Result<(), String> {
                     return Ok(());
                 }
             }
-            let info = ClientInfo {
-                name: String::new(),
-                os: String::new(),
-                user: String::new(),
-            };
-            let client = PairingClient::open(&dir, App::Client, info).map_err(|e| e.to_string())?;
-            if client.state() != State::Bound {
-                println!("not bound; nothing to reset");
-                return Ok(());
+            match PairingClient::reset_dir(&dir, App::Client).map_err(|e| e.to_string())? {
+                Some(fingerprint) => println!("reset; new fingerprint: {fingerprint}"),
+                None => println!("not bound; nothing to reset"),
             }
-            client.reset().map_err(|e| e.to_string())?;
-            println!("reset; new fingerprint: {}", client.fingerprint());
         }
         Command::Run {
             pair_listen,

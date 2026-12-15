@@ -766,6 +766,21 @@ impl PairingClient {
         Ok(())
     }
 
+    /// Reset a directory without opening a client. Returns the new fingerprint, or `None`
+    /// if the durable state is valid and unpaired. Invalid state is recoverable.
+    pub fn reset_dir(dir: &Path, app: App) -> Result<Option<String>, PairError> {
+        let lock = lock_dir(dir)?;
+        let _gate = gate(&lock);
+        let old = PkiKey::load(&dir.join(KEY_FILE)).ok();
+        if let Some(key) = &old {
+            if matches!(read_pin(dir, key, app), Ok(None)) {
+                return Ok(None);
+            }
+        }
+        let fresh = reset_files(dir, old.as_ref())?;
+        Ok(Some(fresh.spki_fingerprint()))
+    }
+
     /// `nova-client reset` (§4.2 step 11, §4.3): local only. Forgets the pinned core and the
     /// certificate and returns to Unpaired. Design is silent on the keypair: it is **replaced**
     /// (new fingerprint), so the old certificate is useless without any revocation. No network.
@@ -779,25 +794,33 @@ impl PairingClient {
         if self.reload(&mut g).is_ok() && !matches!(g.phase, Phase::Bound(_)) {
             return Ok(());
         }
-        let path = self.0.dir.join(KEY_FILE);
-        let fresh = PkiKey::generate()?;
-        fresh.save(&path)?;
-        match std::fs::remove_file(self.0.dir.join(BOUND_FILE)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(match g.key.save(&path) {
-                    Ok(()) => e.into(),
-                    Err(r) => PairError::State(format!(
-                        "{e}; restoring the previous keypair also failed ({r}): remove {BOUND_FILE} by hand"
-                    )),
-                })
-            }
-        }
+        let fresh = reset_files(&self.0.dir, Some(&g.key))?;
         g.key = Arc::new(fresh);
         g.phase = Phase::Unpaired;
         Ok(())
     }
+}
+
+fn reset_files(dir: &Path, old: Option<&PkiKey>) -> Result<PkiKey, PairError> {
+    let path = dir.join(KEY_FILE);
+    let fresh = PkiKey::generate()?;
+    fresh.save(&path)?;
+    match std::fs::remove_file(dir.join(BOUND_FILE)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(match old.map(|key| key.save(&path)) {
+                Some(Ok(())) => e.into(),
+                Some(Err(r)) => PairError::State(format!(
+                    "{e}; restoring the previous keypair also failed ({r}): remove {BOUND_FILE} by hand"
+                )),
+                None => PairError::State(format!(
+                    "{e}; previous identity unavailable: remove {BOUND_FILE} by hand"
+                )),
+            });
+        }
+    }
+    Ok(fresh)
 }
 
 fn gate(l: &DirLock) -> MutexGuard<'_, ()> {

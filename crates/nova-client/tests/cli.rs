@@ -367,6 +367,40 @@ async fn bound_reset_confirmation_and_rotation() {
 }
 
 #[test]
+fn reset_recovers_missing_or_corrupt_identity() {
+    for corrupt in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let client = PairingClient::open(
+            dir.path(),
+            App::Client,
+            ClientInfo {
+                name: "test".into(),
+                os: "test".into(),
+                user: "test".into(),
+            },
+        )
+        .unwrap();
+        drop(client);
+        std::fs::write(dir.path().join("bound.json"), b"damaged pin").unwrap();
+        if corrupt {
+            std::fs::write(dir.path().join("identity.pem"), b"damaged identity").unwrap();
+        } else {
+            std::fs::remove_file(dir.path().join("identity.pem")).unwrap();
+        }
+        let reset = command(dir.path(), &["reset"]);
+        assert_eq!(reset.status.code(), Some(0), "{:?}", reset);
+        assert!(reset.stderr.is_empty());
+        let status = command(dir.path(), &["status"]);
+        assert_eq!(status.status.code(), Some(0));
+        assert!(
+            String::from_utf8_lossy(&status.stdout).starts_with("state: unpaired\nfingerprint: ")
+        );
+        assert!(status.stderr.is_empty());
+        assert!(!dir.path().join("bound.json").exists());
+    }
+}
+
+#[test]
 fn help_and_unknown_command() {
     let dir = tempfile::tempdir().unwrap();
     let help = command(dir.path(), &["--help"]);
