@@ -163,6 +163,9 @@ fn execute(cli: Cli) -> Result<ExitStatus, String> {
             let info = ClientInfo {
                 name: pairing_name(name, nova_client::inventory::hostname()),
                 os: std::env::consts::OS.into(),
+                #[cfg(windows)]
+                user: nova_client::inventory::user(),
+                #[cfg(not(windows))]
                 user: std::env::var("USER").unwrap_or_default(),
             };
             let client = PairingClient::open(&dir, App::Client, info).map_err(|e| e.to_string())?;
