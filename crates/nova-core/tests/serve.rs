@@ -49,6 +49,19 @@ async fn gated_fixture() -> (
     tokio::sync::watch::Sender<bool>,
     Arc<tokio::sync::Notify>,
 ) {
+    gated_fixture_with_policy(nova_link::HelloPolicy::default()).await
+}
+
+async fn gated_fixture_with_policy(
+    policy: nova_link::HelloPolicy,
+) -> (
+    tempfile::TempDir,
+    Store,
+    serve::ServeHandle,
+    Dialer,
+    tokio::sync::watch::Sender<bool>,
+    Arc<tokio::sync::Notify>,
+) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], now()).unwrap();
@@ -90,7 +103,7 @@ async fn gated_fixture() -> (
         .unwrap();
     let (gate, receiver) = tokio::sync::watch::channel(false);
     let handoff = Arc::new(tokio::sync::Notify::new());
-    let server = serve::start_with_cleanup_interval(
+    let server = serve::start_with_hello_policy(
         Config {
             state_dir: dir,
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -99,6 +112,7 @@ async fn gated_fixture() -> (
         Some(handoff.clone()),
         Duration::from_millis(50),
         Duration::from_millis(300),
+        policy,
     )
     .await
     .unwrap();
@@ -128,6 +142,40 @@ async fn gated_fixture() -> (
         nova_link::Config::new("node"),
     );
     (tmp, store, server, dial, gate, handoff)
+}
+
+#[tokio::test]
+async fn idle_client_receives_core_heartbeats_and_stays_online() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let policy = nova_link::HelloPolicy { heartbeat_interval_secs: Some(1), ..Default::default() };
+        let (_tmp, store, server, dial, _gate, _) = gated_fixture_with_policy(policy).await;
+        let (mut client, ack) = dial.connect(&hello(), Some(1)).await.unwrap();
+        assert_eq!(ack.heartbeat_interval_secs, 1);
+        wait_status(&store, NodeStatus::Online).await;
+        let end = tokio::time::Instant::now() + Duration::from_millis(4500);
+        let mut tick = tokio::time::interval(Duration::from_millis(400));
+        let mut heartbeats = 0;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(end) => break,
+                _ = tick.tick() => {
+                    assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Online);
+                    client.send_heartbeat(0).await.unwrap();
+                }
+                event = client.next() => match event.unwrap() {
+                    Event::Offline => panic!("client declared core offline"),
+                    Event::Message(e) if matches!(e.message, nova_proto::Message::Heartbeat(_)) => heartbeats += 1,
+                    Event::Missed(_) => {},
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            }
+        }
+        assert!(heartbeats >= 3, "received {heartbeats} heartbeats");
+        assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Online);
+        let (request, envelope) = dispatch_request("heartbeat-registration", None);
+        assert!(matches!(server.dispatch(request, envelope).await.unwrap().outcome, Dispatch::Deliver(_)));
+        server.shutdown().await;
+    }).await.unwrap();
 }
 
 fn dispatch_request(id: &str, ttl: Option<i64>) -> (DispatchRequest, nova_proto::Envelope) {

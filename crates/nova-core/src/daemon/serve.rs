@@ -244,6 +244,27 @@ pub async fn start_with_cleanup_interval(
     cleanup_interval: Duration,
     send_timeout: Duration,
 ) -> Result<ServeHandle, Error> {
+    start_with_hello_policy(
+        config,
+        gate,
+        handoff,
+        cleanup_interval,
+        send_timeout,
+        HelloPolicy::default(),
+    )
+    .await
+}
+
+/// Test hook for a custom hello policy.
+#[doc(hidden)]
+pub async fn start_with_hello_policy(
+    config: Config,
+    gate: Option<watch::Receiver<bool>>,
+    handoff: Option<Arc<tokio::sync::Notify>>,
+    cleanup_interval: Duration,
+    send_timeout: Duration,
+    policy: HelloPolicy,
+) -> Result<ServeHandle, Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -398,7 +419,7 @@ pub async fn start_with_cleanup_interval(
                     }));
                 },
                 result = listener.accept() => match result {
-                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone())); },
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), policy.clone())); },
                     Err(e) => {
                         eprintln!("accept: {e}");
                         tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
@@ -483,10 +504,11 @@ async fn connection(
     mut shutdown: watch::Receiver<bool>,
     mut gate: Option<watch::Receiver<bool>>,
     handoff: Option<Arc<tokio::sync::Notify>>,
+    policy: HelloPolicy,
 ) {
     let setup = async {
         let mut session = acceptor.accept(tcp).await?;
-        let negotiated = session.serve_hello(&HelloPolicy::default()).await?;
+        let negotiated = session.serve_hello(&policy).await?;
         Ok::<_, nova_link::LinkError>((session, negotiated.accepted_minor))
     };
     let (mut session, accepted_minor) = tokio::select! { _ = shutdown.changed() => return, result = setup => match result { Ok(s) => s, Err(e) => { eprintln!("connection: {e}"); return; } } };
@@ -599,6 +621,9 @@ async fn connection(
         );
         (own, receiver)
     };
+    let mut heartbeat = session
+        .heartbeat_interval()
+        .map(|interval| tokio::time::interval_at(tokio::time::Instant::now() + interval, interval));
     let mut pending = VecDeque::new();
     let mut failed = None;
     let reason = loop {
@@ -606,6 +631,15 @@ async fn connection(
             _ = shutdown.changed() => break "shutdown",
             _ = revoked.notified() => break "revoked",
             _ = replaced.notified() => break "replaced",
+            _ = async {
+                match &mut heartbeat {
+                    Some(heartbeat) => { heartbeat.tick().await; }
+                    None => std::future::pending().await,
+                }
+            } => {
+                let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+                if session.send_heartbeat(ts).await.is_err() { break "heartbeat send failed"; }
+            },
             Some(child) = child_events.recv() => {
                 if let Ok(mut guard) = shared.lock() {
                     let current = own.upgrade().is_some_and(|sender| guard.1.get(&id).is_some_and(|entry| entry.sender.same_channel(&sender)));
