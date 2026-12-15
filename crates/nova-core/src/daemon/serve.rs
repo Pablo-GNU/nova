@@ -139,32 +139,37 @@ async fn connection(
     };
     let (sender, mut receiver) = mpsc::channel::<Envelope>(64.max(deliver.len()));
     let own = sender.downgrade();
-    let mut unsent = 0;
-    while unsent < deliver.len() {
-        let envelope = match nova_proto::decode_frame(&deliver[unsent].request_json) {
+    let mut delivery_failed = false;
+    for task in &deliver {
+        let envelope = match nova_proto::decode_frame(&task.request_json) {
             Ok(envelope) => envelope,
             Err(e) => {
                 eprintln!("queued request: {e}");
+                delivery_failed = true;
                 break;
             }
         };
         if sender.send(envelope).await.is_err() {
+            delivery_failed = true;
             break;
         }
-        unsent += 1;
     }
     {
         let Ok(mut guard) = shared.lock() else { return };
         guard.1.insert(id.clone(), sender);
     }
-    let reason = if unsent < deliver.len() {
+    let mut failed = None;
+    let reason = if delivery_failed {
         "delivery failed"
     } else {
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break "shutdown",
                 outbound = receiver.recv() => match outbound {
-                    Some(envelope) => if session.send(&envelope).await.is_err() { break "delivery failed" },
+                    Some(envelope) => if session.send(&envelope).await.is_err() {
+                        failed = Some(envelope);
+                        break "delivery failed";
+                    },
                     None => break "replaced",
                 },
                 event = session.next() => match event {
@@ -177,7 +182,12 @@ async fn connection(
             }
         }
     };
-    if let Ok(mut guard) = shared.lock() {
+    receiver.close();
+    let mut unwritten: Vec<_> = failed.into_iter().collect();
+    while let Ok(envelope) = receiver.try_recv() {
+        unwritten.push(envelope);
+    }
+    let replacement = if let Ok(mut guard) = shared.lock() {
         let current = own
             .upgrade()
             .is_some_and(|sender| guard.1.get(&id).is_some_and(|s| s.same_channel(&sender)));
@@ -186,14 +196,31 @@ async fn connection(
             if let Err(e) = Runtime::new(&guard.0).node_offline(&id, reason, now()) {
                 eprintln!("node offline: {e}");
             }
-        }
-        if unsent < deliver.len() {
-            let ids: Vec<_> = deliver[unsent..]
+            let ids: Vec<_> = unwritten
                 .iter()
-                .map(|task| task.id.clone())
+                .filter_map(|envelope| match guard.0.get_task(&envelope.id) {
+                    Ok(_) => Some(envelope.id.clone()),
+                    Err(e) => {
+                        eprintln!("unknown unwritten task {}: {e}", envelope.id);
+                        None
+                    }
+                })
                 .collect();
             if let Err(e) = Runtime::new(&guard.0).requeue_undelivered(&id, &ids, now()) {
                 eprintln!("requeue: {e}");
+            }
+            None
+        } else {
+            guard.1.get(&id).cloned()
+        }
+    } else {
+        None
+    };
+    if let Some(sender) = replacement {
+        for envelope in unwritten {
+            if sender.send(envelope).await.is_err() {
+                eprintln!("replacement delivery failed for node {id}");
+                break;
             }
         }
     }
