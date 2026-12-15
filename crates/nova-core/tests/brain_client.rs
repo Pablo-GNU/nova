@@ -159,18 +159,92 @@ async fn rejected_prompt_does_not_block_next_ask() {
 async fn timeout_waits_for_settle() {
     bounded(async {
         let (client, mut r, mut w) = setup();
-        let task =
-            tokio::spawn(async move { client.ask("wait", Duration::from_millis(100)).await });
+        let task = tokio::spawn({
+            let client = client.clone();
+            async move { client.ask("wait", Duration::from_millis(100)).await }
+        });
         let prompt = recv(&mut r).await;
         response(&mut w, &prompt, json!({"disposition":"started"})).await;
         assert_eq!(recv(&mut r).await["type"], "abort");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!task.is_finished());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(BrainError::Timeout)
+        ));
         send(&mut w, json!({"type":"agent_settled"})).await;
-        assert!(matches!(task.await.unwrap(), Err(BrainError::Timeout)));
     })
     .await
 }
+async fn pre_ack_abandonment(timeout_first: bool) {
+    bounded(async {
+        let (client, mut r, mut w) = setup();
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move { client.ask("first", if timeout_first { Duration::from_millis(80) } else { Duration::from_secs(5) }).await }
+        });
+        let prompt = recv(&mut r).await;
+        assert_eq!(prompt["message"], "first");
+        if !timeout_first { first.abort(); }
+        assert_eq!(recv(&mut r).await["type"], "abort");
+        let second = tokio::spawn(async move { client.ask("second", Duration::from_secs(3)).await });
+        assert_eq!(recv(&mut r).await["type"], "abort");
+        assert!(tokio::time::timeout(Duration::from_millis(50), recv(&mut r)).await.is_err(), "second prompt sent before old run settled");
+        response(&mut w, &prompt, json!({"disposition":"started"})).await;
+        send(&mut w, json!({"type":"agent_start"})).await;
+        send(&mut w, json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"old"}})).await;
+        send(&mut w, json!({"type":"agent_settled"})).await;
+        if timeout_first { assert!(matches!(first.await.unwrap(), Err(BrainError::Timeout))); }
+        let next = loop { let c = recv(&mut r).await; if c["type"] != "abort" { break c; } };
+        assert_eq!(next["message"], "second");
+        response(&mut w, &next, json!({"disposition":"started"})).await;
+        send(&mut w, json!({"type":"agent_settled"})).await;
+        let last = recv(&mut r).await;
+        assert_eq!(last["type"], "get_last_assistant_text");
+        response(&mut w, &last, json!({"text":"new"})).await;
+        assert_eq!(second.await.unwrap().unwrap().text, "new");
+    }).await
+}
+
+#[tokio::test]
+async fn dropped_before_prompt_ack_waits_for_old_run() {
+    pre_ack_abandonment(false).await
+}
+
+#[tokio::test]
+async fn timeout_before_prompt_ack_waits_for_old_run() {
+    pre_ack_abandonment(true).await
+}
+
+#[tokio::test]
+async fn unanswered_prompt_bounds_next_gate() {
+    bounded(async {
+        let (client, mut r, _w) = setup();
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move { client.ask("first", Duration::from_secs(5)).await }
+        });
+        assert_eq!(recv(&mut r).await["message"], "first");
+        first.abort();
+        assert_eq!(recv(&mut r).await["type"], "abort");
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.ask("second", Duration::from_millis(80)),
+        )
+        .await
+        .expect("gate hung");
+        assert!(matches!(result, Err(BrainError::Timeout)));
+        assert_eq!(recv(&mut r).await["type"], "abort");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), recv(&mut r))
+                .await
+                .is_err()
+        );
+    })
+    .await
+}
+
 #[tokio::test]
 async fn eof_closes_pending() {
     bounded(async {

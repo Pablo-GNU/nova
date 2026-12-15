@@ -36,10 +36,18 @@ pub struct AskOutcome {
 }
 
 type Pending = HashMap<u64, oneshot::Sender<Value>>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunState {
+    Idle,
+    Pending,
+    Running,
+}
+
 #[derive(Default)]
 struct State {
     closed: bool,
     pending: Pending,
+    prompt_id: Option<u64>,
 }
 fn close(state: &Mutex<State>, closed: &watch::Sender<bool>) {
     let mut state = state.lock().unwrap();
@@ -74,7 +82,7 @@ pub struct BrainClient {
     next_id: Arc<AtomicU64>,
     ask_lock: Arc<AsyncMutex<()>>,
     closed: watch::Receiver<bool>,
-    busy: watch::Sender<bool>,
+    run: watch::Sender<RunState>,
     stop: watch::Sender<bool>,
 }
 
@@ -87,8 +95,8 @@ impl BrainClient {
         let (events, _) = broadcast::channel(1024);
         let state = Arc::new(Mutex::new(State::default()));
         let (closed_tx, closed) = watch::channel(false);
-        let (busy, _) = watch::channel(false);
-        let reader_busy = busy.clone();
+        let (run, _) = watch::channel(RunState::Idle);
+        let reader_run = run.clone();
         let (stop, mut stop_rx) = watch::channel(false);
         let writer_closed = closed_tx.clone();
         let writer_state = state.clone();
@@ -131,28 +139,33 @@ impl BrainClient {
                             }
                             match serde_json::from_slice::<Value>(&line) {
                                 Ok(value) => {
-                                    match value["type"].as_str() {
-                                        Some("agent_start") => {
-                                            reader_busy.send_replace(true);
-                                        }
-                                        Some("agent_settled") => {
-                                            reader_busy.send_replace(false);
-                                        }
-                                        Some("response")
-                                            if value["success"] == true
-                                                && matches!(
+                                    {
+                                        let mut state = reader_state.lock().unwrap();
+                                        match value["type"].as_str() {
+                                            Some("agent_start") => {
+                                                reader_run.send_replace(RunState::Running);
+                                            }
+                                            Some("agent_settled") => {
+                                                reader_run.send_replace(RunState::Idle);
+                                            }
+                                            Some("response")
+                                                if value["id"].as_u64().is_some()
+                                                    && value["id"].as_u64() == state.prompt_id =>
+                                            {
+                                                state.prompt_id = None;
+                                                if value["success"] != true
+                                                    || value["data"]["disposition"] == "handled"
+                                                {
+                                                    reader_run.send_replace(RunState::Idle);
+                                                } else if matches!(
                                                     value["data"]["disposition"].as_str(),
                                                     Some("started" | "queued")
-                                                ) =>
-                                        {
-                                            reader_busy.send_replace(true);
+                                                ) {
+                                                    reader_run.send_replace(RunState::Running);
+                                                }
+                                            }
+                                            _ => {}
                                         }
-                                        Some("response")
-                                            if value["data"]["disposition"] == "handled" =>
-                                        {
-                                            reader_busy.send_replace(false);
-                                        }
-                                        _ => {}
                                     }
                                     if value["type"] == "response" {
                                         if let Some(id) = value["id"].as_u64() {
@@ -201,7 +214,7 @@ impl BrainClient {
             next_id: Arc::new(AtomicU64::new(1)),
             ask_lock: Arc::new(AsyncMutex::new(())),
             closed,
-            busy,
+            run,
             stop,
         }
     }
@@ -227,8 +240,17 @@ impl BrainClient {
                 return Err(BrainError::Closed);
             }
             state.pending.insert(id, tx);
+            let is_prompt = cmd["type"] == "prompt";
+            if is_prompt {
+                state.prompt_id = Some(id);
+                self.run.send_replace(RunState::Pending);
+            }
             if self.lines.send(cmd).is_err() {
                 state.pending.remove(&id);
+                if is_prompt {
+                    state.prompt_id = None;
+                    self.run.send_replace(RunState::Idle);
+                }
                 return Err(BrainError::Closed);
             }
         }
@@ -266,12 +288,12 @@ impl BrainClient {
         let _guard = tokio::time::timeout_at(deadline, self.ask_lock.lock())
             .await
             .map_err(|_| BrainError::Timeout)?;
-        let mut busy = self.busy.subscribe();
+        let mut run = self.run.subscribe();
         let mut closed = self.closed.clone();
-        if *busy.borrow_and_update() {
+        if *run.borrow_and_update() != RunState::Idle {
             let _ = self.lines.send(json!({"type":"abort"}));
             tokio::select! {
-                result = tokio::time::timeout_at(deadline, busy.wait_for(|busy| !*busy)) => { result.map_err(|_| BrainError::Timeout)?.map_err(|_| BrainError::Closed)?; }
+                result = tokio::time::timeout_at(deadline, run.wait_for(|run| *run == RunState::Idle)) => { result.map_err(|_| BrainError::Timeout)?.map_err(|_| BrainError::Closed)?; }
                 _ = closed.wait_for(|closed| *closed) => return Err(BrainError::Closed),
             }
         }
@@ -333,9 +355,9 @@ impl BrainClient {
             _ => {
                 let _ = self.lines.send(json!({"type":"abort"}));
                 abort.0 = None;
-                let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                let _ = tokio::time::timeout_at(deadline, async {
                     tokio::select! {
-                        _ = busy.wait_for(|busy| !*busy) => {},
+                        _ = run.wait_for(|run| *run == RunState::Idle) => {},
                         _ = closed.wait_for(|closed| *closed) => {},
                     }
                 })
