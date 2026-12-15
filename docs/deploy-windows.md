@@ -76,7 +76,7 @@ After pairing the Windows parent, re-run the installer in Windows PowerShell to 
 .\install.ps1 -BinPath 'C:\path\to\nova-client.exe' -PairListen '192.0.2.113:7446' -Name 'win-desktop' -WslChild 'wsl' -WslDistro 'Debian' -WslUser 'wsl' -Enable
 ```
 
-The default Linux path is `/home/<WslUser>/.local/bin/nova-client`; override it with `-WslClientPath` if needed. The child runs as the specified WSL user, shares the parent's trust, and has no separate certificate or network listener. On the core, inspect pending nodes and approve the child without a fingerprint:
+The default Linux path is `/home/<WslUser>/.local/bin/nova-client`; override it with `-WslClientPath` if needed. The child runs as the specified WSL user from that user's home directory (`wsl.exe --cd ~`), shares the parent's trust, and has no separate certificate or network listener. On the core, inspect pending nodes and approve the child without a fingerprint:
 
 ```sh
 nova node list --pending

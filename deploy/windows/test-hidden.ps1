@@ -20,7 +20,7 @@ if (-not $content.Contains('--name ""test \""quoted\""""')) { throw 'Quoted name
 if ($content.Contains('--child')) { throw 'Unexpected child in default launcher' }
 & $Installer -BinPath $source -PairListen '127.0.0.1:7446' -Name 'test' -Root $root -WslChild 'wsl' -WslDistro 'Debian' -WslUser 'wsl'
 $childContent = Get-Content -LiteralPath $vbs -Raw
-$expected = '--child ""wsl"" --child-cmd ""wsl.exe"" --child-arg ""-d"" --child-arg ""Debian"" --child-arg ""-u"" --child-arg ""wsl"" --child-arg ""--"" --child-arg ""/home/wsl/.local/bin/nova-client"" --child-arg ""run"" --child-arg ""--stdio""'
+$expected = '--child ""wsl"" --child-cmd ""wsl.exe"" --child-arg ""--cd"" --child-arg ""~"" --child-arg ""-d"" --child-arg ""Debian"" --child-arg ""-u"" --child-arg ""wsl"" --child-arg ""--"" --child-arg ""/home/wsl/.local/bin/nova-client"" --child-arg ""run"" --child-arg ""--stdio""'
 if (-not $childContent.Contains($expected)) { throw "Child arguments missing from launcher: $childContent" }
 & $Installer -BinPath $source -PairListen '127.0.0.1:7446' -Name 'test' -Root $root -WslChild 'wsl' -WslDistro 'Debian' -WslUser 'wsl' -WslClientPath '/opt/nova client'
 $childContent = Get-Content -LiteralPath $vbs -Raw

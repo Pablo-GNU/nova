@@ -82,7 +82,7 @@ function Quote-Argument([string]$value) {
 $argsLine = '--state-dir ' + (Quote-Argument $state) + ' run --pair-listen ' + (Quote-Argument $PairListen) + ' --name ' + (Quote-Argument $Name)
 if ($PSBoundParameters.ContainsKey('WslChild')) {
     $argsLine += ' --child ' + (Quote-Argument $WslChild) + ' --child-cmd ' + (Quote-Argument 'wsl.exe')
-    foreach ($arg in @('-d', $WslDistro, '-u', $WslUser, '--', $WslClientPath, 'run', '--stdio')) {
+    foreach ($arg in @('--cd', '~', '-d', $WslDistro, '-u', $WslUser, '--', $WslClientPath, 'run', '--stdio')) {
         $argsLine += ' --child-arg ' + (Quote-Argument $arg)
     }
     Write-Host "Configured WSL child: $Name/$WslChild (distro $WslDistro, user $WslUser)"
