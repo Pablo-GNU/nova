@@ -46,6 +46,8 @@ enum Command {
 enum FsCommand {
     /// List a directory
     Ls { node: String, path: String },
+    /// Write file bytes to stdout without sanitizing terminal controls
+    Cat { node: String, path: String },
 }
 #[derive(Subcommand)]
 enum NodeCommand {
@@ -95,6 +97,12 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     } = &command
     {
         return fs_list(&dir, node, path);
+    }
+    if let Command::Fs {
+        command: FsCommand::Cat { node, path },
+    } = &command
+    {
+        return fs_cat(&dir, node, path);
     }
     if let Command::Exec {
         node,
@@ -313,8 +321,67 @@ fn fs_list(
                 .map_or_else(|| "-".into(), |v| v.to_string()),
             entry["mtime"]
                 .as_u64()
-                .map_or_else(|| "-".into(), |v| v.to_string())
+                .map_or_else(|| "-".into(), |v| format_utc((v / 1000) as i64))
         );
+    }
+    Ok(0)
+}
+#[cfg(unix)]
+fn fs_cat(
+    dir: &std::path::Path,
+    node: &str,
+    path: &str,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixStream,
+        time::Duration,
+    };
+    const CHUNK: u64 = 256 * 1024;
+    let mut offset = 0u64;
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+    loop {
+        let mut stream = UnixStream::connect(dir.join("operator.sock"))?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+        writeln!(
+            stream,
+            "{}",
+            serde_json::json!({"id":1,"op":"fs","action":"read","node":node,"path":path,"offset":offset,"length":CHUNK})
+        )?;
+        let mut line = String::new();
+        if BufReader::new(stream).read_line(&mut line)? == 0 {
+            return Err("core closed the connection".into());
+        }
+        let response: serde_json::Value = serde_json::from_str(&line)?;
+        if response["id"] != 1 {
+            return Err("operator response id mismatch".into());
+        }
+        if response["ok"] == false {
+            return Err(format!(
+                "{}: {}",
+                response["error"]["code"].as_str().unwrap_or("internal"),
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap_or("operator request failed")
+            )
+            .into());
+        }
+        let bytes = STANDARD.decode(
+            response["data_base64"]
+                .as_str()
+                .ok_or("missing read data")?,
+        )?;
+        if bytes.len() as u64 > CHUNK {
+            return Err("read response exceeds requested length".into());
+        }
+        output.write_all(&bytes)?;
+        if bytes.len() as u64 != CHUNK {
+            break;
+        }
+        offset = offset.checked_add(CHUNK).ok_or("read offset overflow")?;
     }
     Ok(0)
 }

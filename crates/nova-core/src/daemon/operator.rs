@@ -75,7 +75,7 @@ mod server {
         storage::{self, NodeStatus, Role, Store},
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use nova_proto::{Envelope, ExecCommand, ExecRequest, FsList, Message, StreamKind};
+    use nova_proto::{Envelope, ExecCommand, ExecRequest, FsList, FsRead, Message, StreamKind};
     use std::sync::{Arc, Mutex};
 
     #[derive(Deserialize)]
@@ -230,28 +230,40 @@ mod server {
             let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":"missing node or path"}})).await;
             return;
         };
-        if request["action"] != "list" {
-            let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"unsupported","message":"unsupported fs action"}})).await;
-            return;
-        }
+        let message = match request["action"].as_str() {
+            Some("list") => Message::FsList(FsList { path: path.into() }),
+            Some("read") => {
+                let (Some(offset), Some(length)) =
+                    (request["offset"].as_u64(), request["length"].as_u64())
+                else {
+                    let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":"missing or invalid offset or length"}})).await;
+                    return;
+                };
+                Message::FsRead(FsRead {
+                    path: path.into(),
+                    offset,
+                    length,
+                })
+            }
+            _ => {
+                let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"unsupported","message":"unsupported fs action"}})).await;
+                return;
+            }
+        };
+        let kind = message.type_name().to_owned();
         let mut random = [0u8; 16];
         if getrandom::fill(&mut random).is_err() {
             let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"task id generation failed"}})).await;
             return;
         }
         let task_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        let envelope = Envelope::new(
-            task_id.clone(),
-            node.to_owned(),
-            None,
-            Message::FsList(FsList { path: path.into() }),
-        );
+        let envelope = Envelope::new(task_id.clone(), node.to_owned(), None, message);
         let result = dispatch(
             shared,
             DispatchRequest {
                 task_id,
                 node_id: node.into(),
-                kind: "fs.list".into(),
+                kind,
                 request_json: serde_json::to_string(&envelope).expect("serialize envelope"),
                 queue_ttl_secs: None,
             },
@@ -275,6 +287,8 @@ mod server {
             return;
         };
         let mut byte = [0u8; 1];
+        let mut read_data = Vec::new();
+        let mut read_seq = 0u64;
         let response = loop {
             let message = tokio::select! {
                 _ = shutdown.changed() => return,
@@ -282,6 +296,24 @@ mod server {
                 message = subscriber.recv() => message,
             };
             match message.map(|e| e.message) {
+                Some(Message::FsResult(result)) if request["action"] == "read" => {
+                    let chunk = result
+                        .data
+                        .as_deref()
+                        .and_then(|data| STANDARD.decode(data).ok());
+                    let Some(chunk) = chunk.filter(|chunk| {
+                        result.seq == read_seq
+                            && (read_data.len() as u64).saturating_add(chunk.len() as u64)
+                                <= request["length"].as_u64().unwrap_or(0)
+                    }) else {
+                        break serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"invalid read result"}});
+                    };
+                    read_data.extend(chunk);
+                    read_seq += 1;
+                    if result.last {
+                        break serde_json::json!({"id":id,"ok":true,"data_base64":STANDARD.encode(&read_data)});
+                    }
+                }
                 Some(Message::FsResult(result)) if result.last => {
                     let entries: Vec<Value> = result.entries.unwrap_or_default().into_iter().map(|e| serde_json::json!({"name":e.name,"kind":e.kind,"size":e.size,"mtime":e.mtime_ms})).collect();
                     break serde_json::json!({"id":id,"ok":true,"entries":entries});

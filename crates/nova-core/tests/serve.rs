@@ -164,6 +164,38 @@ async fn assert_offline(
     assert!(rx.recv().await.is_none());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn operator_fs_list_and_read() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        for _ in 0..2 { client.next().await.unwrap(); }
+        for (request, expected_message, payload, expected) in [
+            (serde_json::json!({"id":1,"op":"fs","action":"list","node":"node","path":"/tmp"}), "fs.list", serde_json::json!({"entries":[{"name":"x","kind":"file","size":3,"mtime_ms":42,"unix_mode":420}],"data":null,"seq":0,"last":true}), serde_json::json!({"id":1,"ok":true,"entries":[{"name":"x","kind":"file","size":3,"mtime":42}]})),
+            (serde_json::json!({"id":2,"op":"fs","action":"read","node":"node","path":"/file","offset":7,"length":3}), "fs.read", serde_json::json!({"entries":null,"data":"AP8K","seq":0,"last":true}), serde_json::json!({"id":2,"ok":true,"data_base64":"AP8K"})),
+        ] {
+            let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+            socket.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let Event::Message(envelope) = client.next().await.unwrap() else { panic!("expected request") };
+            assert_eq!(envelope.message.type_name(), expected_message);
+            if expected_message == "fs.read" { assert_eq!(serde_json::to_value(&envelope.message).unwrap()["payload"], serde_json::json!({"path":"/file","offset":7,"length":3})); }
+            if expected_message == "fs.read" {
+                client.send(&frame("fs-part", "fs.result", &envelope.id, serde_json::json!({"entries":null,"data":"AA==","seq":0,"last":false}))).await.unwrap();
+                client.send(&frame("fs-answer", "fs.result", &envelope.id, serde_json::json!({"entries":null,"data":"/wo=","seq":1,"last":true}))).await.unwrap();
+            } else {
+                client.send(&frame("fs-answer", "fs.result", &envelope.id, payload)).await.unwrap();
+            }
+            let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), expected);
+        }
+        drop(client); server.shutdown().await;
+    }).await.unwrap();
+}
+
 #[tokio::test]
 async fn expired_queue_closes_subscriber() {
     tokio::time::timeout(Duration::from_secs(20), async {

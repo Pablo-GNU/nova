@@ -167,7 +167,7 @@ changed node or task). Storage errors are returned as `Err`; they never silently
 - `sweep(now)` expires every queued task with `created_at + ttl <= now` (all nodes) through
   `Store::take_expired` (an `expire_queued` that returns the rows), audits each, returns them.
 
-The operator socket accepts `{"id":1,"op":"fs","action":"list","node":"desk","path":"/tmp"}` for an interactive directory listing. The final response contains `entries` with `name`, `kind`, `size` and `mtime` (Unix milliseconds); unknown kinds are reported as `unknown`. Other filesystem operator actions are not implemented yet.
+The operator socket accepts `{"id":1,"op":"fs","action":"list","node":"desk","path":"/tmp"}` for an interactive directory listing. The final response contains `entries` with `name`, `kind`, `size` and `mtime` (Unix milliseconds); unknown kinds are reported as `unknown`. For reading, `{"id":1,"op":"fs","action":"read","node":"desk","path":"/tmp/file","offset":0,"length":262144}` returns one final response with `data_base64`, or an error. A decoded chunk shorter than the requested length indicates EOF. Other filesystem operator actions are not implemented yet.
 
 ### Live dispatch and subscriptions
 

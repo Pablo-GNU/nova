@@ -55,7 +55,7 @@ fn fs_list_and_error() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         out.stdout,
-        "KIND\tNAME\tSIZE\tMTIME\nunknown\tbad�\t3\t42\n".as_bytes()
+        "KIND\tNAME\tSIZE\tMTIME\nunknown\tbad�\t3\t1970-01-01 00:00:00\n".as_bytes()
     );
     assert!(out.stderr.is_empty());
     let request = request.unwrap();
@@ -70,6 +70,82 @@ fn fs_list_and_error() {
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     assert_eq!(out.stderr, b"denied: no access\n");
+}
+
+#[test]
+fn fs_cat_chunks_empty_and_error() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = UnixListener::bind(tmp.path().join("operator.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for data in [
+            Some(vec![0xff; 262144]),
+            Some(vec![0, 27, 10]),
+            Some(vec![]),
+            None,
+        ] {
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&socket).read_line(&mut line).unwrap();
+            requests.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+            let response = match data {
+                Some(data) => {
+                    serde_json::json!({"id":1,"ok":true,"data_base64":STANDARD.encode(data)})
+                }
+                None => {
+                    serde_json::json!({"id":1,"ok":false,"error":{"code":"denied","message":"no access"}})
+                }
+            };
+            writeln!(socket, "{response}").unwrap();
+        }
+        requests
+    });
+    let invoke = || {
+        Command::new("timeout")
+            .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
+            .arg(tmp.path())
+            .args(["fs", "cat", "desk", "/file"])
+            .output()
+            .unwrap()
+    };
+    let out = invoke();
+    let mut expected = vec![0xff; 262144];
+    expected.extend([0, 27, 10]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, expected);
+    assert!(out.stderr.is_empty());
+    let out = invoke();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+    let out = invoke();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"denied: no access\n");
+    let requests = server.join().unwrap();
+    for (request, offset) in requests.iter().zip([0, 262144, 0, 0]) {
+        assert_eq!(
+            *request,
+            serde_json::json!({"id":1,"op":"fs","action":"read","node":"desk","path":"/file","offset":offset,"length":262144})
+        );
+    }
 }
 
 #[test]
