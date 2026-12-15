@@ -863,6 +863,40 @@ async fn operator_revoke_online_and_unknown() {
     }).await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_exec_streams_result() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        gate.send(true).unwrap();
+        for _ in 0..2 { assert!(matches!(client.next().await.unwrap(), Event::Message(_))); }
+        let socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+        let (reader, mut writer) = socket.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        writer.write_all(b"{\"id\":42,\"op\":\"exec\",\"node\":\"node\",\"argv\":[\"sh\",\"-c\",\"echo out; echo err >&2; exit 3\"]}\n").await.unwrap();
+        let accepted: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(accepted, serde_json::json!({"id":42,"event":"accepted"}));
+        let Event::Message(request) = client.next().await.unwrap() else { panic!("expected exec") };
+        let nova_proto::Message::ExecRequest(exec) = &request.message else { panic!("expected exec request") };
+        let nova_proto::ExecCommand::Argv { program, args } = &exec.command else { panic!("expected argv") };
+        let output = std::process::Command::new(program).args(args).output().unwrap();
+        for (i, (kind, bytes)) in [("stdout", output.stdout), ("stderr", output.stderr)].into_iter().enumerate() {
+            client.send(&frame(&format!("stream-{i}"), "exec.stream", &request.id, serde_json::json!({"stream":kind,"chunk":STANDARD.encode(bytes),"seq":i}))).await.unwrap();
+        }
+        client.send(&frame("result", "exec.result", &request.id, serde_json::json!({"exit_code":output.status.code(),"signal":null,"duration_ms":0,"truncated":false}))).await.unwrap();
+        for expected in [serde_json::json!({"id":42,"event":"stdout","data":"out\n"}), serde_json::json!({"id":42,"event":"stderr","data":"err\n"}), serde_json::json!({"id":42,"ok":true,"event":"exit","code":3,"timed_out":false,"cancelled":false})] {
+            let response: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(response, expected);
+        }
+        assert!(lines.next_line().await.unwrap().is_none());
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
 async fn fill(s: &serve::ServeHandle) {
     for i in 0..63 {
         let (r, e) = dispatch_request(&format!("b{i}"), None);

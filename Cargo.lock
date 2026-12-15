@@ -663,7 +663,9 @@ dependencies = [
 name = "nova-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
+ "getrandom 0.4.4",
  "nova-link",
  "nova-pair",
  "nova-pki",

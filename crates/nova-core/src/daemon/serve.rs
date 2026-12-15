@@ -46,125 +46,7 @@ impl ServeHandle {
         request: DispatchRequest,
         envelope: Envelope,
     ) -> Result<Dispatched, Error> {
-        let saved = nova_proto::decode_frame(&request.request_json)?;
-        if request.task_id != envelope.id
-            || request.node_id != envelope.node
-            || request.kind != envelope.message.type_name()
-            || serde_json::to_value(&saved)? != serde_json::to_value(&envelope)?
-        {
-            return Err(storage::Error::InvalidState(
-                "dispatch request and envelope differ".into(),
-            )
-            .into());
-        }
-        let (mut outcome, mut subscriber, sender) = {
-            let mut guard = self
-                .shared
-                .lock()
-                .map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
-            let outcome = Runtime::new(&guard.0).dispatch(request, now())?;
-            let subscriber = match &outcome {
-                Dispatch::Deliver(task) | Dispatch::Queued(task) => {
-                    let (sender, receiver) = mpsc::channel(64);
-                    guard.2.insert(task.id.clone(), sender);
-                    Some(receiver)
-                }
-                Dispatch::Rejected { .. } => None,
-            };
-            let sender = match &outcome {
-                Dispatch::Deliver(task) => guard.1.get(&task.node_id).map(|s| s.sender.clone()),
-                _ => None,
-            };
-            (outcome, subscriber, sender)
-        };
-        if let Dispatch::Deliver(task) = &outcome {
-            let id = task.id.clone();
-            let node = task.node_id.clone();
-            let mut cancellation = DispatchGuard {
-                shared: self.shared.clone(),
-                id: id.clone(),
-                node: node.clone(),
-                armed: true,
-            };
-            let deadline = tokio::time::Instant::now() + DISPATCH_SEND_TIMEOUT;
-            let mut sender = sender;
-            let mut envelope = envelope;
-            let failure = loop {
-                if let Some(current) = sender.take() {
-                    match tokio::time::timeout_at(deadline, current.send(envelope)).await {
-                        Ok(Ok(())) => {
-                            cancellation.armed = false;
-                            break None;
-                        }
-                        Ok(Err(error)) => {
-                            envelope = error.0;
-                            let guard = self.shared.lock().map_err(|_| {
-                                storage::Error::InvalidState("serve lock poisoned".into())
-                            })?;
-                            match guard.1.get(&node) {
-                                Some(entry) if !entry.sender.same_channel(&current) => {
-                                    sender = Some(entry.sender.clone());
-                                }
-                                _ => break Some((guard, true)),
-                            }
-                        }
-                        Err(_) => {
-                            let guard = self.shared.lock().map_err(|_| {
-                                storage::Error::InvalidState("serve lock poisoned".into())
-                            })?;
-                            let gone = guard
-                                .1
-                                .get(&node)
-                                .is_none_or(|entry| entry.sender.is_closed());
-                            break Some((guard, gone));
-                        }
-                    }
-                } else {
-                    let guard = self
-                        .shared
-                        .lock()
-                        .map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
-                    match guard.1.get(&node) {
-                        Some(entry) if !entry.sender.is_closed() => {
-                            sender = Some(entry.sender.clone())
-                        }
-                        _ => break Some((guard, true)),
-                    }
-                }
-            };
-            if let Some((mut guard, gone)) = failure {
-                if gone {
-                    Runtime::new(&guard.0).node_offline(&node, "session missing", now())?;
-                }
-                let recovered = Runtime::new(&guard.0).requeue_undelivered(
-                    &node,
-                    std::slice::from_ref(&id),
-                    now(),
-                )?;
-                let task = recovered.into_iter().next().ok_or_else(|| {
-                    storage::Error::InvalidState("undelivered task was not recovered".into())
-                })?;
-                outcome = if task.state == storage::TaskState::Queued {
-                    Dispatch::Queued(task)
-                } else {
-                    guard.2.remove(&id);
-                    subscriber = None;
-                    Dispatch::Rejected {
-                        code: if gone {
-                            nova_proto::ErrorCode::Offline
-                        } else {
-                            nova_proto::ErrorCode::Busy
-                        },
-                        message: format!("node {node} delivery failed"),
-                    }
-                };
-                cancellation.armed = false;
-            }
-        }
-        Ok(Dispatched {
-            outcome,
-            subscriber,
-        })
+        dispatch(&self.shared, request, envelope).await
     }
 
     pub async fn finished(&mut self) -> Result<(), tokio::task::JoinError> {
@@ -175,6 +57,126 @@ impl ServeHandle {
         let _ = self.stop.send(true);
         let _ = self.task.await;
     }
+}
+pub(super) async fn dispatch(
+    shared: &Shared,
+    request: DispatchRequest,
+    envelope: Envelope,
+) -> Result<Dispatched, Error> {
+    let saved = nova_proto::decode_frame(&request.request_json)?;
+    if request.task_id != envelope.id
+        || request.node_id != envelope.node
+        || request.kind != envelope.message.type_name()
+        || serde_json::to_value(&saved)? != serde_json::to_value(&envelope)?
+    {
+        return Err(
+            storage::Error::InvalidState("dispatch request and envelope differ".into()).into(),
+        );
+    }
+    let (mut outcome, mut subscriber, sender) = {
+        let mut guard = shared
+            .lock()
+            .map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
+        let outcome = Runtime::new(&guard.0).dispatch(request, now())?;
+        let subscriber = match &outcome {
+            Dispatch::Deliver(task) | Dispatch::Queued(task) => {
+                let (sender, receiver) = mpsc::channel(64);
+                guard.2.insert(task.id.clone(), sender);
+                Some(receiver)
+            }
+            Dispatch::Rejected { .. } => None,
+        };
+        let sender = match &outcome {
+            Dispatch::Deliver(task) => guard.1.get(&task.node_id).map(|s| s.sender.clone()),
+            _ => None,
+        };
+        (outcome, subscriber, sender)
+    };
+    if let Dispatch::Deliver(task) = &outcome {
+        let id = task.id.clone();
+        let node = task.node_id.clone();
+        let mut cancellation = DispatchGuard {
+            shared: shared.clone(),
+            id: id.clone(),
+            node: node.clone(),
+            armed: true,
+        };
+        let deadline = tokio::time::Instant::now() + DISPATCH_SEND_TIMEOUT;
+        let mut sender = sender;
+        let mut envelope = envelope;
+        let failure = loop {
+            if let Some(current) = sender.take() {
+                match tokio::time::timeout_at(deadline, current.send(envelope)).await {
+                    Ok(Ok(())) => {
+                        cancellation.armed = false;
+                        break None;
+                    }
+                    Ok(Err(error)) => {
+                        envelope = error.0;
+                        let guard = shared.lock().map_err(|_| {
+                            storage::Error::InvalidState("serve lock poisoned".into())
+                        })?;
+                        match guard.1.get(&node) {
+                            Some(entry) if !entry.sender.same_channel(&current) => {
+                                sender = Some(entry.sender.clone());
+                            }
+                            _ => break Some((guard, true)),
+                        }
+                    }
+                    Err(_) => {
+                        let guard = shared.lock().map_err(|_| {
+                            storage::Error::InvalidState("serve lock poisoned".into())
+                        })?;
+                        let gone = guard
+                            .1
+                            .get(&node)
+                            .is_none_or(|entry| entry.sender.is_closed());
+                        break Some((guard, gone));
+                    }
+                }
+            } else {
+                let guard = shared
+                    .lock()
+                    .map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
+                match guard.1.get(&node) {
+                    Some(entry) if !entry.sender.is_closed() => sender = Some(entry.sender.clone()),
+                    _ => break Some((guard, true)),
+                }
+            }
+        };
+        if let Some((mut guard, gone)) = failure {
+            if gone {
+                Runtime::new(&guard.0).node_offline(&node, "session missing", now())?;
+            }
+            let recovered = Runtime::new(&guard.0).requeue_undelivered(
+                &node,
+                std::slice::from_ref(&id),
+                now(),
+            )?;
+            let task = recovered.into_iter().next().ok_or_else(|| {
+                storage::Error::InvalidState("undelivered task was not recovered".into())
+            })?;
+            outcome = if task.state == storage::TaskState::Queued {
+                Dispatch::Queued(task)
+            } else {
+                guard.2.remove(&id);
+                subscriber = None;
+                Dispatch::Rejected {
+                    code: if gone {
+                        nova_proto::ErrorCode::Offline
+                    } else {
+                        nova_proto::ErrorCode::Busy
+                    },
+                    message: format!("node {node} delivery failed"),
+                }
+            };
+            cancellation.armed = false;
+        }
+    }
+    Ok(Dispatched {
+        outcome,
+        subscriber,
+    })
 }
 pub(super) fn now() -> i64 {
     SystemTime::now()

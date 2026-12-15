@@ -65,11 +65,24 @@ pub struct Response {
 mod server {
     use super::*;
     use crate::{
-        daemon::serve::{now, Shared},
+        daemon::serve::{dispatch, now, Shared},
         pairing::{Pairing, PairingConfig, PairingError},
+        runtime::{Dispatch, DispatchRequest},
         storage::{self, NodeStatus, Role, Store},
     };
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use nova_proto::{Envelope, ExecCommand, ExecRequest, Message, StreamKind};
     use std::sync::{Arc, Mutex};
+
+    #[derive(Deserialize)]
+    struct OperatorExec {
+        id: Value,
+        node: Option<String>,
+        argv: Option<Vec<String>>,
+        cwd: Option<String>,
+        timeout_secs: Option<u64>,
+        queue_ttl_secs: Option<i64>,
+    }
 
     pub(crate) struct PairingState {
         pub store: Mutex<Store>,
@@ -153,6 +166,22 @@ mod server {
                 break;
             }
             let too_large = line.len() - usize::from(line.last() == Some(&b'\n')) > 65536;
+            if !too_large {
+                if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+                    if value.get("op").and_then(Value::as_str) == Some("exec") {
+                        match serde_json::from_value::<OperatorExec>(value) {
+                            Ok(request) => {
+                                exec(request, &shared, &mut reader, &mut writer, &mut shutdown)
+                                    .await
+                            }
+                            Err(error) => {
+                                let _ = write_json(&mut writer, &serde_json::json!({"id":null,"ok":false,"error":{"code":"invalid","message":error.to_string()}})).await;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
             let response = if too_large {
                 failure(Value::Null, "invalid", "request too large")
             } else {
@@ -172,6 +201,129 @@ mod server {
             }
         }
     }
+    async fn write_json(
+        writer: &mut tokio::net::unix::OwnedWriteHalf,
+        value: &Value,
+    ) -> io::Result<()> {
+        let mut bytes = serde_json::to_vec(value)?;
+        bytes.push(b'\n');
+        writer.write_all(&bytes).await
+    }
+
+    async fn exec(
+        request: OperatorExec,
+        shared: &Shared,
+        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        writer: &mut tokio::net::unix::OwnedWriteHalf,
+        shutdown: &mut watch::Receiver<bool>,
+    ) {
+        let id = request.id;
+        let Some(node) = request.node else {
+            let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":"missing node"}})).await;
+            return;
+        };
+        let Some(mut argv) = request.argv.filter(|a| !a.is_empty()) else {
+            let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":"missing argv"}})).await;
+            return;
+        };
+        let mut random = [0u8; 16];
+        if getrandom::fill(&mut random).is_err() {
+            let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"task id generation failed"}})).await;
+            return;
+        }
+        let task_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let envelope = Envelope::new(
+            task_id.clone(),
+            node.clone(),
+            None,
+            Message::ExecRequest(ExecRequest {
+                command: ExecCommand::Argv {
+                    program: argv.remove(0),
+                    args: argv,
+                },
+                cwd: request.cwd,
+                env: Default::default(),
+                stdin: false,
+                timeout_secs: request.timeout_secs,
+                max_output_bytes: None,
+            }),
+        );
+        let dispatch_request = DispatchRequest {
+            task_id,
+            node_id: node,
+            kind: "exec.request".into(),
+            request_json: serde_json::to_string(&envelope).expect("serialize envelope"),
+            queue_ttl_secs: request.queue_ttl_secs,
+        };
+        let result = dispatch(shared, dispatch_request, envelope).await;
+        let (event, mut subscriber) = match result {
+            Ok(result) => match result.outcome {
+                Dispatch::Rejected { code, message } => {
+                    let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}})).await;
+                    return;
+                }
+                Dispatch::Deliver(_) => ("accepted", result.subscriber),
+                Dispatch::Queued(_) => ("queued", result.subscriber),
+            },
+            Err(error) => {
+                let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":error.to_string()}})).await;
+                return;
+            }
+        };
+        if write_json(writer, &serde_json::json!({"id":id,"event":event}))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let Some(subscriber) = &mut subscriber else {
+            return;
+        };
+        let mut byte = [0u8; 1];
+        loop {
+            let message = tokio::select! {
+                _ = shutdown.changed() => return,
+                _ = reader.read(&mut byte) => return,
+                message = subscriber.recv() => message,
+            };
+            let (response, terminal) = match message.map(|e| e.message) {
+                Some(Message::ExecStream(stream)) => {
+                    let name = match stream.stream {
+                        StreamKind::Stdout => "stdout",
+                        StreamKind::Stderr => "stderr",
+                        StreamKind::Unknown => continue,
+                    };
+                    match STANDARD.decode(stream.chunk) {
+                        Ok(bytes) => (
+                            serde_json::json!({"id":id,"event":name,"data":String::from_utf8_lossy(&bytes)}),
+                            false,
+                        ),
+                        Err(error) => (
+                            serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":error.to_string()}}),
+                            true,
+                        ),
+                    }
+                }
+                Some(Message::ExecResult(result)) => (
+                    serde_json::json!({"id":id,"ok":true,"event":"exit","code":result.exit_code,"timed_out":result.timed_out,"cancelled":result.cancelled}),
+                    true,
+                ),
+                Some(Message::Error(error)) => (
+                    serde_json::json!({"id":id,"ok":false,"error":{"code":error.code,"message":error.message}}),
+                    true,
+                ),
+                None => (
+                    serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"subscriber closed without result"}}),
+                    true,
+                ),
+                _ => continue,
+            };
+            if write_json(writer, &response).await.is_err() || terminal {
+                return;
+            }
+        }
+    }
+
     fn pending_node(n: crate::storage::PendingNode) -> PendingNode {
         PendingNode {
             id: n.id,
