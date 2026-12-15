@@ -312,7 +312,13 @@ fn setup_with(
                         .is_some_and(|v| v["gentleShell"] == "5.3.0")
             });
     let brain = env.root.parent().ok_or("brain root has no parent")?;
+    let marker = brain.join("setup.complete");
+    let complete = already && fs::read_to_string(&marker).is_ok_and(|v| v == "5.3.0");
     if !already {
+        fs::create_dir_all(brain)?;
+        if marker.exists() {
+            fs::write(&marker, "")?;
+        }
         let scripts = if integrity == INSTALLER_INTEGRITY {
             fetch_installer(env, programs)?
         } else {
@@ -356,11 +362,14 @@ fn setup_with(
                 .collect();
             return Err(format!("bundled driver failed: {}", last_failure.unwrap_or(tail)).into());
         }
+    }
+    if !complete {
         let status = retry_busy(|| env.command(["setup"]).stdin(Stdio::null()).status())
             .map_err(|e| spawn_error("gentle-shell", "setup", e))?;
         if !status.success() {
             return Err(format!("gentle-shell setup failed: {status}").into());
         }
+        fs::write(&marker, "5.3.0")?;
     }
     write_mcp(env, nova)?;
     match fs::remove_dir_all(brain.join("tmp")) {
@@ -368,7 +377,7 @@ fn setup_with(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
     }
-    Ok(already)
+    Ok(complete)
 }
 
 fn write_mcp(env: &BrainEnv, nova: &Path) -> SetupResult<()> {
@@ -659,11 +668,23 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("setup"), "{err}");
-        write_script(&launcher, "if [ \"$1\" = --version ]; then echo '{\"gentleShell\":\"5.3.0\",\"pi\":\"1.6.0\"}'; else exit 0; fi");
+        let setup_calls = d.path().join("setup-calls");
+        write_script(&launcher, &format!("if [ \"$1\" = --version ]; then echo '{{\"gentleShell\":\"5.3.0\"}}'; else echo call >> '{}'; exit 1; fi", setup_calls.display()));
+        assert!(setup_with(&env, &programs, &integrity, &nova)
+            .unwrap_err()
+            .to_string()
+            .contains("setup"));
+        assert!(!d.path().join("brain/setup.complete").exists());
+        write_script(&launcher, &format!("if [ \"$1\" = --version ]; then echo '{{\"gentleShell\":\"5.3.0\"}}'; else echo call >> '{}'; fi", setup_calls.display()));
         let err = setup_with(&env, &programs, &integrity, &nova)
             .unwrap_err()
             .to_string();
         assert!(err.contains("engram"), "{err}");
+        assert_eq!(fs::read_to_string(&setup_calls).unwrap().lines().count(), 2);
+        assert_eq!(
+            fs::read_to_string(d.path().join("brain/setup.complete")).unwrap(),
+            "5.3.0"
+        );
         let runtime = env.root.join(".gentle-shell/runtime/engram-3.7.2");
         fs::create_dir_all(&runtime).unwrap();
         fs::write(runtime.join("engram"), "").unwrap();

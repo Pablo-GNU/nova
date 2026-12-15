@@ -57,6 +57,15 @@ impl Drop for PendingGuard {
     }
 }
 
+struct AbortGuard(Option<mpsc::UnboundedSender<Value>>);
+impl Drop for AbortGuard {
+    fn drop(&mut self) {
+        if let Some(lines) = self.0.take() {
+            let _ = lines.send(json!({"type":"abort"}));
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct BrainClient {
     lines: mpsc::UnboundedSender<Value>,
@@ -65,6 +74,7 @@ pub struct BrainClient {
     next_id: Arc<AtomicU64>,
     ask_lock: Arc<AsyncMutex<()>>,
     closed: watch::Receiver<bool>,
+    busy: watch::Sender<bool>,
     stop: watch::Sender<bool>,
 }
 
@@ -77,6 +87,8 @@ impl BrainClient {
         let (events, _) = broadcast::channel(1024);
         let state = Arc::new(Mutex::new(State::default()));
         let (closed_tx, closed) = watch::channel(false);
+        let (busy, _) = watch::channel(false);
+        let reader_busy = busy.clone();
         let (stop, mut stop_rx) = watch::channel(false);
         let writer_closed = closed_tx.clone();
         let writer_state = state.clone();
@@ -119,6 +131,29 @@ impl BrainClient {
                             }
                             match serde_json::from_slice::<Value>(&line) {
                                 Ok(value) => {
+                                    match value["type"].as_str() {
+                                        Some("agent_start") => {
+                                            reader_busy.send_replace(true);
+                                        }
+                                        Some("agent_settled") => {
+                                            reader_busy.send_replace(false);
+                                        }
+                                        Some("response")
+                                            if value["success"] == true
+                                                && matches!(
+                                                    value["data"]["disposition"].as_str(),
+                                                    Some("started" | "queued")
+                                                ) =>
+                                        {
+                                            reader_busy.send_replace(true);
+                                        }
+                                        Some("response")
+                                            if value["data"]["disposition"] == "handled" =>
+                                        {
+                                            reader_busy.send_replace(false);
+                                        }
+                                        _ => {}
+                                    }
                                     if value["type"] == "response" {
                                         if let Some(id) = value["id"].as_u64() {
                                             if let Some(tx) =
@@ -166,6 +201,7 @@ impl BrainClient {
             next_id: Arc::new(AtomicU64::new(1)),
             ask_lock: Arc::new(AsyncMutex::new(())),
             closed,
+            busy,
             stop,
         }
     }
@@ -230,8 +266,17 @@ impl BrainClient {
         let _guard = tokio::time::timeout_at(deadline, self.ask_lock.lock())
             .await
             .map_err(|_| BrainError::Timeout)?;
-        let mut events = self.subscribe();
+        let mut busy = self.busy.subscribe();
         let mut closed = self.closed.clone();
+        if *busy.borrow_and_update() {
+            let _ = self.lines.send(json!({"type":"abort"}));
+            tokio::select! {
+                result = tokio::time::timeout_at(deadline, busy.wait_for(|busy| !*busy)) => { result.map_err(|_| BrainError::Timeout)?.map_err(|_| BrainError::Closed)?; }
+                _ = closed.wait_for(|closed| *closed) => return Err(BrainError::Closed),
+            }
+        }
+        let mut events = self.subscribe();
+        let mut abort = AbortGuard(Some(self.lines.clone()));
         let operation = async {
             let disposition = self
                 .command(json!({"type":"prompt", "message":message}))
@@ -277,12 +322,24 @@ impl BrainClient {
             }
             Ok(outcome)
         };
-        match tokio::time::timeout_at(deadline, operation).await {
-            Ok(Ok(outcome)) => Ok(outcome),
-            Ok(Err(error)) if !matches!(error, BrainError::Timeout) => Err(error),
-            Ok(Err(_)) | Err(_) => {
-                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                let _ = self.lines.send(json!({"type":"abort", "id":id}));
+        let result = tokio::time::timeout_at(deadline, operation).await;
+        match result {
+            Ok(result) if !matches!(result, Err(BrainError::Timeout)) => {
+                if result.is_ok() {
+                    abort.0 = None;
+                }
+                result
+            }
+            _ => {
+                let _ = self.lines.send(json!({"type":"abort"}));
+                abort.0 = None;
+                let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::select! {
+                        _ = busy.wait_for(|busy| !*busy) => {},
+                        _ = closed.wait_for(|closed| *closed) => {},
+                    }
+                })
+                .await;
                 Err(BrainError::Timeout)
             }
         }

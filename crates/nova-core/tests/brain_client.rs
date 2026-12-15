@@ -98,6 +98,80 @@ async fn timeout_sends_abort() {
     .await
 }
 #[tokio::test]
+async fn dropped_run_is_aborted_and_next_ask_waits_for_settle() {
+    bounded(async {
+        let (client, mut r, mut w) = setup();
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move { client.ask("first", Duration::from_secs(5)).await }
+        });
+        let prompt = recv(&mut r).await;
+        response(&mut w, &prompt, json!({"disposition":"started"})).await;
+        send(&mut w, json!({"type":"agent_start"})).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        first.abort();
+        assert_eq!(recv(&mut r).await["type"], "abort");
+        let second =
+            tokio::spawn(async move { client.ask("second", Duration::from_secs(5)).await });
+        assert_eq!(recv(&mut r).await["type"], "abort");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), recv(&mut r))
+                .await
+                .is_err()
+        );
+        send(&mut w, json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"first answer"}})).await;
+        send(&mut w, json!({"type":"agent_settled"})).await;
+        let prompt = recv(&mut r).await;
+        assert_eq!(prompt["message"], "second");
+        response(&mut w, &prompt, json!({"disposition":"started"})).await;
+        send(&mut w, json!({"type":"agent_settled"})).await;
+        let last = recv(&mut r).await;
+        assert_eq!(last["type"], "get_last_assistant_text");
+        response(&mut w, &last, json!({"text":"second answer"})).await;
+        assert_eq!(second.await.unwrap().unwrap().text, "second answer");
+    })
+    .await
+}
+
+#[tokio::test]
+async fn rejected_prompt_does_not_block_next_ask() {
+    bounded(async {
+        let (client, mut r, mut w) = setup();
+        let peer = tokio::spawn(async move {
+            let first = recv(&mut r).await;
+            send(&mut w, json!({"type":"response","id":first["id"],"success":false,"error":"rejected","data":{"disposition":"started"}})).await;
+            assert_eq!(recv(&mut r).await["type"], "abort");
+            let second = recv(&mut r).await;
+            assert_eq!(second["message"], "second");
+            response(&mut w, &second, json!({"disposition":"started"})).await;
+            send(&mut w, json!({"type":"agent_settled"})).await;
+            let last = recv(&mut r).await;
+            assert_eq!(last["type"], "get_last_assistant_text");
+            response(&mut w, &last, json!({"text":"second answer"})).await;
+        });
+        assert!(matches!(client.ask("first", Duration::from_secs(1)).await, Err(BrainError::Command(s)) if s == "rejected"));
+        assert_eq!(client.ask("second", Duration::from_secs(1)).await.unwrap().text, "second answer");
+        peer.await.unwrap();
+    }).await
+}
+
+#[tokio::test]
+async fn timeout_waits_for_settle() {
+    bounded(async {
+        let (client, mut r, mut w) = setup();
+        let task =
+            tokio::spawn(async move { client.ask("wait", Duration::from_millis(100)).await });
+        let prompt = recv(&mut r).await;
+        response(&mut w, &prompt, json!({"disposition":"started"})).await;
+        assert_eq!(recv(&mut r).await["type"], "abort");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished());
+        send(&mut w, json!({"type":"agent_settled"})).await;
+        assert!(matches!(task.await.unwrap(), Err(BrainError::Timeout)));
+    })
+    .await
+}
+#[tokio::test]
 async fn eof_closes_pending() {
     bounded(async {
         let (client, mut r, w) = setup();
