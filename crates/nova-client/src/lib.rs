@@ -4,6 +4,7 @@ pub mod child;
 mod exec;
 mod fs;
 pub mod inventory;
+pub mod oem;
 pub mod run;
 mod signal;
 pub mod stdio;

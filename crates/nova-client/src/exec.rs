@@ -358,11 +358,14 @@ impl Handler {
     ) -> io::Result<()> {
         let mut buffer = vec![0; CHUNK];
         let mut seq = 0;
+        #[cfg(windows)]
+        let mut decoder = crate::oem::Decoder::new(
+            tokio::task::spawn_blocking(crate::oem::system_codepage)
+                .await
+                .unwrap_or(437),
+        );
         loop {
             let n = reader.read(&mut buffer).await?;
-            if n == 0 {
-                return Ok(());
-            }
             let allowed = {
                 let mut budget = budget.lock().expect("output mutex poisoned");
                 let allowed = (cap - budget.used).min(n as u64) as usize;
@@ -370,23 +373,33 @@ impl Handler {
                 budget.truncated |= allowed < n;
                 allowed
             };
-            if allowed == 0 {
-                continue;
+            #[cfg(windows)]
+            let data = if n == 0 {
+                decoder.finish()
+            } else {
+                decoder.decode(&buffer[..allowed])
+            };
+            #[cfg(not(windows))]
+            let data = &buffer[..allowed];
+            for chunk in data.chunks(CHUNK) {
+                let message = Message::ExecStream(ExecStream {
+                    stream,
+                    chunk: STANDARD.encode(chunk),
+                    seq,
+                });
+                if self
+                    .outbound
+                    .send(self.reply(reference, message))
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                seq += 1;
             }
-            let message = Message::ExecStream(ExecStream {
-                stream,
-                chunk: STANDARD.encode(&buffer[..allowed]),
-                seq,
-            });
-            if self
-                .outbound
-                .send(self.reply(reference, message))
-                .await
-                .is_err()
-            {
+            if n == 0 {
                 return Ok(());
             }
-            seq += 1;
         }
     }
 }
