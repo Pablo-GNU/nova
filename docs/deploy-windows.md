@@ -76,7 +76,7 @@ After pairing the Windows parent, re-run the installer in Windows PowerShell to 
 .\install.ps1 -BinPath 'C:\path\to\nova-client.exe' -PairListen '192.0.2.113:7446' -Name 'win-desktop' -WslChild 'wsl' -WslDistro 'Debian' -WslUser 'wsl' -Enable
 ```
 
-By default the installer queries the selected distro and user for `$HOME` and uses `$HOME/.local/bin/nova-client`. This lookup also runs during `-DryRun`; if it fails, installation stops before changing the launcher. Pass `-WslClientPath` to use an explicit Linux path without querying WSL. The child runs as the specified WSL user from that user's home directory (`wsl.exe --cd ~`), shares the parent's trust, and has no separate certificate or network listener. On the core, inspect pending nodes and approve the child without a fingerprint:
+By default the installer queries the selected distro and user with `wsl.exe ... -- printenv HOME`, validates the resulting absolute Linux path, and uses `$HOME/.local/bin/nova-client`; home paths containing spaces are supported. This lookup also runs during `-DryRun`; if it fails, installation stops before changing the launcher. Pass `-WslClientPath` to use an explicit Linux path without querying WSL. The child runs as the specified WSL user from that user's home directory (`wsl.exe --cd ~`), shares the parent's trust, and has no separate certificate or network listener. On the core, inspect pending nodes and approve the child without a fingerprint:
 
 ```sh
 nova node list --pending

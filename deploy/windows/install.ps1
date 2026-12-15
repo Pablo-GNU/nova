@@ -21,9 +21,11 @@ if ($PSBoundParameters.ContainsKey('WslChild')) {
     if ([string]::IsNullOrWhiteSpace($WslChild) -or [string]::IsNullOrWhiteSpace($WslDistro) -or [string]::IsNullOrWhiteSpace($WslUser)) { throw 'WslChild requires a non-empty name, WslDistro and WslUser' }
     if (-not $PSBoundParameters.ContainsKey('WslClientPath')) {
         try {
-            $wslHome = @(& wsl.exe -d $WslDistro -u $WslUser -- sh -c 'printf %s "$HOME"')
-            if ($LASTEXITCODE -ne 0 -or $wslHome.Count -ne 1 -or [string]::IsNullOrWhiteSpace($wslHome[0]) -or -not $wslHome[0].StartsWith('/')) { throw 'Invalid or missing home directory' }
-            $WslClientPath = $wslHome[0].TrimEnd('/') + '/.local/bin/nova-client'
+            $wslHome = @(& wsl.exe -d $WslDistro -u $WslUser -- printenv HOME)
+            if ($LASTEXITCODE -ne 0 -or $wslHome.Count -ne 1) { throw 'Invalid or missing home directory' }
+            $homePath = $wslHome[0].TrimEnd([char[]]"`r`n")
+            if ([string]::IsNullOrWhiteSpace($homePath) -or -not $homePath.StartsWith('/')) { throw 'Invalid or missing home directory' }
+            $WslClientPath = $homePath.TrimEnd('/') + '/.local/bin/nova-client'
         } catch { throw "Unable to determine WSL home for distro '$WslDistro', user '$WslUser'; check WSL or specify -WslClientPath. $_" }
     }
     if ([string]::IsNullOrWhiteSpace($WslClientPath)) { throw 'WslClientPath must not be empty' }

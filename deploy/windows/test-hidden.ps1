@@ -24,7 +24,7 @@ $global:lookupExit = 0
 $global:lookupCalls = 0
 function global:wsl.exe {
     $global:lookupCalls++
-    if (($args -join '|') -ne '-d|Debian|-u|root|sh|-c|printf %s "$HOME"') { throw "Unexpected WSL lookup arguments: $args" }
+    if (($args -join '|') -ne '-d|Debian|-u|root|printenv|HOME') { throw "Unexpected WSL lookup arguments: $args" }
     $global:LASTEXITCODE = $global:lookupExit
     if ($global:lookupExit -eq 0) { $global:lookupHome }
 }
@@ -35,7 +35,18 @@ foreach ($linuxHome in @('/root', '/srv/home/custom user')) {
     $expected = '--child ""wsl"" --child-cmd ""wsl.exe"" --child-arg ""--cd"" --child-arg ""~"" --child-arg ""-d"" --child-arg ""Debian"" --child-arg ""-u"" --child-arg ""root"" --child-arg ""--"" --child-arg ""' + $linuxHome + '/.local/bin/nova-client"" --child-arg ""run"" --child-arg ""--stdio""'
     if (-not $childContent.Contains($expected)) { throw "Child arguments missing from launcher: $childContent" }
 }
+$global:lookupHome = "/srv/home/custom user`r`n"
+& $Installer -BinPath $source -PairListen '127.0.0.1:7446' -Name 'test' -Root $root -WslChild 'wsl' -WslDistro 'Debian' -WslUser 'root'
+$childContent = Get-Content -LiteralPath $vbs -Raw
+if (-not $childContent.Contains('--child-arg ""/srv/home/custom user/.local/bin/nova-client""')) { throw 'CR/LF not trimmed from WSL home' }
 $beforeFailure = Get-Content -LiteralPath $vbs -Raw
+foreach ($invalidHome in @('', 'relative/home')) {
+    $global:lookupHome = $invalidHome
+    $rejected = $false
+    try { & $Installer -BinPath $source -PairListen '127.0.0.1:7446' -Name 'test' -Root $root -WslChild 'wsl' -WslDistro 'Debian' -WslUser 'root' } catch { $rejected = $_.Exception.Message -match 'WSL.*home' }
+    if (-not $rejected) { throw "Invalid WSL home was not clearly rejected: $invalidHome" }
+    if ((Get-Content -LiteralPath $vbs -Raw) -ne $beforeFailure) { throw 'Invalid home changed the launcher' }
+}
 $global:lookupExit = 1
 $rejected = $false
 try { & $Installer -BinPath $source -PairListen '127.0.0.1:7446' -Name 'test' -Root $root -WslChild 'wsl' -WslDistro 'Debian' -WslUser 'root' } catch { $rejected = $_.Exception.Message -match 'WSL.*home' }
