@@ -351,11 +351,11 @@ where
                     Ok(Event::Message(envelope)) => {
                         if let Some((id, name, relay)) = child.filter(|(id, _, _)| envelope.node == *id) {
                             if let Err(error) = relay.send(&envelope).await {
-                                let message = match error {
-                                    ChildError::Timeout => { relay.restart(); format!("child {name} did not accept the request in time") },
-                                    _ => format!("child {name} is not running"),
+                                let (code, message) = match error {
+                                    ChildError::Full => (nova_proto::ErrorCode::Busy, format!("child {name} is busy")),
+                                    _ => (nova_proto::ErrorCode::Offline, format!("child {name} is not running")),
                                 };
-                                let reply = Handler::new(id, mpsc::channel(1).0).error(&envelope.id, nova_proto::ErrorCode::Offline, &message);
+                                let reply = Handler::new(id, mpsc::channel(1).0).error(&envelope.id, code, &message);
                                 if session.send(&reply).await.is_err() { break; }
                             }
                         } else if !matches!(envelope.message, Message::Heartbeat(_)) {

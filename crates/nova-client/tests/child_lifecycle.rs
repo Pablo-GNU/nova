@@ -1,5 +1,5 @@
 #![cfg(target_os = "linux")]
-use nova_client::child::{ChildError, ChildRelay, ChildSpec};
+use nova_client::child::{ChildRelay, ChildSpec};
 use nova_proto::{Envelope, ExecCommand, ExecRequest, Message};
 use std::{path::PathBuf, time::Duration};
 use tokio::{
@@ -70,6 +70,20 @@ async fn old_reader_cannot_forward_after_restart() {
 }
 
 #[tokio::test]
+async fn oversized_stdout_resynchronizes() {
+    timeout(Duration::from_secs(20), async {
+        let script = format!(
+            "head -c 2000000 /dev/zero | tr '\\0' x; printf '\\n'; {PID} exec cat >/dev/null"
+        );
+        let (relay, mut rx) = start(&script);
+        assert!(pid(&mut rx).await > 0);
+        relay.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn stalled_write_times_out_and_shutdown_is_bounded() {
     timeout(Duration::from_secs(20), async {
         let script = format!("{PID} while :; do :; done");
@@ -90,7 +104,33 @@ async fn stalled_write_times_out_and_shutdown_is_bounded() {
                 max_output_bytes: None,
             }),
         );
-        assert!(matches!(relay.send(&env).await, Err(ChildError::Timeout)));
+        timeout(Duration::from_secs(1), relay.send(&env))
+            .await
+            .unwrap()
+            .unwrap();
+        sleep(Duration::from_millis(100)).await;
+        for i in 0..64 {
+            let mut queued = env.clone();
+            queued.id = format!("queued-{i}");
+            relay.send(&queued).await.unwrap();
+        }
+        assert!(matches!(
+            relay.send(&env).await,
+            Err(nova_client::child::ChildError::Full)
+        ));
+        let response = rx.recv().await.unwrap();
+        assert_eq!(response.r#ref.as_deref(), Some("x"));
+        assert!(matches!(response.message, Message::Error(_)));
+        for i in 0..64 {
+            let response = rx.recv().await.unwrap();
+            assert_eq!(
+                response.r#ref.as_deref(),
+                Some(format!("queued-{i}").as_str())
+            );
+            assert!(matches!(response.message, Message::Error(_)));
+        }
+        let new_pid = pid(&mut rx).await;
+        assert_ne!(child_pid, new_pid);
         relay.shutdown().await;
         gone(child_pid).await;
     })
