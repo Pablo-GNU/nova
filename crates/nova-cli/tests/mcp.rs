@@ -54,10 +54,44 @@ fn stdio_protocol_without_core() {
         lines[0],
         json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"nova","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}}})
     );
-    assert_eq!(
-        lines[1],
-        json!({"jsonrpc":"2.0","id":2,"result":{"tools":[]}})
-    );
+    let tools = lines[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
+    for (name, required, properties) in [
+        ("node_list", vec![], vec!["pending"]),
+        ("inventory", vec!["node"], vec!["node", "refresh"]),
+        ("fs_list", vec!["node", "path"], vec!["node", "path"]),
+        ("fs_stat", vec!["node", "path"], vec!["node", "path"]),
+        (
+            "fs_read",
+            vec!["node", "path"],
+            vec!["node", "path", "offset", "length"],
+        ),
+    ] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        assert!(tool["description"].as_str().is_some());
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(
+            schema.get("required").cloned().unwrap_or(json!([])),
+            json!(required)
+        );
+        for property in properties {
+            let field = &schema["properties"][property];
+            assert!(field["description"].as_str().is_some());
+            assert_eq!(
+                field["type"],
+                match property {
+                    "pending" | "refresh" => "boolean",
+                    "offset" | "length" => "integer",
+                    _ => "string",
+                }
+            );
+        }
+        if name == "fs_read" {
+            assert_eq!(schema["properties"]["length"]["maximum"], 1048576);
+        }
+    }
     assert_eq!(lines[2], json!({"jsonrpc":"2.0","id":3,"result":{}}));
     assert_eq!(lines[3]["error"]["code"], -32601);
     assert_eq!(lines[3]["id"], 4);

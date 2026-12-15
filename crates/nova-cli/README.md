@@ -2,7 +2,7 @@
 
 ## MCP server
 
-Run `nova mcp` on the core host as its user, optionally with `--state-dir DIR` to select the core state directory. It serves newline-delimited MCP JSON-RPC on stdin/stdout, keeps diagnostics on stderr, and can start even when core is stopped. This skeleton advertises an empty tool list; operator-backed tools will follow.
+Run `nova mcp` on the core host as its user, optionally with `--state-dir DIR` to select the core state directory. It serves newline-delimited MCP JSON-RPC on stdin/stdout, keeps diagnostics on stderr, and can start even when core is stopped. The read-only tools are `node_list` (approved or pending), `inventory` (optionally refresh), `fs_list`, `fs_stat`, and `fs_read`. Node IDs may include children such as `win-desktop/wsl`. Reads accept a byte offset and a length up to 1 MiB (default 1 MiB), returning UTF-8 text or base64, the returned byte count and an EOF indication. Results are JSON in MCP text content and structured content; operator failures are tool errors.
 
 For a remote MCP client, configure an SSH command, for example:
 

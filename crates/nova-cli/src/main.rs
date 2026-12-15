@@ -142,7 +142,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         },
     }
     let command = match command {
-        Command::Mcp => return mcp::serve(),
+        Command::Mcp => return mcp::serve(&dir),
         Command::Fs {
             command: FsCommand::Stat { node, path },
         } => return fs_stat(&dir, &node, &path),
