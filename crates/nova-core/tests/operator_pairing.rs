@@ -11,6 +11,48 @@ use std::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_cancels_inflight_add() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("core");
+        init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+        let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut operator = tokio::net::UnixStream::connect(dir.join("operator.sock")).await.unwrap();
+        operator.write_all(format!("{}\n", json!({"id":1,"op":"node.add","address":listener.local_addr().unwrap().to_string()})).as_bytes()).await.unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), server.shutdown()).await.expect("shutdown must cancel pairing");
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn long_operator_path_is_diagnostic() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("x".repeat(100));
+        init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+        let error = match serve::start(Config {
+            state_dir: dir.clone(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        })
+        .await
+        {
+            Ok(_) => panic!("long socket path accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert_eq!(
+            error,
+            format!(
+                "operator socket path too long: {} (max 107 bytes)",
+                dir.join("operator.sock").display()
+            )
+        );
+    })
+    .await
+    .unwrap();
+}
+
 struct Noop;
 impl Announcer for Noop {
     fn announce(&self, _: &Announcement) -> std::io::Result<()> {

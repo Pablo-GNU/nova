@@ -13,6 +13,40 @@ use std::{
 };
 
 #[tokio::test(flavor = "multi_thread")]
+async fn store_errors_include_cause() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let server = serve::start(Config {
+            state_dir: dir.clone(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        })
+        .await
+        .unwrap();
+        let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+        db.execute_batch("ALTER TABLE nodes RENAME TO nodes_unavailable")
+            .unwrap();
+        let mut stream = UnixStream::connect(dir.join("operator.sock")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        writeln!(stream, "{}", serde_json::json!({"id":1,"op":"node.list"})).unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["error"]["code"], "internal");
+        assert!(response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no such table: nodes"));
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn exec_offline_unknown_and_queue() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let tmp = tempfile::tempdir().unwrap();

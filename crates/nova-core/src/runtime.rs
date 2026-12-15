@@ -320,8 +320,9 @@ impl<'a> Runtime<'a> {
                 let node = st.get_node(node_id)?;
                 let reachable =
                     node.status == NodeStatus::Online && self.offline_ancestor(&node)?.is_none();
-                let can_requeue =
-                    !reachable && t.ttl_secs.is_some_and(|ttl| t.created_at + ttl > now);
+                let can_requeue = node.status != NodeStatus::Revoked
+                    && !reachable
+                    && t.ttl_secs.is_some_and(|ttl| t.created_at + ttl > now);
                 if can_requeue {
                     st.requeue_task(id, now)?;
                     self.audit(now, "task.requeued", node_id, task_params(&t), "ok")?;

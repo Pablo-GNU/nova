@@ -322,12 +322,21 @@ pub async fn start_with_cleanup_interval(
             let mut operator_shutdown = shutdown.clone();
             tasks.spawn(async move {
                 let mut connections = JoinSet::new();
+                let mut delay = Duration::from_millis(50);
+                let mut last_log = None;
                 loop {
                     tokio::select! {
                         _ = operator_shutdown.changed() => break,
                         result = operator.accept() => match result {
-                            Ok((stream, _)) => { connections.spawn(super::operator::connection(stream, operator_shared.clone(), pairing.clone(), operator_shutdown.clone())); },
-                            Err(e) => { eprintln!("operator accept: {e}"); tokio::time::sleep(Duration::from_millis(50)).await; }
+                            Ok((stream, _)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, operator_shared.clone(), pairing.clone(), operator_shutdown.clone())); },
+                            Err(e) => {
+                                if last_log.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(1)) {
+                                    eprintln!("operator accept: {e}");
+                                    last_log = Some(tokio::time::Instant::now());
+                                }
+                                tokio::select! { _ = operator_shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
+                                delay = next_accept_delay(delay, false);
+                            }
                         },
                         Some(_) = connections.join_next(), if !connections.is_empty() => {},
                     }
@@ -340,12 +349,19 @@ pub async fn start_with_cleanup_interval(
             tokio::time::Instant::now() + cleanup_interval,
             cleanup_interval,
         );
+        let mut cleanup_job: Option<tokio::task::AbortHandle> = None;
+        let mut cleanup_busy_logged = false;
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,
                 _ = cleanup.tick() => {
+                    if cleanup_job.as_ref().is_some_and(|job| !job.is_finished()) {
+                        if !cleanup_busy_logged { eprintln!("subscriber cleanup: previous run still busy"); cleanup_busy_logged = true; }
+                        continue;
+                    }
+                    cleanup_busy_logged = false;
                     let shared = shared.clone();
-                    tasks.spawn_blocking(move || {
+                    cleanup_job = Some(tasks.spawn_blocking(move || {
                         let mut guard = match shared.lock() {
                             Ok(guard) => guard,
                             Err(_) => { eprintln!("subscriber cleanup: lock poisoned"); return; }
@@ -368,7 +384,7 @@ pub async fn start_with_cleanup_interval(
                                 eprintln!("subscriber {id}: total stream messages dropped: {count}");
                             }
                         }
-                    });
+                    }));
                 },
                 result = listener.accept() => match result {
                     Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone())); },
@@ -406,6 +422,7 @@ fn next_accept_delay(delay: Duration, success: bool) -> Duration {
 pub(super) struct SessionEntry {
     sender: mpsc::Sender<Envelope>,
     pub(super) replaced: Arc<Notify>,
+    pub(super) revoked: Arc<Notify>,
 }
 
 pub(super) type Shared = Arc<
@@ -463,6 +480,7 @@ async fn connection(
     let (mut session, accepted_minor) = tokio::select! { _ = shutdown.changed() => return, result = setup => match result { Ok(s) => s, Err(e) => { eprintln!("connection: {e}"); return; } } };
     let id = session.peer().expect("TLS peer").id.clone();
     let replaced = Arc::new(Notify::new());
+    let revoked = Arc::new(Notify::new());
     let (own, mut receiver) = {
         let Ok(mut guard) = shared.lock() else { return };
         let deliver = match Runtime::new(&guard.0).node_online(&id, now()) {
@@ -539,6 +557,7 @@ async fn connection(
             SessionEntry {
                 sender,
                 replaced: replaced.clone(),
+                revoked: revoked.clone(),
             },
         );
         (own, receiver)
@@ -548,6 +567,7 @@ async fn connection(
     let reason = loop {
         tokio::select! {
             _ = shutdown.changed() => break "shutdown",
+            _ = revoked.notified() => break "revoked",
             _ = replaced.notified() => break "replaced",
             outbound = receiver.recv(), if pending.is_empty() => match outbound {
                 Some(envelope) => pending.push_back(envelope),
@@ -636,6 +656,7 @@ async fn connection(
             }
         }
     };
+    eprintln!("node {id}: session closed: {reason}");
     receiver.close();
     let mut unwritten: Vec<_> = failed.into_iter().chain(pending).collect();
     while let Ok(envelope) = receiver.try_recv() {
@@ -685,8 +706,15 @@ async fn connection(
                 Err(e) => eprintln!("requeue: {e}"),
             }
             None
-        } else {
+        } else if reason == "replaced"
+            && guard
+                .0
+                .get_node(&id)
+                .is_ok_and(|node| node.status != storage::NodeStatus::Revoked)
+        {
             guard.1.get(&id).map(|entry| entry.sender.clone())
+        } else {
+            None
         }
     } else {
         None

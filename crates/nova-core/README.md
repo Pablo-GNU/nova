@@ -29,6 +29,8 @@ certificates are refused permanently. `daemon::serve::start` exposes an in-proce
 
 On Unix, `serve` listens at `<state-dir>/operator.sock` with mode `0600` for the core user. A stale socket is removed on startup only if connecting is refused; a live listener or non-socket path is never replaced. The socket may remain after shutdown and is recovered on the next start. Serve refuses a state directory with group or other permission bits; the private directory protects the bind-to-chmod interval. Each peer's UID must match the core's effective UID. Requests are limited to 64 KiB per line; oversized requests receive `invalid: request too large` and the connection closes.
 
+An operator socket path exceeding the platform Unix socket limit is refused before bind with a path-and-limit diagnostic. Accept failures use capped exponential backoff; shutdown interrupts that wait and cancels in-flight operator requests, including pairing. Storage failures are logged with their operation and cause; only a poisoned store lock is reported as `store unavailable`.
+
 The local protocol is newline-delimited JSON. `node.list` accepts `pending`; `node.add` takes `address` and returns `pending_node`; `node.approve` takes `node_id`, `fingerprint`, and optional `role`, returning `node` with id and role; `node.revoke` takes `node_id`, atomically revokes all its certificates, marks it revoked, audits the action, and closes its live session. Responses echo `id` and contain `ok` or an error code and message. Unknown operations return `unsupported`. Pairing uses a separate SQLite handle and the loaded CA. The bundle advertises the actual listen socket address; configure a reachable non-wildcard address for remote clients.
 
 `exec` takes `node`, a non-empty `argv` array, and optional `cwd`, `timeout_secs`, and `queue_ttl_secs`. It exclusively occupies the connection until completion. Responses echo the request `id`: `accepted` or `queued`, then `stdout`/`stderr` events with decoded lossy UTF-8 `data`, and one final `exit` event (`ok`, `code`, `timed_out`, `cancelled`) or `ok: false` error. A disconnected operator drops its subscription, not the task. Queued and running streams inherit the bounded subscriber semantics described below; output may be dropped under backpressure.
@@ -191,7 +193,7 @@ is best effort if storage or the shared lock fails, and such failures are logged
 Subscriber sends never block: stream messages may be dropped under backpressure (the first drop and final per-task count are logged),
 while one channel slot is reserved for the terminal envelope. A closed receiver cannot receive it.
 Terminals for tasks that were not running are ignored rather than closing their subscriber.
-Every 30 seconds the daemon sweeps expired queued tasks and closes subscribers of terminal tasks
+Every 30 seconds the daemon sweeps expired queued tasks, skipping ticks while a previous sweep is still running, and closes subscribers of terminal tasks
 with an `offline` error (`task expired` or `task <state>`). A node disconnect closes subscribers
 of its non-queued running tasks with `offline: node went offline`; queue-opted-in subscribers remain.
 Undeliverable queued requests can close without a terminal envelope. The stream is in-memory and
@@ -212,7 +214,7 @@ ancestor is not online as offline (reject, or queue if opted in).
 caller calls `requeue_undelivered(node, task_ids, now)` (after `node_offline` if the link is gone).
 Per task, following §6.3/D11: an opted-in task (`ttl` set) whose TTL has not elapsed and whose node
 is not online goes back to `queued` (audited `task.requeued`, delivered on the next hello);
-anything else is marked `failed` (audited `task.undelivered`), because an interactive command must
+anything else, including an undelivered task for a revoked node, is marked `failed` (audited `task.undelivered`), because an interactive command must
 never run hours later and requeueing on an online node would strand it. Tasks no longer `running`
 are skipped; an unknown task or one of another node is an `Err` and nothing changes.
 

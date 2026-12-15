@@ -100,7 +100,10 @@ mod server {
     }
     use std::{
         io,
-        os::unix::fs::{FileTypeExt, PermissionsExt},
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{FileTypeExt, PermissionsExt},
+        },
         path::Path,
     };
     use tokio::{
@@ -110,6 +113,19 @@ mod server {
     };
 
     pub(crate) async fn bind(path: &Path) -> io::Result<UnixListener> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const MAX_PATH: usize = 107;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const MAX_PATH: usize = 103;
+        if path.as_os_str().as_bytes().len() > MAX_PATH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "operator socket path too long: {} (max {MAX_PATH} bytes)",
+                    path.display()
+                ),
+            ));
+        }
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_socket() => match UnixStream::connect(path).await {
                 Ok(_) => {
@@ -197,7 +213,9 @@ mod server {
                 failure(Value::Null, "invalid", "request too large")
             } else {
                 match serde_json::from_slice::<Request>(&line) {
-                    Ok(request) => respond(request, &shared, &pairing).await,
+                    Ok(request) => {
+                        tokio::select! { _ = shutdown.changed() => break, response = respond(request, &shared, &pairing) => response }
+                    }
                     Err(e) => failure(Value::Null, "invalid", &e.to_string()),
                 }
             };
@@ -579,9 +597,11 @@ mod server {
                             | nova_pair::PairError::BadBundle(_),
                         ) => "denied",
                         PairingError::Pair(nova_pair::PairError::Timeout(_)) => "timeout",
-                        PairingError::Pair(_) | PairingError::Pki(_) | PairingError::Store(_) => {
+                        PairingError::Store(_) => {
+                            eprintln!("operator {}: {e}", request.op);
                             "internal"
                         }
+                        PairingError::Pair(_) | PairingError::Pki(_) => "internal",
                     };
                     failure(id, code, &e.to_string())
                 }
@@ -593,7 +613,10 @@ mod server {
             };
             let guard = match shared.lock() {
                 Ok(guard) => guard,
-                Err(_) => return failure(request.id, "internal", "store unavailable"),
+                Err(e) => {
+                    eprintln!("operator {} lock: {e}", request.op);
+                    return failure(request.id, "internal", "store unavailable");
+                }
             };
             let result = guard.0.transaction(|store| {
                 store.get_node(&node_id)?;
@@ -617,7 +640,7 @@ mod server {
             match result {
                 Ok(()) => {
                     if let Some(session) = guard.1.get(&node_id) {
-                        session.replaced.notify_one();
+                        session.revoked.notify_one();
                     }
                     return Response {
                         id: request.id,
@@ -633,7 +656,10 @@ mod server {
                 Err(storage::Error::NotFound { .. }) => {
                     return failure(request.id, "not_found", &format!("unknown node {node_id}"))
                 }
-                Err(_) => return failure(request.id, "internal", "store unavailable"),
+                Err(e) => {
+                    eprintln!("operator {}: {e}", request.op);
+                    return failure(request.id, "internal", &e.to_string());
+                }
             }
         }
         if request.op == "inventory" {
@@ -642,14 +668,20 @@ mod server {
             };
             let guard = match shared.lock() {
                 Ok(guard) => guard,
-                Err(_) => return failure(request.id, "internal", "store unavailable"),
+                Err(e) => {
+                    eprintln!("operator {} lock: {e}", request.op);
+                    return failure(request.id, "internal", "store unavailable");
+                }
             };
             let row = match guard.0.get_node(&node) {
                 Ok(row) => row,
                 Err(storage::Error::NotFound { .. }) => {
                     return failure(request.id, "not_found", &format!("unknown node {node}"))
                 }
-                Err(_) => return failure(request.id, "internal", "store unavailable"),
+                Err(e) => {
+                    eprintln!("operator {}: {e}", request.op);
+                    return failure(request.id, "internal", &e.to_string());
+                }
             };
             let Some(json) = row.inventory_json else {
                 return failure(request.id, "not_found", &format!("no inventory for {node}"));
@@ -674,7 +706,10 @@ mod server {
         }
         let guard = match shared.lock() {
             Ok(guard) => guard,
-            Err(_) => return failure(request.id, "internal", "store unavailable"),
+            Err(e) => {
+                eprintln!("operator {} lock: {e}", request.op);
+                return failure(request.id, "internal", "store unavailable");
+            }
         };
         let mut response = Response {
             id: request.id,
@@ -689,7 +724,10 @@ mod server {
         if request.pending {
             match guard.0.list_pending(now()) {
                 Ok(rows) => response.pending = Some(rows.into_iter().map(pending_node).collect()),
-                Err(_) => return failure(response.id, "internal", "store unavailable"),
+                Err(e) => {
+                    eprintln!("operator {}: {e}", request.op);
+                    return failure(response.id, "internal", &e.to_string());
+                }
             }
         } else {
             match guard.0.list_nodes() {
@@ -705,7 +743,10 @@ mod server {
                             .collect(),
                     )
                 }
-                Err(_) => return failure(response.id, "internal", "store unavailable"),
+                Err(e) => {
+                    eprintln!("operator {}: {e}", request.op);
+                    return failure(response.id, "internal", &e.to_string());
+                }
             }
         }
         response

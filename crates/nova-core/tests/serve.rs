@@ -977,6 +977,10 @@ async fn operator_revoke_online_and_unknown() {
         let response: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(response, serde_json::json!({"id":2,"ok":true}));
         assert!(matches!(client.next().await, Err(_) | Ok(Event::Offline)));
+        while store.get_task("task-1").unwrap().state == Running { tokio::task::yield_now().await; }
+        assert_eq!(store.get_task("task-1").unwrap().state, Failed);
+        assert_eq!(store.get_task("task-2").unwrap().state, Failed);
+        assert!(!store.list_audit().unwrap().iter().any(|a| a.action == "task.requeued"));
         assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Revoked);
         assert_eq!(store.cert_status(&serial).unwrap(), nova_core::storage::CertStatus::Revoked);
         assert!(store.list_audit().unwrap().iter().any(|a| a.action == "node.revoke" && a.target_node.as_deref() == Some("node") && a.outcome == "ok"));
