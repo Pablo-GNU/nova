@@ -14,15 +14,20 @@ existing state before manually recovering it.
 
 ## Brain
 
-`nova-core brain [--state-dir <dir>] status` reports `not installed` until the
-private launcher exists; otherwise it runs `gentle-shell --version --json`.
-`nova-core brain [--state-dir <dir>] shell [args...]` launches an interactive
-Gentle Shell using `<state-dir>/brain/home`. Other arguments are forwarded to
-that launcher, for example `brain update` or `brain install npm:<extension>`.
-These commands inherit stdio and return the launcher's exit code. The child
-receives only terminal and locale variables plus private Node/npm paths, HOME,
-cache and user configuration. `brain setup` is reserved and currently exits 2;
-installation is not implemented yet.
+`nova-core brain [--state-dir <dir>] setup` requires system Node.js 22 or newer,
+`curl`, `tar`, and a `nova` executable next to `nova-core`. It downloads and
+verifies the pinned gentle-pi 5.3.0 archive, runs the bundled installer and
+unattended Gentle Shell setup, then configures the local nova and Engram MCP
+servers. Repeating setup at the pinned version preserves other MCP servers.
+
+Brain processes use `<state-dir>/brain/root` as HOME, a minimal PATH, and
+`ENGRAM_STARTUP_POLICY=disabled`; their own Engram MCP server uses
+`<root>/.engram-brain` instead of the user's shared memory service.
+`nova-core brain [--state-dir <dir>] shell` starts an interactive shell for
+login and configuration. `brain status` reports the installed versions or
+`not installed`. Other commands pass through, for example `brain update`,
+`brain upgrade`, `brain update --extensions`, and `brain install npm:<extension>`.
+These commands inherit stdio and return the launcher's exit code.
 
 ## Daemon: serve
 

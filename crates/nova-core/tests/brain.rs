@@ -28,9 +28,6 @@ fn brain_status_and_passthrough_without_setup() {
     let shell = run(&["shell"]);
     assert_eq!(shell.status.code(), Some(1));
     assert_eq!(shell.stderr, passthrough.stderr);
-    let setup = run(&["setup"]);
-    assert_eq!(setup.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&setup.stderr).contains("not implemented yet"));
 }
 
 #[cfg(unix)]

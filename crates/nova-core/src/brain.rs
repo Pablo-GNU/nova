@@ -148,7 +148,13 @@ impl BrainEnv {
         S: AsRef<OsStr>,
     {
         let mut command = Command::new(self.launcher());
-        command.args(args).env_clear();
+        command.args(args);
+        self.configure(&mut command);
+        command
+    }
+
+    fn configure(&self, command: &mut Command) {
+        command.env_clear();
         for name in ["TERM", "LANG", "LC_ALL", "COLORTERM"] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
@@ -159,7 +165,6 @@ impl BrainEnv {
             .env("HOME", &self.root)
             .env("ENGRAM_STARTUP_POLICY", "disabled")
             .env("ENGRAM_DATA_DIR", self.root.join(".engram-brain"));
-        command
     }
 }
 
@@ -249,6 +254,11 @@ fn fetch_installer_with_integrity(
     let text = std::str::from_utf8(&listing.stdout)?;
     install::validate_tar_entries(&text.lines().collect::<Vec<_>>(), "package")?;
     let extract = tmp.join("extract");
+    match fs::remove_dir_all(&extract) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
     fs::create_dir_all(&extract)?;
     let status = Command::new(&programs.tar)
         .arg("-xzf")
@@ -280,12 +290,154 @@ fn node_version_ok(programs: &Programs) -> SetupResult<()> {
     Ok(())
 }
 
+fn setup_with(
+    env: &BrainEnv,
+    programs: &Programs,
+    integrity: &str,
+    nova: &Path,
+) -> SetupResult<bool> {
+    use std::{fs, process::Stdio};
+    node_version_ok(programs)?;
+    let already = env.launcher().is_file()
+        && env
+            .command(["--version", "--json"])
+            .output()
+            .ok()
+            .is_some_and(|o| {
+                o.status.success()
+                    && serde_json::from_slice::<serde_json::Value>(&o.stdout)
+                        .ok()
+                        .is_some_and(|v| v["gentleShell"] == "5.3.0")
+            });
+    let brain = env.root.parent().ok_or("brain root has no parent")?;
+    if !already {
+        let scripts = if integrity == INSTALLER_INTEGRITY {
+            fetch_installer(env, programs)?
+        } else {
+            fetch_installer_with_integrity(env, programs, integrity)?
+        };
+        let driver = brain.join("bundled-driver.mjs");
+        fs::write(
+            &driver,
+            include_str!("../../../deploy/brain/bundled-driver.mjs"),
+        )?;
+        let mut cmd = Command::new(&programs.node);
+        env.configure(&mut cmd);
+        let output = cmd
+            .arg(&driver)
+            .arg(scripts)
+            .stdin(Stdio::null())
+            .output()?;
+        let mut last_failure = None;
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+                if value["status"].as_str().is_some_and(|s| s != "done") {
+                    last_failure = Some(format!(
+                        "{}: {}",
+                        value["step"].as_str().unwrap_or("unknown step"),
+                        value["error"].as_str().unwrap_or("failed")
+                    ));
+                }
+            }
+        }
+        if !output.status.success() || last_failure.is_some() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail: String = stderr
+                .chars()
+                .rev()
+                .take(1000)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            return Err(format!("bundled driver failed: {}", last_failure.unwrap_or(tail)).into());
+        }
+        let status = env.command(["setup"]).stdin(Stdio::null()).status()?;
+        if !status.success() {
+            return Err(format!("gentle-shell setup failed: {status}").into());
+        }
+    }
+    write_mcp(env, nova)?;
+    match fs::remove_dir_all(brain.join("tmp")) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(already)
+}
+
+fn write_mcp(env: &BrainEnv, nova: &Path) -> SetupResult<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::{fs, io::Write};
+    let runtime = env.root.join(".gentle-shell/runtime");
+    let mut engrams = Vec::new();
+    for entry in fs::read_dir(&runtime)
+        .map_err(|e| format!("engram runtime directory {}: {e}", runtime.display()))?
+    {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with("engram-") && entry.file_type()?.is_dir()
+        {
+            engrams.push(entry.path().join("engram"));
+        }
+    }
+    if engrams.len() != 1 || !engrams[0].is_file() {
+        return Err("expected exactly one engram runtime directory with an engram binary".into());
+    }
+    if !nova.is_absolute() || !nova.is_file() {
+        return Err("install nova next to nova-core".into());
+    }
+    let dir = env.root.join(".gentle-shell/agent");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("mcp.json");
+    let mut config: serde_json::Value = match fs::read(&path) {
+        Ok(data) => serde_json::from_slice(&data)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(e.into()),
+    };
+    let object = config.as_object_mut().ok_or("mcp.json must be an object")?;
+    let servers = object
+        .entry("mcpServers")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or("mcpServers must be an object")?;
+    servers.insert("nova".into(), serde_json::json!({"command": nova, "args": ["mcp"], "exposure": "direct", "description": "nova nodes (read-only tools; exec/write disabled)"}));
+    servers.insert("engram".into(), serde_json::json!({"command": engrams[0], "args": ["mcp"], "env": {"ENGRAM_DATA_DIR": env.root.join(".engram-brain")}, "exposure": "direct"}));
+    let temp = dir.join(format!(".mcp.json.{}.tmp", std::process::id()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&temp)?;
+    serde_json::to_writer_pretty(&mut file, &config)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    fs::rename(temp, path)?;
+    Ok(())
+}
+
 pub fn run(state: &Path, args: &[OsString]) -> Result<i32, Box<dyn std::error::Error>> {
-    let env = BrainEnv::new(state);
+    let state = if state.is_absolute() {
+        state.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(state)
+    };
+    let env = BrainEnv::new(&state);
     let first = args.first().map(OsString::as_os_str);
     if first == Some(OsStr::new("setup")) {
-        eprintln!("not implemented yet");
-        return Ok(2);
+        let nova = std::env::current_exe()?.with_file_name("nova");
+        let already = setup_with(&env, &Programs::default(), INSTALLER_INTEGRITY, &nova)?;
+        if already {
+            println!("brain already set up");
+        } else {
+            println!("brain set up: gentleShell 5.3.0");
+        }
+        if let Ok(output) = env.command(["--version", "--json"]).output() {
+            if output.status.success() {
+                print!("{}", String::from_utf8_lossy(&output.stdout));
+            }
+        }
+        return Ok(0);
     }
     let status = first == Some(OsStr::new("status"));
     if !env.launcher().is_file() {
@@ -367,9 +519,8 @@ mod tests {
             dir.path().join("brain/tmp/extract/package/scripts")
         );
         assert!(scripts.join("bundled-install.mjs").is_file());
-        let empty = tempfile::tempdir().unwrap();
         fs::write(&tar, "#!/bin/sh\n[ \"$1\" != -tzf ] || echo package/\n").unwrap();
-        let err = fetch_installer_with_integrity(&BrainEnv::new(empty.path()), &programs, &actual)
+        let err = fetch_installer_with_integrity(&env, &programs, &actual)
             .unwrap_err()
             .to_string();
         assert!(err.contains("bundled-install.mjs"), "{err}");
@@ -378,7 +529,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn requires_node_22_or_newer() {
-        use std::fs;
         let dir = tempfile::tempdir().unwrap();
         let node = fake(
             dir.path(),
@@ -390,12 +540,107 @@ mod tests {
             ..Programs::default()
         };
         assert!(node_version_ok(&programs).is_err());
-        fs::write(
+        let node = fake(
+            dir.path(),
+            "node22",
+            "[ \"$1\" = --version ] || exit 1; echo v22.22.1",
+        );
+        let programs = Programs {
             node,
-            "#!/bin/sh\n[ \"$1\" = --version ] || exit 1; echo v22.22.1\n",
+            ..Programs::default()
+        };
+        node_version_ok(&programs).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_flow_and_failures() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use sha2::{Digest, Sha512};
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let d = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(d.path());
+        let marker = d.path().join("called");
+        let curl = fake(
+            d.path(),
+            "curl",
+            &format!("echo yes >> '{}'; printf abc > \"$6\"", marker.display()),
+        );
+        let tar = fake(d.path(), "tar", "if [ \"$1\" = -tzf ]; then echo package/scripts/bundled-install.mjs; else mkdir -p \"$5/package/scripts\"; : > \"$5/package/scripts/bundled-install.mjs\"; fi");
+        let node = fake(d.path(), "node", "if [ \"$1\" = --version ]; then echo v22.22.1; exit; fi\necho '{\"step\":\"installVersion\",\"status\":\"failed\",\"error\":\"boom\"}'; exit 1");
+        let programs = Programs {
+            curl,
+            tar,
+            node: node.clone(),
+        };
+        let integrity = format!("sha512-{}", STANDARD.encode(Sha512::digest(b"abc")));
+        let nova = fake(d.path(), "nova", "exit 0");
+        let err = setup_with(&env, &programs, &integrity, &nova)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("installVersion") && err.contains("boom"),
+            "{err}"
+        );
+        let agent = env.root.join(".gentle-shell/agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::write(
+            agent.join("mcp.json"),
+            r#"{"mcpServers":{"other":{"command":"keep"}}}"#,
         )
         .unwrap();
-        node_version_ok(&programs).unwrap();
+        let launcher = env.launcher();
+        fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        fs::write(
+            &launcher,
+            "#!/bin/sh\n[ \"$1\" = setup ] && exit 1\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&node, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo v22.22.1; else echo '{\"step\":\"ensureLauncher\",\"status\":\"done\"}'; fi\n").unwrap();
+        let err = setup_with(&env, &programs, &integrity, &nova)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("setup"), "{err}");
+        fs::write(&launcher, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{\"gentleShell\":\"5.3.0\",\"pi\":\"1.6.0\"}'; else exit 0; fi\n").unwrap();
+        let err = setup_with(&env, &programs, &integrity, &nova)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("engram"), "{err}");
+        let runtime = env.root.join(".gentle-shell/runtime/engram-3.7.2");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join("engram"), "").unwrap();
+        let before = fs::read_to_string(&marker).unwrap();
+        assert!(setup_with(&env, &programs, &integrity, &nova).unwrap());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), before);
+        let config: serde_json::Value =
+            serde_json::from_slice(&fs::read(agent.join("mcp.json")).unwrap()).unwrap();
+        assert_eq!(config["mcpServers"]["other"]["command"], "keep");
+        assert_eq!(
+            config["mcpServers"]["nova"]["command"],
+            nova.to_str().unwrap()
+        );
+        assert_eq!(
+            config["mcpServers"]["engram"]["command"],
+            runtime.join("engram").to_str().unwrap()
+        );
+        assert_eq!(
+            fs::metadata(agent.join("mcp.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(!d.path().join("brain/tmp").exists());
+        fs::write(
+            &launcher,
+            "#!/bin/sh\n[ \"$1\" = setup ] && exit 0\nexit 1\n",
+        )
+        .unwrap();
+        assert!(!setup_with(&env, &programs, &integrity, &nova).unwrap());
+        assert_ne!(fs::read_to_string(&marker).unwrap(), before);
+        assert!(!d.path().join("brain/tmp").exists());
     }
 
     #[test]
