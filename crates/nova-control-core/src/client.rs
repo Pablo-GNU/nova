@@ -90,6 +90,49 @@ pub enum ChatEvent {
     Final { text: String, aborted: bool },
     Error { code: String, message: String },
 }
+/// One event in an unsolicited Nova chat stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatPush {
+    pub chat_id: String,
+    pub event: ChatEvent,
+    pub origin: String,
+}
+
+fn route_chat_push(message: &Message, tx: &broadcast::Sender<ChatPush>) -> bool {
+    let Message::ControlChatPush(push) = message else {
+        return false;
+    };
+    use nova_proto::ControlChatPushKind::*;
+    let event = match push.kind {
+        Delta => ChatEvent::Delta {
+            text: push.text.clone().unwrap_or_default(),
+        },
+        Final => ChatEvent::Final {
+            text: push.text.clone().unwrap_or_default(),
+            aborted: push.aborted.unwrap_or(false),
+        },
+        Error => ChatEvent::Error {
+            code: push.code.clone().unwrap_or_else(|| "protocol".into()),
+            message: push.message.clone().unwrap_or_default(),
+        },
+    };
+    let origin = match push.origin {
+        nova_proto::ControlChatOrigin::Nova => "nova",
+    };
+    let _ = tx.send(ChatPush {
+        chat_id: push.chat_id.clone(),
+        event,
+        origin: origin.into(),
+    });
+    true
+}
+
+fn presence_message(minor: u64, active: bool) -> Option<Message> {
+    (minor >= 7).then_some(Message::ControlPresence(nova_proto::ControlPresence {
+        active,
+    }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     Yes,
@@ -109,6 +152,8 @@ pub struct ControlClient {
     cancellations: mpsc::Sender<String>,
     state: watch::Receiver<ConnState>,
     attention: broadcast::Sender<AttentionChanged>,
+    chat_push: broadcast::Sender<ChatPush>,
+    presence: mpsc::Sender<bool>,
 }
 
 impl ControlClient {
@@ -173,6 +218,8 @@ impl ControlClient {
         let (cancellations, cancel_rx) = mpsc::channel(64);
         let (state_tx, state) = watch::channel(ConnState::Connecting);
         let (attention, _) = broadcast::channel(64);
+        let (chat_push, _) = broadcast::channel(64);
+        let (presence, presence_rx) = mpsc::channel(64);
         tokio::spawn(run(
             identity,
             dialers,
@@ -180,13 +227,15 @@ impl ControlClient {
             rx,
             cancel_rx,
             state_tx,
-            attention.clone(),
+            (attention.clone(), chat_push.clone(), presence_rx),
         ));
         Ok(Self {
             requests,
             cancellations,
             state,
             attention,
+            chat_push,
+            presence,
         })
     }
     /// Submit a chat request and receive events until the terminal reply or deadline.
@@ -424,6 +473,19 @@ impl ControlClient {
     pub fn subscribe_attention(&self) -> broadcast::Receiver<AttentionChanged> {
         self.attention.subscribe()
     }
+    /// Subscribe to unsolicited chat events. Lagging receivers miss events and
+    /// receive `broadcast::error::RecvError::Lagged`.
+    pub fn subscribe_chat_push(&self) -> broadcast::Receiver<ChatPush> {
+        self.chat_push.subscribe()
+    }
+
+    /// Queue a best-effort activity signal; older cores silently ignore it.
+    pub async fn presence(&self, active: bool) {
+        if matches!(*self.state.borrow(), ConnState::Connected) {
+            let _ = self.presence.send(active).await;
+        }
+    }
+
     async fn request(&self, message: Message) -> Result<Message, ClientError> {
         if !matches!(*self.state.borrow(), ConnState::Connected) {
             return Err(ClientError::Offline);
@@ -559,8 +621,13 @@ async fn run(
     mut rx: mpsc::Receiver<Request>,
     mut cancel_rx: mpsc::Receiver<String>,
     state: watch::Sender<ConnState>,
-    attention: broadcast::Sender<AttentionChanged>,
+    channels: (
+        broadcast::Sender<AttentionChanged>,
+        broadcast::Sender<ChatPush>,
+        mpsc::Receiver<bool>,
+    ),
 ) {
+    let (attention, chat_push, mut presence_rx) = channels;
     let mut attempt = 0u32;
     loop {
         if rx.is_closed() {
@@ -612,6 +679,13 @@ async fn run(
                                 if session.send(&env).await.is_err() { break; }
                             }
                         },
+                        Some(active) = presence_rx.recv() => {
+                            if let Some(message) = presence_message(accepted_minor, active) {
+                                let id = match next_id() { Ok(id) => id, Err(_) => break };
+                                let env = Envelope::new(id, &hello.node_id, None, message);
+                                if session.send(&env).await.is_err() { break; }
+                            }
+                        },
                         req = rx.recv() => match req {
                             None => return,
                             Some(req) if req.reply.is_closed() => {},
@@ -629,6 +703,7 @@ async fn run(
                         },
                         event = session.next() => match event {
                             Ok(Event::Message(env)) => {
+                                if route_chat_push(&env.message, &chat_push) { continue; }
                                 if let Some(code) = env.refusal() { if let Some(reply) = env.r#ref.as_ref().and_then(|id| pending.remove(id)) { reply.fail(refusal_error(code)); } continue; }
                                 if env.r#ref.is_some() && !matches!(&env.message, Message::Error(_) | Message::ControlTextReply(nova_proto::ControlTextReply { kind: nova_proto::ControlTextReplyKind::Error, .. }) | Message::ControlAttentionResolveResult(nova_proto::SessionCloseResult { ok: false })) {
                                     successful_reply |= env.r#ref.as_deref() == Some(sync_id.as_str()) && matches!(&env.message, Message::ControlAttentionListResult(_))
@@ -673,6 +748,7 @@ async fn run(
             reason = "connection lost".into();
         }
         state.send_replace(ConnState::Offline { reason });
+        while presence_rx.try_recv().is_ok() {}
         while let Ok(req) = rx.try_recv() {
             req.reply.fail(ClientError::Offline);
         }
@@ -685,6 +761,70 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routes_chat_push_events() {
+        use nova_proto::{ControlChatOrigin, ControlChatPush, ControlChatPushKind};
+        let (tx, mut rx) = broadcast::channel(4);
+        for (kind, expected) in [
+            (
+                ControlChatPushKind::Delta,
+                ChatEvent::Delta {
+                    text: "hello".into(),
+                },
+            ),
+            (
+                ControlChatPushKind::Final,
+                ChatEvent::Final {
+                    text: "hello".into(),
+                    aborted: true,
+                },
+            ),
+            (
+                ControlChatPushKind::Error,
+                ChatEvent::Error {
+                    code: "failed".into(),
+                    message: "oops".into(),
+                },
+            ),
+        ] {
+            let message = Message::ControlChatPush(ControlChatPush {
+                chat_id: "chat".into(),
+                kind,
+                text: Some("hello".into()),
+                aborted: Some(true),
+                code: Some("failed".into()),
+                message: Some("oops".into()),
+                origin: ControlChatOrigin::Nova,
+            });
+            assert!(route_chat_push(&message, &tx));
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                ChatPush {
+                    chat_id: "chat".into(),
+                    event: expected,
+                    origin: "nova".into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn presence_requires_minor_seven() {
+        assert_eq!(presence_message(6, true), None);
+        assert_eq!(
+            presence_message(7, true),
+            Some(Message::ControlPresence(nova_proto::ControlPresence {
+                active: true
+            }))
+        );
+        assert_eq!(
+            presence_message(7, false),
+            Some(Message::ControlPresence(nova_proto::ControlPresence {
+                active: false
+            }))
+        );
+    }
 
     #[test]
     fn backoff_requires_stable_link_or_successful_reply() {

@@ -3,7 +3,8 @@
 
 mod client;
 pub use client::{
-    Answer, AttentionChanged, AttentionList, ChatEvent, ClientError, ConnState, ControlClient,
+    Answer, AttentionChanged, AttentionList, ChatEvent, ChatPush, ClientError, ConnState,
+    ControlClient,
 };
 
 use nova_pair::{Announcement, Announcer, App, ClientInfo, PairError, PairingClient, State};
