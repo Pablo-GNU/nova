@@ -116,11 +116,22 @@ enum Class {
 fn classify(t: &str) -> Class {
     match t {
         "hello" | "hello_ack" | "heartbeat" | "error" => Class::Common,
-        "inventory.report" | "exec.stream" | "exec.result" | "fs.result" | "fs.stat.result" => {
-            Class::NodeReport
-        }
+        "inventory.report"
+        | "exec.stream"
+        | "exec.result"
+        | "fs.result"
+        | "fs.stat.result"
+        | "session.list.result"
+        | "session.open.result"
+        | "session.send.result"
+        | "session.read.result"
+        | "session.answer.result"
+        | "session.close.result" => Class::NodeReport,
         "inventory.request" | "exec.request" | "exec.stdin" | "exec.cancel" | "fs.list"
-        | "fs.stat" | "fs.read" | "fs.write" | "fs.mkdir" => Class::NodeRequest,
+        | "fs.stat" | "fs.read" | "fs.write" | "fs.mkdir" | "session.list" | "session.open"
+        | "session.send" | "session.read" | "session.answer" | "session.close" => {
+            Class::NodeRequest
+        }
         t if ["control.", "notify.", "confirm.", "avatar."]
             .iter()
             .any(|p| t.starts_with(p)) =>

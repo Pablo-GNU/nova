@@ -103,6 +103,18 @@ messages! {
     FsWrite(FsWrite) = "fs.write" ["path", "data", "seq", "unix_mode", "write_mode", "last", "transfer"],
     FsMkdir(FsMkdir) = "fs.mkdir" ["path", "parents", "unix_mode"],
     FsResult(FsResult) = "fs.result" ["entries", "data", "seq", "last"],
+    SessionList(SessionList) = "session.list" [],
+    SessionListResult(SessionListResult) = "session.list.result" ["sessions"],
+    SessionOpen(SessionOpen) = "session.open" ["cwd", "title", "prompt"],
+    SessionOpenResult(SessionOpenResult) = "session.open.result" ["session"],
+    SessionSend(SessionSend) = "session.send" ["session", "message"],
+    SessionSendResult(SessionSendResult) = "session.send.result" ["accepted"],
+    SessionRead(SessionRead) = "session.read" ["session", "since_seq", "max"],
+    SessionReadResult(SessionReadResult) = "session.read.result" ["state", "seq", "records", "questions"],
+    SessionAnswer(SessionAnswer) = "session.answer" ["session", "question", "confirmed", "value", "cancelled"],
+    SessionAnswerResult(SessionAnswerResult) = "session.answer.result" ["ok"],
+    SessionClose(SessionClose) = "session.close" ["session"],
+    SessionCloseResult(SessionCloseResult) = "session.close.result" ["ok"],
     Error(ErrorPayload) = "error" ["code", "message", "ref"],
 }
 
@@ -396,6 +408,88 @@ pub struct FsResult {
     pub seq: u64,
     /// True on the final (or only) chunk.
     pub last: bool,
+}
+
+/// Core-to-node session requests and their node-to-core results.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionList {}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub state: String,
+    pub since: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionListResult {
+    pub sessions: Vec<SessionInfo>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionOpen {
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionOpenResult {
+    pub session: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSend {
+    pub session: String,
+    pub message: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSendResult {
+    pub accepted: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionRead {
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub seq: u64,
+    pub record: Value,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionReadResult {
+    pub state: String,
+    pub seq: u64,
+    pub records: Vec<SessionRecord>,
+    pub questions: Vec<Value>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionAnswer {
+    pub session: String,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionAnswerResult {
+    pub ok: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionClose {
+    pub session: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionCloseResult {
+    pub ok: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

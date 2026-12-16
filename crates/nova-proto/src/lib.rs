@@ -29,9 +29,9 @@ use serde_json::Value;
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.2).
+/// Highest minor version this crate speaks (wire 1.3).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 2;
+pub const PROTOCOL_MINOR: u64 = 3;
 
 /// Consecutive missed heartbeats after which a node is marked offline (design §6.2/§6.3).
 /// The heartbeat interval is not fixed by the design: core announces it in
@@ -134,6 +134,27 @@ impl Envelope {
         let is_error = matches!(self.message, Message::Error(_));
         if !is_error && !self.unsupported_crit().is_empty() {
             return Some(ErrorCode::Unsupported);
+        }
+        let invalid = match &self.message {
+            Message::SessionOpen(r) => r.cwd.is_empty(),
+            Message::SessionSend(r) => r.session.is_empty(),
+            Message::SessionRead(r) => r.session.is_empty(),
+            Message::SessionClose(r) => r.session.is_empty(),
+            Message::SessionAnswer(r) => {
+                r.session.is_empty()
+                    || usize::from(r.confirmed.is_some())
+                        + usize::from(r.value.is_some())
+                        + usize::from(r.cancelled.is_some())
+                        != 1
+            }
+            Message::SessionReadResult(r) => {
+                r.records.iter().any(|r| !r.record.is_object())
+                    || r.questions.iter().any(|q| !q.is_object())
+            }
+            _ => false,
+        };
+        if invalid {
+            return Some(ErrorCode::Invalid);
         }
         let unknown = match &self.message {
             Message::Unknown(_) => true,
