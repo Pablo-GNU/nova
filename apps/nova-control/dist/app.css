@@ -20,3 +20,8 @@ textarea,input{user-select:text;-webkit-user-select:text;cursor:text!important}
 .led[data-state="connected"]{color:#bcf66a}.led[data-state="connecting"]{color:#ffcf60}.led[data-state="offline"]{color:#ff7f86}
 .frame{--balloon-text-size:15px}
 .history-item span,.old>span,.user-line>span,.nova-line>span,.composer .input{font-size:var(--balloon-text-size)}
+/* Both characters share the same slot; Gentleman occupies its centered 80%. */
+.gentle .art .layer{inset:calc((100% - var(--gentle-size,80%))/2) auto auto calc((100% - var(--gentle-size,80%))/2);width:var(--gentle-size,80%);height:var(--gentle-size,80%)}
+.gentle .stage .nova-line{width:auto;right:7%}
+.narrow.gentle .stage .nova-line{right:16px}
+.thinking .thought,.narrow .thought{width:160px;height:120px}
