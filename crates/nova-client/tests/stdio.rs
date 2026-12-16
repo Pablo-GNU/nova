@@ -82,10 +82,12 @@ async fn attached_question_and_notice_reach_stdio() {
         let mut notice = false;
         let mut question = false;
         let mut response = false;
-        while !(notice && question && response) {
+        let mut cleared = false;
+        while !(notice && question && response && cleared) {
             let env = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
             match env.message {
                 Message::SessionReadResult(_) => response = true,
+                Message::AttentionEvent(e) if e.kind == nova_proto::AttentionKind::Cleared => { assert_eq!(e.session, "s"); cleared = true; },
                 Message::AttentionEvent(e) if e.kind == nova_proto::AttentionKind::Notice => { assert_eq!(e.detail.as_deref(), Some("A decision")); notice = true; },
                 Message::AttentionEvent(e) if e.kind == nova_proto::AttentionKind::NeedsYou => { assert_eq!(e.detail.as_deref(), Some("Choose wisely")); assert_eq!(e.question_id.as_deref(), Some("q")); question = true; },
                 other => panic!("unexpected {other:?}"),
