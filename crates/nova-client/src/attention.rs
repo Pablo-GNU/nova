@@ -229,8 +229,49 @@ fn make_event(session: &SessionInfo, kind: AttentionKind) -> AttentionEvent {
     event
 }
 
+// Match the entire known report, not keywords inside a potentially useful notice.
+#[cfg(unix)]
+fn pure_performance_report(detail: &str) -> bool {
+    fn number(value: &str) -> bool {
+        let bytes = value.as_bytes();
+        !bytes.is_empty()
+            && bytes[0].is_ascii_digit()
+            && bytes[bytes.len() - 1].is_ascii_digit()
+            && bytes.iter().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b','))
+            && !bytes.windows(2).any(|pair| !pair[0].is_ascii_digit() && !pair[1].is_ascii_digit())
+    }
+
+    let detail = detail.trim();
+    let spanish = detail.strip_prefix("Rendimiento del agente: ").unwrap_or(detail);
+    let words: Vec<_> = spanish.trim_end_matches('.').split_whitespace().collect();
+    if let [rate, "tokens/s,", total, "tokens", "totales", "y", duration, "segundos", "de", "ejecución"] = words.as_slice() {
+        return number(rate) && number(total) && number(duration);
+    }
+
+    // gentle-tps emits this exact layout; require every field and no extra text.
+    let words: Vec<_> = detail.split_whitespace().collect();
+    match words.as_slice() {
+        ["TPS", rate, "tok/s.", "out", output, "in", input, "cache", "r/w", cache, "total", total, duration] => {
+            let comma_number = |value: &str| value.strip_suffix(',').is_some_and(number);
+            let cache = cache.strip_suffix(',').and_then(|value| value.split_once('/'));
+            number(rate)
+                && comma_number(output)
+                && comma_number(input)
+                && cache.is_some_and(|(read, write)| number(read) && number(write))
+                && comma_number(total)
+                && duration.strip_suffix('s').is_some_and(number)
+        }
+        _ => false,
+    }
+}
+
 #[cfg(unix)]
 async fn send(handler: &crate::Handler, mut event: AttentionEvent) {
+    if event.kind == AttentionKind::Notice
+        && event.detail.as_deref().is_some_and(pure_performance_report)
+    {
+        return;
+    }
     if event.kind == AttentionKind::NeedsYou {
         (event.detail, event.question_id, event.options) =
             crate::sessions::question(&event.session);
@@ -364,6 +405,78 @@ mod tests {
         )
         .await
         .expect("full queue blocked watcher");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pure_performance_notices_are_not_sent() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let handler = crate::Handler::new("node", tx);
+        for detail in [
+            "21,5 tokens/s, 78.852 tokens totales y 37,6 segundos de ejecución",
+            "21.5 tokens/s, 78852 tokens totales y 37.6 segundos de ejecución.",
+        ] {
+            let mut event = make_event(&session("idle"), AttentionKind::Notice);
+            event.detail = Some(detail.into());
+            send(&handler, event).await;
+            assert!(rx.try_recv().is_err(), "sent telemetry: {detail}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn screenshot_performance_report_is_not_sent() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let handler = crate::Handler::new("node", tx);
+        let mut event = make_event(&session("idle"), AttentionKind::Notice);
+        event.detail = Some("Rendimiento del agente: 21,5 tokens/s, 78.852 tokens totales y 37,6 segundos de ejecución.".into());
+        send(&handler, event).await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gentle_tps_notice_is_not_sent() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let handler = crate::Handler::new("node", tx);
+        for detail in [
+            "TPS 21.5 tok/s. out 809, in 78,043, cache r/w 1,000/200, total 80,052, 37.6s",
+            "TPS 0.1 tok/s. out 1, in 0, cache r/w 0/0, total 1, 10.0s",
+        ] {
+            let mut event = make_event(&session("idle"), AttentionKind::Notice);
+            event.detail = Some(detail.into());
+            send(&handler, event).await;
+            assert!(rx.try_recv().is_err(), "sent telemetry: {detail}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn substantive_notices_and_other_attention_are_preserved() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let handler = crate::Handler::new("node", tx);
+        for detail in [
+            "Decisión: usar la opción A.",
+            "Error: 21,5 tokens/s, 78.852 tokens totales y 37,6 segundos de ejecución",
+            "Trabajo terminado: 21,5 tokens/s, 78.852 tokens totales y 37,6 segundos de ejecución",
+            "Necesito tu aprobación: 21,5 tokens/s, 78.852 tokens totales y 37,6 segundos de ejecución",
+            "21,5 tokens/s, 78.852 tokens totales y 37,6 segundos de ejecución; revisa el resultado",
+            "El rendimiento fue de 21,5 tokens/s.",
+            "Rendimiento del agente: 21,5 tokens/s, 78.852 tokens totales y 37,6 segundos de ejecución. Revisa el error.",
+            "TPS 21.5 tok/s. out 809, in 78,043, cache r/w 1,000/200, total 80,052, 37.6s; requiere aprobación",
+            "Trabajo terminado: TPS 21.5 tok/s. out 809, in 78,043, cache r/w 1,000/200, total 80,052, 37.6s",
+        ] {
+            let mut event = make_event(&session("idle"), AttentionKind::Notice);
+            event.detail = Some(detail.into());
+            send(&handler, event).await;
+            let envelope = rx.try_recv().expect("substantive notice lost");
+            assert!(matches!(envelope.message, nova_proto::Message::AttentionEvent(e) if e.kind == AttentionKind::Notice && e.detail.as_deref() == Some(detail)));
+        }
+        for kind in [AttentionKind::Failed, AttentionKind::Finished, AttentionKind::NeedsYou] {
+            let event = make_event(&session("idle"), kind);
+            send(&handler, event).await;
+            assert!(matches!(rx.try_recv().unwrap().message, nova_proto::Message::AttentionEvent(e) if e.kind == kind));
+        }
     }
 
     #[cfg(unix)]
