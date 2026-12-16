@@ -714,6 +714,15 @@ impl Store {
         })
     }
 
+    pub fn open_attention(
+        &self,
+        node: &str,
+        session: &str,
+        kind: &str,
+    ) -> Result<Option<Attention>> {
+        Ok(self.conn.query_row("SELECT * FROM attention WHERE node=?1 AND session=?2 AND kind=?3 AND resolved_at IS NULL", params![node, session, kind], attention_row).optional()?)
+    }
+
     pub fn get_attention(&self, id: i64) -> Result<Attention> {
         self.conn
             .query_row("SELECT * FROM attention WHERE id=?1", [id], attention_row)
@@ -722,7 +731,12 @@ impl Store {
     }
 
     pub fn list_attention(&self, open_only: bool) -> Result<Vec<Attention>> {
-        collect(&self.conn, "SELECT * FROM attention WHERE (?1 = 0 OR resolved_at IS NULL) ORDER BY created_at DESC, id DESC", [open_only], attention_row)
+        let sql = if open_only {
+            "SELECT * FROM attention WHERE resolved_at IS NULL ORDER BY created_at DESC, id DESC"
+        } else {
+            "SELECT * FROM attention ORDER BY created_at DESC, id DESC"
+        };
+        collect(&self.conn, sql, [], attention_row)
     }
 
     pub fn resolve_attention(&self, id: i64, resolution: &str, at: i64) -> Result<Attention> {

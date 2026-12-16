@@ -7,14 +7,24 @@ pub mod sessions;
 pub enum Actor {
     Operator,
     Mcp,
+    Other(String),
     Control(String),
 }
 
 impl Actor {
+    pub fn from_operator(value: Option<&str>) -> Self {
+        match value {
+            None | Some("operator") => Self::Operator,
+            Some("mcp") => Self::Mcp,
+            Some(actor) => Self::Other(actor.to_owned()),
+        }
+    }
+
     pub fn as_audit(&self) -> String {
         match self {
             Self::Operator => "operator".into(),
             Self::Mcp => "mcp".into(),
+            Self::Other(actor) => actor.clone(),
             Self::Control(id) => format!("control:{id}"),
         }
     }

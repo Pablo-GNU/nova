@@ -215,7 +215,7 @@ async fn control_resolve_audits_actor() {
         let (operator_item, _) = store.upsert_attention(&operator_item).unwrap();
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
-        socket.write_all(format!("{}\n", serde_json::json!({"id":99,"op":"attention","action":"dismiss","attention_id":operator_item.id,"note":"hello"})).as_bytes()).await.unwrap();
+        socket.write_all(format!("{}\n", serde_json::json!({"id":99,"op":"attention","action":"dismiss","attention_id":operator_item.id,"note":"hello","actor":"script-x"})).as_bytes()).await.unwrap();
         let mut line = String::new();
         BufReader::new(socket).read_line(&mut line).await.unwrap();
         assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true);
@@ -224,8 +224,8 @@ async fn control_resolve_audits_actor() {
             let entry = audit.iter().rev().find(|e| e.actor == actor && e.action == "attention.resolve").unwrap();
             serde_json::from_str::<serde_json::Value>(&entry.params_json).unwrap()["note"].clone()
         };
-        assert_eq!(note("operator"), serde_json::json!({"sha256":"2cf24dba5fb0a30e","chars":5}));
-        assert_eq!(note("control:control"), note("operator"));
+        assert_eq!(note("script-x"), serde_json::json!({"sha256":"2cf24dba5fb0a30e","chars":5}));
+        assert_eq!(note("control:control"), note("script-x"));
         client
             .send(&Envelope::new(
                 "text",
@@ -601,6 +601,126 @@ async fn control_session_action_roundtrips() {
     }).await.unwrap();
 }
 
+#[tokio::test]
+async fn revoke_disconnects_control() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    client
+        .send(&Envelope::new(
+            "ready",
+            "control",
+            None,
+            Message::ControlAttentionList(ControlAttentionList { all: None }),
+        ))
+        .await
+        .unwrap();
+    let _ = client.next().await.unwrap();
+    let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock"))
+        .await
+        .unwrap();
+    socket
+        .write_all(b"{\"id\":1,\"op\":\"node.revoke\",\"node_id\":\"control\"}\n")
+        .await
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"],
+        true
+    );
+    let closed = tokio::time::timeout(Duration::from_secs(2), client.next())
+        .await
+        .expect("revoke closes connection");
+    assert!(matches!(closed, Err(_) | Ok(Event::Offline)));
+    assert_eq!(
+        store.get_node("control").unwrap().status,
+        NodeStatus::Revoked
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn disconnected_control_session_is_audited() {
+    let (_tmp, store, server, mut control, mut node) = session_fixture().await;
+    control
+        .send(&Envelope::new(
+            "open",
+            "control",
+            None,
+            Message::ControlSessionOpen(nova_proto::ControlSessionOpen {
+                node: "node".into(),
+                request: nova_proto::SessionOpen {
+                    cwd: "/tmp".into(),
+                    title: None,
+                    prompt: None,
+                },
+            }),
+        ))
+        .await
+        .unwrap();
+    let _ = node.next().await.unwrap();
+    drop(control);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store
+                .list_audit()
+                .unwrap()
+                .iter()
+                .any(|e| e.actor == "control:control" && e.action == "session.open")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("disconnected session must be audited");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn disconnected_control_chat_is_audited() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (_tmp, store, server, mut client) = chat_fixture().await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let (r, mut w) = tokio::io::split(fake);
+    let mut lines = BufReader::new(r).lines();
+    client
+        .send(&Envelope::new(
+            "chat",
+            "control",
+            None,
+            Message::ControlTextInput(nova_proto::ControlTextInput {
+                text: "hello".into(),
+                timeout_secs: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    let prompt: serde_json::Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store
+                .list_audit()
+                .unwrap()
+                .iter()
+                .any(|e| e.actor == "control:control" && e.action == "brain.ask")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("disconnected ask must be audited");
+    server.shutdown().await;
+}
+
 async fn second_control(
     tmp: &tempfile::TempDir,
     store: &Store,
@@ -696,6 +816,8 @@ async fn attention_changes_push_to_online_controls() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (tmp, store, server, mut a, mut node) = session_fixture().await;
         let mut b = second_control(&tmp, &store, &server).await;
+        node.send(&Envelope::new("clear-empty", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session: "missing".into(), kind: nova_proto::AttentionKind::Cleared, title: "".into(), cwd: "/tmp".into(), since: 42, detail: None, question_id: None }))).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(200), b.next()).await.is_err(), "clearing nothing must not push");
         node.send(&Envelope::new("event", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session: "s".into(), kind: nova_proto::AttentionKind::NeedsYou, title: "question".into(), cwd: "/tmp".into(), since: 42, detail: None, question_id: None }))).await.unwrap();
         let Event::Message(push) = tokio::time::timeout(Duration::from_secs(2), b.next()).await.expect("node event push").unwrap() else { panic!("expected push") };
         let Message::ControlAttentionChanged(changed) = push.message else { panic!("expected changed") };

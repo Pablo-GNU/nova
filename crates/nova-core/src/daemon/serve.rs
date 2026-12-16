@@ -750,13 +750,9 @@ async fn connection(
             event = session.next() => match event {
                 Ok(Event::Message(e)) => {
                     if let Ok(mut guard) = shared.lock() {
-                        let before = if matches!(e.message, Message::AttentionEvent(_)) { guard.0.list_attention(false).ok().and_then(|items| serde_json::to_value(items).ok()) } else { None };
                         let Some((result, allowed)) = session_inbound(&guard.0, &guard.1, &own, &id, &e) else { continue };
-                        if allowed && result.is_ok() && matches!(e.message, Message::AttentionEvent(_)) {
-                            let after = guard.0.list_attention(false).ok().and_then(|items| serde_json::to_value(items).ok());
-                            if !matches!(&e.message, Message::AttentionEvent(event) if event.kind == nova_proto::AttentionKind::Cleared) || before.is_none() || after != before {
-                                crate::services::attention::broadcast_change(&guard.0, &guard.8, None);
-                            }
+                        if allowed && matches!(result, Ok(true)) && matches!(e.message, Message::AttentionEvent(_)) {
+                            crate::services::attention::broadcast_change(&guard.0, &guard.8, None);
                         }
                         if let Err(error) = &result {
                             eprintln!("node {id}: inbound: {error}");
@@ -932,6 +928,7 @@ async fn control_connection(
         tick
     });
     let mut requests = JoinSet::new();
+    let (cancel_requests, _) = watch::channel(false);
     let slots = Arc::new(tokio::sync::Semaphore::new(4));
     let reason = loop {
         tokio::select! {
@@ -945,13 +942,13 @@ async fn control_connection(
             change = changes.recv() => match change {
                 Ok(change) => {
                     let envelope = Envelope::new("attention-changed", "core", None, Message::ControlAttentionChanged(change));
-                    if session.send(&envelope).await.is_err() { break "delivery failed"; }
+                    if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&envelope)).await, Ok(Ok(()))) { break "delivery failed"; }
                 },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break "broadcast closed",
             },
             reply = receiver.recv() => match reply {
-                Some(reply) => if session.send(&reply).await.is_err() { break "delivery failed"; },
+                Some(reply) => if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&reply)).await, Ok(Ok(()))) { break "delivery failed"; },
                 None => break "disconnected",
             },
             event = session.next() => match event {
@@ -959,18 +956,19 @@ async fn control_connection(
                     let Ok(permit) = slots.clone().try_acquire_owned() else {
                         let request_id = envelope.id;
                         let error = Envelope::new(format!("busy-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Busy, message: "too many in-flight requests".into(), r#ref: Some(request_id) }));
-                        if sender.send(error).await.is_err() { break "disconnected"; }
+                        if let Err(error) = sender.try_send(error) { eprintln!("control {id}: dropping busy reply: {error}"); }
                         continue;
                     };
                     let shared = shared.clone();
                     let sender = sender.clone();
                     let id = id.clone();
                     let client = brain.1.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| brain.0.borrow().clone());
+                    let cancel = cancel_requests.subscribe();
                     requests.spawn(async move {
                         let _permit = permit;
                         if let Message::ControlTextInput(input) = &envelope.message {
                             if authorize(&id, envelope.message.type_name()) {
-                                control_chat(&shared, &id, &envelope.id, input, client, &sender).await;
+                                control_chat(&shared, &id, &envelope.id, input, client, &sender, cancel).await;
                                 return;
                             }
                         }
@@ -984,6 +982,12 @@ async fn control_connection(
             Some(_) = requests.join_next(), if !requests.is_empty() => {},
         }
     };
+    let _ = cancel_requests.send(true);
+    receiver.close();
+    while tokio::time::timeout(heartbeat_send_timeout, requests.join_next())
+        .await
+        .is_ok_and(|result| result.is_some())
+    {}
     requests.abort_all();
     while requests.join_next().await.is_some() {}
     if let Ok(mut guard) = shared.lock() {
@@ -1007,6 +1011,7 @@ async fn control_chat(
     input: &nova_proto::ControlTextInput,
     client: Option<crate::brain::client::BrainClient>,
     sender: &mpsc::Sender<Envelope>,
+    mut cancel: watch::Receiver<bool>,
 ) {
     use crate::services::{
         brain::{self, BrainEvent},
@@ -1014,7 +1019,8 @@ async fn control_chat(
     };
     use nova_proto::{ControlTextReply, ControlTextReplyKind};
     let (events, mut rx) = mpsc::unbounded_channel();
-    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let mut cancel_tx = Some(cancel_tx);
     let actor = Actor::Control(id.into());
     let ask = brain::ask(
         shared,
@@ -1045,12 +1051,16 @@ async fn control_chat(
     let result = loop {
         tokio::select! {
             biased;
-            Some(event) = rx.recv() => {
+            _ = cancel.changed(), if cancel_tx.is_some() => { let _ = cancel_tx.take().unwrap().send(()); },
+            Some(event) = rx.recv(), if cancel_tx.is_some() => {
                 let (kind, text, tool) = match event {
                     BrainEvent::Tool { name } => (ControlTextReplyKind::Tool, None, Some(name)),
                     BrainEvent::Text { delta } => (ControlTextReplyKind::Delta, Some(delta), None),
                 };
-                if sender.send(send(kind, text, tool, None, None, None)).await.is_err() { return; }
+                tokio::select! {
+                    result = sender.send(send(kind, text, tool, None, None, None)) => if result.is_err() { if let Some(tx) = cancel_tx.take() { let _ = tx.send(()); } },
+                    _ = cancel.changed() => if let Some(tx) = cancel_tx.take() { let _ = tx.send(()); },
+                }
             },
             result = &mut ask => break result,
         }
@@ -1491,8 +1501,10 @@ fn process_inbound_authorized(
             nova_proto::AttentionKind::Cleared => "cleared",
         };
         return store.transaction(|store| {
+            let mut changed = false;
             if matches!(kind, "cleared" | "finished" | "failed") {
                 for item in store.auto_clear(node, &event.session, at)? {
+                    changed = true;
                     audit_attention(store, &item, node, "attention.resolve", None, at)?;
                 }
             }
@@ -1514,12 +1526,20 @@ fn process_inbound_authorized(
                     resolved_at: None,
                     resolution: None,
                 };
+                let existing = store.open_attention(node, &event.session, kind)?;
+                changed |= existing.as_ref().is_none_or(|old| {
+                    old.title != item.title
+                        || old.cwd != item.cwd
+                        || old.detail != item.detail
+                        || old.question_id != item.question_id
+                        || old.since != item.since
+                });
                 let (item, created) = store.upsert_attention(&item)?;
                 if created {
                     audit_attention(store, &item, node, "attention.create", None, at)?;
                 }
             }
-            Ok(false)
+            Ok(changed)
         });
     }
     if let Message::InventoryReport(report) = &envelope.message {

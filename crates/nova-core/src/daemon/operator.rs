@@ -237,10 +237,7 @@ mod server {
                 line.len() - usize::from(line.last() == Some(&b'\n')) > MAX_REQUEST_BYTES;
             if !too_large {
                 if let Ok(value) = serde_json::from_slice::<Value>(&line) {
-                    if value
-                        .get("actor")
-                        .is_some_and(|actor| !matches!(actor.as_str(), Some("operator" | "mcp")))
-                    {
+                    if value.get("actor").is_some_and(|actor| !actor.is_string()) {
                         let _ = write_json(&mut writer, &serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"invalid","message":"invalid actor"}})).await;
                         break;
                     }
@@ -342,10 +339,7 @@ mod server {
                             .ok_or_else(|| storage::Error::InvalidState("invalid note".into()))?,
                     ),
                 };
-                let actor = match request["actor"].as_str() {
-                    Some("mcp") => Actor::Mcp,
-                    _ => Actor::Operator,
-                };
+                let actor = Actor::from_operator(request["actor"].as_str());
                 let resolution = if action == "resolve" {
                     "resolved"
                 } else {
@@ -380,10 +374,7 @@ mod server {
         let timeout = request
             .get("timeout_secs")
             .map(|value| value.as_u64().unwrap_or(0));
-        let actor = match request["actor"].as_str() {
-            Some("mcp") => Actor::Mcp,
-            _ => Actor::Operator,
-        };
+        let actor = Actor::from_operator(request["actor"].as_str());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         let ask = brain::ask(shared, client, &actor, message, timeout, tx, cancel_rx);
@@ -435,10 +426,7 @@ mod server {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let node = request["node"].as_str().unwrap_or("");
         let action = request["action"].as_str().unwrap_or("");
-        let actor = match request["actor"].as_str() {
-            Some("mcp") => Actor::Mcp,
-            _ => Actor::Operator,
-        };
+        let actor = Actor::from_operator(request["actor"].as_str());
         let result = tokio::select! {
             _ = shutdown.changed() => return,
             result = sessions::request(shared, &actor, node, action, &request) => result,

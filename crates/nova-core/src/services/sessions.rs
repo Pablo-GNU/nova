@@ -55,6 +55,31 @@ pub async fn request(
     let task_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
     let kind = message.type_name().to_owned();
     let envelope = Envelope::new(task_id.clone(), node.to_owned(), None, message);
+    if matches!(actor, Actor::Control(_)) && matches!(action, "open" | "send" | "answer" | "close")
+    {
+        let mut params =
+            serde_json::json!({"node":node,"session":args.get("session"),"action":action});
+        for field in ["cwd", "title", "prompt", "message", "question", "value"] {
+            if let Some(text) = args[field].as_str() {
+                let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+                params[field] =
+                    serde_json::json!({"sha256":&digest[..16],"chars":text.chars().count()});
+            }
+        }
+        shared
+            .lock()
+            .map_err(|e| error("internal", e.to_string()))?
+            .0
+            .append_audit(&storage::NewAuditEntry {
+                ts: now(),
+                actor: actor.as_audit(),
+                action: format!("session.{action}"),
+                target_node: Some(node.into()),
+                params_json: params.to_string(),
+                outcome: "requested".into(),
+            })
+            .map_err(|e| error("internal", e.to_string()))?;
+    }
     let dispatched = dispatch(
         shared,
         DispatchRequest {
