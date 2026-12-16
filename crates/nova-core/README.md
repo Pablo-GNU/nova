@@ -70,9 +70,11 @@ certificates are refused permanently. `daemon::serve::start` exposes an in-proce
 
 Approved controls connect over mTLS and are tracked separately from node delivery sessions.
 They retain heartbeats and can list, resolve, or dismiss attention items; requests are handled
-independently and replies reference the request envelope. Attention updates are audited as
-`control:<id>`. Other control operations currently return `unsupported`; chat, sessions,
-request limits, and attention push are deferred to later T4 steps.
+independently and replies reference the request envelope. Text input streams tool and text
+deltas followed by a final answer or service error. The link rejects oversized text with a
+correlated `error: invalid` before dispatch. Attention updates and brain asks are audited as
+`control:<id>`. Other control operations currently return `unsupported`; sessions, request
+limits, and attention push are deferred to later T4 steps.
 
 ## Operator socket
 

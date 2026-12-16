@@ -205,9 +205,8 @@ async fn control_resolve_audits_actor() {
                 "text",
                 "control",
                 None,
-                Message::ControlTextInput(nova_proto::ControlTextInput {
-                    text: "hello".into(),
-                    timeout_secs: None,
+                Message::ControlSessionList(nova_proto::ControlSessionList {
+                    node: "node".into(),
                 }),
             ))
             .await
@@ -227,6 +226,175 @@ async fn control_resolve_audits_actor() {
     })
     .await
     .unwrap();
+}
+
+async fn chat_fixture() -> (
+    tempfile::TempDir,
+    Store,
+    serve::ServeHandle,
+    nova_link::Session,
+) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let ca = Ca::load(&dir.join("ca")).unwrap();
+    let key = PkiKey::generate().unwrap();
+    let cert = ca
+        .issue_client(
+            &key.csr_der().unwrap(),
+            "control",
+            nova_pki::Role::Control,
+            now,
+        )
+        .unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    store
+        .insert_node(&Node {
+            id: "control".into(),
+            display_name: "control".into(),
+            parent_id: None,
+            os: "linux".into(),
+            user: "u".into(),
+            host: "h".into(),
+            fingerprint: key.spki_fingerprint(),
+            role: Role::Control,
+            status: NodeStatus::Offline,
+            bound_at: now,
+            last_seen: None,
+            client_version: None,
+            inventory_json: None,
+        })
+        .unwrap();
+    store
+        .insert_certificate(&Certificate {
+            serial: cert.serial.clone(),
+            node_id: "control".into(),
+            role: Role::Control,
+            fingerprint: key.spki_fingerprint(),
+            bundle_sent_at: Some(now),
+            not_before: cert.not_before,
+            not_after: cert.not_after,
+            revoked_at: None,
+            revoke_reason: None,
+        })
+        .unwrap();
+    let server = serve::start(Config {
+        state_dir: dir,
+        listen: "127.0.0.1:0".parse().unwrap(),
+    })
+    .await
+    .unwrap();
+    let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+    let dial = Dialer::new(
+        server.local_addr.to_string(),
+        "127.0.0.1",
+        Arc::new(tls),
+        nova_link::Config::new("control"),
+    );
+    let hello = Hello {
+        node_id: "control".into(),
+        client_version: "1".into(),
+        protocol_version: 1,
+        os: "linux".into(),
+        child_nodes: vec![],
+        protocol_minor: nova_proto::PROTOCOL_MINOR,
+        app: Some("control".into()),
+        capabilities: Some(Capabilities {
+            audio_out: Some(Default::default()),
+            ..Default::default()
+        }),
+    };
+    let (client, _) = dial.connect(&hello, Some(1)).await.unwrap();
+    (tmp, store, server, client)
+}
+
+#[tokio::test]
+async fn control_chat_streams_and_does_not_block_attention() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, mut client) = chat_fixture().await;
+        let (brain, fake) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(brain);
+        server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let fake_task = tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(fake);
+            let mut lines = BufReader::new(r).lines();
+            let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(prompt["message"], "hello");
+            for event in [json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}), json!({"type":"tool_execution_start","toolName":"search"}), json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hel"}})] { w.write_all(format!("{event}\n").as_bytes()).await.unwrap(); }
+            started_tx.send(()).unwrap();
+            finish_rx.await.unwrap();
+            w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
+            let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            w.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"hello"}})).as_bytes()).await.unwrap();
+        });
+        client.send(&Envelope::new("chat", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "hello".into(), timeout_secs: None }))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started_rx).await.unwrap().unwrap();
+        for (kind, text, tool) in [(nova_proto::ControlTextReplyKind::Tool, None, Some("search")), (nova_proto::ControlTextReplyKind::Delta, Some("hel"), None)] {
+            let Event::Message(reply) = client.next().await.unwrap() else { panic!("expected reply") };
+            assert_eq!(reply.r#ref.as_deref(), Some("chat"));
+            let Message::ControlTextReply(reply) = reply.message else { panic!("expected text reply") };
+            assert_eq!(reply.r#ref, "chat");
+            assert_eq!(reply.kind, kind);
+            assert_eq!(reply.text.as_deref(), text);
+            assert_eq!(reply.tool.as_deref(), tool);
+        }
+        client.send(&Envelope::new("list-chat", "control", None, Message::ControlAttentionList(ControlAttentionList { all: None }))).await.unwrap();
+        let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(2), client.next()).await.unwrap().unwrap() else { panic!("expected list") };
+        assert_eq!(reply.r#ref.as_deref(), Some("list-chat"));
+        assert!(matches!(reply.message, Message::ControlAttentionListResult(_)));
+        finish_tx.send(()).unwrap();
+        let Event::Message(reply) = client.next().await.unwrap() else { panic!("expected final") };
+        assert_eq!(reply.r#ref.as_deref(), Some("chat"));
+        let Message::ControlTextReply(reply) = reply.message else { panic!("expected text reply") };
+        assert_eq!(reply.r#ref, "chat");
+        assert_eq!(reply.kind, nova_proto::ControlTextReplyKind::Final);
+        assert_eq!(reply.text.as_deref(), Some("hello"));
+        assert_eq!(reply.aborted, Some(false));
+        assert!(store.list_audit().unwrap().iter().any(|e| e.actor == "control:control" && e.action == "brain.ask" && e.outcome == "ok"));
+        fake_task.await.unwrap();
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn control_chat_reports_errors() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, _store, server, mut client) = chat_fixture().await;
+        let (brain, fake) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(brain);
+        server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+        let fake_task = tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(fake);
+            let mut lines = BufReader::new(r).lines();
+            let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            for event in [json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}), json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"model failed"}}), json!({"type":"agent_settled","aborted":false})] { w.write_all(format!("{event}\n").as_bytes()).await.unwrap(); }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+        client.send(&Envelope::new("error", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "hello".into(), timeout_secs: None }))).await.unwrap();
+        let Event::Message(reply) = client.next().await.unwrap() else { panic!("expected error") };
+        assert_eq!(reply.r#ref.as_deref(), Some("error"));
+        let Message::ControlTextReply(reply) = reply.message else { panic!("expected text error") };
+        assert_eq!(reply.r#ref, "error");
+        assert_eq!(reply.kind, nova_proto::ControlTextReplyKind::Error);
+        assert_eq!(reply.code.as_deref(), Some("model"));
+        assert_eq!(reply.message.as_deref(), Some("model failed"));
+        client.send(&Envelope::new("oversized", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "x".repeat(48 * 1024 + 1), timeout_secs: None }))).await.unwrap();
+        let Event::Message(reply) = client.next().await.unwrap() else { panic!("expected invalid") };
+        assert_eq!(reply.r#ref.as_deref(), Some("oversized"));
+        assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Invalid, .. })));
+        fake_task.await.unwrap();
+        server.shutdown().await;
+    }).await.unwrap();
 }
 
 #[tokio::test]

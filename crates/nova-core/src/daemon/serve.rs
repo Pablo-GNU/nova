@@ -382,6 +382,8 @@ pub async fn start_with_hello_policy(
         #[cfg(unix)]
         {
             let operator_shared = shared.clone();
+            let brain_watch = brain_watch.clone();
+            let brain_override = brain_override.clone();
             let mut operator_shutdown = shutdown.clone();
             tasks.spawn(async move {
                 let mut connections = JoinSet::new();
@@ -450,7 +452,7 @@ pub async fn start_with_hello_policy(
                     }));
                 },
                 result = listener.accept() => match result {
-                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout))); },
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout, (brain_watch.clone(), brain_override.clone())))); },
                     Err(e) => {
                         eprintln!("accept: {e}");
                         tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
@@ -538,6 +540,11 @@ impl Drop for DispatchGuard {
     }
 }
 
+type BrainSources = (
+    watch::Receiver<Option<crate::brain::client::BrainClient>>,
+    Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
+);
+
 async fn connection(
     tcp: TcpStream,
     acceptor: Arc<Acceptor>,
@@ -545,7 +552,7 @@ async fn connection(
     mut shutdown: watch::Receiver<bool>,
     mut gate: Option<watch::Receiver<bool>>,
     handoff: Option<Arc<tokio::sync::Notify>>,
-    (policy, heartbeat_send_timeout): (HelloPolicy, Duration),
+    (policy, heartbeat_send_timeout, brain): (HelloPolicy, Duration, BrainSources),
 ) {
     let setup = async {
         let mut session = acceptor.accept(tcp).await?;
@@ -556,7 +563,7 @@ async fn connection(
     let peer = session.peer().expect("TLS peer");
     let id = peer.id.clone();
     if peer.role == nova_proto::Role::Control {
-        control_connection(session, shared, shutdown, id, heartbeat_send_timeout).await;
+        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain).await;
         return;
     }
     let replaced = Arc::new(Notify::new());
@@ -886,6 +893,7 @@ async fn control_connection(
     mut shutdown: watch::Receiver<bool>,
     id: String,
     heartbeat_send_timeout: Duration,
+    brain: BrainSources,
 ) {
     let replaced = Arc::new(Notify::new());
     let revoked = Arc::new(Notify::new());
@@ -931,7 +939,14 @@ async fn control_connection(
                     let shared = shared.clone();
                     let sender = sender.clone();
                     let id = id.clone();
+                    let client = brain.1.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| brain.0.borrow().clone());
                     requests.spawn(async move {
+                        if let Message::ControlTextInput(input) = &envelope.message {
+                            if authorize(&id, envelope.message.type_name()) {
+                                control_chat(&shared, &id, &envelope.id, input, client, &sender).await;
+                                return;
+                            }
+                        }
                         let reply = control_request(&shared, &id, envelope);
                         let _ = sender.send(reply).await;
                     });
@@ -956,6 +971,95 @@ async fn control_connection(
             }
         }
     }
+}
+
+async fn control_chat(
+    shared: &Shared,
+    id: &str,
+    request_id: &str,
+    input: &nova_proto::ControlTextInput,
+    client: Option<crate::brain::client::BrainClient>,
+    sender: &mpsc::Sender<Envelope>,
+) {
+    use crate::services::{
+        brain::{self, BrainEvent},
+        Actor,
+    };
+    use nova_proto::{ControlTextReply, ControlTextReplyKind};
+    let (events, mut rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let actor = Actor::Control(id.into());
+    let ask = brain::ask(
+        shared,
+        client,
+        &actor,
+        &input.text,
+        input.timeout_secs,
+        events,
+        cancel_rx,
+    );
+    tokio::pin!(ask);
+    let send = |kind, text, tool, aborted, code, message| {
+        Envelope::new(
+            format!("reply-{request_id}"),
+            "core",
+            Some(request_id.to_string()),
+            Message::ControlTextReply(ControlTextReply {
+                r#ref: request_id.into(),
+                kind,
+                text,
+                tool,
+                aborted,
+                code,
+                message,
+            }),
+        )
+    };
+    let result = loop {
+        tokio::select! {
+            biased;
+            Some(event) = rx.recv() => {
+                let (kind, text, tool) = match event {
+                    BrainEvent::Tool { name } => (ControlTextReplyKind::Tool, None, Some(name)),
+                    BrainEvent::Text { delta } => (ControlTextReplyKind::Delta, Some(delta), None),
+                };
+                if sender.send(send(kind, text, tool, None, None, None)).await.is_err() { return; }
+            },
+            result = &mut ask => break result,
+        }
+    };
+    while let Ok(event) = rx.try_recv() {
+        let (kind, text, tool) = match event {
+            BrainEvent::Tool { name } => (ControlTextReplyKind::Tool, None, Some(name)),
+            BrainEvent::Text { delta } => (ControlTextReplyKind::Delta, Some(delta), None),
+        };
+        if sender
+            .send(send(kind, text, tool, None, None, None))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+    let reply = match result {
+        Ok(answer) => send(
+            ControlTextReplyKind::Final,
+            Some(answer.text),
+            None,
+            Some(answer.aborted),
+            None,
+            None,
+        ),
+        Err(error) => send(
+            ControlTextReplyKind::Error,
+            None,
+            None,
+            None,
+            Some(error.code),
+            Some(error.message),
+        ),
+    };
+    let _ = sender.send(reply).await;
 }
 
 fn control_request(shared: &Shared, id: &str, request: Envelope) -> Envelope {
