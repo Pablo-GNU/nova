@@ -725,14 +725,37 @@ impl crate::services::announcer::Delivery for AnnouncerDelivery {
         delivered
     }
 }
-struct AskGuard(mpsc::Sender<crate::services::announcer::ConvEvent>);
+struct AskGuard(Option<mpsc::Sender<crate::services::announcer::ConvEvent>>);
+
+impl AskGuard {
+    async fn finish(&mut self) {
+        if let Some(tx) = &self.0 {
+            let _ = tx
+                .send(crate::services::announcer::ConvEvent::AskFinished)
+                .await;
+            self.0 = None;
+        }
+    }
+}
 
 impl Drop for AskGuard {
     fn drop(&mut self) {
-        let _ = self
-            .0
-            .try_send(crate::services::announcer::ConvEvent::AskFinished);
+        use crate::services::announcer::ConvEvent;
+        if let Some(tx) = self.0.take() {
+            if let Err(mpsc::error::TrySendError::Full(event)) = tx.try_send(ConvEvent::AskFinished)
+            {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = tx.send(event).await;
+                    });
+                }
+            }
+        }
     }
+}
+
+fn send_presence(tx: &mpsc::Sender<crate::services::announcer::ConvEvent>, active: bool) {
+    let _ = tx.try_send(crate::services::announcer::ConvEvent::Presence(active));
 }
 
 async fn attention_feed(
@@ -1206,7 +1229,7 @@ async fn control_connection(
                     if let Message::ControlPresence(presence) = &envelope.message {
                         if envelope.refusal().is_none() {
                             let tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
-                            let _ = tx.send(crate::services::announcer::ConvEvent::Presence(presence.active)).await;
+                            send_presence(&tx, presence.active);
                         }
                         continue;
                     }
@@ -1258,8 +1281,9 @@ async fn control_connection(
                         if let Message::ControlTextInput(input) = &envelope.message {
                             if authorize(&id, envelope.message.type_name()) {
                                 let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;
-                                let _ask_guard = AskGuard(conv_tx);
+                                let mut ask_guard = AskGuard(Some(conv_tx));
                                 control_chat(&shared, &id, &envelope.id, input, client, &sender, (cancel, chat_rx)).await;
+                                ask_guard.finish().await;
                                 drop(permit);
                                 let _ = done_tx.send(());
                                 return Some((request_id, chat_cancel));
@@ -1988,13 +2012,55 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn ask_guard_finishes_after_full_channel_drains() {
+        use crate::services::announcer::ConvEvent;
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(ConvEvent::AskStarted).await.unwrap();
+        drop(AskGuard(Some(tx)));
+        assert!(matches!(rx.recv().await, Some(ConvEvent::AskStarted)));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), rx.recv()).await,
+            Ok(Some(ConvEvent::AskFinished))
+        ));
+    }
+
+    #[tokio::test]
+    async fn ask_guard_normal_finish_waits_and_disarms() {
+        use crate::services::announcer::ConvEvent;
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(ConvEvent::AskStarted).await.unwrap();
+        let task = tokio::spawn(async move {
+            let mut guard = AskGuard(Some(tx));
+            guard.finish().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        assert!(matches!(rx.recv().await, Some(ConvEvent::AskStarted)));
+        task.await.unwrap();
+        assert!(matches!(rx.recv().await, Some(ConvEvent::AskFinished)));
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn presence_does_not_block_on_full_channel() {
+        use crate::services::announcer::ConvEvent;
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(ConvEvent::AskStarted).await.unwrap();
+        send_presence(&tx, true);
+        assert!(matches!(rx.recv().await, Some(ConvEvent::AskStarted)));
+        assert!(rx.try_recv().is_err());
+        send_presence(&tx, false);
+        assert!(matches!(rx.recv().await, Some(ConvEvent::Presence(false))));
+    }
+
+    #[tokio::test]
     async fn ask_guard_finishes_on_abort_and_panic() {
         use crate::services::announcer::ConvEvent;
         let (tx, mut rx) = mpsc::channel(4);
         let (ready, wait) = tokio::sync::oneshot::channel();
         let tx2 = tx.clone();
         let task = tokio::spawn(async move {
-            let _guard = AskGuard(tx2);
+            let _guard = AskGuard(Some(tx2));
             let _ = ready.send(());
             std::future::pending::<()>().await;
         });
@@ -2003,7 +2069,7 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(matches!(rx.recv().await, Some(ConvEvent::AskFinished)));
         let task = tokio::spawn(async move {
-            let _guard = AskGuard(tx);
+            let _guard = AskGuard(Some(tx));
             panic!("test panic");
         });
         assert!(task.await.unwrap_err().is_panic());
