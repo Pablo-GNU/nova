@@ -60,8 +60,10 @@ async fn recovery_cap_fallback_and_open_failure() {
         match call!(read(Some(600), Some(1))) { Message::SessionReadResult(r) => { assert_eq!(r.seq,600); assert!(r.records.is_empty()); }, m => panic!("{m:?}") }
         match call!(read(None, Some(500))) { Message::SessionReadResult(r) => { assert_eq!(r.seq,505); assert_eq!(r.records.len(),500); assert_eq!(r.records[0].seq,6); assert_eq!(r.state,"working"); }, m => panic!("{m:?}") }
         match call!(read(Some(503), Some(1))) { Message::SessionReadResult(r) => { assert_eq!(r.seq,504); assert_eq!(r.records[0].seq,504); }, m => panic!("{m:?}") }
-        match call!(Message::SessionOpen(SessionOpen { cwd:"/tmp".into(), title:Some("bad".into()), prompt:None })) { Message::Error(e) => { assert!(e.message.contains("set_session_name")); assert!(e.message.contains("failed")); assert!(e.message.contains("bad title")); }, m => panic!("{m:?}") }
-        match call!(Message::SessionOpen(SessionOpen { cwd:"/tmp".into(), title:None, prompt:Some("bad".into()) })) { Message::Error(e) => { assert!(e.message.contains("prompt")); assert!(e.message.contains("failed")); }, m => panic!("{m:?}") }
+        assert!(matches!(call!(Message::SessionOpen(SessionOpen { cwd:"/tmp".into(), title:Some("bad".into()), prompt:None })), Message::SessionOpenResult(_)));
+        match call!(Message::SessionRead(SessionRead { session:"failed".into(), since_seq:Some(505), max:None })) { Message::SessionReadResult(r) => assert!(r.records.iter().any(|v| v.record["type"] == "nova_error" && v.record["step"] == "set_session_name" && v.record["message"] == "session failed: set_session_name: bad title")), m => panic!("{m:?}") }
+        assert!(matches!(call!(Message::SessionOpen(SessionOpen { cwd:"/tmp".into(), title:None, prompt:Some("bad".into()) })), Message::SessionOpenResult(_)));
+        match call!(Message::SessionRead(SessionRead { session:"failed".into(), since_seq:Some(505), max:None })) { Message::SessionReadResult(r) => assert!(r.records.iter().any(|v| v.record["type"] == "nova_error" && v.record["step"] == "prompt")), m => panic!("{m:?}") }
         drop_tx.send(()).await.unwrap(); dropped_rx.recv().await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         match call!(read(Some(505), Some(10))) { Message::SessionReadResult(r) => { assert_eq!(r.seq,506); assert_eq!(r.records.len(),1); assert_eq!(r.records[0].record["type"],"nova_reattached"); assert_eq!(r.state,"idle"); }, m => panic!("{m:?}") }

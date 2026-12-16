@@ -69,6 +69,7 @@ mod platform {
     };
     const LIMIT: u64 = 8 * 1024 * 1024;
     const WAIT: Duration = Duration::from_secs(30);
+    const ATTACH_WAIT: Duration = Duration::from_secs(180);
     fn err(message: impl std::fmt::Display) -> io::Error {
         io::Error::other(message.to_string())
     }
@@ -351,45 +352,52 @@ mod platform {
                 "sessions" => Key::Sessions,
                 _ => unreachable!(),
             };
-            timeout(WAIT, async {
-                let mut writer = self.writer.lock().await;
-                let (tx, rx) = oneshot::channel();
-                let token = self.ids.fetch_add(1, Ordering::Relaxed);
-                {
-                    let mut state = self.pending.lock().unwrap();
-                    if state.closed {
+            timeout(
+                if kind == "snapshot" {
+                    ATTACH_WAIT
+                } else {
+                    WAIT
+                },
+                async {
+                    let mut writer = self.writer.lock().await;
+                    let (tx, rx) = oneshot::channel();
+                    let token = self.ids.fetch_add(1, Ordering::Relaxed);
+                    {
+                        let mut state = self.pending.lock().unwrap();
+                        if state.closed {
+                            return Err(closed());
+                        }
+                        state
+                            .waiters
+                            .entry(key.clone())
+                            .or_default()
+                            .push_back((token, tx));
+                    }
+                    let _registration = Registration {
+                        pending: self.pending.clone(),
+                        key,
+                        token,
+                    };
+                    let mut bytes = serde_json::to_vec(&message).map_err(err)?;
+                    bytes.push(b'\n');
+                    if writer.write_all(&bytes).await.is_err() {
+                        let mut state = self.pending.lock().unwrap();
+                        state.closed = true;
+                        state.waiters.clear();
                         return Err(closed());
                     }
-                    state
-                        .waiters
-                        .entry(key.clone())
-                        .or_default()
-                        .push_back((token, tx));
-                }
-                let _registration = Registration {
-                    pending: self.pending.clone(),
-                    key,
-                    token,
-                };
-                let mut bytes = serde_json::to_vec(&message).map_err(err)?;
-                bytes.push(b'\n');
-                if writer.write_all(&bytes).await.is_err() {
-                    let mut state = self.pending.lock().unwrap();
-                    state.closed = true;
-                    state.waiters.clear();
-                    return Err(closed());
-                }
-                drop(writer);
-                match timeout(wait, rx).await {
-                    Ok(Ok(v)) if v["type"] == "error" => {
-                        Err(err(v["message"].as_str().unwrap_or("server error")))
+                    drop(writer);
+                    match timeout(wait, rx).await {
+                        Ok(Ok(v)) if v["type"] == "error" => {
+                            Err(err(v["message"].as_str().unwrap_or("server error")))
+                        }
+                        Ok(Ok(v)) => Ok(Some(v)),
+                        Ok(Err(_)) => Err(closed()),
+                        Err(_) if quiet_ok => Ok(None),
+                        Err(_) => Err(err("server reply timed out")),
                     }
-                    Ok(Ok(v)) => Ok(Some(v)),
-                    Ok(Err(_)) => Err(closed()),
-                    Err(_) if quiet_ok => Ok(None),
-                    Err(_) => Err(err("server reply timed out")),
-                }
-            })
+                },
+            )
             .await
             .map_err(|_| err("server request timed out"))?
         }
@@ -425,7 +433,7 @@ mod platform {
                     "snapshot",
                     None,
                     Some(session),
-                    WAIT,
+                    ATTACH_WAIT,
                     false,
                 )
                 .await?

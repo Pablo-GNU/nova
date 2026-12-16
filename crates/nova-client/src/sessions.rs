@@ -167,9 +167,23 @@ mod unix {
                 .or_default();
             let snapshot = match self.client.as_ref().unwrap().attach(session).await {
                 Ok(v) => v,
+                Err(e) if e.to_string() == "this client is already attached to that session" => {
+                    let mut buffers = self.buffers.lock().unwrap();
+                    let buffer = buffers.get_mut(session).unwrap();
+                    buffer.initialized = true;
+                    buffer.attached = true;
+                    buffer.record(json!({"type":"nova_reattached"}));
+                    for event in std::mem::take(&mut buffer.pending) {
+                        buffer.event(event);
+                    }
+                    return Ok(());
+                }
                 Err(e) => {
                     let mut buffers = self.buffers.lock().unwrap();
-                    if buffers.get(session).is_some_and(|b| !b.initialized) {
+                    if buffers
+                        .get(session)
+                        .is_some_and(|b| !b.initialized && b.records.is_empty())
+                    {
                         buffers.remove(session);
                     }
                     return Err(error(e));
@@ -245,18 +259,43 @@ mod unix {
                         .open(&r.cwd)
                         .await
                         .map_err(error)?;
-                    self.attach(&session).await?;
-                    if let Some(title) = r.title {
-                        self.open_step(
-                            &session,
-                            "set_session_name",
-                            json!({"type":"set_session_name","name":title}),
-                        )
-                        .await?;
-                    }
-                    if let Some(prompt) = r.prompt {
-                        self.open_step(&session, "prompt", json!({"type":"prompt","message":prompt,"streamingBehavior":"followUp"})).await?;
-                    }
+                    let background_session = session.clone();
+                    let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+                    tokio::spawn(async move {
+                        let lock = BRIDGE.get().unwrap().lock();
+                        tokio::pin!(lock);
+                        let mut queued_tx = Some(queued_tx);
+                        let mut bridge = std::future::poll_fn(|cx| {
+                            let result = std::future::Future::poll(lock.as_mut(), cx);
+                            if let Some(tx) = queued_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            result
+                        })
+                        .await;
+                        let session = &background_session;
+                        let result = async {
+                            bridge.attach(session).await.map_err(|(_, e)| ("attach", format!("session {session}: attach: {e}")))?;
+                            if let Some(title) = r.title {
+                                bridge.open_step(session, "set_session_name", json!({"type":"set_session_name","name":title})).await.map_err(|(_, e)| ("set_session_name", e))?;
+                            }
+                            if let Some(prompt) = r.prompt {
+                                bridge.open_step(session, "prompt", json!({"type":"prompt","message":prompt,"streamingBehavior":"followUp"})).await.map_err(|(_, e)| ("prompt", e))?;
+                            }
+                            Ok::<(), (&str, String)>(())
+                        }.await;
+                        if let Err((step, message)) = result {
+                            eprintln!("{message}");
+                            bridge
+                                .buffers
+                                .lock()
+                                .unwrap()
+                                .entry(session.clone())
+                                .or_default()
+                                .record(json!({"type":"nova_error","step":step,"message":message}));
+                        }
+                    });
+                    let _ = queued_rx.await;
                     Ok(Message::SessionOpenResult(SessionOpenResult { session }))
                 }
                 Message::SessionSend(r) => {
@@ -272,7 +311,19 @@ mod unix {
                         return Err((ErrorCode::Invalid, "max must be between 1 and 500".into()));
                     }
                     validate(&r.session)?;
-                    self.attach(&r.session).await?;
+                    if let Err(e) = self.attach(&r.session).await {
+                        let has_error =
+                            self.buffers
+                                .lock()
+                                .unwrap()
+                                .get(&r.session)
+                                .is_some_and(|b| {
+                                    b.records.iter().any(|r| r.record["type"] == "nova_error")
+                                });
+                        if !has_error {
+                            return Err(e);
+                        }
+                    }
                     let state = self
                         .client
                         .as_ref()

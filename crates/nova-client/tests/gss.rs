@@ -105,6 +105,20 @@ async fn rejects_bad_hello() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn attach_waits_beyond_thirty_seconds() {
+    let (_dir, client, mut lines, mut w) = fake().await;
+    tokio::time::pause();
+    let server = async {
+        let req: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(req["type"], "attach");
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        w.write_all(b"{\"type\":\"snapshot\",\"session\":\"s\",\"messages\":[],\"state\":\"idle\",\"questions\":[]}\n").await.unwrap();
+    };
+    let (result, ()) = tokio::join!(client.attach("s"), server);
+    assert!(result.is_ok(), "{result:?}");
+}
+
 async fn fake() -> (
     tempfile::TempDir,
     GssClient,

@@ -33,7 +33,7 @@ and tools; nova's managed guidance is appended to its system prompt. The managed
 nova MCP server enables session operations with `--allow-sessions` (exec and
 filesystem writes remain disabled). The guidance directs the brain to follow
 sessions with `session_list` and paginated `session_read`, delegate projects with
-`session_open` using an absolute working directory and full initial context,
+`session_open` using an absolute working directory and full initial context; it returns before agent startup and prompt delivery, so read for `nova_error` records and check `session_list` rather than retrying after errors or timeouts;
 answer only when the user's intent is clear, and never close a session unless
 asked. If no nova tool can create a project directory, the session starts in the
 user's home dev folder and its agent is asked to create it.

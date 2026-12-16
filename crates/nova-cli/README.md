@@ -8,6 +8,8 @@ Run `nova mcp` on the core host as its user, optionally with `--state-dir DIR` t
 
 Mutating tools are disabled by default. `nova mcp --allow-exec` enables `exec` (non-empty `argv`, optional `cwd` and `timeout_secs`, default 60 seconds, maximum 3600); stdout and stderr are each bounded to 256 KiB and `truncated` indicates discarded output. `nova mcp --allow-write` enables `fs_write` (`node`, `path`, `content`, optional `encoding` of `utf-8` or `base64`, and `overwrite`, default false). Writes use chunked transfers. Both tools modify nodes and their dispatches are audited as actor `mcp`.
 
+`session_open` returns the session ID before agent startup and the optional initial prompt finish; follow with `session_read` for `nova_error` records. After an error or timeout, check `session_list` and reuse the session instead of retrying open.
+
 `session_list` and `session_read` are always available. A Gentle Shell session is an AI coding agent running on a node through gentle-shell-server. Read results include state, seq, records and open questions; pass the returned `seq` as `since_seq` to page, and use `session_answer` for open questions. `nova mcp --allow-sessions` additionally enables audited node actions `session_open` (absolute `cwd`, optional `title` and `prompt`), `session_send`, `session_answer` (exactly one of `confirmed`, `value` or `cancelled`), and `session_close`.
 
 To enable these actions for the brain after approval, add `--allow-sessions` to the `nova` server's `args` in the brain's `mcp.json` (for example, `["mcp", "--allow-sessions"]`). Brain setup or configure may overwrite managed configuration, so reapply the option after those commands.

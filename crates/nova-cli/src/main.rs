@@ -916,7 +916,7 @@ impl Operator {
                 e
             }
         })?;
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(75)))?;
         stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
         writeln!(stream, "{request}")?;
         Ok(Self {
