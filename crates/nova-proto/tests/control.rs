@@ -75,7 +75,32 @@ fn cancel_roundtrip_and_validation() {
         envelope("control.text.cancel", json!({"ref":""})).refusal(),
         Some(ErrorCode::Invalid)
     );
-    assert_eq!(PROTOCOL_MINOR, 6);
+    assert_eq!(PROTOCOL_MINOR, 7);
+}
+
+#[test]
+fn proactive_messages_round_trip() {
+    for (kind, payload) in [
+        ("control.presence", json!({"active":true})),
+        ("control.presence", json!({"active":false})),
+        (
+            "control.chat.push",
+            json!({"chat_id":"c","kind":"delta","text":"hola","origin":"nova"}),
+        ),
+        (
+            "control.chat.push",
+            json!({"chat_id":"c","kind":"final","aborted":false,"origin":"nova"}),
+        ),
+        (
+            "control.chat.push",
+            json!({"chat_id":"c","kind":"error","code":"internal","message":"error","origin":"nova"}),
+        ),
+    ] {
+        let e = envelope(kind, payload);
+        assert!(!matches!(e.message, Message::Unknown(_)), "{kind}");
+        assert_eq!(e.refusal(), None);
+        assert_eq!(decode_frame(&encode_frame(&e).unwrap()).unwrap(), e);
+    }
 }
 
 #[test]

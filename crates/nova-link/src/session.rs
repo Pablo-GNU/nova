@@ -108,6 +108,7 @@ enum Class {
     /// Requests core sends to a node.
     NodeRequest,
     ControlOnly,
+    ControlPush,
     Other,
 }
 
@@ -115,6 +116,7 @@ enum Class {
 /// [`Message::Unknown`] carrying `fs.list` is an `fs.list` as far as the ACL is concerned.
 fn classify(t: &str) -> Class {
     match t {
+        "control.chat.push" => Class::ControlPush,
         "hello" | "hello_ack" | "heartbeat" | "error" => Class::Common,
         "inventory.report"
         | "exec.stream"
@@ -150,7 +152,7 @@ fn inbound_allowed(role: Role, c: &Class) -> bool {
     match c {
         Class::Common | Class::Other => true,
         Class::NodeReport => role == Role::Node,
-        Class::NodeRequest => false,
+        Class::NodeRequest | Class::ControlPush => false,
         Class::ControlOnly => role == Role::Control,
     }
 }
@@ -161,7 +163,7 @@ fn dialer_inbound_allowed(local: Role, c: &Class) -> bool {
     match c {
         Class::Common | Class::Other => true,
         Class::NodeRequest => local == Role::Node,
-        Class::ControlOnly => local == Role::Control,
+        Class::ControlOnly | Class::ControlPush => local == Role::Control,
         Class::NodeReport => false,
     }
 }
@@ -170,7 +172,7 @@ fn outbound_allowed(role: Role, c: &Class) -> bool {
     match c {
         Class::Common | Class::Other => true,
         Class::NodeReport | Class::NodeRequest => role == Role::Node,
-        Class::ControlOnly => role == Role::Control,
+        Class::ControlOnly | Class::ControlPush => role == Role::Control,
     }
 }
 
@@ -804,7 +806,7 @@ mod tests {
     fn control_v1_types_are_restricted_to_control_roles() {
         for kind in Message::KNOWN_TYPES
             .iter()
-            .filter(|kind| kind.starts_with("control."))
+            .filter(|kind| kind.starts_with("control.") && **kind != "control.chat.push")
         {
             let class = classify(kind);
             assert!(class == Class::ControlOnly, "{kind}");
@@ -815,6 +817,22 @@ mod tests {
             assert!(!outbound_allowed(Role::Node, &class), "{kind}");
             assert!(outbound_allowed(Role::Control, &class), "{kind}");
         }
+    }
+
+    #[test]
+    fn proactive_push_is_core_to_control_only() {
+        let class = classify("control.chat.push");
+        assert!(!inbound_allowed(Role::Control, &class));
+        assert!(!inbound_allowed(Role::Node, &class));
+        assert!(dialer_inbound_allowed(Role::Control, &class));
+        assert!(!dialer_inbound_allowed(Role::Node, &class));
+        assert!(outbound_allowed(Role::Control, &class));
+        assert!(!outbound_allowed(Role::Node, &class));
+        assert!(inbound_allowed(
+            Role::Control,
+            &classify("control.presence")
+        ));
+        assert!(!inbound_allowed(Role::Node, &classify("control.presence")));
     }
 
     #[test]

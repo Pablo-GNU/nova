@@ -116,6 +116,8 @@ messages! {
     SessionClose(SessionClose) = "session.close" ["session"],
     SessionCloseResult(SessionCloseResult) = "session.close.result" ["ok"],
     AttentionEvent(AttentionEvent) = "attention.event" ["session", "kind", "title", "cwd", "since", "detail", "question_id"],
+    ControlPresence(ControlPresence) = "control.presence" ["active"],
+    ControlChatPush(ControlChatPush) = "control.chat.push" ["chat_id", "kind", "text", "aborted", "code", "message", "origin"],
     ControlTextInput(ControlTextInput) = "control.text.input" ["text", "timeout_secs"],
     ControlTextCancel(ControlTextCancel) = "control.text.cancel" ["ref"],
     ControlTextReply(ControlTextReply) = "control.text.reply" ["ref", "kind", "text", "tool", "aborted", "code", "message"],
@@ -552,6 +554,42 @@ pub struct ControlTextInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
 }
+/// Optional control activity signal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlPresence {
+    pub active: bool,
+}
+
+/// Unsolicited core-to-control chat stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlChatPushKind {
+    Delta,
+    Final,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlChatOrigin {
+    Nova,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlChatPush {
+    pub chat_id: String,
+    pub kind: ControlChatPushKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aborted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub origin: ControlChatOrigin,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlTextReplyKind {
