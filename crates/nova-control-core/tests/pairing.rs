@@ -1,0 +1,94 @@
+use nova_control_core::{fingerprint, pair, reset, status, Paired, Status};
+use nova_pair::{connect, hex, App, Bundle};
+use nova_pki::Ca;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[test]
+fn unpaired_pending_reset_transitions() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(status(dir.path()).unwrap(), Status::Unpaired);
+    let first = fingerprint(dir.path()).unwrap();
+    assert_eq!(fingerprint(dir.path()).unwrap(), first);
+    assert_eq!(
+        status(dir.path()).unwrap(),
+        Status::Pending {
+            fingerprint: first.clone()
+        }
+    );
+    reset(dir.path()).unwrap();
+    assert_eq!(
+        status(dir.path()).unwrap(),
+        Status::Pending { fingerprint: first }
+    );
+}
+
+#[tokio::test]
+async fn control_pairing_round_trip() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            pair(
+                &path,
+                "127.0.0.1:0".parse().unwrap(),
+                "control",
+                move |announcement| {
+                    let _ = tx.send(announcement);
+                },
+            )
+            .await
+            .unwrap()
+        });
+        let announcement = rx.await.unwrap();
+        assert_eq!(announcement.app, App::Control);
+        assert_eq!(
+            status(dir.path()).unwrap(),
+            Status::Pending {
+                fingerprint: announcement.fingerprint.clone()
+            }
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let ca = Ca::generate(now).unwrap();
+        let mut contact = connect(&announcement.endpoint, None).await.unwrap();
+        let csr = contact.fetch_csr().await.unwrap();
+        let cert = ca
+            .issue_client(&csr, "control", App::Control.role(), now)
+            .unwrap();
+        let bundle = Bundle {
+            node_id: "control".into(),
+            role: "control".into(),
+            nonce: contact.hello.nonce.clone(),
+            core_addrs: vec!["core.lan:7443".into()],
+            ca_cert: hex(ca.cert_der()),
+            client_cert: hex(&cert.der),
+        };
+        contact
+            .send_bundle(&bundle.sign(&ca).unwrap())
+            .await
+            .unwrap();
+        let expected = Paired {
+            id: "control".into(),
+            core_addr: "core.lan:7443".into(),
+        };
+        assert_eq!(task.await.unwrap(), expected);
+        assert_eq!(
+            status(dir.path()).unwrap(),
+            Status::Paired {
+                id: expected.id,
+                core_addr: expected.core_addr
+            }
+        );
+        reset(dir.path()).unwrap();
+        let Status::Pending { fingerprint: after } = status(dir.path()).unwrap() else {
+            panic!("reset must leave an unbound identity");
+        };
+        assert_ne!(after, announcement.fingerprint);
+        assert_eq!(fingerprint(dir.path()).unwrap(), after);
+    })
+    .await
+    .unwrap();
+}

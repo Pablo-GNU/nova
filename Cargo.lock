@@ -665,6 +665,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-control-core"
+version = "0.1.0"
+dependencies = [
+ "nova-pair",
+ "nova-pki",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "nova-core"
 version = "0.1.0"
 dependencies = [

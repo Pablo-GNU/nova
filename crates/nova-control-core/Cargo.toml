@@ -1,0 +1,14 @@
+[package]
+name = "nova-control-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nova-pair = { path = "../nova-pair" }
+tokio = { version = "1", features = ["net", "time", "rt", "macros", "sync"] }
+
+[dev-dependencies]
+nova-pki = { path = "../nova-pki" }
+tempfile = "3"
