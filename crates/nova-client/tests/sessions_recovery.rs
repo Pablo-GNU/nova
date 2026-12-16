@@ -1,6 +1,6 @@
 #![cfg(unix)]
 use nova_client::Handler;
-use nova_proto::{Envelope, Message, SessionOpen, SessionRead};
+use nova_proto::{Envelope, ErrorCode, Message, SessionOpen, SessionRead};
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -32,7 +32,7 @@ async fn recovery_cap_fallback_and_open_failure() {
                                 "list" if generation == 1 => json!({"type":"error","message":"list failed"}),
                                 "list" => json!({"type":"sessions","sessions":[{"id":"s","title":"t","cwd":"/tmp","state":"working","since":1}]}),
                                 "open" => json!({"type":"opened","id":m["id"],"session":"failed"}),
-                                "attach" => json!({"type":"snapshot","session":m["session"],"messages":(0..if m["session"] == "pages" { 250 } else { 505 }).map(|i|json!({"i":i})).collect::<Vec<_>>(),"state":"idle","questions":[]}),
+                                "attach" => json!({"type":"snapshot","session":m["session"],"messages":(0..if m["session"] == "empty" { 0 } else if m["session"] == "pages" { 250 } else { 505 }).map(|i|json!({"i":i})).collect::<Vec<_>>(),"state":"idle","questions":[]}),
                                 "request" => json!({"type":"response","id":m["id"],"record":{"success":false,"error":"bad title"}}),
                                 _ => panic!("unexpected {m}"),
                             };
@@ -46,6 +46,10 @@ async fn recovery_cap_fallback_and_open_failure() {
         let handler = Handler::new("node", tx);
         macro_rules! call { ($m:expr) => {{ handler.handle(Envelope::new("id", "node", None, $m)).await; rx.recv().await.unwrap().message }}; }
         let read = |since_seq, max| Message::SessionRead(SessionRead { session:"s".into(), since_seq, max });
+        for max in [0, 501] {
+            match call!(read(None, Some(max))) { Message::Error(e) => { assert_eq!(e.code, ErrorCode::Invalid); assert_eq!(e.message, "max must be between 1 and 500"); }, m => panic!("{m:?}") }
+        }
+        match call!(Message::SessionRead(SessionRead { session:"empty".into(), since_seq:None, max:None })) { Message::SessionReadResult(r) => { assert_eq!(r.seq, 0); assert!(r.records.is_empty()); }, m => panic!("{m:?}") }
         let mut since = None;
         let mut all = Vec::new();
         for (max, expected_seq, expected_len) in [(None, 100, 100), (Some(100), 200, 100), (Some(100), 250, 50), (Some(100), 250, 0)] {

@@ -268,6 +268,9 @@ mod unix {
                     }))
                 }
                 Message::SessionRead(r) => {
+                    if r.max.is_some_and(|max| !(1..=500).contains(&max)) {
+                        return Err((ErrorCode::Invalid, "max must be between 1 and 500".into()));
+                    }
                     validate(&r.session)?;
                     self.attach(&r.session).await?;
                     let state = self
@@ -291,9 +294,7 @@ mod unix {
                         .take(r.max.unwrap_or(100) as usize)
                         .cloned()
                         .collect();
-                    let seq = records
-                        .last()
-                        .map_or(r.since_seq.unwrap_or(b.seq), |v| v.seq);
+                    let seq = records.last().map_or(r.since_seq.unwrap_or(0), |v| v.seq);
                     Ok(Message::SessionReadResult(SessionReadResult {
                         state: b.state.clone(),
                         seq,

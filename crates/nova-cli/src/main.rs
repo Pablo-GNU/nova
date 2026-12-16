@@ -123,7 +123,7 @@ enum SessionCommand {
         session: String,
         #[arg(long)]
         since: Option<u64>,
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=500))]
         max: Option<u32>,
         #[arg(long)]
         json: bool,

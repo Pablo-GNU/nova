@@ -140,6 +140,19 @@ fn stdin_json_and_error() {
 }
 
 #[test]
+fn session_read_rejects_invalid_max() {
+    for max in ["0", "501"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_nova"))
+            .args(["session", "read", "n", "s", "--max", max])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert!(!out.stderr.is_empty());
+    }
+}
+
+#[test]
 fn answer_requires_one_choice() {
     for args in [
         vec!["session", "answer", "n", "s", "q"],

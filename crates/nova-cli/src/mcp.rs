@@ -56,7 +56,7 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool) -> Value {
     ]);
     let list = list.as_array_mut().unwrap();
     list.push(json!({"name":"session_list","description":"List Gentle Shell sessions: AI coding agents running on the node through gentle-shell-server.","inputSchema":{"type":"object","properties":{"node":node},"required":["node"],"additionalProperties":false}}));
-    list.push(json!({"name":"session_read","description":"Read a Gentle Shell AI coding agent session on the node through gentle-shell-server. To page, pass the returned seq as since_seq; open questions need session_answer.","inputSchema":{"type":"object","properties":{"node":node,"session":{"type":"string"},"since_seq":{"type":"integer","minimum":0},"max":{"type":"integer","minimum":0}},"required":["node","session"],"additionalProperties":false}}));
+    list.push(json!({"name":"session_read","description":"Read a Gentle Shell AI coding agent session on the node through gentle-shell-server. To page, pass the returned seq as since_seq; open questions need session_answer.","inputSchema":{"type":"object","properties":{"node":node,"session":{"type":"string"},"since_seq":{"type":"integer","minimum":0},"max":{"type":"integer","minimum":1,"maximum":500}},"required":["node","session"],"additionalProperties":false}}));
     if allow_sessions {
         let session = json!({"type":"string"});
         list.push(json!({"name":"session_open","description":"Open a Gentle Shell AI coding agent session on the node; dispatch is audited.","inputSchema":{"type":"object","properties":{"node":node,"cwd":{"type":"string","description":"Absolute working directory on the node."},"title":{"type":"string"},"prompt":{"type":"string"}},"required":["node","cwd"],"additionalProperties":false}}));
@@ -315,7 +315,8 @@ fn session_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
     for key in optional {
         if let Some(value) = args.get(*key) {
             let valid = match *key {
-                "since_seq" | "max" => value.as_u64().is_some(),
+                "since_seq" => value.as_u64().is_some(),
+                "max" => value.as_u64().is_some_and(|max| (1..=500).contains(&max)),
                 "confirmed" | "cancelled" => value.is_boolean(),
                 _ => value.is_string(),
             };

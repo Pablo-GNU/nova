@@ -189,6 +189,23 @@ fn session_tools_forward_gate_and_validate() {
 }
 
 #[test]
+fn session_read_rejects_invalid_max() {
+    for max in [0, 501] {
+        let (result, request) = run(
+            "session_read",
+            json!({"node":"n","session":"s","max":max}),
+            None,
+        );
+        assert_eq!(result["isError"], true);
+        assert!(result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("max"));
+        assert!(request.is_none());
+    }
+}
+
+#[test]
 fn session_tools_listing() {
     for (flags, enabled) in [(vec![], false), (vec!["--allow-sessions"], true)] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_nova"))
