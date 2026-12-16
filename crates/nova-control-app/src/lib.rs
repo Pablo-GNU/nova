@@ -88,6 +88,101 @@ impl Transcript {
     }
 }
 
+/// A message displayed by the conversation view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationMessage {
+    pub text: String,
+    pub user: bool,
+    pub push: bool,
+    pub tail: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ConversationState {
+    #[default]
+    Idle,
+    Thinking,
+    Speaking,
+}
+
+pub enum ConversationEvent {
+    UserSent(String),
+    Delta(String),
+    Final(String),
+    Error(String),
+    Push(String),
+    Cancel,
+}
+
+#[derive(Debug, Default)]
+pub struct Conversation {
+    pub history: Vec<ConversationMessage>,
+    pub current: Option<ConversationMessage>,
+    pub state: ConversationState,
+}
+
+impl Conversation {
+    fn archive(&mut self, mut message: ConversationMessage) {
+        message.tail = false;
+        self.history.push(message);
+        if self.history.len() > 200 {
+            self.history.drain(..self.history.len() - 200);
+        }
+    }
+
+    fn archive_current(&mut self) {
+        if let Some(message) = self.current.take() {
+            self.archive(message);
+        }
+    }
+
+    pub fn apply(&mut self, event: ConversationEvent) {
+        match event {
+            ConversationEvent::UserSent(text) => {
+                self.archive_current();
+                self.archive(ConversationMessage {
+                    text,
+                    user: true,
+                    push: false,
+                    tail: false,
+                });
+                self.state = ConversationState::Thinking;
+            }
+            ConversationEvent::Delta(text) => {
+                let message = self.current.get_or_insert_with(|| ConversationMessage {
+                    text: String::new(),
+                    user: false,
+                    push: false,
+                    tail: true,
+                });
+                message.text.push_str(&text);
+                self.state = ConversationState::Speaking;
+            }
+            ConversationEvent::Final(text) | ConversationEvent::Error(text) => {
+                let message = self.current.get_or_insert_with(|| ConversationMessage {
+                    text: String::new(),
+                    user: false,
+                    push: false,
+                    tail: true,
+                });
+                message.text = text;
+                self.state = ConversationState::Idle;
+            }
+            ConversationEvent::Push(text) => {
+                self.archive_current();
+                self.current = Some(ConversationMessage {
+                    text,
+                    user: false,
+                    push: true,
+                    tail: true,
+                });
+                self.state = ConversationState::Idle;
+            }
+            ConversationEvent::Cancel => self.state = ConversationState::Idle,
+        }
+    }
+}
+
 /// Visual state of the desktop companion, independent of the windowing backend.
 #[derive(Debug, Default)]
 pub struct AvatarState {
