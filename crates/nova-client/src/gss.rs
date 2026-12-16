@@ -492,6 +492,9 @@ mod platform {
         pub fn subscribe(&self) -> broadcast::Receiver<Value> {
             self.events.subscribe()
         }
+        pub(crate) fn is_closed(&self) -> bool {
+            self.pending.lock().unwrap().closed
+        }
     }
     #[cfg(test)]
     mod tests {

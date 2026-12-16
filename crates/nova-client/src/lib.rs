@@ -7,6 +7,7 @@ pub mod gss;
 pub mod inventory;
 pub mod oem;
 pub mod run;
+mod sessions;
 mod signal;
 pub mod stdio;
 
@@ -76,7 +77,14 @@ impl Handler {
         if self.handle_exec(&reference, &envelope).await {
             return;
         }
-        let messages = match self.dispatch(&reference, envelope.message).await {
+        let result = if sessions::is_session(&envelope.message) {
+            sessions::dispatch(envelope.message)
+                .await
+                .map(|message| vec![message])
+        } else {
+            self.dispatch(&reference, envelope.message).await
+        };
+        let messages = match result {
             Ok(messages) => messages
                 .into_iter()
                 .map(|message| self.reply(&reference, message))
