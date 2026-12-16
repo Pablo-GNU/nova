@@ -3,6 +3,7 @@
 pub mod child;
 mod exec;
 mod fs;
+pub mod gss;
 pub mod inventory;
 pub mod oem;
 pub mod run;

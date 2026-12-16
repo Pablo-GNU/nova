@@ -658,6 +658,8 @@ dependencies = [
  "nova-proto",
  "rustix",
  "rustls",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
 ]

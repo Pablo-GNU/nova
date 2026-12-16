@@ -17,8 +17,10 @@ nova-pki = { path = "../nova-pki" }
 rustls = { version = "=0.23.49", default-features = false }
 nova-proto = { path = "../nova-proto" }
 base64 = "0.22"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 aws-lc-rs = "=1.20.0"
-tokio = { version = "1", features = ["fs", "io-util", "io-std", "rt", "macros", "time", "process", "sync", "signal"] }
+tokio = { version = "1", features = ["fs", "io-util", "io-std", "rt", "macros", "time", "process", "sync", "signal", "net"] }
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
