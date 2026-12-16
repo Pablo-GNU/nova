@@ -1,0 +1,296 @@
+use super::{Actor, ServiceError};
+use crate::{brain::client::BrainClient, daemon::serve::Shared};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BrainEvent {
+    Tool { name: String },
+    Text { delta: String },
+}
+pub struct BrainAnswer {
+    pub text: String,
+    pub aborted: bool,
+}
+
+pub async fn ask(
+    shared: &Shared,
+    client: Option<BrainClient>,
+    actor: &Actor,
+    message: &str,
+    timeout_secs: Option<u64>,
+    events: tokio::sync::mpsc::UnboundedSender<BrainEvent>,
+    cancel: tokio::sync::oneshot::Receiver<()>,
+) -> Result<BrainAnswer, ServiceError> {
+    use crate::{brain::client::BrainError, daemon::serve::now, storage::NewAuditEntry};
+    use sha2::{Digest, Sha256};
+    let error = |code: &str, message: String| ServiceError {
+        code: code.into(),
+        message,
+    };
+    let timeout = timeout_secs.unwrap_or(300);
+    let result = if message.len() > 48 * 1024 {
+        Err(error(
+            "invalid",
+            "message too large (max 49152 bytes)".into(),
+        ))
+    } else if message.is_empty() || !(1..=1800).contains(&timeout) {
+        Err(error("invalid", "invalid message or timeout_secs".into()))
+    } else if let Some(client) = client {
+        let ask = client.ask_with_events(
+            message,
+            std::time::Duration::from_secs(timeout),
+            move |event| {
+                let event = match event["type"].as_str() {
+                    Some("tool_execution_start") => event["toolName"]
+                        .as_str()
+                        .map(|name| BrainEvent::Tool { name: name.into() }),
+                    Some("message_update")
+                        if event["assistantMessageEvent"]["type"] == "text_delta" =>
+                    {
+                        event["assistantMessageEvent"]["delta"]
+                            .as_str()
+                            .map(|delta| BrainEvent::Text {
+                                delta: delta.into(),
+                            })
+                    }
+                    _ => None,
+                };
+                if let Some(event) = event {
+                    let _ = events.send(event);
+                }
+            },
+        );
+        let result = tokio::select! { biased; _ = cancel => Err(BrainError::Closed), result = ask => result };
+        result
+            .map(|answer| BrainAnswer {
+                text: answer.text,
+                aborted: answer.aborted,
+            })
+            .map_err(|e| {
+                let code = match e {
+                    BrainError::Timeout => "timeout",
+                    BrainError::Closed => "unavailable",
+                    BrainError::Model(_) => "model",
+                    _ => "internal",
+                };
+                error(code, e.to_string())
+            })
+    } else {
+        Err(error(
+            "unavailable",
+            "brain is not running (run nova-core brain setup, then restart nova-core)".into(),
+        ))
+    };
+    let digest = format!("{:x}", Sha256::digest(message.as_bytes()));
+    let audit = NewAuditEntry {
+        ts: now(),
+        actor: actor.as_audit(),
+        action: "brain.ask".into(),
+        target_node: None,
+        params_json:
+            serde_json::json!({"message_sha256":&digest[..16],"chars":message.chars().count()})
+                .to_string(),
+        outcome: if result.is_ok() { "ok" } else { "error" }.into(),
+    };
+    shared
+        .lock()
+        .map_err(|e| error("internal", e.to_string()))?
+        .0
+        .append_audit(&audit)
+        .map_err(|e| error("internal", e.to_string()))?;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn shared() -> Shared {
+        Arc::new(Mutex::new((
+            crate::storage::Store::open_in_memory().unwrap(),
+            HashMap::new(),
+            HashMap::new(),
+            HashSet::new(),
+            Duration::from_secs(1),
+            HashMap::new(),
+            Duration::from_secs(1),
+        )))
+    }
+
+    #[tokio::test]
+    async fn successful_control_ask_is_audited() {
+        let shared = shared();
+        let (client, fake) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(client);
+        let client = BrainClient::new(r, w);
+        let fake_task = tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(fake);
+            let mut lines = BufReader::new(r).lines();
+            let prompt: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            for event in [
+                json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}),
+                json!({"type":"tool_execution_start","toolName":"search"}),
+                json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"ok"}}),
+                json!({"type":"agent_settled","aborted":false}),
+            ] {
+                w.write_all(format!("{event}\n").as_bytes()).await.unwrap();
+            }
+            let last: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"type":"response","id":last["id"],"success":true,"data":{"text":"ok"}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let result = ask(
+            &shared,
+            Some(client),
+            &Actor::Control("win-desktop-control".into()),
+            "secret",
+            None,
+            tx,
+            cancel_rx,
+        )
+        .await;
+        let answer = result.unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BrainEvent::Tool {
+                name: "search".into()
+            }
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BrainEvent::Text { delta: "ok".into() }
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(answer.text, "ok");
+        assert!(!answer.aborted);
+        fake_task.await.unwrap();
+        let guard = shared.lock().unwrap();
+        let audit = guard.0.list_audit().unwrap();
+        let entry = audit.last().unwrap();
+        assert_eq!(entry.actor, "control:win-desktop-control");
+        assert_eq!(entry.outcome, "ok");
+        assert!(!entry.params_json.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn oversized_message_is_rejected() {
+        let shared = shared();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let error = ask(
+            &shared,
+            None,
+            &Actor::Operator,
+            &"x".repeat(48 * 1024 + 1),
+            None,
+            tx,
+            cancel_rx,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.code, "invalid");
+        assert_eq!(error.message, "message too large (max 49152 bytes)");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            shared
+                .lock()
+                .unwrap()
+                .0
+                .list_audit()
+                .unwrap()
+                .last()
+                .unwrap()
+                .outcome,
+            "error"
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_ask_times_out_without_aborting_first() {
+        let shared = shared();
+        let (client, fake) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(client);
+        let client = BrainClient::new(r, w);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let fake_task = tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(fake);
+            let mut lines = BufReader::new(r).lines();
+            let prompt: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(prompt["message"], "first");
+            w.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+            started_tx.send(()).unwrap();
+            finish_rx.await.unwrap();
+            w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n")
+                .await
+                .unwrap();
+            let last: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(last["type"], "get_last_assistant_text");
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"type":"response","id":last["id"],"success":true,"data":{"text":"done"}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+        let first_shared = shared.clone();
+        let first_client = client.clone();
+        let first = tokio::spawn(async move {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+            ask(
+                &first_shared,
+                Some(first_client),
+                &Actor::Operator,
+                "first",
+                Some(10),
+                tx,
+                cancel_rx,
+            )
+            .await
+        });
+        started_rx.await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let error = ask(
+            &shared,
+            Some(client),
+            &Actor::Operator,
+            "second",
+            Some(1),
+            tx,
+            cancel_rx,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.code, "timeout");
+        assert_eq!(error.message, "brain operation timed out");
+        finish_tx.send(()).unwrap();
+        assert_eq!(first.await.unwrap().unwrap().text, "done");
+        fake_task.await.unwrap();
+    }
+}

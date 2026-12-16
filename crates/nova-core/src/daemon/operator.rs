@@ -121,7 +121,6 @@ mod server {
     use std::sync::{Arc, Mutex};
 
     const MAX_REQUEST_BYTES: usize = 65_536;
-    const MAX_BRAIN_MESSAGE_BYTES: usize = 48 * 1024;
     const REQUEST_READ_LIMIT: u64 = MAX_REQUEST_BYTES as u64 + 2;
 
     #[derive(Deserialize)]
@@ -372,99 +371,55 @@ mod server {
         shutdown: &mut watch::Receiver<bool>,
         client: Option<crate::brain::client::BrainClient>,
     ) {
-        use crate::brain::client::BrainError;
-        use sha2::{Digest, Sha256};
+        use crate::services::{
+            brain::{self, BrainEvent},
+            Actor,
+        };
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let message = request["message"].as_str().unwrap_or("");
-        let timeout = match request.get("timeout_secs") {
-            None => Some(300),
-            Some(value) => value.as_u64().filter(|n| (1..=1800).contains(n)),
+        let timeout = request
+            .get("timeout_secs")
+            .map(|value| value.as_u64().unwrap_or(0));
+        let actor = match request["actor"].as_str() {
+            Some("mcp") => Actor::Mcp,
+            _ => Actor::Operator,
         };
-        let response = if message.len() > MAX_BRAIN_MESSAGE_BYTES {
-            serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":"message too large (max 49152 bytes)"}})
-        } else if message.is_empty() || timeout.is_none() {
-            serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":"invalid message or timeout_secs"}})
-        } else if let Some(client) = client {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let ask = client.ask_with_events(
-                message,
-                std::time::Duration::from_secs(timeout.unwrap_or(300)),
-                move |event| {
-                    let event = match event["type"].as_str() {
-                        Some("tool_execution_start") => event["toolName"]
-                            .as_str()
-                            .map(|name| serde_json::json!({"event":"tool","name":name})),
-                        Some("message_update")
-                            if event["assistantMessageEvent"]["type"] == "text_delta" =>
-                        {
-                            event["assistantMessageEvent"]["delta"]
-                                .as_str()
-                                .map(|delta| serde_json::json!({"event":"text","delta":delta}))
-                        }
-                        _ => None,
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let ask = brain::ask(shared, client, &actor, message, timeout, tx, cancel_rx);
+        tokio::pin!(ask);
+        let mut cancel = Some(cancel_tx);
+        let result = loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed(), if cancel.is_some() => { let _ = cancel.take().unwrap().send(()); }
+                Some(event) = rx.recv(), if cancel.is_some() => {
+                    let event = match event {
+                        BrainEvent::Tool { name } => serde_json::json!({"id":id,"event":"tool","name":name}),
+                        BrainEvent::Text { delta } => serde_json::json!({"id":id,"event":"text","delta":delta}),
                     };
-                    if let Some(event) = event {
-                        let _ = tx.send(event);
-                    }
-                },
-            );
-            tokio::pin!(ask);
-            let result = loop {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.changed() => break Err(BrainError::Closed),
-                    Some(mut event) = rx.recv() => {
-                        event["id"] = id.clone();
-                        if write_json(writer, &event).await.is_err() { break Err(BrainError::Closed); }
-                    }
-                    result = &mut ask => break result,
+                    if write_json(writer, &event).await.is_err() { let _ = cancel.take().unwrap().send(()); }
+                }
+                result = &mut ask => break result,
+            }
+        };
+        while let Ok(event) = rx.try_recv() {
+            let event = match event {
+                BrainEvent::Tool { name } => {
+                    serde_json::json!({"id":id,"event":"tool","name":name})
+                }
+                BrainEvent::Text { delta } => {
+                    serde_json::json!({"id":id,"event":"text","delta":delta})
                 }
             };
-            while let Ok(mut event) = rx.try_recv() {
-                event["id"] = id.clone();
-                let _ = write_json(writer, &event).await;
+            let _ = write_json(writer, &event).await;
+        }
+        let response = match result {
+            Ok(answer) => {
+                serde_json::json!({"id":id,"ok":true,"event":"answer","text":answer.text,"aborted":answer.aborted})
             }
-            match result {
-                Ok(answer) => {
-                    serde_json::json!({"id":id,"ok":true,"event":"answer","text":answer.text,"aborted":answer.aborted})
-                }
-                Err(error) => {
-                    let code = match error {
-                        BrainError::Timeout => "timeout",
-                        BrainError::Closed => "unavailable",
-                        BrainError::Model(_) => "model",
-                        _ => "internal",
-                    };
-                    serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":error.to_string()}})
-                }
-            }
-        } else {
-            serde_json::json!({"id":id,"ok":false,"error":{"code":"unavailable","message":"brain is not running (run nova-core brain setup, then restart nova-core)"}})
-        };
-        let digest = format!("{:x}", Sha256::digest(message.as_bytes()));
-        let audit = storage::NewAuditEntry {
-            ts: now(),
-            actor: request["actor"].as_str().unwrap_or("operator").into(),
-            action: "brain.ask".into(),
-            target_node: None,
-            params_json:
-                serde_json::json!({"message_sha256":&digest[..16],"chars":message.chars().count()})
-                    .to_string(),
-            outcome: if response["ok"] == true {
-                "ok"
-            } else {
-                "error"
-            }
-            .into(),
-        };
-        let audit_result = shared
-            .lock()
-            .map_err(|e| e.to_string())
-            .and_then(|guard| guard.0.append_audit(&audit).map_err(|e| e.to_string()));
-        let response = match audit_result {
-            Ok(_) => response,
             Err(error) => {
-                serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":error}})
+                serde_json::json!({"id":id,"ok":false,"error":{"code":error.code,"message":error.message}})
             }
         };
         let _ = write_json(writer, &response).await;

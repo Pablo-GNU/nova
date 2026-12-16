@@ -1,4 +1,5 @@
 pub mod attention;
+pub mod brain;
 pub mod sessions;
 
 #[derive(Debug)]
