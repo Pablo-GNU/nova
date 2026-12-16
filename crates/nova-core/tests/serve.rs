@@ -845,11 +845,66 @@ async fn attention_admission(child: bool, reference: bool) {
         client.send(&inventory).await.unwrap();
         while !store.list_audit().unwrap().iter().any(|a| a.action == "node.inventory") { tokio::task::yield_now().await; }
         assert!(!store.list_audit().unwrap().iter().any(|a| a.action == "child.refused"));
+        let node = if child { "node/wsl" } else { "node" };
+        let items = store.list_attention(true).unwrap();
+        assert_eq!(items.len(), 1); assert_eq!(items[0].node, node); let item_id = items[0].id;
+        let frame = |kind: &str, title: &str| nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"next","node":node,"type":"attention.event","payload":{"session":"s","kind":kind,"title":title,"cwd":"/tmp","since":43,"detail":"secret"}}).to_string()).unwrap();
+        client.send(&frame("needs_you", "updated")).await.unwrap();
+        client.send(&frame("cleared", "ignored")).await.unwrap();
+        client.send(&frame("needs_you", "again")).await.unwrap();
+        client.send(&frame("finished", "done")).await.unwrap();
+        client.send(&inventory).await.unwrap();
+        while store.list_audit().unwrap().iter().filter(|a| a.action == "node.inventory").count() < 2 { tokio::task::yield_now().await; }
+        let all = store.list_attention(false).unwrap(); assert_eq!(all.len(), 3);
+        let first = all.iter().find(|item| item.id == item_id).unwrap(); assert_eq!(first.title, "updated"); assert_eq!(first.resolution.as_deref(), Some("cleared"));
+        assert_eq!(all.iter().filter(|item| item.kind == "needs_you" && item.resolution.as_deref() == Some("cleared")).count(), 2);
+        assert_eq!(store.list_attention(true).unwrap()[0].kind, "finished");
+        let audit = store.list_audit().unwrap(); assert_eq!(audit.iter().filter(|a| a.action == "attention.create").count(), 3); assert_eq!(audit.iter().filter(|a| a.action == "attention.resolve").count(), 2); assert!(!audit.iter().any(|a| a.params_json.contains("secret")));
         if let Some(rx) = &mut subscriber {
             assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
             assert_eq!(store.get_task("attention-task").unwrap().state, Running);
         }
         assert!(tokio::time::timeout(Duration::from_millis(100), client.next()).await.is_err());
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn attention_failed_clears_needs_you() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap(); wait_status(&store, NodeStatus::Online).await;
+        for _ in 0..2 { client.next().await.unwrap(); }
+        client.send(&attention_frame("node", None)).await.unwrap();
+        let failed = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"failure","node":"node","type":"attention.event","payload":{"session":"s","kind":"failed","title":"failed","cwd":"/tmp","since":43}}).to_string()).unwrap();
+        client.send(&failed).await.unwrap();
+        while !store.list_attention(true).unwrap().iter().any(|i| i.kind == "failed") { tokio::task::yield_now().await; }
+        let all = store.list_attention(false).unwrap();
+        let need = all.iter().find(|i| i.kind == "needs_you").unwrap();
+        assert_eq!(need.resolution.as_deref(), Some("cleared")); assert!(need.resolved_at.is_some());
+        assert_eq!(store.list_attention(true).unwrap().len(), 1);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn attention_repeat_updates_in_place_without_audit() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap(); wait_status(&store, NodeStatus::Online).await;
+        for _ in 0..2 { client.next().await.unwrap(); }
+        client.send(&attention_frame("node", None)).await.unwrap();
+        while store.list_attention(true).unwrap().is_empty() { tokio::task::yield_now().await; }
+        let first = store.list_attention(true).unwrap().remove(0);
+        let audits_before = store.list_audit().unwrap().len();
+        let updated = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"update","node":"node","type":"attention.event","payload":{"session":"s","kind":"needs_you","title":"new title","cwd":"/tmp","since":43,"detail":"new private detail","question_id":"new-question"}}).to_string()).unwrap();
+        client.send(&updated).await.unwrap();
+        while store.get_attention(first.id).unwrap().title != "new title" { tokio::task::yield_now().await; }
+        let all = store.list_attention(true).unwrap(); assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, first.id); assert_eq!(all[0].title, "new title"); assert_eq!(all[0].detail.as_deref(), Some("new private detail")); assert_eq!(all[0].question_id.as_deref(), Some("new-question"));
+        assert_eq!(store.list_audit().unwrap().len(), audits_before);
         server.shutdown().await;
     }).await.unwrap();
 }

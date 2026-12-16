@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -23,6 +23,8 @@ const MIGRATIONS: &[&str] = &[
      UPDATE pending_nodes SET inventory_json = pairing_endpoint, pairing_endpoint = ''
      WHERE parent_id IS NOT NULL AND pairing_endpoint LIKE '{%';",
     "ALTER TABLE nodes ADD COLUMN inventory_updated_at INTEGER NULL;",
+    "CREATE TABLE attention (id INTEGER PRIMARY KEY, node TEXT NOT NULL, session TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, cwd TEXT NOT NULL, detail TEXT, question_id TEXT, since INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, resolved_at INTEGER, resolution TEXT);
+     CREATE UNIQUE INDEX attention_open ON attention(node, session, kind) WHERE resolved_at IS NULL;",
 ];
 
 const MIGRATION_1: &str = "
@@ -254,6 +256,23 @@ pub struct Certificate {
     pub not_after: i64,
     pub revoked_at: Option<i64>,
     pub revoke_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Attention {
+    pub id: i64,
+    pub node: String,
+    pub session: String,
+    pub kind: String,
+    pub title: String,
+    pub cwd: String,
+    pub detail: Option<String>,
+    pub question_id: Option<String>,
+    pub since: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub resolved_at: Option<i64>,
+    pub resolution: Option<String>,
 }
 
 /// Result of [`Store::cert_status`].
@@ -649,6 +668,17 @@ impl Store {
                 }
             }
         }
+        let index_sql = |c: &Connection| -> Result<Option<String>> {
+            Ok(c.query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='attention_open'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
+        };
+        if index_sql(&self.conn)? != index_sql(&reference)? {
+            return Err(drift("index attention_open is missing or differs".into()));
+        }
         let have = tables(&self.conn, "trigger")?;
         for want in tables(&reference, "trigger")? {
             if !have.contains(&want) {
@@ -669,6 +699,47 @@ impl Store {
         Ok(self
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))?)
+    }
+
+    pub fn upsert_attention(&self, item: &Attention) -> Result<(Attention, bool)> {
+        self.transaction(|s| {
+            let existing = s.conn.query_row("SELECT * FROM attention WHERE node=?1 AND session=?2 AND kind=?3 AND resolved_at IS NULL", params![item.node, item.session, item.kind], attention_row).optional()?;
+            if let Some(old) = existing {
+                s.conn.execute("UPDATE attention SET title=?2, cwd=?3, detail=?4, question_id=?5, since=?6, updated_at=?7 WHERE id=?1", params![old.id,item.title,item.cwd,item.detail,item.question_id,item.since,item.updated_at])?;
+                Ok((s.get_attention(old.id)?, false))
+            } else {
+                s.conn.execute("INSERT INTO attention(node,session,kind,title,cwd,detail,question_id,since,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![item.node,item.session,item.kind,item.title,item.cwd,item.detail,item.question_id,item.since,item.created_at,item.updated_at])?;
+                Ok((s.get_attention(s.conn.last_insert_rowid())?, true))
+            }
+        })
+    }
+
+    pub fn get_attention(&self, id: i64) -> Result<Attention> {
+        self.conn
+            .query_row("SELECT * FROM attention WHERE id=?1", [id], attention_row)
+            .optional()?
+            .ok_or_else(|| not_found("attention", &id.to_string()))
+    }
+
+    pub fn list_attention(&self, open_only: bool) -> Result<Vec<Attention>> {
+        collect(&self.conn, "SELECT * FROM attention WHERE (?1 = 0 OR resolved_at IS NULL) ORDER BY created_at DESC, id DESC", [open_only], attention_row)
+    }
+
+    pub fn resolve_attention(&self, id: i64, resolution: &str, at: i64) -> Result<Attention> {
+        self.guard_write()?;
+        let n = self.conn.execute("UPDATE attention SET resolved_at=?2, updated_at=?2, resolution=?3 WHERE id=?1 AND resolved_at IS NULL", params![id,at,resolution])?;
+        if n == 0 {
+            self.get_attention(id)?;
+            return Err(Error::InvalidState(format!(
+                "attention {id} already resolved"
+            )));
+        }
+        self.get_attention(id)
+    }
+
+    pub fn auto_clear(&self, node: &str, session: &str, at: i64) -> Result<Vec<Attention>> {
+        self.guard_write()?;
+        collect(&self.conn, "UPDATE attention SET resolved_at=?3, updated_at=?3, resolution='cleared' WHERE node=?1 AND session=?2 AND kind='needs_you' AND resolved_at IS NULL RETURNING *", params![node,session,at], attention_row)
     }
 
     // ---------- nodes ----------
@@ -1381,6 +1452,24 @@ impl Store {
             entries: (expected_seq - 1) as u64,
         })
     }
+}
+
+fn attention_row(r: &Row) -> rusqlite::Result<Attention> {
+    Ok(Attention {
+        id: r.get("id")?,
+        node: r.get("node")?,
+        session: r.get("session")?,
+        kind: r.get("kind")?,
+        title: r.get("title")?,
+        cwd: r.get("cwd")?,
+        detail: r.get("detail")?,
+        question_id: r.get("question_id")?,
+        since: r.get("since")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
+        resolved_at: r.get("resolved_at")?,
+        resolution: r.get("resolution")?,
+    })
 }
 
 fn collect<T, P: rusqlite::Params>(

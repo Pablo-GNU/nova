@@ -17,6 +17,7 @@ pub enum Op {
     Fs,
     Inventory,
     Session,
+    Attention,
     #[serde(rename = "brain.ask")]
     BrainAsk,
 }
@@ -256,6 +257,11 @@ mod server {
                         brain_ask(value, &shared, &mut writer, &mut shutdown, client).await;
                         break;
                     }
+                    if op == Some(Op::Attention) {
+                        let response = attention_request(&value, &shared);
+                        let _ = write_json(&mut writer, &response).await;
+                        break;
+                    }
                     if op == Some(Op::Session) {
                         session_request(value, &shared, &mut writer, &mut shutdown).await;
                         break;
@@ -303,6 +309,83 @@ mod server {
         let mut bytes = serde_json::to_vec(value)?;
         bytes.push(b'\n');
         writer.write_all(&bytes).await
+    }
+
+    fn attention_request(request: &Value, shared: &Shared) -> Value {
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let Ok(guard) = shared.lock() else {
+            return serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"store unavailable"}});
+        };
+        let action = request["action"].as_str().unwrap_or("");
+        let result: storage::Result<Value> = (|| match action {
+            "list" => {
+                let all = match request.get("all") {
+                    None => false,
+                    Some(v) => v
+                        .as_bool()
+                        .ok_or_else(|| storage::Error::InvalidState("invalid all".into()))?,
+                };
+                let open = guard.0.list_attention(true)?;
+                let count = |kind: &str| open.iter().filter(|item| item.kind == kind).count();
+                let needs_you = count("needs_you");
+                let failed = count("failed");
+                let counts = serde_json::json!({"needs_you":needs_you,"failed":failed,"finished":count("finished"),"notice":count("notice"),"attention":needs_you+failed});
+                let items = if all {
+                    guard.0.list_attention(false)?
+                } else {
+                    open
+                };
+                Ok(serde_json::json!({"id":id,"ok":true,"items":items,"counts":counts}))
+            }
+            "resolve" | "dismiss" => {
+                let item_id = request
+                    .get("attention_id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| storage::Error::InvalidState("missing attention id".into()))?;
+                let note = match request.get("note") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_str()
+                            .ok_or_else(|| storage::Error::InvalidState("invalid note".into()))?,
+                    ),
+                };
+                let at = now();
+                guard.0.transaction(|store| {
+                    let item = store.resolve_attention(
+                        item_id,
+                        if action == "resolve" {
+                            "resolved"
+                        } else {
+                            "dismissed"
+                        },
+                        at,
+                    )?;
+                    super::super::serve::audit_attention(
+                        store,
+                        &item,
+                        request["actor"].as_str().unwrap_or("operator"),
+                        "attention.resolve",
+                        note,
+                        at,
+                    )?;
+                    Ok(serde_json::json!({"id":id,"ok":true,"item":item}))
+                })
+            }
+            _ => Err(storage::Error::InvalidState(
+                "invalid attention action".into(),
+            )),
+        })();
+        match result {
+            Ok(value) => value,
+            Err(error) => {
+                let code = match error {
+                    storage::Error::NotFound { .. } => "not_found",
+                    storage::Error::InvalidState(_) => "invalid",
+                    _ => "internal",
+                };
+                serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":error.to_string()}})
+            }
+        }
     }
 
     async fn brain_ask(

@@ -49,6 +49,37 @@ async fn dispatch_audit_uses_operator_actor() {
     }).await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn attention_operator_socket() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let store = Store::open(dir.join("core.db")).unwrap();
+        let item = nova_core::storage::Attention { id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "title".into(), cwd: "/".into(), detail: Some("private detail".into()), question_id: None, since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None };
+        let (one, _) = store.upsert_attention(&item).unwrap();
+        let mut second = item.clone(); second.kind = "failed".into();
+        let (two, _) = store.upsert_attention(&second).unwrap();
+        let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        let request = |value: serde_json::Value| -> serde_json::Value {
+            let mut stream = UnixStream::connect(dir.join("operator.sock")).unwrap(); stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap(); writeln!(stream, "{value}").unwrap(); let mut line = String::new(); BufReader::new(stream).read_line(&mut line).unwrap(); serde_json::from_str(&line).unwrap()
+        };
+        let list = request(serde_json::json!({"id":99,"op":"attention","action":"list"}));
+        assert_eq!(list["counts"], serde_json::json!({"needs_you":1,"failed":1,"finished":0,"notice":0,"attention":2})); assert_eq!(list["items"].as_array().unwrap().len(), 2);
+        let audit_before = store.list_audit().unwrap().len();
+        let missing = request(serde_json::json!({"id":one.id,"op":"attention","action":"resolve"}));
+        assert_eq!(missing["id"], one.id); assert_eq!(missing["error"]["code"], "invalid");
+        assert_eq!(store.list_attention(true).unwrap().len(), 2); assert_eq!(store.list_audit().unwrap().len(), audit_before);
+        let resolved = request(serde_json::json!({"id":"correlation","op":"attention","action":"resolve","attention_id":one.id,"note":"private note","actor":"mcp"}));
+        assert_eq!(resolved["id"], "correlation"); assert_eq!(resolved["ok"], true);
+        assert_eq!(request(serde_json::json!({"id":99,"op":"attention","action":"resolve","attention_id":one.id}))["error"]["code"], "invalid");
+        assert_eq!(request(serde_json::json!({"id":99,"op":"attention","action":"dismiss","attention_id":999}))["error"]["code"], "not_found");
+        assert_eq!(request(serde_json::json!({"id":99,"op":"attention","action":"dismiss","attention_id":two.id}))["ok"], true);
+        let list = request(serde_json::json!({"id":99,"op":"attention","action":"list","all":true})); assert_eq!(list["items"].as_array().unwrap().len(), 2); assert_eq!(list["counts"]["attention"], 0);
+        let audit = store.list_audit().unwrap(); let entry = audit.iter().find(|a| a.actor == "mcp" && a.action == "attention.resolve").unwrap(); assert!(!entry.params_json.contains("private"));
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
 #[test]
 fn operator_op_wire_roundtrip() {
     use nova_core::daemon::operator::Op;

@@ -94,13 +94,83 @@ fn file_db() -> (tempfile::TempDir, std::path::PathBuf) {
     (d, p)
 }
 
+#[test]
+fn attention_schema_is_v5() {
+    assert_eq!(mem().schema_version().unwrap(), 5);
+}
+
+#[test]
+fn attention_upsert_resolve_and_clear() {
+    let store = mem();
+    let mut item = Attention {
+        id: 0,
+        node: "n".into(),
+        session: "s".into(),
+        kind: "needs_you".into(),
+        title: "first".into(),
+        cwd: "/".into(),
+        detail: Some("private".into()),
+        question_id: Some("q".into()),
+        since: 10,
+        created_at: 20,
+        updated_at: 20,
+        resolved_at: None,
+        resolution: None,
+    };
+    let (first, created) = store.upsert_attention(&item).unwrap();
+    assert!(created);
+    item.title = "second".into();
+    item.detail = None;
+    item.question_id = None;
+    item.updated_at = 21;
+    let (updated, created) = store.upsert_attention(&item).unwrap();
+    assert!(!created);
+    assert_eq!(updated.id, first.id);
+    assert_eq!(updated.title, "second");
+    assert_eq!(updated.detail, None);
+    assert_eq!(updated.question_id, None);
+    assert_eq!(updated.created_at, 20);
+    assert!(matches!(
+        store.resolve_attention(999, "resolved", 22),
+        Err(Error::NotFound { .. })
+    ));
+    assert_eq!(store.auto_clear("n", "s", 22).unwrap().len(), 1);
+    assert!(store.list_attention(true).unwrap().is_empty());
+    assert!(matches!(
+        store.resolve_attention(first.id, "resolved", 23),
+        Err(Error::InvalidState(_))
+    ));
+    assert_eq!(
+        store.list_attention(false).unwrap()[0]
+            .resolution
+            .as_deref(),
+        Some("cleared")
+    );
+    assert!(store.upsert_attention(&item).unwrap().1);
+}
+
+#[test]
+fn migrate_v4_preserves_data() {
+    let (_d, path) = file_db();
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(include_str!("fixtures/schema-v2.sql"))
+        .unwrap();
+    c.execute_batch("ALTER TABLE pending_nodes ADD COLUMN inventory_json TEXT NULL; ALTER TABLE nodes ADD COLUMN inventory_updated_at INTEGER NULL; INSERT INTO settings(key,value) VALUES('keep','value');").unwrap();
+    c.pragma_update(None, "user_version", 4).unwrap();
+    drop(c);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(store.get_setting("keep").unwrap().as_deref(), Some("value"));
+    assert!(store.list_attention(false).unwrap().is_empty());
+}
+
 // ---------- migrations ----------
 
 #[test]
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(SCHEMA_VERSION, 5);
 }
 
 #[test]
@@ -166,7 +236,7 @@ fn migrated_v3_keeps_inventory_and_adds_timestamp() {
     c.execute_batch("INSERT INTO nodes (id,display_name,os,user,host,fingerprint,status,bound_at,inventory_json) VALUES ('old','Old','linux','u','h','fp','offline',1,'{}');").unwrap();
     drop(c);
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), 5);
     assert_eq!(
         store.get_node("old").unwrap().inventory_json.as_deref(),
         Some("{}")
@@ -195,7 +265,7 @@ fn migrated_v2_moves_child_inventory() {
                ('normal','normal','host','host:123','linux','u','normal','manual',1,999,NULL);"#).unwrap();
     drop(c);
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 4);
+    assert_eq!(s.schema_version().unwrap(), 5);
     let child = s.get_pending("parent/wsl").unwrap();
     assert_eq!(child.pairing_endpoint, "");
     let c = Connection::open(&path).unwrap();
@@ -1680,7 +1750,7 @@ fn migrate_exact_v1_preserves_records_and_chain() {
     drop(c);
     for _ in 0..2 {
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 4);
+        assert_eq!(s.schema_version().unwrap(), 5);
         assert_eq!(s.get_node("win-desktop").unwrap().display_name, "name-win-desktop");
         let p = s.get_pending("old").unwrap();
         assert_eq!(p.fingerprint, "old-fp");

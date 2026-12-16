@@ -1045,6 +1045,23 @@ fn session_inbound(
     Some((result, allowed))
 }
 
+pub(super) fn audit_attention(
+    store: &Store,
+    item: &storage::Attention,
+    actor: &str,
+    action: &str,
+    note: Option<&str>,
+    at: i64,
+) -> storage::Result<()> {
+    use sha2::{Digest, Sha256};
+    let digest = |text: &str| {
+        let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+        serde_json::json!({"sha256": &hash[..16], "chars": text.chars().count()})
+    };
+    store.append_audit(&storage::NewAuditEntry { ts: at, actor: actor.into(), action: action.into(), target_node: Some(item.node.clone()), params_json: serde_json::json!({"id": item.id, "kind": item.kind, "resolution": item.resolution, "detail": item.detail.as_deref().map(digest), "note": note.map(digest)}).to_string(), outcome: "ok".into() })?;
+    Ok(())
+}
+
 fn process_inbound(store: &Store, node: &str, envelope: &Envelope) -> storage::Result<bool> {
     process_inbound_authorized(store, node, envelope, &mut false)
 }
@@ -1131,8 +1148,37 @@ fn process_inbound_authorized(
             nova_proto::AttentionKind::Notice => "notice",
             nova_proto::AttentionKind::Cleared => "cleared",
         };
-        eprintln!("node {node}: attention {kind} session {}", event.session);
-        return Ok(false);
+        return store.transaction(|store| {
+            if matches!(kind, "cleared" | "finished" | "failed") {
+                for item in store.auto_clear(node, &event.session, at)? {
+                    audit_attention(store, &item, node, "attention.resolve", None, at)?;
+                }
+            }
+            if kind != "cleared" {
+                let item = storage::Attention {
+                    id: 0,
+                    node: node.into(),
+                    session: event.session.clone(),
+                    kind: kind.into(),
+                    title: event.title.clone(),
+                    cwd: event.cwd.clone(),
+                    detail: event.detail.clone(),
+                    question_id: event.question_id.clone(),
+                    since: i64::try_from(event.since).map_err(|_| {
+                        storage::Error::InvalidState("attention since out of range".into())
+                    })?,
+                    created_at: at,
+                    updated_at: at,
+                    resolved_at: None,
+                    resolution: None,
+                };
+                let (item, created) = store.upsert_attention(&item)?;
+                if created {
+                    audit_attention(store, &item, node, "attention.create", None, at)?;
+                }
+            }
+            Ok(false)
+        });
     }
     if let Message::InventoryReport(report) = &envelope.message {
         let payload = serde_json::json!(report).to_string();
