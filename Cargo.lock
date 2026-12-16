@@ -665,6 +665,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-control-app"
+version = "0.1.0"
+dependencies = [
+ "nova-control-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "nova-control-core"
 version = "0.1.0"
 dependencies = [

@@ -15,4 +15,66 @@ document.getElementById('theme').addEventListener('change', event => {
   document.body.classList.toggle('gentle', gentle);
   document.getElementById('avatar').src = gentle ? 'assets/gentleman-cut.png' : 'assets/avatar-cut.png';
 });
-window.__TAURI__.event.listen('show-pending', () => selectTab('pending'));
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+glyphs[':']=['00000','00100','00100','00000','00100','00100','00000'];
+glyphs['-']=['00000','00000','00000','11111','00000','00000','00000'];
+function pairing(value) {
+  document.getElementById('pairing').hidden = !value.active;
+  document.getElementById('workspace').hidden = value.active;
+  if (value.active) {
+    const fingerprint = document.getElementById('fingerprint');
+    fingerprint.replaceChildren();
+    fingerprint.setAttribute('aria-label', value.fingerprint);
+    for (const part of value.fingerprint.match(/.{1,16}/g) || []) {
+      const line = document.createElement('span'); line.textContent = part; pixelLabel(line); fingerprint.append(line);
+    }
+    document.getElementById('endpoint').textContent = value.endpoint;
+  }
+}
+function connection(value) {
+  document.getElementById('connection').textContent = value.state + (value.reason ? ' · ' + value.reason : '');
+  if (value.state === 'Conectado') refresh();
+}
+let refreshVersion = 0;
+async function refresh() {
+  const version = ++refreshVersion;
+  try {
+    const result = await invoke('attention_list');
+    if (version !== refreshVersion) return;
+    document.getElementById('attention-error').textContent = '';
+    const c = result.counts;
+    document.getElementById('counts').textContent = `⚑ ${c.attention} pendientes · Te necesita: ${c.needs_you} · Falló: ${c.failed} · Terminó: ${c.finished} · Aviso: ${c.notice}`;
+    const container = document.getElementById('items');
+    container.replaceChildren();
+    for (const item of result.items) {
+      const card = document.createElement('article'); card.className = 'attention-card';
+      const title = document.createElement('h3'); title.textContent = item.title; card.append(title);
+      const meta = document.createElement('p'); meta.textContent = `${item.node} · ${item.session} · ${item.kind_label} · ${item.age}`; card.append(meta);
+      if (item.detail) { const detail = document.createElement('p'); detail.textContent = item.detail; card.append(detail); }
+      const note = document.createElement('input'); note.placeholder = 'Nota opcional'; note.setAttribute('aria-label', 'Nota opcional'); card.append(note);
+      for (const [label, dismiss] of [['Resolver', false], ['Descartar', true]]) {
+        const button = document.createElement('button'); button.textContent = label;
+        button.addEventListener('click', async () => {
+          button.disabled = true;
+          try { await invoke('attention_resolve', { id: item.id, note: note.value || null, dismiss }); await refresh(); }
+          catch (error) { document.getElementById('attention-error').textContent = String(error); }
+          finally { button.disabled = false; }
+        });
+        card.append(button);
+      }
+      container.append(card);
+    }
+    if (!result.items.length) container.textContent = 'No hay pendientes.';
+  } catch (error) { if (version === refreshVersion) document.getElementById('attention-error').textContent = String(error); }
+}
+async function init() {
+  await listen('show-pending', () => selectTab('pending'));
+  await listen('pairing', event => pairing(event.payload));
+  await listen('conn-state', event => connection(event.payload));
+  await listen('attention-changed', refresh);
+  const snapshot = await invoke('bridge_snapshot');
+  if (snapshot.pairing) pairing(snapshot.pairing);
+  if (snapshot['conn-state']) connection(snapshot['conn-state']);
+}
+init().catch(error => { document.getElementById('connection').textContent = 'Sin conexión · ' + error; });

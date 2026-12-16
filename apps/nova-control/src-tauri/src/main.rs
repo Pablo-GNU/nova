@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bridge;
 mod tray;
 
 use tauri::{
@@ -31,6 +32,12 @@ fn set_attention(app: &tauri::AppHandle, attention: bool) -> tauri::Result<()> {
 
 fn main() {
     tauri::Builder::default()
+        .manage(bridge::Bridge::default())
+        .invoke_handler(tauri::generate_handler![
+            bridge::bridge_snapshot,
+            bridge::attention_list,
+            bridge::attention_resolve
+        ])
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_main(app)
         }))
@@ -76,6 +83,7 @@ fn main() {
                 })
                 .build(app)?;
             set_attention(app.handle(), false)?;
+            tauri::async_runtime::spawn(bridge::start(app.handle().clone()));
             Ok(())
         })
         .on_window_event(|window, event| {
