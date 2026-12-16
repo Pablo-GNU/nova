@@ -83,7 +83,9 @@ function render(size, attention = false) {
   }
   return encode(size, pixels);
 }
-mkdirSync(icons, { recursive: true }); mkdirSync(distAssets, { recursive: true });
+// Icon generation is opt-in: the normal asset copy must not rewrite Tauri icons.
+if (process.argv.includes('--icons')) {
+mkdirSync(icons, { recursive: true });
 for (const [file, size, attention] of [['32x32.png', 32], ['128x128.png', 128], ['128x128@2x.png', 256], ['icon.png', 512], ['tray.png', 32], ['tray-attention.png', 32, true]]) {
   writeFileSync(icons + file, render(size, attention));
 }
@@ -99,5 +101,7 @@ images.forEach((image, index) => {
   offset += image.length;
 });
 writeFileSync(icons + 'icon.ico', Buffer.concat([directory, ...images]));
-for (const name of ['avatar-cut.png', 'gentleman-cut.png']) copyFileSync(assets + name, distAssets + name);
-console.log('Generated 6 PNG icons, ICO (16, 32, 48, 256) and 2 avatar assets.');
+}
+mkdirSync(distAssets, { recursive: true });
+for (const name of ['avatar-cut.png', 'gentleman-cut.png', 'avatar-base.png', 'avatar-jaw.png', 'avatar-mouth-open.png', 'gentleman-eyes.png', 'gentleman-moustache.png']) copyFileSync(assets + name, distAssets + name);
+console.log('Copied 7 avatar assets.' + (process.argv.includes('--icons') ? ' Generated 6 PNG icons and ICO.' : ''));

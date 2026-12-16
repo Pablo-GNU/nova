@@ -1,0 +1,177 @@
+(() => {
+// Geometry and self-measuring layout ported from the approved 04 artboard.
+const FACE_BOXES={pablo:{x:.10,y:0,width:.80,height:.73},gentle:{x:0,y:.17,width:1,height:.68}};
+const FACE_MARGIN=8;
+function faceBox(box,gentle){const f=FACE_BOXES[gentle?'gentle':'pablo'];return {x:box.x+box.width*f.x,y:box.y+box.height*f.y,width:box.width*f.width,height:box.height*f.height}}
+function separated(a,b,margin=FACE_MARGIN){return a.x+a.width+margin<=b.x||b.x+b.width+margin<=a.x||a.y+a.height+margin<=b.y||b.y+b.height+margin<=a.y}
+function avoidFace(box,face,frameWidth,kind){if(separated(box,face))return box;const right=face.x+face.width+FACE_MARGIN,available=frameWidth-right-14;if(kind==='composer'&&available>=120)return {...box,x:right,width:Math.min(box.width,available)};const top=face.y-FACE_MARGIN-box.height;if(top>=8)return {...box,y:top};return {...box,x:right,width:Math.max(1,Math.min(box.width,available))}}
+function boxesOverlap(a,b){return a.left<b.right&&a.right>b.left&&a.top<b.bottom&&a.bottom>b.top}
+function historyViewportHeight(historyTop,balloonTop){return Math.max(0,Math.min(270,balloonTop-historyTop-13))}
+function wholeLines(scrollHeight,lineHeight,min,max){return Math.max(min,Math.min(max,Math.ceil((scrollHeight-1)/lineHeight)))}
+function historyPriority(faceTop,requiredHeight){return Math.max(0,Math.min(180,faceTop-8-requiredHeight-22))}
+function sideHistoryPriority(frameHeight,requiredHeight,inputTop){return Math.max(0,Math.min(180,frameHeight-Math.ceil(requiredHeight/.65),inputTop-12-requiredHeight-22))}
+function gentlemanSidePoint(box){return {x:box.x+box.width*.994,y:box.y+box.height*((56.5+130)/320)}}
+const GENTLE_EYES={leftRight:149,rightLeft:174,centerY:69,imageWidth:320,imageHeight:207};
+function mouthPoint(box,gentle){const e=GENTLE_EYES;return {x:box.x+box.width*(gentle?(e.leftRight+e.rightLeft)/(2*e.imageWidth):.814),y:box.y+box.height*(gentle?((e.imageWidth-e.imageHeight)/2+e.centerY)/e.imageWidth:.52)}}
+function placeNova(box,face,point,frameWidth,frameHeight,forceAbove=false){const space=frameWidth-(face.x+face.width)-14;if(!forceAbove&&space>=178){const gap=Math.min(32,space-170),width=Math.min(box.width,space-gap);return {x:face.x+face.width+gap,y:Math.max(8,Math.min(frameHeight-box.height-8,point.y-box.height/2)),width,height:box.height,mode:'side'}}const width=Math.min(box.width,frameWidth-24);return {x:Math.max(12,Math.min(point.x-35,frameWidth-width-12)),y:Math.max(8,face.y-8-box.height),width,height:box.height,mode:'above'}}
+function tailGeometry(w,h,type,tip){if(type==='nova-above'){const x=Math.max(24,Math.min(w-24,tip.x));return {x1:x-12,y1:h-3,x2:x+12,y2:h-3,tip}}const center=Math.max(24,Math.min(h-27,tip.y-35));return {x1:3,y1:center+12,x2:3,y2:center-12,tip}}
+function balloonPath(w,h,type,tip){const r=8,b=h-3,right=w-3,t=tailGeometry(w,h,type,tip);let d=`M ${r} 3 H ${right-r} V 5 H ${right} V ${b-r} H ${right-3} V ${b} `;if(type==='user')d+=`H ${right-25} L ${right-8} ${b+20} L ${right-55} ${b} `;if(type==='nova-above')d+=`H ${t.x2} L ${tip.x} ${tip.y} L ${t.x1} ${b} `;d+=`H ${r} V ${b-3} H 3 `;if(type==='nova')d+=`V ${t.y1} L ${tip.x} ${tip.y} L 3 ${t.y2} `;d+=`V ${r} H ${r} Z`;return d}
+const eyeCache=new WeakMap();
+function eyeOverlap(frame){if(!frame.classList.contains('gentle')||!frame.querySelector('.nova-line'))return 0;const tri=frame._eyeTriangle,img=frame.querySelector('.art img');if(!tri||!img||!img.complete||!img.naturalWidth)return 1;try{let pixels=eyeCache.get(img);if(!pixels){const canvas=document.createElement('canvas');canvas.width=img.naturalWidth;canvas.height=img.naturalHeight;const context=canvas.getContext('2d',{willReadFrequently:true});context.drawImage(img,0,0);pixels=context.getImageData(0,0,canvas.width,canvas.height);eyeCache.set(img,pixels)}const {a,b,c,sprite}=tri,scale=Math.min(sprite.width/pixels.width,sprite.height/pixels.height),left=sprite.x+(sprite.width-pixels.width*scale)/2,top=sprite.y+(sprite.height-pixels.height*scale)/2,cross=(p,u,v)=>(p.x-v.x)*(u.y-v.y)-(u.x-v.x)*(p.y-v.y),distance=(p,u,v)=>{const dx=v.x-u.x,dy=v.y-u.y,t=Math.max(0,Math.min(1,((p.x-u.x)*dx+(p.y-u.y)*dy)/(dx*dx+dy*dy)));return Math.hypot(p.x-u.x-t*dx,p.y-u.y-t*dy)};for(let y=0;y<=GENTLE_EYES.centerY+4;y++)for(let x=0;x<pixels.width;x++){if(pixels.data[(y*pixels.width+x)*4+3]<17)continue;const p={x:left+(x+.5)*scale,y:top+(y+.5)*scale},d=[cross(p,a,b),cross(p,b,c),cross(p,c,a)],inside=!(d.some(v=>v<0)&&d.some(v=>v>0));if(inside||Math.min(distance(p,a,b),distance(p,b,c),distance(p,c,a))<=2.5)return 1}return 0}catch(e){return 1}}
+function visibleRect(el,clip){const r=el.getBoundingClientRect();if(!clip)return r;const c=clip.getBoundingClientRect(),v={left:Math.max(r.left,c.left),right:Math.min(r.right,c.right),top:Math.max(r.top,c.top),bottom:Math.min(r.bottom,c.bottom)};return v.right>v.left&&v.bottom>v.top?v:null}
+function scrollbarState(owner,content){if(!owner||!content)return {bad:0,double:0,dead:0};const style=getComputedStyle(content),needed=content.scrollHeight>content.clientHeight+1,native=needed&&['auto','scroll'].includes(style.overflowY)&&style.scrollbarWidth!=='none'&&getComputedStyle(content,'::-webkit-scrollbar').display!=='none',bars=[...owner.querySelectorAll(':scope > .pixel-scrollbar')].filter(el=>!el.hidden&&el.getBoundingClientRect().width>0&&el.getBoundingClientRect().height>0);let dead=0;for(const bar of bars){const thumb=bar.querySelector('.thumb');if(!thumb){dead++;continue}const track=bar.getBoundingClientRect(),t=thumb.getBoundingClientRect(),travel=track.height-t.height,expected=content.scrollTop/Math.max(1,content.scrollHeight-content.clientHeight),actual=travel>0?(t.top-track.top)/travel:0;if(Math.abs(expected-actual)>.1)dead++}return {bad:needed&&!native&&!bars.length?1:0,double:(native?1:0)+bars.length>1?1:0,dead}}
+function resizeHistory(frame){const history=frame.querySelector('.history-scroll'),balloon=frame.querySelector('.nova-line'),composer=frame.querySelector('.composer'),hr=history&&history.getBoundingClientRect(),nr=balloon&&balloon.getBoundingClientRect();frame.dataset.historyBottom=hr?String(hr.bottom):'';frame.dataset.currentTop=nr?String(nr.top):'';const nodes=[...frame.querySelectorAll('.history-scroll .old,.history-scroll .user-line,.history-scroll .history-item,.stage .nova-line,.stage .composer')],rects=nodes.map(el=>visibleRect(el,el.closest('.history-scroll'))).filter(Boolean);if(frame._faceRect)rects.push(frame._faceRect);let count=0;for(let i=0;i<rects.length;i++)for(let j=i+1;j<rects.length;j++)if(boxesOverlap(rects[i],rects[j]))count++;const sticker=frame.querySelector('.nova-line .burst');if(sticker){const sr=sticker.getBoundingClientRect();for(const el of frame.querySelectorAll('.history-scroll span,.nova-line > span,.composer .input')){const tr=visibleRect(el,el.closest('.history-scroll'));if(tr&&boxesOverlap(sr,tr))count++}if(frame._faceRect&&boxesOverlap(sr,frame._faceRect))count++;for(const el of frame.querySelectorAll('.history-scroll .old,.history-scroll .user-line,.history-scroll .history-item,.composer')){const r=visibleRect(el,el.closest('.history-scroll'));if(r&&boxesOverlap(sr,r))count++}}frame.dataset.overlap=String(count);const states=[scrollbarState(balloon,balloon&&balloon.querySelector(':scope > span')),scrollbarState(composer,composer&&composer.querySelector('.input')),scrollbarState(history,history)];frame.dataset.textOverflowUnscrollable=String(states.reduce((n,x)=>n+x.bad,0));frame.dataset.doubleScrollbars=String(states.reduce((n,x)=>n+x.double,0));frame.dataset.deadScrollbars=String(states.reduce((n,x)=>n+x.dead,0));let halfLine=false;for(const el of frame.querySelectorAll('.nova-line > span,.composer .input')){const st=getComputedStyle(el),line=parseFloat(st.lineHeight),padding=parseFloat(st.paddingTop)+parseFloat(st.paddingBottom),content=el.clientHeight-padding;if(line>0&&Math.abs(content-Math.round(content/line)*line)>1)halfLine=true}frame.dataset.halfLine=halfLine?'1':'0';const current=balloon&&balloon.querySelector(':scope > span');if(current){const st=getComputedStyle(current),line=parseFloat(st.lineHeight),padding=parseFloat(st.paddingTop)+parseFloat(st.paddingBottom);frame.dataset.currentLines=line>0?String(Math.max(0,Math.floor((current.clientHeight-padding+1)/line))):'0'}else frame.dataset.currentLines='0';frame.dataset.tailEyeOverlap=String(eyeOverlap(frame));let clipped=false;if(history&&hr)history.querySelectorAll('.history-item span').forEach(span=>{for(const r of span.getClientRects())if((r.top<hr.top&&r.bottom>hr.top+32)||(r.top<hr.bottom-32&&r.bottom>hr.bottom))clipped=true});frame.dataset.clippedText=clipped?'1':'0';const all=[...document.querySelectorAll('.frame')];document.body.dataset.overlaps=String(all.reduce((n,f)=>n+Number(f.dataset.overlap||0),0));document.body.dataset.tailEyeOverlaps=String(all.reduce((n,f)=>n+Number(f.dataset.tailEyeOverlap||0),0));document.body.dataset.clippedTexts=String(all.reduce((n,f)=>n+Number(f.dataset.clippedText||0),0));document.body.dataset.textOverflowUnscrollable=String(all.reduce((n,f)=>n+Number(f.dataset.textOverflowUnscrollable||0),0));document.body.dataset.halfLines=String(all.reduce((n,f)=>n+Number(f.dataset.halfLine||0),0));document.body.dataset.doubleScrollbars=String(all.reduce((n,f)=>n+Number(f.dataset.doubleScrollbars||0),0));document.body.dataset.deadScrollbars=String(all.reduce((n,f)=>n+Number(f.dataset.deadScrollbars||0),0));document.body.dataset.abovePlacements=String(all.filter(f=>f.classList.contains('gentle')&&f.dataset.novaPlacement==='above').length)}
+const art=(g)=>g?'<img class="layer" draggable="false" src="assets/gentleman-eyes.png" alt=""><img class="layer moustache" draggable="false" src="assets/gentleman-moustache.png" alt="">':'<img class="layer" draggable="false" src="assets/avatar-base.png" alt=""><img class="layer interior" draggable="false" src="assets/avatar-mouth-open.png" alt=""><img class="layer jaw" draggable="false" src="assets/avatar-jaw.png" alt="">';
+function prepareLines(frame){const history=frame.querySelector('.history-scroll'),balloon=frame.querySelector('.nova-line'),text=balloon&&balloon.querySelector(':scope > span'),input=frame.querySelector('.composer .input'),gentle=frame.classList.contains('gentle');if(input){input.style.height='auto';const style=getComputedStyle(input),line=parseFloat(style.lineHeight),padding=parseFloat(style.paddingTop)+parseFloat(style.paddingBottom);if(line>0)input.style.height=(wholeLines(input.scrollHeight-padding,line,3,4)*line+padding)+'px'}if(!balloon||!text||!history)return;text.style.height='auto';const style=getComputedStyle(text),line=parseFloat(style.lineHeight),padding=parseFloat(style.paddingTop)+parseFloat(style.paddingBottom);if(!(line>0))return;const limit=frame.classList.contains('narrow')?7:9,lines=wholeLines(text.scrollHeight-padding,line,1,limit);text.style.height=(lines*line+padding)+'px';const bstyle=getComputedStyle(balloon),choices=balloon.querySelector('.choices'),choiceHeight=choices?choices.getBoundingClientRect().height+parseFloat(getComputedStyle(choices).marginTop):0,required=lines*line+padding+parseFloat(bstyle.paddingTop)+parseFloat(bstyle.paddingBottom)+choiceHeight+4,art=frame.querySelector('.art').getBoundingClientRect(),outer=frame.getBoundingClientRect(),stage=frame.querySelector('.stage'),sprite={x:art.left-outer.left-frame.clientLeft,y:art.top-outer.top-frame.clientTop,width:art.width,height:art.height},face=faceBox(sprite,gentle),space=stage.clientWidth-(face.x+face.width)-14,composer=frame.querySelector('.composer').getBoundingClientRect(),inputTop=composer.top-outer.top-frame.clientTop;history.style.flexBasis=(gentle&&space<178?historyPriority(face.y,required):sideHistoryPriority(frame.clientHeight,required,inputTop))+'px'}
+function draw(frame){prepareLines(frame);const stage=frame.querySelector('.stage'),frameRect=stage.getBoundingClientRect(),originX=frameRect.left+stage.clientLeft,originY=frameRect.top+stage.clientTop,image=frame.querySelector('.art').getBoundingClientRect(),gentle=frame.classList.contains('gentle');const sprite={x:image.left-originX,y:image.top-originY,width:image.width,height:image.height},face=faceBox(sprite,gentle),sideFits=stage.clientWidth-(face.x+face.width)-14>=178,point=gentle&&sideFits?gentlemanSidePoint(sprite):mouthPoint(sprite,gentle);frame._faceRect={left:originX+face.x,right:originX+face.x+face.width,top:originY+face.y,bottom:originY+face.y+face.height};const nova=stage.querySelector('.nova-line');if(nova)nova.style.maxHeight=Math.max(80,Math.min(stage.clientHeight*.65,gentle&&!sideFits?face.y-30:stage.clientHeight*.65))+'px';const elements=[...frame.querySelectorAll('[data-tail]')].sort((a,b)=>Number(b.classList.contains('composer'))-Number(a.classList.contains('composer')));elements.forEach(el=>{if(el.closest('.history-scroll')){const r=el.getBoundingClientRect();el.querySelector('path').setAttribute('d',balloonPath(r.width,r.height,'none',{x:0,y:0}));return}let b=el.getBoundingClientRect(),box={x:b.left-originX,y:b.top-originY,width:b.width,height:b.height},type=el.dataset.tail,placed=box;if(type==='nova'){placed=placeNova(box,face,point,stage.clientWidth,stage.clientHeight,gentle&&!sideFits);frame.dataset.novaPlacement=placed.mode;type=placed.mode==='above'?'nova-above':'nova'}else if(el.classList.contains('composer')){if(!separated(box,face)){const y=face.y+face.height+FACE_MARGIN;placed=y+box.height<=stage.clientHeight-4?{...box,y}:avoidFace(box,face,stage.clientWidth,'balloon')}}else placed=avoidFace(box,face,frame.clientWidth,'balloon');if(!el.classList.contains('composer')){const cr=frame.querySelector('.composer').getBoundingClientRect(),obstacle={left:cr.left-originX-12,right:cr.right-originX+12,top:cr.top-originY-12,bottom:cr.bottom-originY+32},candidate={left:placed.x,right:placed.x+placed.width,top:placed.y,bottom:placed.y+placed.height};if(boxesOverlap(candidate,obstacle))placed={...placed,y:Math.max(8,obstacle.top-placed.height)}}if(placed.x!==box.x||placed.y!==box.y||placed.width!==box.width){el.style.left=placed.x+'px';el.style.top=placed.y+'px';el.style.right='auto';el.style.bottom='auto';el.style.width=placed.width+'px';b=el.getBoundingClientRect();box={x:b.left-originX,y:b.top-originY,width:b.width,height:b.height}}const target=point;const tip={x:target.x-box.x,y:target.y-box.y};el.querySelector('path').setAttribute('d',balloonPath(box.width,box.height,type,tip));if(el.dataset.tail==='nova'){const overlay=frame.querySelector('.gentle-tail');if(overlay){const show=gentle&&type==='nova-above';overlay.hidden=!show;if(gentle){const t=tailGeometry(box.width,box.height,type,tip);frame._eyeTriangle={a:{x:box.x+t.x1,y:box.y+t.y1},b:{x:box.x+tip.x,y:box.y+tip.y},c:{x:box.x+t.x2,y:box.y+t.y2},sprite};if(show)overlay.querySelector('path').setAttribute('d',`M ${box.x+t.x1} ${box.y+t.y1} L ${box.x+tip.x} ${box.y+tip.y} L ${box.x+t.x2} ${box.y+t.y2} Z`)}}}});resizeHistory(frame)}
+
+let frame, history, stage, current, character, observer, generation = 0;
+function requireFrame() {
+  if (!frame) throw new Error('Comic.init(rootEl) must be called first');
+}
+function relayout() {
+  requireFrame();
+  if (!frame.getBoundingClientRect().width || !frame.getBoundingClientRect().height) return;
+  frame.classList.toggle('narrow', frame.clientWidth <= 600);
+  frame.querySelectorAll('[data-tail]').forEach(el => {
+    ['left', 'right', 'top', 'bottom', 'width'].forEach(key => el.style.removeProperty(key));
+  });
+  draw(frame);
+  history.querySelectorAll('.history-item').forEach(el => {
+    const box = el.getBoundingClientRect();
+    el.querySelector('path').setAttribute('d', balloonPath(box.width, box.height, 'none', {x: 0, y: 0}));
+  });
+}
+function init(rootEl) {
+  if (!rootEl) throw new Error('Comic.init requires a frame');
+  if (observer) observer.disconnect();
+  frame = rootEl;
+  history = frame.querySelector('.history-scroll');
+  stage = frame.querySelector('.stage');
+  current = frame.querySelector('.nova-line');
+  character = frame.querySelector('.art');
+  if (!history || !stage || !current || !character || !frame.querySelector('.composer .input')) {
+    throw new Error('Comic frame is incomplete');
+  }
+  current.remove();
+  history.addEventListener('scroll', () => resizeHistory(frame));
+  history.addEventListener('wheel', event => {
+    if (event.ctrlKey) return;
+    const before = history.scrollTop;
+    history.scrollTop += event.deltaY;
+    if (history.scrollTop !== before) event.preventDefault();
+  }, {passive: false});
+  history.addEventListener('keydown', event => {
+    const amount = event.key === 'ArrowDown' ? 40 : event.key === 'ArrowUp' ? -40 :
+      event.key === 'PageDown' ? history.clientHeight : event.key === 'PageUp' ? -history.clientHeight : 0;
+    if (amount) { history.scrollTop += amount; event.preventDefault(); }
+  });
+  observer = new ResizeObserver(() => relayout());
+  observer.observe(frame);
+  frame.querySelector('.composer .input').addEventListener('input', relayout);
+  if (document.fonts) document.fonts.ready.then(() => {
+    relayout();
+    history.scrollTop = history.scrollHeight;
+    requestAnimationFrame(relayout);
+  });
+  relayout();
+}
+function addHistory({who, text}) {
+  requireFrame();
+  const item = document.createElement('div');
+  item.className = 'history-item' + (who === 'user' ? ' user-history' : '');
+  item.dataset.tail = 'none';
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', 'balloon-bg');
+  svg.setAttribute('shape-rendering', 'crispEdges');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('class', 'shape' + (who === 'user' ? ' user' : ''));
+  svg.append(path);
+  const span = document.createElement('span');
+  span.textContent = text;
+  item.append(svg, span);
+  history.append(item);
+  relayout();
+  history.scrollTop = history.scrollHeight;
+  resizeHistory(frame);
+}
+function setCurrent({text = '', streaming = false, ping = false, options = []}) {
+  requireFrame();
+  if (!current.isConnected) stage.append(current);
+  const span = current.querySelector(':scope > span');
+  span.textContent = text;
+  current.classList.toggle('streaming', Boolean(streaming));
+  let sticker = current.querySelector('.burst');
+  if (ping && !sticker) {
+    sticker = document.createElement('div');
+    sticker.className = 'burst';
+    sticker.textContent = '¡PING!';
+    current.prepend(sticker);
+  } else if (!ping && sticker) sticker.remove();
+  current.classList.toggle('has-sticker', Boolean(ping));
+  let choices = current.querySelector('.choices');
+  if (choices) choices.remove();
+  if (options && options.length) {
+    choices = document.createElement('div');
+    choices.className = 'choices';
+    options.forEach(option => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'choice';
+      button.textContent = typeof option === 'string' ? option : option.label;
+      button.addEventListener('click', () => {
+        const input = frame.querySelector('.composer .input');
+        input.value = button.textContent === 'Decile otra cosa' ? '' : button.textContent;
+        input.focus();
+        relayout();
+      });
+      choices.append(button);
+    });
+    current.append(choices);
+  }
+  relayout();
+}
+function clearCurrent() {
+  requireFrame();
+  current.remove();
+  const overlay = frame.querySelector('.gentle-tail');
+  if (overlay) overlay.hidden = true;
+  relayout();
+}
+function setState(state) {
+  requireFrame();
+  frame.classList.remove('thinking', 'speaking', 'idle');
+  frame.classList.add(state);
+  const thought = frame.querySelector('.thought');
+  if (thought) thought.hidden = state !== 'thinking';
+  relayout();
+}
+function setTheme(theme) {
+  requireFrame();
+  const gentle = theme === 'gentleman';
+  frame.classList.toggle('gentle', gentle);
+  character.innerHTML = art(gentle);
+  character.setAttribute('aria-label', gentle ? 'Gentleman' : 'PabloGNU');
+  const toggle = frame.querySelector('.toggle');
+  if (toggle) toggle.setAttribute('aria-label', gentle ? 'Cambiar a PabloGNU' : 'Cambiar a Gentleman');
+  const ticket = ++generation;
+  relayout();
+  Promise.allSettled([...character.querySelectorAll('img')].map(img => img.decode())).then(() => {
+    if (ticket !== generation) return;
+    relayout();
+    history.scrollTop = history.scrollHeight;
+    requestAnimationFrame(() => { if (ticket === generation) relayout(); });
+  });
+}
+function measure() {
+  requireFrame();
+  relayout();
+  const keys = ['overlap', 'tailEyeOverlap', 'clippedText', 'textOverflowUnscrollable',
+    'halfLine', 'doubleScrollbars', 'deadScrollbars', 'currentLines'];
+  return Object.fromEntries(keys.map(key => [key, Number(frame.dataset[key] || 0)]));
+}
+window.Comic = {init, addHistory, setCurrent, clearCurrent, setState, setTheme, relayout, measure};
+
+})();
