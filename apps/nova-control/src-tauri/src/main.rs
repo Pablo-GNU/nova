@@ -3,17 +3,40 @@
 mod bridge;
 mod tray;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Emitter, Manager, WindowEvent,
+    Manager, WindowEvent,
 };
+static PENDING: AtomicBool = AtomicBool::new(false);
+static UNSEEN: AtomicBool = AtomicBool::new(false);
+
+fn refresh_attention(app: &tauri::AppHandle) {
+    let _ = set_attention(
+        app,
+        PENDING.load(Ordering::SeqCst) || UNSEEN.load(Ordering::SeqCst),
+    );
+}
+fn set_pending_attention(app: &tauri::AppHandle, attention: bool) {
+    PENDING.store(attention, Ordering::SeqCst);
+    refresh_attention(app);
+}
+fn set_unseen(app: &tauri::AppHandle) {
+    UNSEEN.store(true, Ordering::SeqCst);
+    refresh_attention(app);
+}
+fn clear_unseen(app: &tauri::AppHandle) {
+    UNSEEN.store(false, Ordering::SeqCst);
+    refresh_attention(app);
+}
 
 fn show_main(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        clear_unseen(app);
     }
 }
 
@@ -35,26 +58,18 @@ fn main() {
         .manage(bridge::Bridge::default())
         .invoke_handler(tauri::generate_handler![
             bridge::bridge_snapshot,
-            bridge::attention_list,
-            bridge::attention_resolve,
             bridge::chat_send,
             bridge::chat_cancel,
-            bridge::nodes_list,
-            bridge::session_list,
-            bridge::session_read,
-            bridge::session_send,
-            bridge::session_answer,
-            bridge::session_open,
-            bridge::session_close
+            bridge::presence
         ])
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_main(app)
         }))
         .setup(|app| {
             let open = MenuItem::with_id(app, "open", "Abrir", true, None::<&str>)?;
-            let pending = MenuItem::with_id(app, "pending", "Pendientes", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Cerrar app", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &pending, &quit])?;
+            let menu = Menu::with_items(app, &[&open, &quit])?;
             TrayIconBuilder::with_id("main-tray")
                 .icon(tauri::image::Image::from_bytes(include_bytes!(
                     "../icons/tray.png"
@@ -64,12 +79,6 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match tray::menu_action(event.id().as_ref()) {
                     Some(tray::Action::Open) => show_main(app),
-                    Some(tray::Action::Pending) => {
-                        show_main(app);
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.emit("show-pending", ());
-                        }
-                    }
                     Some(tray::Action::Quit) => app.exit(0),
                     None => {}
                 })
@@ -96,6 +105,9 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let WindowEvent::Focused(true) = event {
+                clear_unseen(window.app_handle());
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if tray::hide_on_close() {
                     api.prevent_close();

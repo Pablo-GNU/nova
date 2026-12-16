@@ -1,14 +1,12 @@
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Open,
-    Pending,
     Quit,
 }
 
 pub fn menu_action(id: &str) -> Option<Action> {
     match id {
         "open" => Some(Action::Open),
-        "pending" => Some(Action::Pending),
         "quit" => Some(Action::Quit),
         _ => None,
     }
@@ -25,7 +23,7 @@ mod tests {
     #[test]
     fn menu_ids_map_to_actions() {
         assert_eq!(menu_action("open"), Some(Action::Open));
-        assert_eq!(menu_action("pending"), Some(Action::Pending));
+        assert_eq!(menu_action("pending"), None);
         assert_eq!(menu_action("quit"), Some(Action::Quit));
         assert_eq!(menu_action("unknown"), None);
     }

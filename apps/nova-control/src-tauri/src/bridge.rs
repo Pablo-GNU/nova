@@ -8,15 +8,17 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 use tauri::{Emitter, Manager};
+use tauri_plugin_notification::NotificationExt;
 
 pub struct Bridge {
     snapshot: Mutex<Value>,
     client: Mutex<Option<Arc<ControlClient>>>,
     chats: Mutex<Chats>,
     next_chat: AtomicU64,
+    presence: Mutex<(Instant, Option<u64>)>,
 }
 #[derive(Default)]
 struct Chats {
@@ -30,6 +32,7 @@ impl Default for Bridge {
             client: Mutex::new(None),
             chats: Mutex::new(Chats::default()),
             next_chat: AtomicU64::new(1),
+            presence: Mutex::new((Instant::now(), None)),
         }
     }
 }
@@ -92,18 +95,36 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             .map_err(|e| e.to_string())?,
     );
     let mut changes = client.subscribe_attention();
+    let mut pushes = client.subscribe_chat_push();
     let mut connection = client.connection_state();
     *app.state::<Bridge>().client.lock().unwrap() = Some(client.clone());
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
+            match pushes.recv().await {
+                Ok(push) => push_event(&handle, &push.chat_id, push.event),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    let handle = app.clone();
+    let connected_client = client.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
             let current = connection.borrow().clone();
+            let connected = matches!(current, ConnState::Connected);
             let payload = match current {
                 ConnState::Connected => json!({"state":"Conectado"}),
                 ConnState::Connecting => json!({"state":"Conectando"}),
                 ConnState::Offline { reason } => json!({"state":"Sin conexión", "reason":reason}),
             };
             publish(&handle, "conn-state", payload);
+            if connected {
+                if let Ok(list) = connected_client.attention_list(false).await {
+                    update_tray(&handle, list.counts.attention);
+                }
+            }
             if connection.changed().await.is_err() {
                 break;
             }
@@ -112,20 +133,25 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     loop {
         match changes.recv().await {
             Ok(change) => {
-                let (attention, tooltip) = nova_control_app::tray_state(change.counts.attention);
-                let _ = super::set_attention(&app, attention);
-                if let Some(tray) = app.tray_by_id("main-tray") {
-                    let _ = tray.set_tooltip(Some(tooltip));
-                }
+                update_tray(&app, change.counts.attention);
                 publish(&app, "attention-changed", json!(change));
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                publish(&app, "attention-changed", json!({}));
+                if let Ok(list) = client.attention_list(false).await {
+                    update_tray(&app, list.counts.attention);
+                }
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         }
     }
     Ok(())
+}
+fn update_tray(app: &tauri::AppHandle, count: u64) {
+    let (attention, tooltip) = nova_control_app::tray_state(count);
+    super::set_pending_attention(app, attention);
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
 }
 fn client(app: &tauri::AppHandle) -> Result<Arc<ControlClient>, String> {
     app.state::<Bridge>()
@@ -137,7 +163,10 @@ fn client(app: &tauri::AppHandle) -> Result<Arc<ControlClient>, String> {
 }
 #[tauri::command]
 pub fn bridge_snapshot(app: tauri::AppHandle) -> Value {
-    app.state::<Bridge>().snapshot.lock().unwrap().clone()
+    let state = app.state::<Bridge>();
+    let mut snapshot = state.snapshot.lock().unwrap().clone();
+    snapshot["messages"] = json!(state.chats.lock().unwrap().transcript.messages());
+    snapshot
 }
 fn chat_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) -> bool {
     let state = app.state::<Bridge>();
@@ -229,157 +258,51 @@ pub fn chat_cancel(app: tauri::AppHandle, chat_id: String) {
     }
 }
 
-#[tauri::command]
-pub async fn attention_list(app: tauri::AppHandle) -> Result<Value, String> {
-    let list = client(&app)?
-        .attention_list(false)
-        .await
-        .map_err(|e| e.to_string())?;
-    let (attention, tooltip) = nova_control_app::tray_state(list.counts.attention);
-    let _ = super::set_attention(&app, attention);
-    if let Some(tray) = app.tray_by_id("main-tray") {
-        let _ = tray.set_tooltip(Some(tooltip));
-    }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64;
-    let mut value = serde_json::to_value(&list).map_err(|e| e.to_string())?;
-    if let Some(items) = value["items"].as_array_mut() {
-        for (item, original) in items.iter_mut().zip(&list.items) {
-            item["kind_label"] = json!(nova_control_app::kind_label(&original.kind));
-            item["age"] = json!(nova_control_app::age(
-                if original.since > 0 {
-                    original.since
-                } else {
-                    original.created_at
-                },
-                now
-            ));
+fn push_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) {
+    let (mut value, final_text) = match &event {
+        ChatEvent::Delta { text } => (json!({"kind":"delta", "text":text}), None),
+        ChatEvent::Tool { name } => (json!({"kind":"tool", "tool":name}), None),
+        ChatEvent::Final { text, aborted } => (
+            json!({"kind":"final", "text":text, "aborted":aborted}),
+            Some(text.clone()),
+        ),
+        ChatEvent::Error { code, message } => (
+            json!({"kind":"error", "code":code, "message":message}),
+            None,
+        ),
+    };
+    let state = app.state::<Bridge>();
+    let mut chats = state.chats.lock().unwrap();
+    chats.transcript.apply_push(id, &event);
+    value["chat_id"] = json!(id);
+    value["messages"] = json!(chats.transcript.messages());
+    let _ = app.emit("nova-push", value);
+    drop(chats);
+    if let Some(text) = final_text {
+        if let Some(window) = app.get_webview_window("main") {
+            if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+                super::set_unseen(app);
+                let body = nova_control_app::notification_body(&text);
+                let _ = app.notification().builder().title("Nova").body(body).show();
+            }
         }
     }
-    Ok(value)
-}
-#[tauri::command]
-pub async fn nodes_list(app: tauri::AppHandle) -> Result<Vec<String>, String> {
-    let configured = nova_control_app::settings(&state_dir()?)?.nodes;
-    let attention = client(&app)?
-        .attention_list(true)
-        .await
-        .map_err(|e| e.to_string())?;
-    let nodes = attention
-        .items
-        .into_iter()
-        .map(|item| item.node)
-        .collect::<Vec<_>>();
-    Ok(nova_control_app::merge_nodes(&configured, &nodes))
 }
 
 #[tauri::command]
-pub async fn session_list(app: tauri::AppHandle, node: String) -> Result<Value, String> {
-    let result = client(&app)?
-        .session_list(&node)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(json!(result))
-}
-
-#[tauri::command]
-pub async fn session_read(
-    app: tauri::AppHandle,
-    node: String,
-    session: String,
-    since: Option<u64>,
-) -> Result<Value, String> {
-    let result = client(&app)?
-        .session_read(&node, &session, since, None)
-        .await
-        .map_err(|e| e.to_string())?;
-    let lines: Vec<_> = result
-        .records
-        .iter()
-        .flat_map(|entry| nova_control_app::render_session_record(&entry.record))
-        .collect();
-    let questions: Vec<_> = result
-        .questions
-        .iter()
-        .flat_map(nova_control_app::render_session_record)
-        .collect();
-    let mut cursor = nova_control_app::SessionCursor::default();
-    if let Some(since) = since {
-        cursor.advance(since);
+pub async fn presence(app: tauri::AppHandle, active: bool) -> Result<(), String> {
+    let client = client(&app)?;
+    let state = app.state::<Bridge>();
+    {
+        let mut presence = state.presence.lock().unwrap();
+        let now = presence.0.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        if !nova_control_app::should_send(now, presence.1, active) {
+            return Ok(());
+        }
+        if active {
+            presence.1 = Some(now);
+        }
     }
-    cursor.advance(result.seq);
-    Ok(
-        json!({"state": result.state, "cursor": cursor.since(), "lines": lines, "questions": questions}),
-    )
-}
-
-#[tauri::command]
-pub async fn session_send(
-    app: tauri::AppHandle,
-    node: String,
-    session: String,
-    text: String,
-) -> Result<Value, String> {
-    Ok(json!(client(&app)?
-        .session_send(&node, &session, &text)
-        .await
-        .map_err(|e| e.to_string())?))
-}
-
-#[tauri::command]
-pub async fn session_answer(
-    app: tauri::AppHandle,
-    node: String,
-    session: String,
-    question_id: String,
-    answer: String,
-    value: Option<String>,
-) -> Result<Value, String> {
-    let answer = nova_control_app::parse_session_answer(&answer, value).map_err(str::to_owned)?;
-    Ok(json!(client(&app)?
-        .session_answer(&node, &session, &question_id, answer)
-        .await
-        .map_err(|e| e.to_string())?))
-}
-
-#[tauri::command]
-pub async fn session_open(
-    app: tauri::AppHandle,
-    node: String,
-    cwd: String,
-    title: Option<String>,
-    prompt: Option<String>,
-) -> Result<Value, String> {
-    Ok(json!(client(&app)?
-        .session_open(&node, &cwd, title, prompt)
-        .await
-        .map_err(|e| e.to_string())?))
-}
-
-#[tauri::command]
-pub async fn session_close(
-    app: tauri::AppHandle,
-    node: String,
-    session: String,
-) -> Result<Value, String> {
-    Ok(json!(client(&app)?
-        .session_close(&node, &session)
-        .await
-        .map_err(|e| e.to_string())?))
-}
-
-#[tauri::command]
-pub async fn attention_resolve(
-    app: tauri::AppHandle,
-    id: i64,
-    note: Option<String>,
-    dismiss: bool,
-) -> Result<(), String> {
-    client(&app)?
-        .attention_resolve(id, note, dismiss)
-        .await
-        .map_err(|e| e.to_string())
+    client.presence(active).await;
+    Ok(())
 }
