@@ -259,6 +259,14 @@ function clearCurrent() {
   if (overlay) overlay.hidden = true;
   relayout();
 }
+function resetConversation() {
+  requireFrame();
+  actionable.clear();
+  history.replaceChildren();
+  clearCurrent();
+  refreshAsks();
+  setState('idle');
+}
 function setState(state) {
   requireFrame();
   frame.classList.remove('thinking', 'speaking', 'idle');
@@ -291,6 +299,6 @@ function measure() {
     'halfLine', 'doubleScrollbars', 'deadScrollbars', 'currentLines'];
   return Object.fromEntries(keys.map(key => [key, Number(frame.dataset[key] || 0)]));
 }
-window.Comic = {init, addHistory, setCurrent, clearCurrent, setState, setTheme, relayout, measure, shouldFollow, slotFor, balloonRect, renderMarkdown, refreshAsks};
+window.Comic = {init, addHistory, setCurrent, clearCurrent, resetConversation, setState, setTheme, relayout, measure, shouldFollow, slotFor, balloonRect, renderMarkdown, refreshAsks};
 
 })();

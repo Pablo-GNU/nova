@@ -22,6 +22,8 @@ const form = document.getElementById('chat-form');
 const led = document.getElementById('connection');
 let online = false, streaming = false, chatId = null, sending = false;
 let currentText = '', pushId = null, queuedEvents = [], currentAsks = [];
+let changingConversation = false, initialSnapshotReady = false, mutationEvents = [];
+let conversations = null;
 const seenAsks = new Set(), asksByAttention = new Map(), resolvedAttention = new Set();
 function attentionChanged(value) {
   const item = value && value.item;
@@ -31,8 +33,9 @@ function attentionChanged(value) {
   if (ask) { ask.resolved = true; Comic.refreshAsks(); }
 }
 async function answerAsk(ask, choice) {
-  if (ask.busy || ask.resolved || !online || !ask.options.includes(choice)) return;
+  if (changingConversation || ask.busy || ask.resolved || !online || !ask.options.includes(choice)) return;
   ask.busy = true;
+  controls();
   Comic.refreshAsks();
   try {
     if (!ask.answered) {
@@ -53,6 +56,7 @@ async function answerAsk(ask, choice) {
   } finally {
     ask.busy = false;
     Comic.refreshAsks();
+    controls();
   }
 }
 let theme = 'linux-1';
@@ -89,11 +93,39 @@ function pairing(value) {
   }
 }
 function controls() {
-  input.disabled = !online || streaming;
-  send.disabled = !online || streaming;
+  input.disabled = !online || streaming || changingConversation;
+  send.disabled = !online || streaming || changingConversation;
   stop.hidden = !streaming;
   stop.disabled = !chatId;
+  if (conversations) conversations.update();
 }
+function canChangeConversation() {
+  return online && initialSnapshotReady && !streaming && !changingConversation && ![...asksByAttention.values()].some(ask => ask.busy);
+}
+async function mutateConversation(name, args) {
+  if (!canChangeConversation()) throw new Error('Esperá a que termine la operación actual.');
+  changingConversation = true;
+  mutationEvents = [];
+  controls();
+  let snapshot, applied = false;
+  try {
+    snapshot = await invoke(name, args);
+    if (!snapshot || !Array.isArray(snapshot.messages) || !Number.isSafeInteger(snapshot.transcript_version)) throw new Error('Respuesta de conversación inválida');
+    Comic.resetConversation();
+    currentText = ''; currentAsks = []; pushId = null; chatId = null; queuedEvents = [];
+    seenAsks.clear(); asksByAttention.clear();
+    restoreMessages(snapshot.messages);
+    applied = true;
+  } finally {
+    const pending = mutationEvents; mutationEvents = [];
+    changingConversation = false;
+    for (const [handler, payload] of pending) {
+      if (!applied || !Number.isSafeInteger(payload.version) || payload.version > snapshot.transcript_version) handler(payload);
+    }
+    controls();
+  }
+}
+if (window.Conversations) conversations = window.Conversations.create({invoke, canChange: canChangeConversation, mutate: mutateConversation});
 function archiveCurrent() {
   if (currentText || currentAsks.length) Comic.addHistory(currentAsks.length ? {who: 'nova', text: currentText, asks: currentAsks, onAnswer: answerAsk} : {who: 'nova', text: currentText});
   currentText = '';
@@ -107,7 +139,15 @@ function showError(message) {
 form.addEventListener('submit', async event => {
   event.preventDefault();
   const text = input.value.trim();
-  if (!online || streaming || !text) return;
+  if (!online || streaming || changingConversation || !text) return;
+  const command = window.Conversations && window.Conversations.classify(text);
+  if (command) {
+    if (!canChangeConversation()) return;
+    input.value = '';
+    if (command === 'new') await conversations.newConversation();
+    else await conversations.open();
+    return;
+  }
   archiveCurrent();
   Comic.addHistory({who: 'user', text});
   Comic.clearCurrent();
@@ -251,6 +291,7 @@ async function init() {
   function receive(handler, payload) {
     transcriptEvents++;
     if (loading) pending.push([handler, payload]);
+    else if (changingConversation) mutationEvents.push([handler, payload]);
     else handler(payload);
   }
   await listen('chat-event', event => receive(chatEvent, event.payload));
@@ -268,6 +309,8 @@ async function init() {
   }
   if (versions[1] === pairingEvents && snapshot.pairing) pairing(snapshot.pairing);
   if (versions[2] === connectionEvents && snapshot['conn-state']) connection(snapshot['conn-state']);
+  initialSnapshotReady = true;
+  controls();
 }
 controls();
 init().catch(error => { connection({state: 'Sin conexión', reason: String(error)}); });

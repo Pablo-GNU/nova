@@ -1,4 +1,32 @@
 #[derive(Default)]
+pub struct Gate {
+    active_chats: usize,
+    mutating: bool,
+}
+
+impl Gate {
+    pub fn start_chat(&mut self) -> bool {
+        if self.mutating { return false; }
+        self.active_chats += 1;
+        true
+    }
+
+    pub fn finish_chat(&mut self) {
+        self.active_chats -= 1;
+    }
+
+    pub fn start_mutation(&mut self) -> bool {
+        if self.mutating || self.active_chats != 0 { return false; }
+        self.mutating = true;
+        true
+    }
+
+    pub fn finish_mutation(&mut self) {
+        self.mutating = false;
+    }
+}
+
+#[derive(Default)]
 pub struct Choices(Vec<(usize, String)>);
 
 impl Choices {
@@ -16,6 +44,24 @@ impl Choices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mutation_and_chat_are_mutually_exclusive_until_chat_finishes() {
+        let mut gate = Gate::default();
+        assert!(gate.start_chat());
+        assert!(gate.start_chat());
+        assert!(!gate.start_mutation());
+        gate.finish_chat();
+        assert!(!gate.start_mutation());
+        gate.finish_chat();
+        assert!(gate.start_mutation());
+        assert!(!gate.start_mutation());
+        assert!(!gate.start_chat());
+        gate.finish_mutation();
+        assert!(gate.start_chat());
+        gate.finish_chat();
+        assert!(gate.start_mutation());
+    }
 
     #[test]
     fn choices_remain_at_their_original_positions_in_later_snapshots() {

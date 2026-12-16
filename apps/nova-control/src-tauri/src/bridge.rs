@@ -29,6 +29,8 @@ struct Chats {
     in_flight: HashSet<i64>,
     version: u64,
     choices: super::transcript::Choices,
+    retained_pushes: Vec<Value>,
+    gate: super::transcript::Gate,
 }
 impl Chats {
     fn resolve(&mut self, id: i64) {
@@ -52,8 +54,25 @@ impl Chats {
                 messages,
                 |choice| json!({"role":"user", "origin":"choice", "text":choice, "lines":[]}),
             );
+            let retained = self.retained_pushes.iter().filter_map(|message| {
+                let mut message = message.clone();
+                let asks = message["chat_id"].as_str().and_then(|id| self.asks.get(id))?;
+                if asks.is_empty() { return None; }
+                message["asks"] = json!(asks);
+                Some(message)
+            });
+            messages.splice(0..0, retained);
         }
         messages
+    }
+    fn reset_transcript(&mut self) {
+        self.retained_pushes = self.messages().as_array().unwrap().iter()
+            .filter(|message| message["origin"] == "push"
+                && message["asks"].as_array().is_some_and(|asks| !asks.is_empty()))
+            .cloned().collect();
+        self.transcript = Default::default();
+        self.choices = Default::default();
+        self.version += 1;
     }
 }
 impl Default for Bridge {
@@ -198,6 +217,55 @@ fn client(app: &tauri::AppHandle) -> Result<Arc<ControlClient>, String> {
         .ok_or_else(|| "Sin conexión".into())
 }
 #[tauri::command]
+pub async fn conversation_list(
+    app: tauri::AppHandle,
+    cursor: Option<String>,
+) -> Result<Value, String> {
+    client(&app)?
+        .conversation_list(cursor)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+struct MutationGuard<'a>(&'a Bridge);
+impl Drop for MutationGuard<'_> {
+    fn drop(&mut self) {
+        self.0.chats.lock().unwrap().gate.finish_mutation();
+    }
+}
+
+async fn conversation_mutation(app: tauri::AppHandle, id: Option<String>) -> Result<Value, String> {
+    let client = client(&app)?;
+    let state = app.state::<Bridge>();
+    {
+        let mut chats = state.chats.lock().unwrap();
+        if !chats.gate.start_mutation() {
+            return Err("Hay una conversación en curso".into());
+        }
+    }
+    let _guard = MutationGuard(&state);
+    let mut result = match id {
+        Some(id) => client.conversation_switch(id).await,
+        None => client.conversation_new().await,
+    }.map_err(|error| error.to_string())?;
+    let mut chats = state.chats.lock().unwrap();
+    chats.reset_transcript();
+    result["messages"] = chats.messages();
+    result["transcript_version"] = json!(chats.version);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn conversation_new(app: tauri::AppHandle) -> Result<Value, String> {
+    conversation_mutation(app, None).await
+}
+
+#[tauri::command]
+pub async fn conversation_switch(app: tauri::AppHandle, id: String) -> Result<Value, String> {
+    conversation_mutation(app, Some(id)).await
+}
+
+#[tauri::command]
 pub fn bridge_snapshot(app: tauri::AppHandle) -> Value {
     let state = app.state::<Bridge>();
     let mut snapshot = state.snapshot.lock().unwrap().clone();
@@ -224,6 +292,7 @@ fn chat_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) -> bool {
     chats.transcript.apply(id, &event);
     if done {
         chats.streams.remove(id);
+        chats.gate.finish_chat();
     }
     chats.version += 1;
     value["version"] = json!(chats.version);
@@ -238,13 +307,17 @@ pub async fn chat_send(app: tauri::AppHandle, text: String) -> Result<String, St
     nova_control_app::validate_chat(&text).map_err(str::to_string)?;
     let client = client(&app)?;
     let state = app.state::<Bridge>();
-    let id = state.next_chat.fetch_add(1, Ordering::Relaxed).to_string();
     let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
-    {
+    let id = {
         let mut chats = state.chats.lock().unwrap();
+        if !chats.gate.start_chat() {
+            return Err("Hay una conversación en curso".into());
+        }
+        let id = state.next_chat.fetch_add(1, Ordering::Relaxed).to_string();
         chats.transcript.start(&id, &text);
         chats.streams.insert(id.clone(), cancel);
-    }
+        id
+    };
     let task_id = id.clone();
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -313,6 +386,7 @@ fn push_event(app: &tauri::AppHandle, id: &str, event: ChatEvent, asks: Value) {
     };
     let state = app.state::<Bridge>();
     let mut chats = state.chats.lock().unwrap();
+    chats.retained_pushes.retain(|message| message["chat_id"].as_str() != Some(id));
     chats.transcript.apply_push(id, &event);
     if let Some(asks) = asks.as_array() {
         let asks: Vec<_> = asks
@@ -437,6 +511,32 @@ pub async fn resolve_ask(app: tauri::AppHandle, attention_id: i64) -> Result<(),
         chats.version += 1;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_keeps_only_pending_pushes_and_tracks_resolution() {
+        let mut chats = Chats::default();
+        chats.transcript.start("reply", "old chat");
+        chats.choices.record(2, "old choice".into());
+        chats.transcript.apply_push("pending", &ChatEvent::Final { text: "question".into(), aborted: false });
+        chats.transcript.apply_push("done", &ChatEvent::Final { text: "old notification".into(), aborted: false });
+        chats.asks.insert("pending".into(), vec![json!({"attention_id": 7})]);
+        chats.version = 4;
+        chats.reset_transcript();
+        let messages = chats.messages();
+        assert_eq!(messages.as_array().unwrap().len(), 1);
+        assert_eq!(messages[0]["chat_id"], "pending");
+        assert_eq!(messages[0]["asks"][0]["attention_id"], 7);
+        assert_eq!(chats.version, 5);
+        chats.reset_transcript();
+        assert_eq!(chats.messages().as_array().unwrap().len(), 1);
+        chats.resolve(7);
+        assert_eq!(chats.messages(), json!([]));
+    }
 }
 
 #[tauri::command]

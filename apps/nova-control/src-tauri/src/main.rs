@@ -59,6 +59,9 @@ fn main() {
         .manage(bridge::Bridge::default())
         .invoke_handler(tauri::generate_handler![
             bridge::bridge_snapshot,
+            bridge::conversation_list,
+            bridge::conversation_new,
+            bridge::conversation_switch,
             bridge::chat_send,
             bridge::chat_cancel,
             bridge::answer_ask,

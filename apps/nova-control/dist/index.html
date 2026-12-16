@@ -1,8 +1,10 @@
 <!doctype html>
-<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nova</title><link rel="stylesheet" href="app.css"><script src="comic.js" defer></script><script src="app.js" defer></script></head>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nova</title><link rel="stylesheet" href="app.css"><script src="comic.js" defer></script><script src="conversations.js" defer></script><script src="app.js" defer></script></head>
 <body><main>
 <section id="pairing" hidden><h2>Emparejar Nova</h2><p>Compará las huellas en ambos dispositivos antes de aprobar.</p><strong>Huella</strong><div id="fingerprint" class="fingerprint"></div><p>Dirección de escucha: <code id="endpoint"></code></p><p>En core, añadí este dispositivo y ejecutá:</p><code>nova node approve &lt;id&gt; --role control</code><p>Permití el puerto 7447 en redes privadas mientras emparejás.</p></section>
 <section class="frame" id="workspace" aria-label="Conversación" hidden>
+<nav class="conversation-actions" aria-label="Conversaciones"><button id="conversation-new" type="button">Nueva</button><button id="conversation-open" type="button">Retomar</button></nav>
+<div id="conversation-dialog" class="conversation-overlay" role="dialog" aria-modal="true" aria-labelledby="conversation-title" hidden><div class="conversation-panel"><header><h2 id="conversation-title">Conversaciones</h2><button id="conversation-close" type="button" aria-label="Cerrar">Cerrar</button></header><p id="conversation-status" role="status" aria-live="polite"></p><div id="conversation-items" class="conversation-items"></div><footer><button id="conversation-prev" type="button">Anterior</button><span id="conversation-page">Página 1</span><button id="conversation-next" type="button">Siguiente</button></footer></div></div>
 <button class="toggle" type="button" aria-label="Cambiar a Gentleman"><svg viewBox="0 0 20 20" shape-rendering="crispEdges" aria-hidden="true"><path fill="currentColor" d="M0 0h20v20H0zm3 3v14h7V3z"/></svg></button>
 <div class="history-scroll" tabindex="0" role="region" aria-label="Mensajes anteriores; desplazá para leer"></div>
 <div class="stage">
