@@ -16,6 +16,7 @@ pub enum Op {
     Exec,
     Fs,
     Inventory,
+    Session,
     #[serde(rename = "brain.ask")]
     BrainAsk,
 }
@@ -255,6 +256,10 @@ mod server {
                         brain_ask(value, &shared, &mut writer, &mut shutdown, client).await;
                         break;
                     }
+                    if op == Some(Op::Session) {
+                        session_request(value, &shared, &mut writer, &mut shutdown).await;
+                        break;
+                    }
                     if op == Some(Op::Fs) {
                         fs_request(value, &shared, &mut writer, &mut shutdown).await;
                         break;
@@ -402,6 +407,175 @@ mod server {
                 serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":error}})
             }
         };
+        let _ = write_json(writer, &response).await;
+    }
+
+    async fn session_request(
+        request: Value,
+        shared: &Shared,
+        writer: &mut tokio::net::unix::OwnedWriteHalf,
+        shutdown: &mut watch::Receiver<bool>,
+    ) {
+        use nova_proto::{
+            SessionAnswer, SessionClose, SessionList, SessionOpen, SessionRead, SessionSend,
+        };
+        use sha2::{Digest, Sha256};
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let Some(node) = request["node"].as_str().filter(|s| !s.is_empty()) else {
+            let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":"missing node"}})).await;
+            return;
+        };
+        let action = request["action"].as_str().unwrap_or("");
+        let message = match action {
+            "list" => Ok(Message::SessionList(SessionList {})),
+            "open" => {
+                serde_json::from_value::<SessionOpen>(request.clone()).map(Message::SessionOpen)
+            }
+            "send" => {
+                serde_json::from_value::<SessionSend>(request.clone()).map(Message::SessionSend)
+            }
+            "read" => {
+                serde_json::from_value::<SessionRead>(request.clone()).map(Message::SessionRead)
+            }
+            "answer" => {
+                serde_json::from_value::<SessionAnswer>(request.clone()).map(Message::SessionAnswer)
+            }
+            "close" => {
+                serde_json::from_value::<SessionClose>(request.clone()).map(Message::SessionClose)
+            }
+            _ => {
+                let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":"invalid session action"}})).await;
+                return;
+            }
+        };
+        let message = match message {
+            Ok(message) => message,
+            Err(error) => {
+                let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":error.to_string()}})).await;
+                return;
+            }
+        };
+        let mut random = [0u8; 16];
+        if getrandom::fill(&mut random).is_err() {
+            let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"task id generation failed"}})).await;
+            return;
+        }
+        let task_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let kind = message.type_name().to_owned();
+        let envelope = Envelope::new(task_id.clone(), node.to_owned(), None, message);
+        let dispatched = dispatch(
+            shared,
+            DispatchRequest {
+                task_id: task_id.clone(),
+                node_id: node.into(),
+                kind,
+                request_json: serde_json::to_string(&envelope).expect("serialize envelope"),
+                queue_ttl_secs: None,
+            },
+            envelope,
+            request["actor"].as_str().unwrap_or("operator"),
+        )
+        .await;
+        let mut response = match dispatched {
+            Err(error) => {
+                serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":error.to_string()}})
+            }
+            Ok(result) => match result.outcome {
+                Dispatch::Rejected { code, message } => {
+                    serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}})
+                }
+                _ => {
+                    let mut subscriber = result.subscriber;
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+                    loop {
+                        let received = if let Some(rx) = &mut subscriber {
+                            tokio::select! {
+                                _ = shutdown.changed() => return,
+                                value = tokio::time::timeout_at(deadline, rx.recv()) => value,
+                            }
+                        } else {
+                            Ok(None)
+                        };
+                        let payload = match received {
+                            Err(_) => {
+                                if let Ok(mut guard) = shared.lock() {
+                                    if let Ok(task) = guard.0.get_task(&task_id) {
+                                        if task.state == storage::TaskState::Running {
+                                            let _ = crate::daemon::serve::fail_queued_request(
+                                                &guard.0,
+                                                &task,
+                                                "session timeout",
+                                            );
+                                            guard.2.remove(&task_id);
+                                        }
+                                    }
+                                }
+                                break serde_json::json!({"id":id,"ok":false,"error":{"code":"timeout","message":"session request timed out"}});
+                            }
+                            Ok(None) => {
+                                break serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"subscriber closed without result"}})
+                            }
+                            Ok(Some(envelope)) => match envelope.message {
+                                Message::SessionListResult(v) if action == "list" => {
+                                    serde_json::json!(v)
+                                }
+                                Message::SessionOpenResult(v) if action == "open" => {
+                                    serde_json::json!(v)
+                                }
+                                Message::SessionSendResult(v) if action == "send" => {
+                                    serde_json::json!(v)
+                                }
+                                Message::SessionReadResult(v) if action == "read" => {
+                                    serde_json::json!(v)
+                                }
+                                Message::SessionAnswerResult(v) if action == "answer" => {
+                                    serde_json::json!(v)
+                                }
+                                Message::SessionCloseResult(v) if action == "close" => {
+                                    serde_json::json!(v)
+                                }
+                                Message::Error(error) => {
+                                    break serde_json::json!({"id":id,"ok":false,"error":{"code":error.code,"message":error.message}})
+                                }
+                                _ => continue,
+                            },
+                        };
+                        break serde_json::json!({"id":id,"ok":true,"result":payload});
+                    }
+                }
+            },
+        };
+        if matches!(action, "open" | "send" | "answer" | "close") {
+            let mut params =
+                serde_json::json!({"node":node,"session":request.get("session"),"action":action});
+            for field in ["cwd", "title", "prompt", "message", "question", "value"] {
+                if let Some(text) = request[field].as_str() {
+                    let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+                    params[field] =
+                        serde_json::json!({"sha256":&digest[..16],"chars":text.chars().count()});
+                }
+            }
+            let audit = storage::NewAuditEntry {
+                ts: now(),
+                actor: request["actor"].as_str().unwrap_or("operator").into(),
+                action: format!("session.{action}"),
+                target_node: Some(node.into()),
+                params_json: params.to_string(),
+                outcome: if response["ok"] == true {
+                    "ok"
+                } else {
+                    "error"
+                }
+                .into(),
+            };
+            let audit_result = shared
+                .lock()
+                .map_err(|e| e.to_string())
+                .and_then(|guard| guard.0.append_audit(&audit).map_err(|e| e.to_string()));
+            if let Err(error) = audit_result {
+                response = serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":error}});
+            }
+        }
         let _ = write_json(writer, &response).await;
     }
 

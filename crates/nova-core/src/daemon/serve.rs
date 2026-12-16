@@ -744,7 +744,7 @@ async fn connection(
                         }
                         if let Some(task_id) = &e.r#ref {
                             if guard.0.get_task(task_id).is_ok_and(|task| task.node_id == e.node && (!matches!(&e.message, Message::InventoryReport(_)) || task.kind == "inventory.request")) {
-                                let terminal = matches!(&e.message, Message::ExecResult(_) | Message::FsStatResult(_) | Message::Error(_))
+                                let terminal = matches!(&e.message, Message::ExecResult(_) | Message::FsStatResult(_) | Message::Error(_) | Message::SessionListResult(_) | Message::SessionOpenResult(_) | Message::SessionSendResult(_) | Message::SessionReadResult(_) | Message::SessionAnswerResult(_) | Message::SessionCloseResult(_))
                                     || matches!(&e.message, Message::FsResult(result) if result.last)
                                     || (matches!(&e.message, Message::InventoryReport(_)) && guard.0.get_task(task_id).is_ok_and(|task| task.kind == "inventory.request"));
                                 if terminal && matches!(result, Ok(false)) {
@@ -991,6 +991,12 @@ fn child_allowed(store: &Store, parent: &str, envelope: &Envelope) -> storage::R
             | Message::ExecResult(_)
             | Message::FsResult(_)
             | Message::FsStatResult(_)
+            | Message::SessionListResult(_)
+            | Message::SessionOpenResult(_)
+            | Message::SessionSendResult(_)
+            | Message::SessionReadResult(_)
+            | Message::SessionAnswerResult(_)
+            | Message::SessionCloseResult(_)
             | Message::Error(_)
     ) {
         return Ok(false);
@@ -1165,7 +1171,13 @@ fn process_inbound_authorized(
         Message::FsResult(result) if result.last => {
             (storage::TaskState::Done, None, serde_json::json!({}))
         }
-        Message::FsStatResult(_) => (storage::TaskState::Done, None, serde_json::json!({})),
+        Message::FsStatResult(_)
+        | Message::SessionListResult(_)
+        | Message::SessionOpenResult(_)
+        | Message::SessionSendResult(_)
+        | Message::SessionReadResult(_)
+        | Message::SessionAnswerResult(_)
+        | Message::SessionCloseResult(_) => (storage::TaskState::Done, None, serde_json::json!({})),
         Message::Error(error) => (
             storage::TaskState::Failed,
             None,
@@ -1186,7 +1198,11 @@ fn process_inbound_authorized(
             }
             Err(error) => return Err(error),
         };
-        if task.node_id != node || task.state != storage::TaskState::Running {
+        if task.node_id != node
+            || task.state != storage::TaskState::Running
+            || (envelope.message.type_name().starts_with("session.")
+                && format!("{}.result", task.kind) != envelope.message.type_name())
+        {
             eprintln!("node {node}: task {task_id} not owned or not running");
             return Ok(false);
         }

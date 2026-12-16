@@ -238,6 +238,53 @@ async fn assert_offline(
 
 #[cfg(unix)]
 #[tokio::test]
+async fn operator_session_actions() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, dial, gate, _) = gated_fixture().await;
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        for _ in 0..2 { client.next().await.unwrap(); }
+        for (request, kind, payload) in [
+            (serde_json::json!({"id":1,"op":"session","action":"list","node":"node"}), "session.list", serde_json::json!({"sessions":[]})),
+            (serde_json::json!({"id":2,"op":"session","action":"open","node":"node","cwd":"/tmp","prompt":"secret prompt","actor":"mcp"}), "session.open", serde_json::json!({"session":"s"})),
+            (serde_json::json!({"id":3,"op":"session","action":"send","node":"node","session":"s","message":"hello"}), "session.send", serde_json::json!({"accepted":true})),
+            (serde_json::json!({"id":4,"op":"session","action":"read","node":"node","session":"s","since_seq":2,"max":5}), "session.read", serde_json::json!({"state":"idle","seq":2,"records":[],"questions":[]})),
+            (serde_json::json!({"id":5,"op":"session","action":"answer","node":"node","session":"s","question":"q","value":"secret answer"}), "session.answer", serde_json::json!({"ok":true})),
+            (serde_json::json!({"id":6,"op":"session","action":"close","node":"node","session":"s"}), "session.close", serde_json::json!({"ok":true})),
+            (serde_json::json!({"id":7,"op":"session","action":"list","node":"node"}), "session.list", serde_json::json!({"code":"unsupported","message":"old client","ref":null})),
+        ] {
+            let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+            socket.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let Event::Message(envelope) = tokio::time::timeout(Duration::from_secs(3), client.next()).await.unwrap().unwrap() else { panic!("expected request") };
+            assert_eq!(envelope.message.type_name(), kind);
+            let response_kind = if request["id"] == 7 { "error".to_owned() } else { format!("{kind}.result") };
+            client.send(&frame("reply", &response_kind, &envelope.id, payload.clone())).await.unwrap();
+            let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+            let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if request["id"] == 7 {
+                assert_eq!(response, serde_json::json!({"id":7,"ok":false,"error":{"code":"unsupported","message":"old client"}}));
+            } else {
+                assert_eq!(response, serde_json::json!({"id":request["id"],"ok":true,"result":payload}));
+            }
+        }
+        let audits = store.list_audit().unwrap();
+        let open = audits.iter().find(|a| a.action == "session.open").unwrap();
+        assert_eq!(open.actor, "mcp");
+        assert!(!open.params_json.contains("secret prompt"));
+        assert!(open.params_json.contains("sha256"));
+        assert!(!format!("{audits:?}").contains("secret answer"));
+        let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+        socket.write_all(b"{\"id\":8,\"op\":\"session\",\"action\":\"bad\",\"node\":\"node\"}\n").await.unwrap();
+        let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["error"]["code"], "invalid");
+        drop(client); server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn operator_fs_stat() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     tokio::time::timeout(Duration::from_secs(20), async {
