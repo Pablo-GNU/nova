@@ -676,53 +676,91 @@ impl crate::services::announcer::Delivery for AnnouncerDelivery {
     fn online(&self) -> bool {
         self.0.lock().is_ok_and(|g| !g.7.is_empty())
     }
-    fn push(&self, chat_id: &str, event: &crate::services::announcer::SpeakEvent) -> bool {
-        use crate::services::announcer::SpeakEvent;
-        use nova_proto::{ControlChatOrigin, ControlChatPush, ControlChatPushKind};
-        let (kind, text, aborted, code, message) = match event {
-            SpeakEvent::Delta(text) => (
-                ControlChatPushKind::Delta,
-                Some(text.clone()),
+    fn start(self: Arc<Self>) -> Box<dyn crate::services::announcer::DeliverySession> {
+        let controls = self
+            .0
+            .lock()
+            .map(|g| {
+                g.7.iter()
+                    .map(|(id, entry)| (id.clone(), entry.sender.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Box::new(AnnouncementSession(controls))
+    }
+}
+struct AnnouncementSession(Vec<(String, mpsc::Sender<Envelope>)>);
+impl crate::services::announcer::DeliverySession for AnnouncementSession {
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+    fn push<'a>(
+        &'a mut self,
+        chat_id: &'a str,
+        event: &'a crate::services::announcer::SpeakEvent,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + 'a>> {
+        Box::pin(async move {
+            use crate::services::announcer::SpeakEvent;
+            use nova_proto::{ControlChatOrigin, ControlChatPush, ControlChatPushKind};
+            let (kind, text, aborted, code, message) = match event {
+                SpeakEvent::Delta(text) => (
+                    ControlChatPushKind::Delta,
+                    Some(text.clone()),
+                    None,
+                    None,
+                    None,
+                ),
+                SpeakEvent::Final { text, aborted } => (
+                    ControlChatPushKind::Final,
+                    Some(text.clone()),
+                    Some(*aborted),
+                    None,
+                    None,
+                ),
+                SpeakEvent::Error { code, message } => (
+                    ControlChatPushKind::Error,
+                    None,
+                    None,
+                    Some(code.clone()),
+                    Some(message.clone()),
+                ),
+            };
+            let envelope = Envelope::new(
+                format!("proactive-{chat_id}"),
+                "core",
                 None,
-                None,
-                None,
-            ),
-            SpeakEvent::Final { text, aborted } => (
-                ControlChatPushKind::Final,
-                Some(text.clone()),
-                Some(*aborted),
-                None,
-                None,
-            ),
-            SpeakEvent::Error { code, message } => (
-                ControlChatPushKind::Error,
-                None,
-                None,
-                Some(code.clone()),
-                Some(message.clone()),
-            ),
-        };
-        let envelope = Envelope::new(
-            format!("proactive-{chat_id}"),
-            "core",
-            None,
-            Message::ControlChatPush(ControlChatPush {
-                chat_id: chat_id.into(),
-                kind,
-                text,
-                aborted,
-                code,
-                message,
-                origin: ControlChatOrigin::Nova,
-            }),
-        );
-        let mut delivered = false;
-        if let Ok(guard) = self.0.lock() {
-            for control in guard.7.values() {
-                delivered |= control.sender.try_send(envelope.clone()).is_ok();
+                Message::ControlChatPush(ControlChatPush {
+                    chat_id: chat_id.into(),
+                    kind,
+                    text,
+                    aborted,
+                    code,
+                    message,
+                    origin: ControlChatOrigin::Nova,
+                }),
+            );
+            let mut index = 0;
+            while index < self.0.len() {
+                let (id, sender) = &self.0[index];
+                let reason = match tokio::time::timeout(
+                    Duration::from_secs(2),
+                    sender.send(envelope.clone()),
+                )
+                .await
+                {
+                    Ok(Ok(())) => None,
+                    Ok(Err(_)) => Some("closed"),
+                    Err(_) => Some("timeout"),
+                };
+                if let Some(reason) = reason {
+                    eprintln!("announce: control={id} failed: {reason}");
+                    self.0.remove(index);
+                } else {
+                    index += 1;
+                }
             }
-        }
-        delivered
+            self.0.len()
+        })
     }
 }
 struct AskGuard(Option<mpsc::Sender<crate::services::announcer::ConvEvent>>);
@@ -2010,6 +2048,152 @@ async fn forward_unwritten(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn announcement_slow_control_receives_complete_stream() {
+        use crate::services::announcer::{Delivery, SpeakEvent};
+        let (sender, mut receiver) = mpsc::channel(64);
+        let mut controls = HashMap::new();
+        controls.insert(
+            "slow".into(),
+            ControlEntry {
+                sender,
+                replaced: Arc::new(Notify::new()),
+                revoked: Arc::new(Notify::new()),
+            },
+        );
+        let shared = Arc::new(Mutex::new((
+            Store::open_in_memory().unwrap(),
+            HashMap::new(),
+            HashMap::new(),
+            HashSet::new(),
+            DISPATCH_SEND_TIMEOUT,
+            HashMap::new(),
+            INVENTORY_TIMEOUT,
+            controls,
+            tokio::sync::broadcast::channel(64).0,
+            mpsc::channel(256).0,
+        )));
+        let reader = tokio::spawn(async move {
+            let mut messages = Vec::new();
+            while let Some(envelope) = receiver.recv().await {
+                if let Message::ControlChatPush(push) = envelope.message {
+                    messages.push(push.text.unwrap());
+                    if messages.len() == 151 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            messages
+        });
+        let mut delivery = Arc::new(AnnouncerDelivery(shared)).start();
+        for n in 0..150 {
+            assert_eq!(
+                delivery
+                    .push("chat", &SpeakEvent::Delta(n.to_string()))
+                    .await,
+                1
+            );
+        }
+        assert_eq!(
+            delivery
+                .push(
+                    "chat",
+                    &SpeakEvent::Final {
+                        text: "final".into(),
+                        aborted: false
+                    }
+                )
+                .await,
+            1
+        );
+        let messages = tokio::time::timeout(Duration::from_secs(3), reader)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected: Vec<_> = (0..150)
+            .map(|n| n.to_string())
+            .chain(std::iter::once("final".into()))
+            .collect();
+        assert_eq!(messages, expected);
+    }
+
+    #[tokio::test]
+    async fn announcement_skips_blocked_control_and_delivers_to_healthy() {
+        use crate::services::announcer::{Delivery, SpeakEvent};
+        let (blocked, mut blocked_rx) = mpsc::channel(64);
+        let (healthy, mut healthy_rx) = mpsc::channel(64);
+        let controls = [("blocked", blocked), ("healthy", healthy)]
+            .into_iter()
+            .map(|(id, sender)| {
+                (
+                    id.into(),
+                    ControlEntry {
+                        sender,
+                        replaced: Arc::new(Notify::new()),
+                        revoked: Arc::new(Notify::new()),
+                    },
+                )
+            })
+            .collect();
+        let shared = Arc::new(Mutex::new((
+            Store::open_in_memory().unwrap(),
+            HashMap::new(),
+            HashMap::new(),
+            HashSet::new(),
+            DISPATCH_SEND_TIMEOUT,
+            HashMap::new(),
+            INVENTORY_TIMEOUT,
+            controls,
+            tokio::sync::broadcast::channel(64).0,
+            mpsc::channel(256).0,
+        )));
+        let reader = tokio::spawn(async move {
+            let mut messages = Vec::new();
+            while let Some(envelope) = healthy_rx.recv().await {
+                if let Message::ControlChatPush(push) = envelope.message {
+                    messages.push(push.text.unwrap());
+                    if messages.len() == 151 {
+                        break;
+                    }
+                }
+            }
+            messages
+        });
+        let mut delivery = Arc::new(AnnouncerDelivery(shared)).start();
+        for n in 0..150 {
+            assert!(
+                delivery
+                    .push("chat", &SpeakEvent::Delta(n.to_string()))
+                    .await
+                    >= 1
+            );
+        }
+        assert_eq!(
+            delivery
+                .push(
+                    "chat",
+                    &SpeakEvent::Final {
+                        text: "final".into(),
+                        aborted: false
+                    }
+                )
+                .await,
+            1
+        );
+        let messages = reader.await.unwrap();
+        let expected: Vec<_> = (0..150)
+            .map(|n| n.to_string())
+            .chain(std::iter::once("final".into()))
+            .collect();
+        assert_eq!(messages, expected);
+        let mut blocked_count = 0;
+        while blocked_rx.try_recv().is_ok() {
+            blocked_count += 1;
+        }
+        assert_eq!(blocked_count, 64);
+    }
 
     #[tokio::test]
     async fn ask_guard_finishes_after_full_channel_drains() {

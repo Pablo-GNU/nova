@@ -32,7 +32,15 @@ pub(crate) trait Speaker: Send + Sync {
 }
 pub(crate) trait Delivery: Send + Sync {
     fn online(&self) -> bool;
-    fn push(&self, chat_id: &str, event: &SpeakEvent) -> bool;
+    fn start(self: Arc<Self>) -> Box<dyn DeliverySession>;
+}
+pub(crate) trait DeliverySession: Send {
+    fn count(&self) -> usize;
+    fn push<'a>(
+        &'a mut self,
+        chat_id: &'a str,
+        event: &'a SpeakEvent,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + 'a>>;
 }
 pub(crate) async fn run(
     idle: Duration,
@@ -87,27 +95,36 @@ pub(crate) async fn run(
                     }
                     let chat_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
                     let batch: Vec<_> = ids.iter().filter_map(|id| summaries.get(id).cloned()).collect();
+                    let mut session = delivery.clone().start();
+                    let controls = session.count();
+                    eprintln!("announce: chat_id={chat_id} items={} controls={controls}", batch.len());
                     let mut stream = speaker.speak(build_prompt(&batch));
                     let mut failed = false;
-                    let mut final_delivered = false;
+                    let mut final_delivered = 0;
+                    let mut deltas = 0;
+                    let mut chars = 0;
                     loop {
                         tokio::select! {
                             _ = &mut shutdown => return,
                             event = stream.recv() => match event {
                                 Some(event) => {
-                                    if !delivery.online() { failed = true; }
-                                    if matches!(event, SpeakEvent::Error { .. }) { failed = true; }
-                                    if delivery.online() {
-                                        let accepted = delivery.push(&chat_id, &event);
-                                        if matches!(event, SpeakEvent::Final { .. }) { final_delivered = accepted; }
+                                    match &event {
+                                        SpeakEvent::Delta(text) => { deltas += 1; chars += text.chars().count(); },
+                                        SpeakEvent::Final { text, .. } => chars = text.chars().count(),
+                                        SpeakEvent::Error { .. } => failed = true,
                                     }
-                                    if !delivery.online() { failed = true; }
+                                    let accepted = tokio::select! {
+                                        _ = &mut shutdown => return,
+                                        count = session.push(&chat_id, &event) => count,
+                                    };
+                                    if matches!(event, SpeakEvent::Final { .. }) { final_delivered = accepted; }
                                 },
                                 None => break,
                             },
                         }
                     }
-                    if failed || !final_delivered || !delivery.online() {
+                    eprintln!("announce: chat_id={chat_id} delivered={final_delivered}/{controls} deltas={deltas} final={} chars={chars}", if !failed && final_delivered > 0 { "ok" } else { "failed" });
+                    if failed || final_delivered == 0 {
                         retry_at = Instant::now().checked_add(idle.max(Duration::from_millis(50)));
                     } else {
                         state.announced(&ids);
@@ -168,9 +185,23 @@ mod tests {
         fn online(&self) -> bool {
             self.online.load(Ordering::SeqCst)
         }
-        fn push(&self, id: &str, event: &SpeakEvent) -> bool {
-            self.pushed.lock().unwrap().push((id.into(), event.clone()));
-            true
+        fn start(self: Arc<Self>) -> Box<dyn DeliverySession> {
+            Box::new(self)
+        }
+    }
+    impl DeliverySession for Arc<Fake> {
+        fn count(&self) -> usize {
+            1
+        }
+        fn push<'a>(
+            &'a mut self,
+            id: &'a str,
+            event: &'a SpeakEvent,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + 'a>> {
+            Box::pin(async move {
+                self.pushed.lock().unwrap().push((id.into(), event.clone()));
+                1
+            })
         }
     }
     fn item(id: i64) -> AttentionItemSummary {
@@ -311,19 +342,36 @@ mod tests {
         fn online(&self) -> bool {
             self.online.load(Ordering::SeqCst)
         }
-        fn push(&self, _: &str, event: &SpeakEvent) -> bool {
-            if matches!(event, SpeakEvent::Final { .. })
-                && self.reject_final.swap(false, Ordering::SeqCst)
-            {
-                return false;
-            }
-            self.pushed.lock().unwrap().push(event.clone());
-            if matches!(event, SpeakEvent::Delta(_))
-                && self.offline_after_delta.swap(false, Ordering::SeqCst)
-            {
-                self.online.store(false, Ordering::SeqCst);
-            }
-            true
+        fn start(self: Arc<Self>) -> Box<dyn DeliverySession> {
+            Box::new(self)
+        }
+    }
+    impl DeliverySession for Arc<Controlled> {
+        fn count(&self) -> usize {
+            1
+        }
+        fn push<'a>(
+            &'a mut self,
+            _: &'a str,
+            event: &'a SpeakEvent,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + 'a>> {
+            Box::pin(async move {
+                if !self.online.load(Ordering::SeqCst) {
+                    return 0;
+                }
+                if matches!(event, SpeakEvent::Final { .. })
+                    && self.reject_final.swap(false, Ordering::SeqCst)
+                {
+                    return 0;
+                }
+                self.pushed.lock().unwrap().push(event.clone());
+                if matches!(event, SpeakEvent::Delta(_))
+                    && self.offline_after_delta.swap(false, Ordering::SeqCst)
+                {
+                    self.online.store(false, Ordering::SeqCst);
+                }
+                1
+            })
         }
     }
     type ControlledSetup = (
