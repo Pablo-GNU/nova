@@ -31,7 +31,10 @@ mod unix {
     use serde_json::{json, Value};
     use std::{
         collections::{HashMap, VecDeque},
-        sync::{Arc, Mutex, OnceLock},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex, OnceLock,
+        },
     };
     use tokio::sync::Mutex as AsyncMutex;
 
@@ -42,6 +45,7 @@ mod unix {
         questions: Vec<Value>,
         state: String,
         attached: bool,
+        initialized: bool,
         pending: Vec<Value>,
     }
     impl Buffer {
@@ -78,8 +82,13 @@ mod unix {
         fn snapshot(&mut self, s: Snapshot) {
             self.state = s.state.as_str().unwrap_or("idle").to_owned();
             self.questions = s.questions;
-            for m in s.messages {
-                self.record(m);
+            if self.initialized {
+                self.record(json!({"type":"nova_reattached"}));
+            } else {
+                for m in s.messages {
+                    self.record(m);
+                }
+                self.initialized = true;
             }
             self.attached = true;
             for v in std::mem::take(&mut self.pending) {
@@ -92,6 +101,7 @@ mod unix {
     struct Bridge {
         client: Option<GssClient>,
         buffers: Buffers,
+        event_closed: Arc<AtomicBool>,
     }
     static BRIDGE: OnceLock<AsyncMutex<Bridge>> = OnceLock::new();
     fn error(e: std::io::Error) -> (ErrorCode, String) {
@@ -109,7 +119,9 @@ mod unix {
     }
     impl Bridge {
         async fn connect(&mut self) -> Result<(), (ErrorCode, String)> {
-            if self.client.as_ref().is_some_and(GssClient::is_closed) {
+            if self.event_closed.load(Ordering::Acquire)
+                || self.client.as_ref().is_some_and(GssClient::is_closed)
+            {
                 self.client = None;
                 for b in self.buffers.lock().unwrap().values_mut() {
                     b.attached = false;
@@ -124,18 +136,18 @@ mod unix {
                     format!("gentle-shell-server is not available: {e}"),
                 )
             })?;
-            let mut events = client.subscribe();
-            let buffers = self.buffers.clone();
-            tokio::spawn(async move {
-                while let Ok(v) = events.recv().await {
-                    if let Some(session) = v["session"].as_str() {
-                        if let Some(buffer) = buffers.lock().unwrap().get_mut(session) {
-                            buffer.event(v.clone());
-                        }
-                    }
-                }
-            });
+            let events = client.subscribe();
+            self.event_closed = Arc::new(AtomicBool::new(false));
+            tokio::spawn(collect_events(
+                events,
+                self.buffers.clone(),
+                self.event_closed.clone(),
+            ));
             self.client = Some(client);
+            let sessions: Vec<String> = self.buffers.lock().unwrap().keys().cloned().collect();
+            for session in sessions {
+                self.attach(&session).await?;
+            }
             Ok(())
         }
         async fn attach(&mut self, session: &str) -> Result<(), (ErrorCode, String)> {
@@ -156,7 +168,10 @@ mod unix {
             let snapshot = match self.client.as_ref().unwrap().attach(session).await {
                 Ok(v) => v,
                 Err(e) => {
-                    self.buffers.lock().unwrap().remove(session);
+                    let mut buffers = self.buffers.lock().unwrap();
+                    if buffers.get(session).is_some_and(|b| !b.initialized) {
+                        buffers.remove(session);
+                    }
                     return Err(error(e));
                 }
             };
@@ -166,6 +181,35 @@ mod unix {
                 .get_mut(session)
                 .unwrap()
                 .snapshot(snapshot);
+            Ok(())
+        }
+        async fn open_step(
+            &self,
+            session: &str,
+            step: &str,
+            command: Value,
+        ) -> Result<(), (ErrorCode, String)> {
+            let response = self
+                .client
+                .as_ref()
+                .unwrap()
+                .request(session, command)
+                .await
+                .map_err(|e| {
+                    (
+                        ErrorCode::Internal,
+                        format!("session {session}: {step}: {e}"),
+                    )
+                })?;
+            if response["success"] != true {
+                return Err((
+                    ErrorCode::Internal,
+                    format!(
+                        "session {session}: {step}: {}",
+                        response["error"].as_str().unwrap_or("command failed")
+                    ),
+                ));
+            }
             Ok(())
         }
         async fn run(&mut self, m: Message) -> Result<Message, (ErrorCode, String)> {
@@ -203,15 +247,15 @@ mod unix {
                         .map_err(error)?;
                     self.attach(&session).await?;
                     if let Some(title) = r.title {
-                        self.client
-                            .as_ref()
-                            .unwrap()
-                            .request(&session, json!({"type":"set_session_name","name":title}))
-                            .await
-                            .map_err(error)?;
+                        self.open_step(
+                            &session,
+                            "set_session_name",
+                            json!({"type":"set_session_name","name":title}),
+                        )
+                        .await?;
                     }
                     if let Some(prompt) = r.prompt {
-                        self.client.as_ref().unwrap().request(&session, json!({"type":"prompt","message":prompt,"streamingBehavior":"followUp"})).await.map_err(error)?;
+                        self.open_step(&session, "prompt", json!({"type":"prompt","message":prompt,"streamingBehavior":"followUp"})).await?;
                     }
                     Ok(Message::SessionOpenResult(SessionOpenResult { session }))
                 }
@@ -232,9 +276,8 @@ mod unix {
                         .unwrap()
                         .list()
                         .await
-                        .map_err(error)?
-                        .into_iter()
-                        .find(|s| s.id == r.session)
+                        .ok()
+                        .and_then(|sessions| sessions.into_iter().find(|s| s.id == r.session))
                         .and_then(|s| s.state.as_str().map(str::to_owned));
                     let mut buffers = self.buffers.lock().unwrap();
                     let b = buffers.get_mut(&r.session).unwrap();
@@ -299,6 +342,39 @@ mod unix {
             }
         }
     }
+    async fn collect_events(
+        mut events: tokio::sync::broadcast::Receiver<Value>,
+        buffers: Buffers,
+        closed: Arc<AtomicBool>,
+    ) {
+        loop {
+            match events.recv().await {
+                Ok(v) => {
+                    if v["type"] == "nova_gss_closed" {
+                        closed.store(true, Ordering::Release);
+                        break;
+                    }
+                    if let Some(session) = v["session"].as_str() {
+                        if let Some(buffer) = buffers.lock().unwrap().get_mut(session) {
+                            buffer.event(v.clone());
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    eprintln!("session events lagged; {n} dropped");
+                    for buffer in buffers.lock().unwrap().values_mut() {
+                        buffer.event(
+                            json!({"type":"event","record":{"type":"nova_gap","dropped":n}}),
+                        );
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    closed.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        }
+    }
     fn validate(s: &str) -> Result<(), (ErrorCode, String)> {
         if s.is_empty() {
             Err((ErrorCode::Invalid, "session must not be empty".into()))
@@ -319,6 +395,43 @@ mod unix {
             }
         }
         result
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[tokio::test]
+        async fn lag_marks_gap_and_continues() {
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                let (tx, rx) = tokio::sync::broadcast::channel(2);
+                let buffers: Buffers = Arc::default();
+                buffers.lock().unwrap().insert(
+                    "s".into(),
+                    Buffer {
+                        attached: true,
+                        ..Buffer::default()
+                    },
+                );
+                for i in 0..4 {
+                    tx.send(json!({"type":"event","session":"s","record":{"i":i}}))
+                        .unwrap();
+                }
+                let closed = Arc::new(AtomicBool::new(false));
+                let task = tokio::spawn(collect_events(rx, buffers.clone(), closed.clone()));
+                tokio::task::yield_now().await;
+                tx.send(json!({"type":"event","session":"s","record":{"i":4}}))
+                    .unwrap();
+                drop(tx);
+                task.await.unwrap();
+                let map = buffers.lock().unwrap();
+                let b = &map["s"];
+                assert_eq!(b.records[0].record, json!({"type":"nova_gap","dropped":2}));
+                assert_eq!(b.records.back().unwrap().record, json!({"i":4}));
+                assert_eq!(b.seq, 4);
+                assert!(closed.load(Ordering::Acquire));
+            })
+            .await
+            .unwrap();
+        }
     }
 }
 #[cfg(unix)]

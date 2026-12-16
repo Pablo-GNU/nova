@@ -317,6 +317,8 @@ mod platform {
                 let mut state = shared.lock().unwrap();
                 state.closed = true;
                 state.waiters.clear();
+                drop(state);
+                let _ = tx.send(json!({"type":"nova_gss_closed"}));
             });
             Ok(Self {
                 writer: Mutex::new(writer),
