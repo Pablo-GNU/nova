@@ -4,7 +4,8 @@ Rust backend for nova-control without a Tauri dependency. `state_path` resolves 
 platform-specific state path. `fingerprint` creates or loads the control identity;
 `status` reads its durable state. `pair` announces a control identity through a
 callback containing its fingerprint and listener endpoint, then waits for a verified
-binding. The callback provides the endpoint for `nova node add`; approve the control
+binding. `pair_with_timeout` optionally limits the overall wait; listener termination
+before approval and deadline expiry return errors. The callback provides the endpoint for `nova node add`; approve the control
 with `nova node approve <id> --role control`. Pairing uses nova-pair's directory lock,
 identity and bound-state storage.
 
@@ -13,6 +14,7 @@ identity is rotated and its binding removed. In either case status is `Pending`.
 `ControlClient::connect` starts a reconnecting control link. Its attention API lists
 and resolves items and broadcasts push notifications; each connection also emits a
 synthetic change with fresh counts. `connection_state` watches link status and
-requests return typed offline, timeout, core, or protocol errors. `ask` returns a
+requests return typed offline, timeout, core, or protocol errors. Core error codes are
+wire strings, including the client-side `refused` fallback. `ask` returns a
 stream of tool, text, final, and error events. The `session_*` methods expose typed
 session operations and `Answer` represents question responses.

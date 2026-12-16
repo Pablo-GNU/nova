@@ -1,4 +1,4 @@
-use nova_control_core::{fingerprint, pair, reset, status, Paired, Status};
+use nova_control_core::{fingerprint, pair, pair_with_timeout, reset, status, Paired, Status};
 use nova_pair::{connect, hex, App, Bundle};
 use nova_pki::Ca;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,6 +19,42 @@ fn unpaired_pending_reset_transitions() {
     assert_eq!(
         status(dir.path()).unwrap(),
         Status::Pending { fingerprint: first }
+    );
+}
+
+#[tokio::test]
+async fn pairing_deadline_and_bind_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        pair_with_timeout(
+            dir.path(),
+            "127.0.0.1:0".parse().unwrap(),
+            "control",
+            |_| {},
+            Some(Duration::from_millis(100)),
+        ),
+    )
+    .await
+    .expect("pairing must finish");
+    assert!(
+        matches!(result, Err(nova_pair::PairError::State(message)) if message == "pairing timed out")
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        pair(
+            dir.path(),
+            listener.local_addr().unwrap(),
+            "control",
+            |_| {},
+        ),
+    )
+    .await
+    .expect("bind failure must finish");
+    assert!(
+        matches!(result, Err(nova_pair::PairError::State(message)) if message == "pairing listener ended before approval")
     );
 }
 

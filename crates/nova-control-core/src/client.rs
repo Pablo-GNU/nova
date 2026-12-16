@@ -30,7 +30,7 @@ pub enum ClientError {
     #[error("request timed out")]
     Timeout,
     #[error("core error {code:?}: {message}")]
-    Core { code: ErrorCode, message: String },
+    Core { code: String, message: String },
     #[error("protocol: {0}")]
     Protocol(String),
 }
@@ -62,26 +62,25 @@ fn error_parts(error: ClientError) -> (String, String) {
     match error {
         ClientError::Offline => ("offline".into(), "connection lost".into()),
         ClientError::Timeout => ("timeout".into(), "request timed out".into()),
-        ClientError::Core { code, message } => (
-            match code {
-                ErrorCode::NotFound => "not_found",
-                ErrorCode::Denied => "denied",
-                ErrorCode::Timeout => "timeout",
-                ErrorCode::Offline => "offline",
-                ErrorCode::Invalid => "invalid",
-                ErrorCode::AlreadyBound => "already_bound",
-                ErrorCode::Internal => "internal",
-                ErrorCode::Unsupported => "unsupported",
-                ErrorCode::Busy => "busy",
-                ErrorCode::RateLimited => "rate_limited",
-                ErrorCode::Limit => "limit",
-                ErrorCode::Unauthorized => "unauthorized",
-                ErrorCode::Unknown => "unknown",
-            }
-            .into(),
-            message,
-        ),
+        ClientError::Core { code, message } => (code, message),
         ClientError::Protocol(message) => ("protocol".into(), message),
+    }
+}
+fn wire_code(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::NotFound => "not_found",
+        ErrorCode::Denied => "denied",
+        ErrorCode::Timeout => "timeout",
+        ErrorCode::Offline => "offline",
+        ErrorCode::Invalid => "invalid",
+        ErrorCode::AlreadyBound => "already_bound",
+        ErrorCode::Internal => "internal",
+        ErrorCode::Unsupported => "unsupported",
+        ErrorCode::Busy => "busy",
+        ErrorCode::RateLimited => "rate_limited",
+        ErrorCode::Limit => "limit",
+        ErrorCode::Unauthorized => "unauthorized",
+        ErrorCode::Unknown => "unknown",
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,10 +140,7 @@ impl ControlClient {
             .core_addrs
             .iter()
             .filter_map(|addr| {
-                let (host, port) = addr.rsplit_once(':')?;
-                if host.is_empty() || port.parse::<u16>().ok().filter(|p| *p != 0).is_none() {
-                    return None;
-                }
+                let host = address_host(addr)?;
                 Some(Dialer::new(
                     addr,
                     host,
@@ -437,20 +433,64 @@ impl ControlClient {
         note: Option<String>,
         dismiss: bool,
     ) -> Result<(), ClientError> {
-        match self
-            .request(Message::ControlAttentionResolve(ControlAttentionResolve {
+        attention_resolve_result(
+            self.request(Message::ControlAttentionResolve(ControlAttentionResolve {
                 attention_id: id,
                 note,
                 dismiss: Some(dismiss),
             }))
-            .await?
-        {
-            Message::ControlAttentionResolveResult(result) if result.ok => Ok(()),
-            _ => Err(ClientError::Protocol(
-                "unexpected attention resolve reply".into(),
-            )),
-        }
+            .await?,
+        )
     }
+}
+
+fn address_host(addr: &str) -> Option<&str> {
+    let (host, port) = addr.rsplit_once(':')?;
+    if host.is_empty() || port.parse::<u16>().ok().filter(|p| *p != 0).is_none() {
+        return None;
+    }
+    Some(
+        host.strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host),
+    )
+}
+
+fn attention_resolve_result(message: Message) -> Result<(), ClientError> {
+    match message {
+        Message::ControlAttentionResolveResult(result) if result.ok => Ok(()),
+        Message::ControlAttentionResolveResult(_) => Err(ClientError::Core {
+            code: "refused".into(),
+            message: "core refused the attention resolve".into(),
+        }),
+        _ => Err(ClientError::Protocol(
+            "unexpected attention resolve reply".into(),
+        )),
+    }
+}
+
+fn refusal_error(code: ErrorCode) -> ClientError {
+    let code = wire_code(code).to_owned();
+    ClientError::Core {
+        message: format!("request refused: {code}"),
+        code,
+    }
+}
+
+fn reset_backoff(uptime: Duration, successful_reply: bool) -> bool {
+    uptime >= Duration::from_secs(30) || successful_reply
+}
+
+fn initial_id(
+    result: Result<String, ClientError>,
+    state: &watch::Sender<ConnState>,
+) -> Result<String, ClientError> {
+    if let Err(error) = &result {
+        state.send_replace(ConnState::Offline {
+            reason: error.to_string(),
+        });
+    }
+    result
 }
 
 fn next_id() -> Result<String, ClientError> {
@@ -499,9 +539,10 @@ async fn run(
             }
         }
         if let Some(mut session) = connected {
-            attempt = 0;
+            let connected_at = tokio::time::Instant::now();
+            let mut successful_reply = false;
             let mut pending: HashMap<String, Reply> = HashMap::new();
-            let sync_id = match next_id() {
+            let sync_id = match initial_id(next_id(), &state) {
                 Ok(id) => id,
                 Err(_) => return,
             };
@@ -537,7 +578,11 @@ async fn run(
                         },
                         event = session.next() => match event {
                             Ok(Event::Message(env)) => {
-                                if let Some(code) = env.refusal() { if let Some(reply) = env.r#ref.as_ref().and_then(|id| pending.remove(id)) { reply.fail(ClientError::Core { code, message: "invalid response".into() }); } continue; }
+                                if let Some(code) = env.refusal() { if let Some(reply) = env.r#ref.as_ref().and_then(|id| pending.remove(id)) { reply.fail(refusal_error(code)); } continue; }
+                                if env.r#ref.is_some() && !matches!(&env.message, Message::Error(_) | Message::ControlTextReply(nova_proto::ControlTextReply { kind: nova_proto::ControlTextReplyKind::Error, .. }) | Message::ControlAttentionResolveResult(nova_proto::SessionCloseResult { ok: false })) {
+                                    successful_reply |= env.r#ref.as_deref() == Some(sync_id.as_str()) && matches!(&env.message, Message::ControlAttentionListResult(_))
+                                        || env.r#ref.as_ref().is_some_and(|id| pending.contains_key(id));
+                                }
                                 if let Message::ControlAttentionChanged(change) = &env.message { let _ = attention.send(change.clone()); continue; }
                                 if env.r#ref.as_deref() == Some(sync_id.as_str()) {
                                     if let Message::ControlAttentionListResult(list) = env.message { let _ = attention.send(AttentionChanged { counts: list.counts, item: None }); }
@@ -546,13 +591,13 @@ async fn run(
                                 if let Some(id) = env.r#ref.as_ref() {
                                     if let Some(reply) = pending.remove(id) {
                                         match (reply, env.message) {
-                                            (Reply::Single(tx), message) => { let result = match message { Message::Error(e) => Err(ClientError::Core { code: e.code, message: e.message }), other => Ok(other) }; let _ = tx.send(result); }
+                                            (Reply::Single(tx), message) => { let result = match message { Message::Error(e) => Err(ClientError::Core { code: wire_code(e.code).into(), message: e.message }), other => Ok(other) }; let _ = tx.send(result); }
                                             (Reply::Chat(tx), Message::ControlTextReply(reply)) => {
                                                 use nova_proto::ControlTextReplyKind::*;
                                                 let (event, terminal) = match reply.kind { Tool => (ChatEvent::Tool { name: reply.tool.unwrap_or_default() }, false), Delta => (ChatEvent::Delta { text: reply.text.unwrap_or_default() }, false), Final => (ChatEvent::Final { text: reply.text.unwrap_or_default(), aborted: reply.aborted.unwrap_or(false) }, true), Error => (ChatEvent::Error { code: reply.code.unwrap_or_else(|| "protocol".into()), message: reply.message.unwrap_or_default() }, true) };
                                                 if tx.send(event).is_ok() && !terminal { pending.insert(id.clone(), Reply::Chat(tx)); }
                                             }
-                                            (Reply::Chat(tx), Message::Error(e)) => { let (code, message) = error_parts(ClientError::Core { code: e.code, message: e.message }); let _ = tx.send(ChatEvent::Error { code, message }); }
+                                            (Reply::Chat(tx), Message::Error(e)) => { let (code, message) = error_parts(ClientError::Core { code: wire_code(e.code).into(), message: e.message }); let _ = tx.send(ChatEvent::Error { code, message }); }
                                             (Reply::Chat(tx), _) => { let _ = tx.send(ChatEvent::Error { code: "protocol".into(), message: "unexpected chat response".into() }); }
                                         }
                                     }
@@ -563,6 +608,9 @@ async fn run(
                         }
                     }
                 }
+            }
+            if reset_backoff(connected_at.elapsed(), successful_reply) {
+                attempt = 0;
             }
             state.send_replace(ConnState::Offline {
                 reason: "connection lost".into(),
@@ -579,5 +627,77 @@ async fn run(
         let delay = Backoff::default().delay(attempt);
         attempt = attempt.saturating_add(1);
         tokio::time::sleep(delay).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_requires_stable_link_or_successful_reply() {
+        assert!(!reset_backoff(Duration::from_secs(0), false));
+        assert!(!reset_backoff(Duration::from_secs(29), false));
+        assert!(reset_backoff(Duration::from_secs(30), false));
+        assert!(reset_backoff(Duration::ZERO, true));
+    }
+
+    #[test]
+    fn id_failure_publishes_offline() {
+        let (state, rx) = watch::channel(ConnState::Connecting);
+        let error = ClientError::Protocol("randomness unavailable".into());
+        assert_eq!(initial_id(Err(error.clone()), &state), Err(error.clone()));
+        assert_eq!(
+            *rx.borrow(),
+            ConnState::Offline {
+                reason: error.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn address_hosts_strip_ipv6_brackets() {
+        assert_eq!(address_host("[::1]:7443"), Some("::1"));
+        assert_eq!(address_host("192.0.2.20:7443"), Some("192.0.2.20"));
+        assert_eq!(address_host("host:7443"), Some("host"));
+    }
+
+    #[test]
+    fn resolve_refusal_is_core_error() {
+        assert_eq!(
+            attention_resolve_result(Message::ControlAttentionResolveResult(
+                nova_proto::SessionCloseResult { ok: false }
+            )),
+            Err(ClientError::Core {
+                code: "refused".into(),
+                message: "core refused the attention resolve".into()
+            })
+        );
+        assert_eq!(
+            attention_resolve_result(Message::ControlAttentionResolveResult(
+                nova_proto::SessionCloseResult { ok: true }
+            )),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn core_error_parts_preserve_code_and_message() {
+        let error = ClientError::Core {
+            code: wire_code(ErrorCode::Denied).into(),
+            message: "not allowed".into(),
+        };
+        assert_eq!(error_parts(error), ("denied".into(), "not allowed".into()));
+    }
+
+    #[test]
+    fn refusal_preserves_code_and_describes_refusal() {
+        assert_eq!(
+            refusal_error(ErrorCode::Unsupported),
+            ClientError::Core {
+                code: "unsupported".into(),
+                message: "request refused: unsupported".into(),
+            }
+        );
     }
 }

@@ -89,10 +89,18 @@ pub fn reset(dir: &Path) -> Result<(), PairError> {
     Ok(())
 }
 
-struct Callback<F>(Mutex<Option<F>>);
+struct Callback<F> {
+    callback: Mutex<Option<F>>,
+    _lifetime: tokio::sync::oneshot::Sender<()>,
+}
 impl<F: FnOnce(Announcement) + Send> Announcer for Callback<F> {
     fn announce(&self, announcement: &Announcement) -> std::io::Result<()> {
-        if let Some(callback) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(callback) = self
+            .callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             callback(announcement.clone());
         }
         Ok(())
@@ -134,12 +142,20 @@ where
                 .ok_or_else(|| PairError::State("missing core address".into()))?,
         });
     }
+    let (lifetime, mut ended) = tokio::sync::oneshot::channel();
     let listener = client
         .start(
-            Arc::new(Callback(Mutex::new(Some(on_announcement)))),
+            Arc::new(Callback {
+                callback: Mutex::new(Some(on_announcement)),
+                _lifetime: lifetime,
+            }),
             listen,
         )
-        .await?;
+        .await
+        .map_err(|error| match error {
+            PairError::Io(_) => PairError::State("pairing listener ended before approval".into()),
+            other => other,
+        })?;
     let mut listener = ListenerGuard(Some(listener));
     loop {
         if let Some(credentials) = client.bound_credentials()? {
@@ -156,7 +172,37 @@ where
             }
             return Ok(paired);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {},
+            _ = &mut ended => {
+                if let Some(credentials) = client.bound_credentials()? {
+                    return Ok(Paired {
+                        id: credentials.node_id,
+                        core_addr: credentials.core_addrs.first().cloned().ok_or_else(|| PairError::State("missing core address".into()))?,
+                    });
+                }
+                return Err(PairError::State("pairing listener ended before approval".into()));
+            }
+        }
+    }
+}
+
+/// Pair with an optional overall deadline.
+pub async fn pair_with_timeout<F>(
+    dir: &Path,
+    listen: SocketAddr,
+    name: &str,
+    on_announcement: F,
+    timeout: Option<Duration>,
+) -> Result<Paired, PairError>
+where
+    F: FnOnce(Announcement) + Send + 'static,
+{
+    match timeout {
+        Some(duration) => tokio::time::timeout(duration, pair(dir, listen, name, on_announcement))
+            .await
+            .map_err(|_| PairError::State("pairing timed out".into()))?,
+        None => pair(dir, listen, name, on_announcement).await,
     }
 }
 
