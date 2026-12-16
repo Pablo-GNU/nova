@@ -237,7 +237,10 @@ mod server {
                 line.len() - usize::from(line.last() == Some(&b'\n')) > MAX_REQUEST_BYTES;
             if !too_large {
                 if let Ok(value) = serde_json::from_slice::<Value>(&line) {
-                    if value.get("actor").is_some_and(|actor| !actor.is_string()) {
+                    if value
+                        .get("actor")
+                        .is_some_and(|actor| !matches!(actor.as_str(), Some("operator" | "mcp")))
+                    {
                         let _ = write_json(&mut writer, &serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"invalid","message":"invalid actor"}})).await;
                         break;
                     }

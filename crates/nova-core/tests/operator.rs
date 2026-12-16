@@ -23,7 +23,6 @@ async fn dispatch_audit_uses_operator_actor() {
         let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
         for (request, actor) in [
             (serde_json::json!({"id":1,"op":"exec","node":"alpha","argv":["true"],"actor":"mcp"}), "mcp"),
-            (serde_json::json!({"id":1,"op":"exec","node":"alpha","argv":["true"],"actor":"script-x"}), "script-x"),
             (serde_json::json!({"id":1,"op":"exec","node":"alpha","argv":["true"]}), "operator"),
             (serde_json::json!({"id":1,"op":"fs","action":"stat","node":"alpha","path":"/","actor":"mcp"}), "mcp"),
             (serde_json::json!({"id":1,"op":"inventory","node":"alpha","refresh":true,"actor":"mcp"}), "mcp"),
@@ -40,7 +39,7 @@ async fn dispatch_audit_uses_operator_actor() {
         let before = store.list_audit().unwrap().len();
         let mut stream = UnixStream::connect(dir.join("operator.sock")).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        writeln!(stream, "{}", serde_json::json!({"id":1,"op":"exec","node":"alpha","argv":["true"],"actor":123})).unwrap();
+        writeln!(stream, "{}", serde_json::json!({"id":1,"op":"exec","node":"alpha","argv":["true"],"actor":"bogus"})).unwrap();
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line).unwrap();
         let response: serde_json::Value = serde_json::from_str(&line).unwrap();

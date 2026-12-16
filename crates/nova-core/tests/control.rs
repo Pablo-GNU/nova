@@ -215,7 +215,7 @@ async fn control_resolve_audits_actor() {
         let (operator_item, _) = store.upsert_attention(&operator_item).unwrap();
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
-        socket.write_all(format!("{}\n", serde_json::json!({"id":99,"op":"attention","action":"dismiss","attention_id":operator_item.id,"note":"hello","actor":"script-x"})).as_bytes()).await.unwrap();
+        socket.write_all(format!("{}\n", serde_json::json!({"id":99,"op":"attention","action":"dismiss","attention_id":operator_item.id,"note":"hello"})).as_bytes()).await.unwrap();
         let mut line = String::new();
         BufReader::new(socket).read_line(&mut line).await.unwrap();
         assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true);
@@ -224,8 +224,8 @@ async fn control_resolve_audits_actor() {
             let entry = audit.iter().rev().find(|e| e.actor == actor && e.action == "attention.resolve").unwrap();
             serde_json::from_str::<serde_json::Value>(&entry.params_json).unwrap()["note"].clone()
         };
-        assert_eq!(note("script-x"), serde_json::json!({"sha256":"2cf24dba5fb0a30e","chars":5}));
-        assert_eq!(note("control:control"), note("script-x"));
+        assert_eq!(note("operator"), serde_json::json!({"sha256":"2cf24dba5fb0a30e","chars":5}));
+        assert_eq!(note("control:control"), note("operator"));
         client
             .send(&Envelope::new(
                 "text",
@@ -599,6 +599,129 @@ async fn control_session_action_roundtrips() {
         }
         server.shutdown().await;
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn replacement_keeps_new_control_online_after_old_cleanup() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, mut old) = chat_fixture().await;
+        old.send(&Envelope::new(
+            "ready-old",
+            "control",
+            None,
+            Message::ControlAttentionList(ControlAttentionList { all: None }),
+        ))
+        .await
+        .unwrap();
+        let _ = next_reply(&mut old).await;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let ca = Ca::load(&tmp.path().join("state/ca")).unwrap();
+        let key = PkiKey::generate().unwrap();
+        let cert = ca
+            .issue_client(
+                &key.csr_der().unwrap(),
+                "control",
+                nova_pki::Role::Control,
+                now,
+            )
+            .unwrap();
+        store
+            .insert_certificate(&Certificate {
+                serial: cert.serial.clone(),
+                node_id: "control".into(),
+                role: Role::Control,
+                fingerprint: key.spki_fingerprint(),
+                bundle_sent_at: Some(now),
+                not_before: cert.not_before,
+                not_after: cert.not_after,
+                revoked_at: None,
+                revoke_reason: None,
+            })
+            .unwrap();
+        let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+        let dial = Dialer::new(
+            server.local_addr.to_string(),
+            "127.0.0.1",
+            Arc::new(tls),
+            nova_link::Config::new("control"),
+        );
+        let hello = Hello {
+            node_id: "control".into(),
+            client_version: "1".into(),
+            protocol_version: 1,
+            os: "linux".into(),
+            child_nodes: vec![],
+            protocol_minor: nova_proto::PROTOCOL_MINOR,
+            app: Some("control".into()),
+            capabilities: Some(Capabilities {
+                audio_out: Some(Default::default()),
+                ..Default::default()
+            }),
+        };
+        let (mut new, _) = dial.connect(&hello, Some(1)).await.unwrap();
+        new.send(&Envelope::new(
+            "ready-new",
+            "control",
+            None,
+            Message::ControlAttentionList(ControlAttentionList { all: None }),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(next_reply(&mut new).await, Event::Message(_)));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), old.next())
+                .await
+                .expect("old control closed"),
+            Err(_) | Ok(Event::Offline)
+        ));
+        assert_eq!(
+            store.get_node("control").unwrap().status,
+            NodeStatus::Online
+        );
+        new.send(&Envelope::new(
+            "after-cleanup",
+            "control",
+            None,
+            Message::ControlAttentionList(ControlAttentionList { all: None }),
+        ))
+        .await
+        .unwrap();
+        let Event::Message(reply) = next_reply(&mut new).await else {
+            panic!("expected reply")
+        };
+        assert_eq!(reply.r#ref.as_deref(), Some("after-cleanup"));
+        // Revoke must still find and close the replacement entry.
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock"))
+            .await
+            .unwrap();
+        socket
+            .write_all(b"{\"id\":1,\"op\":\"node.revoke\",\"node_id\":\"control\"}\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(socket).read_line(&mut line).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"],
+            true
+        );
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), new.next())
+                .await
+                .expect("replacement revoked"),
+            Err(_) | Ok(Event::Offline)
+        ));
+        assert_eq!(
+            store.get_node("control").unwrap().status,
+            NodeStatus::Revoked
+        );
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
