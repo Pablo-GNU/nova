@@ -5,9 +5,8 @@ private brain. By default it finds `node` on the invoking PATH; pass `--node` to
 select a specific executable. The installer runs with an isolated environment.
 `nova-core brain configure` refreshes the managed MCP configuration and
 `<state>/brain/system.md`; setup also refreshes both on every run. The system
-prompt is nova-managed and overwritten, not a place for personal edits. The RPC
-brain is limited to nova and private engram MCP tools; `brain shell` and other
-pass-through commands remain unrestricted. (storage and runtime bookkeeping)
+guidance is nova-managed and overwritten, not a place for personal edits.
+(storage and runtime bookkeeping)
 
 SQLite storage and bootstrap for nova-core, per `docs/design/phase-1.md` §7 and §5.
 
@@ -29,6 +28,8 @@ verifies the pinned gentle-pi 5.3.0 archive and pinned distribution manifest and
 lockfile, runs the bundled installer and
 unattended Gentle Shell setup, then configures the local nova and Engram MCP
 servers. Repeating setup at the pinned version preserves other MCP servers.
+The RPC brain runs full Gentle Shell, including its persona, extensions, skills,
+and tools; nova's managed guidance is appended to its system prompt.
 
 Brain processes use `<state-dir>/brain/root` as HOME, a minimal PATH, and
 `ENGRAM_STARTUP_POLICY=disabled`; their own Engram MCP server uses

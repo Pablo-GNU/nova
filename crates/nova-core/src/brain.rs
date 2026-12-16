@@ -383,7 +383,7 @@ fn setup_with(
 fn configure(env: &BrainEnv, nova: &Path) -> SetupResult<()> {
     write_mcp(env, nova)?;
     let brain = env.root.parent().ok_or("brain root has no parent")?;
-    std::fs::write(brain.join("system.md"), "# nova-managed instructions\n\nYou are the brain of nova, a home control plane; nova-control is the keyboard, mouse and screen.\nAnswer briefly in the user's language. Use only nova tools for nodes: node_list includes OS, and inventory gives details. Node IDs may be children such as win-desktop/wsl. Use engram tools to remember durable facts. Never invent data; say when a tool fails. Exec and write tools may be disabled.\n")?;
+    std::fs::write(brain.join("system.md"), "# nova-managed additional guidance\n\nYou are the brain of nova, a home control plane; nova-control is the keyboard, mouse and screen.\nPrefer the nova MCP tools (mcp__nova__*) over shell commands for anything about nodes: node_list includes OS, and inventory gives details. Node IDs may be children such as win-desktop/wsl. Use the engram MCP tools for durable memory. Answer in the user's language and briefly unless asked for detail. Never invent node data; say when a tool fails. Exec and write tools may be disabled.\n")?;
     Ok(())
 }
 

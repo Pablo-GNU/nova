@@ -144,23 +144,14 @@ fn rpc_command(
     missing_prompt_logged: &mut bool,
 ) -> std::process::Command {
     let mut command = env.command(["--mode", "rpc"]);
-    command.arg("--session-dir").arg(sessions).args([
-        "--continue",
-        "-ne",
-        "-e",
-        "builtin:mcp",
-        "-ns",
-        "-nc",
-        "--tools",
-        "mcp__nova__*,mcp__engram__*",
-    ]);
+    command.arg("--session-dir").arg(sessions).arg("--continue");
     let prompt = env
         .root
         .parent()
         .expect("brain root has parent")
         .join("system.md");
     if prompt.is_file() {
-        command.arg("--system-prompt").arg(prompt);
+        command.arg("--append-system-prompt").arg(prompt);
     } else if !*missing_prompt_logged {
         eprintln!(
             "brain system prompt missing at {}; run nova-core brain setup",
@@ -176,7 +167,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rpc_arguments_are_scoped_and_prompt_is_optional() {
+    fn rpc_arguments_use_full_shell_and_prompt_is_optional() {
         let temp = tempfile::tempdir().unwrap();
         let env = BrainEnv::new(temp.path());
         let sessions = env.root.join("sessions");
@@ -190,14 +181,7 @@ mod tests {
                 "rpc".into(),
                 "--session-dir".into(),
                 sessions.into_os_string(),
-                "--continue".into(),
-                "-ne".into(),
-                "-e".into(),
-                "builtin:mcp".into(),
-                "-ns".into(),
-                "-nc".into(),
-                "--tools".into(),
-                "mcp__nova__*,mcp__engram__*".into()
+                "--continue".into()
             ]
         );
         assert!(logged);
@@ -207,8 +191,16 @@ mod tests {
         let cmd = rpc_command(&env, &env.root.join("sessions"), &mut logged);
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(
-            &args[args.len() - 2..],
-            [std::ffi::OsStr::new("--system-prompt"), prompt.as_os_str()]
+            args,
+            [
+                std::ffi::OsStr::new("--mode"),
+                std::ffi::OsStr::new("rpc"),
+                std::ffi::OsStr::new("--session-dir"),
+                env.root.join("sessions").as_os_str(),
+                std::ffi::OsStr::new("--continue"),
+                std::ffi::OsStr::new("--append-system-prompt"),
+                prompt.as_os_str(),
+            ]
         );
     }
 }
