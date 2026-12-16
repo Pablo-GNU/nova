@@ -75,6 +75,9 @@ deltas followed by a final answer or service error. The link rejects oversized t
 correlated `error: invalid` before dispatch. Attention updates and brain asks are audited as
 `control:<id>`. Controls can list, open, send, read, answer, and close sessions on nodes.
 Each connection permits four concurrent requests; additional requests receive `busy`.
+Wire minor 6 `control.text.cancel` cancels a matching in-flight chat on that connection,
+audits the ask as `cancelled`, and sends a terminal text error with code `cancelled` on
+the original ref. Unknown refs are ignored.
 Attention changes are broadcast to online controls with updated open-item counts. Pushes are
 not replayed on connect; a lagging control skips missed changes and clients re-list on reconnect.
 

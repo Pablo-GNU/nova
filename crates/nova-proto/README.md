@@ -8,7 +8,7 @@ Envelope, one JSON object per WebSocket text frame or per line (Unix socket, std
 {"v":1,"id":"<ULID>","node":"win-desktop/wsl","type":"exec.request","ref":null,"payload":{}}
 ```
 
-- `v`: protocol **major** (only `1`); other values decode to `ProtoError::UnsupportedVersion`. `PROTOCOL_MINOR` is `5` (wire 1.5); `hello.protocol_minor` is the sender's highest minor and `hello_ack.accepted_minor` is `min(both)`. Both fields are omitted from the wire when `0` and default to `0` when absent (phase-1 peers).
+- `v`: protocol **major** (only `1`); other values decode to `ProtoError::UnsupportedVersion`. `PROTOCOL_MINOR` is `6` (wire 1.6); `hello.protocol_minor` is the sender's highest minor and `hello_ack.accepted_minor` is `min(both)`. Both fields are omitted from the wire when `0` and default to `0` when absent (phase-1 peers).
 - `ref`: id of the request answered/streamed for, else `null`.
 - `type`/`payload`: `Message` variants (`hello`, `hello_ack`, `heartbeat`, `inventory.report`, `exec.*`, `fs.*`, `error`). Any other `type` decodes to `Message::Unknown` keeping the raw type string and payload.
 - Optional envelope `crit`: payload fields the receiver must understand; `Envelope::unsupported_crit()` lists those it does not (non-empty = answer `error: unsupported`, do nothing). Prefer the single gate below.
@@ -34,6 +34,7 @@ Envelope, one JSON object per WebSocket text frame or per line (Unix socket, std
   - `session.close` `{"session":"s"}` → `session.close.result` `{"ok":true}`. Empty cwd or session identifiers are invalid. Older peers answer unknown requests with `unsupported`.
 - Wire minor 4 adds unsolicited node→core `attention.event` `{"session":"s","kind":"needs_you","title":"t","cwd":"/tmp","since":42,"detail":"question","question_id":"q"}`. Kinds are `needs_you`, `failed`, `finished`, `notice`, `cleared`; unknown kinds are malformed. Detail and question_id are optional; detail is limited to 16,384 UTF-8 bytes and session must not be empty.
 - Wire minor 5 adds control→core `control.text.input` (`text`, optional `timeout_secs` 1–1800); text is nonempty and at most 48 KiB. Core→control `control.text.reply` streams `ref` (input envelope id), `kind` (`delta`, `tool`, `final`, `error`), and optional `text`, `tool`, `aborted`, `code`, `message`.
+- Wire minor 6 adds control→core `control.text.cancel` (`ref`: nonempty input envelope id); unknown refs are ignored. It produces no separate reply.
 - Control attention: `control.attention.list` (optional `all`) → `control.attention.list.result` (`items`, `counts`); `control.attention.resolve` (`attention_id`, optional `note`, `dismiss`) → `control.attention.resolve.result` (`ok`); `control.attention.changed` pushes `counts` and optional `item`. Counts describe open items. Items mirror the operator attention list.
 - Control sessions: `control.session.list`, `open`, `send`, `read`, `answer`, `close` add `node` to the corresponding node request; each matching `.result` uses the existing node result shape. Result envelope `ref` identifies the request.
 - Permission bits are `unix_mode` (`FsWrite`, `FsMkdir`, `FsEntry`); `None` = platform default/umask, ignored on Windows.

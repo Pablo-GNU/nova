@@ -788,6 +788,15 @@ mod tests {
             assert!(classify(t) != Class::Other, "{t} is not in the ACL table");
         }
         assert!(classify("control.wake") == Class::ControlOnly);
+        assert!(classify("control.text.cancel") == Class::ControlOnly);
+        assert!(!inbound_allowed(
+            Role::Node,
+            &classify("control.text.cancel")
+        ));
+        assert!(inbound_allowed(
+            Role::Control,
+            &classify("control.text.cancel")
+        ));
         assert!(classify("future.kind") == Class::Other);
     }
 

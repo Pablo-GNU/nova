@@ -29,9 +29,9 @@ use serde_json::Value;
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.5).
+/// Highest minor version this crate speaks (wire 1.6).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 5;
+pub const PROTOCOL_MINOR: u64 = 6;
 
 /// Maximum UTF-8 bytes in control text input.
 pub const MAX_CONTROL_TEXT_BYTES: usize = 48 * 1024;
@@ -142,6 +142,7 @@ impl Envelope {
             return Some(ErrorCode::Unsupported);
         }
         let invalid = match &self.message {
+            Message::ControlTextCancel(r) => r.r#ref.is_empty(),
             Message::ControlTextInput(r) => {
                 r.text.is_empty()
                     || r.text.len() > MAX_CONTROL_TEXT_BYTES

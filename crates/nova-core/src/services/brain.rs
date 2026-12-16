@@ -59,21 +59,19 @@ pub async fn ask(
                 }
             },
         );
-        let result = tokio::select! { biased; _ = cancel => Err(BrainError::Closed), result = ask => result };
-        result
-            .map(|answer| BrainAnswer {
-                text: answer.text,
-                aborted: answer.aborted,
-            })
-            .map_err(|e| {
-                let code = match e {
-                    BrainError::Timeout => "timeout",
-                    BrainError::Closed => "unavailable",
-                    BrainError::Model(_) => "model",
-                    _ => "internal",
-                };
-                error(code, e.to_string())
-            })
+        let result = tokio::select! { biased; _ = cancel => Err(error("cancelled", "request cancelled".into())), result = ask => result.map_err(|e| {
+            let code = match e {
+                BrainError::Timeout => "timeout",
+                BrainError::Closed => "unavailable",
+                BrainError::Model(_) => "model",
+                _ => "internal",
+            };
+            error(code, e.to_string())
+        }) };
+        result.map(|answer| BrainAnswer {
+            text: answer.text,
+            aborted: answer.aborted,
+        })
     } else {
         Err(error(
             "unavailable",
@@ -89,7 +87,12 @@ pub async fn ask(
         params_json:
             serde_json::json!({"message_sha256":&digest[..16],"chars":message.chars().count()})
                 .to_string(),
-        outcome: if result.is_ok() { "ok" } else { "error" }.into(),
+        outcome: match &result {
+            Ok(_) => "ok",
+            Err(e) if e.code == "cancelled" => "cancelled",
+            Err(_) => "error",
+        }
+        .into(),
     };
     shared
         .lock()

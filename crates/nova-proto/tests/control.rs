@@ -63,6 +63,22 @@ fn control_kinds_round_trip() {
 }
 
 #[test]
+fn cancel_roundtrip_and_validation() {
+    let cancel = envelope("control.text.cancel", json!({"ref":"request"}));
+    assert!(!matches!(cancel.message, Message::Unknown(_)));
+    assert_eq!(cancel.refusal(), None);
+    assert_eq!(
+        decode_frame(&encode_frame(&cancel).unwrap()).unwrap(),
+        cancel
+    );
+    assert_eq!(
+        envelope("control.text.cancel", json!({"ref":""})).refusal(),
+        Some(ErrorCode::Invalid)
+    );
+    assert_eq!(PROTOCOL_MINOR, 6);
+}
+
+#[test]
 fn control_text_validation_and_error_codes() {
     for text in [String::new(), "x".repeat(48 * 1024 + 1)] {
         assert_eq!(

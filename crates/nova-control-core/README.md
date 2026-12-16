@@ -16,5 +16,7 @@ and resolves items and broadcasts push notifications; each connection also emits
 synthetic change with fresh counts. `connection_state` watches link status and
 requests return typed offline, timeout, core, or protocol errors. Core error codes are
 wire strings, including the client-side `refused` fallback. `ask` returns a
-stream of tool, text, final, and error events. The `session_*` methods expose typed
+stream of tool, text, final, and error events. Dropping an unfinished stream attempts a
+non-blocking cancellation; with pre-minor-6 cores the client disconnects instead. A full
+cancellation queue can prevent the best-effort cancellation. The `session_*` methods expose typed
 session operations and `Answer` represents question responses.

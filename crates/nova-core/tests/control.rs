@@ -808,6 +808,129 @@ async fn disconnected_control_session_is_audited() {
 }
 
 #[tokio::test]
+async fn cancel_chat_frees_slot_and_audits_cancellation() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (_tmp, store, server, mut client) = chat_fixture().await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let (r, mut w) = tokio::io::split(fake);
+    let mut lines = BufReader::new(r).lines();
+    let unknown = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"unknown-cancel","node":"control","type":"control.text.cancel","payload":{"ref":"missing"}}).to_string()).unwrap();
+    client.send(&unknown).await.unwrap();
+    client
+        .send(&Envelope::new(
+            "unknown-check",
+            "control",
+            None,
+            Message::ControlAttentionList(ControlAttentionList { all: None }),
+        ))
+        .await
+        .unwrap();
+    let Event::Message(reply) =
+        tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client))
+            .await
+            .expect("unknown cancel check")
+    else {
+        panic!("expected reply")
+    };
+    assert_eq!(reply.r#ref.as_deref(), Some("unknown-check"));
+    assert!(matches!(
+        reply.message,
+        Message::ControlAttentionListResult(_)
+    ));
+    for i in 0..4 {
+        client
+            .send(&Envelope::new(
+                format!("ask-{i}"),
+                "control",
+                None,
+                Message::ControlTextInput(nova_proto::ControlTextInput {
+                    text: "wait".into(),
+                    timeout_secs: None,
+                }),
+            ))
+            .await
+            .unwrap();
+    }
+    let prompt: serde_json::Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+    client
+        .send(&Envelope::new(
+            "busy-check",
+            "control",
+            None,
+            Message::ControlAttentionList(ControlAttentionList { all: None }),
+        ))
+        .await
+        .unwrap();
+    let Event::Message(reply) =
+        tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client))
+            .await
+            .expect("busy reply")
+    else {
+        panic!("expected reply")
+    };
+    assert_eq!(reply.r#ref.as_deref(), Some("busy-check"));
+    assert!(matches!(
+        reply.message,
+        Message::Error(nova_proto::ErrorPayload {
+            code: nova_proto::ErrorCode::Busy,
+            ..
+        })
+    ));
+    let cancel = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"cancel","node":"control","type":"control.text.cancel","payload":{"ref":"ask-0"}}).to_string()).unwrap();
+    client.send(&cancel).await.unwrap();
+    let Event::Message(reply) =
+        tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client))
+            .await
+            .expect("cancel reply")
+    else {
+        panic!("expected reply")
+    };
+    assert_eq!(reply.r#ref.as_deref(), Some("ask-0"));
+    assert!(
+        matches!(reply.message, Message::ControlTextReply(nova_proto::ControlTextReply { kind: nova_proto::ControlTextReplyKind::Error, code: Some(ref code), .. }) if code == "cancelled")
+    );
+    assert!(store
+        .list_audit()
+        .unwrap()
+        .iter()
+        .any(|e| e.actor == "control:control"
+            && e.action == "brain.ask"
+            && e.outcome == "cancelled"));
+    client
+        .send(&Envelope::new(
+            "after-cancel",
+            "control",
+            None,
+            Message::ControlAttentionList(ControlAttentionList { all: None }),
+        ))
+        .await
+        .unwrap();
+    let Event::Message(reply) =
+        tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client))
+            .await
+            .expect("attention response")
+    else {
+        panic!("expected reply")
+    };
+    assert_eq!(reply.r#ref.as_deref(), Some("after-cancel"));
+    assert!(matches!(
+        reply.message,
+        Message::ControlAttentionListResult(_)
+    ));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn disconnected_control_chat_is_audited() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (_tmp, store, server, mut client) = chat_fixture().await;

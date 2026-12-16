@@ -257,6 +257,27 @@ async fn real_core_attention_and_restart() {
             let _ = started_tx.send(());
             tokio::time::sleep(Duration::from_secs(3)).await;
         });
+        let mut chats = Vec::new();
+        for _ in 0..4 { chats.push(client.ask("wait", None).await); }
+        started_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(matches!(client.attention_list(false).await, Err(ClientError::Core { code, .. }) if code == "busy"));
+        drop(chats);
+        let list = tokio::time::timeout(Duration::from_secs(2), client.attention_list(false)).await.expect("attention immediately after abandoning chats");
+        assert!(list.is_ok(), "abandoned chats must free all slots: {list:?}");
+        fake_task.abort();
+        let (brain, fake) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(brain);
+        server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let fake_task = tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(fake);
+            let mut lines = BufReader::new(r).lines();
+            let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            w.write_all(format!("{}\n",serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+            let _ = started_tx.send(());
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
         let mut chat = client.ask("wait", None).await;
         started_rx.await.unwrap();
         server.shutdown().await;

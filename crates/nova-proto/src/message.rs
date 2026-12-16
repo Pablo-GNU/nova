@@ -117,6 +117,7 @@ messages! {
     SessionCloseResult(SessionCloseResult) = "session.close.result" ["ok"],
     AttentionEvent(AttentionEvent) = "attention.event" ["session", "kind", "title", "cwd", "since", "detail", "question_id"],
     ControlTextInput(ControlTextInput) = "control.text.input" ["text", "timeout_secs"],
+    ControlTextCancel(ControlTextCancel) = "control.text.cancel" ["ref"],
     ControlTextReply(ControlTextReply) = "control.text.reply" ["ref", "kind", "text", "tool", "aborted", "code", "message"],
     ControlAttentionList(ControlAttentionList) = "control.attention.list" ["all"],
     ControlAttentionListResult(ControlAttentionListResult) = "control.attention.list.result" ["items", "counts"],
@@ -535,6 +536,13 @@ pub struct SessionClose {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionCloseResult {
     pub ok: bool,
+}
+
+/// Cancel a control input identified by its envelope id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlTextCancel {
+    #[serde(rename = "ref")]
+    pub r#ref: String,
 }
 
 /// Control input; the envelope id identifies the streamed conversation.

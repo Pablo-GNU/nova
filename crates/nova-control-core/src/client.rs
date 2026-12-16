@@ -98,6 +98,7 @@ pub enum Answer {
     Cancel,
 }
 struct Request {
+    id: Option<String>,
     message: Message,
     reply: Reply,
 }
@@ -105,6 +106,7 @@ struct Request {
 /// Owns the request channel to a single background link task.
 pub struct ControlClient {
     requests: mpsc::Sender<Request>,
+    cancellations: mpsc::Sender<String>,
     state: watch::Receiver<ConnState>,
     attention: broadcast::Sender<AttentionChanged>,
 }
@@ -168,6 +170,7 @@ impl ControlClient {
             }),
         };
         let (requests, rx) = mpsc::channel(64);
+        let (cancellations, cancel_rx) = mpsc::channel(64);
         let (state_tx, state) = watch::channel(ConnState::Connecting);
         let (attention, _) = broadcast::channel(64);
         tokio::spawn(run(
@@ -175,11 +178,13 @@ impl ControlClient {
             dialers,
             hello,
             rx,
+            cancel_rx,
             state_tx,
             attention.clone(),
         ));
         Ok(Self {
             requests,
+            cancellations,
             state,
             attention,
         })
@@ -203,11 +208,25 @@ impl ControlClient {
                 }
             }));
         };
+        let id = match next_id() {
+            Ok(id) => id,
+            Err(error) => {
+                let (code, message) = error_parts(error);
+                return Box::pin(futures_util::stream::once(async move {
+                    ChatEvent::Error { code, message }
+                }));
+            }
+        };
+        let guard = ChatGuard {
+            id: Some(id.clone()),
+            cancellations: self.cancellations.clone(),
+        };
         let reply = Reply::Chat(tx);
         if !matches!(*self.state.borrow(), ConnState::Connected) {
             reply.fail(ClientError::Offline);
         } else {
             let request = Request {
+                id: Some(id),
                 message: Message::ControlTextInput(nova_proto::ControlTextInput {
                     text: text.into(),
                     timeout_secs,
@@ -221,24 +240,33 @@ impl ControlClient {
             }
         }
         Box::pin(futures_util::stream::unfold(
-            (rx, false),
-            move |(mut rx, done)| async move {
+            (rx, false, guard),
+            move |(mut rx, done, mut guard)| async move {
                 if done {
                     return None;
                 }
-                let event = match tokio::time::timeout_at(deadline, rx.recv()).await {
-                    Ok(Some(event)) => event,
-                    Ok(None) => ChatEvent::Error {
-                        code: "offline".into(),
-                        message: "connection lost".into(),
-                    },
-                    Err(_) => ChatEvent::Error {
-                        code: "timeout".into(),
-                        message: "request timed out".into(),
-                    },
+                let (event, received) = match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(Some(event)) => (event, true),
+                    Ok(None) => (
+                        ChatEvent::Error {
+                            code: "offline".into(),
+                            message: "connection lost".into(),
+                        },
+                        true,
+                    ),
+                    Err(_) => (
+                        ChatEvent::Error {
+                            code: "timeout".into(),
+                            message: "request timed out".into(),
+                        },
+                        false,
+                    ),
                 };
                 let done = matches!(event, ChatEvent::Final { .. } | ChatEvent::Error { .. });
-                Some((event, (rx, done)))
+                if done && received {
+                    guard.id = None;
+                }
+                Some((event, (rx, done, guard)))
             },
         ))
     }
@@ -404,6 +432,7 @@ impl ControlClient {
         tokio::time::timeout(Duration::from_secs(75), async {
             self.requests
                 .send(Request {
+                    id: None,
                     message,
                     reply: Reply::Single(tx),
                 })
@@ -511,11 +540,24 @@ fn next_id() -> Result<String, ClientError> {
     Ok(String::from_utf8_lossy(&id).into_owned())
 }
 
+struct ChatGuard {
+    id: Option<String>,
+    cancellations: mpsc::Sender<String>,
+}
+impl Drop for ChatGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let _ = self.cancellations.try_send(id);
+        }
+    }
+}
+
 async fn run(
     _identity: PairingClient,
     dialers: Vec<Dialer>,
     hello: Hello,
     mut rx: mpsc::Receiver<Request>,
+    mut cancel_rx: mpsc::Receiver<String>,
     state: watch::Sender<ConnState>,
     attention: broadcast::Sender<AttentionChanged>,
 ) {
@@ -531,14 +573,14 @@ async fn run(
             let result = dialer.connect(&hello, Some(1)).await;
             match result {
                 Ok((session, ack)) if ack.accepted_minor >= 5 => {
-                    connected = Some(session);
+                    connected = Some((session, ack.accepted_minor));
                     break;
                 }
                 Ok(_) => reason = "core does not support control v1".into(),
                 Err(e) => reason = e.to_string(),
             }
         }
-        if let Some(mut session) = connected {
+        if let Some((mut session, accepted_minor)) = connected {
             let connected_at = tokio::time::Instant::now();
             let mut successful_reply = false;
             let mut pending: HashMap<String, Reply> = HashMap::new();
@@ -561,18 +603,27 @@ async fn run(
                     tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
                 loop {
                     tokio::select! {
+                        biased;
+                        Some(id) = cancel_rx.recv() => {
+                            if matches!(pending.remove(&id), Some(Reply::Chat(_))) {
+                                if accepted_minor < 6 { break; }
+                                let cancel_id = match next_id() { Ok(id) => id, Err(_) => break };
+                                let env = Envelope::new(cancel_id, &hello.node_id, None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: id }));
+                                if session.send(&env).await.is_err() { break; }
+                            }
+                        },
                         req = rx.recv() => match req {
                             None => return,
                             Some(req) if req.reply.is_closed() => {},
                             Some(req) => {
-                                let id = match next_id() { Ok(id) => id, Err(e) => { req.reply.fail(e); continue; } };
+                                let id = match req.id { Some(id) => id, None => match next_id() { Ok(id) => id, Err(e) => { req.reply.fail(e); continue; } } };
                                 let env = Envelope::new(&id, &hello.node_id, None, req.message);
                                 pending.insert(id, req.reply);
                                 if session.send(&env).await.is_err() { break; }
                             }
                         },
                         _ = heartbeat.tick() => {
-                            pending.retain(|_, reply| !reply.is_closed());
+                            pending.retain(|_, reply| matches!(reply, Reply::Chat(_)) || !reply.is_closed());
                             let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
                             if session.send_heartbeat(ts).await.is_err() { break; }
                         },
@@ -595,7 +646,8 @@ async fn run(
                                             (Reply::Chat(tx), Message::ControlTextReply(reply)) => {
                                                 use nova_proto::ControlTextReplyKind::*;
                                                 let (event, terminal) = match reply.kind { Tool => (ChatEvent::Tool { name: reply.tool.unwrap_or_default() }, false), Delta => (ChatEvent::Delta { text: reply.text.unwrap_or_default() }, false), Final => (ChatEvent::Final { text: reply.text.unwrap_or_default(), aborted: reply.aborted.unwrap_or(false) }, true), Error => (ChatEvent::Error { code: reply.code.unwrap_or_else(|| "protocol".into()), message: reply.message.unwrap_or_default() }, true) };
-                                                if tx.send(event).is_ok() && !terminal { pending.insert(id.clone(), Reply::Chat(tx)); }
+                                                let _ = tx.send(event);
+                                                if !terminal { pending.insert(id.clone(), Reply::Chat(tx)); }
                                             }
                                             (Reply::Chat(tx), Message::Error(e)) => { let (code, message) = error_parts(ClientError::Core { code: wire_code(e.code).into(), message: e.message }); let _ = tx.send(ChatEvent::Error { code, message }); }
                                             (Reply::Chat(tx), _) => { let _ = tx.send(ChatEvent::Error { code: "protocol".into(), message: "unexpected chat response".into() }); }
