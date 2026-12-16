@@ -817,6 +817,56 @@ async fn dispatch_subscribes_online_and_queued_results() {
     }).await.unwrap();
 }
 
+fn attention_frame(node: &str, reference: Option<&str>) -> nova_proto::Envelope {
+    nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"attention","node":node,"type":"attention.event","ref":reference,"payload":{"session":"s","kind":"needs_you","title":"t","cwd":"/tmp","since":42}}).to_string()).unwrap()
+}
+
+async fn attention_admission(child: bool, reference: bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, dial, gate, _) = gated_fixture().await;
+        if child {
+            let mut node = store.get_node("node").unwrap();
+            node.id = "node/wsl".into(); node.parent_id = Some("node".into()); node.fingerprint = "child".into();
+            store.insert_node(&node).unwrap();
+        }
+        let (mut client, _) = dial.connect(&hello(), Some(1)).await.unwrap();
+        gate.send(true).unwrap();
+        wait_status(&store, NodeStatus::Online).await;
+        for _ in 0..2 { client.next().await.unwrap(); }
+        let mut subscriber = if reference {
+            let (request, envelope) = dispatch_request("attention-task", None);
+            let result = server.dispatch(request, envelope).await.unwrap();
+            let _ = client.next().await.unwrap();
+            result.subscriber
+        } else { None };
+        client.send(&attention_frame(if child { "node/wsl" } else { "node" }, reference.then_some("attention-task"))).await.unwrap();
+        // A subsequent inventory is a processing barrier on the same connection.
+        let inventory = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"barrier","node":"node","type":"inventory.report","ref":null,"payload":{"hostname":"h","os":"linux","os_version":"1","arch":"x","user":"u","cpu_cores":1,"ram_total_bytes":2,"disk_total_bytes":3,"ips":[],"tools":[]}}).to_string()).unwrap();
+        client.send(&inventory).await.unwrap();
+        while !store.list_audit().unwrap().iter().any(|a| a.action == "node.inventory") { tokio::task::yield_now().await; }
+        assert!(!store.list_audit().unwrap().iter().any(|a| a.action == "child.refused"));
+        if let Some(rx) = &mut subscriber {
+            assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+            assert_eq!(store.get_task("attention-task").unwrap().state, Running);
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(100), client.next()).await.is_err());
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn attention_from_authorized_node() {
+    attention_admission(false, false).await;
+}
+#[tokio::test]
+async fn attention_from_child_node() {
+    attention_admission(true, false).await;
+}
+#[tokio::test]
+async fn attention_is_not_routed_to_task() {
+    attention_admission(false, true).await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn approve_announced_child_presence() {

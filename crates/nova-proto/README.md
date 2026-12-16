@@ -8,7 +8,7 @@ Envelope, one JSON object per WebSocket text frame or per line (Unix socket, std
 {"v":1,"id":"<ULID>","node":"win-desktop/wsl","type":"exec.request","ref":null,"payload":{}}
 ```
 
-- `v`: protocol **major** (only `1`); other values decode to `ProtoError::UnsupportedVersion`. `PROTOCOL_MINOR` is `3` (wire 1.3); `hello.protocol_minor` is the sender's highest minor and `hello_ack.accepted_minor` is `min(both)`. Both fields are omitted from the wire when `0` and default to `0` when absent (phase-1 peers).
+- `v`: protocol **major** (only `1`); other values decode to `ProtoError::UnsupportedVersion`. `PROTOCOL_MINOR` is `4` (wire 1.4); `hello.protocol_minor` is the sender's highest minor and `hello_ack.accepted_minor` is `min(both)`. Both fields are omitted from the wire when `0` and default to `0` when absent (phase-1 peers).
 - `ref`: id of the request answered/streamed for, else `null`.
 - `type`/`payload`: `Message` variants (`hello`, `hello_ack`, `heartbeat`, `inventory.report`, `exec.*`, `fs.*`, `error`). Any other `type` (including the `control.*` kinds, not defined in phase 1) decodes to `Message::Unknown` keeping the raw type string and payload.
 - Optional envelope `crit`: payload fields the receiver must understand; `Envelope::unsupported_crit()` lists those it does not (non-empty = answer `error: unsupported`, do nothing). Prefer the single gate below.
@@ -32,6 +32,7 @@ Envelope, one JSON object per WebSocket text frame or per line (Unix socket, std
   - `session.read` `{"session":"s","since_seq":1,"max":5}` → `session.read.result` `{"state":"waiting","seq":2,"records":[{"seq":2,"record":{"type":"event"}}],"questions":[{"id":"q"}]}`; since_seq and max are optional. Records and questions are arbitrary JSON objects, subject to envelope limits.
   - `session.answer` `{"session":"s","question":"q","confirmed":false}` → `session.answer.result` `{"ok":true}`; exactly one of confirmed, value or cancelled is required.
   - `session.close` `{"session":"s"}` → `session.close.result` `{"ok":true}`. Empty cwd or session identifiers are invalid. Older peers answer unknown requests with `unsupported`.
+- Wire minor 4 adds unsolicited node→core `attention.event` `{"session":"s","kind":"needs_you","title":"t","cwd":"/tmp","since":42,"detail":"question","question_id":"q"}`. Kinds are `needs_you`, `failed`, `finished`, `notice`, `cleared`; unknown kinds are malformed. Detail and question_id are optional; detail is limited to 16,384 UTF-8 bytes and session must not be empty.
 - Permission bits are `unix_mode` (`FsWrite`, `FsMkdir`, `FsEntry`); `None` = platform default/umask, ignored on Windows.
 - `OFFLINE_MISSED_HEARTBEATS` (3) next to `PROTOCOL_VERSION`; the interval comes from `hello_ack`.
 - `error` payload `ref` mirrors the envelope `ref`, which is authoritative.

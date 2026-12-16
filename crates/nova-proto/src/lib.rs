@@ -29,9 +29,12 @@ use serde_json::Value;
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.3).
+/// Highest minor version this crate speaks (wire 1.4).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 3;
+pub const PROTOCOL_MINOR: u64 = 4;
+
+/// Maximum UTF-8 byte length of an attention detail.
+pub const MAX_ATTENTION_DETAIL_BYTES: usize = 16_384;
 
 /// Consecutive missed heartbeats after which a node is marked offline (design §6.2/§6.3).
 /// The heartbeat interval is not fixed by the design: core announces it in
@@ -136,6 +139,12 @@ impl Envelope {
             return Some(ErrorCode::Unsupported);
         }
         let invalid = match &self.message {
+            Message::AttentionEvent(r) => {
+                r.session.is_empty()
+                    || r.detail
+                        .as_ref()
+                        .is_some_and(|s| s.len() > MAX_ATTENTION_DETAIL_BYTES)
+            }
             Message::SessionOpen(r) => r.cwd.is_empty(),
             Message::SessionSend(r) => r.session.is_empty(),
             Message::SessionRead(r) => r.session.is_empty(),

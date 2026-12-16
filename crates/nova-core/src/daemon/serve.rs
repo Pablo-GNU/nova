@@ -739,7 +739,7 @@ async fn connection(
                                 if let Some(entry) = guard.1.get_mut(&id) { entry.announced.insert(e.node.clone()); }
                             }
                         }
-                        if !allowed {
+                        if !allowed || matches!(e.message, Message::AttentionEvent(_)) {
                             continue;
                         }
                         if let Some(task_id) = &e.r#ref {
@@ -982,7 +982,10 @@ fn child_allowed(store: &Store, parent: &str, envelope: &Envelope) -> storage::R
     if child.parent_id.as_deref() != Some(parent) || child.status == storage::NodeStatus::Revoked {
         return Ok(false);
     }
-    if matches!(envelope.message, Message::InventoryReport(_)) {
+    if matches!(
+        envelope.message,
+        Message::InventoryReport(_) | Message::AttentionEvent(_)
+    ) {
         return Ok(true);
     }
     if !matches!(
@@ -1118,6 +1121,17 @@ fn process_inbound_authorized(
             params_json: "{}".into(),
             outcome: "refused".into(),
         })?;
+        return Ok(false);
+    }
+    if let Message::AttentionEvent(event) = &envelope.message {
+        let kind = match event.kind {
+            nova_proto::AttentionKind::NeedsYou => "needs_you",
+            nova_proto::AttentionKind::Failed => "failed",
+            nova_proto::AttentionKind::Finished => "finished",
+            nova_proto::AttentionKind::Notice => "notice",
+            nova_proto::AttentionKind::Cleared => "cleared",
+        };
+        eprintln!("node {node}: attention {kind} session {}", event.session);
         return Ok(false);
     }
     if let Message::InventoryReport(report) = &envelope.message {

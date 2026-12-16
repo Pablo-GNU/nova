@@ -115,6 +115,7 @@ messages! {
     SessionAnswerResult(SessionAnswerResult) = "session.answer.result" ["ok"],
     SessionClose(SessionClose) = "session.close" ["session"],
     SessionCloseResult(SessionCloseResult) = "session.close.result" ["ok"],
+    AttentionEvent(AttentionEvent) = "attention.event" ["session", "kind", "title", "cwd", "since", "detail", "question_id"],
     Error(ErrorPayload) = "error" ["code", "message", "ref"],
 }
 
@@ -408,6 +409,31 @@ pub struct FsResult {
     pub seq: u64,
     /// True on the final (or only) chunk.
     pub last: bool,
+}
+
+/// Unsolicited node-to-core attention notification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttentionEvent {
+    pub session: String,
+    pub kind: AttentionKind,
+    pub title: String,
+    pub cwd: String,
+    /// Milliseconds since the Unix epoch.
+    pub since: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionKind {
+    NeedsYou,
+    Failed,
+    Finished,
+    Notice,
+    Cleared,
 }
 
 /// Core-to-node session requests and their node-to-core results.

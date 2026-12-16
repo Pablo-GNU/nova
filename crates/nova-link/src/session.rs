@@ -126,7 +126,8 @@ fn classify(t: &str) -> Class {
         | "session.send.result"
         | "session.read.result"
         | "session.answer.result"
-        | "session.close.result" => Class::NodeReport,
+        | "session.close.result"
+        | "attention.event" => Class::NodeReport,
         "inventory.request" | "exec.request" | "exec.stdin" | "exec.cancel" | "fs.list"
         | "fs.stat" | "fs.read" | "fs.write" | "fs.mkdir" | "session.list" | "session.open"
         | "session.send" | "session.read" | "session.answer" | "session.close" => {
