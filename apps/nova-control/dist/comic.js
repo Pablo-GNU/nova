@@ -66,7 +66,7 @@ function visibleRect(el,clip){const r=el.getBoundingClientRect();if(!clip)return
 function scrollbarState(owner,content){if(!owner||!content)return {bad:0,double:0,dead:0};const style=getComputedStyle(content),needed=content.scrollHeight>content.clientHeight+1,native=needed&&['auto','scroll'].includes(style.overflowY)&&style.scrollbarWidth!=='none'&&getComputedStyle(content,'::-webkit-scrollbar').display!=='none',bars=[...owner.querySelectorAll(':scope > .pixel-scrollbar')].filter(el=>!el.hidden&&el.getBoundingClientRect().width>0&&el.getBoundingClientRect().height>0);let dead=0;for(const bar of bars){const thumb=bar.querySelector('.thumb');if(!thumb){dead++;continue}const track=bar.getBoundingClientRect(),t=thumb.getBoundingClientRect(),travel=track.height-t.height,expected=content.scrollTop/Math.max(1,content.scrollHeight-content.clientHeight),actual=travel>0?(t.top-track.top)/travel:0;if(Math.abs(expected-actual)>.1)dead++}return {bad:needed&&!native&&!bars.length?1:0,double:(native?1:0)+bars.length>1?1:0,dead}}
 function resizeHistory(frame){const history=frame.querySelector('.history-scroll'),balloon=frame.querySelector('.nova-line'),composer=frame.querySelector('.composer'),hr=history&&history.getBoundingClientRect(),nr=balloon&&balloon.getBoundingClientRect();frame.dataset.historyBottom=hr?String(hr.bottom):'';frame.dataset.currentTop=nr?String(nr.top):'';const nodes=[...frame.querySelectorAll('.history-scroll .old,.history-scroll .user-line,.history-scroll .history-item,.stage .nova-line,.stage .composer')],rects=nodes.map(el=>visibleRect(el,el.closest('.history-scroll'))).filter(Boolean);if(frame._faceRect)rects.push(frame._faceRect);let count=0;for(let i=0;i<rects.length;i++)for(let j=i+1;j<rects.length;j++)if(boxesOverlap(rects[i],rects[j]))count++;const sticker=frame.querySelector('.nova-line .burst');if(sticker){const sr=sticker.getBoundingClientRect();for(const el of frame.querySelectorAll('.history-scroll span,.nova-line > span,.composer .input')){const tr=visibleRect(el,el.closest('.history-scroll'));if(tr&&boxesOverlap(sr,tr))count++}if(frame._faceRect&&boxesOverlap(sr,frame._faceRect))count++;for(const el of frame.querySelectorAll('.history-scroll .old,.history-scroll .user-line,.history-scroll .history-item,.composer')){const r=visibleRect(el,el.closest('.history-scroll'));if(r&&boxesOverlap(sr,r))count++}}frame.dataset.overlap=String(count);const states=[scrollbarState(balloon,balloon&&balloon.querySelector(':scope > span')),scrollbarState(composer,composer&&composer.querySelector('.input')),scrollbarState(history,history)];frame.dataset.textOverflowUnscrollable=String(states.reduce((n,x)=>n+x.bad,0));frame.dataset.doubleScrollbars=String(states.reduce((n,x)=>n+x.double,0));frame.dataset.deadScrollbars=String(states.reduce((n,x)=>n+x.dead,0));let halfLine=false;for(const el of frame.querySelectorAll('.nova-line > span,.composer .input')){const st=getComputedStyle(el),line=parseFloat(st.lineHeight),padding=parseFloat(st.paddingTop)+parseFloat(st.paddingBottom),content=el.clientHeight-padding;if(line>0&&Math.abs(content-Math.round(content/line)*line)>1)halfLine=true}frame.dataset.halfLine=halfLine?'1':'0';const current=balloon&&balloon.querySelector(':scope > span');if(current){const st=getComputedStyle(current),line=parseFloat(st.lineHeight),padding=parseFloat(st.paddingTop)+parseFloat(st.paddingBottom);frame.dataset.currentLines=line>0?String(Math.max(0,Math.floor((current.clientHeight-padding+1)/line))):'0'}else frame.dataset.currentLines='0';frame.dataset.tailEyeOverlap=String(eyeOverlap(frame));let clipped=false;if(history&&hr)history.querySelectorAll('.history-item span').forEach(span=>{for(const r of span.getClientRects())if((r.top<hr.top&&r.bottom>hr.top+32)||(r.top<hr.bottom-32&&r.bottom>hr.bottom))clipped=true});frame.dataset.clippedText=clipped?'1':'0';const all=[...document.querySelectorAll('.frame')];document.body.dataset.overlaps=String(all.reduce((n,f)=>n+Number(f.dataset.overlap||0),0));document.body.dataset.tailEyeOverlaps=String(all.reduce((n,f)=>n+Number(f.dataset.tailEyeOverlap||0),0));document.body.dataset.clippedTexts=String(all.reduce((n,f)=>n+Number(f.dataset.clippedText||0),0));document.body.dataset.textOverflowUnscrollable=String(all.reduce((n,f)=>n+Number(f.dataset.textOverflowUnscrollable||0),0));document.body.dataset.halfLines=String(all.reduce((n,f)=>n+Number(f.dataset.halfLine||0),0));document.body.dataset.doubleScrollbars=String(all.reduce((n,f)=>n+Number(f.dataset.doubleScrollbars||0),0));document.body.dataset.deadScrollbars=String(all.reduce((n,f)=>n+Number(f.dataset.deadScrollbars||0),0));document.body.dataset.abovePlacements=String(all.filter(f=>f.classList.contains('gentle')&&f.dataset.novaPlacement==='above').length)}
 const art=(g)=>g?'<img class="layer" draggable="false" src="assets/gentleman-eyes.png" alt=""><img class="layer moustache" draggable="false" src="assets/gentleman-moustache.png" alt="">':'<img class="layer" draggable="false" src="assets/avatar-base.png" alt=""><img class="layer interior" draggable="false" src="assets/avatar-mouth-open.png" alt=""><img class="layer jaw" draggable="false" src="assets/avatar-jaw.png" alt="">';
-function prepareLines(frame){const history=frame.querySelector('.history-scroll'),balloon=frame.querySelector('.nova-line'),text=balloon&&balloon.querySelector(':scope > span'),input=frame.querySelector('.composer .input'),gentle=frame.classList.contains('gentle');if(input){input.style.height='auto';const style=getComputedStyle(input),line=parseFloat(style.lineHeight),padding=parseFloat(style.paddingTop)+parseFloat(style.paddingBottom);if(line>0)input.style.height=(wholeLines(input.scrollHeight-padding,line,3,4)*line+padding)+'px'}if(!balloon||!text||!history)return;text.style.height='auto';const style=getComputedStyle(text),line=parseFloat(style.lineHeight),padding=parseFloat(style.paddingTop)+parseFloat(style.paddingBottom);if(!(line>0))return;const limit=frame.classList.contains('narrow')?7:9,lines=wholeLines(text.scrollHeight-padding,line,1,limit);text.style.height=(lines*line+padding)+'px';const bstyle=getComputedStyle(balloon),choices=balloon.querySelector('.choices'),choiceHeight=choices?choices.getBoundingClientRect().height+parseFloat(getComputedStyle(choices).marginTop):0,required=lines*line+padding+parseFloat(bstyle.paddingTop)+parseFloat(bstyle.paddingBottom)+choiceHeight+4,art=frame.querySelector('.art').getBoundingClientRect(),outer=frame.getBoundingClientRect(),stage=frame.querySelector('.stage'),sprite={x:art.left-outer.left-frame.clientLeft,y:art.top-outer.top-frame.clientTop,width:art.width,height:art.height},face=faceBox(sprite,false),composer=frame.querySelector('.composer').getBoundingClientRect(),inputTop=composer.top-outer.top-frame.clientTop;history.style.flexBasis=sideHistoryPriority(frame.clientHeight,required,inputTop)+'px'}
+function prepareLines(frame){const history=frame.querySelector('.history-scroll'),balloon=frame.querySelector('.nova-line'),text=balloon&&balloon.querySelector(':scope > span'),input=frame.querySelector('.composer .input'),gentle=frame.classList.contains('gentle');if(input){input.style.height='auto';const style=getComputedStyle(input),line=parseFloat(style.lineHeight),padding=parseFloat(style.paddingTop)+parseFloat(style.paddingBottom);if(line>0)input.style.height=(wholeLines(input.scrollHeight-padding,line,3,4)*line+padding)+'px'}if(!balloon||!text||!history)return;text.style.height='auto';const style=getComputedStyle(text),line=parseFloat(style.lineHeight),padding=parseFloat(style.paddingTop)+parseFloat(style.paddingBottom);if(!(line>0))return;const limit=frame.classList.contains('narrow')?7:9,lines=wholeLines(text.scrollHeight-padding,line,1,limit);text.style.height=(lines*line+padding)+'px';}
 function draw(frame){const layoutStage=frame.querySelector('.stage'),slot=slotFor({width:layoutStage.clientWidth,height:layoutStage.clientHeight}),character=frame.querySelector('.art');Object.assign(character.style,{left:slot.x+'px',top:slot.y+'px',bottom:'auto',width:slot.width+'px',height:slot.height+'px'});const initialBalloon=layoutStage.querySelector('.nova-line');if(initialBalloon){const initialRect=balloonRect(slot,{width:layoutStage.clientWidth,height:layoutStage.clientHeight,balloonHeight:0});initialBalloon.style.width=initialRect.width+'px';initialBalloon.style.right='auto'}prepareLines(frame);const adjustedSlot=slotFor({width:layoutStage.clientWidth,height:layoutStage.clientHeight});Object.assign(character.style,{left:adjustedSlot.x+'px',top:adjustedSlot.y+'px',width:adjustedSlot.width+'px',height:adjustedSlot.height+'px'});const thought=frame.querySelector('.thought');if(thought){thought.style.left=(adjustedSlot.x+adjustedSlot.width*.5-10)+'px';thought.style.top=(adjustedSlot.y-114)+'px';thought.style.bottom='auto';const trail=thought.querySelector('circle:last-of-type');if(trail)trail.setAttribute('cy',frame.classList.contains('gentle')?114+adjustedSlot.height*.1:114)}const stage=frame.querySelector('.stage'),frameRect=stage.getBoundingClientRect(),originX=frameRect.left+stage.clientLeft,originY=frameRect.top+stage.clientTop,image=frame.querySelector('.art').getBoundingClientRect(),gentle=frame.classList.contains('gentle');const sprite={x:image.left-originX,y:image.top-originY,width:image.width,height:image.height},face=faceBox(sprite,false),balloon=stage.querySelector('.nova-line'),candidate=balloon&&balloonRect(sprite,{width:stage.clientWidth,height:stage.clientHeight,balloonHeight:balloon.getBoundingClientRect().height}),fitScale=candidate&&candidate.mode==='above'?Math.min(.8,Math.max(.05,2*(sprite.y+sprite.height*.5-candidate.y-candidate.height-FACE_MARGIN)/sprite.height)):.8,inset=(1-fitScale)/2,gentleSprite={x:sprite.x+sprite.width*inset,y:sprite.y+sprite.height*inset,width:sprite.width*fitScale,height:sprite.height*fitScale},point=gentle?gentlemanSidePoint(gentleSprite):mouthPoint(sprite,false);character.style.setProperty('--gentle-size',(fitScale*100)+'%');frame._faceRect={left:originX+face.x,right:originX+face.x+face.width,top:originY+face.y,bottom:originY+face.y+face.height};const nova=stage.querySelector('.nova-line');if(nova)nova.style.maxHeight=Math.max(80,stage.clientHeight*.65)+'px';const elements=[...frame.querySelectorAll('[data-tail]')].sort((a,b)=>Number(b.classList.contains('composer'))-Number(a.classList.contains('composer')));elements.forEach(el=>{if(el.closest('.history-scroll')){const r=el.getBoundingClientRect();el.querySelector('path').setAttribute('d',balloonPath(r.width,r.height,'none',{x:0,y:0}));return}let b=el.getBoundingClientRect(),box={x:b.left-originX,y:b.top-originY,width:b.width,height:b.height},type=el.dataset.tail,placed=box;if(type==='nova'){placed=balloonRect(sprite,{width:stage.clientWidth,height:stage.clientHeight,balloonHeight:box.height});frame.dataset.novaPlacement=placed.mode;type=placed.mode==='above'?'nova-above':'nova'}else if(el.classList.contains('composer')){if(!separated(box,face)){const y=face.y+face.height+FACE_MARGIN;placed=y+box.height<=stage.clientHeight-4?{...box,y}:avoidFace(box,face,stage.clientWidth,'balloon')}}else placed=avoidFace(box,face,frame.clientWidth,'balloon');if(!el.classList.contains('composer')){const cr=frame.querySelector('.composer').getBoundingClientRect(),obstacle={left:cr.left-originX-12,right:cr.right-originX+12,top:cr.top-originY-12,bottom:cr.bottom-originY+32},candidate={left:placed.x,right:placed.x+placed.width,top:placed.y,bottom:placed.y+placed.height};if(boxesOverlap(candidate,obstacle))placed={...placed,y:Math.max(8,obstacle.top-placed.height)}}if(placed.x!==box.x||placed.y!==box.y||placed.width!==box.width){el.style.left=placed.x+'px';el.style.top=placed.y+'px';el.style.right='auto';el.style.bottom='auto';el.style.width=placed.width+'px';b=el.getBoundingClientRect();box={x:b.left-originX,y:b.top-originY,width:b.width,height:b.height}}const target=point;const tip={x:target.x-box.x,y:target.y-box.y};el.querySelector('path').setAttribute('d',balloonPath(box.width,box.height,type,tip));if(el.dataset.tail==='nova'){const overlay=frame.querySelector('.gentle-tail');if(overlay){const show=gentle&&type==='nova-above';overlay.hidden=!show;if(gentle){const t=tailGeometry(box.width,box.height,type,tip);frame._eyeTriangle={a:{x:box.x+t.x1,y:box.y+t.y1},b:{x:box.x+tip.x,y:box.y+tip.y},c:{x:box.x+t.x2,y:box.y+t.y2},sprite:gentleSprite};if(show)overlay.querySelector('path').setAttribute('d',`M ${box.x+t.x1} ${box.y+t.y1} L ${box.x+tip.x} ${box.y+tip.y} L ${box.x+t.x2} ${box.y+t.y2} Z`)}}}});resizeHistory(frame)}
 
 let frame, history, stage, current, character, observer, generation = 0;
@@ -137,7 +137,53 @@ function init(rootEl) {
   });
   relayout();
 }
-function addHistory({who, text}) {
+const actionable = new Map();
+let chip;
+function attachAsks(owner, asks, onAnswer) {
+  const hadAsks = actionable.delete(owner);
+  if (asks && asks.length) actionable.set(owner, {asks, onAnswer});
+  if (hadAsks || (asks && asks.length)) refreshAsks();
+}
+function refreshAsks() {
+  if (!frame) return;
+  if (!chip) {
+    chip = document.createElement('button');
+    chip.type = 'button'; chip.className = 'ask-chip';
+    chip.addEventListener('click', () => {
+      const target = [...actionable].find(([, entry]) => entry.asks.some(ask => !ask.resolved));
+      if (target) target[0].scrollIntoView({block: 'center', behavior: 'smooth'});
+    });
+    frame.append(chip);
+  }
+  let count = 0;
+  for (const [owner, entry] of actionable) {
+    const old = owner.querySelector('.ask-list');
+    if (old) old.remove();
+    const list = document.createElement('div'); list.className = 'ask-list';
+    for (const ask of entry.asks) {
+      if (ask.resolved) continue;
+      count++;
+      const group = document.createElement('div'); group.className = 'ask-group';
+      const title = document.createElement('div'); title.textContent = ask.title || 'Pregunta'; group.append(title);
+      const choices = document.createElement('div'); choices.className = 'choices';
+      for (const option of (ask.answered ? [ask.choice] : ask.options)) {
+        const button = document.createElement('button'); button.type = 'button'; button.className = 'choice';
+        button.textContent = ask.answered ? 'Reintentar resolución' : option;
+        button.disabled = Boolean(ask.busy);
+        button.addEventListener('click', () => entry.onAnswer(ask, option)); choices.append(button);
+      }
+      group.append(choices);
+      if (ask.error) { const error = document.createElement('div'); error.className = 'ask-error'; error.textContent = ask.error; group.append(error); }
+      list.append(group);
+    }
+    owner.classList.toggle('has-asks', entry.asks.some(ask => !ask.resolved));
+    if (list.childNodes.length) owner.append(list);
+  }
+  chip.hidden = count === 0;
+  chip.textContent = `⚑ ${count}`;
+  chip.setAttribute('aria-label', `${count} preguntas pendientes`);
+}
+function addHistory({who, text, asks, onAnswer}) {
   requireFrame();
   const item = document.createElement('div');
   item.className = 'history-item' + (who === 'user' ? ' user-history' : '');
@@ -155,11 +201,12 @@ function addHistory({who, text}) {
   else span.innerHTML = renderMarkdown(text);
   item.append(svg, span);
   history.append(item);
+  if (asks && asks.length) attachAsks(item, asks, onAnswer);
   relayout();
   history.scrollTop = history.scrollHeight;
   resizeHistory(frame);
 }
-function setCurrent({text = '', streaming = false, ping = false, options = []}) {
+function setCurrent({text = '', streaming = false, ping = false, options = [], asks = [], onAnswer}) {
   requireFrame();
   if (!current.isConnected) stage.append(current);
   const span = current.querySelector(':scope > span');
@@ -197,6 +244,7 @@ function setCurrent({text = '', streaming = false, ping = false, options = []}) 
     });
     current.append(choices);
   }
+  attachAsks(current, asks, onAnswer);
   relayout();
   if (scrollToBottom) span.scrollTop = span.scrollHeight;
   else span.scrollTop = previousScrollTop;
@@ -205,6 +253,7 @@ function clearCurrent() {
   requireFrame();
   following = true;
   currentStreaming = false;
+  if (actionable.delete(current)) refreshAsks();
   current.remove();
   const overlay = frame.querySelector('.gentle-tail');
   if (overlay) overlay.hidden = true;
@@ -242,6 +291,6 @@ function measure() {
     'halfLine', 'doubleScrollbars', 'deadScrollbars', 'currentLines'];
   return Object.fromEntries(keys.map(key => [key, Number(frame.dataset[key] || 0)]));
 }
-window.Comic = {init, addHistory, setCurrent, clearCurrent, setState, setTheme, relayout, measure, shouldFollow, slotFor, balloonRect, renderMarkdown};
+window.Comic = {init, addHistory, setCurrent, clearCurrent, setState, setTheme, relayout, measure, shouldFollow, slotFor, balloonRect, renderMarkdown, refreshAsks};
 
 })();

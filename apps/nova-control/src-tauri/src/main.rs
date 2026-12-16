@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
+mod transcript;
 mod tray;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,6 +61,8 @@ fn main() {
             bridge::bridge_snapshot,
             bridge::chat_send,
             bridge::chat_cancel,
+            bridge::answer_ask,
+            bridge::resolve_ask,
             bridge::presence
         ])
         .plugin(tauri_plugin_notification::init())

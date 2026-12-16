@@ -2,7 +2,7 @@ use futures_util::StreamExt;
 use nova_control_core::{ChatEvent, ConnState, ControlClient, Platform, Status};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -24,6 +24,37 @@ pub struct Bridge {
 struct Chats {
     transcript: nova_control_app::Transcript,
     streams: HashMap<String, tokio::sync::oneshot::Sender<()>>,
+    asks: HashMap<String, Vec<Value>>,
+    resolved: HashSet<i64>,
+    in_flight: HashSet<i64>,
+    version: u64,
+    choices: super::transcript::Choices,
+}
+impl Chats {
+    fn resolve(&mut self, id: i64) {
+        self.resolved.insert(id);
+        for asks in self.asks.values_mut() {
+            asks.retain(|ask| ask["attention_id"].as_i64() != Some(id));
+        }
+    }
+    fn messages(&self) -> Value {
+        let mut messages = json!(self.transcript.messages());
+        if let Some(messages) = messages.as_array_mut() {
+            for message in messages.iter_mut() {
+                if message["origin"] == "push" {
+                    if let Some(asks) = message["chat_id"].as_str().and_then(|id| self.asks.get(id))
+                    {
+                        message["asks"] = json!(asks);
+                    }
+                }
+            }
+            self.choices.insert_into(
+                messages,
+                |choice| json!({"role":"user", "origin":"choice", "text":choice, "lines":[]}),
+            );
+        }
+        messages
+    }
 }
 impl Default for Bridge {
     fn default() -> Self {
@@ -102,7 +133,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn(async move {
         loop {
             match pushes.recv().await {
-                Ok(push) => push_event(&handle, &push.chat_id, push.event),
+                Ok(push) => push_event(&handle, &push.chat_id, push.event, json!(push.asks)),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -133,6 +164,11 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     loop {
         match changes.recv().await {
             Ok(change) => {
+                if let Some(item) = &change.item {
+                    if item.resolved_at.is_some() {
+                        app.state::<Bridge>().chats.lock().unwrap().resolve(item.id);
+                    }
+                }
                 update_tray(&app, change.counts.attention);
                 publish(&app, "attention-changed", json!(change));
             }
@@ -165,7 +201,9 @@ fn client(app: &tauri::AppHandle) -> Result<Arc<ControlClient>, String> {
 pub fn bridge_snapshot(app: tauri::AppHandle) -> Value {
     let state = app.state::<Bridge>();
     let mut snapshot = state.snapshot.lock().unwrap().clone();
-    snapshot["messages"] = json!(state.chats.lock().unwrap().transcript.messages());
+    let chats = state.chats.lock().unwrap();
+    snapshot["messages"] = chats.messages();
+    snapshot["transcript_version"] = json!(chats.version);
     snapshot
 }
 fn chat_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) -> bool {
@@ -187,8 +225,10 @@ fn chat_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) -> bool {
     if done {
         chats.streams.remove(id);
     }
+    chats.version += 1;
+    value["version"] = json!(chats.version);
     value["chat_id"] = json!(id);
-    value["messages"] = json!(chats.transcript.messages());
+    value["messages"] = chats.messages();
     let _ = app.emit("chat-event", value);
     done
 }
@@ -258,7 +298,7 @@ pub fn chat_cancel(app: tauri::AppHandle, chat_id: String) {
     }
 }
 
-fn push_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) {
+fn push_event(app: &tauri::AppHandle, id: &str, event: ChatEvent, asks: Value) {
     let (mut value, final_text) = match &event {
         ChatEvent::Delta { text } => (json!({"kind":"delta", "text":text}), None),
         ChatEvent::Tool { name } => (json!({"kind":"tool", "tool":name}), None),
@@ -274,8 +314,30 @@ fn push_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) {
     let state = app.state::<Bridge>();
     let mut chats = state.chats.lock().unwrap();
     chats.transcript.apply_push(id, &event);
+    if let Some(asks) = asks.as_array() {
+        let asks: Vec<_> = asks
+            .iter()
+            .filter(|ask| {
+                ask["attention_id"].as_i64().is_some_and(|id| {
+                    !chats.resolved.contains(&id)
+                        && !chats
+                            .asks
+                            .values()
+                            .flatten()
+                            .any(|existing| existing["attention_id"].as_i64() == Some(id))
+                })
+            })
+            .cloned()
+            .collect();
+        if !asks.is_empty() {
+            chats.asks.insert(id.to_owned(), asks);
+        }
+    }
+    chats.version += 1;
+    value["version"] = json!(chats.version);
     value["chat_id"] = json!(id);
-    value["messages"] = json!(chats.transcript.messages());
+    value["asks"] = json!(chats.asks.get(id));
+    value["messages"] = chats.messages();
     let _ = app.emit("nova-push", value);
     drop(chats);
     if let Some(text) = final_text {
@@ -287,6 +349,94 @@ fn push_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) {
             }
         }
     }
+}
+
+#[tauri::command]
+pub async fn answer_ask(
+    app: tauri::AppHandle,
+    node: String,
+    session: String,
+    question_id: String,
+    attention_id: i64,
+    value: String,
+) -> Result<(), String> {
+    let client = client(&app)?;
+    let state = app.state::<Bridge>();
+    {
+        let mut chats = state.chats.lock().unwrap();
+        let valid = chats.asks.values().flatten().any(|ask| {
+            ask["attention_id"].as_i64() == Some(attention_id)
+                && ask["node"] == node
+                && ask["session"] == session
+                && ask["question_id"] == question_id
+                && ask["answered"] != true
+                && ask["options"]
+                    .as_array()
+                    .is_some_and(|options| options.iter().any(|option| option == &value))
+        });
+        if !valid || !chats.in_flight.insert(attention_id) {
+            return Err("La pregunta ya no está disponible".into());
+        }
+    }
+    let result = client
+        .session_answer(
+            &node,
+            &session,
+            &question_id,
+            nova_control_core::Answer::Value(value.clone()),
+        )
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|result| {
+            if result.ok {
+                Ok(())
+            } else {
+                Err("La sesión no aceptó la respuesta".into())
+            }
+        });
+    let mut chats = state.chats.lock().unwrap();
+    chats.in_flight.remove(&attention_id);
+    if result.is_ok() {
+        let transcript_len = chats.transcript.messages().len();
+        chats.choices.record(transcript_len, value.clone());
+        chats.version += 1;
+        for ask in chats
+            .asks
+            .values_mut()
+            .flatten()
+            .filter(|ask| ask["attention_id"].as_i64() == Some(attention_id))
+        {
+            ask["answered"] = json!(true);
+            ask["choice"] = json!(value);
+        }
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn resolve_ask(app: tauri::AppHandle, attention_id: i64) -> Result<(), String> {
+    let client = client(&app)?;
+    let state = app.state::<Bridge>();
+    {
+        let mut chats = state.chats.lock().unwrap();
+        if !chats.asks.values().flatten().any(|ask| {
+            ask["attention_id"].as_i64() == Some(attention_id) && ask["answered"] == true
+        }) || !chats.in_flight.insert(attention_id)
+        {
+            return Err("La pregunta ya no está disponible".into());
+        }
+    }
+    let result = client
+        .attention_resolve(attention_id, None, false)
+        .await
+        .map_err(|e| e.to_string());
+    let mut chats = state.chats.lock().unwrap();
+    chats.in_flight.remove(&attention_id);
+    if result.is_ok() {
+        chats.resolve(attention_id);
+        chats.version += 1;
+    }
+    result
 }
 
 #[tauri::command]

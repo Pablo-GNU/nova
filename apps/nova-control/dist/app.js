@@ -21,7 +21,36 @@ const stop = document.getElementById('chat-stop');
 const form = document.getElementById('chat-form');
 const led = document.getElementById('connection');
 let online = false, streaming = false, chatId = null, sending = false;
-let currentText = '', pushId = null, queuedEvents = [];
+let currentText = '', pushId = null, queuedEvents = [], currentAsks = [];
+const seenAsks = new Set(), asksByAttention = new Map(), resolvedAttention = new Set();
+function attentionChanged(value) {
+  const item = value && value.item;
+  if (!item || item.resolved_at == null) return;
+  resolvedAttention.add(item.id);
+  const ask = asksByAttention.get(item.id);
+  if (ask) { ask.resolved = true; Comic.refreshAsks(); }
+}
+async function answerAsk(ask, choice) {
+  if (ask.busy || ask.resolved || !online || !ask.options.includes(choice)) return;
+  ask.busy = true;
+  Comic.refreshAsks();
+  try {
+    if (!ask.answered) {
+      await invoke('answer_ask', {node: ask.node, session: ask.session, questionId: ask.question_id, attentionId: ask.attention_id, value: choice});
+      ask.answered = true;
+      ask.choice = choice;
+      Comic.addHistory({who: 'user', text: choice});
+    }
+    await invoke('resolve_ask', {attentionId: ask.attention_id});
+    ask.resolved = true;
+    ask.error = '';
+  } catch (error) {
+    ask.error = String(error);
+  } finally {
+    ask.busy = false;
+    Comic.refreshAsks();
+  }
+}
 let theme = 'linux-1';
 try { if (localStorage.getItem('nova.avatar') === 'gentleman') theme = 'gentleman'; } catch (_) {}
 Comic.init(frame);
@@ -62,8 +91,9 @@ function controls() {
   stop.disabled = !chatId;
 }
 function archiveCurrent() {
-  if (currentText) Comic.addHistory({who: 'nova', text: currentText});
+  if (currentText || currentAsks.length) Comic.addHistory(currentAsks.length ? {who: 'nova', text: currentText, asks: currentAsks, onAnswer: answerAsk} : {who: 'nova', text: currentText});
   currentText = '';
+  currentAsks = [];
 }
 function showError(message) {
   currentText = String(message);
@@ -156,6 +186,16 @@ function chatEvent(value) {
   }
   controls();
 }
+function registerAsks(asks) {
+  return Array.isArray(asks) ? asks.filter(ask => {
+    if (!ask || typeof ask.node !== 'string' || typeof ask.session !== 'string' || typeof ask.question_id !== 'string' || !Number.isSafeInteger(ask.attention_id) || !Array.isArray(ask.options) || !ask.options.length || !ask.options.every(option => typeof option === 'string')) return false;
+    const key = JSON.stringify([ask.node, ask.session, ask.question_id]);
+    if (seenAsks.has(key) || resolvedAttention.has(ask.attention_id)) return false;
+    seenAsks.add(key);
+    asksByAttention.set(ask.attention_id, ask);
+    return true;
+  }) : [];
+}
 function pushEvent(value) {
   if (pushId !== value.chat_id) {
     archiveCurrent();
@@ -169,7 +209,8 @@ function pushEvent(value) {
     Comic.setState('thinking');
   } else if (value.kind === 'final') {
     currentText = value.aborted && !value.text ? 'Detenido' : value.text;
-    Comic.setCurrent({text: currentText, streaming: false, ping: true});
+    currentAsks = registerAsks(value.asks);
+    Comic.setCurrent(currentAsks.length ? {text: currentText, streaming: false, ping: true, asks: currentAsks, onAnswer: answerAsk} : {text: currentText, streaming: false, ping: true});
     Comic.setState('idle');
   } else if (value.kind === 'error' || value.kind === 'cancelled') {
     currentText = value.code === 'cancelled' || value.kind === 'cancelled' ? 'Detenido' : String(value.message);
@@ -191,22 +232,36 @@ function restoreMessages(messages) {
     const message = visible[i];
     const error = (message.lines || []).filter(line => line.kind === 'error').map(line => line.text).join('\n');
     const text = [message.text, error].filter(Boolean).join('\n');
-    if (!text) continue;
+    const asks = message.origin === 'push' ? registerAsks(message.asks) : [];
+    if (!text && !asks.length) continue;
     if (i === visible.length - 1 && message.role === 'assistant') {
       currentText = text;
-      Comic.setCurrent({text, streaming: false, ping: message.origin === 'push'});
-    } else Comic.addHistory({who: message.role === 'user' ? 'user' : 'nova', text});
+      currentAsks = asks;
+      Comic.setCurrent(asks.length ? {text, streaming: false, ping: true, asks, onAnswer: answerAsk} : {text, streaming: false, ping: message.origin === 'push'});
+    } else Comic.addHistory(asks.length ? {who: 'nova', text, asks, onAnswer: answerAsk} : {who: message.role === 'user' ? 'user' : 'nova', text});
   }
 }
 async function init() {
-  let transcriptEvents = 0, pairingEvents = 0, connectionEvents = 0;
-  await listen('chat-event', event => { transcriptEvents++; chatEvent(event.payload); });
-  await listen('nova-push', event => { transcriptEvents++; pushEvent(event.payload); });
+  let transcriptEvents = 0, pairingEvents = 0, connectionEvents = 0, loading = true;
+  const pending = [];
+  function receive(handler, payload) {
+    transcriptEvents++;
+    if (loading) pending.push([handler, payload]);
+    else handler(payload);
+  }
+  await listen('chat-event', event => receive(chatEvent, event.payload));
+  await listen('nova-push', event => receive(pushEvent, event.payload));
+  await listen('attention-changed', event => attentionChanged(event.payload));
   await listen('pairing', event => { pairingEvents++; pairing(event.payload); });
   await listen('conn-state', event => { connectionEvents++; connection(event.payload); });
   const versions = [transcriptEvents, pairingEvents, connectionEvents];
   const snapshot = await invoke('bridge_snapshot');
-  if (versions[0] === 0 && transcriptEvents === 0 && snapshot.messages) restoreMessages(snapshot.messages);
+  const versioned = Number.isSafeInteger(snapshot.transcript_version);
+  if (snapshot.messages && (versioned || (versions[0] === 0 && transcriptEvents === 0))) restoreMessages(snapshot.messages);
+  loading = false;
+  for (const [handler, payload] of pending) {
+    if (!versioned || !Number.isSafeInteger(payload.version) || payload.version > snapshot.transcript_version) handler(payload);
+  }
   if (versions[1] === pairingEvents && snapshot.pairing) pairing(snapshot.pairing);
   if (versions[2] === connectionEvents && snapshot['conn-state']) connection(snapshot['conn-state']);
 }
