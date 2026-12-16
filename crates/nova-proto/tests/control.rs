@@ -7,6 +7,36 @@ fn envelope(kind: &str, payload: Value) -> Envelope {
 }
 
 #[test]
+fn brain_conversations_wire_and_bounds() {
+    for (kind, payload) in [
+        ("control.brain.list", json!({"cursor":null})),
+        ("control.brain.list", json!({"cursor":"opaque"})),
+        ("control.brain.new", json!({})),
+        ("control.brain.switch", json!({"id":"opaque"})),
+        ("control.brain.result", json!({"result":{"id":"opaque"}})),
+        ("control.brain.result", json!({"result":{"items":[{"id":"opaque","title":"title","updated_at":42}],"next_cursor":null}})),
+    ] {
+        let e = envelope(kind, payload);
+        assert!(!matches!(e.message, Message::Unknown(_)), "{kind}");
+        assert_eq!(e.refusal(), None, "{kind}");
+        assert_eq!(decode_frame(&encode_frame(&e).unwrap()).unwrap(), e);
+    }
+    for (kind, payload) in [
+        ("control.brain.list", json!({"cursor":""})),
+        ("control.brain.list", json!({"cursor":"x".repeat(4097)})),
+        ("control.brain.switch", json!({"id":""})),
+        ("control.brain.switch", json!({"id":"x".repeat(4097)})),
+        ("control.brain.result", json!({"result":{"items":vec![json!({"id":"i","title":"t","updated_at":1}); 11],"next_cursor":null}})),
+        ("control.brain.result", json!({"result":{"items":[{"id":"i","title":"t","updated_at":1,"path":"/secret"}],"next_cursor":null}})),
+        ("control.brain.result", json!({"result":{"id":"i","transcript":"secret"}})),
+        ("control.brain.result", json!({"result":{"items":[],"next_cursor":""}})),
+        ("control.brain.result", json!({"result":{"items":[{"id":"i","title":"t","updated_at":-1}],"next_cursor":null}})),
+    ] {
+        assert_eq!(envelope(kind, payload).refusal(), Some(ErrorCode::Invalid), "{kind}");
+    }
+}
+
+#[test]
 fn push_asks_round_trip_and_bounds() {
     let ask = json!({"node":"n","session":"s","question_id":"q","title":"t","options":["one","two"],"attention_id":1});
     let mut payload = json!({"chat_id":"c","kind":"final","origin":"nova","asks":[ask.clone()]});

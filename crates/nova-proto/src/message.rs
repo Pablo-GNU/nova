@@ -116,6 +116,10 @@ messages! {
     SessionClose(SessionClose) = "session.close" ["session"],
     SessionCloseResult(SessionCloseResult) = "session.close.result" ["ok"],
     AttentionEvent(AttentionEvent) = "attention.event" ["session", "kind", "title", "cwd", "since", "detail", "question_id", "options"],
+    ControlBrainList(ControlBrainList) = "control.brain.list" ["cursor"],
+    ControlBrainNew(ControlBrainNew) = "control.brain.new" [],
+    ControlBrainSwitch(ControlBrainSwitch) = "control.brain.switch" ["id"],
+    ControlBrainResult(ControlBrainResult) = "control.brain.result" ["result"],
     ControlPresence(ControlPresence) = "control.presence" ["active"],
     ControlChatPush(ControlChatPush) = "control.chat.push" ["chat_id", "kind", "text", "aborted", "code", "message", "origin", "asks"],
     ControlTextInput(ControlTextInput) = "control.text.input" ["text", "timeout_secs"],
@@ -540,6 +544,24 @@ pub struct SessionClose {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionCloseResult {
     pub ok: bool,
+}
+
+/// Paginated brain conversations; cursor and IDs are opaque.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlBrainList {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlBrainNew {}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlBrainSwitch {
+    pub id: String,
+}
+/// Reply correlation uses the envelope `ref`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlBrainResult {
+    pub result: Value,
 }
 
 /// Cancel a control input identified by its envelope id.

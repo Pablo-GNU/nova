@@ -24,7 +24,8 @@ pub use limits::*;
 pub use message::*;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+/// JSON value used by extensible protocol payloads.
+pub use serde_json::Value;
 
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -32,6 +33,34 @@ pub const PROTOCOL_VERSION: u64 = 1;
 /// Highest minor version this crate speaks (wire 1.7).
 /// `hello_ack.accepted_minor = min(both sides)`.
 pub const PROTOCOL_MINOR: u64 = 7;
+
+/// Maximum UTF-8 bytes in a brain conversation ID, cursor or title.
+pub const MAX_BRAIN_FIELD_BYTES: usize = 4096;
+/// Maximum number of conversations in a page.
+pub const MAX_BRAIN_PAGE_ITEMS: usize = 10;
+
+fn valid_brain_token(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_BRAIN_FIELD_BYTES
+}
+
+/// Validate the exact public result shape, excluding paths and transcripts.
+pub fn valid_brain_result(value: &Value) -> bool {
+    let Some(object) = value.as_object() else { return false; };
+    if object.len() == 1 {
+        return object.get("id").and_then(Value::as_str).is_some_and(valid_brain_token);
+    }
+    if object.len() != 2 { return false; }
+    let Some(items) = object.get("items").and_then(Value::as_array) else { return false; };
+    let cursor = object.get("next_cursor");
+    if !cursor.is_some_and(|v| v.is_null() || v.as_str().is_some_and(valid_brain_token)) { return false; }
+    items.len() <= MAX_BRAIN_PAGE_ITEMS && items.iter().all(|item| {
+        let Some(item) = item.as_object() else { return false; };
+        item.len() == 3
+            && item.get("id").and_then(Value::as_str).is_some_and(valid_brain_token)
+            && item.get("title").and_then(Value::as_str).is_some_and(|s| s.len() <= MAX_BRAIN_FIELD_BYTES)
+            && item.get("updated_at").and_then(Value::as_u64).is_some()
+    })
+}
 
 /// Maximum UTF-8 bytes in control text input.
 pub const MAX_CONTROL_TEXT_BYTES: usize = 48 * 1024;
@@ -155,6 +184,9 @@ impl Envelope {
             return Some(ErrorCode::Unsupported);
         }
         let invalid = match &self.message {
+            Message::ControlBrainList(r) => r.cursor.as_deref().is_some_and(|s| !valid_brain_token(s)),
+            Message::ControlBrainSwitch(r) => !valid_brain_token(&r.id),
+            Message::ControlBrainResult(r) => !valid_brain_result(&r.result),
             Message::ControlTextCancel(r) => r.r#ref.is_empty(),
             Message::ControlTextInput(r) => {
                 r.text.is_empty()

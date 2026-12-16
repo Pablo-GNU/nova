@@ -321,6 +321,32 @@ impl ControlClient {
             },
         ))
     }
+    /// Fetch one page of Nova's brain conversations using an opaque cursor.
+    pub async fn conversation_list(&self, cursor: Option<String>) -> Result<nova_proto::Value, ClientError> {
+        self.conversation_request(Message::ControlBrainList(nova_proto::ControlBrainList { cursor }), true).await
+    }
+
+    /// Start a clean brain conversation.
+    pub async fn conversation_new(&self) -> Result<nova_proto::Value, ClientError> {
+        self.conversation_request(Message::ControlBrainNew(nova_proto::ControlBrainNew {}), false).await
+    }
+
+    /// Resume a brain conversation by opaque ID.
+    pub async fn conversation_switch(&self, id: String) -> Result<nova_proto::Value, ClientError> {
+        self.conversation_request(Message::ControlBrainSwitch(nova_proto::ControlBrainSwitch { id }), false).await
+    }
+
+    async fn conversation_request(&self, message: Message, page: bool) -> Result<nova_proto::Value, ClientError> {
+        if let Some(code) = Envelope::new("", "", None, message.clone()).refusal() {
+            return Err(refusal_error(code));
+        }
+        match self.request(message).await? {
+            Message::ControlBrainResult(r) if nova_proto::valid_brain_result(&r.result)
+                && r.result.get(if page { "items" } else { "id" }).is_some() => Ok(r.result),
+            _ => Err(ClientError::Protocol("unexpected brain conversation reply".into())),
+        }
+    }
+
     pub async fn session_list(
         &self,
         node: &str,
@@ -763,6 +789,39 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn conversations_use_dedicated_requests_and_return_results() {
+        let (requests, mut rx) = mpsc::channel::<Request>(4);
+        let (cancellations, _) = mpsc::channel(1);
+        let (_, state) = watch::channel(ConnState::Connected);
+        let (attention, _) = broadcast::channel(1);
+        let (chat_push, _) = broadcast::channel(1);
+        let (presence, _) = mpsc::channel(1);
+        let client = ControlClient { requests, cancellations, state, attention, chat_push, presence };
+        let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
+        let new: nova_proto::Value = r#"{"id":"new"}"#.parse().unwrap();
+        let old: nova_proto::Value = r#"{"id":"old"}"#.parse().unwrap();
+        let server = async {
+            for (expected, result) in [
+                (Message::ControlBrainList(nova_proto::ControlBrainList { cursor: Some("next".into()) }), page.clone()),
+                (Message::ControlBrainNew(nova_proto::ControlBrainNew {}), new.clone()),
+                (Message::ControlBrainSwitch(nova_proto::ControlBrainSwitch { id: "old".into() }), old.clone()),
+            ] {
+                let request = rx.recv().await.unwrap();
+                assert_eq!(request.message, expected);
+                if let Reply::Single(tx) = request.reply {
+                    tx.send(Ok(Message::ControlBrainResult(nova_proto::ControlBrainResult { result }))).unwrap();
+                } else { panic!("expected single reply"); }
+            }
+        };
+        let calls = async {
+            assert_eq!(client.conversation_list(Some("next".into())).await.unwrap(), page);
+            assert_eq!(client.conversation_new().await.unwrap(), new);
+            assert_eq!(client.conversation_switch("old".into()).await.unwrap(), old);
+        };
+        tokio::join!(server, calls);
+    }
 
     #[test]
     fn routes_chat_push_events() {
