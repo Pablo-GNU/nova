@@ -1159,6 +1159,19 @@ async fn idle_attention_produces_proactive_stream_and_core_audit() {
 
     let (_tmp, store, server, mut control, mut node) =
         session_fixture_with_idle(Duration::from_secs(1)).await;
+    let resolved = nova_proto::decode_frame(&json!({"v":1,"id":"old","node":"node","type":"attention.event","payload":{"session":"old","kind":"needs_you","title":"already handled","cwd":"/tmp","since":42}}).to_string()).unwrap();
+    node.send(&resolved).await.unwrap();
+    let _ = control.next().await.unwrap();
+    let id = store.list_attention(true).unwrap()[0].id;
+    let resolve = nova_proto::decode_frame(&json!({"v":1,"id":"resolve-old","node":"control","type":"control.attention.resolve","payload":{"attention_id":id}}).to_string()).unwrap();
+    control.send(&resolve).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut control).await else {
+        panic!("expected resolve")
+    };
+    assert!(matches!(
+        reply.message,
+        Message::ControlAttentionResolveResult(_)
+    ));
     let (brain, fake) = tokio::io::duplex(8192);
     let (r, w) = tokio::io::split(brain);
     server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
@@ -1168,6 +1181,10 @@ async fn idle_attention_produces_proactive_stream_and_core_audit() {
         let prompt: Value =
             serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert!(prompt["message"].as_str().unwrap().contains("question"));
+        assert!(!prompt["message"]
+            .as_str()
+            .unwrap()
+            .contains("already handled"));
         for event in [
             json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}),
             json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hola"}}),
@@ -1239,6 +1256,63 @@ async fn idle_attention_produces_proactive_stream_and_core_audit() {
         .any(|entry| entry.actor == "core"
             && entry.action == "brain.ask"
             && entry.outcome == "ok"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn disconnected_ask_does_not_suppress_proactive_push() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut control, mut node) =
+        session_fixture_with_idle(Duration::from_millis(100)).await;
+    let mut other = second_control(&tmp, &store, &server).await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let (r, mut w) = tokio::io::split(fake);
+    let mut lines = BufReader::new(r).lines();
+    let ask = nova_proto::decode_frame(&json!({"v":1,"id":"chat","node":"control","type":"control.text.input","payload":{"text":"hello"}}).to_string()).unwrap();
+    control.send(&ask).await.unwrap();
+    let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    w.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+    drop(control);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while store.get_node("control").unwrap().status != NodeStatus::Offline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let fake_task = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        let prompt: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(prompt["message"].as_str().unwrap().contains("question"));
+        for event in [
+            json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}),
+            json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hola"}}),
+        ] {
+            w.write_all(format!("{event}\n").as_bytes()).await.unwrap();
+        }
+    });
+    let event = nova_proto::decode_frame(&json!({"v":1,"id":"attention","node":"node","type":"attention.event","payload":{"session":"s","kind":"needs_you","title":"question","cwd":"/tmp","since":42}}).to_string()).unwrap();
+    node.send(&event).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Message(e) = other.next().await.unwrap() {
+                if matches!(e.message, Message::ControlChatPush(_)) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("proactive push after disconnect");
+    fake_task.await.unwrap();
     server.shutdown().await;
 }
 

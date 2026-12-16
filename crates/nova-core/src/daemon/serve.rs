@@ -725,6 +725,16 @@ impl crate::services::announcer::Delivery for AnnouncerDelivery {
         delivered
     }
 }
+struct AskGuard(mpsc::Sender<crate::services::announcer::ConvEvent>);
+
+impl Drop for AskGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .try_send(crate::services::announcer::ConvEvent::AskFinished);
+    }
+}
+
 async fn attention_feed(
     shared: Shared,
     sender: mpsc::Sender<crate::services::announcer::ItemEvent>,
@@ -1242,14 +1252,14 @@ async fn control_connection(
                     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
                     let conv_tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
                     if matches!(envelope.message, Message::ControlTextInput(_)) {
-                        let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;
                         chats.insert(request_id.clone(), (chat_cancel.clone(), done_rx));
                     }
                     requests.spawn(async move {
                         if let Message::ControlTextInput(input) = &envelope.message {
                             if authorize(&id, envelope.message.type_name()) {
+                                let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;
+                                let _ask_guard = AskGuard(conv_tx);
                                 control_chat(&shared, &id, &envelope.id, input, client, &sender, (cancel, chat_rx)).await;
-                                let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskFinished).await;
                                 drop(permit);
                                 let _ = done_tx.send(());
                                 return Some((request_id, chat_cancel));
@@ -1976,6 +1986,29 @@ async fn forward_unwritten(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ask_guard_finishes_on_abort_and_panic() {
+        use crate::services::announcer::ConvEvent;
+        let (tx, mut rx) = mpsc::channel(4);
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        let tx2 = tx.clone();
+        let task = tokio::spawn(async move {
+            let _guard = AskGuard(tx2);
+            let _ = ready.send(());
+            std::future::pending::<()>().await;
+        });
+        wait.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(matches!(rx.recv().await, Some(ConvEvent::AskFinished)));
+        let task = tokio::spawn(async move {
+            let _guard = AskGuard(tx);
+            panic!("test panic");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(matches!(rx.recv().await, Some(ConvEvent::AskFinished)));
+    }
 
     #[test]
     fn control_authorization_allows_v1_requests() {
