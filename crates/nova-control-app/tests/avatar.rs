@@ -4,23 +4,52 @@ use nova_control_app::{avatar_auto_open, avatar_geometry, AvatarEvent, AvatarSta
 fn avatar_tracks_streams_and_unread_pushes() {
     let mut state = AvatarState::default();
     assert_eq!(state.label(), "idle");
-    state.apply(AvatarEvent::ChatStarted);
+    state.apply(AvatarEvent::ChatStarted("a"));
     assert_eq!(state.label(), "thinking");
-    state.apply(AvatarEvent::Delta);
+    state.apply(AvatarEvent::Delta("a"));
     assert_eq!(state.label(), "speaking");
-    state.apply(AvatarEvent::Finished);
+    state.apply(AvatarEvent::Finished("a"));
     assert_eq!(state.label(), "idle");
-    state.apply(AvatarEvent::PushDelta);
+    state.apply(AvatarEvent::PushDelta("p"));
     assert_eq!(state.label(), "speaking");
-    state.apply(AvatarEvent::PushFinished { hidden: true });
+    state.apply(AvatarEvent::PushFinished {
+        id: "p",
+        hidden: true,
+    });
     assert_eq!(state.label(), "attention");
-    state.apply(AvatarEvent::ChatStarted);
+    state.apply(AvatarEvent::ChatStarted("a"));
     assert_eq!(state.label(), "thinking");
-    state.apply(AvatarEvent::Finished);
+    state.apply(AvatarEvent::Finished("a"));
     assert_eq!(state.label(), "attention");
     state.apply(AvatarEvent::Read);
     assert_eq!(state.label(), "idle");
-    state.apply(AvatarEvent::PushFinished { hidden: false });
+    state.apply(AvatarEvent::PushFinished {
+        id: "p",
+        hidden: false,
+    });
+    assert_eq!(state.label(), "idle");
+}
+
+#[test]
+fn overlapping_reply_and_push_remain_active_until_both_finish() {
+    let mut state = AvatarState::default();
+    state.apply(AvatarEvent::ChatStarted("same"));
+    state.apply(AvatarEvent::Delta("same"));
+    state.apply(AvatarEvent::PushDelta("same"));
+    state.apply(AvatarEvent::PushFinished {
+        id: "same",
+        hidden: true,
+    });
+    assert_eq!(state.label(), "speaking");
+    state.apply(AvatarEvent::Finished("same"));
+    assert_eq!(state.label(), "attention");
+    state.apply(AvatarEvent::Read);
+    state.apply(AvatarEvent::ChatStarted("a"));
+    state.apply(AvatarEvent::ChatStarted("b"));
+    state.apply(AvatarEvent::Delta("a"));
+    state.apply(AvatarEvent::Finished("a"));
+    assert_eq!(state.label(), "thinking");
+    state.apply(AvatarEvent::Finished("b"));
     assert_eq!(state.label(), "idle");
 }
 

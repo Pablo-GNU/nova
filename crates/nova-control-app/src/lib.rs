@@ -91,35 +91,37 @@ impl Transcript {
 /// Visual state of the desktop companion, independent of the windowing backend.
 #[derive(Debug, Default)]
 pub struct AvatarState {
-    chat: bool,
-    speaking: bool,
+    streams: std::collections::HashMap<(bool, String), bool>,
     unread: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum AvatarEvent {
-    ChatStarted,
-    Delta,
-    Finished,
-    PushDelta,
-    PushFinished { hidden: bool },
+pub enum AvatarEvent<'a> {
+    ChatStarted(&'a str),
+    Delta(&'a str),
+    Finished(&'a str),
+    PushDelta(&'a str),
+    PushFinished { id: &'a str, hidden: bool },
     Read,
 }
 
 impl AvatarState {
-    pub fn apply(&mut self, event: AvatarEvent) {
+    pub fn apply(&mut self, event: AvatarEvent<'_>) {
         match event {
-            AvatarEvent::ChatStarted => {
-                self.chat = true;
-                self.speaking = false;
+            AvatarEvent::ChatStarted(id) => {
+                self.streams.insert((false, id.into()), false);
             }
-            AvatarEvent::Delta | AvatarEvent::PushDelta => self.speaking = true,
-            AvatarEvent::Finished => {
-                self.chat = false;
-                self.speaking = false;
+            AvatarEvent::Delta(id) => {
+                self.streams.insert((false, id.into()), true);
             }
-            AvatarEvent::PushFinished { hidden } => {
-                self.speaking = false;
+            AvatarEvent::PushDelta(id) => {
+                self.streams.insert((true, id.into()), true);
+            }
+            AvatarEvent::Finished(id) => {
+                self.streams.remove(&(false, id.into()));
+            }
+            AvatarEvent::PushFinished { id, hidden } => {
+                self.streams.remove(&(true, id.into()));
                 self.unread |= hidden;
             }
             AvatarEvent::Read => self.unread = false,
@@ -127,9 +129,9 @@ impl AvatarState {
     }
 
     pub fn label(&self) -> &'static str {
-        if self.speaking {
+        if self.streams.values().any(|speaking| *speaking) {
             "speaking"
-        } else if self.chat {
+        } else if !self.streams.is_empty() {
             "thinking"
         } else if self.unread {
             "attention"
