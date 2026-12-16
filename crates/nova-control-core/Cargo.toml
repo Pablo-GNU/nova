@@ -7,8 +7,15 @@ publish.workspace = true
 
 [dependencies]
 nova-pair = { path = "../nova-pair" }
+nova-link = { path = "../nova-link" }
+nova-pki = { path = "../nova-pki" }
+nova-proto = { path = "../nova-proto" }
+thiserror = "2"
+aws-lc-rs = "=1.20.0"
 tokio = { version = "1", features = ["net", "time", "rt", "macros", "sync"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+nova-core = { path = "../nova-core" }
+
 [dev-dependencies]
-nova-pki = { path = "../nova-pki" }
 tempfile = "3"

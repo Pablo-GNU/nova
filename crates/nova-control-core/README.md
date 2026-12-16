@@ -10,4 +10,8 @@ identity and bound-state storage.
 
 `reset` matches nova-client: an unbound identity is retained unchanged, while a bound
 identity is rotated and its binding removed. In either case status is `Pending`.
-The control client API is not yet implemented.
+`ControlClient::connect` starts a reconnecting control link. Its attention API lists
+and resolves items and broadcasts push notifications; each connection also emits a
+synthetic change with fresh counts. `connection_state` watches link status and
+requests return typed offline, timeout, core, or protocol errors. Chat and session
+APIs are not yet implemented.
