@@ -383,7 +383,7 @@ fn setup_with(
 fn configure(env: &BrainEnv, nova: &Path) -> SetupResult<()> {
     write_mcp(env, nova)?;
     let brain = env.root.parent().ok_or("brain root has no parent")?;
-    std::fs::write(brain.join("system.md"), "# nova-managed additional guidance\n\nYou are the brain of nova, a home control plane; nova-control is the keyboard, mouse and screen.\nPrefer the nova MCP tools (mcp__nova__*) over shell commands for anything about nodes: node_list includes OS, and inventory gives details. Node IDs may be children such as win-desktop/wsl. Use the engram MCP tools for durable memory. Answer in the user's language and briefly unless asked for detail. Never invent node data; say when a tool fails. Exec and write tools may be disabled.\n")?;
+    std::fs::write(brain.join("system.md"), "# nova-managed additional guidance\n\nYou are the brain of nova, a home control plane; nova-control is the keyboard, mouse and screen.\nPrefer the nova MCP tools (mcp__nova__*) over shell commands for anything about nodes: node_list includes OS, and inventory gives details. Node IDs may be children such as win-desktop/wsl. Use the engram MCP tools for durable memory. Answer in the user's language and briefly unless asked for detail. Never invent node data; say when a tool fails. Exec and write tools may be disabled.\n\n## Gentle Shell sessions\nUse session_list and session_read to follow Gentle Shell sessions on nodes. To delegate a project, use session_open on the node with an absolute cwd. Create the project folder first only if a nova tool allows it; otherwise open the session in the user's home dev folder and ask its agent to create the project folder. Include the full context in the first prompt. Follow with session_read, paging with the returned seq, and use session_answer only when the user's intent is clear. Never close a session the user did not ask to close.\n")?;
     Ok(())
 }
 
@@ -427,7 +427,7 @@ fn write_mcp(env: &BrainEnv, nova: &Path) -> SetupResult<()> {
         .parent()
         .and_then(Path::parent)
         .ok_or("brain root has no state directory")?;
-    servers.insert("nova".into(), serde_json::json!({"command": nova, "args": ["--state-dir", state, "mcp"], "exposure": "direct", "description": "nova nodes (read-only tools; exec/write disabled)"}));
+    servers.insert("nova".into(), serde_json::json!({"command": nova, "args": ["--state-dir", state, "mcp", "--allow-sessions"], "exposure": "direct", "description": "nova nodes and sessions (exec/write disabled)"}));
     servers.insert("engram".into(), serde_json::json!({"command": engrams[0], "args": ["mcp"], "env": {"ENGRAM_DATA_DIR": env.root.join(".engram-brain")}, "exposure": "direct"}));
     let temp = dir.join(format!(".mcp.json.{}.tmp", std::process::id()));
     let mut opts = fs::OpenOptions::new();
@@ -717,7 +717,7 @@ mod tests {
         assert_eq!(config["mcpServers"]["other"]["command"], "keep");
         assert_eq!(
             config["mcpServers"]["nova"]["args"],
-            serde_json::json!(["--state-dir", d.path(), "mcp"])
+            serde_json::json!(["--state-dir", d.path(), "mcp", "--allow-sessions"])
         );
         let prompt = d.path().join("brain/system.md");
         let original = fs::read_to_string(&prompt).unwrap();

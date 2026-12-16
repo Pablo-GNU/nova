@@ -29,7 +29,14 @@ lockfile, runs the bundled installer and
 unattended Gentle Shell setup, then configures the local nova and Engram MCP
 servers. Repeating setup at the pinned version preserves other MCP servers.
 The RPC brain runs full Gentle Shell, including its persona, extensions, skills,
-and tools; nova's managed guidance is appended to its system prompt.
+and tools; nova's managed guidance is appended to its system prompt. The managed
+nova MCP server enables session operations with `--allow-sessions` (exec and
+filesystem writes remain disabled). The guidance directs the brain to follow
+sessions with `session_list` and paginated `session_read`, delegate projects with
+`session_open` using an absolute working directory and full initial context,
+answer only when the user's intent is clear, and never close a session unless
+asked. If no nova tool can create a project directory, the session starts in the
+user's home dev folder and its agent is asked to create it.
 
 Brain processes use `<state-dir>/brain/root` as HOME, a minimal PATH, and
 `ENGRAM_STARTUP_POLICY=disabled`; their own Engram MCP server uses
