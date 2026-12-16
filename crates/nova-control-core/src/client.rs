@@ -96,6 +96,7 @@ pub struct ChatPush {
     pub chat_id: String,
     pub event: ChatEvent,
     pub origin: String,
+    pub asks: Option<Vec<nova_proto::PushAsk>>,
 }
 
 fn route_chat_push(message: &Message, tx: &broadcast::Sender<ChatPush>) -> bool {
@@ -123,6 +124,7 @@ fn route_chat_push(message: &Message, tx: &broadcast::Sender<ChatPush>) -> bool 
         chat_id: push.chat_id.clone(),
         event,
         origin: origin.into(),
+        asks: push.asks.clone(),
     });
     true
 }
@@ -796,6 +798,7 @@ mod tests {
                 code: Some("failed".into()),
                 message: Some("oops".into()),
                 origin: ControlChatOrigin::Nova,
+                asks: None,
             });
             assert!(route_chat_push(&message, &tx));
             assert_eq!(
@@ -803,7 +806,8 @@ mod tests {
                 ChatPush {
                     chat_id: "chat".into(),
                     event: expected,
-                    origin: "nova".into()
+                    origin: "nova".into(),
+                    asks: None,
                 }
             );
         }

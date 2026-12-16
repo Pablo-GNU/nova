@@ -39,6 +39,19 @@ pub const MAX_CONTROL_TEXT_BYTES: usize = 48 * 1024;
 /// Maximum UTF-8 byte length of an attention detail.
 pub const MAX_ATTENTION_DETAIL_BYTES: usize = 16_384;
 
+/// Maximum number of question choices and Unicode characters per choice.
+pub const MAX_ASK_OPTIONS: usize = 16;
+pub const MAX_ASK_OPTION_CHARS: usize = 200;
+/// Maximum asks carried in an announcement.
+pub const MAX_PUSH_ASKS: usize = 8;
+
+fn invalid_options(options: &[String]) -> bool {
+    options.len() > MAX_ASK_OPTIONS
+        || options
+            .iter()
+            .any(|option| option.chars().count() > MAX_ASK_OPTION_CHARS)
+}
+
 /// Consecutive missed heartbeats after which a node is marked offline (design §6.2/§6.3).
 /// The heartbeat interval is not fixed by the design: core announces it in
 /// `hello_ack.heartbeat_interval_secs`.
@@ -167,10 +180,18 @@ impl Envelope {
             }
             Message::AttentionEvent(r) => {
                 r.session.is_empty()
+                    || r.options
+                        .as_ref()
+                        .is_some_and(|options| invalid_options(options))
                     || r.detail
                         .as_ref()
                         .is_some_and(|s| s.len() > MAX_ATTENTION_DETAIL_BYTES)
             }
+            Message::ControlChatPush(r) => r.asks.as_ref().is_some_and(|asks| {
+                r.kind != ControlChatPushKind::Final
+                    || asks.len() > MAX_PUSH_ASKS
+                    || asks.iter().any(|ask| invalid_options(&ask.options))
+            }),
             Message::SessionOpen(r) => r.cwd.is_empty(),
             Message::SessionSend(r) => r.session.is_empty(),
             Message::SessionRead(r) => r.session.is_empty(),

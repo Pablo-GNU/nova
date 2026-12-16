@@ -55,7 +55,7 @@ async fn attention_operator_socket() {
         let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
         init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
         let store = Store::open(dir.join("core.db")).unwrap();
-        let item = nova_core::storage::Attention { id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "title".into(), cwd: "/".into(), detail: Some("private detail".into()), question_id: None, since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None };
+        let item = nova_core::storage::Attention { id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "title".into(), cwd: "/".into(), detail: Some("private detail".into()), question_id: None, options: None, since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None };
         let (one, _) = store.upsert_attention(&item).unwrap();
         let mut second = item.clone(); second.kind = "failed".into();
         let (two, _) = store.upsert_attention(&second).unwrap();

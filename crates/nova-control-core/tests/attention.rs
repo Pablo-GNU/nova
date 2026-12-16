@@ -117,6 +117,7 @@ async fn real_core_attention_and_restart() {
                 cwd: "/".into(),
                 detail: None,
                 question_id: None,
+                options: None,
                 since: now,
                 created_at: now,
                 updated_at: now,

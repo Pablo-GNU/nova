@@ -95,8 +95,8 @@ fn file_db() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[test]
-fn attention_schema_is_v5() {
-    assert_eq!(mem().schema_version().unwrap(), 5);
+fn attention_schema_is_v6() {
+    assert_eq!(mem().schema_version().unwrap(), 6);
 }
 
 #[test]
@@ -111,6 +111,7 @@ fn attention_upsert_resolve_and_clear() {
         cwd: "/".into(),
         detail: Some("private".into()),
         question_id: Some("q".into()),
+        options: Some(vec![" first ".into(), "sí".into()]),
         since: 10,
         created_at: 20,
         updated_at: 20,
@@ -119,6 +120,8 @@ fn attention_upsert_resolve_and_clear() {
     };
     let (first, created) = store.upsert_attention(&item).unwrap();
     assert!(created);
+    assert_eq!(first.options, item.options);
+    item.options = None;
     item.title = "second".into();
     item.detail = None;
     item.question_id = None;
@@ -126,6 +129,7 @@ fn attention_upsert_resolve_and_clear() {
     let (updated, created) = store.upsert_attention(&item).unwrap();
     assert!(!created);
     assert_eq!(updated.id, first.id);
+    assert_eq!(updated.options, None);
     assert_eq!(updated.title, "second");
     assert_eq!(updated.detail, None);
     assert_eq!(updated.question_id, None);
@@ -150,6 +154,33 @@ fn attention_upsert_resolve_and_clear() {
 }
 
 #[test]
+fn migrate_v5_preserves_attention_and_accepts_options() {
+    let (_d, path) = file_db();
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(include_str!("fixtures/schema-v2.sql"))
+        .unwrap();
+    c.execute_batch("ALTER TABLE pending_nodes ADD COLUMN inventory_json TEXT NULL; ALTER TABLE nodes ADD COLUMN inventory_updated_at INTEGER NULL; CREATE TABLE attention (id INTEGER PRIMARY KEY, node TEXT NOT NULL, session TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, cwd TEXT NOT NULL, detail TEXT, question_id TEXT, since INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, resolved_at INTEGER, resolution TEXT); CREATE UNIQUE INDEX attention_open ON attention(node, session, kind) WHERE resolved_at IS NULL; INSERT INTO attention VALUES(42,'node','session','needs_you','title','/tmp','detail','question',1,2,3,NULL,NULL);").unwrap();
+    c.pragma_update(None, "user_version", 5).unwrap();
+    drop(c);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    let mut item = store.get_attention(42).unwrap();
+    assert_eq!(item.node, "node");
+    assert_eq!(item.session, "session");
+    assert_eq!(item.question_id.as_deref(), Some("question"));
+    assert_eq!(item.options, None);
+    item.options = Some(vec![" rojo ".into(), "sí".into()]);
+    let (updated, created) = store.upsert_attention(&item).unwrap();
+    assert!(!created);
+    assert_eq!(updated.id, 42);
+    drop(store);
+    assert_eq!(
+        Store::open(&path).unwrap().get_attention(42).unwrap().options,
+        item.options
+    );
+}
+
+#[test]
 fn migrate_v4_preserves_data() {
     let (_d, path) = file_db();
     let c = Connection::open(&path).unwrap();
@@ -159,7 +190,7 @@ fn migrate_v4_preserves_data() {
     c.pragma_update(None, "user_version", 4).unwrap();
     drop(c);
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(store.get_setting("keep").unwrap().as_deref(), Some("value"));
     assert!(store.list_attention(false).unwrap().is_empty());
 }
@@ -170,7 +201,7 @@ fn migrate_v4_preserves_data() {
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(SCHEMA_VERSION, 6);
 }
 
 #[test]
@@ -236,7 +267,7 @@ fn migrated_v3_keeps_inventory_and_adds_timestamp() {
     c.execute_batch("INSERT INTO nodes (id,display_name,os,user,host,fingerprint,status,bound_at,inventory_json) VALUES ('old','Old','linux','u','h','fp','offline',1,'{}');").unwrap();
     drop(c);
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(
         store.get_node("old").unwrap().inventory_json.as_deref(),
         Some("{}")
@@ -265,7 +296,7 @@ fn migrated_v2_moves_child_inventory() {
                ('normal','normal','host','host:123','linux','u','normal','manual',1,999,NULL);"#).unwrap();
     drop(c);
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 5);
+    assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
     let child = s.get_pending("parent/wsl").unwrap();
     assert_eq!(child.pairing_endpoint, "");
     let c = Connection::open(&path).unwrap();
@@ -1750,7 +1781,7 @@ fn migrate_exact_v1_preserves_records_and_chain() {
     drop(c);
     for _ in 0..2 {
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 5);
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(s.get_node("win-desktop").unwrap().display_name, "name-win-desktop");
         let p = s.get_pending("old").unwrap();
         assert_eq!(p.fingerprint, "old-fp");

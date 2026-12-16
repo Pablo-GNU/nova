@@ -115,9 +115,9 @@ messages! {
     SessionAnswerResult(SessionAnswerResult) = "session.answer.result" ["ok"],
     SessionClose(SessionClose) = "session.close" ["session"],
     SessionCloseResult(SessionCloseResult) = "session.close.result" ["ok"],
-    AttentionEvent(AttentionEvent) = "attention.event" ["session", "kind", "title", "cwd", "since", "detail", "question_id"],
+    AttentionEvent(AttentionEvent) = "attention.event" ["session", "kind", "title", "cwd", "since", "detail", "question_id", "options"],
     ControlPresence(ControlPresence) = "control.presence" ["active"],
-    ControlChatPush(ControlChatPush) = "control.chat.push" ["chat_id", "kind", "text", "aborted", "code", "message", "origin"],
+    ControlChatPush(ControlChatPush) = "control.chat.push" ["chat_id", "kind", "text", "aborted", "code", "message", "origin", "asks"],
     ControlTextInput(ControlTextInput) = "control.text.input" ["text", "timeout_secs"],
     ControlTextCancel(ControlTextCancel) = "control.text.cancel" ["ref"],
     ControlTextReply(ControlTextReply) = "control.text.reply" ["ref", "kind", "text", "tool", "aborted", "code", "message"],
@@ -446,6 +446,8 @@ pub struct AttentionEvent {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -575,6 +577,17 @@ pub enum ControlChatOrigin {
     Nova,
 }
 
+/// One actionable question attached to an announcement final.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushAsk {
+    pub node: String,
+    pub session: String,
+    pub question_id: String,
+    pub title: String,
+    pub options: Vec<String>,
+    pub attention_id: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlChatPush {
     pub chat_id: String,
@@ -588,6 +601,8 @@ pub struct ControlChatPush {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub origin: ControlChatOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<Vec<PushAsk>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

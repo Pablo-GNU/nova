@@ -10,6 +10,7 @@ pub(crate) struct AttentionItemSummary {
     pub title: String,
     pub detail: Option<String>,
     pub question_id: Option<String>,
+    pub options: Option<Vec<String>>,
 }
 
 pub(crate) enum ConvEvent {
@@ -32,7 +33,7 @@ pub(crate) trait Speaker: Send + Sync {
 }
 pub(crate) trait Delivery: Send + Sync {
     fn online(&self) -> bool;
-    fn start(self: Arc<Self>) -> Box<dyn DeliverySession>;
+    fn start(self: Arc<Self>, asks: Vec<nova_proto::PushAsk>) -> Box<dyn DeliverySession>;
 }
 pub(crate) trait DeliverySession: Send {
     fn count(&self) -> usize;
@@ -83,7 +84,9 @@ pub(crate) async fn run(
                 None => items_open = false,
             },
             _ = async { tokio::time::sleep_until(tokio::time::Instant::from_std(deadline.unwrap())).await }, if deadline.is_some() => {
-                if let Decision::Announce(ids) = state.decide(Instant::now()) {
+                if let Decision::Announce(mut ids) = state.decide(Instant::now()) {
+                    // Split before prompting so each delivered final describes exactly its items.
+                    ids.truncate(nova_proto::MAX_PUSH_ASKS);
                     if !delivery.online() {
                         retry_at = Instant::now().checked_add(retry);
                         continue;
@@ -95,7 +98,18 @@ pub(crate) async fn run(
                     }
                     let chat_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
                     let batch: Vec<_> = ids.iter().filter_map(|id| summaries.get(id).cloned()).collect();
-                    let mut session = delivery.clone().start();
+                    let asks = batch.iter().filter_map(|item| {
+                        if item.kind != "needs_you" { return None; }
+                        Some(nova_proto::PushAsk {
+                            node: item.node.clone(),
+                            session: item.session.clone(),
+                            question_id: item.question_id.clone()?,
+                            title: item.title.clone(),
+                            options: item.options.clone()?,
+                            attention_id: item.id,
+                        })
+                    }).collect();
+                    let mut session = delivery.clone().start(asks);
                     let controls = session.count();
                     eprintln!("announce: chat_id={chat_id} items={} controls={controls}", batch.len());
                     let mut stream = speaker.speak(build_prompt(&batch));
@@ -185,7 +199,7 @@ mod tests {
         fn online(&self) -> bool {
             self.online.load(Ordering::SeqCst)
         }
-        fn start(self: Arc<Self>) -> Box<dyn DeliverySession> {
+        fn start(self: Arc<Self>, _asks: Vec<nova_proto::PushAsk>) -> Box<dyn DeliverySession> {
             Box::new(self)
         }
     }
@@ -213,6 +227,7 @@ mod tests {
             title: format!("title{id}"),
             detail: Some(format!("detail{id}")),
             question_id: Some("q1".into()),
+            options: None,
         }
     }
     struct Harness {
@@ -342,7 +357,7 @@ mod tests {
         fn online(&self) -> bool {
             self.online.load(Ordering::SeqCst)
         }
-        fn start(self: Arc<Self>) -> Box<dyn DeliverySession> {
+        fn start(self: Arc<Self>, _asks: Vec<nova_proto::PushAsk>) -> Box<dyn DeliverySession> {
             Box::new(self)
         }
     }

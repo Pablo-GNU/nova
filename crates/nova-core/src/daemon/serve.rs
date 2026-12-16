@@ -676,7 +676,7 @@ impl crate::services::announcer::Delivery for AnnouncerDelivery {
     fn online(&self) -> bool {
         self.0.lock().is_ok_and(|g| !g.7.is_empty())
     }
-    fn start(self: Arc<Self>) -> Box<dyn crate::services::announcer::DeliverySession> {
+    fn start(self: Arc<Self>, asks: Vec<nova_proto::PushAsk>) -> Box<dyn crate::services::announcer::DeliverySession> {
         let controls = self
             .0
             .lock()
@@ -686,10 +686,10 @@ impl crate::services::announcer::Delivery for AnnouncerDelivery {
                     .collect()
             })
             .unwrap_or_default();
-        Box::new(AnnouncementSession(controls))
+        Box::new(AnnouncementSession(controls, asks))
     }
 }
-struct AnnouncementSession(Vec<(String, mpsc::Sender<Envelope>)>);
+struct AnnouncementSession(Vec<(String, mpsc::Sender<Envelope>)>, Vec<nova_proto::PushAsk>);
 impl crate::services::announcer::DeliverySession for AnnouncementSession {
     fn count(&self) -> usize {
         self.0.len()
@@ -737,6 +737,7 @@ impl crate::services::announcer::DeliverySession for AnnouncementSession {
                     code,
                     message,
                     origin: ControlChatOrigin::Nova,
+                    asks: if matches!(event, SpeakEvent::Final { .. }) && !self.1.is_empty() { Some(self.1.clone()) } else { None },
                 }),
             );
             let mut index = 0;
@@ -813,7 +814,9 @@ async fn attention_feed(
             .lock()
             .ok()
             .and_then(|g| g.0.list_attention(true).ok());
-        if let Some(items) = current {
+        if let Some(mut items) = current {
+            // Storage lists newest first; feed newly discovered items oldest first.
+            items.reverse();
             let ids: HashSet<_> = items.iter().map(|item| item.id).collect();
             for id in known.difference(&ids) {
                 if sender.send(ItemEvent::Closed(*id)).await.is_err() {
@@ -830,6 +833,7 @@ async fn attention_feed(
                         title: item.title,
                         detail: item.detail,
                         question_id: item.question_id,
+                        options: item.options,
                     }))
                     .await
                     .is_err()
@@ -1881,6 +1885,7 @@ fn process_inbound_authorized(
                     cwd: event.cwd.clone(),
                     detail: event.detail.clone(),
                     question_id: event.question_id.clone(),
+                    options: event.options.clone(),
                     since: i64::try_from(event.since).map_err(|_| {
                         storage::Error::InvalidState("attention since out of range".into())
                     })?,
@@ -1895,6 +1900,7 @@ fn process_inbound_authorized(
                         || old.cwd != item.cwd
                         || old.detail != item.detail
                         || old.question_id != item.question_id
+                        || old.options != item.options
                         || old.since != item.since
                 });
                 let (item, created) = store.upsert_attention(&item)?;
@@ -2087,7 +2093,7 @@ mod tests {
             }
             messages
         });
-        let mut delivery = Arc::new(AnnouncerDelivery(shared)).start();
+        let mut delivery = Arc::new(AnnouncerDelivery(shared)).start(Vec::new());
         for n in 0..150 {
             assert_eq!(
                 delivery
@@ -2161,7 +2167,7 @@ mod tests {
             }
             messages
         });
-        let mut delivery = Arc::new(AnnouncerDelivery(shared)).start();
+        let mut delivery = Arc::new(AnnouncerDelivery(shared)).start(Vec::new());
         for n in 0..150 {
             assert!(
                 delivery

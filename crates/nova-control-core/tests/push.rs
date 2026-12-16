@@ -41,8 +41,12 @@ async fn fake_core_push_and_presence() {
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlAttentionList(_))));
         let mut state = client.connection_state();
         while !matches!(*state.borrow_and_update(), ConnState::Connected) { state.changed().await.unwrap(); }
-        session.send(&Envelope::new("push", "core", None, Message::ControlChatPush(ControlChatPush { chat_id: "id".into(), kind: ControlChatPushKind::Delta, text: Some("hi".into()), aborted: None, code: None, message: None, origin: ControlChatOrigin::Nova }))).await.unwrap();
-        assert_eq!(pushes.recv().await.unwrap(), ChatPush { chat_id: "id".into(), event: ChatEvent::Delta { text: "hi".into() }, origin: "nova".into() });
+        session.send(&Envelope::new("push", "core", None, Message::ControlChatPush(ControlChatPush { chat_id: "id".into(), kind: ControlChatPushKind::Delta, text: Some("hi".into()), aborted: None, code: None, message: None, origin: ControlChatOrigin::Nova, asks: None }))).await.unwrap();
+        assert_eq!(pushes.recv().await.unwrap(), ChatPush { chat_id: "id".into(), event: ChatEvent::Delta { text: "hi".into() }, origin: "nova".into(), asks: None });
+        let asks = vec![nova_proto::PushAsk { node: "n".into(), session: "s".into(), question_id: "q".into(), title: "¿Cuál?".into(), options: vec![" rojo ".into(), "azúl 🐈".into()], attention_id: 42 }];
+        session.send(&Envelope::new("final", "core", None, Message::ControlChatPush(ControlChatPush { chat_id: "id".into(), kind: ControlChatPushKind::Final, text: Some("choose".into()), aborted: Some(false), code: None, message: None, origin: ControlChatOrigin::Nova, asks: Some(asks.clone()) }))).await.unwrap();
+        let final_push = pushes.recv().await.unwrap();
+        assert_eq!(final_push, ChatPush { chat_id: "id".into(), event: ChatEvent::Final { text: "choose".into(), aborted: false }, origin: "nova".into(), asks: Some(asks) });
         client.presence(true).await;
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlPresence(ref p) if p.active)));
     }).await.unwrap();

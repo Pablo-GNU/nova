@@ -112,28 +112,43 @@ mod unix {
             .subscribe()
     }
 
-    pub(crate) fn question(session: &str) -> (Option<String>, Option<String>) {
+    pub(crate) fn question(
+        session: &str,
+    ) -> (Option<String>, Option<String>, Option<Vec<String>>) {
         let Some(bridge) = BRIDGE.get() else {
-            return (None, None);
+            return (None, None, None);
         };
         let Ok(bridge) = bridge.try_lock() else {
-            return (None, None);
+            return (None, None, None);
         };
         let Ok(buffers) = bridge.buffers.try_lock() else {
-            return (None, None);
+            return (None, None, None);
         };
         let Some(buffer) = buffers.get(session).filter(|b| b.attached) else {
-            return (None, None);
+            return (None, None, None);
         };
         let Some(question) = buffer.questions.last() else {
-            return (None, None);
+            return (None, None, None);
         };
         let detail = question["title"]
             .as_str()
             .filter(|s| !s.is_empty())
             .or_else(|| question["message"].as_str())
             .map(str::to_owned);
-        (detail, question["id"].as_str().map(str::to_owned))
+        let options = question["options"].as_array().and_then(|values| {
+            if values.len() > nova_proto::MAX_ASK_OPTIONS {
+                return None;
+            }
+            values
+                .iter()
+                .map(|value| {
+                    let option = value.as_str()?;
+                    (option.chars().count() <= nova_proto::MAX_ASK_OPTION_CHARS)
+                        .then(|| option.to_owned())
+                })
+                .collect()
+        });
+        (detail, question["id"].as_str().map(str::to_owned), options)
     }
     fn error(e: std::io::Error) -> (ErrorCode, String) {
         let msg = e.to_string();
@@ -561,6 +576,41 @@ mod unix {
             assert_eq!((event.detail, event.question_id), (None, None));
             task.abort();
             drop(guard);
+        }
+
+        #[tokio::test]
+        async fn waiting_event_carries_select_options_from_attached_session() {
+            use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener, time::{timeout, Duration}};
+            let id = "select-options-test";
+            {
+                let bridge = BRIDGE.get_or_init(|| AsyncMutex::new(Bridge::default())).lock().await;
+                bridge.buffers.lock().unwrap().insert(id.into(), Buffer {
+                    attached: true,
+                    questions: vec![json!({"type":"extension_ui_request","method":"select","id":"q-1","title":"¿Cuál?","options":[" rojo ","azúl 🐈"]})],
+                    ..Buffer::default()
+                });
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("server.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let task = tokio::spawn(crate::attention::watch_socket(Arc::new(crate::Handler::new("node", tx)), Some(path)));
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            lines.next_line().await.unwrap().unwrap();
+            write.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+            lines.next_line().await.unwrap().unwrap();
+            write.write_all(format!("{}\n", json!({"type":"sessions","sessions":[{"id":id,"title":"t","cwd":"/tmp","state":"waiting","since":1}]})).as_bytes()).await.unwrap();
+            let event = timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+            let Message::AttentionEvent(event) = event.message else { panic!("expected attention") };
+            assert_eq!(event.kind, nova_proto::AttentionKind::NeedsYou);
+            assert_eq!(event.detail.as_deref(), Some("¿Cuál?"));
+            assert_eq!(event.question_id.as_deref(), Some("q-1"));
+            assert_eq!(event.options, Some(vec![" rojo ".into(), "azúl 🐈".into()]));
+            task.abort();
+            let bridge = BRIDGE.get().unwrap().lock().await;
+            bridge.buffers.lock().unwrap().remove(id);
         }
 
         #[tokio::test]

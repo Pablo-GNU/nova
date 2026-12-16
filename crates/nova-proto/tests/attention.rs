@@ -7,6 +7,29 @@ fn wire(payload: serde_json::Value) -> String {
 }
 
 #[test]
+fn structured_options_round_trip_and_bounds() {
+    let mut payload = json!({"session":"s","kind":"needs_you","title":"t","cwd":"/tmp","since":42,"question_id":"q","options":["Sí", "No"]});
+    let event = decode_frame(&wire(payload.clone())).unwrap();
+    assert_eq!(event.refusal(), None);
+    let encoded = encode_frame(&event).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&encoded).unwrap()["payload"]["options"],
+        payload["options"]
+    );
+    assert_eq!(decode_frame(&encoded).unwrap(), event);
+    payload["options"] = json!(vec!["x"; 17]);
+    assert_eq!(
+        decode_frame(&wire(payload.clone())).unwrap().refusal(),
+        Some(ErrorCode::Invalid)
+    );
+    payload["options"] = json!(["é".repeat(201)]);
+    assert_eq!(
+        decode_frame(&wire(payload)).unwrap().refusal(),
+        Some(ErrorCode::Invalid)
+    );
+}
+
+#[test]
 fn attention_round_trip_and_validation() {
     for kind in ["needs_you", "failed", "finished", "notice", "cleared"] {
         let payload = json!({"session":"s","kind":kind,"title":"t","cwd":"/tmp","since":42,"detail":"detail","question_id":"q"});

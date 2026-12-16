@@ -7,6 +7,25 @@ fn envelope(kind: &str, payload: Value) -> Envelope {
 }
 
 #[test]
+fn push_asks_round_trip_and_bounds() {
+    let ask = json!({"node":"n","session":"s","question_id":"q","title":"t","options":["one","two"],"attention_id":1});
+    let mut payload = json!({"chat_id":"c","kind":"final","origin":"nova","asks":[ask.clone()]});
+    let event = envelope("control.chat.push", payload.clone());
+    assert_eq!(event.refusal(), None);
+    let encoded = encode_frame(&event).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&encoded).unwrap()["payload"]["asks"],
+        payload["asks"]
+    );
+    assert_eq!(decode_frame(&encoded).unwrap(), event);
+    payload["asks"] = json!(vec![ask; 9]);
+    assert_eq!(
+        envelope("control.chat.push", payload).refusal(),
+        Some(ErrorCode::Invalid)
+    );
+}
+
+#[test]
 fn control_kinds_round_trip() {
     let item = json!({"id":1,"node":"n","session":"s","kind":"notice","title":"t","cwd":"/","since":1,"created_at":2,"updated_at":3});
     let counts = json!({"needs_you":1,"failed":0,"finished":0,"notice":0,"attention":1});

@@ -83,6 +83,7 @@ async fn control_resolve_audits_actor() {
             cwd: "/".into(),
             detail: None,
             question_id: None,
+            options: None,
             since: now,
             created_at: now,
             updated_at: now,
@@ -1121,9 +1122,9 @@ async fn attention_changes_push_to_online_controls() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (tmp, store, server, mut a, mut node) = session_fixture().await;
         let mut b = second_control(&tmp, &store, &server).await;
-        node.send(&Envelope::new("clear-empty", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session: "missing".into(), kind: nova_proto::AttentionKind::Cleared, title: "".into(), cwd: "/tmp".into(), since: 42, detail: None, question_id: None }))).await.unwrap();
+        node.send(&Envelope::new("clear-empty", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session: "missing".into(), kind: nova_proto::AttentionKind::Cleared, title: "".into(), cwd: "/tmp".into(), since: 42, detail: None, question_id: None, options: None }))).await.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(200), b.next()).await.is_err(), "clearing nothing must not push");
-        node.send(&Envelope::new("event", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session: "s".into(), kind: nova_proto::AttentionKind::NeedsYou, title: "question".into(), cwd: "/tmp".into(), since: 42, detail: None, question_id: None }))).await.unwrap();
+        node.send(&Envelope::new("event", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session: "s".into(), kind: nova_proto::AttentionKind::NeedsYou, title: "question".into(), cwd: "/tmp".into(), since: 42, detail: None, question_id: None, options: None }))).await.unwrap();
         let Event::Message(push) = tokio::time::timeout(Duration::from_secs(2), b.next()).await.expect("node event push").unwrap() else { panic!("expected push") };
         let Message::ControlAttentionChanged(changed) = push.message else { panic!("expected changed") };
         assert_eq!(changed.counts.needs_you, 1);
@@ -1134,7 +1135,7 @@ async fn attention_changes_push_to_online_controls() {
         let Message::ControlAttentionChanged(changed) = push.message else { panic!("expected changed") };
         assert_eq!(changed.counts.needs_you, 0);
         assert_eq!(changed.counts.attention, 0);
-        node.send(&Envelope::new("event2", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session: "s2".into(), kind: nova_proto::AttentionKind::NeedsYou, title: "question".into(), cwd: "/tmp".into(), since: 43, detail: None, question_id: None }))).await.unwrap();
+        node.send(&Envelope::new("event2", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session: "s2".into(), kind: nova_proto::AttentionKind::NeedsYou, title: "question".into(), cwd: "/tmp".into(), since: 43, detail: None, question_id: None, options: None }))).await.unwrap();
         let Event::Message(push) = tokio::time::timeout(Duration::from_secs(2), b.next()).await.unwrap().unwrap() else { panic!("expected push") };
         let Message::ControlAttentionChanged(changed) = push.message else { panic!("expected changed") };
         assert_eq!(changed.counts.needs_you, 1);
@@ -1214,11 +1215,14 @@ async fn idle_attention_produces_proactive_stream_and_core_audit() {
             cwd: "/tmp".into(),
             since: 42,
             detail: None,
-            question_id: None,
+            question_id: Some("q-1".into()),
+            options: Some(vec![" rojo ".into(), "azul 🐈".into()]),
         }),
     ))
     .await
     .unwrap();
+    let second = nova_proto::decode_frame(&json!({"v":1,"id":"attention-2","node":"node","type":"attention.event","payload":{"session":"s2","kind":"needs_you","title":"second","cwd":"/tmp","since":43,"question_id":"q-2","options":["sí","no"]}}).to_string()).unwrap();
+    node.send(&second).await.unwrap();
     let mut chat_id = None;
     for kind in [
         nova_proto::ControlChatPushKind::Delta,
@@ -1242,6 +1246,23 @@ async fn idle_attention_produces_proactive_stream_and_core_audit() {
         assert_eq!(push.kind, kind);
         assert_eq!(push.origin, nova_proto::ControlChatOrigin::Nova);
         assert_eq!(push.text.as_deref(), Some("hola"));
+        if kind == nova_proto::ControlChatPushKind::Final {
+            let mut asks = push.asks.expect("final carries structured asks");
+            asks.sort_by(|a, b| a.session.cmp(&b.session));
+            assert_eq!(asks.len(), 2);
+            let stored = store.list_attention(true).unwrap();
+            for ask in &asks {
+                let item = stored
+                    .iter()
+                    .find(|item| item.session == ask.session)
+                    .unwrap();
+                assert_eq!(ask.attention_id, item.id);
+            }
+            assert_eq!((&asks[0].node, &asks[0].session, &asks[0].question_id, &asks[0].title, &asks[0].options), (&"node".into(), &"s".into(), &"q-1".into(), &"question".into(), &vec![" rojo ".into(), "azul 🐈".into()]));
+            assert_eq!((&asks[1].session, &asks[1].question_id, &asks[1].options), (&"s2".into(), &"q-2".into(), &vec!["sí".into(), "no".into()]));
+        } else {
+            assert!(push.asks.is_none());
+        }
         if let Some(id) = &chat_id {
             assert_eq!(id, &push.chat_id);
         } else {
@@ -1256,6 +1277,78 @@ async fn idle_attention_produces_proactive_stream_and_core_audit() {
         .any(|entry| entry.actor == "core"
             && entry.action == "brain.ask"
             && entry.outcome == "ok"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn nine_simultaneous_asks_are_announced_in_ordered_batches() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (_tmp, store, server, mut control, mut node) =
+        session_fixture_with_idle(Duration::from_secs(2)).await;
+    control.send(&Envelope::new("presence", "control", None, Message::ControlPresence(nova_proto::ControlPresence { active: true }))).await.unwrap();
+    control.send(&Envelope::new("list", "control", None, Message::ControlAttentionList(nova_proto::ControlAttentionList { all: Some(false) }))).await.unwrap();
+    let _ = next_reply(&mut control).await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let fake_task = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        let mut prompts = Vec::new();
+        for _ in 0..2 {
+            let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            prompts.push(prompt["message"].as_str().unwrap().to_owned());
+            for event in [
+                json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}),
+                json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hola"}}),
+                json!({"type":"agent_settled","aborted":false}),
+            ] {
+                w.write_all(format!("{event}\n").as_bytes()).await.unwrap();
+            }
+            let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            w.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"hola"}})).as_bytes()).await.unwrap();
+        }
+        prompts
+    });
+    for i in 0..9 {
+        let event = nova_proto::decode_frame(&json!({"v":1,"id":format!("event-{i}"),"node":"node","type":"attention.event","payload":{"session":format!("session-{i}"),"kind":"needs_you","title":format!("title-{i}"),"cwd":"/tmp","since":i,"question_id":format!("question-{i}"),"options":["sí","no"]}}).to_string()).unwrap();
+        node.send(&event).await.unwrap();
+    }
+    let mut batches = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while batches.len() < 2 {
+            let Event::Message(envelope) = control.next().await.unwrap() else { continue };
+            if let Message::ControlChatPush(push) = envelope.message {
+                if push.kind == nova_proto::ControlChatPushKind::Final {
+                    batches.push(push.asks.expect("final carries asks"));
+                }
+            }
+        }
+    }).await.expect("two valid final pushes");
+    assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [8, 1]);
+    let stored = store.list_attention(true).unwrap();
+    let asks: Vec<_> = batches.into_iter().flatten().collect();
+    for (i, ask) in asks.iter().enumerate() {
+        assert_eq!(ask.node, "node");
+        assert_eq!(ask.session, format!("session-{i}"));
+        assert_eq!(ask.question_id, format!("question-{i}"));
+        assert_eq!(ask.options, ["sí", "no"]);
+        assert_eq!(ask.attention_id, stored.iter().find(|item| item.session == ask.session).unwrap().id);
+    }
+    let prompts = fake_task.await.unwrap();
+    for i in 0..9 {
+        assert!(prompts[usize::from(i == 8)].contains(&format!("título: title-{i};")));
+        assert!(!prompts[usize::from(i != 8)].contains(&format!("título: title-{i};")));
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            if let Event::Message(envelope) = control.next().await.unwrap() {
+                if matches!(envelope.message, Message::ControlChatPush(_)) { break; }
+            }
+        }
+    }).await.is_err(), "no duplicate announcements");
     server.shutdown().await;
 }
 
@@ -1390,6 +1483,7 @@ async fn proactive_attention_waits_for_inflight_chat() {
             since: 42,
             detail: None,
             question_id: None,
+            options: None,
         }),
     ))
     .await

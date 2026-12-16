@@ -140,6 +140,7 @@ mod tests {
             cwd: "/".into(),
             detail: Some("private".into()),
             question_id: None,
+            options: None,
             since: 1,
             created_at: 1,
             updated_at: 1,

@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -25,6 +25,7 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE nodes ADD COLUMN inventory_updated_at INTEGER NULL;",
     "CREATE TABLE attention (id INTEGER PRIMARY KEY, node TEXT NOT NULL, session TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, cwd TEXT NOT NULL, detail TEXT, question_id TEXT, since INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, resolved_at INTEGER, resolution TEXT);
      CREATE UNIQUE INDEX attention_open ON attention(node, session, kind) WHERE resolved_at IS NULL;",
+    "ALTER TABLE attention ADD COLUMN options_json TEXT NULL;",
 ];
 
 const MIGRATION_1: &str = "
@@ -268,6 +269,8 @@ pub struct Attention {
     pub cwd: String,
     pub detail: Option<String>,
     pub question_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
     pub since: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -703,12 +706,13 @@ impl Store {
 
     pub fn upsert_attention(&self, item: &Attention) -> Result<(Attention, bool)> {
         self.transaction(|s| {
+            let options = item.options.as_ref().map(serde_json::to_string).transpose().map_err(|e| Error::Corrupt(e.to_string()))?;
             let existing = s.conn.query_row("SELECT * FROM attention WHERE node=?1 AND session=?2 AND kind=?3 AND resolved_at IS NULL", params![item.node, item.session, item.kind], attention_row).optional()?;
             if let Some(old) = existing {
-                s.conn.execute("UPDATE attention SET title=?2, cwd=?3, detail=?4, question_id=?5, since=?6, updated_at=?7 WHERE id=?1", params![old.id,item.title,item.cwd,item.detail,item.question_id,item.since,item.updated_at])?;
+                s.conn.execute("UPDATE attention SET title=?2, cwd=?3, detail=?4, question_id=?5, since=?6, updated_at=?7, options_json=?8 WHERE id=?1", params![old.id,item.title,item.cwd,item.detail,item.question_id,item.since,item.updated_at,options])?;
                 Ok((s.get_attention(old.id)?, false))
             } else {
-                s.conn.execute("INSERT INTO attention(node,session,kind,title,cwd,detail,question_id,since,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![item.node,item.session,item.kind,item.title,item.cwd,item.detail,item.question_id,item.since,item.created_at,item.updated_at])?;
+                s.conn.execute("INSERT INTO attention(node,session,kind,title,cwd,detail,question_id,since,created_at,updated_at,options_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)", params![item.node,item.session,item.kind,item.title,item.cwd,item.detail,item.question_id,item.since,item.created_at,item.updated_at,options])?;
                 Ok((s.get_attention(s.conn.last_insert_rowid())?, true))
             }
         })
@@ -1478,6 +1482,7 @@ fn attention_row(r: &Row) -> rusqlite::Result<Attention> {
         cwd: r.get("cwd")?,
         detail: r.get("detail")?,
         question_id: r.get("question_id")?,
+        options: r.get::<_, Option<String>>("options_json")?.map(|json| serde_json::from_str(&json).map_err(|e| rusqlite::Error::FromSqlConversionFailure(r.as_ref().column_index("options_json").unwrap(), rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
         since: r.get("since")?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,

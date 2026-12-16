@@ -40,6 +40,7 @@ pub fn attention_changes(before: &[SessionInfo], after: &[SessionInfo]) -> Vec<A
                 since: session.since.as_u64().unwrap_or_default(),
                 detail: None,
                 question_id: None,
+                options: None,
             });
         }
     }
@@ -231,7 +232,8 @@ fn make_event(session: &SessionInfo, kind: AttentionKind) -> AttentionEvent {
 #[cfg(unix)]
 async fn send(handler: &crate::Handler, mut event: AttentionEvent) {
     if event.kind == AttentionKind::NeedsYou {
-        (event.detail, event.question_id) = crate::sessions::question(&event.session);
+        (event.detail, event.question_id, event.options) =
+            crate::sessions::question(&event.session);
     }
     if let Some(detail) = &mut event.detail {
         if detail.len() > nova_proto::MAX_ATTENTION_DETAIL_BYTES {
