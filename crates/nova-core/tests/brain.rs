@@ -14,6 +14,53 @@ fn write_script(path: &std::path::Path, body: &str) {
 
 #[cfg(unix)]
 #[test]
+fn configure_refreshes_brain_routing_guidance() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let executable = tmp.path().join("nova-core");
+    fs::copy(env!("CARGO_BIN_EXE_nova-core"), &executable).unwrap();
+    write_script(&tmp.path().join("nova"), "#!/bin/sh\nexit 0\n");
+    let state = tmp.path().join("state");
+    let runtime = state.join("brain/root/.gentle-shell/runtime/engram-test");
+    fs::create_dir_all(&runtime).unwrap();
+    write_script(&runtime.join("engram"), "#!/bin/sh\nexit 0\n");
+    let prompt = state.join("brain/system.md");
+    fs::write(&prompt, "stale").unwrap();
+    let run = || {
+        Command::new(&executable)
+            .args(["brain", "--state-dir"])
+            .arg(&state)
+            .arg("configure")
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"brain configured\n");
+    assert!(output.stderr.is_empty());
+    let guidance = fs::read_to_string(&prompt).unwrap();
+    for rule in [
+        "For general questions, use your own available tools first",
+        "Only use client sessions for an explicit user request targeting that client or session, or to reply to a notification",
+        "Never use a client session as a fallback for web access",
+        "If no suitable web tool is available or it fails, say so honestly",
+        "Never launch a new agent for a general question",
+    ] {
+        assert!(guidance.contains(rule), "missing routing guidance: {rule}");
+    }
+    assert!(!guidance.contains("To delegate a project, use session_open"));
+    assert!(guidance.contains("## Attention (pending items)"));
+    assert!(guidance.contains("Never answer a question or authorization on your own"));
+    fs::write(&prompt, "stale again").unwrap();
+    let output = run();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"brain configured\n");
+    assert!(output.stderr.is_empty());
+    assert_eq!(fs::read_to_string(prompt).unwrap(), guidance);
+}
+
+#[cfg(unix)]
+#[test]
 fn setup_resolves_node_and_reports_spawn_errors() {
     use std::fs;
     let tmp = tempfile::tempdir().unwrap();
