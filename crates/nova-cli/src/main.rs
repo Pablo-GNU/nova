@@ -532,20 +532,53 @@ fn session(
         "close" => stdoutln!("closed"),
         "read" if raw => stdoutln!("{}", serde_json::to_string_pretty(result)?),
         "read" => {
+            let node = request["node"].as_str().unwrap_or("");
+            let session = request["session"].as_str().unwrap_or("");
+            let mut shown_questions = std::collections::HashSet::new();
+            let mut done = false;
             for entry in result["records"].as_array().ok_or("missing records")? {
-                print_session_record(&entry["record"])?;
+                let record = &entry["record"];
+                if record["type"] == "agent_start" {
+                    done = false;
+                }
+                if let Some((kind, line)) = render_record(record, node, session) {
+                    if kind == "done" && done {
+                        continue;
+                    }
+                    if kind == "done" {
+                        done = true;
+                    }
+                    if kind == "ask" {
+                        if let Some(id) = record["id"].as_str() {
+                            shown_questions.insert(id.to_owned());
+                        }
+                    }
+                    stdoutln!("{}", safe(&line));
+                }
             }
-            for question in result["questions"].as_array().ok_or("missing questions")? {
-                stdoutln!(
-                    "? {}: {}",
-                    safe(question["id"].as_str().unwrap_or("")),
-                    safe(
-                        question["title"]
-                            .as_str()
-                            .or_else(|| question["message"].as_str())
-                            .unwrap_or("")
-                    )
-                );
+            if let Some(questions) = result["questions"].as_array() {
+                for question in questions {
+                    if question["id"]
+                        .as_str()
+                        .is_some_and(|id| shown_questions.contains(id))
+                    {
+                        continue;
+                    }
+                    if let Some((_, line)) = render_record(question, node, session) {
+                        stdoutln!("{}", safe(&line));
+                    } else {
+                        stdoutln!(
+                            "? {}: {}",
+                            safe(question["id"].as_str().unwrap_or("")),
+                            safe(
+                                question["title"]
+                                    .as_str()
+                                    .or_else(|| question["message"].as_str())
+                                    .unwrap_or("")
+                            )
+                        );
+                    }
+                }
             }
             stdoutln!("seq: {}", result["seq"].as_u64().ok_or("missing seq")?);
         }
@@ -554,40 +587,95 @@ fn session(
     Ok(0)
 }
 
+/// Classify a record as assistant, user, ask, notify, tool, error, or done.
+/// Ask and notify identify records requiring or conveying human attention.
 #[cfg(unix)]
-fn print_session_record(record: &serde_json::Value) -> Result<(), StdoutError> {
-    let kind = record["type"].as_str().unwrap_or("unknown");
-    let message = &record["message"];
-    if let Some(tool) = record["toolName"]
-        .as_str()
-        .or_else(|| record["tool_name"].as_str())
-    {
-        stdoutln!("· {}", safe(tool));
-    } else if message["role"] == "assistant" {
-        if let Some(text) = message["content"].as_str() {
-            stdoutln!("{}", safe(text));
-        } else if let Some(content) = message["content"].as_array() {
-            for part in content {
-                if let Some(text) = part["text"].as_str() {
-                    stdoutln!("{}", safe(text));
-                } else if let Some(tool) =
-                    part["name"].as_str().filter(|_| part["type"] == "toolCall")
-                {
-                    stdoutln!("· {}", safe(tool));
-                }
-            }
-        } else {
-            stdoutln!("[{}]", safe(kind));
+fn render_record(
+    record: &serde_json::Value,
+    node: &str,
+    session: &str,
+) -> Option<(&'static str, String)> {
+    let text_content = |content: &serde_json::Value| -> String {
+        if let Some(text) = content.as_str() {
+            return text.to_owned();
         }
-    } else if let Some(text) = record["delta"]
-        .as_str()
-        .or_else(|| record["assistantMessageEvent"]["delta"].as_str())
-    {
-        stdoutln!("{}", safe(text));
-    } else {
-        stdoutln!("[{}]", safe(kind));
+        content
+            .as_array()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|p| p["type"] == "text")
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    };
+    let s = |key: &str| record[key].as_str().unwrap_or("");
+    match s("type") {
+        "message_end" => {
+            let message = &record["message"];
+            let text = text_content(&message["content"]);
+            if text.is_empty() {
+                return None;
+            }
+            match message["role"].as_str()? {
+                "assistant" => Some(("assistant", text)),
+                "user" => Some(("user", format!("> {text}"))),
+                _ => None,
+            }
+        }
+        "extension_ui_request" => match s("method") {
+            method @ ("select" | "confirm" | "input" | "editor") => {
+                let mut detail = s("title").to_owned();
+                for field in ["message", "placeholder", "prefill"] {
+                    if !s(field).is_empty() {
+                        detail.push_str(&format!(" — {}", s(field)));
+                    }
+                }
+                if let Some(options) = record["options"].as_array() {
+                    detail.push_str(&format!(
+                        " — {}",
+                        options
+                            .iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                let choice = if method == "confirm" {
+                    "--yes|--no"
+                } else {
+                    "--value <value>"
+                };
+                Some(("ask", format!("? [{method}] {detail} (answer: nova session answer {node} {session} {} {choice})", s("id"))))
+            }
+            "notify" => Some((
+                "notify",
+                format!(
+                    "! [{}] {}",
+                    record["notifyType"].as_str().unwrap_or("info"),
+                    s("message")
+                ),
+            )),
+            _ => None,
+        },
+        "tool_execution_start" => Some(("tool", format!("· {}", s("toolName")))),
+        "tool_execution_end" if record["isError"] == true => Some((
+            "error",
+            format!(
+                "! tool {}: {}",
+                s("toolName"),
+                text_content(&record["result"]["content"])
+            ),
+        )),
+        "nova_error" => Some(("error", format!("! {}: {}", s("step"), s("message")))),
+        "nova_gap" => Some(("error", format!("! {} records dropped", record["dropped"]))),
+        "nova_reattached" => Some(("error", "! session reattached".into())),
+        "extension_error" => Some(("error", format!("! extension: {}", s("error")))),
+        "agent_end" | "agent_settled" => Some(("done", "— done".into())),
+        _ => None,
     }
-    Ok(())
 }
 
 #[cfg(unix)]

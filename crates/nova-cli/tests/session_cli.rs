@@ -75,9 +75,9 @@ fn session_commands() {
         ),
         (
             vec!["session", "read", "desk", "s", "--since", "2", "--max", "3"],
-            json!({"seq":4,"records":[{"seq":3,"record":{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}},{"seq":4,"record":{"type":"tool_execution_start","toolName":"bash"}},{"seq":5,"record":{"type":"mystery"}}],"questions":[{"id":"q","title":"Sure?"}]}),
+            json!({"seq":4,"records":[{"seq":3,"record":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}},{"seq":4,"record":{"type":"tool_execution_start","toolName":"bash"}},{"seq":5,"record":{"type":"mystery"}}],"questions":[{"id":"q","title":"Sure?"}]}),
             json!({"id":1,"op":"session","action":"read","node":"desk","session":"s","since_seq":2,"max":3}),
-            "hello\n· bash\n[mystery]\n? q: Sure?\nseq: 4\n",
+            "hello\n· bash\n? q: Sure?\nseq: 4\n",
         ),
         (
             vec!["session", "answer", "desk", "s", "q", "--no"],
@@ -137,6 +137,95 @@ fn stdin_json_and_error() {
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     assert_eq!(out.stderr, "bad�: no�\n".as_bytes());
+}
+
+#[test]
+fn session_read_human_turn() {
+    let records = vec![
+        json!({"type":"agent_start"}),
+        json!({"type":"message_end","message":{"role":"user","content":"hello"}}),
+        json!({"type":"message_start"}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"ready"}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"secret"},{"type":"text","text":"ready"}]}}),
+        json!({"type":"extension_ui_request","method":"confirm","id":"q1","title":"Allow?","message":"Run it?"}),
+        json!({"type":"extension_ui_request","method":"select","id":"q2","title":"Choose","options":["One","Two"]}),
+        json!({"type":"extension_ui_request","method":"notify","message":"Decided","notifyType":"warning"}),
+        json!({"type":"extension_ui_request","method":"setStatus","statusText":"noise"}),
+        json!({"type":"session_info_changed"}),
+        json!({"type":"tool_execution_start","toolName":"bash"}),
+        json!({"type":"agent_end"}),
+        json!({"type":"agent_settled"}),
+    ];
+    let result = json!({"seq":13,"records":records.into_iter().enumerate().map(|(i,record)| json!({"seq":i+1,"record":record})).collect::<Vec<_>>(),"questions":[]});
+    let (out, _) = run(
+        &["session", "read", "n", "s"],
+        json!({"id":1,"ok":true,"result":result}),
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "> hello\nready\n? [confirm] Allow? — Run it? (answer: nova session answer n s q1 --yes|--no)\n? [select] Choose — One, Two (answer: nova session answer n s q2 --value <value>)\n! [warning] Decided\n· bash\n— done\nseq: 13\n");
+    let (out, _) = run(
+        &["session", "read", "n", "s", "--json"],
+        json!({"id":1,"ok":true,"result":result}),
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        result
+    );
+}
+
+fn assert_read(result: Value, expected: &str) {
+    let (out, request) = run(
+        &["session", "read", "n", "s"],
+        json!({"id":1,"ok":true,"result":result}),
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+    assert_eq!(
+        request,
+        json!({"id":1,"op":"session","action":"read","node":"n","session":"s"})
+    );
+}
+
+#[test]
+fn session_read_proof_input_editor() {
+    assert_read(json!({"seq":2,"records":[
+        {"seq":1,"record":{"type":"extension_ui_request","method":"input","id":"i","title":"Enter","placeholder":"here"}},
+        {"seq":2,"record":{"type":"extension_ui_request","method":"editor","id":"e","title":"Edit","prefill":"draft"}}
+    ],"questions":[]}), "? [input] Enter — here (answer: nova session answer n s i --value <value>)\n? [editor] Edit — draft (answer: nova session answer n s e --value <value>)\nseq: 2\n");
+}
+
+#[test]
+fn session_read_proof_pending_once() {
+    let question = json!({"type":"extension_ui_request","method":"confirm","id":"q","title":"Proceed?","message":"Sure?"});
+    assert_read(
+        json!({"seq":1,"records":[{"seq":1,"record":question}],"questions":[question]}),
+        "? [confirm] Proceed? — Sure? (answer: nova session answer n s q --yes|--no)\nseq: 1\n",
+    );
+}
+
+#[test]
+fn session_read_proof_errors() {
+    assert_read(json!({"seq":4,"records":[
+        {"seq":1,"record":{"type":"nova_error","step":"prompt","message":"failed"}},
+        {"seq":2,"record":{"type":"nova_gap","dropped":3}},
+        {"seq":3,"record":{"type":"nova_reattached"}},
+        {"seq":4,"record":{"type":"tool_execution_end","toolName":"bash","isError":true,"result":{"content":[{"type":"text","text":"bad command"}]}}}
+    ],"questions":[]}), "! prompt: failed\n! 3 records dropped\n! session reattached\n! tool bash: bad command\nseq: 4\n");
+}
+
+#[test]
+fn session_read_proof_sanitization() {
+    assert_read(json!({"seq":2,"records":[
+        {"seq":1,"record":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"hi\u{1b}[31m\u{7}there"}]}}},
+        {"seq":2,"record":{"type":"extension_ui_request","method":"input","id":"q","title":"Name\u{1b}[2J\u{7}?"}}
+    ],"questions":[]}), "hi�[31m�there\n? [input] Name�[2J�? (answer: nova session answer n s q --value <value>)\nseq: 2\n");
 }
 
 #[test]

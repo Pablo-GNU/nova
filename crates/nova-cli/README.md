@@ -28,6 +28,18 @@ If stdout is closed, nova stops writing and exits silently with status 141. For 
 
 `nova session list <node>` lists session ID, state, title and cwd. `nova session open <node> <cwd> [--title T] [--prompt P | --prompt-file F]` opens one and prints its ID. `nova session send <node> <session> <message...>` sends joined words; `-` reads stdin. `nova session read <node> <session> [--since N] [--max N] [--json]` displays records, open questions and the latest sequence; `--json` prints the raw result. `nova session answer <node> <session> <question> (--yes|--no|--value V|--cancel)` answers one question, and `nova session close <node> <session>` closes it. Human-readable server strings are sanitized; raw JSON is not.
 
+Human-readable session reads omit streaming and UI noise. End markers are deduplicated within each read, so paging between markers can show `— done` twice. For example:
+
+```text
+> Please check this
+· bash
+? [confirm] Run command? — Allow the check? (answer: nova session answer desk s q1 --yes|--no)
+! [info] Check approved
+Done checking.
+— done
+seq: 26
+```
+
 `nova inventory <node> [--refresh] [--json]` shows stored inventory; `--refresh` requests a new report from an online node. The default summary shows the UTC update time when known, sanitizes server strings and omits missing fields, while `--json` pretty-prints the raw inventory JSON.
 
 `nova ask <message...> [--timeout SECS] [--json]` sends a message to the core's brain, joining words with spaces; use `-` as the message to read stdin verbatim. Messages are limited to 49152 bytes. Text streams to stdout and tool names to stderr; streamed text is not sanitized, so beware terminal control characters. `--json` passes through each NDJSON event. The command exits 0 on an answer, 124 on timeout, 1 on other errors, and 141 on a broken stdout pipe. Like exec, it waits up to 30 seconds for the first event, then reads without a timeout.
