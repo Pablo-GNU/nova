@@ -88,6 +88,86 @@ impl Transcript {
     }
 }
 
+/// Visual state of the desktop companion, independent of the windowing backend.
+#[derive(Debug, Default)]
+pub struct AvatarState {
+    chat: bool,
+    speaking: bool,
+    unread: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum AvatarEvent {
+    ChatStarted,
+    Delta,
+    Finished,
+    PushDelta,
+    PushFinished { hidden: bool },
+    Read,
+}
+
+impl AvatarState {
+    pub fn apply(&mut self, event: AvatarEvent) {
+        match event {
+            AvatarEvent::ChatStarted => {
+                self.chat = true;
+                self.speaking = false;
+            }
+            AvatarEvent::Delta | AvatarEvent::PushDelta => self.speaking = true,
+            AvatarEvent::Finished => {
+                self.chat = false;
+                self.speaking = false;
+            }
+            AvatarEvent::PushFinished { hidden } => {
+                self.speaking = false;
+                self.unread |= hidden;
+            }
+            AvatarEvent::Read => self.unread = false,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        if self.speaking {
+            "speaking"
+        } else if self.chat {
+            "thinking"
+        } else if self.unread {
+            "attention"
+        } else {
+            "idle"
+        }
+    }
+}
+
+pub fn avatar_auto_open(user_active: bool, no_interrupt: bool) -> bool {
+    !user_active && !no_interrupt
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+pub fn avatar_geometry(avatar: Rect, monitor: Rect) -> Rect {
+    let width = 380.min(monitor.width);
+    let height = 360.min(monitor.height);
+    let x = (avatar.x + avatar.width - width)
+        .max(monitor.x)
+        .min(monitor.x + monitor.width - width);
+    let y = (avatar.y + avatar.height - height)
+        .max(monitor.y)
+        .min(monitor.y + monitor.height - height);
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
 pub fn notification_body(text: &str) -> String {
     text.split_whitespace()
         .flat_map(|part| {
