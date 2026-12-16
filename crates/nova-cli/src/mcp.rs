@@ -55,10 +55,12 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool) -> Value {
         {"name":"fs_read","description":"Read a bounded range of a node file as UTF-8 or base64.","inputSchema":{"type":"object","properties":{"node":node,"path":path,"offset":{"type":"integer","minimum":0,"description":"Byte offset; default 0."},"length":{"type":"integer","minimum":1,"maximum":MAX_READ,"description":format!("Maximum bytes to read; default and maximum {MAX_READ} bytes.")}},"required":["node","path"],"additionalProperties":false}}
     ]);
     let list = list.as_array_mut().unwrap();
+    list.push(json!({"name":"attention_list","description":"List pending items, or all items with all=true, and counts computed from open items. Kinds: needs_you (a question or authorization is waiting), failed, finished, and notice (the agent reported something).","inputSchema":{"type":"object","properties":{"all":{"type":"boolean","description":"Include resolved items; default false. Counts still describe open items."}},"additionalProperties":false}}));
     list.push(json!({"name":"session_list","description":"List Gentle Shell sessions: AI coding agents running on the node through gentle-shell-server.","inputSchema":{"type":"object","properties":{"node":node},"required":["node"],"additionalProperties":false}}));
     list.push(json!({"name":"session_read","description":"Read a Gentle Shell AI coding agent session on the node through gentle-shell-server. To page, pass the returned seq as since_seq; open questions need session_answer.","inputSchema":{"type":"object","properties":{"node":node,"session":{"type":"string"},"since_seq":{"type":"integer","minimum":0},"max":{"type":"integer","minimum":1,"maximum":500}},"required":["node","session"],"additionalProperties":false}}));
     if allow_sessions {
         let session = json!({"type":"string"});
+        list.push(json!({"name":"attention_resolve","description":"Resolve an attention item, or dismiss it when dismiss=true. This does not answer the session: answer with session_answer or session_send first. Dispatch is audited.","inputSchema":{"type":"object","properties":{"attention_id":{"type":"integer"},"note":{"type":"string"},"dismiss":{"type":"boolean","default":false}},"required":["attention_id"],"additionalProperties":false}}));
         list.push(json!({"name":"session_open","description":"Open a Gentle Shell session on the node and return its ID immediately; startup and the optional initial prompt run in the background. Follow with session_read for nova_error records; after an error or timeout check session_list rather than retrying. Dispatch is audited.","inputSchema":{"type":"object","properties":{"node":node,"cwd":{"type":"string","description":"Absolute working directory on the node."},"title":{"type":"string"},"prompt":{"type":"string"}},"required":["node","cwd"],"additionalProperties":false}}));
         list.push(json!({"name":"session_send","description":"Send a message to a session on the node; dispatch is audited.","inputSchema":{"type":"object","properties":{"node":node,"session":session,"message":{"type":"string"}},"required":["node","session","message"],"additionalProperties":false}}));
         list.push(json!({"name":"session_answer","description":"Answer an open session question on the node with exactly one choice; dispatch is audited.","inputSchema":{"type":"object","properties":{"node":node,"session":session,"question":{"type":"string"},"confirmed":{"type":"boolean"},"value":{"type":"string"},"cancelled":{"type":"boolean"}},"required":["node","session","question"],"oneOf":[{"required":["confirmed"]},{"required":["value"]},{"required":["cancelled"]}],"additionalProperties":false}}));
@@ -287,6 +289,54 @@ fn mutate(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
     Ok(json!({"size":bytes.len()}))
 }
 
+fn attention_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
+    let args = args.as_object().ok_or("arguments must be an object")?;
+    let resolve = name == "attention_resolve";
+    let allowed: &[&str] = if resolve {
+        &["attention_id", "note", "dismiss"]
+    } else {
+        &["all"]
+    };
+    for key in args.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("unknown argument: {key}"));
+        }
+    }
+    for key in ["all", "dismiss"] {
+        if args.get(key).is_some_and(|value| !value.is_boolean()) {
+            return Err(format!("argument {key} must be a boolean"));
+        }
+    }
+    if resolve && args.get("attention_id").and_then(Value::as_i64).is_none() {
+        return Err("argument attention_id must be an integer".into());
+    }
+    if args.get("note").is_some_and(|value| !value.is_string()) {
+        return Err("argument note must be a string".into());
+    }
+    let action = if !resolve {
+        "list"
+    } else if args.get("dismiss") == Some(&json!(true)) {
+        "dismiss"
+    } else {
+        "resolve"
+    };
+    let mut request = json!({"id":1,"actor":"mcp","op":"attention","action":action});
+    for (key, value) in args {
+        if key != "dismiss" {
+            request[key] = value.clone();
+        }
+    }
+    let mut operator = super::Operator::connect(dir, &request).map_err(|e| e.to_string())?;
+    let response = read_operator(&mut operator)?;
+    if resolve {
+        Ok(json!({"item":response.get("item").ok_or("missing item")?}))
+    } else {
+        Ok(
+            json!({"items":response.get("items").ok_or("missing items")?,"counts":response.get("counts").ok_or("missing counts")?}),
+        )
+    }
+}
+
 fn session_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
     let args = args.as_object().ok_or("arguments must be an object")?;
     let action = name.strip_prefix("session_").ok_or("unknown tool")?;
@@ -391,6 +441,8 @@ fn handle(
                     | "session_send"
                     | "session_answer"
                     | "session_close"
+                    | "attention_list"
+                    | "attention_resolve"
             ) {
                 return Some(error(id, -32602, "Unknown tool"));
             }
@@ -398,7 +450,11 @@ fn handle(
             let args = request["params"].get("arguments").unwrap_or(&empty);
             let session_mutation = matches!(
                 name,
-                "session_open" | "session_send" | "session_answer" | "session_close"
+                "session_open"
+                    | "session_send"
+                    | "session_answer"
+                    | "session_close"
+                    | "attention_resolve"
             );
             let result = if (name == "exec" && !allow_exec)
                 || (name == "fs_write" && !allow_write)
@@ -414,6 +470,8 @@ fn handle(
                         "--allow-sessions"
                     }
                 ))
+            } else if name.starts_with("attention_") {
+                attention_call(dir, name, args)
             } else if name.starts_with("session_") {
                 session_call(dir, name, args)
             } else if name == "exec" || name == "fs_write" {

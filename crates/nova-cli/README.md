@@ -12,6 +12,8 @@ Mutating tools are disabled by default. `nova mcp --allow-exec` enables `exec` (
 
 `session_list` and `session_read` are always available. A Gentle Shell session is an AI coding agent running on a node through gentle-shell-server. Read results include state, seq, records and open questions; pass the returned `seq` as `since_seq` to page, and use `session_answer` for open questions. `nova mcp --allow-sessions` additionally enables audited node actions `session_open` (absolute `cwd`, optional `title` and `prompt`), `session_send`, `session_answer` (exactly one of `confirmed`, `value` or `cancelled`), and `session_close`.
 
+`attention_list` is always available, with optional `all` to include resolved items; it returns items and counts computed from open items. Kinds are `needs_you` (a question or authorization is waiting), `failed`, `finished`, and `notice` (the agent reported something). `--allow-sessions` enables `attention_resolve` (`attention_id`, optional `note` and `dismiss`), audited as `mcp`. Resolving does not answer the session: use `session_answer` or `session_send` first.
+
 To enable these actions for the brain after approval, add `--allow-sessions` to the `nova` server's `args` in the brain's `mcp.json` (for example, `["mcp", "--allow-sessions"]`). Brain setup or configure may overwrite managed configuration, so reapply the option after those commands.
 
 For a remote MCP client, configure an SSH command, for example:

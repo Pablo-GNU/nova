@@ -38,6 +38,12 @@ answer only when the user's intent is clear, and never close a session unless
 asked. If no nova tool can create a project directory, the session starts in the
 user's home dev folder and its agent is asked to create it.
 
+Attention guidance keeps the conversation uninterrupted, allowing only a short final
+pending count when attention is needed. When asked to attend pending items, the brain
+notes the topic, lists items, reads each session in urgency order, obtains the user's
+decision before answering and resolves acknowledged items, then returns to the topic.
+It never answers questions or authorizations on its own and rereads replaced questions.
+
 Brain processes use `<state-dir>/brain/root` as HOME, a minimal PATH, and
 `ENGRAM_STARTUP_POLICY=disabled`; their own Engram MCP server uses
 `<root>/.engram-brain` instead of the user's shared memory service.

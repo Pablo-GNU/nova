@@ -57,7 +57,7 @@ fn stdio_protocol_without_core() {
         json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"nova","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}}})
     );
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 8);
     for (name, required, properties) in [
         ("node_list", vec![], vec!["pending"]),
         ("inventory", vec!["node"], vec!["node", "refresh"]),

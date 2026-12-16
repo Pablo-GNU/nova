@@ -189,6 +189,56 @@ fn session_tools_forward_gate_and_validate() {
 }
 
 #[test]
+fn attention_tools_forward_and_gate() {
+    let payload = json!({"items":[{"id":7}],"counts":{"attention":1}});
+    let (result, request) = run(
+        "attention_list",
+        json!({"all":true}),
+        Some(json!({"id":1,"ok":true,"items":payload["items"],"counts":payload["counts"]})),
+    );
+    assert_eq!(result["structuredContent"], payload);
+    assert_eq!(
+        request.unwrap(),
+        json!({"id":1,"actor":"mcp","op":"attention","action":"list","all":true})
+    );
+    for (args, action, note) in [
+        (
+            json!({"attention_id":7,"note":"done"}),
+            "resolve",
+            Some("done"),
+        ),
+        (json!({"attention_id":7,"dismiss":true}), "dismiss", None),
+    ] {
+        let (result, requests) = mutating(
+            "attention_resolve",
+            args,
+            "--allow-sessions",
+            vec![vec![json!({"id":1,"ok":true,"item":{"id":7}})]],
+        );
+        assert_eq!(result["structuredContent"], json!({"item":{"id":7}}));
+        let mut expected =
+            json!({"id":1,"actor":"mcp","op":"attention","action":action,"attention_id":7});
+        if let Some(note) = note {
+            expected["note"] = json!(note);
+        }
+        assert_eq!(requests, vec![expected]);
+    }
+    let (result, _) = run("attention_resolve", json!({"attention_id":7}), None);
+    assert_eq!(result["isError"], true);
+    assert_eq!(
+        result["content"][0]["text"],
+        "tool attention_resolve is disabled; start nova mcp with --allow-sessions"
+    );
+    let (result, _) = run(
+        "attention_list",
+        json!({}),
+        Some(json!({"id":1,"ok":false,"error":{"code":"invalid","message":"bad"}})),
+    );
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["content"][0]["text"], "invalid: bad");
+}
+
+#[test]
 fn session_read_rejects_invalid_max() {
     for max in [0, 501] {
         let (result, request) = run(
@@ -227,7 +277,7 @@ fn session_tools_listing() {
         assert!(out.stderr.is_empty());
         let response: Value = serde_json::from_slice(&out.stdout).unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        for name in ["session_list", "session_read"] {
+        for name in ["session_list", "session_read", "attention_list"] {
             assert!(tools.iter().any(|t| t["name"] == name));
         }
         for name in [
@@ -235,6 +285,7 @@ fn session_tools_listing() {
             "session_send",
             "session_answer",
             "session_close",
+            "attention_resolve",
         ] {
             assert_eq!(tools.iter().any(|t| t["name"] == name), enabled);
         }
