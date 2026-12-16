@@ -18,3 +18,5 @@ textarea,input{user-select:text;-webkit-user-select:text;cursor:text!important}
 .fingerprint::-webkit-scrollbar{width:8px}.fingerprint::-webkit-scrollbar-track{background:var(--ink)}.fingerprint::-webkit-scrollbar-thumb{background:var(--accent);border:2px solid var(--ink)}
 .fingerprint span{display:block}.pixel-label{display:inline-block;vertical-align:middle;max-width:100%;height:1em;fill:currentColor;shape-rendering:crispEdges}
 .led[data-state="connected"]{color:#bcf66a}.led[data-state="connecting"]{color:#ffcf60}.led[data-state="offline"]{color:#ff7f86}
+.frame{--balloon-text-size:15px}
+.history-item span,.old>span,.user-line>span,.nova-line>span,.composer .input{font-size:var(--balloon-text-size)}

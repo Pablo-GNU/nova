@@ -26,6 +26,10 @@ function prepareLines(frame){const history=frame.querySelector('.history-scroll'
 function draw(frame){prepareLines(frame);const stage=frame.querySelector('.stage'),frameRect=stage.getBoundingClientRect(),originX=frameRect.left+stage.clientLeft,originY=frameRect.top+stage.clientTop,image=frame.querySelector('.art').getBoundingClientRect(),gentle=frame.classList.contains('gentle');const sprite={x:image.left-originX,y:image.top-originY,width:image.width,height:image.height},face=faceBox(sprite,gentle),sideFits=stage.clientWidth-(face.x+face.width)-14>=178,point=gentle&&sideFits?gentlemanSidePoint(sprite):mouthPoint(sprite,gentle);frame._faceRect={left:originX+face.x,right:originX+face.x+face.width,top:originY+face.y,bottom:originY+face.y+face.height};const nova=stage.querySelector('.nova-line');if(nova)nova.style.maxHeight=Math.max(80,Math.min(stage.clientHeight*.65,gentle&&!sideFits?face.y-30:stage.clientHeight*.65))+'px';const elements=[...frame.querySelectorAll('[data-tail]')].sort((a,b)=>Number(b.classList.contains('composer'))-Number(a.classList.contains('composer')));elements.forEach(el=>{if(el.closest('.history-scroll')){const r=el.getBoundingClientRect();el.querySelector('path').setAttribute('d',balloonPath(r.width,r.height,'none',{x:0,y:0}));return}let b=el.getBoundingClientRect(),box={x:b.left-originX,y:b.top-originY,width:b.width,height:b.height},type=el.dataset.tail,placed=box;if(type==='nova'){placed=placeNova(box,face,point,stage.clientWidth,stage.clientHeight,gentle&&!sideFits);frame.dataset.novaPlacement=placed.mode;type=placed.mode==='above'?'nova-above':'nova'}else if(el.classList.contains('composer')){if(!separated(box,face)){const y=face.y+face.height+FACE_MARGIN;placed=y+box.height<=stage.clientHeight-4?{...box,y}:avoidFace(box,face,stage.clientWidth,'balloon')}}else placed=avoidFace(box,face,frame.clientWidth,'balloon');if(!el.classList.contains('composer')){const cr=frame.querySelector('.composer').getBoundingClientRect(),obstacle={left:cr.left-originX-12,right:cr.right-originX+12,top:cr.top-originY-12,bottom:cr.bottom-originY+32},candidate={left:placed.x,right:placed.x+placed.width,top:placed.y,bottom:placed.y+placed.height};if(boxesOverlap(candidate,obstacle))placed={...placed,y:Math.max(8,obstacle.top-placed.height)}}if(placed.x!==box.x||placed.y!==box.y||placed.width!==box.width){el.style.left=placed.x+'px';el.style.top=placed.y+'px';el.style.right='auto';el.style.bottom='auto';el.style.width=placed.width+'px';b=el.getBoundingClientRect();box={x:b.left-originX,y:b.top-originY,width:b.width,height:b.height}}const target=point;const tip={x:target.x-box.x,y:target.y-box.y};el.querySelector('path').setAttribute('d',balloonPath(box.width,box.height,type,tip));if(el.dataset.tail==='nova'){const overlay=frame.querySelector('.gentle-tail');if(overlay){const show=gentle&&type==='nova-above';overlay.hidden=!show;if(gentle){const t=tailGeometry(box.width,box.height,type,tip);frame._eyeTriangle={a:{x:box.x+t.x1,y:box.y+t.y1},b:{x:box.x+tip.x,y:box.y+tip.y},c:{x:box.x+t.x2,y:box.y+t.y2},sprite};if(show)overlay.querySelector('path').setAttribute('d',`M ${box.x+t.x1} ${box.y+t.y1} L ${box.x+tip.x} ${box.y+tip.y} L ${box.x+t.x2} ${box.y+t.y2} Z`)}}}});resizeHistory(frame)}
 
 let frame, history, stage, current, character, observer, generation = 0;
+let following = true, currentStreaming = false;
+function shouldFollow(scrollTop, scrollHeight, clientHeight, userScrolledUp) {
+  return !userScrolledUp || scrollHeight - clientHeight - scrollTop <= 4;
+}
 function requireFrame() {
   if (!frame) throw new Error('Comic.init(rootEl) must be called first');
 }
@@ -54,6 +58,13 @@ function init(rootEl) {
     throw new Error('Comic frame is incomplete');
   }
   current.remove();
+  following = true;
+  currentStreaming = false;
+  current.querySelector(':scope > span').addEventListener('scroll', event => {
+    if (!currentStreaming) return;
+    const span = event.currentTarget;
+    following = shouldFollow(span.scrollTop, span.scrollHeight, span.clientHeight, true);
+  });
   history.addEventListener('scroll', () => resizeHistory(frame));
   history.addEventListener('wheel', event => {
     if (event.ctrlKey) return;
@@ -68,7 +79,13 @@ function init(rootEl) {
   });
   observer = new ResizeObserver(() => relayout());
   observer.observe(frame);
-  frame.querySelector('.composer .input').addEventListener('input', relayout);
+  frame.querySelector('.composer .input').addEventListener('input', event => {
+    const input = event.currentTarget;
+    relayout();
+    if (input.selectionStart === input.value.length && input.selectionEnd === input.value.length) {
+      input.scrollTop = input.scrollHeight;
+    }
+  });
   if (document.fonts) document.fonts.ready.then(() => {
     relayout();
     history.scrollTop = history.scrollHeight;
@@ -101,6 +118,10 @@ function setCurrent({text = '', streaming = false, ping = false, options = []}) 
   requireFrame();
   if (!current.isConnected) stage.append(current);
   const span = current.querySelector(':scope > span');
+  if (streaming && !currentStreaming) following = true;
+  const scrollToBottom = following && (streaming || currentStreaming);
+  const previousScrollTop = span.scrollTop;
+  currentStreaming = Boolean(streaming);
   span.textContent = text;
   current.classList.toggle('streaming', Boolean(streaming));
   let sticker = current.querySelector('.burst');
@@ -132,9 +153,13 @@ function setCurrent({text = '', streaming = false, ping = false, options = []}) 
     current.append(choices);
   }
   relayout();
+  if (scrollToBottom) span.scrollTop = span.scrollHeight;
+  else span.scrollTop = previousScrollTop;
 }
 function clearCurrent() {
   requireFrame();
+  following = true;
+  currentStreaming = false;
   current.remove();
   const overlay = frame.querySelector('.gentle-tail');
   if (overlay) overlay.hidden = true;
@@ -172,6 +197,6 @@ function measure() {
     'halfLine', 'doubleScrollbars', 'deadScrollbars', 'currentLines'];
   return Object.fromEntries(keys.map(key => [key, Number(frame.dataset[key] || 0)]));
 }
-window.Comic = {init, addHistory, setCurrent, clearCurrent, setState, setTheme, relayout, measure};
+window.Comic = {init, addHistory, setCurrent, clearCurrent, setState, setTheme, relayout, measure, shouldFollow};
 
 })();
