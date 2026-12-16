@@ -73,8 +73,9 @@ They retain heartbeats and can list, resolve, or dismiss attention items; reques
 independently and replies reference the request envelope. Text input streams tool and text
 deltas followed by a final answer or service error. The link rejects oversized text with a
 correlated `error: invalid` before dispatch. Attention updates and brain asks are audited as
-`control:<id>`. Other control operations currently return `unsupported`; sessions, request
-limits, and attention push are deferred to later T4 steps.
+`control:<id>`. Controls can list, open, send, read, answer, and close sessions on nodes.
+Each connection permits four concurrent requests; additional requests receive `busy`.
+Attention push is deferred to a later T4 step.
 
 ## Operator socket
 

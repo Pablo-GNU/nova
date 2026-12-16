@@ -921,6 +921,7 @@ async fn control_connection(
         tick
     });
     let mut requests = JoinSet::new();
+    let slots = Arc::new(tokio::sync::Semaphore::new(4));
     let reason = loop {
         tokio::select! {
             _ = shutdown.changed() => break "shutdown",
@@ -936,18 +937,25 @@ async fn control_connection(
             },
             event = session.next() => match event {
                 Ok(Event::Message(envelope)) if !matches!(envelope.message, Message::Heartbeat(_)) => {
+                    let Ok(permit) = slots.clone().try_acquire_owned() else {
+                        let request_id = envelope.id;
+                        let error = Envelope::new(format!("busy-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Busy, message: "too many in-flight requests".into(), r#ref: Some(request_id) }));
+                        if sender.send(error).await.is_err() { break "disconnected"; }
+                        continue;
+                    };
                     let shared = shared.clone();
                     let sender = sender.clone();
                     let id = id.clone();
                     let client = brain.1.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| brain.0.borrow().clone());
                     requests.spawn(async move {
+                        let _permit = permit;
                         if let Message::ControlTextInput(input) = &envelope.message {
                             if authorize(&id, envelope.message.type_name()) {
                                 control_chat(&shared, &id, &envelope.id, input, client, &sender).await;
                                 return;
                             }
                         }
-                        let reply = control_request(&shared, &id, envelope);
+                        let reply = control_request(&shared, &id, envelope).await;
                         let _ = sender.send(reply).await;
                     });
                 },
@@ -1062,53 +1070,97 @@ async fn control_chat(
     let _ = sender.send(reply).await;
 }
 
-fn control_request(shared: &Shared, id: &str, request: Envelope) -> Envelope {
-    use crate::services::{attention, Actor, ServiceError};
+async fn control_request(shared: &Shared, id: &str, request: Envelope) -> Envelope {
+    use crate::services::{attention, sessions, Actor, ServiceError};
     use nova_proto::{ErrorCode, ErrorPayload, SessionCloseResult};
     let request_id = request.id;
     let kind = request.message.type_name();
-    let result: Result<Message, ServiceError> = if !authorize(id, kind) {
-        Err(ServiceError {
-            code: "unsupported".into(),
-            message: "unsupported control operation".into(),
-        })
-    } else {
-        match request.message {
-            Message::ControlAttentionList(list) => {
-                attention::list(shared, list.all.unwrap_or(false)).and_then(|value| {
-                    serde_json::from_value(value)
-                        .map(Message::ControlAttentionListResult)
-                        .map_err(|error| ServiceError {
+    let result: Result<Message, ServiceError> =
+        if !authorize(id, kind) {
+            Err(ServiceError {
+                code: "unsupported".into(),
+                message: "unsupported control operation".into(),
+            })
+        } else {
+            let session = match &request.message {
+                Message::ControlSessionList(v) => {
+                    Some((v.node.clone(), "list", serde_json::json!({})))
+                }
+                Message::ControlSessionOpen(v) => {
+                    Some((v.node.clone(), "open", serde_json::json!(v.request)))
+                }
+                Message::ControlSessionSend(v) => {
+                    Some((v.node.clone(), "send", serde_json::json!(v.request)))
+                }
+                Message::ControlSessionRead(v) => {
+                    Some((v.node.clone(), "read", serde_json::json!(v.request)))
+                }
+                Message::ControlSessionAnswer(v) => {
+                    Some((v.node.clone(), "answer", serde_json::json!(v.request)))
+                }
+                Message::ControlSessionClose(v) => {
+                    Some((v.node.clone(), "close", serde_json::json!(v.request)))
+                }
+                _ => None,
+            };
+            if let Some((node, action, args)) = session {
+                sessions::request(shared, &Actor::Control(id.into()), &node, action, &args)
+                    .await
+                    .and_then(|value| {
+                        let result =
+                            match action {
+                                "list" => serde_json::from_value(value)
+                                    .map(Message::ControlSessionListResult),
+                                "open" => serde_json::from_value(value)
+                                    .map(Message::ControlSessionOpenResult),
+                                "send" => serde_json::from_value(value)
+                                    .map(Message::ControlSessionSendResult),
+                                "read" => serde_json::from_value(value)
+                                    .map(Message::ControlSessionReadResult),
+                                "answer" => serde_json::from_value(value)
+                                    .map(Message::ControlSessionAnswerResult),
+                                "close" => serde_json::from_value(value)
+                                    .map(Message::ControlSessionCloseResult),
+                                _ => unreachable!(),
+                            };
+                        result.map_err(|error| ServiceError {
                             code: "internal".into(),
                             message: error.to_string(),
                         })
-                })
+                    })
+            } else {
+                match request.message {
+                    Message::ControlAttentionList(list) => {
+                        attention::list(shared, list.all.unwrap_or(false)).and_then(|value| {
+                            serde_json::from_value(value)
+                                .map(Message::ControlAttentionListResult)
+                                .map_err(|error| ServiceError {
+                                    code: "internal".into(),
+                                    message: error.to_string(),
+                                })
+                        })
+                    }
+                    Message::ControlAttentionResolve(resolve) => {
+                        let actor = Actor::Control(id.into());
+                        let result = if resolve.dismiss.unwrap_or(false) {
+                            attention::dismiss(shared, &actor, resolve.attention_id)
+                        } else {
+                            attention::resolve(shared, &actor, resolve.attention_id, resolve.note)
+                        };
+                        result.map(|()| {
+                            Message::ControlAttentionResolveResult(SessionCloseResult { ok: true })
+                        })
+                    }
+                    _ => Err(ServiceError {
+                        code: "unsupported".into(),
+                        message: "unsupported control operation".into(),
+                    }),
+                }
             }
-            Message::ControlAttentionResolve(resolve) => {
-                let actor = Actor::Control(id.into());
-                let result = if resolve.dismiss.unwrap_or(false) {
-                    attention::dismiss(shared, &actor, resolve.attention_id)
-                } else {
-                    attention::resolve(shared, &actor, resolve.attention_id, resolve.note)
-                };
-                result.map(|()| {
-                    Message::ControlAttentionResolveResult(SessionCloseResult { ok: true })
-                })
-            }
-            _ => Err(ServiceError {
-                code: "unsupported".into(),
-                message: "unsupported control operation".into(),
-            }),
-        }
-    };
-    let message = result.unwrap_or_else(|error| {
-        let code = match error.code.as_str() {
-            "not_found" => ErrorCode::NotFound,
-            "invalid" => ErrorCode::Invalid,
-            "unauthorized" => ErrorCode::Unauthorized,
-            "unsupported" => ErrorCode::Unsupported,
-            _ => ErrorCode::Internal,
         };
+    let message = result.unwrap_or_else(|error| {
+        let code = serde_json::from_value(serde_json::Value::String(error.code))
+            .unwrap_or(ErrorCode::Internal);
         Message::Error(ErrorPayload {
             code,
             message: error.message,

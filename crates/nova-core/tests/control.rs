@@ -205,8 +205,9 @@ async fn control_resolve_audits_actor() {
                 "text",
                 "control",
                 None,
-                Message::ControlSessionList(nova_proto::ControlSessionList {
-                    node: "node".into(),
+                Message::Unknown(nova_proto::UnknownMessage {
+                    type_name: "control.foo".into(),
+                    payload: serde_json::json!({}),
                 }),
             ))
             .await
@@ -310,6 +311,268 @@ async fn chat_fixture() -> (
     };
     let (client, _) = dial.connect(&hello, Some(1)).await.unwrap();
     (tmp, store, server, client)
+}
+
+async fn session_fixture() -> (
+    tempfile::TempDir,
+    Store,
+    serve::ServeHandle,
+    nova_link::Session,
+    nova_link::Session,
+) {
+    let (tmp, store, server, control) = chat_fixture().await;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let ca = Ca::load(&tmp.path().join("state/ca")).unwrap();
+    let key = PkiKey::generate().unwrap();
+    let cert = ca
+        .issue_client(&key.csr_der().unwrap(), "node", nova_pki::Role::Node, now)
+        .unwrap();
+    store
+        .insert_node(&Node {
+            id: "node".into(),
+            display_name: "node".into(),
+            parent_id: None,
+            os: "linux".into(),
+            user: "u".into(),
+            host: "h".into(),
+            fingerprint: key.spki_fingerprint(),
+            role: Role::Node,
+            status: NodeStatus::Offline,
+            bound_at: now,
+            last_seen: None,
+            client_version: None,
+            inventory_json: None,
+        })
+        .unwrap();
+    store
+        .insert_certificate(&Certificate {
+            serial: cert.serial.clone(),
+            node_id: "node".into(),
+            role: Role::Node,
+            fingerprint: key.spki_fingerprint(),
+            bundle_sent_at: Some(now),
+            not_before: cert.not_before,
+            not_after: cert.not_after,
+            revoked_at: None,
+            revoke_reason: None,
+        })
+        .unwrap();
+    let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+    let dial = Dialer::new(
+        server.local_addr.to_string(),
+        "127.0.0.1",
+        Arc::new(tls),
+        nova_link::Config::new("node"),
+    );
+    let hello = Hello {
+        node_id: "node".into(),
+        client_version: "1".into(),
+        protocol_version: 1,
+        os: "linux".into(),
+        child_nodes: vec![],
+        protocol_minor: nova_proto::PROTOCOL_MINOR,
+        app: None,
+        capabilities: None,
+    };
+    let (node, _) = dial.connect(&hello, Some(1)).await.unwrap();
+    while store.get_node("node").unwrap().status != NodeStatus::Online {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    (tmp, store, server, control, node)
+}
+
+#[tokio::test]
+async fn control_sessions_success_and_unknown_node() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, mut control, mut node) = session_fixture().await;
+        control
+            .send(&Envelope::new(
+                "session-list",
+                "control",
+                None,
+                Message::ControlSessionList(nova_proto::ControlSessionList {
+                    node: "node".into(),
+                }),
+            ))
+            .await
+            .unwrap();
+        let Event::Message(request) = node.next().await.unwrap() else {
+            panic!("expected node request")
+        };
+        assert!(matches!(request.message, Message::SessionList(_)));
+        node.send(&Envelope::new(
+            "node-reply",
+            "node",
+            Some(request.id),
+            Message::SessionListResult(nova_proto::SessionListResult {
+                sessions: vec![nova_proto::SessionInfo {
+                    id: "s".into(),
+                    title: "title".into(),
+                    cwd: "/tmp".into(),
+                    state: "idle".into(),
+                    since: serde_json::json!(42),
+                }],
+            }),
+        ))
+        .await
+        .unwrap();
+        let Event::Message(reply) = control.next().await.unwrap() else {
+            panic!("expected session reply")
+        };
+        assert_eq!(reply.r#ref.as_deref(), Some("session-list"));
+        let Message::ControlSessionListResult(result) = reply.message else {
+            panic!("expected session list")
+        };
+        assert_eq!(result.sessions.len(), 1);
+        assert_eq!(result.sessions[0].id, "s");
+        assert!(store
+            .list_audit()
+            .unwrap()
+            .iter()
+            .any(|e| e.actor == "control:control"
+                && e.action == "task.dispatched"
+                && e.outcome == "ok"
+                && e.target_node.as_deref() == Some("node")));
+        control
+            .send(&Envelope::new(
+                "missing",
+                "control",
+                None,
+                Message::ControlSessionList(nova_proto::ControlSessionList {
+                    node: "missing".into(),
+                }),
+            ))
+            .await
+            .unwrap();
+        let Event::Message(reply) = control.next().await.unwrap() else {
+            panic!("expected error")
+        };
+        assert_eq!(reply.r#ref.as_deref(), Some("missing"));
+        let Message::Error(error) = reply.message else {
+            panic!("expected error")
+        };
+        assert_eq!(error.code, nova_proto::ErrorCode::NotFound);
+        assert_eq!(error.message, "node not found: missing");
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn control_limits_inflight_requests_and_releases_slots() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, _store, server, mut control, mut node) = session_fixture().await;
+        for i in 0..5 {
+            control
+                .send(&Envelope::new(
+                    format!("slow-{i}"),
+                    "control",
+                    None,
+                    Message::ControlSessionList(nova_proto::ControlSessionList {
+                        node: "node".into(),
+                    }),
+                ))
+                .await
+                .unwrap();
+        }
+        let mut requests = Vec::new();
+        for _ in 0..4 {
+            let Event::Message(request) = node.next().await.unwrap() else {
+                panic!("expected request")
+            };
+            assert!(matches!(request.message, Message::SessionList(_)));
+            requests.push(request.id);
+        }
+        let Event::Message(busy) = tokio::time::timeout(Duration::from_secs(2), control.next())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected busy")
+        };
+        assert_eq!(busy.r#ref.as_deref(), Some("slow-4"));
+        assert!(matches!(
+            busy.message,
+            Message::Error(nova_proto::ErrorPayload {
+                code: nova_proto::ErrorCode::Busy,
+                ..
+            })
+        ));
+        for id in requests {
+            node.send(&Envelope::new(
+                format!("reply-{id}"),
+                "node",
+                Some(id),
+                Message::SessionListResult(nova_proto::SessionListResult { sessions: vec![] }),
+            ))
+            .await
+            .unwrap();
+        }
+        let mut refs = std::collections::HashSet::new();
+        for _ in 0..4 {
+            let Event::Message(reply) = control.next().await.unwrap() else {
+                panic!("expected result")
+            };
+            assert!(matches!(
+                reply.message,
+                Message::ControlSessionListResult(_)
+            ));
+            refs.insert(reply.r#ref.unwrap());
+        }
+        assert_eq!(refs.len(), 4);
+        control
+            .send(&Envelope::new(
+                "after",
+                "control",
+                None,
+                Message::ControlAttentionList(ControlAttentionList { all: None }),
+            ))
+            .await
+            .unwrap();
+        let Event::Message(reply) = control.next().await.unwrap() else {
+            panic!("expected result")
+        };
+        assert_eq!(reply.r#ref.as_deref(), Some("after"));
+        assert!(matches!(
+            reply.message,
+            Message::ControlAttentionListResult(_)
+        ));
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn control_session_action_roundtrips() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, _store, server, mut control, mut node) = session_fixture().await;
+        let cases = [
+            ("open", serde_json::json!({"node":"node","cwd":"/tmp","title":"title","prompt":"hello"}), serde_json::json!({"cwd":"/tmp","title":"title","prompt":"hello"}), serde_json::json!({"session":"s"})),
+            ("send", serde_json::json!({"node":"node","session":"s","message":"hello"}), serde_json::json!({"session":"s","message":"hello"}), serde_json::json!({"accepted":true})),
+            ("read", serde_json::json!({"node":"node","session":"s","since_seq":1,"max":5}), serde_json::json!({"session":"s","since_seq":1,"max":5}), serde_json::json!({"state":"idle","seq":2,"records":[],"questions":[]})),
+            ("answer", serde_json::json!({"node":"node","session":"s","question":"q","confirmed":true}), serde_json::json!({"session":"s","question":"q","confirmed":true}), serde_json::json!({"ok":true})),
+            ("close", serde_json::json!({"node":"node","session":"s"}), serde_json::json!({"session":"s"}), serde_json::json!({"ok":true})),
+        ];
+        for (action, input, expected, output) in cases {
+            let control_request = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":action,"node":"control","type":format!("control.session.{action}"),"ref":null,"payload":input}).to_string()).unwrap();
+            control.send(&control_request).await.unwrap();
+            let Event::Message(request) = node.next().await.unwrap() else { panic!("expected node request") };
+            assert_eq!(request.message.type_name(), format!("session.{action}"));
+            assert_eq!(serde_json::to_value(&request.message).unwrap()["payload"], expected);
+            let result = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"result","node":"node","type":format!("session.{action}.result"),"ref":request.id,"payload":output}).to_string()).unwrap();
+            node.send(&result).await.unwrap();
+            let Event::Message(reply) = control.next().await.unwrap() else { panic!("expected control result") };
+            assert_eq!(reply.r#ref.as_deref(), Some(action));
+            assert_eq!(reply.message.type_name(), format!("control.session.{action}.result"));
+            assert_eq!(serde_json::to_value(&reply.message).unwrap()["payload"], output);
+        }
+        server.shutdown().await;
+    }).await.unwrap();
 }
 
 #[tokio::test]
