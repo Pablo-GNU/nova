@@ -13,6 +13,7 @@ pub enum TranscriptLine {
 pub struct TranscriptMessage {
     pub chat_id: String,
     pub role: &'static str,
+    pub origin: &'static str,
     pub text: String,
     pub lines: Vec<TranscriptLine>,
 }
@@ -30,17 +31,37 @@ impl Transcript {
             self.messages.push(TranscriptMessage {
                 chat_id: id.into(),
                 role,
+                origin: "reply",
                 text: text.into(),
                 lines: Vec::new(),
             });
         }
     }
+    pub fn apply_push(&mut self, id: &str, event: &ChatEvent) {
+        if !self
+            .messages
+            .iter()
+            .any(|m| m.chat_id == id && m.origin == "push")
+        {
+            self.messages.push(TranscriptMessage {
+                chat_id: id.into(),
+                role: "assistant",
+                origin: "push",
+                text: String::new(),
+                lines: Vec::new(),
+            });
+        }
+        self.apply_origin(id, "push", event);
+    }
     pub fn apply(&mut self, id: &str, event: &ChatEvent) {
+        self.apply_origin(id, "reply", event);
+    }
+    fn apply_origin(&mut self, id: &str, origin: &str, event: &ChatEvent) {
         let Some(message) = self
             .messages
             .iter_mut()
             .rev()
-            .find(|m| m.chat_id == id && m.role == "assistant")
+            .find(|m| m.chat_id == id && m.role == "assistant" && m.origin == origin)
         else {
             return;
         };
@@ -241,6 +262,28 @@ pub fn parse_session_answer(choice: &str, value: Option<String>) -> Result<Answe
         "value" => value.map(Answer::Value).ok_or("Falta la respuesta"),
         _ => Err("Respuesta desconocida"),
     }
+}
+
+pub fn notification_body(text: &str) -> String {
+    text.split_whitespace()
+        .flat_map(|part| {
+            part.chars()
+                .filter(|c| !c.is_control())
+                .chain(std::iter::once(' '))
+        })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(140)
+        .collect()
+}
+
+pub fn should_send(now: u64, last_sent: Option<u64>, active: bool) -> bool {
+    !active
+        || last_sent.is_none_or(|last| {
+            now.checked_sub(last)
+                .is_some_and(|elapsed| elapsed >= 20_000)
+        })
 }
 
 pub fn validate_chat(text: &str) -> Result<(), &'static str> {
