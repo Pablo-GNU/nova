@@ -54,7 +54,7 @@ pub(crate) fn update(
         .map_err(Into::into)
 }
 
-#[allow(dead_code)] // Public service entry point for the forthcoming control transport.
+#[cfg_attr(not(test), allow(dead_code))] // T4 control transport will call this entry point.
 pub fn resolve(
     shared: &Shared,
     actor: &Actor,
@@ -64,7 +64,7 @@ pub fn resolve(
     update(shared, actor, attention_id, "resolved", note.as_deref()).map(|_| ())
 }
 
-#[allow(dead_code)] // Public service entry point for the forthcoming control transport.
+#[cfg_attr(not(test), allow(dead_code))] // T4 control transport will call this entry point.
 pub fn dismiss(shared: &Shared, actor: &Actor, attention_id: i64) -> Result<(), ServiceError> {
     update(shared, actor, attention_id, "dismissed", None).map(|_| ())
 }

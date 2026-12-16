@@ -1,0 +1,245 @@
+use super::{Actor, ServiceError};
+use crate::{
+    daemon::serve::{dispatch, fail_queued_request, now, Shared},
+    runtime::{Dispatch, DispatchRequest},
+    storage,
+};
+use nova_proto::{
+    Envelope, Message, SessionAnswer, SessionClose, SessionList, SessionOpen, SessionRead,
+    SessionSend,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+fn error(code: &str, message: impl Into<String>) -> ServiceError {
+    ServiceError {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+fn proto_error(code: nova_proto::ErrorCode, message: String) -> ServiceError {
+    error(
+        serde_json::to_value(code)
+            .expect("serialize error code")
+            .as_str()
+            .expect("error code string"),
+        message,
+    )
+}
+
+pub async fn request(
+    shared: &Shared,
+    actor: &Actor,
+    node: &str,
+    action: &str,
+    args: &Value,
+) -> Result<Value, ServiceError> {
+    if node.is_empty() {
+        return Err(error("invalid", "missing node"));
+    }
+    let message = match action {
+        "list" => Ok(Message::SessionList(SessionList {})),
+        "open" => serde_json::from_value::<SessionOpen>(args.clone()).map(Message::SessionOpen),
+        "send" => serde_json::from_value::<SessionSend>(args.clone()).map(Message::SessionSend),
+        "read" => serde_json::from_value::<SessionRead>(args.clone()).map(Message::SessionRead),
+        "answer" => {
+            serde_json::from_value::<SessionAnswer>(args.clone()).map(Message::SessionAnswer)
+        }
+        "close" => serde_json::from_value::<SessionClose>(args.clone()).map(Message::SessionClose),
+        _ => return Err(error("invalid", "invalid session action")),
+    }
+    .map_err(|e| error("invalid", e.to_string()))?;
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).map_err(|_| error("internal", "task id generation failed"))?;
+    let task_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let kind = message.type_name().to_owned();
+    let envelope = Envelope::new(task_id.clone(), node.to_owned(), None, message);
+    let dispatched = dispatch(
+        shared,
+        DispatchRequest {
+            task_id: task_id.clone(),
+            node_id: node.into(),
+            kind,
+            request_json: serde_json::to_string(&envelope).expect("serialize envelope"),
+            queue_ttl_secs: None,
+        },
+        envelope,
+        &actor.as_audit(),
+    )
+    .await;
+    let result = match dispatched {
+        Err(e) => Err(error("internal", e.to_string())),
+        Ok(result) => match result.outcome {
+            Dispatch::Rejected { code, message } => Err(proto_error(code, message)),
+            _ => {
+                let mut subscriber = result.subscriber;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+                loop {
+                    let received = if let Some(rx) = &mut subscriber {
+                        tokio::time::timeout_at(deadline, rx.recv()).await
+                    } else {
+                        Ok(None)
+                    };
+                    match received {
+                        Err(_) => {
+                            if let Ok(mut guard) = shared.lock() {
+                                if let Ok(task) = guard.0.get_task(&task_id) {
+                                    if task.state == storage::TaskState::Running {
+                                        let _ =
+                                            fail_queued_request(&guard.0, &task, "session timeout");
+                                        guard.2.remove(&task_id);
+                                    }
+                                }
+                            }
+                            break Err(error("timeout", "session request timed out"));
+                        }
+                        Ok(None) => {
+                            break Err(error("internal", "subscriber closed without result"))
+                        }
+                        Ok(Some(envelope)) => {
+                            let payload = match envelope.message {
+                                Message::SessionListResult(v) if action == "list" => {
+                                    serde_json::json!(v)
+                                }
+                                Message::SessionOpenResult(v) if action == "open" => {
+                                    serde_json::json!(v)
+                                }
+                                Message::SessionSendResult(v) if action == "send" => {
+                                    serde_json::json!(v)
+                                }
+                                Message::SessionReadResult(v) if action == "read" => {
+                                    serde_json::json!(v)
+                                }
+                                Message::SessionAnswerResult(v) if action == "answer" => {
+                                    serde_json::json!(v)
+                                }
+                                Message::SessionCloseResult(v) if action == "close" => {
+                                    serde_json::json!(v)
+                                }
+                                Message::Error(e) => break Err(proto_error(e.code, e.message)),
+                                _ => continue,
+                            };
+                            break Ok(payload);
+                        }
+                    }
+                }
+            }
+        },
+    };
+    if matches!(action, "open" | "send" | "answer" | "close") {
+        let mut params =
+            serde_json::json!({"node":node,"session":args.get("session"),"action":action});
+        for field in ["cwd", "title", "prompt", "message", "question", "value"] {
+            if let Some(text) = args[field].as_str() {
+                let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+                params[field] =
+                    serde_json::json!({"sha256":&digest[..16],"chars":text.chars().count()});
+            }
+        }
+        let audit = storage::NewAuditEntry {
+            ts: now(),
+            actor: actor.as_audit(),
+            action: format!("session.{action}"),
+            target_node: Some(node.into()),
+            params_json: params.to_string(),
+            outcome: if result.is_ok() { "ok" } else { "error" }.into(),
+        };
+        shared
+            .lock()
+            .map_err(|e| error("internal", e.to_string()))?
+            .0
+            .append_audit(&audit)
+            .map_err(|e| error("internal", e.to_string()))?;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    fn shared() -> Shared {
+        Arc::new(Mutex::new((
+            storage::Store::open_in_memory().unwrap(),
+            HashMap::new(),
+            HashMap::new(),
+            HashSet::new(),
+            Duration::from_secs(1),
+            HashMap::new(),
+            Duration::from_secs(1),
+        )))
+    }
+
+    #[tokio::test]
+    async fn unknown_node_matches_operator_error() {
+        let shared = shared();
+        let err = request(
+            &shared,
+            &Actor::Operator,
+            "missing",
+            "list",
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "not_found");
+        assert_eq!(err.message, "node not found: missing");
+        assert!(shared.lock().unwrap().0.list_audit().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_through_fake_node() {
+        use crate::daemon::serve::SessionEntry;
+        let shared = shared();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        let (child_online, _child_rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut guard = shared.lock().unwrap();
+            guard
+                .0
+                .insert_node(&storage::Node {
+                    id: "node".into(),
+                    display_name: "node".into(),
+                    parent_id: None,
+                    os: "linux".into(),
+                    user: "u".into(),
+                    host: "h".into(),
+                    fingerprint: "fingerprint".into(),
+                    role: storage::Role::Node,
+                    status: storage::NodeStatus::Online,
+                    bound_at: 0,
+                    last_seen: None,
+                    client_version: None,
+                    inventory_json: None,
+                })
+                .unwrap();
+            guard.1.insert(
+                "node".into(),
+                SessionEntry {
+                    sender,
+                    replaced: Arc::new(tokio::sync::Notify::new()),
+                    revoked: Arc::new(tokio::sync::Notify::new()),
+                    announced: HashSet::new(),
+                    child_online,
+                },
+            );
+        }
+        let args = serde_json::json!({});
+        let service = request(&shared, &Actor::Operator, "node", "list", &args);
+        let fake = async {
+            let envelope = receiver.recv().await.unwrap();
+            assert!(matches!(envelope.message, Message::SessionList(_)));
+            let response = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"reply","node":"node","type":"session.list.result","ref":envelope.id,"payload":{"sessions":[]}}).to_string()).unwrap();
+            let tx = shared.lock().unwrap().2.get(&envelope.id).unwrap().clone();
+            tx.send(response).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(service, fake);
+        assert_eq!(result.unwrap(), serde_json::json!({"sessions":[]}));
+    }
+}

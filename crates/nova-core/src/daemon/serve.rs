@@ -84,7 +84,7 @@ impl ServeHandle {
         let _ = self.task.await;
     }
 }
-pub(super) async fn dispatch(
+pub(crate) async fn dispatch(
     shared: &Shared,
     request: DispatchRequest,
     envelope: Envelope,
@@ -484,11 +484,11 @@ fn next_accept_delay(delay: Duration, success: bool) -> Duration {
 }
 
 pub(crate) struct SessionEntry {
-    pub(super) sender: mpsc::Sender<Envelope>,
-    pub(super) replaced: Arc<Notify>,
-    pub(super) revoked: Arc<Notify>,
-    pub(super) announced: HashSet<String>,
-    pub(super) child_online: mpsc::UnboundedSender<String>,
+    pub(crate) sender: mpsc::Sender<Envelope>,
+    pub(crate) replaced: Arc<Notify>,
+    pub(crate) revoked: Arc<Notify>,
+    pub(crate) announced: HashSet<String>,
+    pub(crate) child_online: mpsc::UnboundedSender<String>,
 }
 
 type SharedState = (
@@ -900,7 +900,7 @@ fn drain_child(
     }
 }
 
-pub(super) fn fail_queued_request(
+pub(crate) fn fail_queued_request(
     store: &Store,
     task: &storage::Task,
     reason: &str,

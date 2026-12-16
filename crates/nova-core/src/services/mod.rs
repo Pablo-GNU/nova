@@ -1,4 +1,5 @@
 pub mod attention;
+pub mod sessions;
 
 #[derive(Debug)]
 #[allow(dead_code)] // Control is used by the forthcoming control transport.
@@ -41,6 +42,42 @@ impl From<crate::storage::Error> for ServiceError {
 #[cfg(test)]
 mod tests {
     use super::Actor;
+
+    #[tokio::test]
+    async fn session_control_audit_redacts_prompt() {
+        use std::{
+            collections::{HashMap, HashSet},
+            sync::{Arc, Mutex},
+            time::Duration,
+        };
+        let shared = Arc::new(Mutex::new((
+            crate::storage::Store::open_in_memory().unwrap(),
+            HashMap::new(),
+            HashMap::new(),
+            HashSet::new(),
+            Duration::from_secs(1),
+            HashMap::new(),
+            Duration::from_secs(1),
+        )));
+        let result = super::sessions::request(
+            &shared,
+            &Actor::Control("win-desktop-control".into()),
+            "unknown",
+            "open",
+            &serde_json::json!({"cwd":"/tmp","prompt":"private prompt"}),
+        )
+        .await;
+        assert!(result.is_err());
+        let guard = shared.lock().unwrap();
+        let audit = guard.0.list_audit().unwrap();
+        let entry = audit
+            .iter()
+            .find(|entry| entry.action == "session.open")
+            .unwrap();
+        assert_eq!(entry.actor, "control:win-desktop-control");
+        assert!(!format!("{audit:?}").contains("private prompt"));
+        assert!(entry.params_json.contains("sha256"));
+    }
 
     #[test]
     fn actor_audit_names() {
