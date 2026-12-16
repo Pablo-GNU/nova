@@ -7,6 +7,7 @@ pub mod sessions;
 #[derive(Debug)]
 #[allow(dead_code)] // Control is used by the forthcoming control transport.
 pub enum Actor {
+    Core,
     Operator,
     Mcp,
     Control(String),
@@ -22,6 +23,7 @@ impl Actor {
 
     pub fn as_audit(&self) -> String {
         match self {
+            Self::Core => "core".into(),
             Self::Operator => "operator".into(),
             Self::Mcp => "mcp".into(),
             Self::Control(id) => format!("control:{id}"),
@@ -93,6 +95,7 @@ mod tests {
 
     #[test]
     fn actor_audit_names() {
+        assert_eq!(Actor::Core.as_audit(), "core");
         assert_eq!(Actor::Operator.as_audit(), "operator");
         assert_eq!(Actor::Mcp.as_audit(), "mcp");
         assert_eq!(

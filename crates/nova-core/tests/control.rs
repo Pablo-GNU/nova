@@ -1100,6 +1100,96 @@ async fn attention_changes_push_to_online_controls() {
 }
 
 #[tokio::test]
+#[ignore = "T9a3 pending"]
+async fn idle_attention_produces_proactive_stream_and_core_audit() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (_tmp, store, server, mut control, mut node) = session_fixture().await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let fake_task = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        let prompt: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(prompt["message"].as_str().unwrap().contains("question"));
+        for event in [
+            json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}),
+            json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hola"}}),
+            json!({"type":"agent_settled","aborted":false}),
+        ] {
+            w.write_all(format!("{event}\n").as_bytes()).await.unwrap();
+        }
+        let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        w.write_all(
+            format!(
+                "{}\n",
+                json!({"type":"response","id":last["id"],"success":true,"data":{"text":"hola"}})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    });
+    node.send(&Envelope::new(
+        "attention",
+        "node",
+        None,
+        Message::AttentionEvent(nova_proto::AttentionEvent {
+            session: "s".into(),
+            kind: nova_proto::AttentionKind::NeedsYou,
+            title: "question".into(),
+            cwd: "/tmp".into(),
+            since: 42,
+            detail: None,
+            question_id: None,
+        }),
+    ))
+    .await
+    .unwrap();
+    let mut chat_id = None;
+    for kind in [
+        nova_proto::ControlChatPushKind::Delta,
+        nova_proto::ControlChatPushKind::Final,
+    ] {
+        let event = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Event::Message(envelope) = control.next().await.unwrap() {
+                    if matches!(envelope.message, Message::ControlChatPush(_)) {
+                        break envelope;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("proactive chat push");
+        assert!(event.r#ref.is_none());
+        let Message::ControlChatPush(push) = event.message else {
+            unreachable!()
+        };
+        assert_eq!(push.kind, kind);
+        assert_eq!(push.origin, nova_proto::ControlChatOrigin::Nova);
+        assert_eq!(push.text.as_deref(), Some("hola"));
+        if let Some(id) = &chat_id {
+            assert_eq!(id, &push.chat_id);
+        } else {
+            chat_id = Some(push.chat_id);
+        }
+    }
+    fake_task.await.unwrap();
+    assert!(store
+        .list_audit()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.actor == "core"
+            && entry.action == "brain.ask"
+            && entry.outcome == "ok"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn control_chat_streams_and_does_not_block_attention() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
