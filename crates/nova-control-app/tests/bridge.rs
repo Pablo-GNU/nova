@@ -23,6 +23,10 @@ fn status_maps_to_screen() {
 fn settings_default_and_errors() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(
+        settings(dir.path()).unwrap().nodes,
+        ["linux-1", "linux-2", "win-desktop", "win-desktop/wsl"]
+    );
+    assert_eq!(
         settings(dir.path()).unwrap().listen.to_string(),
         "0.0.0.0:7447"
     );
@@ -34,6 +38,12 @@ fn settings_default_and_errors() {
     assert_eq!(
         settings(dir.path()).unwrap().listen.to_string(),
         "127.0.0.1:1234"
+    );
+    std::fs::write(dir.path().join("settings.json"), r#"{"nodes":["custom"]}"#).unwrap();
+    assert_eq!(settings(dir.path()).unwrap().nodes, ["custom"]);
+    assert_eq!(
+        settings(dir.path()).unwrap().listen.to_string(),
+        "0.0.0.0:7447"
     );
     std::fs::write(dir.path().join("settings.json"), "{bad").unwrap();
     assert!(settings(dir.path()).is_err());

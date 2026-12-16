@@ -13,6 +13,7 @@ tauri-build = { version = "2", features = [] }
 nova-control-core = { path = "../../../crates/nova-control-core" }
 nova-control-app = { path = "../../../crates/nova-control-app" }
 serde_json = "1"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["sync", "macros"] }
+futures-util = "0.3"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"

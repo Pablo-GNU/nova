@@ -36,7 +36,16 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             bridge::bridge_snapshot,
             bridge::attention_list,
-            bridge::attention_resolve
+            bridge::attention_resolve,
+            bridge::chat_send,
+            bridge::chat_cancel,
+            bridge::nodes_list,
+            bridge::session_list,
+            bridge::session_read,
+            bridge::session_send,
+            bridge::session_answer,
+            bridge::session_open,
+            bridge::session_close
         ])
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_main(app)
