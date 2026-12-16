@@ -28,9 +28,13 @@ pub async fn serve() -> Result<(), String> {
     )
     .await
     .map_err(|e| e.to_string())?;
+    // The local stdio pipe has no hello acknowledgement or negotiated minor; the
+    // parent filters attention events against its core link's accepted minor.
     #[cfg(unix)]
-    let _attention =
-        crate::run::AbortOnDrop(tokio::spawn(crate::attention::watch(handler.clone())));
+    let _attention = crate::run::AbortOnDrop(tokio::spawn(crate::attention::watch(
+        handler.clone(),
+        std::sync::Arc::new(std::sync::atomic::AtomicU16::new(u16::MAX)),
+    )));
     let mut input = BufReader::new(tokio::io::stdin());
     let mut line = Vec::new();
     let mut oversized = false;

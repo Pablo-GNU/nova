@@ -292,7 +292,7 @@ where
     let (tx, mut rx) = mpsc::channel(outbound_capacity);
     let handler = Arc::new(Handler::new(&credentials.node_id, tx));
     #[cfg(unix)]
-    let _attention = AbortOnDrop(tokio::spawn(crate::attention::watch(handler.clone())));
+    let attention_minor = Arc::new(std::sync::atomic::AtomicU16::new(0));
     let (dispatch_tx, mut dispatch_rx) = mpsc::channel(QUEUE_CAPACITY);
     let dispatcher = handler.clone();
     tokio::spawn(async move {
@@ -301,12 +301,12 @@ where
         }
     });
     let mut permit = None;
-    let mut pending = None;
+    let mut pending: Option<nova_proto::Envelope> = None;
     tokio::pin!(shutdown);
     let mut attempts = 0u32;
     let mut diagnostics = vec![(None, 0u32); dialers.len()];
     loop {
-        let mut session = loop {
+        let (mut session, accepted_minor) = loop {
             let mut connected = None;
             let mut not_enrolled = false;
             for (index, dialer) in dialers.iter().enumerate() {
@@ -315,8 +315,8 @@ where
                     result = dialer.connect(&hello, Some(1)) => result,
                 };
                 match result {
-                    Ok((session, _)) => {
-                        connected = Some(session);
+                    Ok((session, ack)) => {
+                        connected = Some((session, ack.accepted_minor));
                         break;
                     }
                     Err(LinkError::Refused(e)) => {
@@ -355,6 +355,16 @@ where
                 _ = tokio::time::sleep(delay) => {},
             }
         };
+        #[cfg(unix)]
+        attention_minor.store(
+            accepted_minor.min(u16::MAX as u64) as u16,
+            std::sync::atomic::Ordering::Release,
+        );
+        #[cfg(unix)]
+        let _attention = AbortOnDrop(tokio::spawn(crate::attention::watch(
+            handler.clone(),
+            attention_minor.clone(),
+        )));
         let connected_at = tokio::time::Instant::now();
         let inventory = tokio::select! {
             _ = &mut shutdown => return Ok(()),
@@ -384,6 +394,9 @@ where
                 break;
             }
             if let Some(message) = pending.take() {
+                if accepted_minor < 4 && matches!(message.message, Message::AttentionEvent(_)) {
+                    continue;
+                }
                 let result = tokio::select! {
                     _ = &mut shutdown => return Ok(()),
                     result = session.send(&message) => result,
@@ -405,6 +418,7 @@ where
                 },
                 message = rx.recv() => { pending = message; },
                 Some(message) = child_rx.recv() => {
+                    if accepted_minor < 4 && matches!(message.message, Message::AttentionEvent(_)) { continue; }
                     if matches!(message.message, Message::InventoryReport(_))
                         && child.is_some_and(|(_, _, relay)| relay.last_inventory().as_ref() != Some(&message)) {
                         continue;
@@ -440,6 +454,8 @@ where
             }
         }
         online.send_replace(false);
+        #[cfg(unix)]
+        attention_minor.store(0, std::sync::atomic::Ordering::Release);
         if connected_at.elapsed() >= STABLE_SESSION {
             attempts = 0;
         }

@@ -112,12 +112,16 @@ mod unix {
             .subscribe()
     }
 
-    pub(crate) async fn question(session: &str) -> (Option<String>, Option<String>) {
+    pub(crate) fn question(session: &str) -> (Option<String>, Option<String>) {
         let Some(bridge) = BRIDGE.get() else {
             return (None, None);
         };
-        let bridge = bridge.lock().await;
-        let buffers = bridge.buffers.lock().unwrap();
+        let Ok(bridge) = bridge.try_lock() else {
+            return (None, None);
+        };
+        let Ok(buffers) = bridge.buffers.try_lock() else {
+            return (None, None);
+        };
         let Some(buffer) = buffers.get(session).filter(|b| b.attached) else {
             return (None, None);
         };
@@ -503,6 +507,62 @@ mod unix {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[tokio::test(start_paused = true)]
+        async fn busy_bridge_does_not_block_waiting_event() {
+            use tokio::{
+                io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+                net::UnixListener,
+                time::{advance, timeout, Duration},
+            };
+            let guard = BRIDGE
+                .get_or_init(|| AsyncMutex::new(Bridge::default()))
+                .lock()
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("server.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let task = tokio::spawn(crate::attention::watch_socket(
+                Arc::new(crate::Handler::new("node", tx)),
+                Some(path),
+            ));
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            lines.next_line().await.unwrap().unwrap();
+            write
+                .write_all(b"{\"type\":\"hello\",\"version\":1}\n")
+                .await
+                .unwrap();
+            lines.next_line().await.unwrap().unwrap();
+            let list = |state| {
+                format!(
+                    "{}\n",
+                    json!({"type":"sessions","sessions":[{"id":"s","title":"t","cwd":"/tmp","state":state,"since":1}]})
+                )
+            };
+            write.write_all(list("working").as_bytes()).await.unwrap();
+            assert!(
+                matches!(rx.recv().await.unwrap().message, Message::AttentionEvent(e) if e.kind == nova_proto::AttentionKind::Cleared)
+            );
+            write.write_all(list("waiting").as_bytes()).await.unwrap();
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            advance(Duration::from_secs(2)).await;
+            let event = timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("busy bridge blocked attention")
+                .unwrap();
+            let Message::AttentionEvent(event) = event.message else {
+                panic!("expected event")
+            };
+            assert_eq!(event.kind, nova_proto::AttentionKind::NeedsYou);
+            assert_eq!((event.detail, event.question_id), (None, None));
+            task.abort();
+            drop(guard);
+        }
+
         #[tokio::test]
         async fn lag_marks_gap_and_continues() {
             tokio::time::timeout(std::time::Duration::from_secs(20), async {

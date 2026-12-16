@@ -64,12 +64,32 @@ fn baseline_changes(sessions: &[SessionInfo]) -> Vec<AttentionEvent> {
 }
 
 #[cfg(unix)]
-pub(crate) async fn watch(handler: std::sync::Arc<crate::Handler>) {
-    watch_socket(handler, None).await;
+pub(crate) async fn watch(
+    handler: std::sync::Arc<crate::Handler>,
+    minor: std::sync::Arc<std::sync::atomic::AtomicU16>,
+) {
+    watch_socket_inner(handler, None, minor).await;
+}
+
+#[cfg(all(unix, test))]
+pub(crate) async fn watch_socket(
+    handler: std::sync::Arc<crate::Handler>,
+    socket: Option<std::path::PathBuf>,
+) {
+    watch_socket_inner(
+        handler,
+        socket,
+        std::sync::Arc::new(std::sync::atomic::AtomicU16::new(4)),
+    )
+    .await;
 }
 
 #[cfg(unix)]
-async fn watch_socket(handler: std::sync::Arc<crate::Handler>, socket: Option<std::path::PathBuf>) {
+async fn watch_socket_inner(
+    handler: std::sync::Arc<crate::Handler>,
+    socket: Option<std::path::PathBuf>,
+    minor: std::sync::Arc<std::sync::atomic::AtomicU16>,
+) {
     use crate::gss::GssClient;
     use std::{collections::HashMap, time::Duration};
     use tokio::time::{sleep, sleep_until, Instant};
@@ -105,7 +125,7 @@ async fn watch_socket(handler: std::sync::Arc<crate::Handler>, socket: Option<st
         let mut pending: HashMap<String, (SessionInfo, Instant, Instant, bool)> = HashMap::new();
         for session in initial {
             for event in baseline_changes(std::slice::from_ref(&session)) {
-                send(&handler, event).await;
+                send_for_minor(&handler, event, &minor).await;
             }
             latest.insert(session.id.clone(), session.clone());
             committed.insert(session.id.clone(), session);
@@ -140,7 +160,7 @@ async fn watch_socket(handler: std::sync::Arc<crate::Handler>, socket: Option<st
                             }
                             for (id, session) in &latest {
                                 if !next.contains_key(id) {
-                                    send(&handler, make_event(session, AttentionKind::Cleared)).await;
+                                    send_for_minor(&handler, make_event(session, AttentionKind::Cleared), &minor).await;
                                 }
                             }
                             committed.retain(|id, _| next.contains_key(id));
@@ -149,13 +169,31 @@ async fn watch_socket(handler: std::sync::Arc<crate::Handler>, socket: Option<st
                         }
                     }
                     Ok(_) => {},
-                    Err(_) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        events = client.subscribe();
+                        let sessions = match client.list().await {
+                            Ok(sessions) => sessions,
+                            Err(_) => break,
+                        };
+                        for (id, session) in &latest {
+                            if !sessions.iter().any(|next| &next.id == id) {
+                                send_for_minor(&handler, make_event(session, AttentionKind::Cleared), &minor).await;
+                            }
+                        }
+                        for event in baseline_changes(&sessions) {
+                            send_for_minor(&handler, event, &minor).await;
+                        }
+                        latest = sessions.into_iter().map(|session| (session.id.clone(), session)).collect();
+                        committed = latest.clone();
+                        pending.clear();
+                    },
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
                 notice = notices.recv() => if let Ok((id, message)) = notice {
                     if let Some(session) = latest.get(&id) {
                         let mut event = make_event(session, AttentionKind::Notice);
                         event.detail = Some(message);
-                        send(&handler, event).await;
+                        send_for_minor(&handler, event, &minor).await;
                     }
                 },
                 _ = sleep_until(deadline), if !pending.is_empty() => {
@@ -165,11 +203,11 @@ async fn watch_socket(handler: std::sync::Arc<crate::Handler>, socket: Option<st
                         let (session, _, _, saw_nonwaiting) = pending.remove(&id).unwrap();
                         let before: Vec<_> = committed.get(&id).cloned().into_iter().collect();
                         if saw_nonwaiting && session.state.as_str() == Some("waiting") && before.first().is_some_and(|s| s.state.as_str() == Some("waiting")) {
-                            send(&handler, make_event(&session, AttentionKind::Cleared)).await;
-                            send(&handler, make_event(&session, AttentionKind::NeedsYou)).await;
+                            send_for_minor(&handler, make_event(&session, AttentionKind::Cleared), &minor).await;
+                            send_for_minor(&handler, make_event(&session, AttentionKind::NeedsYou), &minor).await;
                         } else {
                             for event in attention_changes(&before, std::slice::from_ref(&session)) {
-                                send(&handler, event).await;
+                                send_for_minor(&handler, event, &minor).await;
                             }
                         }
                         committed.insert(id, session);
@@ -193,7 +231,7 @@ fn make_event(session: &SessionInfo, kind: AttentionKind) -> AttentionEvent {
 #[cfg(unix)]
 async fn send(handler: &crate::Handler, mut event: AttentionEvent) {
     if event.kind == AttentionKind::NeedsYou {
-        (event.detail, event.question_id) = crate::sessions::question(&event.session).await;
+        (event.detail, event.question_id) = crate::sessions::question(&event.session);
     }
     if let Some(detail) = &mut event.detail {
         if detail.len() > nova_proto::MAX_ATTENTION_DETAIL_BYTES {
@@ -213,6 +251,17 @@ async fn send(handler: &crate::Handler, mut event: AttentionEvent) {
         if DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
             eprintln!("attention event dropped: upstream queue is full");
         }
+    }
+}
+
+#[cfg(unix)]
+async fn send_for_minor(
+    handler: &crate::Handler,
+    event: AttentionEvent,
+    minor: &std::sync::atomic::AtomicU16,
+) {
+    if minor.load(std::sync::atomic::Ordering::Acquire) >= 4 {
+        send(handler, event).await;
     }
 }
 
@@ -269,6 +318,32 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn minor_gate_suppresses_old_core() {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        let minor = AtomicU16::new(3);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let handler = crate::Handler::new("node", tx);
+        send_for_minor(
+            &handler,
+            make_event(&session("idle"), AttentionKind::Cleared),
+            &minor,
+        )
+        .await;
+        assert!(rx.try_recv().is_err());
+        minor.store(4, Ordering::SeqCst);
+        send_for_minor(
+            &handler,
+            make_event(&session("idle"), AttentionKind::Cleared),
+            &minor,
+        )
+        .await;
+        assert!(
+            matches!(rx.try_recv().unwrap().message, nova_proto::Message::AttentionEvent(e) if e.kind == AttentionKind::Cleared)
+        );
+    }
+
+    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn full_upstream_queue_does_not_block() {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
@@ -310,6 +385,115 @@ mod tests {
             event.detail.unwrap(),
             "a".repeat(nova_proto::MAX_ATTENTION_DETAIL_BYTES - 1)
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn lagged_rebaselines_without_reconnecting() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+            time::{timeout, Duration},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        let task = tokio::spawn(watch_socket(
+            std::sync::Arc::new(crate::Handler::new("node", tx)),
+            Some(path),
+        ));
+        let (socket, _) = listener.accept().await.unwrap();
+        let (read, mut write) = socket.into_split();
+        let mut lines = BufReader::new(read).lines();
+        lines.next_line().await.unwrap().unwrap();
+        write
+            .write_all(b"{\"type\":\"hello\",\"version\":1}\n")
+            .await
+            .unwrap();
+        lines.next_line().await.unwrap().unwrap();
+        write
+            .write_all(b"{\"type\":\"sessions\",\"sessions\":[]}\n")
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        write
+            .write_all(b"{\"type\":\"x\"}\n".repeat(512).as_slice())
+            .await
+            .unwrap();
+        let line = timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .expect("no re-list")
+            .unwrap()
+            .expect("connection closed");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"],
+            "list"
+        );
+        write.write_all(b"{\"type\":\"sessions\",\"sessions\":[{\"id\":\"s\",\"title\":\"t\",\"cwd\":\"/tmp\",\"state\":\"working\",\"since\":1}]}\n").await.unwrap();
+        assert!(
+            matches!(timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap().message, nova_proto::Message::AttentionEvent(e) if e.kind == AttentionKind::Cleared)
+        );
+        assert!(
+            timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .is_err(),
+            "reconnected after lag"
+        );
+        task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn stream_reconnect_backoff_grows_caps_and_resets() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+            time::{timeout, Duration},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        let task = tokio::spawn(watch_socket(
+            std::sync::Arc::new(crate::Handler::new("node", tx)),
+            Some(path),
+        ));
+        let mut next = listener.accept().await.unwrap().0;
+        for (index, delay) in [5, 10, 20, 40, 60, 60, 5].into_iter().enumerate() {
+            let (read, mut write) = next.into_split();
+            let mut lines = BufReader::new(read).lines();
+            lines.next_line().await.unwrap().unwrap();
+            write
+                .write_all(b"{\"type\":\"hello\",\"version\":1}\n")
+                .await
+                .unwrap();
+            lines.next_line().await.unwrap().unwrap();
+            write.write_all(b"{\"type\":\"sessions\",\"sessions\":[{\"id\":\"s\",\"title\":\"t\",\"cwd\":\"/tmp\",\"state\":\"working\",\"since\":1}]}\n").await.unwrap();
+            rx.recv().await.unwrap();
+            if index == 6 {
+                write.write_all(b"{\"type\":\"sessions\",\"sessions\":[{\"id\":\"s\",\"title\":\"t\",\"cwd\":\"/tmp\",\"state\":\"idle\",\"since\":2}]}\n").await.unwrap();
+                assert!(
+                    matches!(rx.recv().await.unwrap().message, nova_proto::Message::AttentionEvent(e) if e.kind == AttentionKind::Finished)
+                );
+            }
+            drop(write);
+            drop(lines);
+            assert!(
+                timeout(Duration::from_secs(delay - 1), listener.accept())
+                    .await
+                    .is_err(),
+                "round {index} reconnected too early"
+            );
+            next = timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("no reconnect")
+                .unwrap()
+                .0;
+        }
+        task.abort();
     }
 
     #[cfg(unix)]
