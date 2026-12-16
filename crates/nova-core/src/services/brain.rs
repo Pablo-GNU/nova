@@ -121,6 +121,7 @@ mod tests {
             HashMap::new(),
             Duration::from_secs(1),
             HashMap::new(),
+            tokio::sync::broadcast::channel(64).0,
         )))
     }
 

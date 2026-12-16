@@ -13,6 +13,16 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+async fn next_reply(client: &mut nova_link::Session) -> Event {
+    loop {
+        let event = client.next().await.unwrap();
+        if !matches!(&event, Event::Message(envelope) if matches!(envelope.message, Message::ControlAttentionChanged(_)))
+        {
+            return event;
+        }
+    }
+}
+
 #[tokio::test]
 async fn control_resolve_audits_actor() {
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -120,10 +130,9 @@ async fn control_resolve_audits_actor() {
             ))
             .await
             .unwrap();
-        let reply = tokio::time::timeout(Duration::from_secs(2), client.next())
+        let reply = tokio::time::timeout(Duration::from_secs(2), next_reply(&mut client))
             .await
-            .expect("resolve response")
-            .unwrap();
+            .expect("resolve response");
         let Event::Message(reply) = reply else {
             panic!("expected reply")
         };
@@ -157,7 +166,7 @@ async fn control_resolve_audits_actor() {
             ))
             .await
             .unwrap();
-        let Event::Message(reply) = client.next().await.unwrap() else {
+        let Event::Message(reply) = next_reply(&mut client).await else {
             panic!("expected error")
         };
         assert_eq!(reply.r#ref.as_deref(), Some("again"));
@@ -188,7 +197,7 @@ async fn control_resolve_audits_actor() {
             ))
             .await
             .unwrap();
-        let Event::Message(reply) = client.next().await.unwrap() else {
+        let Event::Message(reply) = next_reply(&mut client).await else {
             panic!("expected dismiss result")
         };
         assert_eq!(reply.r#ref.as_deref(), Some("dismiss"));
@@ -212,7 +221,7 @@ async fn control_resolve_audits_actor() {
             ))
             .await
             .unwrap();
-        let Event::Message(reply) = client.next().await.unwrap() else {
+        let Event::Message(reply) = next_reply(&mut client).await else {
             panic!("expected unsupported")
         };
         assert_eq!(reply.r#ref.as_deref(), Some("text"));
@@ -571,6 +580,130 @@ async fn control_session_action_roundtrips() {
             assert_eq!(reply.message.type_name(), format!("control.session.{action}.result"));
             assert_eq!(serde_json::to_value(&reply.message).unwrap()["payload"], output);
         }
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+async fn second_control(
+    tmp: &tempfile::TempDir,
+    store: &Store,
+    server: &serve::ServeHandle,
+) -> nova_link::Session {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let ca = Ca::load(&tmp.path().join("state/ca")).unwrap();
+    let key = PkiKey::generate().unwrap();
+    let cert = ca
+        .issue_client(
+            &key.csr_der().unwrap(),
+            "control-b",
+            nova_pki::Role::Control,
+            now,
+        )
+        .unwrap();
+    store
+        .insert_node(&Node {
+            id: "control-b".into(),
+            display_name: "control-b".into(),
+            parent_id: None,
+            os: "linux".into(),
+            user: "u".into(),
+            host: "h".into(),
+            fingerprint: key.spki_fingerprint(),
+            role: Role::Control,
+            status: NodeStatus::Offline,
+            bound_at: now,
+            last_seen: None,
+            client_version: None,
+            inventory_json: None,
+        })
+        .unwrap();
+    store
+        .insert_certificate(&Certificate {
+            serial: cert.serial.clone(),
+            node_id: "control-b".into(),
+            role: Role::Control,
+            fingerprint: key.spki_fingerprint(),
+            bundle_sent_at: Some(now),
+            not_before: cert.not_before,
+            not_after: cert.not_after,
+            revoked_at: None,
+            revoke_reason: None,
+        })
+        .unwrap();
+    let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+    let dial = Dialer::new(
+        server.local_addr.to_string(),
+        "127.0.0.1",
+        Arc::new(tls),
+        nova_link::Config::new("control-b"),
+    );
+    let hello = Hello {
+        node_id: "control-b".into(),
+        client_version: "1".into(),
+        protocol_version: 1,
+        os: "linux".into(),
+        child_nodes: vec![],
+        protocol_minor: nova_proto::PROTOCOL_MINOR,
+        app: Some("control".into()),
+        capabilities: Some(Capabilities {
+            audio_out: Some(Default::default()),
+            ..Default::default()
+        }),
+    };
+    let (mut client, _) = dial.connect(&hello, Some(1)).await.unwrap();
+    client
+        .send(&Envelope::new(
+            "ready",
+            "control-b",
+            None,
+            Message::ControlAttentionList(ControlAttentionList { all: None }),
+        ))
+        .await
+        .unwrap();
+    let Event::Message(reply) = client.next().await.unwrap() else {
+        panic!("expected ready")
+    };
+    assert!(matches!(
+        reply.message,
+        Message::ControlAttentionListResult(_)
+    ));
+    client
+}
+
+#[tokio::test]
+async fn attention_changes_push_to_online_controls() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, mut a, mut node) = session_fixture().await;
+        let mut b = second_control(&tmp, &store, &server).await;
+        node.send(&Envelope::new("event", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session: "s".into(), kind: nova_proto::AttentionKind::NeedsYou, title: "question".into(), cwd: "/tmp".into(), since: 42, detail: None, question_id: None }))).await.unwrap();
+        let Event::Message(push) = tokio::time::timeout(Duration::from_secs(2), b.next()).await.expect("node event push").unwrap() else { panic!("expected push") };
+        let Message::ControlAttentionChanged(changed) = push.message else { panic!("expected changed") };
+        assert_eq!(changed.counts.needs_you, 1);
+        assert_eq!(changed.counts.attention, 1);
+        let item = store.list_attention(true).unwrap().pop().unwrap();
+        a.send(&Envelope::new("resolve-push", "control", None, Message::ControlAttentionResolve(nova_proto::ControlAttentionResolve { attention_id: item.id, note: None, dismiss: None }))).await.unwrap();
+        let Event::Message(push) = tokio::time::timeout(Duration::from_secs(2), b.next()).await.expect("control resolve push").unwrap() else { panic!("expected push") };
+        let Message::ControlAttentionChanged(changed) = push.message else { panic!("expected changed") };
+        assert_eq!(changed.counts.needs_you, 0);
+        assert_eq!(changed.counts.attention, 0);
+        node.send(&Envelope::new("event2", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session: "s2".into(), kind: nova_proto::AttentionKind::NeedsYou, title: "question".into(), cwd: "/tmp".into(), since: 43, detail: None, question_id: None }))).await.unwrap();
+        let Event::Message(push) = tokio::time::timeout(Duration::from_secs(2), b.next()).await.unwrap().unwrap() else { panic!("expected push") };
+        let Message::ControlAttentionChanged(changed) = push.message else { panic!("expected changed") };
+        assert_eq!(changed.counts.needs_you, 1);
+        let item = store.list_attention(true).unwrap().pop().unwrap();
+        let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+        socket.write_all(format!("{}\n", serde_json::json!({"id":9,"op":"attention","action":"resolve","attention_id":item.id})).as_bytes()).await.unwrap();
+        let mut line = String::new();
+        BufReader::new(socket).read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true);
+        let Event::Message(push) = tokio::time::timeout(Duration::from_secs(2), b.next()).await.expect("operator resolve push").unwrap() else { panic!("expected push") };
+        let Message::ControlAttentionChanged(changed) = push.message else { panic!("expected changed") };
+        assert_eq!(changed.counts.needs_you, 0);
+        assert_eq!(changed.counts.attention, 0);
         server.shutdown().await;
     }).await.unwrap();
 }

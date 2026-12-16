@@ -12,13 +12,46 @@ fn lock_error() -> ServiceError {
     }
 }
 
+fn counts(open: &[storage::Attention]) -> nova_proto::ControlAttentionCounts {
+    let count = |kind: &str| open.iter().filter(|item| item.kind == kind).count() as u64;
+    let needs_you = count("needs_you");
+    let failed = count("failed");
+    nova_proto::ControlAttentionCounts {
+        needs_you,
+        failed,
+        finished: count("finished"),
+        notice: count("notice"),
+        attention: needs_you + failed,
+    }
+}
+
+pub(crate) fn broadcast_change(
+    store: &storage::Store,
+    sender: &tokio::sync::broadcast::Sender<nova_proto::ControlAttentionChanged>,
+    item: Option<&storage::Attention>,
+) {
+    let result = (|| -> Result<_, Box<dyn std::error::Error>> {
+        let open = store.list_attention(true)?;
+        let item = item
+            .map(|item| serde_json::from_value(serde_json::to_value(item)?))
+            .transpose()?;
+        Ok(nova_proto::ControlAttentionChanged {
+            counts: counts(&open),
+            item,
+        })
+    })();
+    match result {
+        Ok(change) => {
+            let _ = sender.send(change);
+        }
+        Err(error) => eprintln!("attention broadcast: {error}"),
+    }
+}
+
 pub fn list(shared: &Shared, all: bool) -> Result<Value, ServiceError> {
     let guard = shared.lock().map_err(|_| lock_error())?;
     let open = guard.0.list_attention(true)?;
-    let count = |kind: &str| open.iter().filter(|item| item.kind == kind).count();
-    let needs_you = count("needs_you");
-    let failed = count("failed");
-    let counts = serde_json::json!({"needs_you":needs_you,"failed":failed,"finished":count("finished"),"notice":count("notice"),"attention":needs_you+failed});
+    let counts = counts(&open);
     let items = if all {
         guard.0.list_attention(false)?
     } else {
@@ -37,21 +70,20 @@ pub(crate) fn update(
 ) -> Result<storage::Attention, ServiceError> {
     let guard = shared.lock().map_err(|_| lock_error())?;
     let at = now();
-    guard
-        .0
-        .transaction(|store| {
-            let item = store.resolve_attention(attention_id, resolution, at)?;
-            audit_attention(
-                store,
-                &item,
-                &actor.as_audit(),
-                "attention.resolve",
-                note,
-                at,
-            )?;
-            Ok(item)
-        })
-        .map_err(Into::into)
+    let item = guard.0.transaction(|store| {
+        let item = store.resolve_attention(attention_id, resolution, at)?;
+        audit_attention(
+            store,
+            &item,
+            &actor.as_audit(),
+            "attention.resolve",
+            note,
+            at,
+        )?;
+        Ok(item)
+    })?;
+    broadcast_change(&guard.0, &guard.8, Some(&item));
+    Ok(item)
 }
 
 #[cfg_attr(not(test), allow(dead_code))] // T4 control transport will call this entry point.
@@ -88,6 +120,7 @@ mod tests {
             HashMap::new(),
             Duration::from_secs(1),
             HashMap::new(),
+            tokio::sync::broadcast::channel(64).0,
         )))
     }
 

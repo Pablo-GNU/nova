@@ -75,7 +75,8 @@ deltas followed by a final answer or service error. The link rejects oversized t
 correlated `error: invalid` before dispatch. Attention updates and brain asks are audited as
 `control:<id>`. Controls can list, open, send, read, answer, and close sessions on nodes.
 Each connection permits four concurrent requests; additional requests receive `busy`.
-Attention push is deferred to a later T4 step.
+Attention changes are broadcast to online controls with updated open-item counts. Pushes are
+not replayed on connect; a lagging control skips missed changes and clients re-list on reconnect.
 
 ## Operator socket
 

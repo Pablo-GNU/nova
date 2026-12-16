@@ -330,6 +330,7 @@ pub async fn start_with_hello_policy(
         HashMap::<String, u64>::new(),
         INVENTORY_TIMEOUT,
         HashMap::new(),
+        tokio::sync::broadcast::channel(64).0,
     )));
     let handle_shared = shared.clone();
     let check = shared.clone();
@@ -503,6 +504,7 @@ type SharedState = (
     HashMap<String, u64>,
     Duration,
     HashMap<String, ControlEntry>,
+    tokio::sync::broadcast::Sender<nova_proto::ControlAttentionChanged>,
 );
 pub(crate) type Shared = Arc<Mutex<SharedState>>;
 pub(crate) struct ControlEntry {
@@ -748,7 +750,14 @@ async fn connection(
             event = session.next() => match event {
                 Ok(Event::Message(e)) => {
                     if let Ok(mut guard) = shared.lock() {
+                        let before = if matches!(e.message, Message::AttentionEvent(_)) { guard.0.list_attention(false).ok().and_then(|items| serde_json::to_value(items).ok()) } else { None };
                         let Some((result, allowed)) = session_inbound(&guard.0, &guard.1, &own, &id, &e) else { continue };
+                        if allowed && result.is_ok() && matches!(e.message, Message::AttentionEvent(_)) {
+                            let after = guard.0.list_attention(false).ok().and_then(|items| serde_json::to_value(items).ok());
+                            if !matches!(&e.message, Message::AttentionEvent(event) if event.kind == nova_proto::AttentionKind::Cleared) || before.is_none() || after != before {
+                                crate::services::attention::broadcast_change(&guard.0, &guard.8, None);
+                            }
+                        }
                         if let Err(error) = &result {
                             eprintln!("node {id}: inbound: {error}");
                         }
@@ -898,8 +907,10 @@ async fn control_connection(
     let replaced = Arc::new(Notify::new());
     let revoked = Arc::new(Notify::new());
     let (sender, mut receiver) = mpsc::channel(64);
+    let mut changes;
     {
         let Ok(mut guard) = shared.lock() else { return };
+        changes = guard.8.subscribe();
         if let Err(error) = Runtime::new(&guard.0).node_online(&id, now()) {
             eprintln!("control {id}: online: {error}");
             return;
@@ -930,6 +941,14 @@ async fn control_connection(
             _ = async { match &mut heartbeat { Some(tick) => { tick.tick().await; }, None => std::future::pending().await } } => {
                 let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
                 if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send_heartbeat(ts)).await, Ok(Ok(()))) { break "heartbeat send failed"; }
+            },
+            change = changes.recv() => match change {
+                Ok(change) => {
+                    let envelope = Envelope::new("attention-changed", "core", None, Message::ControlAttentionChanged(change));
+                    if session.send(&envelope).await.is_err() { break "delivery failed"; }
+                },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break "broadcast closed",
             },
             reply = receiver.recv() => match reply {
                 Some(reply) => if session.send(&reply).await.is_err() { break "delivery failed"; },
@@ -1682,7 +1701,7 @@ mod tests {
                 store.insert_task(&Task { id: id.into(), node_id: "node".into(), kind: "exec.request".into(), request_json: request.clone(), state: TaskState::Running, created_at: now(), started_at: Some(now()), finished_at: None, exit_code: None, ttl_secs: Some(60) }).unwrap();
                 envelopes.push(nova_proto::decode_frame(&request).unwrap());
             }
-            let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT, HashMap::new())));
+            let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT, HashMap::new(), tokio::sync::broadcast::channel(64).0)));
             let (sender, receiver) = mpsc::channel(1);
             drop(receiver);
             forward_unwritten(&shared, "node", sender, envelopes).await;
