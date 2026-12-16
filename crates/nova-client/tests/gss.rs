@@ -1,5 +1,5 @@
 #![cfg(unix)]
-use nova_client::gss::{Answer, GssClient};
+use nova_client::gss::{Answer, AnswerOutcome, GssClient};
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -42,7 +42,7 @@ async fn relay_round_trip() {
         loop { if events.recv().await.unwrap()["type"] == "event" { break; } }
         assert_eq!(client.request("s", json!({"type":"ok"})).await.unwrap(), json!({"ok":true}));
         assert!(client.request("s", json!({"type":"bad"})).await.unwrap_err().to_string().contains("bad command"));
-        client.answer("s", "q", Answer::Confirmed(true)).await.unwrap();
+        assert_eq!(client.answer("s", "q", Answer::Confirmed(true)).await.unwrap(), AnswerOutcome::Resolved);
         client.close("s").await.unwrap();
         drop(client);
         server.await.unwrap();
@@ -55,7 +55,10 @@ async fn starts_once_and_retries_until_listener_exists() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.sock");
         let server_path = path.clone();
+        let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = starts.clone();
         let client = GssClient::connect_with_start(Some(path), move || async move {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 let listener = UnixListener::bind(server_path).unwrap();
@@ -70,6 +73,7 @@ async fn starts_once_and_retries_until_listener_exists() {
         })
         .await
         .unwrap();
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
         drop(client);
     })
     .await
@@ -96,6 +100,188 @@ async fn rejects_bad_hello() {
             assert!(GssClient::connect(Some(path)).await.is_err());
             server.await.unwrap();
         }
+    })
+    .await
+    .unwrap();
+}
+
+async fn fake() -> (
+    tempfile::TempDir,
+    GssClient,
+    tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+    tokio::net::unix::OwnedWriteHalf,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (client, accepted) = tokio::join!(GssClient::connect(Some(path)), async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let (r, mut w) = socket.into_split();
+        let mut lines = BufReader::new(r).lines();
+        assert_eq!(
+            serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap()
+                ["type"],
+            "hello"
+        );
+        w.write_all(b"{\"type\":\"hello\",\"version\":1}\n")
+            .await
+            .unwrap();
+        (lines, w)
+    });
+    let (lines, w) = accepted;
+    (dir, client.unwrap(), lines, w)
+}
+
+#[tokio::test]
+async fn burst_does_not_consume_reply() {
+    timeout(Duration::from_secs(20), async {
+        let (_dir, client, mut lines, mut w) = fake().await;
+        let mut events = client.subscribe();
+        let server = async {
+            let req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let event = "{\"type\":\"event\",\"session\":\"s\",\"record\":{}}\n".repeat(400);
+            w.write_all(event.as_bytes()).await.unwrap();
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"type":"response","id":req["id"],"record":{"ok":true}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let (reply, ()) = tokio::join!(client.request("s", json!({"type":"test"})), server);
+        assert_eq!(reply.unwrap(), json!({"ok":true}));
+        assert!(matches!(
+            events.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn eof_fails_all_waiters_and_future_calls() {
+    timeout(Duration::from_secs(20), async {
+        let (_dir, client, mut lines, w) = fake().await;
+        let server = async {
+            for _ in 0..2 {
+                lines.next_line().await.unwrap().unwrap();
+            }
+            drop(w);
+        };
+        let (a, b, ()) = tokio::join!(
+            client.request("s", json!({"type":"a"})),
+            client.request("s", json!({"type":"b"})),
+            server
+        );
+        for result in [a, b] {
+            assert!(result.unwrap_err().to_string().contains("closed"));
+        }
+        assert!(client
+            .list()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("closed"));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn answer_outcomes_and_variants() {
+    timeout(Duration::from_secs(20), async {
+        let (_dir, client, mut lines, mut w) = fake().await;
+        let server = async {
+            for expected in [
+                json!({"confirmed":false}),
+                json!({"value":"yes"}),
+                json!({"cancelled":true}),
+            ] {
+                let v: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                for (key, val) in expected.as_object().unwrap() {
+                    assert_eq!(&v[key], val);
+                }
+                w.write_all(
+                    format!(
+                        "{}\n",
+                        json!({"type":"resolved","session":"s","id":v["id"]})
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            }
+            lines.next_line().await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        };
+        let calls = async {
+            for (id, answer) in [
+                ("a", Answer::Confirmed(false)),
+                ("b", Answer::Value("yes".into())),
+                ("c", Answer::Cancelled),
+            ] {
+                assert_eq!(
+                    client.answer("s", id, answer).await.unwrap(),
+                    AnswerOutcome::Resolved
+                );
+            }
+            tokio::time::pause();
+            let result = client.answer("s", "d", Answer::Cancelled).await.unwrap();
+            assert_eq!(result, AnswerOutcome::Unconfirmed);
+            tokio::time::resume();
+        };
+        tokio::select! { _ = calls => (), _ = server => panic!("server ended early") }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn line_size_limit_accepts_boundary_and_closes_on_excess() {
+    timeout(Duration::from_secs(20), async {
+        let (_dir, client, mut lines, mut w) = fake().await;
+        let server = async {
+            for extra in 0..=1 {
+                let req: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let prefix = format!("{{\"type\":\"response\",\"id\":{},\"record\":\"", req["id"]);
+                let suffix = "\"}";
+                let len = 8 * 1024 * 1024 + extra;
+                let line = format!(
+                    "{}{}{}\n",
+                    prefix,
+                    "x".repeat(len - prefix.len() - suffix.len()),
+                    suffix
+                );
+                w.write_all(line.as_bytes()).await.unwrap();
+            }
+        };
+        let calls = async {
+            assert!(
+                client
+                    .request("s", json!({}))
+                    .await
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .len()
+                    > 8_000_000
+            );
+            assert!(client
+                .request("s", json!({}))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("closed"));
+        };
+        tokio::join!(server, calls);
     })
     .await
     .unwrap();

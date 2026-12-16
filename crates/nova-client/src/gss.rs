@@ -27,6 +27,12 @@ pub enum Answer {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerOutcome {
+    Resolved,
+    Unconfirmed,
+}
+
 /// The session operations available to a node handler or a test double.
 pub trait SessionClient {
     fn list(&self) -> impl Future<Output = Result<Vec<SessionInfo>>> + Send;
@@ -38,7 +44,7 @@ pub trait SessionClient {
         session: &str,
         question_id: &str,
         answer: Answer,
-    ) -> impl Future<Output = Result<()>> + Send;
+    ) -> impl Future<Output = Result<AnswerOutcome>> + Send;
     fn close(&self, session: &str) -> impl Future<Output = Result<()>> + Send;
     fn subscribe(&self) -> broadcast::Receiver<Value>;
 }
@@ -48,14 +54,18 @@ mod platform {
     use super::*;
     use serde_json::json;
     use std::{
-        sync::atomic::{AtomicU64, Ordering},
+        collections::{HashMap, VecDeque},
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc, Mutex as StdMutex,
+        },
         time::Duration,
     };
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::{unix::OwnedWriteHalf, UnixStream},
-        sync::Mutex,
-        time::{sleep, timeout, Instant},
+        sync::{oneshot, Mutex},
+        time::{sleep, timeout},
     };
     const LIMIT: u64 = 8 * 1024 * 1024;
     const WAIT: Duration = Duration::from_secs(30);
@@ -90,6 +100,7 @@ mod platform {
         Ok(PathBuf::from(home.ok_or_else(|| err("HOME is not set"))?)
             .join(".local/state/gentle-shell-server/server.sock"))
     }
+    // A line over 8 MiB is a protocol error and closes the connection.
     async fn read_message(
         reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     ) -> Result<Value> {
@@ -116,11 +127,93 @@ mod platform {
             return Ok(value);
         }
     }
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    enum Key {
+        Id(String),
+        Session(String, String),
+        Answer(String, String),
+        Sessions,
+    }
+    type Waiter = oneshot::Sender<Value>;
+    #[derive(Default)]
+    struct Pending {
+        closed: bool,
+        waiters: HashMap<Key, VecDeque<(u64, Waiter)>>,
+    }
+    struct Registration {
+        pending: Arc<StdMutex<Pending>>,
+        key: Key,
+        token: u64,
+    }
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            let mut state = self.pending.lock().unwrap();
+            if let Some(queue) = state.waiters.get_mut(&self.key) {
+                queue.retain(|(token, _)| *token != self.token);
+                if queue.is_empty() {
+                    state.waiters.remove(&self.key);
+                }
+            }
+        }
+    }
+    fn closed() -> io::Error {
+        io::Error::new(io::ErrorKind::ConnectionAborted, "server connection closed")
+    }
+    fn route(state: &mut Pending, message: Value) -> Option<Value> {
+        let typ = message["type"].as_str().unwrap_or("");
+        let id = message["id"].as_str();
+        let session = message["session"].as_str();
+        let mut keys = Vec::new();
+        match typ {
+            "opened" | "response" => {
+                if let Some(id) = id {
+                    keys.push(Key::Id(id.into()));
+                }
+            }
+            "sessions" => keys.push(Key::Sessions),
+            "snapshot" | "detached" => {
+                if let Some(s) = session {
+                    keys.push(Key::Session(typ.into(), s.into()));
+                }
+            }
+            "resolved" => {
+                if let (Some(s), Some(id)) = (session, id) {
+                    keys.push(Key::Answer(s.into(), id.into()));
+                }
+            }
+            "error" => {
+                if let (Some(s), Some(id)) = (session, id) {
+                    keys.push(Key::Answer(s.into(), id.into()));
+                }
+                if let Some(id) = id {
+                    keys.push(Key::Id(id.into()));
+                }
+                if let Some(s) = session {
+                    keys.push(Key::Session("snapshot".into(), s.into()));
+                    keys.push(Key::Session("detached".into(), s.into()));
+                } else if id.is_none() {
+                    keys.push(Key::Sessions);
+                }
+            }
+            _ => {}
+        }
+        for key in keys {
+            if let Some(queue) = state.waiters.get_mut(&key) {
+                if let Some((_, tx)) = queue.pop_front() {
+                    match tx.send(message) {
+                        Ok(()) => return None,
+                        Err(v) => return route(state, v),
+                    }
+                }
+                state.waiters.remove(&key);
+            }
+        }
+        Some(message)
+    }
     pub struct GssClient {
         writer: Mutex<OwnedWriteHalf>,
         events: broadcast::Sender<Value>,
-        closed: tokio::sync::watch::Receiver<bool>,
-        serial: Mutex<()>,
+        pending: Arc<StdMutex<Pending>>,
         ids: AtomicU64,
     }
     impl GssClient {
@@ -212,19 +305,23 @@ mod platform {
                 _ => return Err(err("the server sent an unexpected reply")),
             }
             let (events, _) = broadcast::channel(256);
-            let (closed_tx, closed) = tokio::sync::watch::channel(false);
+            let pending = Arc::new(StdMutex::new(Pending::default()));
+            let shared = pending.clone();
             let tx = events.clone();
             tokio::spawn(async move {
                 while let Ok(message) = read_message(&mut reader).await {
-                    let _ = tx.send(message);
+                    if let Some(message) = route(&mut shared.lock().unwrap(), message) {
+                        let _ = tx.send(message);
+                    }
                 }
-                let _ = closed_tx.send(true);
+                let mut state = shared.lock().unwrap();
+                state.closed = true;
+                state.waiters.clear();
             });
             Ok(Self {
                 writer: Mutex::new(writer),
                 events,
-                closed,
-                serial: Mutex::new(()),
+                pending,
                 ids: AtomicU64::new(1),
             })
         }
@@ -240,34 +337,59 @@ mod platform {
             wait: Duration,
             quiet_ok: bool,
         ) -> Result<Option<Value>> {
+            let key = match kind {
+                "opened" | "response" => Key::Id(id.expect("request id").into()),
+                "snapshot" | "detached" => {
+                    Key::Session(kind.into(), session.expect("session").into())
+                }
+                "resolved" => Key::Answer(
+                    session.expect("session").into(),
+                    id.expect("question id").into(),
+                ),
+                "sessions" => Key::Sessions,
+                _ => unreachable!(),
+            };
             timeout(WAIT, async {
-                // The relay has no request id on list, attach or close. Serialize all
-                // exchanges so unsolicited and id-less replies cannot satisfy another call.
-                let _guard = self.serial.lock().await;
-                let mut rx = self.events.subscribe();
-                let mut closed = self.closed.clone();
-                if *closed.borrow() { return Err(err("server connection closed")); }
+                let mut writer = self.writer.lock().await;
+                let (tx, rx) = oneshot::channel();
+                let token = self.ids.fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut state = self.pending.lock().unwrap();
+                    if state.closed {
+                        return Err(closed());
+                    }
+                    state
+                        .waiters
+                        .entry(key.clone())
+                        .or_default()
+                        .push_back((token, tx));
+                }
+                let _registration = Registration {
+                    pending: self.pending.clone(),
+                    key,
+                    token,
+                };
                 let mut bytes = serde_json::to_vec(&message).map_err(err)?;
                 bytes.push(b'\n');
-                self.writer.lock().await.write_all(&bytes).await?;
-                let deadline = Instant::now() + wait;
-                loop {
-                    tokio::select! {
-                        _ = tokio::time::sleep_until(deadline) => return if quiet_ok { Ok(None) } else { Err(err("server reply timed out")) },
-                        changed = closed.changed() => { let _ = changed; return Err(err("server connection closed")); },
-                        received = rx.recv() => {
-                            let v = received.map_err(err)?;
-                            let typ = v["type"].as_str().unwrap_or("");
-                            let id_matches = id.is_none_or(|i| v["id"].as_str() == Some(i));
-                            let session_matches = session.is_none_or(|s| v["session"].as_str() == Some(s));
-                            if typ == "error" && id_matches && (session.is_none() || v.get("session").is_none() || session_matches) {
-                                return Err(err(v["message"].as_str().unwrap_or("server error")));
-                            }
-                            if typ == kind && id_matches && session_matches { return Ok(Some(v)); }
-                        }
-                    }
+                if writer.write_all(&bytes).await.is_err() {
+                    let mut state = self.pending.lock().unwrap();
+                    state.closed = true;
+                    state.waiters.clear();
+                    return Err(closed());
                 }
-            }).await.map_err(|_| err("server request timed out"))?
+                drop(writer);
+                match timeout(wait, rx).await {
+                    Ok(Ok(v)) if v["type"] == "error" => {
+                        Err(err(v["message"].as_str().unwrap_or("server error")))
+                    }
+                    Ok(Ok(v)) => Ok(Some(v)),
+                    Ok(Err(_)) => Err(closed()),
+                    Err(_) if quiet_ok => Ok(None),
+                    Err(_) => Err(err("server reply timed out")),
+                }
+            })
+            .await
+            .map_err(|_| err("server request timed out"))?
         }
         pub async fn list(&self) -> Result<Vec<SessionInfo>> {
             let v = self
@@ -326,24 +448,34 @@ mod platform {
                 .ok_or_else(|| err("invalid response reply"))
         }
         /// A matching resolved confirms completion. Silence for five seconds is
-        /// accepted for older servers; this does not prove the answer was applied.
-        pub async fn answer(&self, session: &str, question_id: &str, answer: Answer) -> Result<()> {
+        /// reported as unconfirmed for older servers; it does not prove application.
+        pub async fn answer(
+            &self,
+            session: &str,
+            question_id: &str,
+            answer: Answer,
+        ) -> Result<AnswerOutcome> {
             let mut v = json!({"type":"answer","session":session,"id":question_id});
             match answer {
                 Answer::Confirmed(b) => v["confirmed"] = json!(b),
                 Answer::Value(s) => v["value"] = json!(s),
                 Answer::Cancelled => v["cancelled"] = json!(true),
             }
-            self.exchange(
-                v,
-                "resolved",
-                Some(question_id),
-                Some(session),
-                Duration::from_secs(5),
-                true,
-            )
-            .await?;
-            Ok(())
+            let reply = self
+                .exchange(
+                    v,
+                    "resolved",
+                    Some(question_id),
+                    Some(session),
+                    Duration::from_secs(5),
+                    true,
+                )
+                .await?;
+            Ok(if reply.is_some() {
+                AnswerOutcome::Resolved
+            } else {
+                AnswerOutcome::Unconfirmed
+            })
         }
         pub async fn close(&self, session: &str) -> Result<()> {
             self.exchange(
@@ -429,7 +561,7 @@ impl GssClient {
     pub async fn request(&self, _: &str, _: Value) -> Result<Value> {
         Self::unsupported()
     }
-    pub async fn answer(&self, _: &str, _: &str, _: Answer) -> Result<()> {
+    pub async fn answer(&self, _: &str, _: &str, _: Answer) -> Result<AnswerOutcome> {
         Self::unsupported()
     }
     pub async fn close(&self, _: &str) -> Result<()> {
@@ -452,7 +584,12 @@ impl SessionClient for GssClient {
     async fn request(&self, session: &str, command: Value) -> Result<Value> {
         self.request(session, command).await
     }
-    async fn answer(&self, session: &str, question_id: &str, answer: Answer) -> Result<()> {
+    async fn answer(
+        &self,
+        session: &str,
+        question_id: &str,
+        answer: Answer,
+    ) -> Result<AnswerOutcome> {
         self.answer(session, question_id, answer).await
     }
     async fn close(&self, session: &str) -> Result<()> {
