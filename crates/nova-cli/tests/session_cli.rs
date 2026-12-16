@@ -229,6 +229,28 @@ fn session_read_proof_sanitization() {
 }
 
 #[test]
+fn session_read_snapshot_history() {
+    assert_read(
+        json!({"seq":5,"records":[
+        {"seq":1,"record":{"role":"system","content":"","sections":{"secret":"hidden"}}},
+        {"seq":2,"record":{"role":"user","content":[{"type":"text","text":"Check this"}],"timestamp":1}},
+        {"seq":3,"record":{"role":"assistant","api":"claude-bridge","content":[{"type":"thinking","thinking":"hidden"},{"type":"toolCall","id":"toolu_1","name":"bash","arguments":{}},{"type":"toolCall","id":"toolu_2","name":"read","arguments":{}},{"type":"text","text":"Checking"}]}},
+        {"seq":4,"record":{"role":"toolResult","toolCallId":"toolu_1","isError":false,"content":[{"type":"text","text":"hidden result"}],"durationMs":45}},
+        {"seq":5,"record":{"role":"assistant","content":[{"type":"text","text":"Done"}]}}
+    ],"questions":[]}),
+        "> Check this\n· bash\n· read\nChecking\nDone\nseq: 5\n",
+    );
+}
+
+#[test]
+fn session_read_snapshot_tool_error() {
+    assert_read(
+        json!({"seq":1,"records":[{"seq":1,"record":{"role":"toolResult","toolCallId":"toolu_1","toolName":"bash","isError":true,"content":[{"type":"text","text":"failed\u{1b}"}]}}],"questions":[]}),
+        "! tool bash: failed�\nseq: 1\n",
+    );
+}
+
+#[test]
 fn session_read_rejects_invalid_max() {
     for max in ["0", "501"] {
         let out = Command::new(env!("CARGO_BIN_EXE_nova"))

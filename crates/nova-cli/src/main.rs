@@ -538,6 +538,33 @@ fn session(
             let mut done = false;
             for entry in result["records"].as_array().ok_or("missing records")? {
                 let record = &entry["record"];
+                if record.get("type").is_none() {
+                    if record["role"] == "assistant" {
+                        if let Some(parts) = record["content"].as_array() {
+                            for part in parts.iter().filter(|part| part["type"] == "toolCall") {
+                                if let Some(name) = part["name"].as_str() {
+                                    stdoutln!("· {}", safe(name));
+                                }
+                            }
+                        }
+                    }
+                    if record["role"] == "toolResult" && record["isError"] == true {
+                        let name = record["toolName"]
+                            .as_str()
+                            .or_else(|| record["toolCallId"].as_str())
+                            .unwrap_or("unknown");
+                        stdoutln!(
+                            "{}",
+                            safe(&format!(
+                                "! tool {name}: {}",
+                                text_content(&record["content"])
+                            ))
+                        );
+                    } else if let Some((_, line)) = render_message(record) {
+                        stdoutln!("{}", safe(&line));
+                    }
+                    continue;
+                }
                 if record["type"] == "agent_start" {
                     done = false;
                 }
@@ -587,6 +614,34 @@ fn session(
     Ok(0)
 }
 
+#[cfg(unix)]
+fn text_content(content: &serde_json::Value) -> String {
+    if let Some(text) = content.as_str() {
+        return text.to_owned();
+    }
+    content
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter(|p| p["type"] == "text")
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn render_message(message: &serde_json::Value) -> Option<(&'static str, String)> {
+    let text = text_content(&message["content"]);
+    match message["role"].as_str()? {
+        "assistant" if !text.is_empty() => Some(("assistant", text)),
+        "user" if !text.is_empty() => Some(("user", format!("> {text}"))),
+        _ => None,
+    }
+}
+
 /// Classify a record as assistant, user, ask, notify, tool, error, or done.
 /// Ask and notify identify records requiring or conveying human attention.
 #[cfg(unix)]
@@ -595,36 +650,9 @@ fn render_record(
     node: &str,
     session: &str,
 ) -> Option<(&'static str, String)> {
-    let text_content = |content: &serde_json::Value| -> String {
-        if let Some(text) = content.as_str() {
-            return text.to_owned();
-        }
-        content
-            .as_array()
-            .map(|parts| {
-                parts
-                    .iter()
-                    .filter(|p| p["type"] == "text")
-                    .filter_map(|p| p["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default()
-    };
     let s = |key: &str| record[key].as_str().unwrap_or("");
     match s("type") {
-        "message_end" => {
-            let message = &record["message"];
-            let text = text_content(&message["content"]);
-            if text.is_empty() {
-                return None;
-            }
-            match message["role"].as_str()? {
-                "assistant" => Some(("assistant", text)),
-                "user" => Some(("user", format!("> {text}"))),
-                _ => None,
-            }
-        }
+        "message_end" => render_message(&record["message"]),
         "extension_ui_request" => match s("method") {
             method @ ("select" | "confirm" | "input" | "editor") => {
                 let mut detail = s("title").to_owned();
