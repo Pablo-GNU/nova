@@ -55,7 +55,7 @@ These commands inherit stdio and return the launcher's exit code.
 
 ## Daemon: serve
 
-`nova-core serve --state-dir <dir> --listen <addr>` loads the initialized identity and
+`nova-core serve --state-dir <dir> --listen <addr> [--announcement-idle-secs <seconds>]` loads the initialized identity and
 store, resets stale online presence, and accepts approved nodes over CNSA mTLS. Bind only
 LAN/Tailscale addresses; the listener does not enforce a network range. Hello and disconnect
 transitions are audited; SIGINT/SIGTERM stop the listener and active sessions. Queued work
@@ -65,6 +65,8 @@ and are audited. Exit codes are stored on tasks; result details and error codes 
 because tasks have no result field. Stream output and non-final fs results are ignored for now.
 Unknown certificates are rejected as not enrolled (the link dialer can retry); revoked
 certificates are refused permanently. `daemon::serve::start` exposes an in-process handle.
+Proactive attention announcements wait until the conversation is idle; `--announcement-idle-secs`
+sets the idle interval (default 120 seconds).
 
 ## Control connections
 

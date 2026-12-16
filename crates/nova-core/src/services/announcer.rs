@@ -32,7 +32,7 @@ pub(crate) trait Speaker: Send + Sync {
 }
 pub(crate) trait Delivery: Send + Sync {
     fn online(&self) -> bool;
-    fn push(&self, chat_id: &str, event: &SpeakEvent);
+    fn push(&self, chat_id: &str, event: &SpeakEvent) -> bool;
 }
 pub(crate) async fn run(
     idle: Duration,
@@ -88,17 +88,31 @@ pub(crate) async fn run(
                     let chat_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
                     let batch: Vec<_> = ids.iter().filter_map(|id| summaries.get(id).cloned()).collect();
                     let mut stream = speaker.speak(build_prompt(&batch));
+                    let mut failed = false;
+                    let mut final_delivered = false;
                     loop {
                         tokio::select! {
                             _ = &mut shutdown => return,
                             event = stream.recv() => match event {
-                                Some(event) => delivery.push(&chat_id, &event),
+                                Some(event) => {
+                                    if !delivery.online() { failed = true; }
+                                    if matches!(event, SpeakEvent::Error { .. }) { failed = true; }
+                                    if delivery.online() {
+                                        let accepted = delivery.push(&chat_id, &event);
+                                        if matches!(event, SpeakEvent::Final { .. }) { final_delivered = accepted; }
+                                    }
+                                    if !delivery.online() { failed = true; }
+                                },
                                 None => break,
                             },
                         }
                     }
-                    state.announced(&ids);
-                    retry_at = None;
+                    if failed || !final_delivered || !delivery.online() {
+                        retry_at = Instant::now().checked_add(idle.max(Duration::from_millis(50)));
+                    } else {
+                        state.announced(&ids);
+                        retry_at = None;
+                    }
                 }
             }
         }
@@ -154,8 +168,9 @@ mod tests {
         fn online(&self) -> bool {
             self.online.load(Ordering::SeqCst)
         }
-        fn push(&self, id: &str, event: &SpeakEvent) {
+        fn push(&self, id: &str, event: &SpeakEvent) -> bool {
             self.pushed.lock().unwrap().push((id.into(), event.clone()));
+            true
         }
     }
     fn item(id: i64) -> AttentionItemSummary {
@@ -277,6 +292,221 @@ mod tests {
         h.wait().await;
         assert_eq!(h.fake.prompts.lock().unwrap().len(), 1);
         assert_eq!(h.fake.pushed.lock().unwrap().len(), 2);
+    }
+    struct Controlled {
+        online: AtomicBool,
+        calls: mpsc::UnboundedSender<mpsc::Sender<SpeakEvent>>,
+        pushed: Mutex<Vec<SpeakEvent>>,
+        offline_after_delta: AtomicBool,
+        reject_final: AtomicBool,
+    }
+    impl Speaker for Controlled {
+        fn speak(&self, _: String) -> mpsc::Receiver<SpeakEvent> {
+            let (tx, rx) = mpsc::channel(8);
+            self.calls.send(tx).unwrap();
+            rx
+        }
+    }
+    impl Delivery for Controlled {
+        fn online(&self) -> bool {
+            self.online.load(Ordering::SeqCst)
+        }
+        fn push(&self, _: &str, event: &SpeakEvent) -> bool {
+            if matches!(event, SpeakEvent::Final { .. })
+                && self.reject_final.swap(false, Ordering::SeqCst)
+            {
+                return false;
+            }
+            self.pushed.lock().unwrap().push(event.clone());
+            if matches!(event, SpeakEvent::Delta(_))
+                && self.offline_after_delta.swap(false, Ordering::SeqCst)
+            {
+                self.online.store(false, Ordering::SeqCst);
+            }
+            true
+        }
+    }
+    type ControlledSetup = (
+        Arc<Controlled>,
+        mpsc::Receiver<ItemEvent>,
+        mpsc::Sender<ItemEvent>,
+        mpsc::Receiver<ConvEvent>,
+        mpsc::Sender<ConvEvent>,
+        mpsc::UnboundedReceiver<mpsc::Sender<SpeakEvent>>,
+    );
+    fn controlled() -> ControlledSetup {
+        let (calls, cr) = mpsc::unbounded_channel();
+        let fake = Arc::new(Controlled {
+            online: AtomicBool::new(true),
+            calls,
+            pushed: Mutex::new(Vec::new()),
+            offline_after_delta: AtomicBool::new(false),
+            reject_final: AtomicBool::new(false),
+        });
+        let (it, ir) = mpsc::channel(8);
+        let (ct, cv) = mpsc::channel(8);
+        (fake, ir, it, cv, ct, cr)
+    }
+    #[tokio::test]
+    async fn rejected_final_is_retried_after_idle() {
+        let (fake, ir, it, cv, _ct, mut calls) = controlled();
+        fake.reject_final.store(true, Ordering::SeqCst);
+        let (_shutdown, sr) = oneshot::channel();
+        let task = tokio::spawn(run(IDLE, ir, cv, fake.clone(), fake.clone(), sr));
+        it.send(ItemEvent::Open(item(1))).await.unwrap();
+        let first = tokio::time::timeout(IDLE * 4, calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        first
+            .send(SpeakEvent::Final {
+                text: "first".into(),
+                aborted: false,
+            })
+            .await
+            .unwrap();
+        drop(first);
+        assert!(tokio::time::timeout(IDLE / 2, calls.recv()).await.is_err());
+        let second = tokio::time::timeout(IDLE * 5, calls.recv())
+            .await
+            .expect("rejected final must retry")
+            .unwrap();
+        assert!(fake.pushed.lock().unwrap().is_empty());
+        second
+            .send(SpeakEvent::Final {
+                text: "second".into(),
+                aborted: false,
+            })
+            .await
+            .unwrap();
+        drop(second);
+        tokio::time::sleep(IDLE * 2).await;
+        assert_eq!(
+            *fake.pushed.lock().unwrap(),
+            vec![SpeakEvent::Final {
+                text: "second".into(),
+                aborted: false
+            }]
+        );
+        assert!(tokio::time::timeout(IDLE * 2, calls.recv()).await.is_err());
+        task.abort();
+    }
+    #[tokio::test]
+    async fn error_retries_after_idle() {
+        let (fake, ir, it, cv, _ct, mut calls) = controlled();
+        let (_shutdown, sr) = oneshot::channel();
+        let task = tokio::spawn(run(IDLE, ir, cv, fake.clone(), fake.clone(), sr));
+        it.send(ItemEvent::Open(item(1))).await.unwrap();
+        let stream = tokio::time::timeout(IDLE * 4, calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        stream
+            .send(SpeakEvent::Error {
+                code: "model".into(),
+                message: "failed".into(),
+            })
+            .await
+            .unwrap();
+        drop(stream);
+        assert!(tokio::time::timeout(IDLE / 2, calls.recv()).await.is_err());
+        let retry = tokio::time::timeout(IDLE * 5, calls.recv())
+            .await
+            .expect("retry after error")
+            .unwrap();
+        retry
+            .send(SpeakEvent::Final {
+                text: "ok".into(),
+                aborted: false,
+            })
+            .await
+            .unwrap();
+        drop(retry);
+        tokio::time::sleep(IDLE * 2).await;
+        assert_eq!(fake.pushed.lock().unwrap().len(), 2);
+        task.abort();
+    }
+    #[tokio::test]
+    async fn offline_mid_stream_retries_after_idle() {
+        let (fake, ir, it, cv, _ct, mut calls) = controlled();
+        fake.offline_after_delta.store(true, Ordering::SeqCst);
+        let (_shutdown, sr) = oneshot::channel();
+        let task = tokio::spawn(run(IDLE, ir, cv, fake.clone(), fake.clone(), sr));
+        it.send(ItemEvent::Open(item(1))).await.unwrap();
+        let stream = tokio::time::timeout(IDLE * 4, calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        stream
+            .send(SpeakEvent::Delta("partial".into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(IDLE).await;
+        stream
+            .send(SpeakEvent::Final {
+                text: "partial".into(),
+                aborted: false,
+            })
+            .await
+            .unwrap();
+        drop(stream);
+        tokio::time::sleep(IDLE).await;
+        fake.online.store(true, Ordering::SeqCst);
+        let retry = tokio::time::timeout(IDLE * 5, calls.recv())
+            .await
+            .expect("retry after disconnect")
+            .unwrap();
+        retry
+            .send(SpeakEvent::Final {
+                text: "ok".into(),
+                aborted: false,
+            })
+            .await
+            .unwrap();
+        drop(retry);
+        tokio::time::sleep(IDLE * 2).await;
+        assert!(fake.pushed.lock().unwrap().contains(&SpeakEvent::Final {
+            text: "ok".into(),
+            aborted: false
+        }));
+        task.abort();
+    }
+    #[tokio::test]
+    async fn conversation_events_during_stream_are_applied() {
+        let (fake, ir, it, cv, ct, mut calls) = controlled();
+        let (_shutdown, sr) = oneshot::channel();
+        let task = tokio::spawn(run(IDLE, ir, cv, fake.clone(), fake.clone(), sr));
+        it.send(ItemEvent::Open(item(1))).await.unwrap();
+        let stream = tokio::time::timeout(IDLE * 4, calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        ct.send(ConvEvent::AskStarted).await.unwrap();
+        it.send(ItemEvent::Open(item(2))).await.unwrap();
+        stream
+            .send(SpeakEvent::Final {
+                text: "ok".into(),
+                aborted: false,
+            })
+            .await
+            .unwrap();
+        drop(stream);
+        assert!(tokio::time::timeout(IDLE * 3, calls.recv()).await.is_err());
+        ct.send(ConvEvent::AskFinished).await.unwrap();
+        assert!(tokio::time::timeout(IDLE / 2, calls.recv()).await.is_err());
+        let retry = tokio::time::timeout(IDLE * 5, calls.recv())
+            .await
+            .expect("announce after ask")
+            .unwrap();
+        retry
+            .send(SpeakEvent::Final {
+                text: "ok".into(),
+                aborted: false,
+            })
+            .await
+            .unwrap();
+        drop(retry);
+        task.abort();
     }
     #[test]
     fn prompt_includes_context_and_no_user_answer() {

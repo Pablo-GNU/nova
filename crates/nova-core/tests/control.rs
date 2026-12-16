@@ -198,6 +198,7 @@ async fn control_resolve_audits_actor() {
             .await
             .unwrap();
         let Event::Message(reply) = next_reply(&mut client).await else {
+
             panic!("expected dismiss result")
         };
         assert_eq!(reply.r#ref.as_deref(), Some("dismiss"));
@@ -261,6 +262,17 @@ async fn chat_fixture() -> (
     serve::ServeHandle,
     nova_link::Session,
 ) {
+    chat_fixture_with_idle(Duration::from_secs(3600)).await
+}
+
+async fn chat_fixture_with_idle(
+    idle: Duration,
+) -> (
+    tempfile::TempDir,
+    Store,
+    serve::ServeHandle,
+    nova_link::Session,
+) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -309,10 +321,13 @@ async fn chat_fixture() -> (
             revoke_reason: None,
         })
         .unwrap();
-    let server = serve::start(Config {
-        state_dir: dir,
-        listen: "127.0.0.1:0".parse().unwrap(),
-    })
+    let server = serve::start_with_announcement_config(
+        Config {
+            state_dir: dir,
+            listen: "127.0.0.1:0".parse().unwrap(),
+        },
+        serve::AnnouncementConfig { idle },
+    )
     .await
     .unwrap();
     let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
@@ -335,7 +350,30 @@ async fn chat_fixture() -> (
             ..Default::default()
         }),
     };
-    let (client, _) = dial.connect(&hello, Some(1)).await.unwrap();
+    let (mut client, _) = dial.connect(&hello, Some(1)).await.unwrap();
+    // The state machine starts idle without activity, regardless of the idle duration.
+    client
+        .send(&Envelope::new(
+            "fixture-presence",
+            "control",
+            None,
+            Message::ControlPresence(nova_proto::ControlPresence { active: true }),
+        ))
+        .await
+        .unwrap();
+    client
+        .send(&Envelope::new(
+            "fixture-ready",
+            "control",
+            None,
+            Message::ControlAttentionList(ControlAttentionList { all: None }),
+        ))
+        .await
+        .unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else {
+        panic!("expected fixture ready")
+    };
+    assert_eq!(reply.r#ref.as_deref(), Some("fixture-ready"));
     (tmp, store, server, client)
 }
 
@@ -346,7 +384,19 @@ async fn session_fixture() -> (
     nova_link::Session,
     nova_link::Session,
 ) {
-    let (tmp, store, server, control) = chat_fixture().await;
+    session_fixture_with_idle(Duration::from_secs(3600)).await
+}
+
+async fn session_fixture_with_idle(
+    idle: Duration,
+) -> (
+    tempfile::TempDir,
+    Store,
+    serve::ServeHandle,
+    nova_link::Session,
+    nova_link::Session,
+) {
+    let (tmp, store, server, control) = chat_fixture_with_idle(idle).await;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -398,6 +448,7 @@ async fn session_fixture() -> (
         client_version: "1".into(),
         protocol_version: 1,
         os: "linux".into(),
+
         child_nodes: vec![],
         protocol_minor: nova_proto::PROTOCOL_MINOR,
         app: None,
@@ -598,6 +649,7 @@ async fn control_session_action_roundtrips() {
             assert_eq!(serde_json::to_value(&reply.message).unwrap()["payload"], output);
         }
         server.shutdown().await;
+
     }).await.unwrap();
 }
 
@@ -998,6 +1050,7 @@ async fn second_control(
             display_name: "control-b".into(),
             parent_id: None,
             os: "linux".into(),
+
             user: "u".into(),
             host: "h".into(),
             fingerprint: key.spki_fingerprint(),
@@ -1100,12 +1153,12 @@ async fn attention_changes_push_to_online_controls() {
 }
 
 #[tokio::test]
-#[ignore = "T9a3 pending"]
 async fn idle_attention_produces_proactive_stream_and_core_audit() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let (_tmp, store, server, mut control, mut node) = session_fixture().await;
+    let (_tmp, store, server, mut control, mut node) =
+        session_fixture_with_idle(Duration::from_secs(1)).await;
     let (brain, fake) = tokio::io::duplex(8192);
     let (r, w) = tokio::io::split(brain);
     server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
@@ -1186,6 +1239,111 @@ async fn idle_attention_produces_proactive_stream_and_core_audit() {
         .any(|entry| entry.actor == "core"
             && entry.action == "brain.ask"
             && entry.outcome == "ok"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn proactive_attention_waits_for_inflight_chat() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (_tmp, _store, server, mut control, mut node) =
+        session_fixture_with_idle(Duration::from_secs(1)).await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+
+    let fake_task = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        let mut started_tx = Some(started_tx);
+        let mut finish_rx = Some(finish_rx);
+        for turn in 0..2 {
+            let prompt: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if turn == 0 {
+                assert_eq!(prompt["message"], "hello");
+            } else {
+                assert!(prompt["message"].as_str().unwrap().contains("question"));
+            }
+            w.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+            if turn == 0 {
+                let _ = started_tx.take().unwrap().send(());
+                let _ = finish_rx.take().unwrap().await;
+            }
+            w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n")
+                .await
+                .unwrap();
+            let last: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            w.write_all(
+                format!(
+                    "{}\n",
+                    json!({"type":"response","id":last["id"],"success":true,"data":{"text":"ok"}})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        }
+    });
+    control
+        .send(&Envelope::new(
+            "chat",
+            "control",
+            None,
+            Message::ControlTextInput(nova_proto::ControlTextInput {
+                text: "hello".into(),
+                timeout_secs: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    node.send(&Envelope::new(
+        "attention",
+        "node",
+        None,
+        Message::AttentionEvent(nova_proto::AttentionEvent {
+            session: "s".into(),
+            kind: nova_proto::AttentionKind::NeedsYou,
+            title: "question".into(),
+            cwd: "/tmp".into(),
+            since: 42,
+            detail: None,
+            question_id: None,
+        }),
+    ))
+    .await
+    .unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(1500), async {
+        loop {
+            if let Event::Message(e) = control.next().await.unwrap() {
+                if matches!(e.message, Message::ControlChatPush(_)) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .is_err());
+    finish_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Message(e) = control.next().await.unwrap() {
+                if matches!(e.message, Message::ControlChatPush(_)) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("proactive push after chat");
+    fake_task.await.unwrap();
     server.shutdown().await;
 }
 
@@ -1364,6 +1522,7 @@ async fn control_attention_list_returns_counts() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("state");
         init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+
         let ca = Ca::load(&dir.join("ca")).unwrap();
         let key = PkiKey::generate().unwrap();
         let cert = ca

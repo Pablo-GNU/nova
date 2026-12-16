@@ -41,6 +41,9 @@ enum Command {
         /// TCP address to listen on (LAN/Tailscale only)
         #[arg(long)]
         listen: std::net::SocketAddr,
+        /// Seconds of inactivity before proactive announcements
+        #[arg(long, default_value_t = 120)]
+        announcement_idle_secs: u64,
     },
 }
 fn main() {
@@ -58,9 +61,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("cannot determine state directory; pass --state-dir")?;
             std::process::exit(brain::run(&dir, &args)?);
         }
-        Command::Serve { state_dir, listen } => {
+        Command::Serve {
+            state_dir,
+            listen,
+            announcement_idle_secs,
+        } => {
             tokio::runtime::Runtime::new()?.block_on(async {
-                let mut server = nova_core::daemon::serve::start(nova_core::daemon::serve::Config { state_dir, listen }).await.map_err(|e| e.to_string())?;
+                let mut server = nova_core::daemon::serve::start_with_announcement_config(nova_core::daemon::serve::Config { state_dir, listen }, nova_core::daemon::serve::AnnouncementConfig { idle: std::time::Duration::from_secs(announcement_idle_secs) }).await.map_err(|e| e.to_string())?;
                 eprintln!("listening on {}", server.local_addr);
                 #[cfg(unix)]
                 {

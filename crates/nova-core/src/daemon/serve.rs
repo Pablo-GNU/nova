@@ -27,6 +27,34 @@ pub struct Config {
     pub state_dir: PathBuf,
     pub listen: SocketAddr,
 }
+
+pub struct AnnouncementConfig {
+    pub idle: Duration,
+}
+impl Default for AnnouncementConfig {
+    fn default() -> Self {
+        Self {
+            idle: Duration::from_secs(120),
+        }
+    }
+}
+
+#[doc(hidden)]
+pub async fn start_with_announcement_config(
+    config: Config,
+    announcements: AnnouncementConfig,
+) -> Result<ServeHandle, Error> {
+    start_with_hello_policy_and_announcements(
+        config,
+        None,
+        None,
+        SUBSCRIBER_CLEANUP_INTERVAL,
+        DISPATCH_SEND_TIMEOUT,
+        HelloPolicy::default(),
+        announcements,
+    )
+    .await
+}
 pub struct ServeHandle {
     pub local_addr: SocketAddr,
     stop: watch::Sender<bool>,
@@ -290,6 +318,27 @@ pub async fn start_with_hello_policy(
     send_timeout: Duration,
     policy: HelloPolicy,
 ) -> Result<ServeHandle, Error> {
+    start_with_hello_policy_and_announcements(
+        config,
+        gate,
+        handoff,
+        cleanup_interval,
+        send_timeout,
+        policy,
+        AnnouncementConfig::default(),
+    )
+    .await
+}
+
+async fn start_with_hello_policy_and_announcements(
+    config: Config,
+    gate: Option<watch::Receiver<bool>>,
+    handoff: Option<Arc<tokio::sync::Notify>>,
+    cleanup_interval: Duration,
+    send_timeout: Duration,
+    policy: HelloPolicy,
+    announcements: AnnouncementConfig,
+) -> Result<ServeHandle, Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -321,6 +370,7 @@ pub async fn start_with_hello_policy(
         ca: nova_pki::Ca::load(&config.state_dir.join("ca"))?,
         config: crate::pairing::PairingConfig::new(vec![local_addr.to_string()]),
     });
+    let (conv_tx, conv_rx) = mpsc::channel(256);
     let shared: Shared = Arc::new(Mutex::new((
         store,
         HashMap::<String, SessionEntry>::new(),
@@ -331,6 +381,7 @@ pub async fn start_with_hello_policy(
         INVENTORY_TIMEOUT,
         HashMap::new(),
         tokio::sync::broadcast::channel(64).0,
+        conv_tx,
     )));
     let handle_shared = shared.clone();
     let check = shared.clone();
@@ -378,8 +429,30 @@ pub async fn start_with_hello_policy(
     let brain_watch = brain.watch();
     let brain_override = Arc::new(Mutex::new(None));
     let handle_brain_override = brain_override.clone();
+    let announcement_idle = announcements.idle;
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
+        let (item_tx, item_rx) = mpsc::channel(256);
+        let speaker = Arc::new(AnnouncerSpeaker {
+            shared: shared.clone(),
+            brain: (brain_watch.clone(), brain_override.clone()),
+        });
+        let delivery = Arc::new(AnnouncerDelivery(shared.clone()));
+        let mut announcement_shutdown = shutdown.clone();
+        let (stop_announcer, stop_rx) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            let _ = announcement_shutdown.changed().await;
+            let _ = stop_announcer.send(());
+        });
+        tasks.spawn(crate::services::announcer::run(
+            announcement_idle,
+            item_rx,
+            conv_rx,
+            speaker,
+            delivery,
+            stop_rx,
+        ));
+        tasks.spawn(attention_feed(shared.clone(), item_tx, shutdown.clone()));
         #[cfg(unix)]
         {
             let operator_shared = shared.clone();
@@ -505,6 +578,7 @@ type SharedState = (
     Duration,
     HashMap<String, ControlEntry>,
     tokio::sync::broadcast::Sender<nova_proto::ControlAttentionChanged>,
+    mpsc::Sender<crate::services::announcer::ConvEvent>,
 );
 pub(crate) type Shared = Arc<Mutex<SharedState>>;
 pub(crate) struct ControlEntry {
@@ -538,6 +612,165 @@ impl Drop for DispatchGuard {
                 }
             }
             Err(error) => eprintln!("cancelled dispatch {} lock: {error}", self.id),
+        }
+    }
+}
+
+struct AnnouncerSpeaker {
+    shared: Shared,
+    brain: BrainSources,
+}
+impl crate::services::announcer::Speaker for AnnouncerSpeaker {
+    fn speak(&self, prompt: String) -> mpsc::Receiver<crate::services::announcer::SpeakEvent> {
+        use crate::services::{
+            announcer::SpeakEvent,
+            brain::{self, BrainEvent},
+            Actor,
+        };
+        let shared = self.shared.clone();
+        let client = self
+            .brain
+            .1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| self.brain.0.borrow().clone());
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let (events, mut incoming) = mpsc::unbounded_channel();
+            let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
+            let actor = Actor::Core;
+            let ask = brain::ask(&shared, client, &actor, &prompt, None, events, cancel_rx);
+            tokio::pin!(ask);
+            let result = loop {
+                tokio::select! {
+                    _ = tx.closed() => { let _ = cancel.send(()); return; }
+                    Some(event) = incoming.recv() => if let BrainEvent::Text { delta } = event { if tx.send(SpeakEvent::Delta(delta)).await.is_err() { let _ = cancel.send(()); return; } },
+                    result = &mut ask => break result,
+                }
+            };
+            while let Ok(event) = incoming.try_recv() {
+                if let BrainEvent::Text { delta } = event {
+                    if tx.send(SpeakEvent::Delta(delta)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            let event = match result {
+                Ok(answer) => SpeakEvent::Final {
+                    text: answer.text,
+                    aborted: answer.aborted,
+                },
+                Err(error) => SpeakEvent::Error {
+                    code: error.code,
+                    message: error.message,
+                },
+            };
+            let _ = tx.send(event).await;
+        });
+        rx
+    }
+}
+struct AnnouncerDelivery(Shared);
+impl crate::services::announcer::Delivery for AnnouncerDelivery {
+    fn online(&self) -> bool {
+        self.0.lock().is_ok_and(|g| !g.7.is_empty())
+    }
+    fn push(&self, chat_id: &str, event: &crate::services::announcer::SpeakEvent) -> bool {
+        use crate::services::announcer::SpeakEvent;
+        use nova_proto::{ControlChatOrigin, ControlChatPush, ControlChatPushKind};
+        let (kind, text, aborted, code, message) = match event {
+            SpeakEvent::Delta(text) => (
+                ControlChatPushKind::Delta,
+                Some(text.clone()),
+                None,
+                None,
+                None,
+            ),
+            SpeakEvent::Final { text, aborted } => (
+                ControlChatPushKind::Final,
+                Some(text.clone()),
+                Some(*aborted),
+                None,
+                None,
+            ),
+            SpeakEvent::Error { code, message } => (
+                ControlChatPushKind::Error,
+                None,
+                None,
+                Some(code.clone()),
+                Some(message.clone()),
+            ),
+        };
+        let envelope = Envelope::new(
+            format!("proactive-{chat_id}"),
+            "core",
+            None,
+            Message::ControlChatPush(ControlChatPush {
+                chat_id: chat_id.into(),
+                kind,
+                text,
+                aborted,
+                code,
+                message,
+                origin: ControlChatOrigin::Nova,
+            }),
+        );
+        let mut delivered = false;
+        if let Ok(guard) = self.0.lock() {
+            for control in guard.7.values() {
+                delivered |= control.sender.try_send(envelope.clone()).is_ok();
+            }
+        }
+        delivered
+    }
+}
+async fn attention_feed(
+    shared: Shared,
+    sender: mpsc::Sender<crate::services::announcer::ItemEvent>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    use crate::services::announcer::{AttentionItemSummary, ItemEvent};
+    let mut changes = shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .8
+        .subscribe();
+    let mut known = HashSet::new();
+    loop {
+        let current = shared
+            .lock()
+            .ok()
+            .and_then(|g| g.0.list_attention(true).ok());
+        if let Some(items) = current {
+            let ids: HashSet<_> = items.iter().map(|item| item.id).collect();
+            for id in known.difference(&ids) {
+                if sender.send(ItemEvent::Closed(*id)).await.is_err() {
+                    return;
+                }
+            }
+            for item in items {
+                if sender
+                    .send(ItemEvent::Open(AttentionItemSummary {
+                        id: item.id,
+                        node: item.node,
+                        session: item.session,
+                        kind: item.kind,
+                        title: item.title,
+                        detail: item.detail,
+                        question_id: item.question_id,
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            known = ids;
+        }
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            result = changes.recv() => if matches!(result, Err(tokio::sync::broadcast::error::RecvError::Closed)) { break; },
         }
     }
 }
@@ -960,6 +1193,13 @@ async fn control_connection(
             },
             event = session.next() => match event {
                 Ok(Event::Message(envelope)) if !matches!(envelope.message, Message::Heartbeat(_)) => {
+                    if let Message::ControlPresence(presence) = &envelope.message {
+                        if envelope.refusal().is_none() {
+                            let tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
+                            let _ = tx.send(crate::services::announcer::ConvEvent::Presence(presence.active)).await;
+                        }
+                        continue;
+                    }
                     if let Message::ControlTextCancel(cancel) = &envelope.message {
                         if envelope.refusal().is_none() {
                             if let Some((signal, mut done)) = chats.remove(&cancel.r#ref) {
@@ -1000,13 +1240,16 @@ async fn control_connection(
                     let request_id = envelope.id.clone();
                     let (chat_cancel, chat_rx) = watch::channel(false);
                     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                    let conv_tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
                     if matches!(envelope.message, Message::ControlTextInput(_)) {
+                        let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;
                         chats.insert(request_id.clone(), (chat_cancel.clone(), done_rx));
                     }
                     requests.spawn(async move {
                         if let Message::ControlTextInput(input) = &envelope.message {
                             if authorize(&id, envelope.message.type_name()) {
                                 control_chat(&shared, &id, &envelope.id, input, client, &sender, (cancel, chat_rx)).await;
+                                let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskFinished).await;
                                 drop(permit);
                                 let _ = done_tx.send(());
                                 return Some((request_id, chat_cancel));
@@ -1769,7 +2012,7 @@ mod tests {
                 store.insert_task(&Task { id: id.into(), node_id: "node".into(), kind: "exec.request".into(), request_json: request.clone(), state: TaskState::Running, created_at: now(), started_at: Some(now()), finished_at: None, exit_code: None, ttl_secs: Some(60) }).unwrap();
                 envelopes.push(nova_proto::decode_frame(&request).unwrap());
             }
-            let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT, HashMap::new(), tokio::sync::broadcast::channel(64).0)));
+            let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT, HashMap::new(), tokio::sync::broadcast::channel(64).0, mpsc::channel(256).0)));
             let (sender, receiver) = mpsc::channel(1);
             drop(receiver);
             forward_unwritten(&shared, "node", sender, envelopes).await;

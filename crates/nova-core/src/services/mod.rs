@@ -74,6 +74,7 @@ mod tests {
             Duration::from_secs(1),
             HashMap::new(),
             tokio::sync::broadcast::channel(64).0,
+            tokio::sync::mpsc::channel(256).0,
         )));
         let result = super::sessions::request(
             &shared,
