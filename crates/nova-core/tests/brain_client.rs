@@ -166,6 +166,9 @@ async fn timeout_waits_for_settle() {
         let prompt = recv(&mut r).await;
         response(&mut w, &prompt, json!({"disposition":"started"})).await;
         assert_eq!(recv(&mut r).await["type"], "abort");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished(), "timeout returned before settlement");
+        send(&mut w, json!({"type":"agent_settled"})).await;
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(1), task)
                 .await
@@ -173,7 +176,6 @@ async fn timeout_waits_for_settle() {
                 .unwrap(),
             Err(BrainError::Timeout)
         ));
-        send(&mut w, json!({"type":"agent_settled"})).await;
     })
     .await
 }
@@ -189,7 +191,7 @@ async fn pre_ack_abandonment(timeout_first: bool) {
         if !timeout_first { first.abort(); }
         assert_eq!(recv(&mut r).await["type"], "abort");
         let second = tokio::spawn(async move { client.ask("second", Duration::from_secs(3)).await });
-        assert_eq!(recv(&mut r).await["type"], "abort");
+        if !timeout_first { assert_eq!(recv(&mut r).await["type"], "abort"); }
         assert!(tokio::time::timeout(Duration::from_millis(50), recv(&mut r)).await.is_err(), "second prompt sent before old run settled");
         response(&mut w, &prompt, json!({"disposition":"started"})).await;
         send(&mut w, json!({"type":"agent_start"})).await;
@@ -241,6 +243,95 @@ async fn unanswered_prompt_bounds_next_gate() {
                 .await
                 .is_err()
         );
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unknown_prompt_dispositions_do_not_block_next_ask() {
+    bounded(async {
+        for data in [json!({}), json!({"disposition":"mystery"})] {
+            let (client, mut r, mut w) = setup();
+            let first = tokio::spawn({
+                let client = client.clone();
+                async move { client.ask("first", Duration::from_secs(2)).await }
+            });
+            let prompt = recv(&mut r).await;
+            response(&mut w, &prompt, data).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            first.abort();
+            assert_eq!(recv(&mut r).await["type"], "abort");
+            let second =
+                tokio::spawn(async move { client.ask("second", Duration::from_millis(300)).await });
+            let prompt = recv(&mut r).await;
+            assert_eq!(prompt["message"], "second");
+            response(&mut w, &prompt, json!({"disposition":"handled"})).await;
+            let last = recv(&mut r).await;
+            response(&mut w, &last, json!({"text":"answer"})).await;
+            assert_eq!(second.await.unwrap().unwrap().text, "answer");
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unanswered_run_recovers_after_inactivity() {
+    bounded(async {
+        let (client_io, brain) = tokio::io::duplex(16384);
+        let (r, w) = tokio::io::split(client_io);
+        let (br, mut bw) = tokio::io::split(brain);
+        let mut br = BufReader::new(br);
+        let client =
+            BrainClient::with_timeouts(r, w, Duration::from_millis(150), Duration::from_millis(50));
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move { client.ask("first", Duration::from_secs(2)).await }
+        });
+        assert_eq!(recv(&mut br).await["message"], "first");
+        first.abort();
+        assert_eq!(recv(&mut br).await["type"], "abort");
+        assert!(matches!(
+            client.ask("gated", Duration::from_millis(30)).await,
+            Err(BrainError::Timeout)
+        ));
+        assert_eq!(recv(&mut br).await["type"], "abort");
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(matches!(
+            client.ask("reset", Duration::from_millis(30)).await,
+            Err(BrainError::Timeout)
+        ));
+        assert_eq!(recv(&mut br).await["type"], "abort");
+        let next = tokio::spawn(async move { client.ask("next", Duration::from_secs(1)).await });
+        let prompt = recv(&mut br).await;
+        assert_eq!(prompt["message"], "next");
+        response(&mut bw, &prompt, json!({"disposition":"handled"})).await;
+        let last = recv(&mut br).await;
+        response(&mut bw, &last, json!({"text":"answer"})).await;
+        assert_eq!(next.await.unwrap().unwrap().text, "answer");
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unknown_disposition_after_start_keeps_gate_closed() {
+    bounded(async {
+        let (client, mut r, mut w) = setup();
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move { client.ask("first", Duration::from_secs(2)).await }
+        });
+        let prompt = recv(&mut r).await;
+        send(&mut w, json!({"type":"agent_start"})).await;
+        response(&mut w, &prompt, json!({"disposition":"unknown"})).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        first.abort();
+        assert_eq!(recv(&mut r).await["type"], "abort");
+        assert!(matches!(
+            client.ask("second", Duration::from_millis(50)).await,
+            Err(BrainError::Timeout)
+        ));
+        assert_eq!(recv(&mut r).await["type"], "abort");
+        send(&mut w, json!({"type":"agent_settled"})).await;
     })
     .await
 }

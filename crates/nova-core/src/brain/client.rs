@@ -15,6 +15,8 @@ use tokio::{
 
 const MAX_LINE: usize = 8 * 1024 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+const STUCK_RESET: Duration = Duration::from_secs(120);
+const ABORT_SETTLE_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum BrainError {
@@ -48,6 +50,9 @@ struct State {
     closed: bool,
     pending: Pending,
     prompt_id: Option<u64>,
+    run_since: Option<tokio::time::Instant>,
+    last_event: Option<tokio::time::Instant>,
+    agent_started: bool,
 }
 fn close(state: &Mutex<State>, closed: &watch::Sender<bool>) {
     let mut state = state.lock().unwrap();
@@ -84,12 +89,27 @@ pub struct BrainClient {
     closed: watch::Receiver<bool>,
     run: watch::Sender<RunState>,
     stop: watch::Sender<bool>,
+    stuck_reset: Duration,
+    abort_settle_wait: Duration,
 }
 
 impl BrainClient {
     pub fn new<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'static>(
+        reader: R,
+        writer: W,
+    ) -> Self {
+        Self::with_timeouts(reader, writer, STUCK_RESET, ABORT_SETTLE_WAIT)
+    }
+
+    #[doc(hidden)]
+    pub fn with_timeouts<
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    >(
         mut reader: R,
         mut writer: W,
+        stuck_reset: Duration,
+        abort_settle_wait: Duration,
     ) -> Self {
         let (lines, mut rx) = mpsc::unbounded_channel::<Value>();
         let (events, _) = broadcast::channel(1024);
@@ -141,11 +161,17 @@ impl BrainClient {
                                 Ok(value) => {
                                     {
                                         let mut state = reader_state.lock().unwrap();
+                                        if value["type"] != "response" {
+                                            state.last_event = Some(tokio::time::Instant::now());
+                                        }
                                         match value["type"].as_str() {
                                             Some("agent_start") => {
+                                                state.agent_started = true;
+                                                state.run_since = Some(tokio::time::Instant::now());
                                                 reader_run.send_replace(RunState::Running);
                                             }
                                             Some("agent_settled") => {
+                                                state.run_since = None;
                                                 reader_run.send_replace(RunState::Idle);
                                             }
                                             Some("response")
@@ -156,12 +182,26 @@ impl BrainClient {
                                                 if value["success"] != true
                                                     || value["data"]["disposition"] == "handled"
                                                 {
+                                                    state.run_since = None;
                                                     reader_run.send_replace(RunState::Idle);
                                                 } else if matches!(
                                                     value["data"]["disposition"].as_str(),
                                                     Some("started" | "queued")
                                                 ) {
+                                                    if *reader_run.borrow() != RunState::Running {
+                                                        state.run_since =
+                                                            Some(tokio::time::Instant::now());
+                                                    }
                                                     reader_run.send_replace(RunState::Running);
+                                                } else {
+                                                    eprintln!(
+                                                        "unrecognized brain prompt disposition: {}",
+                                                        value["data"]["disposition"]
+                                                    );
+                                                    if !state.agent_started {
+                                                        state.run_since = None;
+                                                        reader_run.send_replace(RunState::Idle);
+                                                    }
                                                 }
                                             }
                                             _ => {}
@@ -216,6 +256,8 @@ impl BrainClient {
             closed,
             run,
             stop,
+            stuck_reset,
+            abort_settle_wait,
         }
     }
 
@@ -243,12 +285,15 @@ impl BrainClient {
             let is_prompt = cmd["type"] == "prompt";
             if is_prompt {
                 state.prompt_id = Some(id);
+                state.run_since = Some(tokio::time::Instant::now());
+                state.agent_started = false;
                 self.run.send_replace(RunState::Pending);
             }
             if self.lines.send(cmd).is_err() {
                 state.pending.remove(&id);
                 if is_prompt {
                     state.prompt_id = None;
+                    state.run_since = None;
                     self.run.send_replace(RunState::Idle);
                 }
                 return Err(BrainError::Closed);
@@ -293,7 +338,27 @@ impl BrainClient {
         if *run.borrow_and_update() != RunState::Idle {
             let _ = self.lines.send(json!({"type":"abort"}));
             tokio::select! {
-                result = tokio::time::timeout_at(deadline, run.wait_for(|run| *run == RunState::Idle)) => { result.map_err(|_| BrainError::Timeout)?.map_err(|_| BrainError::Closed)?; }
+                result = tokio::time::timeout_at(deadline, run.wait_for(|run| *run == RunState::Idle)) => {
+                    match result {
+                        Ok(result) => { result.map_err(|_| BrainError::Closed)?; }
+                        Err(_) => {
+                            let mut state = self.state.lock().unwrap();
+                            if *self.run.borrow() != RunState::Idle {
+                                if let Some(since) = state.run_since {
+                                    let last = state.last_event.map_or(since, |event| event.max(since));
+                                    let elapsed = last.elapsed();
+                                    if elapsed >= self.stuck_reset {
+                                        eprintln!("brain run state reset after {} s without events", elapsed.as_secs());
+                                        state.run_since = None;
+                                        state.prompt_id = None;
+                                        self.run.send_replace(RunState::Idle);
+                                    }
+                                }
+                            }
+                            return Err(BrainError::Timeout);
+                        }
+                    }
+                }
                 _ = closed.wait_for(|closed| *closed) => return Err(BrainError::Closed),
             }
         }
@@ -355,7 +420,7 @@ impl BrainClient {
             _ => {
                 let _ = self.lines.send(json!({"type":"abort"}));
                 abort.0 = None;
-                let _ = tokio::time::timeout_at(deadline, async {
+                let _ = tokio::time::timeout(self.abort_settle_wait, async {
                     tokio::select! {
                         _ = run.wait_for(|run| *run == RunState::Idle) => {},
                         _ = closed.wait_for(|closed| *closed) => {},
