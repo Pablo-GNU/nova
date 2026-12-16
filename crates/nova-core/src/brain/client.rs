@@ -24,6 +24,8 @@ pub enum BrainError {
     Closed,
     #[error("brain command failed: {0}")]
     Command(String),
+    #[error("{0}")]
+    Model(String),
     #[error("brain operation timed out")]
     Timeout,
     #[error("invalid brain protocol: {0}")]
@@ -374,6 +376,8 @@ impl BrainClient {
                 tools: Vec::new(),
             };
             if disposition["disposition"] != "handled" {
+                let mut last_assistant_error = None;
+                let mut retry_error = None;
                 loop {
                     let event = tokio::select! {
                         event = events.recv() => event.map_err(|e| BrainError::Protocol(e.to_string()))?,
@@ -388,6 +392,23 @@ impl BrainClient {
                                 outcome.text.push_str(delta);
                             }
                         }
+                        Some("message_end") if event["message"]["role"] == "assistant" => {
+                            last_assistant_error = (event["message"]["stopReason"] == "error")
+                                .then(|| {
+                                    event["message"]["errorMessage"]
+                                        .as_str()
+                                        .unwrap_or("unknown error")
+                                        .to_owned()
+                                });
+                        }
+                        Some("auto_retry_end") if event["success"] == false => {
+                            retry_error = Some(
+                                event["finalError"]
+                                    .as_str()
+                                    .unwrap_or("unknown error")
+                                    .to_owned(),
+                            );
+                        }
                         Some("tool_execution_start") => {
                             if let Some(name) = event["toolName"].as_str() {
                                 outcome.tools.push(name.to_owned());
@@ -399,6 +420,9 @@ impl BrainClient {
                         }
                         _ => {}
                     }
+                }
+                if let Some(error) = retry_error.or(last_assistant_error) {
+                    return Err(BrainError::Model(error));
                 }
             }
             let last = self
@@ -412,7 +436,7 @@ impl BrainClient {
         let result = tokio::time::timeout_at(deadline, operation).await;
         match result {
             Ok(result) if !matches!(result, Err(BrainError::Timeout)) => {
-                if result.is_ok() {
+                if result.is_ok() || matches!(result, Err(BrainError::Model(_))) {
                     abort.0 = None;
                 }
                 result

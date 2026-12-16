@@ -72,6 +72,31 @@ async fn brain_ask_socket() {
 }
 
 #[tokio::test]
+async fn brain_ask_reports_model_error() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        let (client, fake) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(client);
+        server.set_brain_for_test(BrainClient::new(r, w));
+        let task = tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(fake);
+            let mut lines = BufReader::new(r).lines();
+            let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            for event in [json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}), json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"Codex error: unsupported model"}}), json!({"type":"agent_settled","aborted":false})] {
+                w.write_all(format!("{event}\n").as_bytes()).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+        assert_eq!(request(&dir, json!({"id":9,"op":"brain.ask","message":"hello"})).await, vec![json!({"id":9,"ok":false,"error":{"code":"model","message":"Codex error: unsupported model"}})]);
+        task.await.unwrap();
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn brain_limits_and_non_brain_read_limit() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let tmp = tempfile::tempdir().unwrap();

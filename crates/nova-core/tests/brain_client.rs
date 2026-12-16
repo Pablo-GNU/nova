@@ -62,6 +62,39 @@ async fn ask_started_and_handled() {
 }).await
 }
 #[tokio::test]
+async fn model_failures_and_last_assistant_message() {
+    bounded(async {
+        for (events, expected) in [
+            (vec![json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"model unavailable"}})], Some("model unavailable")),
+            (vec![json!({"type":"auto_retry_end","success":false,"finalError":"retry exhausted"})], Some("retry exhausted")),
+            (vec![json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"transient"}}), json!({"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}), json!({"type":"message_end","message":{"role":"user","stopReason":"error","errorMessage":"ignore"}})], None),
+        ] {
+            let (client, mut r, mut w) = setup();
+            let peer = tokio::spawn(async move {
+                let prompt = recv(&mut r).await;
+                response(&mut w, &prompt, json!({"disposition":"started"})).await;
+                for event in events { send(&mut w, event).await; }
+                send(&mut w, json!({"type":"agent_settled","aborted":false})).await;
+                if expected.is_none() {
+                    let next = recv(&mut r).await;
+                    assert_eq!(next["type"], "get_last_assistant_text");
+                    response(&mut w, &next, json!({"text":"answer"})).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            });
+            let result = client.ask("hello", Duration::from_secs(2)).await;
+            if let Some(message) = expected {
+                assert_eq!(format!("{:?}", result.unwrap_err()), format!("Model({message:?})"));
+            } else {
+                assert_eq!(result.unwrap().text, "answer");
+            }
+            peer.await.unwrap();
+        }
+    }).await
+}
+
+#[tokio::test]
 async fn dialog_is_broadcast_and_cancelled() {
     bounded(async {
         let (client, mut r, mut w) = setup();

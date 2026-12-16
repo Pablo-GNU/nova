@@ -365,6 +365,7 @@ mod server {
                     let code = match error {
                         BrainError::Timeout => "timeout",
                         BrainError::Closed => "unavailable",
+                        BrainError::Model(_) => "model",
                         _ => "internal",
                     };
                     serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":error.to_string()}})
