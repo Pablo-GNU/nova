@@ -792,6 +792,23 @@ mod tests {
     }
 
     #[test]
+    fn control_v1_types_are_restricted_to_control_roles() {
+        for kind in Message::KNOWN_TYPES
+            .iter()
+            .filter(|kind| kind.starts_with("control."))
+        {
+            let class = classify(kind);
+            assert!(class == Class::ControlOnly, "{kind}");
+            assert!(!inbound_allowed(Role::Node, &class), "{kind}");
+            assert!(inbound_allowed(Role::Control, &class), "{kind}");
+            assert!(!dialer_inbound_allowed(Role::Node, &class), "{kind}");
+            assert!(dialer_inbound_allowed(Role::Control, &class), "{kind}");
+            assert!(!outbound_allowed(Role::Node, &class), "{kind}");
+            assert!(outbound_allowed(Role::Control, &class), "{kind}");
+        }
+    }
+
+    #[test]
     fn child_origins_follow_the_rule() {
         let n = |id: &str, role| Peer {
             id: id.into(),

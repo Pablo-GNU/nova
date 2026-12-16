@@ -1,0 +1,87 @@
+use nova_proto::*;
+use serde_json::{json, Value};
+
+fn envelope(kind: &str, payload: Value) -> Envelope {
+    decode_frame(&json!({"v":1,"id":"a","node":"n","type":kind,"payload":payload}).to_string())
+        .unwrap()
+}
+
+#[test]
+fn control_kinds_round_trip() {
+    let item = json!({"id":1,"node":"n","session":"s","kind":"notice","title":"t","cwd":"/","since":1,"created_at":2,"updated_at":3});
+    let counts = json!({"needs_you":1,"failed":0,"finished":0,"notice":0,"attention":1});
+    for (kind, payload) in [
+        (
+            "control.text.input",
+            json!({"text":"hello","timeout_secs":1}),
+        ),
+        (
+            "control.text.reply",
+            json!({"ref":"a","kind":"delta","text":"hi"}),
+        ),
+        ("control.attention.list", json!({"all":true})),
+        (
+            "control.attention.list.result",
+            json!({"items":[item.clone()],"counts":counts.clone()}),
+        ),
+        (
+            "control.attention.resolve",
+            json!({"attention_id":1,"note":"ok","dismiss":true}),
+        ),
+        ("control.attention.resolve.result", json!({"ok":true})),
+        (
+            "control.attention.changed",
+            json!({"counts":counts,"item":item}),
+        ),
+        ("control.session.list", json!({"node":"n"})),
+        ("control.session.list.result", json!({"sessions":[]})),
+        ("control.session.open", json!({"node":"n","cwd":"/"})),
+        ("control.session.open.result", json!({"session":"s"})),
+        (
+            "control.session.send",
+            json!({"node":"n","session":"s","message":"hi"}),
+        ),
+        ("control.session.send.result", json!({"accepted":true})),
+        ("control.session.read", json!({"node":"n","session":"s"})),
+        (
+            "control.session.read.result",
+            json!({"state":"idle","seq":0,"records":[],"questions":[]}),
+        ),
+        (
+            "control.session.answer",
+            json!({"node":"n","session":"s","question":"q","confirmed":true}),
+        ),
+        ("control.session.answer.result", json!({"ok":true})),
+        ("control.session.close", json!({"node":"n","session":"s"})),
+        ("control.session.close.result", json!({"ok":true})),
+    ] {
+        let e = envelope(kind, payload);
+        assert!(!matches!(e.message, Message::Unknown(_)), "{kind}");
+        assert_eq!(e.refusal(), None, "{kind}");
+        assert_eq!(decode_frame(&encode_frame(&e).unwrap()).unwrap(), e);
+    }
+}
+
+#[test]
+fn control_text_validation_and_error_codes() {
+    for text in [String::new(), "x".repeat(48 * 1024 + 1)] {
+        assert_eq!(
+            envelope("control.text.input", json!({"text":text})).refusal(),
+            Some(ErrorCode::Invalid)
+        );
+    }
+    assert_eq!(
+        envelope("control.text.input", json!({"text":"x".repeat(48*1024)})).refusal(),
+        None
+    );
+    let bad = json!({"v":1,"id":"a","node":"n","type":"control.text.reply","payload":{"ref":"a","kind":"bad"}}).to_string();
+    assert!(decode_frame(&bad).is_err());
+    for (code, expected) in [
+        ("busy", ErrorCode::Busy),
+        ("unauthorized", ErrorCode::Unauthorized),
+        ("future", ErrorCode::Unknown),
+    ] {
+        let e = envelope("error", json!({"code":code,"message":"m","ref":null}));
+        assert!(matches!(e.message, Message::Error(p) if p.code == expected));
+    }
+}

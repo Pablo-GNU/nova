@@ -29,9 +29,12 @@ use serde_json::Value;
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.4).
+/// Highest minor version this crate speaks (wire 1.5).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 4;
+pub const PROTOCOL_MINOR: u64 = 5;
+
+/// Maximum UTF-8 bytes in control text input.
+pub const MAX_CONTROL_TEXT_BYTES: usize = 48 * 1024;
 
 /// Maximum UTF-8 byte length of an attention detail.
 pub const MAX_ATTENTION_DETAIL_BYTES: usize = 16_384;
@@ -139,6 +142,28 @@ impl Envelope {
             return Some(ErrorCode::Unsupported);
         }
         let invalid = match &self.message {
+            Message::ControlTextInput(r) => {
+                r.text.is_empty()
+                    || r.text.len() > MAX_CONTROL_TEXT_BYTES
+                    || r.timeout_secs.is_some_and(|n| !(1..=1800).contains(&n))
+            }
+            Message::ControlSessionList(r) => r.node.is_empty(),
+            Message::ControlSessionOpen(r) => r.node.is_empty() || r.request.cwd.is_empty(),
+            Message::ControlSessionSend(r) => r.node.is_empty() || r.request.session.is_empty(),
+            Message::ControlSessionRead(r) => r.node.is_empty() || r.request.session.is_empty(),
+            Message::ControlSessionClose(r) => r.node.is_empty() || r.request.session.is_empty(),
+            Message::ControlSessionAnswer(r) => {
+                r.node.is_empty()
+                    || r.request.session.is_empty()
+                    || usize::from(r.request.confirmed.is_some())
+                        + usize::from(r.request.value.is_some())
+                        + usize::from(r.request.cancelled.is_some())
+                        != 1
+            }
+            Message::ControlSessionReadResult(r) => {
+                r.records.iter().any(|r| !r.record.is_object())
+                    || r.questions.iter().any(|q| !q.is_object())
+            }
             Message::AttentionEvent(r) => {
                 r.session.is_empty()
                     || r.detail

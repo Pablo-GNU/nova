@@ -116,6 +116,25 @@ messages! {
     SessionClose(SessionClose) = "session.close" ["session"],
     SessionCloseResult(SessionCloseResult) = "session.close.result" ["ok"],
     AttentionEvent(AttentionEvent) = "attention.event" ["session", "kind", "title", "cwd", "since", "detail", "question_id"],
+    ControlTextInput(ControlTextInput) = "control.text.input" ["text", "timeout_secs"],
+    ControlTextReply(ControlTextReply) = "control.text.reply" ["ref", "kind", "text", "tool", "aborted", "code", "message"],
+    ControlAttentionList(ControlAttentionList) = "control.attention.list" ["all"],
+    ControlAttentionListResult(ControlAttentionListResult) = "control.attention.list.result" ["items", "counts"],
+    ControlAttentionResolve(ControlAttentionResolve) = "control.attention.resolve" ["attention_id", "note", "dismiss"],
+    ControlAttentionResolveResult(SessionCloseResult) = "control.attention.resolve.result" ["ok"],
+    ControlAttentionChanged(ControlAttentionChanged) = "control.attention.changed" ["counts", "item"],
+    ControlSessionList(ControlSessionList) = "control.session.list" ["node"],
+    ControlSessionListResult(SessionListResult) = "control.session.list.result" ["sessions"],
+    ControlSessionOpen(ControlSessionOpen) = "control.session.open" ["node", "cwd", "title", "prompt"],
+    ControlSessionOpenResult(SessionOpenResult) = "control.session.open.result" ["session"],
+    ControlSessionSend(ControlSessionSend) = "control.session.send" ["node", "session", "message"],
+    ControlSessionSendResult(SessionSendResult) = "control.session.send.result" ["accepted"],
+    ControlSessionRead(ControlSessionRead) = "control.session.read" ["node", "session", "since_seq", "max"],
+    ControlSessionReadResult(SessionReadResult) = "control.session.read.result" ["state", "seq", "records", "questions"],
+    ControlSessionAnswer(ControlSessionAnswer) = "control.session.answer" ["node", "session", "question", "confirmed", "value", "cancelled"],
+    ControlSessionAnswerResult(SessionAnswerResult) = "control.session.answer.result" ["ok"],
+    ControlSessionClose(ControlSessionClose) = "control.session.close" ["node", "session"],
+    ControlSessionCloseResult(SessionCloseResult) = "control.session.close.result" ["ok"],
     Error(ErrorPayload) = "error" ["code", "message", "ref"],
 }
 
@@ -517,6 +536,109 @@ pub struct SessionClose {
 pub struct SessionCloseResult {
     pub ok: bool,
 }
+
+/// Control input; the envelope id identifies the streamed conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlTextInput {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlTextReplyKind {
+    Delta,
+    Tool,
+    Final,
+    Error,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlTextReply {
+    #[serde(rename = "ref")]
+    pub r#ref: String,
+    pub kind: ControlTextReplyKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aborted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlAttentionList {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all: Option<bool>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlAttentionItem {
+    pub id: i64,
+    pub node: String,
+    pub session: String,
+    pub kind: String,
+    pub title: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<String>,
+    pub since: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlAttentionCounts {
+    pub needs_you: u64,
+    pub failed: u64,
+    pub finished: u64,
+    pub notice: u64,
+    pub attention: u64,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlAttentionListResult {
+    pub items: Vec<ControlAttentionItem>,
+    pub counts: ControlAttentionCounts,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlAttentionResolve {
+    pub attention_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismiss: Option<bool>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlAttentionChanged {
+    pub counts: ControlAttentionCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<ControlAttentionItem>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSessionList {
+    pub node: String,
+}
+macro_rules! control_session {
+    ($name:ident, $inner:ty) => {
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        pub struct $name {
+            pub node: String,
+            #[serde(flatten)]
+            pub request: $inner,
+        }
+    };
+}
+control_session!(ControlSessionOpen, SessionOpen);
+control_session!(ControlSessionSend, SessionSend);
+control_session!(ControlSessionRead, SessionRead);
+control_session!(ControlSessionAnswer, SessionAnswer);
+control_session!(ControlSessionClose, SessionClose);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
