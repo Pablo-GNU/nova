@@ -59,6 +59,7 @@ mod tests {
             Duration::from_secs(1),
             HashMap::new(),
             Duration::from_secs(1),
+            HashMap::new(),
         )));
         let result = super::sessions::request(
             &shared,

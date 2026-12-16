@@ -998,6 +998,9 @@ mod server {
                     if let Some(session) = guard.1.get(&node_id) {
                         session.revoked.notify_one();
                     }
+                    if let Some(control) = guard.7.get(&node_id) {
+                        control.revoked.notify_one();
+                    }
                     return Response {
                         id: request.id,
                         ok: true,

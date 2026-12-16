@@ -66,6 +66,14 @@ because tasks have no result field. Stream output and non-final fs results are i
 Unknown certificates are rejected as not enrolled (the link dialer can retry); revoked
 certificates are refused permanently. `daemon::serve::start` exposes an in-process handle.
 
+## Control connections
+
+Approved controls connect over mTLS and are tracked separately from node delivery sessions.
+They retain heartbeats and can list, resolve, or dismiss attention items; requests are handled
+independently and replies reference the request envelope. Attention updates are audited as
+`control:<id>`. Other control operations currently return `unsupported`; chat, sessions,
+request limits, and attention push are deferred to later T4 steps.
+
 ## Operator socket
 
 On Unix, `serve` listens at `<state-dir>/operator.sock` with mode `0600` for the core user. A stale socket is removed on startup only if connecting is refused; a live listener or non-socket path is never replaced. The socket may remain after shutdown and is recovered on the next start. Serve refuses a state directory with group or other permission bits; the private directory protects the bind-to-chmod interval. Each peer's UID must match the core's effective UID. Requests are limited to 64 KiB per line; oversized requests receive `invalid: request too large` and the connection closes.

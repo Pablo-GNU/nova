@@ -329,6 +329,7 @@ pub async fn start_with_hello_policy(
         send_timeout,
         HashMap::<String, u64>::new(),
         INVENTORY_TIMEOUT,
+        HashMap::new(),
     )));
     let handle_shared = shared.clone();
     let check = shared.clone();
@@ -499,8 +500,15 @@ type SharedState = (
     Duration,
     HashMap<String, u64>,
     Duration,
+    HashMap<String, ControlEntry>,
 );
 pub(crate) type Shared = Arc<Mutex<SharedState>>;
+pub(crate) struct ControlEntry {
+    sender: mpsc::Sender<Envelope>,
+    replaced: Arc<Notify>,
+    pub(crate) revoked: Arc<Notify>,
+}
+
 struct DispatchGuard {
     shared: Shared,
     id: String,
@@ -545,7 +553,12 @@ async fn connection(
         Ok::<_, nova_link::LinkError>((session, negotiated.accepted_minor))
     };
     let (mut session, accepted_minor) = tokio::select! { _ = shutdown.changed() => return, result = setup => match result { Ok(s) => s, Err(e) => { eprintln!("connection: {e}"); return; } } };
-    let id = session.peer().expect("TLS peer").id.clone();
+    let peer = session.peer().expect("TLS peer");
+    let id = peer.id.clone();
+    if peer.role == nova_proto::Role::Control {
+        control_connection(session, shared, shutdown, id, heartbeat_send_timeout).await;
+        return;
+    }
     let replaced = Arc::new(Notify::new());
     let revoked = Arc::new(Notify::new());
     let (child_online, mut child_events) = mpsc::unbounded_channel();
@@ -850,6 +863,160 @@ async fn connection(
             handoff.notify_one();
         }
     }
+}
+
+fn authorize(_control_id: &str, kind: &str) -> bool {
+    matches!(
+        kind,
+        "control.text.input"
+            | "control.attention.list"
+            | "control.attention.resolve"
+            | "control.session.list"
+            | "control.session.open"
+            | "control.session.send"
+            | "control.session.read"
+            | "control.session.answer"
+            | "control.session.close"
+    )
+}
+
+async fn control_connection(
+    mut session: nova_link::Session,
+    shared: Shared,
+    mut shutdown: watch::Receiver<bool>,
+    id: String,
+    heartbeat_send_timeout: Duration,
+) {
+    let replaced = Arc::new(Notify::new());
+    let revoked = Arc::new(Notify::new());
+    let (sender, mut receiver) = mpsc::channel(64);
+    {
+        let Ok(mut guard) = shared.lock() else { return };
+        if let Err(error) = Runtime::new(&guard.0).node_online(&id, now()) {
+            eprintln!("control {id}: online: {error}");
+            return;
+        }
+        if let Some(old) = guard.7.insert(
+            id.clone(),
+            ControlEntry {
+                sender: sender.clone(),
+                replaced: replaced.clone(),
+                revoked: revoked.clone(),
+            },
+        ) {
+            old.replaced.notify_one();
+        }
+    }
+    let mut heartbeat = session.heartbeat_interval().map(|interval| {
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick
+    });
+    let mut requests = JoinSet::new();
+    let reason = loop {
+        tokio::select! {
+            _ = shutdown.changed() => break "shutdown",
+            _ = revoked.notified() => break "revoked",
+            _ = replaced.notified() => break "replaced",
+            _ = async { match &mut heartbeat { Some(tick) => { tick.tick().await; }, None => std::future::pending().await } } => {
+                let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+                if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send_heartbeat(ts)).await, Ok(Ok(()))) { break "heartbeat send failed"; }
+            },
+            reply = receiver.recv() => match reply {
+                Some(reply) => if session.send(&reply).await.is_err() { break "delivery failed"; },
+                None => break "disconnected",
+            },
+            event = session.next() => match event {
+                Ok(Event::Message(envelope)) if !matches!(envelope.message, Message::Heartbeat(_)) => {
+                    let shared = shared.clone();
+                    let sender = sender.clone();
+                    let id = id.clone();
+                    requests.spawn(async move {
+                        let reply = control_request(&shared, &id, envelope);
+                        let _ = sender.send(reply).await;
+                    });
+                },
+                Ok(Event::Offline) | Err(_) => break "disconnect",
+                _ => {},
+            },
+            Some(_) = requests.join_next(), if !requests.is_empty() => {},
+        }
+    };
+    requests.abort_all();
+    while requests.join_next().await.is_some() {}
+    if let Ok(mut guard) = shared.lock() {
+        if guard
+            .7
+            .get(&id)
+            .is_some_and(|entry| entry.sender.same_channel(&sender))
+        {
+            guard.7.remove(&id);
+            if let Err(error) = Runtime::new(&guard.0).node_offline(&id, reason, now()) {
+                eprintln!("control {id}: offline: {error}");
+            }
+        }
+    }
+}
+
+fn control_request(shared: &Shared, id: &str, request: Envelope) -> Envelope {
+    use crate::services::{attention, Actor, ServiceError};
+    use nova_proto::{ErrorCode, ErrorPayload, SessionCloseResult};
+    let request_id = request.id;
+    let kind = request.message.type_name();
+    let result: Result<Message, ServiceError> = if !authorize(id, kind) {
+        Err(ServiceError {
+            code: "unsupported".into(),
+            message: "unsupported control operation".into(),
+        })
+    } else {
+        match request.message {
+            Message::ControlAttentionList(list) => {
+                attention::list(shared, list.all.unwrap_or(false)).and_then(|value| {
+                    serde_json::from_value(value)
+                        .map(Message::ControlAttentionListResult)
+                        .map_err(|error| ServiceError {
+                            code: "internal".into(),
+                            message: error.to_string(),
+                        })
+                })
+            }
+            Message::ControlAttentionResolve(resolve) => {
+                let actor = Actor::Control(id.into());
+                let result = if resolve.dismiss.unwrap_or(false) {
+                    attention::dismiss(shared, &actor, resolve.attention_id)
+                } else {
+                    attention::resolve(shared, &actor, resolve.attention_id, resolve.note)
+                };
+                result.map(|()| {
+                    Message::ControlAttentionResolveResult(SessionCloseResult { ok: true })
+                })
+            }
+            _ => Err(ServiceError {
+                code: "unsupported".into(),
+                message: "unsupported control operation".into(),
+            }),
+        }
+    };
+    let message = result.unwrap_or_else(|error| {
+        let code = match error.code.as_str() {
+            "not_found" => ErrorCode::NotFound,
+            "invalid" => ErrorCode::Invalid,
+            "unauthorized" => ErrorCode::Unauthorized,
+            "unsupported" => ErrorCode::Unsupported,
+            _ => ErrorCode::Internal,
+        };
+        Message::Error(ErrorPayload {
+            code,
+            message: error.message,
+            r#ref: Some(request_id.clone()),
+        })
+    });
+    Envelope::new(
+        format!("reply-{request_id}"),
+        "core",
+        Some(request_id),
+        message,
+    )
 }
 
 fn drain_child(
@@ -1324,6 +1491,24 @@ async fn forward_unwritten(
 mod tests {
     use super::*;
 
+    #[test]
+    fn control_authorization_allows_v1_requests() {
+        for kind in [
+            "control.text.input",
+            "control.attention.list",
+            "control.attention.resolve",
+            "control.session.list",
+            "control.session.open",
+            "control.session.send",
+            "control.session.read",
+            "control.session.answer",
+            "control.session.close",
+        ] {
+            assert!(authorize("any-control", kind), "{kind}");
+        }
+        assert!(!authorize("any-control", "exec.request"));
+    }
+
     #[tokio::test]
     async fn closed_replacement_recovers_all_unwritten_tasks() {
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -1341,7 +1526,7 @@ mod tests {
                 store.insert_task(&Task { id: id.into(), node_id: "node".into(), kind: "exec.request".into(), request_json: request.clone(), state: TaskState::Running, created_at: now(), started_at: Some(now()), finished_at: None, exit_code: None, ttl_secs: Some(60) }).unwrap();
                 envelopes.push(nova_proto::decode_frame(&request).unwrap());
             }
-            let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT)));
+            let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT, HashMap::new())));
             let (sender, receiver) = mpsc::channel(1);
             drop(receiver);
             forward_unwritten(&shared, "node", sender, envelopes).await;
