@@ -1,4 +1,29 @@
 (() => {
+// Escape before introducing the small set of markup elements supported by Nova.
+function renderMarkdown(text) {
+  const escaped = String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  const inline = line => line.replace(/`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g,
+    (_, code, bold, italic) => code !== undefined ? `<code>${code}</code>` :
+      bold !== undefined ? `<strong>${bold}</strong>` : `<em>${italic}</em>`);
+  let result = '', list = null, previousText = false;
+  for (const line of escaped.split('\n')) {
+    const match = line.match(/^\s*(?:(-)|\d+\.)\s+(.+)$/);
+    const kind = match ? (match[1] ? 'ul' : 'ol') : null;
+    if (list && list !== kind) { result += `</${list}>`; list = null; }
+    if (kind) {
+      if (!list) { result += `<${kind}>`; list = kind; }
+      result += `<li>${inline(match[2])}</li>`;
+      previousText = false;
+    } else {
+      if (previousText) result += '<br>';
+      result += inline(line);
+      previousText = true;
+    }
+  }
+  if (list) result += `</${list}>`;
+  return result;
+}
 // Geometry and self-measuring layout ported from the approved 04 artboard.
 const FACE_BOXES={pablo:{x:.10,y:0,width:.80,height:.73},gentle:{x:0,y:.17,width:1,height:.68}};
 const FACE_MARGIN=8;
@@ -126,7 +151,8 @@ function addHistory({who, text}) {
   path.setAttribute('class', 'shape' + (who === 'user' ? ' user' : ''));
   svg.append(path);
   const span = document.createElement('span');
-  span.textContent = text;
+  if (who === 'user') span.textContent = text;
+  else span.innerHTML = renderMarkdown(text);
   item.append(svg, span);
   history.append(item);
   relayout();
@@ -141,7 +167,7 @@ function setCurrent({text = '', streaming = false, ping = false, options = []}) 
   const scrollToBottom = following && (streaming || currentStreaming);
   const previousScrollTop = span.scrollTop;
   currentStreaming = Boolean(streaming);
-  span.textContent = text;
+  span.innerHTML = renderMarkdown(text);
   current.classList.toggle('streaming', Boolean(streaming));
   let sticker = current.querySelector('.burst');
   if (ping && !sticker) {
@@ -216,6 +242,6 @@ function measure() {
     'halfLine', 'doubleScrollbars', 'deadScrollbars', 'currentLines'];
   return Object.fromEntries(keys.map(key => [key, Number(frame.dataset[key] || 0)]));
 }
-window.Comic = {init, addHistory, setCurrent, clearCurrent, setState, setTheme, relayout, measure, shouldFollow, slotFor, balloonRect};
+window.Comic = {init, addHistory, setCurrent, clearCurrent, setState, setTheme, relayout, measure, shouldFollow, slotFor, balloonRect, renderMarkdown};
 
 })();

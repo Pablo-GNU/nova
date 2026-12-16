@@ -1,0 +1,14 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const window = {};
+vm.runInNewContext(fs.readFileSync('apps/nova-control/dist/comic.js', 'utf8'), {window});
+const render = window.Comic.renderMarkdown;
+assert.equal(typeof render, 'function');
+assert.equal(render('**bold** and *italic* and `code`'), '<strong>bold</strong> and <em>italic</em> and <code>code</code>');
+assert.equal(render('<img src=x onerror=alert(1)> & "x"'), '&lt;img src=x onerror=alert(1)&gt; &amp; &quot;x&quot;');
+assert.equal(render('one\ntwo\n- first\n- second\n1. third\n2. fourth'), 'one<br>two<ul><li>first</li><li>second</li></ul><ol><li>third</li><li>fourth</li></ol>');
+assert.equal(render('[link](https://example.com)'), '[link](https://example.com)');
+assert.equal(render('`**literal**`'), '<code>**literal**</code>');
+assert.equal(render('- one\nafter\nnext'), '<ul><li>one</li></ul>after<br>next');
+console.log('markdown: 6 passed');
