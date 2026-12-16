@@ -47,4 +47,30 @@ comic.setCurrent({text: 'new message', streaming: true});
 assert.equal(span.scrollTop, 200, 'new message resumes following');
 input.fire('input');
 assert.equal(input.scrollTop, 100, 'typing at end follows the input');
-console.log('comic scroll, balloon font and public API: 3 passed');
+// The real adapter relayouts again after each delta; measuring with height:auto
+// temporarily removes overflow and browsers clamp the visible span's scrollTop.
+const source = fs.readFileSync('apps/nova-control/dist/comic.js', 'utf8');
+const app = fs.readFileSync('apps/nova-control/dist/app.js', 'utf8');
+const html = fs.readFileSync('apps/nova-control/dist/index.html', 'utf8');
+assert.match(html, /<div class="balloon nova-line"[\s\S]*?<span tabindex="0"/);
+assert.match(css, /\.nova-line>span\{[^}]*overflow-y:auto/);
+assert.match(app, /Comic\.setCurrent\(\{text: currentText, streaming: true\}\);\s*Comic\.setState\('speaking'\)/);
+let top = 80, height = '20px';
+const measuredSpan = {scrollHeight: 100, get scrollTop() { return top; },
+  set scrollTop(value) { top = Math.max(0, Math.min(value, height === 'auto' ? 0 : 80)); },
+  style: {get height() { return height; }, set height(value) { height = value; if (value === 'auto') top = 0; }}};
+const measuredBalloon = {querySelector: () => measuredSpan};
+const measuredFrame = {classList: {contains: () => false, remove() {}, add() {}},
+  querySelector(selector) { return ({'.history-scroll': {}, '.nova-line': measuredBalloon, '.composer .input': null, '.thought': null})[selector]; }};
+const layoutSource = source.slice(source.indexOf('function wholeLines('), source.indexOf('function historyPriority(')) + '\n' +
+  source.slice(source.indexOf('function prepareLines('), source.indexOf('function draw(')) + '\n' +
+  source.slice(source.indexOf('function setState('), source.indexOf('function setTheme('));
+const layout = {frame: measuredFrame, requireFrame() {}, getComputedStyle: () => ({lineHeight: '20', paddingTop: '0', paddingBottom: '0'}),
+  relayout() { layout.prepareLines(measuredFrame); }};
+vm.runInNewContext(layoutSource, layout);
+layout.setState('speaking');
+assert.equal(measuredSpan.scrollTop, 80, 'post-delta state relayout preserves the visible balloon scroll');
+measuredSpan.scrollTop = 30;
+layout.setState('speaking');
+assert.equal(measuredSpan.scrollTop, 30, 'state relayout preserves a manual reading position');
+console.log('comic scroll, balloon font and public API: 4 passed');
