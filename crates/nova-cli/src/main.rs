@@ -48,6 +48,11 @@ enum Command {
         #[arg(long)]
         allow_sessions: bool,
     },
+    /// Manage Gentle Shell sessions on a node
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
     /// Inspect, list, read and write files on a node
     Fs {
         #[command(subcommand)]
@@ -89,6 +94,56 @@ enum Command {
         #[command(subcommand)]
         command: NodeCommand,
     },
+}
+#[derive(Subcommand)]
+enum SessionCommand {
+    /// List sessions
+    List { node: String },
+    /// Open a session
+    Open {
+        node: String,
+        cwd: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, conflicts_with = "prompt_file")]
+        prompt: Option<String>,
+        #[arg(long)]
+        prompt_file: Option<PathBuf>,
+    },
+    /// Send a message (use - to read stdin)
+    Send {
+        node: String,
+        session: String,
+        #[arg(required = true, allow_hyphen_values = true)]
+        message: Vec<String>,
+    },
+    /// Read records and open questions
+    Read {
+        node: String,
+        session: String,
+        #[arg(long)]
+        since: Option<u64>,
+        #[arg(long)]
+        max: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Answer a question with exactly one choice
+    Answer {
+        node: String,
+        session: String,
+        question: String,
+        #[arg(long, group = "choice", required = true)]
+        yes: bool,
+        #[arg(long, group = "choice")]
+        no: bool,
+        #[arg(long, group = "choice")]
+        value: Option<String>,
+        #[arg(long, group = "choice")]
+        cancel: bool,
+    },
+    /// Close a session
+    Close { node: String, session: String },
 }
 #[derive(Subcommand)]
 enum FsCommand {
@@ -168,6 +223,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             allow_write,
             allow_sessions,
         } => return mcp::serve(&dir, allow_exec, allow_write, allow_sessions),
+        Command::Session { command } => return session(&dir, command),
         Command::Fs {
             command: FsCommand::Stat { node, path },
         } => return fs_stat(&dir, &node, &path),
@@ -339,6 +395,201 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     }
     Ok(0)
 }
+#[cfg(unix)]
+fn session(
+    dir: &std::path::Path,
+    command: SessionCommand,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let mut request = json!({"id":1,"op":"session"});
+    let mut raw = false;
+    let action = match command {
+        SessionCommand::List { node } => {
+            request["node"] = json!(node);
+            "list"
+        }
+        SessionCommand::Open {
+            node,
+            cwd,
+            title,
+            prompt,
+            prompt_file,
+        } => {
+            request["node"] = json!(node);
+            request["cwd"] = json!(cwd);
+            if let Some(title) = title {
+                request["title"] = json!(title);
+            }
+            if let Some(prompt) = prompt.or(prompt_file.map(std::fs::read_to_string).transpose()?) {
+                request["prompt"] = json!(prompt);
+            }
+            "open"
+        }
+        SessionCommand::Send {
+            node,
+            session,
+            message,
+        } => {
+            use std::io::Read;
+            let message = if message == ["-"] {
+                let mut text = String::new();
+                std::io::stdin().read_to_string(&mut text)?;
+                text
+            } else {
+                message.join(" ")
+            };
+            request["node"] = json!(node);
+            request["session"] = json!(session);
+            request["message"] = json!(message);
+            "send"
+        }
+        SessionCommand::Read {
+            node,
+            session,
+            since,
+            max,
+            json,
+        } => {
+            request["node"] = json!(node);
+            request["session"] = json!(session);
+            if let Some(since) = since {
+                request["since_seq"] = json!(since);
+            }
+            if let Some(max) = max {
+                request["max"] = json!(max);
+            }
+            raw = json;
+            "read"
+        }
+        SessionCommand::Answer {
+            node,
+            session,
+            question,
+            yes,
+            no,
+            value,
+            cancel,
+        } => {
+            request["node"] = json!(node);
+            request["session"] = json!(session);
+            request["question"] = json!(question);
+            if yes || no {
+                request["confirmed"] = json!(yes);
+            } else if let Some(value) = value {
+                request["value"] = json!(value);
+            } else if cancel {
+                request["cancelled"] = json!(true);
+            }
+            "answer"
+        }
+        SessionCommand::Close { node, session } => {
+            request["node"] = json!(node);
+            request["session"] = json!(session);
+            "close"
+        }
+    };
+    request["action"] = json!(action);
+    let response = Operator::connect(dir, &request)?.read()?;
+    let result = response.get("result").ok_or("missing result")?;
+    match action {
+        "list" => {
+            let sessions = result["sessions"].as_array().ok_or("missing sessions")?;
+            if sessions.is_empty() {
+                stdoutln!("no sessions");
+            } else {
+                stdoutln!("ID\tSTATE\tTITLE\tCWD");
+                for row in sessions {
+                    stdoutln!(
+                        "{}\t{}\t{}\t{}",
+                        safe(row["id"].as_str().unwrap_or("")),
+                        safe(row["state"].as_str().unwrap_or("")),
+                        safe(row["title"].as_str().unwrap_or("")),
+                        safe(row["cwd"].as_str().unwrap_or(""))
+                    );
+                }
+            }
+        }
+        "open" => stdoutln!(
+            "{}",
+            safe(result["session"].as_str().ok_or("missing session")?)
+        ),
+        "send" => stdoutln!(
+            "{}",
+            if result["accepted"].as_bool().ok_or("missing accepted")? {
+                "sent"
+            } else {
+                "not accepted"
+            }
+        ),
+        "answer" => stdoutln!(
+            "answered ({})",
+            if result["ok"].as_bool().ok_or("missing answer result")? {
+                "resolved"
+            } else {
+                "unconfirmed"
+            }
+        ),
+        "close" => stdoutln!("closed"),
+        "read" if raw => stdoutln!("{}", serde_json::to_string_pretty(result)?),
+        "read" => {
+            for entry in result["records"].as_array().ok_or("missing records")? {
+                print_session_record(&entry["record"])?;
+            }
+            for question in result["questions"].as_array().ok_or("missing questions")? {
+                stdoutln!(
+                    "? {}: {}",
+                    safe(question["id"].as_str().unwrap_or("")),
+                    safe(
+                        question["title"]
+                            .as_str()
+                            .or_else(|| question["message"].as_str())
+                            .unwrap_or("")
+                    )
+                );
+            }
+            stdoutln!("seq: {}", result["seq"].as_u64().ok_or("missing seq")?);
+        }
+        _ => unreachable!(),
+    }
+    Ok(0)
+}
+
+#[cfg(unix)]
+fn print_session_record(record: &serde_json::Value) -> Result<(), StdoutError> {
+    let kind = record["type"].as_str().unwrap_or("unknown");
+    let message = &record["message"];
+    if let Some(tool) = record["toolName"]
+        .as_str()
+        .or_else(|| record["tool_name"].as_str())
+    {
+        stdoutln!("· {}", safe(tool));
+    } else if message["role"] == "assistant" {
+        if let Some(text) = message["content"].as_str() {
+            stdoutln!("{}", safe(text));
+        } else if let Some(content) = message["content"].as_array() {
+            for part in content {
+                if let Some(text) = part["text"].as_str() {
+                    stdoutln!("{}", safe(text));
+                } else if let Some(tool) =
+                    part["name"].as_str().filter(|_| part["type"] == "toolCall")
+                {
+                    stdoutln!("· {}", safe(tool));
+                }
+            }
+        } else {
+            stdoutln!("[{}]", safe(kind));
+        }
+    } else if let Some(text) = record["delta"]
+        .as_str()
+        .or_else(|| record["assistantMessageEvent"]["delta"].as_str())
+    {
+        stdoutln!("{}", safe(text));
+    } else {
+        stdoutln!("[{}]", safe(kind));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn fs_stat(
     dir: &std::path::Path,
