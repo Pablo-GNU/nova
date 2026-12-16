@@ -1162,7 +1162,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope) -> Envelo
                     Message::ControlAttentionResolve(resolve) => {
                         let actor = Actor::Control(id.into());
                         let result = if resolve.dismiss.unwrap_or(false) {
-                            attention::dismiss(shared, &actor, resolve.attention_id)
+                            attention::dismiss(shared, &actor, resolve.attention_id, resolve.note)
                         } else {
                             attention::resolve(shared, &actor, resolve.attention_id, resolve.note)
                         };

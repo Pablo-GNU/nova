@@ -97,8 +97,13 @@ pub fn resolve(
 }
 
 #[cfg_attr(not(test), allow(dead_code))] // T4 control transport will call this entry point.
-pub fn dismiss(shared: &Shared, actor: &Actor, attention_id: i64) -> Result<(), ServiceError> {
-    update(shared, actor, attention_id, "dismissed", None).map(|_| ())
+pub fn dismiss(
+    shared: &Shared,
+    actor: &Actor,
+    attention_id: i64,
+    note: Option<String>,
+) -> Result<(), ServiceError> {
+    update(shared, actor, attention_id, "dismissed", note.as_deref()).map(|_| ())
 }
 
 #[cfg(test)]
@@ -204,7 +209,7 @@ mod tests {
     fn dismiss_records_resolution() {
         let shared = shared();
         let id = insert(&shared, "failed");
-        dismiss(&shared, &Actor::Mcp, id).unwrap();
+        dismiss(&shared, &Actor::Mcp, id, None).unwrap();
         let guard = shared.lock().unwrap();
         assert_eq!(
             guard.0.get_attention(id).unwrap().resolution.as_deref(),
@@ -217,7 +222,9 @@ mod tests {
     fn not_found_does_not_audit() {
         let shared = shared();
         assert_eq!(
-            dismiss(&shared, &Actor::Operator, 999).unwrap_err().code,
+            dismiss(&shared, &Actor::Operator, 999, None)
+                .unwrap_err()
+                .code,
             "not_found"
         );
         assert!(shared.lock().unwrap().0.list_audit().unwrap().is_empty());

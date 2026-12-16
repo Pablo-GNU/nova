@@ -191,7 +191,7 @@ async fn control_resolve_audits_actor() {
                 None,
                 Message::ControlAttentionResolve(nova_proto::ControlAttentionResolve {
                     attention_id: other.id,
-                    note: None,
+                    note: Some("hello".into()),
                     dismiss: Some(true),
                 }),
             ))
@@ -209,6 +209,23 @@ async fn control_resolve_audits_actor() {
             store.get_attention(other.id).unwrap().resolution.as_deref(),
             Some("dismissed")
         );
+        let mut operator_item = item.clone();
+        operator_item.id = 0;
+        operator_item.session = "operator".into();
+        let (operator_item, _) = store.upsert_attention(&operator_item).unwrap();
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+        socket.write_all(format!("{}\n", serde_json::json!({"id":99,"op":"attention","action":"dismiss","attention_id":operator_item.id,"note":"hello"})).as_bytes()).await.unwrap();
+        let mut line = String::new();
+        BufReader::new(socket).read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true);
+        let audit = store.list_audit().unwrap();
+        let note = |actor: &str| {
+            let entry = audit.iter().rev().find(|e| e.actor == actor && e.action == "attention.resolve").unwrap();
+            serde_json::from_str::<serde_json::Value>(&entry.params_json).unwrap()["note"].clone()
+        };
+        assert_eq!(note("operator"), serde_json::json!({"sha256":"2cf24dba5fb0a30e","chars":5}));
+        assert_eq!(note("control:control"), note("operator"));
         client
             .send(&Envelope::new(
                 "text",
