@@ -1,9 +1,23 @@
 #!/usr/bin/env node
 // Spike driver: HOME must be an existing, private directory; argv[2] is the
 // extracted gentle-pi scripts directory. This does not run shell setup.
+import { createHash } from "node:crypto";
 import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+
+// Gentle Shell v5.3.0 release: https://github.com/Gentleman-Programming/gentle-shell/releases/download/v5.3.0/
+const DISTRIBUTION_PINS = {
+  "gentle-shell-distribution.json": { size: 618, sha256: "0175d2f50261c01d2eb44a298154df297ed11a60755ceafa1eeecaa797833983" },
+  "gentle-shell-distribution-lock.yaml": { size: 63029, sha256: "5a45477eac848fa7f2cfe6e90ef469b783e3825960b535c0f476e84be7f892e1" },
+};
+
+const verifyDistributionAsset = (name, bytes, pin) => {
+  if (!pin) throw new Error(`${name}: no distribution pin`);
+  const hash = createHash("sha256").update(bytes).digest("hex");
+  if (bytes.byteLength !== pin.size || hash !== pin.sha256) throw new Error(`${name}: sha256 mismatch (expected ${pin.sha256}, got ${hash})`);
+  return Buffer.from(bytes).toString("utf8");
+};
 
 const report = (step, result) => console.log(JSON.stringify({ step, ...result }));
 let step = "validate";
@@ -30,7 +44,8 @@ try {
   const read = async (name) => {
     const response = await fetch(base + name);
     if (!response.ok) throw new Error(`${name}: HTTP ${response.status}`);
-    return response.text();
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return verifyDistributionAsset(name, bytes, DISTRIBUTION_PINS[name]);
   };
   const distribution = ops.readDistribution(await read(ops.DISTRIBUTION_ASSETS.distribution), await read(ops.DISTRIBUTION_ASSETS.lockfile));
   report(step, { status: "done", manifest: distribution.manifest });

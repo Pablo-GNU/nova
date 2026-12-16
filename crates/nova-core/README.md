@@ -20,7 +20,8 @@ existing state before manually recovering it.
 
 `nova-core brain [--state-dir <dir>] setup` requires system Node.js 22 or newer,
 `curl`, `tar`, and a `nova` executable next to `nova-core`. It downloads and
-verifies the pinned gentle-pi 5.3.0 archive, runs the bundled installer and
+verifies the pinned gentle-pi 5.3.0 archive and pinned distribution manifest and
+lockfile, runs the bundled installer and
 unattended Gentle Shell setup, then configures the local nova and Engram MCP
 servers. Repeating setup at the pinned version preserves other MCP servers.
 
