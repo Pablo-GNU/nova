@@ -48,6 +48,17 @@ enum Command {
         #[arg(long)]
         allow_sessions: bool,
     },
+    /// List or manage attention items
+    Attention {
+        /// Include resolved items
+        #[arg(long)]
+        all: bool,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        command: Option<AttentionCommand>,
+    },
     /// Manage Gentle Shell sessions on a node
     Session {
         #[command(subcommand)]
@@ -94,6 +105,24 @@ enum Command {
         #[command(subcommand)]
         command: NodeCommand,
     },
+}
+#[derive(Subcommand)]
+enum AttentionCommand {
+    /// List attention items
+    List {
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve an attention item
+    Resolve {
+        id: i64,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Dismiss an attention item
+    Dismiss { id: i64 },
 }
 #[derive(Subcommand)]
 enum SessionCommand {
@@ -223,6 +252,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             allow_write,
             allow_sessions,
         } => return mcp::serve(&dir, allow_exec, allow_write, allow_sessions),
+        Command::Attention { all, json, command } => return attention(&dir, all, json, command),
         Command::Session { command } => return session(&dir, command),
         Command::Fs {
             command: FsCommand::Stat { node, path },
@@ -394,6 +424,137 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         }
     }
     Ok(0)
+}
+#[cfg(unix)]
+fn attention(
+    dir: &std::path::Path,
+    all: bool,
+    json: bool,
+    command: Option<AttentionCommand>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let mut request = json!({"id":1,"op":"attention"});
+    let (action, all, raw, id) = match command {
+        None => ("list", all, json, None),
+        Some(AttentionCommand::List { all: a, json: j }) => ("list", all || a, json || j, None),
+        Some(AttentionCommand::Resolve { id, note }) => {
+            request["attention_id"] = json!(id);
+            if let Some(note) = note {
+                request["note"] = json!(note);
+            }
+            ("resolve", false, false, Some(id))
+        }
+        Some(AttentionCommand::Dismiss { id }) => {
+            request["attention_id"] = json!(id);
+            ("dismiss", false, false, Some(id))
+        }
+    };
+    request["action"] = json!(action);
+    if action == "list" {
+        request["all"] = json!(all);
+    }
+    let response = Operator::connect(dir, &request)?.read()?;
+    if let Some(id) = id {
+        stdoutln!(
+            "{} {id}",
+            if action == "resolve" {
+                "resolved"
+            } else {
+                "dismissed"
+            }
+        );
+    } else if raw {
+        stdoutln!("{}", serde_json::to_string_pretty(&response)?);
+    } else {
+        let items = response["items"].as_array().ok_or("missing items")?;
+        if items.is_empty() {
+            stdoutln!("nothing pending");
+            return Ok(0);
+        }
+        stdoutln!("ID\tNODE\tSESSION\tKIND\tAGE\tTITLE");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        for item in items {
+            let field = |key: &str| safe(item[key].as_str().unwrap_or(""));
+            let seconds = now.saturating_sub(
+                item["since"]
+                    .as_u64()
+                    .or_else(|| item["created_at"].as_u64())
+                    .unwrap_or(now),
+            );
+            let age = if seconds < 60 {
+                format!("{seconds}s")
+            } else if seconds < 3600 {
+                format!("{}m", seconds / 60)
+            } else if seconds < 86400 {
+                format!("{}h", seconds / 3600)
+            } else {
+                format!("{}d", seconds / 86400)
+            };
+            stdoutln!(
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                item["id"],
+                field("node"),
+                field("session"),
+                field("kind"),
+                age,
+                truncate(&field("title"), 80)
+            );
+            if matches!(item["kind"].as_str(), Some("needs_you" | "notice")) {
+                if let Some(detail) = item["detail"].as_str().filter(|s| !s.is_empty()) {
+                    stdoutln!("  {}", truncate(&safe(detail), 200));
+                }
+            }
+        }
+        let counts = &response["counts"];
+        let parts: Vec<String> = [
+            ("needs_you", "need you"),
+            ("failed", "failed"),
+            ("finished", "finished"),
+            ("notice", "notice"),
+        ]
+        .iter()
+        .filter_map(|(key, label)| {
+            let n = counts[*key].as_u64().unwrap_or(0);
+            (n > 0).then(|| format!("{n} {label}"))
+        })
+        .collect();
+        if !parts.is_empty() {
+            stdoutln!("{}", parts.join(" · "));
+        }
+    }
+    Ok(0)
+}
+#[cfg(unix)]
+fn truncate(s: &str, max: usize) -> String {
+    let mut chars = s.chars();
+    let mut result: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        result.push('…');
+    }
+    result
+}
+#[cfg(unix)]
+fn attention_hint(dir: &std::path::Path) {
+    let dir = dir.to_owned();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result = Operator::connect(
+            &dir,
+            &serde_json::json!({"id":1,"op":"attention","action":"list","all":false}),
+        )
+        .and_then(|mut operator| operator.read())
+        .ok()
+        .and_then(|response| response["counts"]["attention"].as_u64());
+        let _ = tx.send(result);
+    });
+    if let Ok(Some(n)) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        if n > 0 {
+            eprintln!("⚑ {n} pendientes — nova attention");
+        }
+    }
 }
 #[cfg(unix)]
 fn session(
@@ -961,6 +1122,8 @@ fn ask(
                         out.write_all(b"\n").map_err(StdoutError)?;
                     }
                     out.flush().map_err(StdoutError)?;
+                    drop(out);
+                    attention_hint(dir);
                 }
                 return Ok(0);
             }
