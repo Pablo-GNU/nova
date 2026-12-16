@@ -1,3 +1,5 @@
+#[allow(dead_code)] // wired in T9a4
+pub(crate) mod announcer;
 pub mod attention;
 pub mod brain;
 #[allow(dead_code)] // The announcer will use this state machine.
