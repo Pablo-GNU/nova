@@ -737,7 +737,10 @@ async fn revoke_disconnects_control() {
         ))
         .await
         .unwrap();
-    let _ = client.next().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), client.next())
+        .await
+        .expect("control becomes ready")
+        .unwrap();
     let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock"))
         .await
         .unwrap();
@@ -781,7 +784,10 @@ async fn disconnected_control_session_is_audited() {
         ))
         .await
         .unwrap();
-    let _ = node.next().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), node.next())
+        .await
+        .expect("session open reaches node")
+        .unwrap();
     drop(control);
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
