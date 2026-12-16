@@ -118,9 +118,10 @@ async function mutateConversation(name, args) {
     applied = true;
   } finally {
     const pending = mutationEvents; mutationEvents = [];
+    const representedPushes = new Set(applied ? snapshot.messages.filter(message => message.origin === 'push' && typeof message.chat_id === 'string').map(message => message.chat_id) : []);
     changingConversation = false;
     for (const [handler, payload] of pending) {
-      if (!applied || !Number.isSafeInteger(payload.version) || payload.version > snapshot.transcript_version) handler(payload);
+      if (!applied || !Number.isSafeInteger(payload.version) || payload.version > snapshot.transcript_version || (handler === pushEvent && !representedPushes.has(payload.chat_id))) handler(payload);
     }
     controls();
   }

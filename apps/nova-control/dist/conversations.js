@@ -3,7 +3,8 @@ function classify(text) {
   const value = text.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/^[¡¿]+|[.!¡¿?]+$/g, '').trim();
   if (value === '/new') return 'new';
   if (/^(?:(?:quiero|quisiera|deseo)(?:\s+(?:iniciar|empezar|crear|abrir))?|(?:puedes|podes|podrias)\s+(?:iniciar|empezar|crear|abrir)|inicia|iniciar|empezar|empeza|crea|crear)\s+(?:una\s+)?(?:nueva\s+conversacion|conversacion\s+nueva)$/.test(value)) return 'new';
-  if (/^(?:(?:quiero|quisiera|deseo|puedes|podes|podrias)\s+(?:retomar|ver|mostrar|abrir)|retomar|retoma|mostrar|muestra|ver)\s+(?:otra(?:\s+conversacion)?|conversaciones|mis\s+conversaciones|(?:la\s+)?lista\s+de\s+conversaciones)$/.test(value)) return 'list';
+  if (/^(?:(?:quiero|quisiera|deseo|puedes|podes|podrias)\s+retomar|retomar|retoma)\s+otra$/.test(value)) return 'list';
+  if (/^(?:(?:quiero|quisiera|deseo|puedes|podes|podrias)\s+(?:retomar|ver|mostrar|abrir)|retomar|retoma|mostrar|muestra|ver)\s+(?:otra\s+conversacion|conversaciones|mis\s+conversaciones|(?:la\s+)?lista\s+de\s+conversaciones)$/.test(value)) return 'list';
   return null;
 }
 function create({invoke, canChange, mutate}) {

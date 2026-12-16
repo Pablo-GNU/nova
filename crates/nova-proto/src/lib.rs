@@ -38,18 +38,32 @@ pub const PROTOCOL_MINOR: u64 = 7;
 pub const MAX_BRAIN_FIELD_BYTES: usize = 4096;
 /// Maximum number of conversations in a page.
 pub const MAX_BRAIN_PAGE_ITEMS: usize = 10;
+/// Maximum number of messages returned when switching conversations.
+pub const MAX_BRAIN_SWITCH_MESSAGES: usize = 20;
+/// Maximum UTF-8 bytes in each returned message.
+pub const MAX_BRAIN_MESSAGE_BYTES: usize = 2048;
 
 fn valid_brain_token(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_BRAIN_FIELD_BYTES
 }
 
-/// Validate the exact public result shape, excluding paths and transcripts.
+/// Validate the exact public result shapes, without paths or tool metadata.
 pub fn valid_brain_result(value: &Value) -> bool {
     let Some(object) = value.as_object() else { return false; };
     if object.len() == 1 {
         return object.get("id").and_then(Value::as_str).is_some_and(valid_brain_token);
     }
     if object.len() != 2 { return false; }
+    if let Some(messages) = object.get("messages").and_then(Value::as_array) {
+        return object.get("id").and_then(Value::as_str).is_some_and(valid_brain_token)
+            && messages.len() <= MAX_BRAIN_SWITCH_MESSAGES
+            && messages.iter().all(|message| {
+                let Some(message) = message.as_object() else { return false; };
+                message.len() == 2
+                    && matches!(message.get("role").and_then(Value::as_str), Some("user" | "assistant"))
+                    && message.get("text").and_then(Value::as_str).is_some_and(|text| text.len() <= MAX_BRAIN_MESSAGE_BYTES)
+            });
+    }
     let Some(items) = object.get("items").and_then(Value::as_array) else { return false; };
     let cursor = object.get("next_cursor");
     if !cursor.is_some_and(|v| v.is_null() || v.as_str().is_some_and(valid_brain_token)) { return false; }

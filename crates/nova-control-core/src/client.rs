@@ -323,26 +323,33 @@ impl ControlClient {
     }
     /// Fetch one page of Nova's brain conversations using an opaque cursor.
     pub async fn conversation_list(&self, cursor: Option<String>) -> Result<nova_proto::Value, ClientError> {
-        self.conversation_request(Message::ControlBrainList(nova_proto::ControlBrainList { cursor }), true).await
+        self.conversation_request(Message::ControlBrainList(nova_proto::ControlBrainList { cursor })).await
     }
 
     /// Start a clean brain conversation.
     pub async fn conversation_new(&self) -> Result<nova_proto::Value, ClientError> {
-        self.conversation_request(Message::ControlBrainNew(nova_proto::ControlBrainNew {}), false).await
+        self.conversation_request(Message::ControlBrainNew(nova_proto::ControlBrainNew {})).await
     }
 
     /// Resume a brain conversation by opaque ID.
     pub async fn conversation_switch(&self, id: String) -> Result<nova_proto::Value, ClientError> {
-        self.conversation_request(Message::ControlBrainSwitch(nova_proto::ControlBrainSwitch { id }), false).await
+        self.conversation_request(Message::ControlBrainSwitch(nova_proto::ControlBrainSwitch { id })).await
     }
 
-    async fn conversation_request(&self, message: Message, page: bool) -> Result<nova_proto::Value, ClientError> {
+    async fn conversation_request(&self, message: Message) -> Result<nova_proto::Value, ClientError> {
         if let Some(code) = Envelope::new("", "", None, message.clone()).refusal() {
             return Err(refusal_error(code));
         }
+        let expected = match &message {
+            Message::ControlBrainList(_) => "items",
+            Message::ControlBrainNew(_) => "id",
+            Message::ControlBrainSwitch(_) => "messages",
+            _ => return Err(ClientError::Protocol("unexpected brain conversation request".into())),
+        };
         match self.request(message).await? {
             Message::ControlBrainResult(r) if nova_proto::valid_brain_result(&r.result)
-                && r.result.get(if page { "items" } else { "id" }).is_some() => Ok(r.result),
+                && r.result.get(expected).is_some()
+                && (expected != "id" || r.result.as_object().is_some_and(|o| o.len() == 1)) => Ok(r.result),
             _ => Err(ClientError::Protocol("unexpected brain conversation reply".into())),
         }
     }
@@ -801,7 +808,7 @@ mod tests {
         let client = ControlClient { requests, cancellations, state, attention, chat_push, presence };
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
         let new: nova_proto::Value = r#"{"id":"new"}"#.parse().unwrap();
-        let old: nova_proto::Value = r#"{"id":"old"}"#.parse().unwrap();
+        let old: nova_proto::Value = r#"{"id":"old","messages":[{"role":"user","text":"hi"},{"role":"assistant","text":"hello"}]}"#.parse().unwrap();
         let server = async {
             for (expected, result) in [
                 (Message::ControlBrainList(nova_proto::ControlBrainList { cursor: Some("next".into()) }), page.clone()),
@@ -819,6 +826,42 @@ mod tests {
             assert_eq!(client.conversation_list(Some("next".into())).await.unwrap(), page);
             assert_eq!(client.conversation_new().await.unwrap(), new);
             assert_eq!(client.conversation_switch("old".into()).await.unwrap(), old);
+        };
+        tokio::join!(server, calls);
+    }
+
+    #[tokio::test]
+    async fn conversation_reply_shapes_are_operation_specific() {
+        let (requests, mut rx) = mpsc::channel::<Request>(4);
+        let (cancellations, _) = mpsc::channel(1);
+        let (_, state) = watch::channel(ConnState::Connected);
+        let (attention, _) = broadcast::channel(1);
+        let (chat_push, _) = broadcast::channel(1);
+        let (presence, _) = mpsc::channel(1);
+        let client = ControlClient { requests, cancellations, state, attention, chat_push, presence };
+        let id: nova_proto::Value = r#"{"id":"i"}"#.parse().unwrap();
+        let switch: nova_proto::Value = r#"{"id":"i","messages":[]}"#.parse().unwrap();
+        let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
+        let invalid: nova_proto::Value = r#"{"id":"i","messages":[{"role":"tool","text":"x"}]}"#.parse().unwrap();
+        let server = async {
+            for result in [id.clone(), switch.clone(), page.clone(), invalid, switch.clone(), id.clone()] {
+                let request = rx.recv().await.unwrap();
+                if let Reply::Single(tx) = request.reply {
+                    tx.send(Ok(Message::ControlBrainResult(nova_proto::ControlBrainResult { result }))).unwrap();
+                } else { panic!("expected single reply"); }
+            }
+        };
+        let calls = async {
+            for result in [
+                client.conversation_switch("i".into()).await,
+                client.conversation_new().await,
+                client.conversation_switch("i".into()).await,
+                client.conversation_switch("i".into()).await,
+                client.conversation_list(None).await,
+                client.conversation_list(None).await,
+            ] {
+                assert_eq!(result, Err(ClientError::Protocol("unexpected brain conversation reply".into())));
+            }
         };
         tokio::join!(server, calls);
     }

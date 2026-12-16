@@ -30,6 +30,7 @@ struct Chats {
     version: u64,
     choices: super::transcript::Choices,
     retained_pushes: Vec<Value>,
+    history: Vec<Value>,
     gate: super::transcript::Gate,
 }
 impl Chats {
@@ -62,8 +63,30 @@ impl Chats {
                 Some(message)
             });
             messages.splice(0..0, retained);
+            messages.splice(0..0, self.history.iter().cloned());
         }
         messages
+    }
+    fn apply_conversation(&mut self, result: &mut Value, switched: bool) -> Result<(), String> {
+        let history = if switched {
+            let items = result.get("messages").and_then(Value::as_array)
+                .ok_or_else(|| "La conversación no incluye historial".to_string())?;
+            items.iter().map(|message| {
+                let role = message.get("role").and_then(Value::as_str)
+                    .filter(|role| *role == "user" || *role == "assistant")
+                    .ok_or_else(|| "Historial de conversación inválido".to_string())?;
+                let text = message.get("text").and_then(Value::as_str)
+                    .ok_or_else(|| "Historial de conversación inválido".to_string())?;
+                Ok(json!({"role":role, "origin":"history", "text":text, "lines":[]}))
+            }).collect::<Result<Vec<_>, String>>()?
+        } else {
+            Vec::new()
+        };
+        self.reset_transcript();
+        self.history = history;
+        result["messages"] = self.messages();
+        result["transcript_version"] = json!(self.version);
+        Ok(())
     }
     fn reset_transcript(&mut self) {
         self.retained_pushes = self.messages().as_array().unwrap().iter()
@@ -71,6 +94,7 @@ impl Chats {
                 && message["asks"].as_array().is_some_and(|asks| !asks.is_empty()))
             .cloned().collect();
         self.transcript = Default::default();
+        self.history.clear();
         self.choices = Default::default();
         self.version += 1;
     }
@@ -244,14 +268,13 @@ async fn conversation_mutation(app: tauri::AppHandle, id: Option<String>) -> Res
         }
     }
     let _guard = MutationGuard(&state);
+    let switched = id.is_some();
     let mut result = match id {
         Some(id) => client.conversation_switch(id).await,
         None => client.conversation_new().await,
     }.map_err(|error| error.to_string())?;
     let mut chats = state.chats.lock().unwrap();
-    chats.reset_transcript();
-    result["messages"] = chats.messages();
-    result["transcript_version"] = json!(chats.version);
+    chats.apply_conversation(&mut result, switched)?;
     Ok(result)
 }
 
@@ -516,6 +539,49 @@ pub async fn resolve_ask(app: tauri::AppHandle, attention_id: i64) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_restores_history_across_new_and_later_snapshots() {
+        let mut chats = Chats::default();
+        chats.transcript.start("old", "old local turn");
+        chats.transcript.apply_push("pending", &ChatEvent::Final { text: "question".into(), aborted: false });
+        chats.asks.insert("pending".into(), vec![json!({"attention_id": 7})]);
+        let history = json!([{"role":"user","text":"A question"}, {"role":"assistant","text":"A answer"}]);
+        let mut switched = json!({"id":"A", "messages":history});
+        chats.apply_conversation(&mut switched, true).unwrap();
+        let a = switched["messages"].clone();
+        assert_eq!(a[0]["role"], "user");
+        assert_eq!(a[0]["text"], "A question");
+        assert_eq!(a[1]["text"], "A answer");
+        assert_eq!(a[2]["asks"][0]["attention_id"], 7);
+        assert_eq!(chats.messages(), a);
+        let mut new = json!({"id":"B"});
+        chats.apply_conversation(&mut new, false).unwrap();
+        assert_eq!(new["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(new["messages"][0]["asks"][0]["attention_id"], 7);
+        chats.transcript.start("b", "B question");
+        chats.transcript.apply("b", &ChatEvent::Final { text: "B answer".into(), aborted: false });
+        let mut switched_again = json!({"id":"A", "messages":history});
+        chats.apply_conversation(&mut switched_again, true).unwrap();
+        assert_eq!(switched_again["messages"], a);
+        chats.transcript.start("later", "later question");
+        chats.transcript.apply("later", &ChatEvent::Final { text: "later answer".into(), aborted: false });
+        let later = chats.messages();
+        assert_eq!(later[0]["text"], "A question");
+        assert_eq!(later[1]["text"], "A answer");
+        assert_eq!(later[2]["asks"][0]["attention_id"], 7);
+        assert_eq!(later[3]["text"], "later question");
+        assert_eq!(later[4]["text"], "later answer");
+        let version = chats.version;
+        let mut missing = json!({"id":"A"});
+        assert!(chats.apply_conversation(&mut missing, true).is_err());
+        assert_eq!(chats.messages(), later);
+        assert_eq!(chats.version, version);
+        let mut malformed = json!({"id":"A", "messages":[{"role":"tool","text":"x"}]});
+        assert!(chats.apply_conversation(&mut malformed, true).is_err());
+        assert_eq!(chats.messages(), later);
+        assert_eq!(chats.version, version);
+    }
 
     #[test]
     fn reset_keeps_only_pending_pushes_and_tracks_resolution() {

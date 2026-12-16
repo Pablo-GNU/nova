@@ -37,6 +37,33 @@ fn brain_conversations_wire_and_bounds() {
 }
 
 #[test]
+fn brain_switch_result_shape_and_bounds() {
+    let message = json!({"role":"user","text":"é".repeat(1024)});
+    for result in [
+        json!({"id":"i","messages":[]}),
+        json!({"id":"i","messages":vec![message.clone(); 20]}),
+        json!({"id":"i","messages":[{"role":"assistant","text":"hello"}]}),
+    ] {
+        let env = envelope("control.brain.result", json!({"result":result}));
+        assert_eq!(env.refusal(), None);
+        assert_eq!(decode_frame(&encode_frame(&env).unwrap()).unwrap(), env);
+    }
+    for result in [
+        json!({"id":"i","messages":vec![message; 21]}),
+        json!({"id":"i","messages":[{"role":"user","text":"é".repeat(1025)}]}),
+        json!({"id":"i","messages":[{"role":"tool","text":"x"}]}),
+        json!({"id":"i","messages":[{"role":"assistant","text":1}]}),
+        json!({"id":"i","messages":[{"role":"user","text":"x","entries":[]}]}),
+        json!({"id":"i","messages":[],"entries":[]}),
+        json!({"id":"i","messages":[{"role":"user","text":"x","tools":[]}]}),
+        json!({"id":"","messages":[]}),
+        json!({"id":"i","messages":null}),
+    ] {
+        assert_eq!(envelope("control.brain.result", json!({"result":result})).refusal(), Some(ErrorCode::Invalid));
+    }
+}
+
+#[test]
 fn push_asks_round_trip_and_bounds() {
     let ask = json!({"node":"n","session":"s","question_id":"q","title":"t","options":["one","two"],"attention_id":1});
     let mut payload = json!({"chat_id":"c","kind":"final","origin":"nova","asks":[ask.clone()]});

@@ -28,6 +28,10 @@ assert.deepEqual([
 assert.equal(classify('¿Cómo iniciar una conversación nueva en inglés?'), null);
 assert.equal(classify('hablamos de otra conversación'), null);
 (async () => {
+  assert.equal(classify('¿Puedes mostrar otra?'), null);
+  assert.equal(classify('quiero retomar otra'), 'list');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+(async () => {
   const calls = [], applied = [];
   let rejectNew = true, rejectList = false, release;
   const invoke = async (name, args) => {
@@ -71,13 +75,19 @@ assert.equal(classify('hablamos de otra conversación'), null);
   nodes['chat-input'].value = '/new';
   const pending = nodes['chat-form'].handlers.submit({preventDefault(){}});
   assert.equal(invokes.filter(([name])=>name==='chat_send').length,0);
-  events['nova-push']({payload:{version:2,chat_id:'g',kind:'final',text:'cubierto'}});
+  events['nova-push']({payload:{version:1,chat_id:'g',kind:'final',text:'cubierto'}});
+  events['nova-push']({payload:{version:2,chat_id:'omitted',kind:'final',text:'omitido'}});
+  events['nova-push']({payload:{version:3,chat_id:'collision',kind:'final',text:'igual'}});
   events['nova-push']({payload:{version:4,chat_id:'h',kind:'final',text:'posterior'}});
-  resolveSwitch({id:'new',messages:[{role:'assistant',origin:'push',text:'pendiente',asks:[{node:'n',session:'s',question_id:'q',attention_id:4,options:['sí']}]}],transcript_version:3});
+  resolveSwitch({id:'new',messages:[{role:'user',origin:'chat',text:'pregunta elegida'},{role:'assistant',origin:'chat',chat_id:'collision',text:'respuesta elegida'},{role:'assistant',origin:'push',chat_id:'g',text:'pendiente',asks:[{node:'n',session:'s',question_id:'q',attention_id:4,options:['sí']}]}],transcript_version:3});
   await pending;
   assert(calls.some(([name])=>name==='resetConversation'));
   assert(calls.some(([name,arg])=>name==='setCurrent'&&arg.text==='pendiente'&&arg.asks.length===1));
   assert(!calls.some(([name,arg])=>name==='setCurrent'&&arg.text==='cubierto'));
+  assert(calls.some(([name,arg])=>name==='setCurrent'&&arg.text==='omitido'));
+  assert(calls.some(([name,arg])=>name==='setCurrent'&&arg.text==='igual'));
+  assert(calls.some(([name,arg])=>name==='addHistory'&&arg.text==='pregunta elegida'));
+  assert(calls.some(([name,arg])=>name==='addHistory'&&arg.text==='respuesta elegida'));
   assert(calls.some(([name,arg])=>name==='setCurrent'&&arg.text==='posterior'));
   const before = calls.filter(([name])=>name==='resetConversation').length;
   const failed = config.mutate('conversation_switch',{id:'x'});
@@ -85,9 +95,9 @@ assert.equal(classify('hablamos de otra conversación'), null);
   rejectSwitch(Error('falló')); await assert.rejects(failed,/falló/);
   assert.equal(calls.filter(([name])=>name==='resetConversation').length,before);
   assert(calls.some(([name,arg])=>name==='setCurrent'&&arg.text==='durante fallo'));
-  nodes['chat-input'].value = 'mensaje normal';
+  nodes['chat-input'].value = '¿Puedes mostrar otra?';
   await nodes['chat-form'].handlers.submit({preventDefault(){}});
-  assert(invokes.some(([name,args])=>name==='chat_send'&&args.text==='mensaje normal'));
+  assert(invokes.some(([name,args])=>name==='chat_send'&&args.text==='¿Puedes mostrar otra?'));
   assert.equal(config.canChange(),false);
   await assert.rejects(config.mutate('conversation_new'),/Esperá/);
   console.log('conversation mutation and event isolation: 10 assertions passed');
