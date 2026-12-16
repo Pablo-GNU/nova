@@ -7,6 +7,97 @@ use std::{collections::BTreeMap, process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[tokio::test]
+async fn stdio_forwards_unsolicited_attention() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("server.sock")).unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let hello = lines.next_line().await.unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&hello).unwrap()["type"], "hello");
+            write.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+            let list = lines.next_line().await.unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&list).unwrap()["type"], "list");
+            write.write_all(b"{\"type\":\"sessions\",\"sessions\":[{\"id\":\"s\",\"title\":\"title\",\"cwd\":\"/tmp\",\"state\":\"waiting\",\"since\":42}]}\n").await.unwrap();
+            assert!(lines.next_line().await.unwrap().is_none(), "watcher must not attach");
+        });
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .args(["run", "--stdio"]).env("GENTLE_SHELL_SERVER_DIR", dir.path())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let input = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let inventory = decode_line(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(matches!(inventory.message, Message::InventoryReport(_)));
+        let event = decode_line(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(event.r#ref.is_none());
+        assert!(matches!(event.message, Message::AttentionEvent(e) if e.kind == nova_proto::AttentionKind::NeedsYou && e.session == "s"));
+        drop(input);
+        assert!(child.wait().await.unwrap().success());
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn attached_question_and_notice_reach_stdio() {
+    use serde_json::{json, Value};
+    use tokio::{net::UnixListener, time::timeout};
+    timeout(Duration::from_secs(15), async {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("server.sock")).unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut watcher) = socket.into_split();
+            let mut lines = BufReader::new(r).lines();
+            assert_eq!(serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap()["type"], "hello");
+            watcher.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap()["type"], "list");
+            let list = |state| format!("{}\n", json!({"type":"sessions","sessions":[{"id":"s","title":"title","cwd":"/tmp","state":state,"since":1}]}));
+            watcher.write_all(list("working").as_bytes()).await.unwrap();
+            ready_tx.send(()).unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut attached) = socket.into_split();
+            let mut lines = BufReader::new(r).lines();
+            assert_eq!(serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap()["type"], "hello");
+            attached.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap()["type"], "attach");
+            attached.write_all(format!("{}\n", json!({"type":"snapshot","session":"s","messages":[],"state":"working","questions":[{"id":"q","title":"Choose wisely","method":"confirm"}]})).as_bytes()).await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap()["type"], "list");
+            attached.write_all(list("working").as_bytes()).await.unwrap();
+            attached.write_all(format!("{}\n", json!({"type":"event","session":"s","record":{"type":"extension_ui_request","method":"notify","message":"A decision"}})).as_bytes()).await.unwrap();
+            watcher.write_all(list("waiting").as_bytes()).await.unwrap();
+            assert!(timeout(Duration::from_secs(4), lines.next_line()).await.is_err());
+        });
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .args(["run", "--stdio"]).env("GENTLE_SHELL_SERVER_DIR", dir.path())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(matches!(decode_line(&output.next_line().await.unwrap().unwrap()).unwrap().message, Message::InventoryReport(_)));
+        ready_rx.await.unwrap();
+        let request = Envelope::new("read", "wsl", None, Message::SessionRead(nova_proto::SessionRead { session:"s".into(), since_seq:None, max:None }));
+        input.write_all(encode_line(&request).unwrap().as_bytes()).await.unwrap();
+        let mut notice = false;
+        let mut question = false;
+        let mut response = false;
+        while !(notice && question && response) {
+            let env = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
+            match env.message {
+                Message::SessionReadResult(_) => response = true,
+                Message::AttentionEvent(e) if e.kind == nova_proto::AttentionKind::Notice => { assert_eq!(e.detail.as_deref(), Some("A decision")); notice = true; },
+                Message::AttentionEvent(e) if e.kind == nova_proto::AttentionKind::NeedsYou => { assert_eq!(e.detail.as_deref(), Some("Choose wisely")); assert_eq!(e.question_id.as_deref(), Some("q")); question = true; },
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        server.await.unwrap();
+        drop(input);
+        assert!(child.wait().await.unwrap().success());
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn stdio_inventory_exec_errors_and_eof() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))

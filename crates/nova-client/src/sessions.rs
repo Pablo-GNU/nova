@@ -104,6 +104,33 @@ mod unix {
         event_closed: Arc<AtomicBool>,
     }
     static BRIDGE: OnceLock<AsyncMutex<Bridge>> = OnceLock::new();
+    static NOTICES: OnceLock<tokio::sync::broadcast::Sender<(String, String)>> = OnceLock::new();
+
+    pub(crate) fn notices() -> tokio::sync::broadcast::Receiver<(String, String)> {
+        NOTICES
+            .get_or_init(|| tokio::sync::broadcast::channel(256).0)
+            .subscribe()
+    }
+
+    pub(crate) async fn question(session: &str) -> (Option<String>, Option<String>) {
+        let Some(bridge) = BRIDGE.get() else {
+            return (None, None);
+        };
+        let bridge = bridge.lock().await;
+        let buffers = bridge.buffers.lock().unwrap();
+        let Some(buffer) = buffers.get(session).filter(|b| b.attached) else {
+            return (None, None);
+        };
+        let Some(question) = buffer.questions.last() else {
+            return (None, None);
+        };
+        let detail = question["title"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| question["message"].as_str())
+            .map(str::to_owned);
+        (detail, question["id"].as_str().map(str::to_owned))
+    }
     fn error(e: std::io::Error) -> (ErrorCode, String) {
         let msg = e.to_string();
         let lower = msg.to_lowercase();
@@ -422,6 +449,17 @@ mod unix {
                     }
                     if let Some(session) = v["session"].as_str() {
                         if let Some(buffer) = buffers.lock().unwrap().get_mut(session) {
+                            if buffer.attached
+                                && v["type"] == "event"
+                                && v["record"]["type"] == "extension_ui_request"
+                                && v["record"]["method"] == "notify"
+                            {
+                                if let Some(message) = v["record"]["message"].as_str() {
+                                    let _ = NOTICES
+                                        .get_or_init(|| tokio::sync::broadcast::channel(256).0)
+                                        .send((session.to_owned(), message.to_owned()));
+                                }
+                            }
                             buffer.event(v.clone());
                         }
                     }
@@ -501,4 +539,4 @@ mod unix {
     }
 }
 #[cfg(unix)]
-pub(crate) use unix::dispatch;
+pub(crate) use unix::{dispatch, notices, question};

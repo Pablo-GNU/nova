@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 //! Node-side filesystem handling for decoded nova envelopes.
+pub mod attention;
 pub mod child;
 mod exec;
 mod fs;

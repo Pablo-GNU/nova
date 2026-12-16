@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 /// Serve the WSL side of a trusted parent pipe, without opening pairing state or networking.
 pub async fn serve() -> Result<(), String> {
     let (tx, mut rx) = mpsc::channel(64);
-    let handler = Handler::new("wsl", tx.clone());
+    let handler = std::sync::Arc::new(Handler::new("wsl", tx.clone()));
     let mut writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(envelope) = rx.recv().await {
@@ -28,6 +28,9 @@ pub async fn serve() -> Result<(), String> {
     )
     .await
     .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    let _attention =
+        crate::run::AbortOnDrop(tokio::spawn(crate::attention::watch(handler.clone())));
     let mut input = BufReader::new(tokio::io::stdin());
     let mut line = Vec::new();
     let mut oversized = false;

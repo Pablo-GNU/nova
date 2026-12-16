@@ -14,6 +14,15 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+#[cfg(unix)]
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
+#[cfg(unix)]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 // Bounded queues keep offline output and incoming work from consuming unlimited memory.
 const QUEUE_CAPACITY: usize = 64;
 
@@ -282,6 +291,8 @@ where
     };
     let (tx, mut rx) = mpsc::channel(outbound_capacity);
     let handler = Arc::new(Handler::new(&credentials.node_id, tx));
+    #[cfg(unix)]
+    let _attention = AbortOnDrop(tokio::spawn(crate::attention::watch(handler.clone())));
     let (dispatch_tx, mut dispatch_rx) = mpsc::channel(QUEUE_CAPACITY);
     let dispatcher = handler.clone();
     tokio::spawn(async move {
