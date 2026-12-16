@@ -32,7 +32,7 @@ async fn recovery_cap_fallback_and_open_failure() {
                                 "list" if generation == 1 => json!({"type":"error","message":"list failed"}),
                                 "list" => json!({"type":"sessions","sessions":[{"id":"s","title":"t","cwd":"/tmp","state":"working","since":1}]}),
                                 "open" => json!({"type":"opened","id":m["id"],"session":"failed"}),
-                                "attach" => json!({"type":"snapshot","session":m["session"],"messages":(0..505).map(|i|json!({"i":i})).collect::<Vec<_>>(),"state":"idle","questions":[]}),
+                                "attach" => json!({"type":"snapshot","session":m["session"],"messages":(0..if m["session"] == "pages" { 250 } else { 505 }).map(|i|json!({"i":i})).collect::<Vec<_>>(),"state":"idle","questions":[]}),
                                 "request" => json!({"type":"response","id":m["id"],"record":{"success":false,"error":"bad title"}}),
                                 _ => panic!("unexpected {m}"),
                             };
@@ -46,8 +46,16 @@ async fn recovery_cap_fallback_and_open_failure() {
         let handler = Handler::new("node", tx);
         macro_rules! call { ($m:expr) => {{ handler.handle(Envelope::new("id", "node", None, $m)).await; rx.recv().await.unwrap().message }}; }
         let read = |since_seq, max| Message::SessionRead(SessionRead { session:"s".into(), since_seq, max });
+        let mut since = None;
+        let mut all = Vec::new();
+        for (max, expected_seq, expected_len) in [(None, 100, 100), (Some(100), 200, 100), (Some(100), 250, 50), (Some(100), 250, 0)] {
+            let m = Message::SessionRead(SessionRead { session:"pages".into(), since_seq:since, max });
+            match call!(m) { Message::SessionReadResult(r) => { assert_eq!(r.seq, expected_seq); assert_eq!(r.records.len(), expected_len); all.extend(r.records.iter().map(|record| record.seq)); since = Some(r.seq); }, m => panic!("{m:?}") }
+        }
+        assert_eq!(all, (1..=250).collect::<Vec<_>>());
+        match call!(read(Some(600), Some(1))) { Message::SessionReadResult(r) => { assert_eq!(r.seq,600); assert!(r.records.is_empty()); }, m => panic!("{m:?}") }
         match call!(read(None, Some(500))) { Message::SessionReadResult(r) => { assert_eq!(r.seq,505); assert_eq!(r.records.len(),500); assert_eq!(r.records[0].seq,6); assert_eq!(r.state,"working"); }, m => panic!("{m:?}") }
-        match call!(read(Some(503), Some(1))) { Message::SessionReadResult(r) => { assert_eq!(r.seq,505); assert_eq!(r.records[0].seq,504); }, m => panic!("{m:?}") }
+        match call!(read(Some(503), Some(1))) { Message::SessionReadResult(r) => { assert_eq!(r.seq,504); assert_eq!(r.records[0].seq,504); }, m => panic!("{m:?}") }
         match call!(Message::SessionOpen(SessionOpen { cwd:"/tmp".into(), title:Some("bad".into()), prompt:None })) { Message::Error(e) => { assert!(e.message.contains("set_session_name")); assert!(e.message.contains("failed")); assert!(e.message.contains("bad title")); }, m => panic!("{m:?}") }
         match call!(Message::SessionOpen(SessionOpen { cwd:"/tmp".into(), title:None, prompt:Some("bad".into()) })) { Message::Error(e) => { assert!(e.message.contains("prompt")); assert!(e.message.contains("failed")); }, m => panic!("{m:?}") }
         drop_tx.send(()).await.unwrap(); dropped_rx.recv().await.unwrap();

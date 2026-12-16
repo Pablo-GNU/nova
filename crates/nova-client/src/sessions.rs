@@ -284,16 +284,20 @@ mod unix {
                     if let Some(state) = state {
                         b.state = state;
                     }
+                    let records: Vec<_> = b
+                        .records
+                        .iter()
+                        .filter(|v| v.seq > r.since_seq.unwrap_or(0))
+                        .take(r.max.unwrap_or(100) as usize)
+                        .cloned()
+                        .collect();
+                    let seq = records
+                        .last()
+                        .map_or(r.since_seq.unwrap_or(b.seq), |v| v.seq);
                     Ok(Message::SessionReadResult(SessionReadResult {
                         state: b.state.clone(),
-                        seq: b.seq,
-                        records: b
-                            .records
-                            .iter()
-                            .filter(|v| v.seq > r.since_seq.unwrap_or(0))
-                            .take(r.max.unwrap_or(100) as usize)
-                            .cloned()
-                            .collect(),
+                        seq,
+                        records,
                         questions: b.questions.clone(),
                     }))
                 }
