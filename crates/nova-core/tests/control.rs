@@ -1353,6 +1353,64 @@ async fn nine_simultaneous_asks_are_announced_in_ordered_batches() {
 }
 
 #[tokio::test]
+async fn updated_question_is_used_when_pending_item_is_announced() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (_tmp, store, server, mut control, mut node) =
+        session_fixture_with_idle(Duration::from_secs(2)).await;
+    control.send(&Envelope::new("presence", "control", None, Message::ControlPresence(nova_proto::ControlPresence { active: true }))).await.unwrap();
+    control.send(&Envelope::new("list", "control", None, Message::ControlAttentionList(nova_proto::ControlAttentionList { all: Some(false) }))).await.unwrap();
+    let _ = next_reply(&mut control).await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let fake_task = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        for event in [
+            json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}),
+            json!({"type":"agent_settled","aborted":false}),
+        ] { w.write_all(format!("{event}\n").as_bytes()).await.unwrap(); }
+        let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        w.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"hola"}})).as_bytes()).await.unwrap();
+        prompt["message"].as_str().unwrap().to_owned()
+    });
+    for (id, question, options) in [("first", "old-q", json!(["old"])), ("second", "new-q", json!(["sí", "no"]))] {
+        let event = nova_proto::decode_frame(&json!({"v":1,"id":id,"node":"node","type":"attention.event","payload":{"session":"s","kind":"needs_you","title":"title","cwd":"/tmp","since":1,"question_id":question,"options":options}}).to_string()).unwrap();
+        node.send(&event).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Event::Message(env) = control.next().await.unwrap() {
+                    if matches!(env.message, Message::ControlAttentionChanged(_)) { break; }
+                }
+            }
+        }).await.unwrap();
+        if id == "first" { tokio::time::sleep(Duration::from_millis(150)).await; }
+    }
+    let stored = store.list_attention(true).unwrap();
+    assert_eq!(stored.len(), 1);
+    let push = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Message(env) = control.next().await.unwrap() {
+                if let Message::ControlChatPush(push) = env.message {
+                    if push.kind == nova_proto::ControlChatPushKind::Final { break push; }
+                }
+            }
+        }
+    }).await.unwrap();
+    let asks = push.asks.unwrap();
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0].attention_id, stored[0].id);
+    assert_eq!(asks[0].question_id, "new-q");
+    assert_eq!(asks[0].options, ["sí", "no"]);
+    let prompt = fake_task.await.unwrap();
+    assert!(prompt.contains("pregunta: new-q"));
+    assert!(!prompt.contains("old-q"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn disconnected_ask_does_not_suppress_proactive_push() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

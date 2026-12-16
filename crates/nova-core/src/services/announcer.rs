@@ -85,8 +85,15 @@ pub(crate) async fn run(
             },
             _ = async { tokio::time::sleep_until(tokio::time::Instant::from_std(deadline.unwrap())).await }, if deadline.is_some() => {
                 if let Decision::Announce(mut ids) = state.decide(Instant::now()) {
-                    // Split before prompting so each delivered final describes exactly its items.
-                    ids.truncate(nova_proto::MAX_PUSH_ASKS);
+                    // Only actionable asks consume wire capacity; retain the preceding notices.
+                    let mut asks = 0;
+                    let end = ids.iter().position(|id| {
+                        if summaries.get(id).is_some_and(|item| item.kind == "needs_you" && item.question_id.is_some() && item.options.is_some()) {
+                            asks += 1;
+                        }
+                        asks > nova_proto::MAX_PUSH_ASKS
+                    }).unwrap_or(ids.len());
+                    ids.truncate(end);
                     if !delivery.online() {
                         retry_at = Instant::now().checked_add(retry);
                         continue;
@@ -318,6 +325,47 @@ mod tests {
         let p = h.fake.prompts.lock().unwrap();
         assert_eq!(p.len(), 1);
         assert!(p[0].contains("title1") && p[0].contains("title2"));
+    }
+    #[tokio::test]
+    async fn nine_notices_share_one_digest() {
+        let h = Harness::new(true);
+        h.conv.send(ConvEvent::AskStarted).await.unwrap();
+        for id in 1..=9 {
+            let mut notice = item(id);
+            notice.kind = "notice".into();
+            h.items.send(ItemEvent::Open(notice)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        h.conv.send(ConvEvent::AskFinished).await.unwrap();
+        h.wait().await;
+        let prompts = h.fake.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        for id in 1..=9 {
+            assert!(prompts[0].contains(&format!("título: title{id};")));
+        }
+        assert_eq!(h.fake.pushed.lock().unwrap().len(), 2);
+    }
+    #[tokio::test]
+    async fn mixed_items_only_count_structured_asks() {
+        let h = Harness::new(true);
+        h.conv.send(ConvEvent::AskStarted).await.unwrap();
+        for id in 1..=11 {
+            let mut entry = item(id);
+            if id == 2 { entry.kind = "notice".into(); }
+            else if id != 3 { entry.options = Some(vec!["yes".into()]); }
+            h.items.send(ItemEvent::Open(entry)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        h.conv.send(ConvEvent::AskFinished).await.unwrap();
+        h.wait().await;
+        let prompts = h.fake.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        for id in 1..=10 {
+            assert!(prompts[0].contains(&format!("título: title{id};")));
+            assert!(!prompts[1].contains(&format!("título: title{id};")));
+        }
+        assert!(prompts[1].contains("título: title11;"));
+        assert!(!prompts[0].contains("título: title11;"));
     }
     #[tokio::test]
     async fn offline_then_online() {
