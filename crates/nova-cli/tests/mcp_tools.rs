@@ -103,6 +103,128 @@ fn run(name: &str, args: Value, response: Option<Value>) -> (Value, Option<Value
 }
 
 #[test]
+fn session_tools_forward_gate_and_validate() {
+    for (name, args, payload) in [
+        ("session_list", json!({"node":"n"}), json!({"sessions":[]})),
+        (
+            "session_read",
+            json!({"node":"n","session":"s","since_seq":2,"max":5}),
+            json!({"state":"idle","seq":3,"records":[],"questions":[]}),
+        ),
+        (
+            "session_open",
+            json!({"node":"n","cwd":"/tmp","title":"t","prompt":"p"}),
+            json!({"session":"s"}),
+        ),
+        (
+            "session_send",
+            json!({"node":"n","session":"s","message":"hello"}),
+            json!({"accepted":true}),
+        ),
+        (
+            "session_answer",
+            json!({"node":"n","session":"s","question":"q","confirmed":false}),
+            json!({"ok":true}),
+        ),
+        (
+            "session_answer",
+            json!({"node":"n","session":"s","question":"q","value":"x"}),
+            json!({"ok":true}),
+        ),
+        (
+            "session_answer",
+            json!({"node":"n","session":"s","question":"q","cancelled":true}),
+            json!({"ok":true}),
+        ),
+        (
+            "session_close",
+            json!({"node":"n","session":"s"}),
+            json!({"ok":true}),
+        ),
+    ] {
+        let response = json!({"id":1,"ok":true,"result":payload});
+        let (result, requests) =
+            mutating(name, args.clone(), "--allow-sessions", vec![vec![response]]);
+        assert_eq!(result["structuredContent"], payload, "{name}: {result}");
+        assert_eq!(
+            serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(),
+            payload
+        );
+        let mut expected = args;
+        expected["id"] = json!(1);
+        expected["op"] = json!("session");
+        expected["actor"] = json!("mcp");
+        expected["action"] = json!(name.strip_prefix("session_").unwrap());
+        assert_eq!(requests, vec![expected]);
+    }
+    for name in [
+        "session_open",
+        "session_send",
+        "session_answer",
+        "session_close",
+    ] {
+        let (result, _) = run(name, json!({}), None);
+        assert_eq!(result["isError"], true);
+        assert_eq!(
+            result["content"][0]["text"],
+            format!("tool {name} is disabled; start nova mcp with --allow-sessions")
+        );
+    }
+    for choices in [json!({}), json!({"confirmed":true,"value":"yes"})] {
+        let mut args = json!({"node":"n","session":"s","question":"q"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(choices.as_object().unwrap().clone());
+        let (result, requests) = mutating("session_answer", args, "--allow-sessions", vec![]);
+        assert_eq!(result["isError"], true);
+        assert!(requests.is_empty());
+    }
+    let (result, _) = run(
+        "session_list",
+        json!({"node":"n"}),
+        Some(json!({"id":1,"ok":false,"error":{"code":"offline","message":"gone"}})),
+    );
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["content"][0]["text"], "offline: gone");
+}
+
+#[test]
+fn session_tools_listing() {
+    for (flags, enabled) in [(vec![], false), (vec!["--allow-sessions"], true)] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nova"))
+            .arg("mcp")
+            .args(flags)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})
+        )
+        .unwrap();
+        let out = wait_with_deadline(child);
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let tools = response["result"]["tools"].as_array().unwrap();
+        for name in ["session_list", "session_read"] {
+            assert!(tools.iter().any(|t| t["name"] == name));
+        }
+        for name in [
+            "session_open",
+            "session_send",
+            "session_answer",
+            "session_close",
+        ] {
+            assert_eq!(tools.iter().any(|t| t["name"] == name), enabled);
+        }
+    }
+}
+
+#[test]
 fn tools_forward_requests_and_results() {
     for (name, args, response, expected, op, action) in [
         (

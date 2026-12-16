@@ -15,6 +15,7 @@ pub fn serve(
     dir: &Path,
     allow_exec: bool,
     allow_write: bool,
+    allow_sessions: bool,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -28,7 +29,7 @@ pub fn serve(
         }
         let response = match serde_json::from_slice::<Value>(&line) {
             Err(_) => Some(error(Value::Null, -32700, "Parse error")),
-            Ok(value) => handle(value, dir, allow_exec, allow_write),
+            Ok(value) => handle(value, dir, allow_exec, allow_write, allow_sessions),
         };
         if let Some(response) = response {
             writeln!(output, "{response}").map_err(super::StdoutError)?;
@@ -42,7 +43,7 @@ fn error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-fn tools(allow_exec: bool, allow_write: bool) -> Value {
+fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool) -> Value {
     let node =
         json!({"type":"string","description":"Node ID, including child IDs such as win-desktop/wsl."});
     let path = json!({"type":"string","description":"Path on the node."});
@@ -54,6 +55,15 @@ fn tools(allow_exec: bool, allow_write: bool) -> Value {
         {"name":"fs_read","description":"Read a bounded range of a node file as UTF-8 or base64.","inputSchema":{"type":"object","properties":{"node":node,"path":path,"offset":{"type":"integer","minimum":0,"description":"Byte offset; default 0."},"length":{"type":"integer","minimum":1,"maximum":MAX_READ,"description":format!("Maximum bytes to read; default and maximum {MAX_READ} bytes.")}},"required":["node","path"],"additionalProperties":false}}
     ]);
     let list = list.as_array_mut().unwrap();
+    list.push(json!({"name":"session_list","description":"List Gentle Shell sessions: AI coding agents running on the node through gentle-shell-server.","inputSchema":{"type":"object","properties":{"node":node},"required":["node"],"additionalProperties":false}}));
+    list.push(json!({"name":"session_read","description":"Read a Gentle Shell AI coding agent session on the node through gentle-shell-server. To page, pass the returned seq as since_seq; open questions need session_answer.","inputSchema":{"type":"object","properties":{"node":node,"session":{"type":"string"},"since_seq":{"type":"integer","minimum":0},"max":{"type":"integer","minimum":0}},"required":["node","session"],"additionalProperties":false}}));
+    if allow_sessions {
+        let session = json!({"type":"string"});
+        list.push(json!({"name":"session_open","description":"Open a Gentle Shell AI coding agent session on the node; dispatch is audited.","inputSchema":{"type":"object","properties":{"node":node,"cwd":{"type":"string","description":"Absolute working directory on the node."},"title":{"type":"string"},"prompt":{"type":"string"}},"required":["node","cwd"],"additionalProperties":false}}));
+        list.push(json!({"name":"session_send","description":"Send a message to a session on the node; dispatch is audited.","inputSchema":{"type":"object","properties":{"node":node,"session":session,"message":{"type":"string"}},"required":["node","session","message"],"additionalProperties":false}}));
+        list.push(json!({"name":"session_answer","description":"Answer an open session question on the node with exactly one choice; dispatch is audited.","inputSchema":{"type":"object","properties":{"node":node,"session":session,"question":{"type":"string"},"confirmed":{"type":"boolean"},"value":{"type":"string"},"cancelled":{"type":"boolean"}},"required":["node","session","question"],"oneOf":[{"required":["confirmed"]},{"required":["value"]},{"required":["cancelled"]}],"additionalProperties":false}}));
+        list.push(json!({"name":"session_close","description":"Close a session on the node; dispatch is audited.","inputSchema":{"type":"object","properties":{"node":node,"session":session},"required":["node","session"],"additionalProperties":false}}));
+    }
     if allow_exec {
         list.push(json!({"name":"exec","description":"Execute a command that can modify the node; dispatch is audited.","inputSchema":{"type":"object","properties":{"node":node,"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":EXEC_TIMEOUT_MAX,"default":EXEC_TIMEOUT_DEFAULT}},"required":["node","argv"],"additionalProperties":false}}));
     }
@@ -277,7 +287,74 @@ fn mutate(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
     Ok(json!({"size":bytes.len()}))
 }
 
-fn handle(request: Value, dir: &Path, allow_exec: bool, allow_write: bool) -> Option<Value> {
+fn session_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
+    let args = args.as_object().ok_or("arguments must be an object")?;
+    let action = name.strip_prefix("session_").ok_or("unknown tool")?;
+    let (required, optional): (&[&str], &[&str]) = match action {
+        "list" => (&["node"], &[]),
+        "read" => (&["node", "session"], &["since_seq", "max"]),
+        "open" => (&["node", "cwd"], &["title", "prompt"]),
+        "send" => (&["node", "session", "message"], &[]),
+        "answer" => (
+            &["node", "session", "question"],
+            &["confirmed", "value", "cancelled"],
+        ),
+        "close" => (&["node", "session"], &[]),
+        _ => return Err("unknown tool".into()),
+    };
+    for key in args.keys() {
+        if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
+            return Err(format!("unknown argument: {key}"));
+        }
+    }
+    for key in required {
+        if !args.get(*key).is_some_and(Value::is_string) {
+            return Err(format!("argument {key} must be a string"));
+        }
+    }
+    for key in optional {
+        if let Some(value) = args.get(*key) {
+            let valid = match *key {
+                "since_seq" | "max" => value.as_u64().is_some(),
+                "confirmed" | "cancelled" => value.is_boolean(),
+                _ => value.is_string(),
+            };
+            if !valid {
+                return Err(format!("invalid argument: {key}"));
+            }
+        }
+    }
+    if action == "open" && !Path::new(args["cwd"].as_str().unwrap()).is_absolute() {
+        return Err("argument cwd must be an absolute path".into());
+    }
+    if action == "answer"
+        && ["confirmed", "value", "cancelled"]
+            .iter()
+            .filter(|key| args.contains_key(**key))
+            .count()
+            != 1
+    {
+        return Err("exactly one of confirmed, value or cancelled is required".into());
+    }
+    let mut request = json!({"id":1,"op":"session","action":action,"actor":"mcp"});
+    for (key, value) in args {
+        request[key] = value.clone();
+    }
+    let mut operator = super::Operator::connect(dir, &request).map_err(|e| e.to_string())?;
+    let response = read_operator(&mut operator)?;
+    response
+        .get("result")
+        .cloned()
+        .ok_or_else(|| "missing result".into())
+}
+
+fn handle(
+    request: Value,
+    dir: &Path,
+    allow_exec: bool,
+    allow_write: bool,
+    allow_sessions: bool,
+) -> Option<Value> {
     let id = request.get("id").cloned();
     if !request.is_object()
         || request["jsonrpc"] != "2.0"
@@ -295,27 +372,49 @@ fn handle(request: Value, dir: &Path, allow_exec: bool, allow_write: bool) -> Op
             json!({"protocolVersion":"2025-06-18","serverInfo":{"name":"nova","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}})
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools":tools(allow_exec, allow_write)}),
+        "tools/list" => json!({"tools":tools(allow_exec, allow_write, allow_sessions)}),
         "tools/call" => {
             let name = request["params"]["name"].as_str().unwrap_or("");
             if !matches!(
                 name,
-                "node_list" | "inventory" | "fs_list" | "fs_stat" | "fs_read" | "exec" | "fs_write"
+                "node_list"
+                    | "inventory"
+                    | "fs_list"
+                    | "fs_stat"
+                    | "fs_read"
+                    | "exec"
+                    | "fs_write"
+                    | "session_list"
+                    | "session_read"
+                    | "session_open"
+                    | "session_send"
+                    | "session_answer"
+                    | "session_close"
             ) {
                 return Some(error(id, -32602, "Unknown tool"));
             }
             let empty = json!({});
             let args = request["params"].get("arguments").unwrap_or(&empty);
-            let result = if (name == "exec" && !allow_exec) || (name == "fs_write" && !allow_write)
+            let session_mutation = matches!(
+                name,
+                "session_open" | "session_send" | "session_answer" | "session_close"
+            );
+            let result = if (name == "exec" && !allow_exec)
+                || (name == "fs_write" && !allow_write)
+                || (session_mutation && !allow_sessions)
             {
                 Err(format!(
                     "tool {name} is disabled; start nova mcp with {}",
                     if name == "exec" {
                         "--allow-exec"
-                    } else {
+                    } else if name == "fs_write" {
                         "--allow-write"
+                    } else {
+                        "--allow-sessions"
                     }
                 ))
+            } else if name.starts_with("session_") {
+                session_call(dir, name, args)
             } else if name == "exec" || name == "fs_write" {
                 mutate(dir, name, args)
             } else {

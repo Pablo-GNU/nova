@@ -44,6 +44,9 @@ enum Command {
         /// Enable audited file writes that modify nodes
         #[arg(long)]
         allow_write: bool,
+        /// Enable audited session actions that modify nodes
+        #[arg(long)]
+        allow_sessions: bool,
     },
     /// Inspect, list, read and write files on a node
     Fs {
@@ -163,7 +166,8 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         Command::Mcp {
             allow_exec,
             allow_write,
-        } => return mcp::serve(&dir, allow_exec, allow_write),
+            allow_sessions,
+        } => return mcp::serve(&dir, allow_exec, allow_write, allow_sessions),
         Command::Fs {
             command: FsCommand::Stat { node, path },
         } => return fs_stat(&dir, &node, &path),
