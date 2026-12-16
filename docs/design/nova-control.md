@@ -1,6 +1,6 @@
 # nova-control — Design: voice/text control surfaces
 
-> Status: **draft for review, user decisions applied** · Language: English (user quotes stay in Spanish) · Builds on [phase-1.md](phase-1.md) (§4 pairing, §5 identity, §6 wire protocol). Implementation starts after phases 2-3, except for the phase-1 groundwork listed in §15.
+> Status: **draft for review, user decisions applied** · Language: English (user quotes stay in Spanish) · Builds on [phase-1.md](phase-1.md) (§4 pairing, §5 identity, §6 wire protocol). Phases 2–4 are built; phase 5 starts with Windows text (§17). Except where explicitly described as built, the detailed protocol, voice, policy and avatar mechanisms below are proposals, not existing capabilities.
 
 ## 1. Requirements (user, verbatim)
 
@@ -61,6 +61,22 @@ The user's words are authoritative; this document interprets them, never replace
 | ESP32 firmware | Rust on ESP-IDF |
 | Notes | None |
 
+**S1, core and control**:
+
+> nova-core es el cerebro. nova-control es la aplicacion que habla con nova-core. para que me entiendas, nova-control seria como un teclado, un raton y una pantalla. el cerebro pensante se encuentra en nova-core.
+
+**S2, thin clients**:
+
+> siempre la idea ha sido el enviar el fichero de audio a control y que el se encargue del proceso de transcribir, en el caso inverso, que tenga que darme audio, pasa lo mismo. no sera ni la aplicacion de windows ni el ESP el responsable de generar el audio. en cuanto a las imagenes de las acciones, pasa lo mismo. en el ESP por ejemplo no existe modo chat de texto, es siempre por voz.
+
+**S5, tray and desktop avatar**:
+
+> aqui viene lo bonito, quiero icono en la bandeja (y la vista tambien claro), pero si cierro la vista, la app no cierra, se manda a la bandeja. clic derecho en la bandeja sera la que cierra la app cuando le de a "Cerrar app". tambien me gustaria tener el muñeco en el escritorio, como lo hace los asistentes de otros clientes de IA. y que tengo movimiento, etc. al hacerle clic mostrara una nube (como la del los comics para decir algo) con el mensaje y un input para escribir, o las opciones para atender, etc. hay que pensarlo pero se que puedes hacerlo.
+
+**S6, speech and wake word**:
+
+> creo que en el homelab, es donde procede. lo que no se es como esto afectara al "oye Nova", "hola nova", etc... igual eso tiene que ser en local (el ESP creo que tambien podra hacerlo) y cuando se ha activado entonces se manda el siguiente audio al homelab, no crees? el TTS si que tiene que estar en homelab si o si, tanto windows como ESP.
+
 ### 1.1 Requirement coverage
 
 | Requirement | Where addressed |
@@ -79,6 +95,11 @@ The user's words are authoritative; this document interprets them, never replace
 | Confirm destructive actions | §8 |
 | Reply on the last surface used; "ahora estoy aquí" moves it | §6.5 |
 | Tolerant + minor version wire policy | §5.1 |
+| S1–S3: core brain, thin clients and mixed rendering | §3.1–§3.3, §6.3 |
+| S4: Windows text v1, voice v2 | §17 |
+| S5: tray, desktop avatar and comic bubble | §18 |
+| S6: local wake word, homelab STT/TTS, post-activation audio | §3.1, §6.1, §9 |
+| S7: only gentle-shell-server sessions | §3.1, §6.3 |
 
 ## 2. Summary, goals, non-goals
 
@@ -134,8 +155,16 @@ The user's words are authoritative; this document interprets them, never replace
 | ND9 | Same pairing flow as nova-client; approved with role `control`, carried in the cert and stored in core. |
 | ND10 | The avatar is common to all controls: core sends abstract events, never pixels. |
 | ND11 | Wire policy "Tolerante + versión menor" (§5.1). |
+| ND33 | L107 / S2: Windows and ESP are thin clients: audio goes to control/core for STT; core generates TTS and action images. ESP interaction is voice-only, not text chat. |
+| ND34 | L108 / S3: mixed rendering: core generates replies, speech and action images; clients render structured text, options and buttons and animate local avatar frames from state messages. All clients get the same message set. |
+| ND35 | L110 / S7: only `gentle-shell-server` sessions are controlled. |
+| ND36 | L115 / S1: nova-control is keyboard, mouse and screen; the thinking brain is nova-core. |
+| ND37 | S5: closing the window hides it to the tray; only the tray's “Cerrar app” quits. A desktop avatar opens a comic bubble for messages, replies and attention. |
+| ND38 | S6: STT and TTS run on the homelab; wake word is local on each device, including ESP, and only post-activation audio is sent. |
 
 ### 3.2 Component view
+
+This diagram combines built foundations with proposed control services. The built brain is full Gentle Shell in RPC mode inside nova-core (`nova-core brain`), with nova MCP tools; the session bridge is phase 3 and the attention queue is phase 4. See [phase 2](../../odd/tasks/phase-2.md), [phase 3](../../odd/tasks/phase-3.md) and [phase 4](../../odd/tasks/phase-4.md). The control gateway conversation branch and push are not yet built (§17).
 
 ```mermaid
 flowchart LR
@@ -149,11 +178,11 @@ flowchart LR
         CONV["Conversation service<br/>router, focus, presence"]
         SP["Speech service<br/>STT / TTS providers"]
         POL["Policy engine<br/>confirmation"]
-        NOT["Notification service"]
+        NOT["Attention queue (phase 4)"]
         AV["Avatar service"]
         BR["Brain adapter<br/>Pi RPC"]
         BRIDGE["Session bridge (phase 3)"]
-        MCP["MCP tools (phase 2)"]
+        MCP["nova MCP tools (phases 2–4)"]
         REG["Registry / CA / audit (phase 1)"]
     end
     NA["nova agent<br/>gentle-shell session on core"]
@@ -185,7 +214,9 @@ flowchart LR
 | Avatar | Renders from baked assets + abstract events | Chooses package/variant, emits events |
 | Confirmation | Shows/speaks the prompt, captures the answer | Generates the prompt from the structured action, verifies, enforces |
 | Safety limits, policy, audit | None | All |
-| Focus, presence, notifications | Local indicators only | Authoritative state |
+| Focus, presence, notifications | Local indicators only | Phase-4 attention queue is built; control presence and delivery remain proposed (§6.6, §17). |
+
+The built nova MCP tools cover node/inventory/fs (phase 2), `session_*` (phase 3), and `attention_*` (phase 4). Other services and device-facing flows in this table are design proposals, not claims of implementation.
 
 ### 3.4 Crates and processes
 
@@ -422,17 +453,19 @@ Phrase sets live in core settings, are normalized (case, accents, punctuation) a
 
 ### 6.3 The brain: nova agent
 
+The built brain is the self-hosted **full Gentle Shell** in RPC mode inside nova-core, started with `nova-core brain`. Its nova MCP tools cover node/inventory/fs, `session_*` and `attention_*`; see [phase 2](../../odd/tasks/phase-2.md), [phase 3](../../odd/tasks/phase-3.md) and [phase 4](../../odd/tasks/phase-4.md). Only `gentle-shell-server` sessions are controlled. The table below retains earlier proposals where not superseded; it does not assert those control-specific tools or policy services exist.
+
 | Aspect | Design |
 |--------|--------|
-| What | One persistent gentle-shell (Pi) session on core's host, as user `nova`. Core starts it, remembers its session id (settings), reattaches after a core restart. |
-| How core talks to it | Pi RPC JSONL, as in phase 1 §10.1 (`gentle-shell-server rpc <id>`): core sends the transcript as a user message and consumes streamed assistant text, tool events and end-of-turn. |
-| Tools | Core's MCP server (phase 2: `exec`, `fs_*`, `inventory` per node) plus control-specific tools: `session_open(node, folder, prompt)`, `session_list`, `focus_set`, `notify`, `avatar_express`, `speech_provider_configure/test`, `avatar_install`. Tool calls pass through the **policy engine** (§8). |
+| What | Full Gentle Shell self-hosted in nova-core, in RPC mode (`nova-core brain`). The earlier host-user and reattachment details are proposals, not the definition of the built brain. |
+| How core talks to it | Gentle Shell RPC streams assistant text and tool events; the control-facing conversation layer remains to be built. |
+| Tools | Built nova MCP tools: node/inventory/fs, `session_*`, `attention_*`. The earlier proposed `focus_set`, `notify`, `avatar_express`, speech/avatar configuration tools and policy engine remain proposals. |
 | Turn context | Core prepends structured metadata to each turn: surface id, capabilities (voice or text, screen), current focus, pending notifications. |
 | Style | The agent prompt (a core-owned file) asks for short, speakable replies; long output goes to text-capable surfaces. |
 | Concurrency | One turn at a time; a new utterance during a turn is queued unless it is a cancel (intercept 2). |
 | Context growth | Pi's own compaction applies; no custom memory in this design. |
 
-Phase 3 dependency (OQ1 findings): no `gentle-shell-server` CLI command creates sessions. Candidates for `session_open`: the **stdio protocol** Desktop uses over `gentle-shell-server stdio`, or the phone **HTTP API `api/open`**. Driving an existing session is solved by `gentle-shell-server rpc <id>`. This is open question OQC3 and decides whether `session_open` exists at all; until phase 3 is verified, the nova agent can only drive sessions that already exist.
+The earlier phase-3 session-creation uncertainty is **superseded**: the session bridge is built in [phase 3](../../odd/tasks/phase-3.md). Permission confirmation on a control surface remains a future design question.
 
 ### 6.4 Focus and leaving
 
@@ -466,7 +499,7 @@ The user's idea: "seguramente lo hara en el ultimo desde el que hable, pero.. si
 
 ### 6.6 Notifications: "agent finished"
 
-The bridge (phase 3) keeps an `rpc` attachment on every **tracked** session (those the nova agent opened, plus any the user asks it to watch: "avísame cuando termine"). On an end-of-turn / agent-finished event the notification service builds `notify.event{agent_finished}`. The spoken notice is a fixed short template ("terminó la tarea en linux-1", ND30) that never waits for a model; the summary used as `text` on screens and as the detail on request ("dime más") is written by the nova agent with one short model call (ND27). If the session is the current focus and the user is mid-conversation, the reply is simply spoken; otherwise the short notice is spoken on the presence surface. Failures and "agent needs input" (permission prompts) use `agent_failed` / `agent_needs_input`; the latter becomes a confirmation (§8.5) when it is a permission question.
+The built phase-4 attention queue supersedes the earlier proposed `notify.event` notification service for agent-finished / needs-input handling. Its events are `needs_you`, `failed`, `finished`, `notice`, and `cleared`; the operator op is `attention`, with the indicator `⚑ N pendientes`. The brain's focus rule is **never interrupt; attend on request, then return**. See [phase 4](../../odd/tasks/phase-4.md) for the queue and [phase 3](../../odd/tasks/phase-3.md) for the session bridge. Control-facing attention push and the Windows view are still to be built (§17); spoken notices and confirmations remain future proposals.
 
 ### 6.7 Voice rendering of remote output
 
@@ -730,7 +763,7 @@ Conformance minimum: animations for `idle`, `listening`, `thinking`, `speaking`,
 
 | Class | Hardware | Behavior |
 |-------|----------|----------|
-| A | ESP32-S3 + PSRAM + mic + speaker + screen | Full: wake, voice, avatar on screen, text replies, button optional. |
+| A | ESP32-S3 + PSRAM + mic + speaker + screen | Wake and voice, avatar and rendered information on screen, button optional; no text chat input. |
 | B | ESP32-S3 + PSRAM + mic + speaker, no screen | Voice, LED avatar, spoken confirmations, short replies. |
 | C | Small screen (OLED 128×64 mono) | Mono avatar variant (1-bit), minimal text. |
 | Unsupported | No audio out, no screen, no LEDs | Rejected at hello (§5.3). Original ESP32 without PSRAM is not a target for wake word + TLS. |
@@ -882,7 +915,7 @@ Added through versioned migrations; the `nodes`/`certificates`/`pending_nodes` c
 |----|------|------------|
 | NR1 | Wake word quality for three custom Spanish/English phrases | Early PC spike; one multi-positive model; follow-up window reduces re-waking. |
 | NR2 | Voice latency with local Whisper on the CPU-only homelab (i5-8500, ND26) | Provider abstraction, `base` instead of `small`, streaming, optional external provider, sizing in §9.5, measure before committing. |
-| NR3 | Phase 3 session creation unverified (OQ1) | Keep `session_open` isolated behind one interface; fall back to driving existing sessions. |
+| NR3 | Superseded: phase 3 session creation was unverified | Session bridge is built; see phase 3. |
 | NR4 | Tolerant parsing silently dropping restrictions | §5.1 defaults/ceilings/`crit`/tests. |
 | NR5 | ESP32 limits unproven without hardware | Simulated constrained control in CI; capabilities carry limits; hardware step last. |
 | NR6 | Policy classifier misses a destructive command | Safe direction (unknown = confirm), trusted list, audit, tier-3 channels. |
@@ -893,11 +926,13 @@ Added through versioned migrations; the `nodes`/`certificates`/`pending_nodes` c
 | ID | Question | Current lean |
 |----|----------|--------------|
 | OQC1 | ESP32 Wi-Fi provisioning method (serial / BLE / captive portal); the language is decided (ND23) | Decide when hardware exists |
-| OQC3 | Phase 3: how to create a gentle-shell session: `gentle-shell-server stdio` protocol vs phone HTTP API `api/open` (OQ1), and how Pi RPC exposes permission prompts for relaying confirmations | Inspect both before phase 3; blocks `session_open` |
+| OQC3 | Superseded for session creation by the phase-3 bridge; how should permission prompts be relayed as future control confirmations? | Resolve with voice/confirmation design |
+| OQC13 | Which of the two supplied avatar characters, “PabloGNU” or “Gentleman”, should be the default? | Undecided |
+| OQC14 | How should the desktop avatar behave across multiple monitors, including changes to monitor layout? | Undecided |
 | OQC7 | ESP32 cannot do the CNSA 2.0 profile today (esp-pqc: ML-KEM-768/ML-DSA-65 only, experimental). Wait for ML-KEM-1024/ML-DSA-87 on ESP-IDF, or a separate lower-assurance control listener (user decision, never a silent downgrade of the node listener) | Deferred until hardware exists |
 | OQC9 | ESP32 OTA firmware updates (via core blob stream or external) | Later |
 
-Resolved in this document: wire policy (ND11), brain location (ND6), confirmation of destructive actions (ND8), presence rule (ND7, §6.5); from the L11 answers: OQC1 language (ND23), OQC2 (ND24), OQC4 (ND25), OQC5 (ND26), OQC6 (ND27), OQC8 (ND28), OQC10 (ND29), OQC11 (ND30), OQC12 (ND31). Still open: OQC1 (provisioning only), OQC3, OQC7, OQC9.
+Resolved in this document: wire policy (ND11), brain location (ND6), confirmation of destructive actions (ND8), presence rule (ND7, §6.5); from the L11 answers: OQC1 language (ND23), OQC2 (ND24), OQC4 (ND25), OQC5 (ND26), OQC6 (ND27), OQC8 (ND28), OQC10 (ND29), OQC11 (ND30), OQC12 (ND31). Still open: OQC1 (provisioning only), OQC3 (permission relaying only), OQC7, OQC9, OQC13 and OQC14.
 
 ### 16.4 Review checklist
 
@@ -910,3 +945,33 @@ Resolved in this document: wire policy (ND11), brain location (ND6), confirmatio
 - [ ] Avatar package format (§10)
 - [ ] ESP32 constraints and phasing (§11, §15)
 - [ ] Open questions in §16.3 have an owner
+
+## 17. v1 scope (Windows, text)
+
+Phase 5 v1 includes streaming chat with the brain, the `⚑ N pendientes` attention indicator and attending items, and a session list/read/answer view. Voice waits for v2: wake/listen/speak frames, `confirm.*`, and core-driven `avatar.*` are not v1 capabilities. The v1 desktop avatar animates locally (§18). Earlier voice-first or confirmation-in-text phasing proposals in §15 are superseded by this scope.
+
+The foundations already exist: identity, transport and ACL (role SAN, role storage, `node approve --role`, mTLS+WS listener and nova-link Dialer with control hello). The conversation layer is missing: `connection()` has no control branch, there are no `control.*` kinds, brain/attention/session services live only behind the operator Unix socket, and per-op authorization and attention push to controls do not yet exist. The Windows MSVC build of `aws-lc-sys` is unverified. See [phase 5](../../odd/tasks/phase-5.md) log L2.
+
+Task order: T0 Windows native toolchain spike; T1 this design update; T2 control v1 protocol kinds; T3 transport-neutral core services; T4 control dispatch, authorization, audit and push; T5 control Rust library and integration tests; T6 Tauri tray and main window; T7 avatar and bubble design then implementation; T8 installation, pairing, live test and review. Details and dependencies are in [phase 5](../../odd/tasks/phase-5.md).
+
+## 18. Windows app UX
+
+- **Tray:** closing the main window hides it to the tray. Right-clicking the tray icon opens “Abrir”, “Pendientes” and “Cerrar app”; only “Cerrar app” quits. The icon changes when attention is greater than zero.
+- **Main window:** tabs or sections for Chat, Pendientes and Sesiones provide the v1 views in §17.
+- **Desktop avatar:** a small transparent, frameless, always-on-top window, draggable with its position remembered. Local frames use the two generated character images, “PabloGNU” and “Gentleman”; the default remains open (§16.3). Animation is local in v1; in v2 core drives state via `avatar.*`.
+- **States:** idle breathes or blinks; thinking runs while the brain streams; speaking accompanies a short displayed reply; attention uses a gentle bounce or badge while pending > 0, never intrusive or noisy.
+- **Bubble:** clicking the avatar opens an anchored comic speech bubble showing either the latest brain message with a text reply input, or an attention item (what the agent asks, with option buttons or an input) and a “later” action. Esc or an outside click closes it.
+- **Accessibility:** provide options to hide the avatar or disable motion.
+
+```mermaid
+stateDiagram-v2
+    [*] --> idle
+    idle --> thinking: brain streams
+    thinking --> speaking: short reply shown
+    speaking --> idle: reply ends
+    idle --> attention: pending > 0
+    attention --> idle: pending cleared
+    attention --> thinking: brain streams
+    speaking --> attention: pending > 0
+```
+
