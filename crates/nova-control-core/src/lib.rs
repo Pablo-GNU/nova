@@ -2,7 +2,9 @@
 //! Platform-independent backend building blocks for nova-control.
 
 mod client;
-pub use client::{AttentionChanged, AttentionList, ClientError, ConnState, ControlClient};
+pub use client::{
+    Answer, AttentionChanged, AttentionList, ChatEvent, ClientError, ConnState, ControlClient,
+};
 
 use nova_pair::{Announcement, Announcer, App, ClientInfo, PairError, PairingClient, State};
 use std::{

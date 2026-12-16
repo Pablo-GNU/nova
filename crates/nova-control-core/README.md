@@ -13,5 +13,6 @@ identity is rotated and its binding removed. In either case status is `Pending`.
 `ControlClient::connect` starts a reconnecting control link. Its attention API lists
 and resolves items and broadcasts push notifications; each connection also emits a
 synthetic change with fresh counts. `connection_state` watches link status and
-requests return typed offline, timeout, core, or protocol errors. Chat and session
-APIs are not yet implemented.
+requests return typed offline, timeout, core, or protocol errors. `ask` returns a
+stream of tool, text, final, and error events. The `session_*` methods expose typed
+session operations and `Answer` represents question responses.

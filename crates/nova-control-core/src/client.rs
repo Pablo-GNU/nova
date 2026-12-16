@@ -35,7 +35,69 @@ pub enum ClientError {
     Protocol(String),
 }
 
-type Reply = oneshot::Sender<Result<Message, ClientError>>;
+enum Reply {
+    Single(oneshot::Sender<Result<Message, ClientError>>),
+    Chat(mpsc::UnboundedSender<ChatEvent>),
+}
+impl Reply {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Single(tx) => tx.is_closed(),
+            Self::Chat(tx) => tx.is_closed(),
+        }
+    }
+    fn fail(self, error: ClientError) {
+        match self {
+            Self::Single(tx) => {
+                let _ = tx.send(Err(error));
+            }
+            Self::Chat(tx) => {
+                let (code, message) = error_parts(error);
+                let _ = tx.send(ChatEvent::Error { code, message });
+            }
+        }
+    }
+}
+fn error_parts(error: ClientError) -> (String, String) {
+    match error {
+        ClientError::Offline => ("offline".into(), "connection lost".into()),
+        ClientError::Timeout => ("timeout".into(), "request timed out".into()),
+        ClientError::Core { code, message } => (
+            match code {
+                ErrorCode::NotFound => "not_found",
+                ErrorCode::Denied => "denied",
+                ErrorCode::Timeout => "timeout",
+                ErrorCode::Offline => "offline",
+                ErrorCode::Invalid => "invalid",
+                ErrorCode::AlreadyBound => "already_bound",
+                ErrorCode::Internal => "internal",
+                ErrorCode::Unsupported => "unsupported",
+                ErrorCode::Busy => "busy",
+                ErrorCode::RateLimited => "rate_limited",
+                ErrorCode::Limit => "limit",
+                ErrorCode::Unauthorized => "unauthorized",
+                ErrorCode::Unknown => "unknown",
+            }
+            .into(),
+            message,
+        ),
+        ClientError::Protocol(message) => ("protocol".into(), message),
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatEvent {
+    Tool { name: String },
+    Delta { text: String },
+    Final { text: String, aborted: bool },
+    Error { code: String, message: String },
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    Yes,
+    No,
+    Value(String),
+    Cancel,
+}
 struct Request {
     message: Message,
     reply: Reply,
@@ -126,6 +188,212 @@ impl ControlClient {
             attention,
         })
     }
+    /// Submit a chat request and receive events until the terminal reply or deadline.
+    pub async fn ask(
+        &self,
+        text: &str,
+        timeout_secs: Option<u64>,
+    ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = ChatEvent> + Send>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let Some(deadline) = timeout_secs
+            .unwrap_or(300)
+            .checked_add(15)
+            .and_then(|secs| tokio::time::Instant::now().checked_add(Duration::from_secs(secs)))
+        else {
+            return Box::pin(futures_util::stream::once(async {
+                ChatEvent::Error {
+                    code: "invalid".into(),
+                    message: "timeout is too large".into(),
+                }
+            }));
+        };
+        let reply = Reply::Chat(tx);
+        if !matches!(*self.state.borrow(), ConnState::Connected) {
+            reply.fail(ClientError::Offline);
+        } else {
+            let request = Request {
+                message: Message::ControlTextInput(nova_proto::ControlTextInput {
+                    text: text.into(),
+                    timeout_secs,
+                }),
+                reply,
+            };
+            match tokio::time::timeout_at(deadline, self.requests.reserve()).await {
+                Ok(Ok(permit)) => permit.send(request),
+                Ok(Err(_)) => request.reply.fail(ClientError::Offline),
+                Err(_) => request.reply.fail(ClientError::Timeout),
+            }
+        }
+        Box::pin(futures_util::stream::unfold(
+            (rx, false),
+            move |(mut rx, done)| async move {
+                if done {
+                    return None;
+                }
+                let event = match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(Some(event)) => event,
+                    Ok(None) => ChatEvent::Error {
+                        code: "offline".into(),
+                        message: "connection lost".into(),
+                    },
+                    Err(_) => ChatEvent::Error {
+                        code: "timeout".into(),
+                        message: "request timed out".into(),
+                    },
+                };
+                let done = matches!(event, ChatEvent::Final { .. } | ChatEvent::Error { .. });
+                Some((event, (rx, done)))
+            },
+        ))
+    }
+    pub async fn session_list(
+        &self,
+        node: &str,
+    ) -> Result<nova_proto::SessionListResult, ClientError> {
+        match self
+            .request(Message::ControlSessionList(
+                nova_proto::ControlSessionList { node: node.into() },
+            ))
+            .await?
+        {
+            Message::ControlSessionListResult(r) => Ok(r),
+            _ => Err(ClientError::Protocol(
+                "unexpected session list reply".into(),
+            )),
+        }
+    }
+    pub async fn session_read(
+        &self,
+        node: &str,
+        session: &str,
+        since: Option<u64>,
+        max: Option<u32>,
+    ) -> Result<nova_proto::SessionReadResult, ClientError> {
+        match self
+            .request(Message::ControlSessionRead(
+                nova_proto::ControlSessionRead {
+                    node: node.into(),
+                    request: nova_proto::SessionRead {
+                        session: session.into(),
+                        since_seq: since,
+                        max,
+                    },
+                },
+            ))
+            .await?
+        {
+            Message::ControlSessionReadResult(r) => Ok(r),
+            _ => Err(ClientError::Protocol(
+                "unexpected session read reply".into(),
+            )),
+        }
+    }
+    pub async fn session_send(
+        &self,
+        node: &str,
+        session: &str,
+        text: &str,
+    ) -> Result<nova_proto::SessionSendResult, ClientError> {
+        match self
+            .request(Message::ControlSessionSend(
+                nova_proto::ControlSessionSend {
+                    node: node.into(),
+                    request: nova_proto::SessionSend {
+                        session: session.into(),
+                        message: text.into(),
+                    },
+                },
+            ))
+            .await?
+        {
+            Message::ControlSessionSendResult(r) => Ok(r),
+            _ => Err(ClientError::Protocol(
+                "unexpected session send reply".into(),
+            )),
+        }
+    }
+    pub async fn session_answer(
+        &self,
+        node: &str,
+        session: &str,
+        question_id: &str,
+        answer: Answer,
+    ) -> Result<nova_proto::SessionAnswerResult, ClientError> {
+        let (confirmed, value, cancelled) = match answer {
+            Answer::Yes => (Some(true), None, None),
+            Answer::No => (Some(false), None, None),
+            Answer::Value(s) => (None, Some(s), None),
+            Answer::Cancel => (None, None, Some(true)),
+        };
+        match self
+            .request(Message::ControlSessionAnswer(
+                nova_proto::ControlSessionAnswer {
+                    node: node.into(),
+                    request: nova_proto::SessionAnswer {
+                        session: session.into(),
+                        question: question_id.into(),
+                        confirmed,
+                        value,
+                        cancelled,
+                    },
+                },
+            ))
+            .await?
+        {
+            Message::ControlSessionAnswerResult(r) => Ok(r),
+            _ => Err(ClientError::Protocol(
+                "unexpected session answer reply".into(),
+            )),
+        }
+    }
+    pub async fn session_open(
+        &self,
+        node: &str,
+        cwd: &str,
+        title: Option<String>,
+        prompt: Option<String>,
+    ) -> Result<nova_proto::SessionOpenResult, ClientError> {
+        match self
+            .request(Message::ControlSessionOpen(
+                nova_proto::ControlSessionOpen {
+                    node: node.into(),
+                    request: nova_proto::SessionOpen {
+                        cwd: cwd.into(),
+                        title,
+                        prompt,
+                    },
+                },
+            ))
+            .await?
+        {
+            Message::ControlSessionOpenResult(r) => Ok(r),
+            _ => Err(ClientError::Protocol(
+                "unexpected session open reply".into(),
+            )),
+        }
+    }
+    pub async fn session_close(
+        &self,
+        node: &str,
+        session: &str,
+    ) -> Result<nova_proto::SessionCloseResult, ClientError> {
+        match self
+            .request(Message::ControlSessionClose(
+                nova_proto::ControlSessionClose {
+                    node: node.into(),
+                    request: nova_proto::SessionClose {
+                        session: session.into(),
+                    },
+                },
+            ))
+            .await?
+        {
+            Message::ControlSessionCloseResult(r) => Ok(r),
+            _ => Err(ClientError::Protocol(
+                "unexpected session close reply".into(),
+            )),
+        }
+    }
     pub fn connection_state(&self) -> watch::Receiver<ConnState> {
         self.state.clone()
     }
@@ -139,7 +407,10 @@ impl ControlClient {
         let (tx, rx) = oneshot::channel();
         tokio::time::timeout(Duration::from_secs(75), async {
             self.requests
-                .send(Request { message, reply: tx })
+                .send(Request {
+                    message,
+                    reply: Reply::Single(tx),
+                })
                 .await
                 .map_err(|_| ClientError::Offline)?;
             rx.await.map_err(|_| ClientError::Offline)?
@@ -253,7 +524,7 @@ async fn run(
                             None => return,
                             Some(req) if req.reply.is_closed() => {},
                             Some(req) => {
-                                let id = match next_id() { Ok(id) => id, Err(e) => { let _ = req.reply.send(Err(e)); continue; } };
+                                let id = match next_id() { Ok(id) => id, Err(e) => { req.reply.fail(e); continue; } };
                                 let env = Envelope::new(&id, &hello.node_id, None, req.message);
                                 pending.insert(id, req.reply);
                                 if session.send(&env).await.is_err() { break; }
@@ -266,15 +537,25 @@ async fn run(
                         },
                         event = session.next() => match event {
                             Ok(Event::Message(env)) => {
-                                if let Some(code) = env.refusal() { if let Some(reply) = env.r#ref.as_ref().and_then(|id| pending.remove(id)) { let _ = reply.send(Err(ClientError::Core { code, message: "invalid response".into() })); } continue; }
+                                if let Some(code) = env.refusal() { if let Some(reply) = env.r#ref.as_ref().and_then(|id| pending.remove(id)) { reply.fail(ClientError::Core { code, message: "invalid response".into() }); } continue; }
                                 if let Message::ControlAttentionChanged(change) = &env.message { let _ = attention.send(change.clone()); continue; }
                                 if env.r#ref.as_deref() == Some(sync_id.as_str()) {
                                     if let Message::ControlAttentionListResult(list) = env.message { let _ = attention.send(AttentionChanged { counts: list.counts, item: None }); }
                                     continue;
                                 }
-                                if let Some(reply) = env.r#ref.as_ref().and_then(|id| pending.remove(id)) {
-                                    let result = match env.message { Message::Error(e) => Err(ClientError::Core { code: e.code, message: e.message }), other => Ok(other) };
-                                    let _ = reply.send(result);
+                                if let Some(id) = env.r#ref.as_ref() {
+                                    if let Some(reply) = pending.remove(id) {
+                                        match (reply, env.message) {
+                                            (Reply::Single(tx), message) => { let result = match message { Message::Error(e) => Err(ClientError::Core { code: e.code, message: e.message }), other => Ok(other) }; let _ = tx.send(result); }
+                                            (Reply::Chat(tx), Message::ControlTextReply(reply)) => {
+                                                use nova_proto::ControlTextReplyKind::*;
+                                                let (event, terminal) = match reply.kind { Tool => (ChatEvent::Tool { name: reply.tool.unwrap_or_default() }, false), Delta => (ChatEvent::Delta { text: reply.text.unwrap_or_default() }, false), Final => (ChatEvent::Final { text: reply.text.unwrap_or_default(), aborted: reply.aborted.unwrap_or(false) }, true), Error => (ChatEvent::Error { code: reply.code.unwrap_or_else(|| "protocol".into()), message: reply.message.unwrap_or_default() }, true) };
+                                                if tx.send(event).is_ok() && !terminal { pending.insert(id.clone(), Reply::Chat(tx)); }
+                                            }
+                                            (Reply::Chat(tx), Message::Error(e)) => { let (code, message) = error_parts(ClientError::Core { code: e.code, message: e.message }); let _ = tx.send(ChatEvent::Error { code, message }); }
+                                            (Reply::Chat(tx), _) => { let _ = tx.send(ChatEvent::Error { code: "protocol".into(), message: "unexpected chat response".into() }); }
+                                        }
+                                    }
                                 }
                             },
                             Ok(Event::Offline) | Err(_) => break,
@@ -287,13 +568,13 @@ async fn run(
                 reason: "connection lost".into(),
             });
             for (_, reply) in pending {
-                let _ = reply.send(Err(ClientError::Offline));
+                reply.fail(ClientError::Offline);
             }
             reason = "connection lost".into();
         }
         state.send_replace(ConnState::Offline { reason });
         while let Ok(req) = rx.try_recv() {
-            let _ = req.reply.send(Err(ClientError::Offline));
+            req.reply.fail(ClientError::Offline);
         }
         let delay = Backoff::default().delay(attempt);
         attempt = attempt.saturating_add(1);

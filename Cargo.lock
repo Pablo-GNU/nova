@@ -669,11 +669,13 @@ name = "nova-control-core"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "futures-util",
  "nova-core",
  "nova-link",
  "nova-pair",
  "nova-pki",
  "nova-proto",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
