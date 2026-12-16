@@ -1,5 +1,7 @@
 pub mod attention;
 pub mod brain;
+#[allow(dead_code)] // The announcer will use this state machine.
+pub mod conversation;
 pub mod sessions;
 
 #[derive(Debug)]
