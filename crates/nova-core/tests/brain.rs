@@ -42,6 +42,7 @@ fn configure_refreshes_brain_routing_guidance() {
     for rule in [
         "For general questions, use your own available tools first",
         "Only use client sessions for an explicit user request targeting that client or session, or to reply to a notification",
+        "When the user explicitly asks to review pending items, session_read is also allowed only for the sessions linked to those items",
         "Never use a client session as a fallback for web access",
         "If no suitable web tool is available or it fails, say so honestly",
         "Never launch a new agent for a general question",
