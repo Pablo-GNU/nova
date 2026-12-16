@@ -234,7 +234,7 @@ pub(super) async fn dispatch(
         subscriber,
     })
 }
-pub(super) fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -483,7 +483,7 @@ fn next_accept_delay(delay: Duration, success: bool) -> Duration {
     }
 }
 
-pub(super) struct SessionEntry {
+pub(crate) struct SessionEntry {
     pub(super) sender: mpsc::Sender<Envelope>,
     pub(super) replaced: Arc<Notify>,
     pub(super) revoked: Arc<Notify>,
@@ -500,7 +500,7 @@ type SharedState = (
     HashMap<String, u64>,
     Duration,
 );
-pub(super) type Shared = Arc<Mutex<SharedState>>;
+pub(crate) type Shared = Arc<Mutex<SharedState>>;
 struct DispatchGuard {
     shared: Shared,
     id: String,
@@ -1045,7 +1045,7 @@ fn session_inbound(
     Some((result, allowed))
 }
 
-pub(super) fn audit_attention(
+pub(crate) fn audit_attention(
     store: &Store,
     item: &storage::Attention,
     actor: &str,

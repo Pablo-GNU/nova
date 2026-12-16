@@ -65,4 +65,5 @@ pub mod brain {
 pub mod daemon;
 pub mod pairing;
 pub mod runtime;
+mod services;
 pub mod storage;

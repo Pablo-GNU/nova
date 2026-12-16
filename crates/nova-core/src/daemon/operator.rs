@@ -313,11 +313,12 @@ mod server {
 
     fn attention_request(request: &Value, shared: &Shared) -> Value {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let Ok(guard) = shared.lock() else {
+        use crate::services::{attention, Actor, ServiceError};
+        if shared.lock().is_err() {
             return serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"store unavailable"}});
-        };
+        }
         let action = request["action"].as_str().unwrap_or("");
-        let result: storage::Result<Value> = (|| match action {
+        let result: Result<Value, ServiceError> = (|| match action {
             "list" => {
                 let all = match request.get("all") {
                     None => false,
@@ -325,17 +326,10 @@ mod server {
                         .as_bool()
                         .ok_or_else(|| storage::Error::InvalidState("invalid all".into()))?,
                 };
-                let open = guard.0.list_attention(true)?;
-                let count = |kind: &str| open.iter().filter(|item| item.kind == kind).count();
-                let needs_you = count("needs_you");
-                let failed = count("failed");
-                let counts = serde_json::json!({"needs_you":needs_you,"failed":failed,"finished":count("finished"),"notice":count("notice"),"attention":needs_you+failed});
-                let items = if all {
-                    guard.0.list_attention(false)?
-                } else {
-                    open
-                };
-                Ok(serde_json::json!({"id":id,"ok":true,"items":items,"counts":counts}))
+                let result = attention::list(shared, all)?;
+                Ok(
+                    serde_json::json!({"id":id,"ok":true,"items":result["items"],"counts":result["counts"]}),
+                )
             }
             "resolve" | "dismiss" => {
                 let item_id = request
@@ -349,41 +343,24 @@ mod server {
                             .ok_or_else(|| storage::Error::InvalidState("invalid note".into()))?,
                     ),
                 };
-                let at = now();
-                guard.0.transaction(|store| {
-                    let item = store.resolve_attention(
-                        item_id,
-                        if action == "resolve" {
-                            "resolved"
-                        } else {
-                            "dismissed"
-                        },
-                        at,
-                    )?;
-                    super::super::serve::audit_attention(
-                        store,
-                        &item,
-                        request["actor"].as_str().unwrap_or("operator"),
-                        "attention.resolve",
-                        note,
-                        at,
-                    )?;
-                    Ok(serde_json::json!({"id":id,"ok":true,"item":item}))
-                })
+                let actor = match request["actor"].as_str() {
+                    Some("mcp") => Actor::Mcp,
+                    _ => Actor::Operator,
+                };
+                let resolution = if action == "resolve" {
+                    "resolved"
+                } else {
+                    "dismissed"
+                };
+                let item = attention::update(shared, &actor, item_id, resolution, note)?;
+                Ok(serde_json::json!({"id":id,"ok":true,"item":item}))
             }
-            _ => Err(storage::Error::InvalidState(
-                "invalid attention action".into(),
-            )),
+            _ => Err(storage::Error::InvalidState("invalid attention action".into()).into()),
         })();
         match result {
             Ok(value) => value,
             Err(error) => {
-                let code = match error {
-                    storage::Error::NotFound { .. } => "not_found",
-                    storage::Error::InvalidState(_) => "invalid",
-                    _ => "internal",
-                };
-                serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":error.to_string()}})
+                serde_json::json!({"id":id,"ok":false,"error":{"code":error.code,"message":error.message}})
             }
         }
     }

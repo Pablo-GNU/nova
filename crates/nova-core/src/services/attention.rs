@@ -1,0 +1,205 @@
+use super::{Actor, ServiceError};
+use crate::{
+    daemon::serve::{audit_attention, now, Shared},
+    storage,
+};
+use serde_json::Value;
+
+fn lock_error() -> ServiceError {
+    ServiceError {
+        code: "internal".into(),
+        message: "store unavailable".into(),
+    }
+}
+
+pub fn list(shared: &Shared, all: bool) -> Result<Value, ServiceError> {
+    let guard = shared.lock().map_err(|_| lock_error())?;
+    let open = guard.0.list_attention(true)?;
+    let count = |kind: &str| open.iter().filter(|item| item.kind == kind).count();
+    let needs_you = count("needs_you");
+    let failed = count("failed");
+    let counts = serde_json::json!({"needs_you":needs_you,"failed":failed,"finished":count("finished"),"notice":count("notice"),"attention":needs_you+failed});
+    let items = if all {
+        guard.0.list_attention(false)?
+    } else {
+        open
+    };
+    Ok(serde_json::json!({"items":items,"counts":counts}))
+}
+
+// The operator protocol also needs the atomically returned item and accepts a note on dismiss.
+pub(crate) fn update(
+    shared: &Shared,
+    actor: &Actor,
+    attention_id: i64,
+    resolution: &str,
+    note: Option<&str>,
+) -> Result<storage::Attention, ServiceError> {
+    let guard = shared.lock().map_err(|_| lock_error())?;
+    let at = now();
+    guard
+        .0
+        .transaction(|store| {
+            let item = store.resolve_attention(attention_id, resolution, at)?;
+            audit_attention(
+                store,
+                &item,
+                &actor.as_audit(),
+                "attention.resolve",
+                note,
+                at,
+            )?;
+            Ok(item)
+        })
+        .map_err(Into::into)
+}
+
+#[allow(dead_code)] // Public service entry point for the forthcoming control transport.
+pub fn resolve(
+    shared: &Shared,
+    actor: &Actor,
+    attention_id: i64,
+    note: Option<String>,
+) -> Result<(), ServiceError> {
+    update(shared, actor, attention_id, "resolved", note.as_deref()).map(|_| ())
+}
+
+#[allow(dead_code)] // Public service entry point for the forthcoming control transport.
+pub fn dismiss(shared: &Shared, actor: &Actor, attention_id: i64) -> Result<(), ServiceError> {
+    update(shared, actor, attention_id, "dismissed", None).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    fn shared() -> Shared {
+        Arc::new(Mutex::new((
+            storage::Store::open_in_memory().unwrap(),
+            HashMap::new(),
+            HashMap::new(),
+            HashSet::new(),
+            Duration::from_secs(1),
+            HashMap::new(),
+            Duration::from_secs(1),
+        )))
+    }
+
+    fn insert(shared: &Shared, kind: &str) -> i64 {
+        let item = storage::Attention {
+            id: 0,
+            node: "n".into(),
+            session: "s".into(),
+            kind: kind.into(),
+            title: "title".into(),
+            cwd: "/".into(),
+            detail: Some("private".into()),
+            question_id: None,
+            since: 1,
+            created_at: 1,
+            updated_at: 1,
+            resolved_at: None,
+            resolution: None,
+        };
+        shared
+            .lock()
+            .unwrap()
+            .0
+            .upsert_attention(&item)
+            .unwrap()
+            .0
+            .id
+    }
+
+    #[test]
+    fn list_counts_open_items_even_when_all_requested() {
+        let shared = shared();
+        let id = insert(&shared, "needs_you");
+        for kind in ["failed", "finished", "notice"] {
+            insert(&shared, kind);
+        }
+        assert_eq!(
+            list(&shared, false).unwrap()["counts"],
+            serde_json::json!({"needs_you":1,"failed":1,"finished":1,"notice":1,"attention":2})
+        );
+        resolve(&shared, &Actor::Operator, id, None).unwrap();
+        let all = list(&shared, true).unwrap();
+        assert_eq!(all["items"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            all["counts"],
+            serde_json::json!({"needs_you":0,"failed":1,"finished":1,"notice":1,"attention":1})
+        );
+        assert_eq!(
+            list(&shared, false).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn resolve_records_control_actor_and_note() {
+        let shared = shared();
+        let id = insert(&shared, "needs_you");
+        resolve(
+            &shared,
+            &Actor::Control("win-desktop-control".into()),
+            id,
+            Some("private note".into()),
+        )
+        .unwrap();
+        let guard = shared.lock().unwrap();
+        assert_eq!(
+            guard.0.get_attention(id).unwrap().resolution.as_deref(),
+            Some("resolved")
+        );
+        let audit = guard.0.list_audit().unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].actor, "control:win-desktop-control");
+        assert_eq!(audit[0].action, "attention.resolve");
+        assert!(!audit[0].params_json.contains("private"));
+    }
+
+    #[test]
+    fn dismiss_records_resolution() {
+        let shared = shared();
+        let id = insert(&shared, "failed");
+        dismiss(&shared, &Actor::Mcp, id).unwrap();
+        let guard = shared.lock().unwrap();
+        assert_eq!(
+            guard.0.get_attention(id).unwrap().resolution.as_deref(),
+            Some("dismissed")
+        );
+        assert_eq!(guard.0.list_audit().unwrap()[0].actor, "mcp");
+    }
+
+    #[test]
+    fn not_found_does_not_audit() {
+        let shared = shared();
+        assert_eq!(
+            dismiss(&shared, &Actor::Operator, 999).unwrap_err().code,
+            "not_found"
+        );
+        assert!(shared.lock().unwrap().0.list_audit().unwrap().is_empty());
+    }
+
+    #[test]
+    fn resolving_twice_is_invalid_and_does_not_audit_again() {
+        let shared = shared();
+        let id = insert(&shared, "needs_you");
+        resolve(&shared, &Actor::Operator, id, None).unwrap();
+        assert_eq!(
+            resolve(&shared, &Actor::Operator, id, None)
+                .unwrap_err()
+                .code,
+            "invalid"
+        );
+        assert_eq!(shared.lock().unwrap().0.list_audit().unwrap().len(), 1);
+    }
+}
