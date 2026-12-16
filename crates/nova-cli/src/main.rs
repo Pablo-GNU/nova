@@ -560,8 +560,8 @@ fn session(
                                 text_content(&record["content"])
                             ))
                         );
-                    } else if let Some((_, line)) = render_message(record) {
-                        stdoutln!("{}", safe(&line));
+                    } else if let Some((kind, line)) = render_message(record) {
+                        print_rendered(kind, &line)?;
                     }
                     continue;
                 }
@@ -580,7 +580,7 @@ fn session(
                             shown_questions.insert(id.to_owned());
                         }
                     }
-                    stdoutln!("{}", safe(&line));
+                    print_rendered(kind, &line)?;
                 }
             }
             if let Some(questions) = result["questions"].as_array() {
@@ -612,6 +612,23 @@ fn session(
         _ => unreachable!(),
     }
     Ok(0)
+}
+
+#[cfg(unix)]
+fn print_rendered(kind: &str, text: &str) -> Result<(), StdoutError> {
+    if matches!(kind, "assistant" | "user") {
+        for (index, line) in text.split('\n').enumerate() {
+            let prefix = if kind == "user" && index > 0 {
+                "  "
+            } else {
+                ""
+            };
+            stdoutln!("{}{}", prefix, safe(&line.replace('\r', "")));
+        }
+    } else {
+        stdoutln!("{}", safe(text));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

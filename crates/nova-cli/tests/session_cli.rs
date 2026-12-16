@@ -251,6 +251,16 @@ fn session_read_snapshot_tool_error() {
 }
 
 #[test]
+fn session_read_multiline_messages() {
+    assert_read(json!({"seq":4,"records":[
+        {"seq":1,"record":{"role":"user","content":"first\r\nsecond\u{1b}[31m\nthird"}},
+        {"seq":2,"record":{"role":"assistant","content":[{"type":"text","text":"snapshot\r\nresponse\u{7}"}]}},
+        {"seq":3,"record":{"type":"message_end","message":{"role":"user","content":"live\nuser"}}},
+        {"seq":4,"record":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"live\nassistant\u{1b}[0m"}]}}}
+    ],"questions":[]}), "> first\n  second�[31m\n  third\nsnapshot\nresponse�\n> live\n  user\nlive\nassistant�[0m\nseq: 4\n");
+}
+
+#[test]
 fn session_read_rejects_invalid_max() {
     for max in ["0", "501"] {
         let out = Command::new(env!("CARGO_BIN_EXE_nova"))
