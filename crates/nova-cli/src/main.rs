@@ -481,6 +481,8 @@ fn attention(
             let seconds = now.saturating_sub(
                 item["since"]
                     .as_u64()
+                    .filter(|&since| since != 0)
+                    .map(|since| since / 1000)
                     .or_else(|| item["created_at"].as_u64())
                     .unwrap_or(now),
             );

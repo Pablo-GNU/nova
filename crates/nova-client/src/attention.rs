@@ -43,6 +43,11 @@ pub fn attention_changes(before: &[SessionInfo], after: &[SessionInfo]) -> Vec<A
             });
         }
     }
+    for session in before {
+        if !after.iter().any(|next| next.id == session.id) {
+            result.push(make_event(session, AttentionKind::Cleared));
+        }
+    }
     result
 }
 
@@ -113,6 +118,11 @@ async fn watch_socket(handler: std::sync::Arc<crate::Handler>, socket: Option<st
                                 }
                                 next.insert(session.id.clone(), session);
                             }
+                            for (id, session) in &latest {
+                                if !next.contains_key(id) {
+                                    send(&handler, make_event(session, AttentionKind::Cleared)).await;
+                                }
+                            }
                             committed.retain(|id, _| next.contains_key(id));
                             pending.retain(|id, _| next.contains_key(id));
                             latest = next;
@@ -145,7 +155,6 @@ async fn watch_socket(handler: std::sync::Arc<crate::Handler>, socket: Option<st
     }
 }
 
-#[cfg(unix)]
 fn make_event(session: &SessionInfo, kind: AttentionKind) -> AttentionEvent {
     let mut baseline = session.clone();
     baseline.state = serde_json::json!("waiting");
@@ -170,7 +179,14 @@ async fn send(handler: &crate::Handler, mut event: AttentionEvent) {
     }
     let mut envelope = handler.reply("", nova_proto::Message::AttentionEvent(event));
     envelope.r#ref = None;
-    let _ = handler.outbound.send(envelope).await;
+    if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
+        handler.outbound.try_send(envelope)
+    {
+        static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            eprintln!("attention event dropped: upstream queue is full");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -187,6 +203,36 @@ mod tests {
             state: json!(state),
             since: json!(42),
         }
+    }
+
+    #[test]
+    fn vanished_session_is_cleared() {
+        for state in ["waiting", "working", "idle", "error"] {
+            let events = attention_changes(&[session(state)], &[]);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kind, AttentionKind::Cleared);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn full_upstream_queue_does_not_block() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let handler = crate::Handler::new("node", tx);
+        send(
+            &handler,
+            make_event(&session("idle"), AttentionKind::Notice),
+        )
+        .await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            send(
+                &handler,
+                make_event(&session("idle"), AttentionKind::Notice),
+            ),
+        )
+        .await
+        .expect("full queue blocked watcher");
     }
 
     #[cfg(unix)]

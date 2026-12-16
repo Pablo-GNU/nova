@@ -66,6 +66,25 @@ fn list_rows_and_empty() {
     assert!(out.stderr.is_empty());
 }
 #[test]
+fn age_uses_milliseconds_and_created_at_fallback() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let items = json!([
+        {"id":1,"node":"n","session":"s","kind":"failed","title":"ms","since":(now-120)*1000,"created_at":now},
+        {"id":2,"node":"n","session":"s","kind":"failed","title":"zero","since":0,"created_at":now-120},
+        {"id":3,"node":"n","session":"s","kind":"failed","title":"missing","created_at":now-120}
+    ]);
+    let (out, _) = run(&["attention"], vec![list(items)]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    for title in ["ms", "zero", "missing"] {
+        assert!(stdout.contains(&format!("\t2m\t{title}\n")), "{stdout}");
+    }
+}
+#[test]
 fn json_all() {
     let response = list(json!([]));
     let (out, req) = run(
