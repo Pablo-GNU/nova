@@ -56,6 +56,8 @@ pub struct Node {
     pub role: String,
     pub status: String,
     pub last_seen: Option<i64>,
+    #[serde(default)]
+    pub os: Option<String>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PendingNode {
@@ -1172,12 +1174,28 @@ mod server {
                 Ok(rows) => {
                     response.nodes = Some(
                         rows.into_iter()
-                            .map(|n| Node {
-                                id: n.id,
-                                parent: n.parent_id,
-                                role: n.role.as_str().into(),
-                                status: n.status.as_str().into(),
-                                last_seen: n.last_seen,
+                            .map(|n| {
+                                let os = n.inventory_json.as_deref().and_then(|json| {
+                                    let inventory: Value = serde_json::from_str(json).ok()?;
+                                    let os = inventory.get("os")?.as_str()?;
+                                    let version = inventory
+                                        .get("os_version")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    Some(if version.is_empty() {
+                                        os.to_owned()
+                                    } else {
+                                        format!("{os} {version}")
+                                    })
+                                });
+                                Node {
+                                    id: n.id,
+                                    parent: n.parent_id,
+                                    role: n.role.as_str().into(),
+                                    status: n.status.as_str().into(),
+                                    last_seen: n.last_seen,
+                                    os,
+                                }
                             })
                             .collect(),
                     )

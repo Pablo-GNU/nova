@@ -56,12 +56,13 @@ async fn run(
         return;
     }
     let mut backoff = initial;
+    let mut missing_prompt_logged = false;
     loop {
         if *shutdown.borrow() {
             break;
         }
         let started = Instant::now();
-        match spawn(&env) {
+        match spawn(&env, &mut missing_prompt_logged) {
             Ok(mut child) => {
                 let stdin = child.stdin.take().expect("piped stdin");
                 let stdout = child.stdout.take().expect("piped stdout");
@@ -112,7 +113,10 @@ async fn run(
     }
 }
 
-fn spawn(env: &BrainEnv) -> std::io::Result<tokio::process::Child> {
+fn spawn(
+    env: &BrainEnv,
+    missing_prompt_logged: &mut bool,
+) -> std::io::Result<tokio::process::Child> {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -123,15 +127,7 @@ fn spawn(env: &BrainEnv) -> std::io::Result<tokio::process::Child> {
         #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
-    let mut command = env.command([
-        "--mode",
-        "rpc",
-        "--session-dir",
-        sessions
-            .to_str()
-            .ok_or_else(|| std::io::Error::other("non-UTF-8 session path"))?,
-        "--continue",
-    ]);
+    let mut command = rpc_command(env, &sessions, missing_prompt_logged);
     command
         .current_dir(work)
         .stdin(Stdio::piped())
@@ -140,4 +136,79 @@ fn spawn(env: &BrainEnv) -> std::io::Result<tokio::process::Child> {
     let mut command = tokio::process::Command::from(command);
     command.kill_on_drop(true);
     retry_busy(|| command.spawn())
+}
+
+fn rpc_command(
+    env: &BrainEnv,
+    sessions: &std::path::Path,
+    missing_prompt_logged: &mut bool,
+) -> std::process::Command {
+    let mut command = env.command(["--mode", "rpc"]);
+    command.arg("--session-dir").arg(sessions).args([
+        "--continue",
+        "-ne",
+        "-e",
+        "builtin:mcp",
+        "-ns",
+        "-nc",
+        "--tools",
+        "mcp__nova__*,mcp__engram__*",
+    ]);
+    let prompt = env
+        .root
+        .parent()
+        .expect("brain root has parent")
+        .join("system.md");
+    if prompt.is_file() {
+        command.arg("--system-prompt").arg(prompt);
+    } else if !*missing_prompt_logged {
+        eprintln!(
+            "brain system prompt missing at {}; run nova-core brain setup",
+            prompt.display()
+        );
+        *missing_prompt_logged = true;
+    }
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_arguments_are_scoped_and_prompt_is_optional() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(temp.path());
+        let sessions = env.root.join("sessions");
+        let mut logged = false;
+        let cmd = rpc_command(&env, &sessions, &mut logged);
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_os_string()).collect();
+        assert_eq!(
+            args,
+            [
+                "--mode".into(),
+                "rpc".into(),
+                "--session-dir".into(),
+                sessions.into_os_string(),
+                "--continue".into(),
+                "-ne".into(),
+                "-e".into(),
+                "builtin:mcp".into(),
+                "-ns".into(),
+                "-nc".into(),
+                "--tools".into(),
+                "mcp__nova__*,mcp__engram__*".into()
+            ]
+        );
+        assert!(logged);
+        let prompt = temp.path().join("brain/system.md");
+        std::fs::create_dir_all(prompt.parent().unwrap()).unwrap();
+        std::fs::write(&prompt, "instructions").unwrap();
+        let cmd = rpc_command(&env, &env.root.join("sessions"), &mut logged);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            &args[args.len() - 2..],
+            [std::ffi::OsStr::new("--system-prompt"), prompt.as_os_str()]
+        );
+    }
 }

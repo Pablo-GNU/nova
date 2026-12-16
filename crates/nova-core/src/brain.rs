@@ -371,13 +371,20 @@ fn setup_with(
         }
         fs::write(&marker, "5.3.0")?;
     }
-    write_mcp(env, nova)?;
+    configure(env, nova)?;
     match fs::remove_dir_all(brain.join("tmp")) {
         Ok(()) => (),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
     }
     Ok(complete)
+}
+
+fn configure(env: &BrainEnv, nova: &Path) -> SetupResult<()> {
+    write_mcp(env, nova)?;
+    let brain = env.root.parent().ok_or("brain root has no parent")?;
+    std::fs::write(brain.join("system.md"), "# nova-managed instructions\n\nYou are the brain of nova, a home control plane; nova-control is the keyboard, mouse and screen.\nAnswer briefly in the user's language. Use only nova tools for nodes: node_list includes OS, and inventory gives details. Node IDs may be children such as win-desktop/wsl. Use engram tools to remember durable facts. Never invent data; say when a tool fails. Exec and write tools may be disabled.\n")?;
+    Ok(())
 }
 
 fn write_mcp(env: &BrainEnv, nova: &Path) -> SetupResult<()> {
@@ -415,7 +422,12 @@ fn write_mcp(env: &BrainEnv, nova: &Path) -> SetupResult<()> {
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
         .ok_or("mcpServers must be an object")?;
-    servers.insert("nova".into(), serde_json::json!({"command": nova, "args": ["mcp"], "exposure": "direct", "description": "nova nodes (read-only tools; exec/write disabled)"}));
+    let state = env
+        .root
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("brain root has no state directory")?;
+    servers.insert("nova".into(), serde_json::json!({"command": nova, "args": ["--state-dir", state, "mcp"], "exposure": "direct", "description": "nova nodes (read-only tools; exec/write disabled)"}));
     servers.insert("engram".into(), serde_json::json!({"command": engrams[0], "args": ["mcp"], "env": {"ENGRAM_DATA_DIR": env.root.join(".engram-brain")}, "exposure": "direct"}));
     let temp = dir.join(format!(".mcp.json.{}.tmp", std::process::id()));
     let mut opts = fs::OpenOptions::new();
@@ -460,6 +472,15 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<i32, Box<dyn std::error::E
                 print!("{}", String::from_utf8_lossy(&output.stdout));
             }
         }
+        return Ok(0);
+    }
+    if first == Some(OsStr::new("configure")) {
+        if args.len() != 1 {
+            return Err("usage: brain configure".into());
+        }
+        let nova = std::env::current_exe()?.with_file_name("nova");
+        configure(&env, &nova)?;
+        println!("brain configured");
         return Ok(0);
     }
     let status = first == Some(OsStr::new("status"));
@@ -694,6 +715,16 @@ mod tests {
         let config: serde_json::Value =
             serde_json::from_slice(&fs::read(agent.join("mcp.json")).unwrap()).unwrap();
         assert_eq!(config["mcpServers"]["other"]["command"], "keep");
+        assert_eq!(
+            config["mcpServers"]["nova"]["args"],
+            serde_json::json!(["--state-dir", d.path(), "mcp"])
+        );
+        let prompt = d.path().join("brain/system.md");
+        let original = fs::read_to_string(&prompt).unwrap();
+        assert!(original.contains("nova-managed"));
+        fs::write(&prompt, "stale").unwrap();
+        assert!(setup_with(&env, &programs, &integrity, &nova).unwrap());
+        assert_eq!(fs::read_to_string(&prompt).unwrap(), original);
         assert_eq!(
             config["mcpServers"]["nova"]["command"],
             nova.to_str().unwrap()

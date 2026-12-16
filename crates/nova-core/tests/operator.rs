@@ -358,6 +358,7 @@ async fn operator_lists_nodes_and_rejects_unknown_operations() {
         init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
         let store = Store::open(dir.join("core.db")).unwrap();
         store.insert_node(&Node { id: "alpha".into(), display_name: "Alpha".into(), parent_id: None, os: "linux".into(), user: "user".into(), host: "host".into(), fingerprint: "fingerprint".into(), role: Role::Node, status: NodeStatus::Offline, bound_at: 1, last_seen: Some(42), client_version: None, inventory_json: None }).unwrap();
+        store.insert_node(&Node { id: "zeta".into(), display_name: "Zeta".into(), parent_id: None, os: "linux".into(), user: "user".into(), host: "host".into(), fingerprint: "fingerprint2".into(), role: Role::Node, status: NodeStatus::Offline, bound_at: 1, last_seen: None, client_version: None, inventory_json: Some(r#"{"os":"linux","os_version":"6.8"}"#.into()) }).unwrap();
         store.insert_pending(&PendingNode { parent_id: None, id: "beta".into(), name: "Beta".into(), address: "host".into(), pairing_endpoint: "host:123".into(), inventory_json: None, os: "linux".into(), user: "user".into(), fingerprint: "fp".into(), app: App::Client, role: None, source: PendingSource::Manual, first_seen: 1, expires_at: i64::MAX }, 1).unwrap();
         let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
         let path = dir.join("operator.sock");
@@ -366,7 +367,7 @@ async fn operator_lists_nodes_and_rejects_unknown_operations() {
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         for (request, expected) in [
-            (serde_json::json!({"id":1,"op":"node.list","pending":false}), serde_json::json!({"id":1,"ok":true,"nodes":[{"id":"alpha","parent":null,"role":"node","status":"offline","last_seen":42}]})),
+            (serde_json::json!({"id":1,"op":"node.list","pending":false}), serde_json::json!({"id":1,"ok":true,"nodes":[{"id":"alpha","parent":null,"role":"node","status":"offline","last_seen":42,"os":null},{"id":"zeta","parent":null,"role":"node","status":"offline","last_seen":null,"os":"linux 6.8"}]})),
             (serde_json::json!({"id":2,"op":"node.list","pending":true}), serde_json::json!({"id":2,"ok":true,"pending":[{"id":"beta","parent":null,"name":"Beta","address":"host","os":"linux","user":"user","fingerprint":"fp","app":"client","expires_at":i64::MAX}]})),
             (serde_json::json!({"id":3,"op":"unknown"}), serde_json::json!({"id":3,"ok":false,"error":{"code":"unsupported","message":"unsupported operation"}})),
         ] {

@@ -2,7 +2,12 @@
 
 `nova-core brain setup [--node <path>]` uses Node.js 22 or newer to bootstrap the
 private brain. By default it finds `node` on the invoking PATH; pass `--node` to
-select a specific executable. The installer runs with an isolated environment. (storage and runtime bookkeeping)
+select a specific executable. The installer runs with an isolated environment.
+`nova-core brain configure` refreshes the managed MCP configuration and
+`<state>/brain/system.md`; setup also refreshes both on every run. The system
+prompt is nova-managed and overwritten, not a place for personal edits. The RPC
+brain is limited to nova and private engram MCP tools; `brain shell` and other
+pass-through commands remain unrestricted. (storage and runtime bookkeeping)
 
 SQLite storage and bootstrap for nova-core, per `docs/design/phase-1.md` §7 and §5.
 
