@@ -903,6 +903,7 @@ async fn control_connection(
     let replaced = Arc::new(Notify::new());
     let revoked = Arc::new(Notify::new());
     let (sender, mut receiver) = mpsc::channel(64);
+    let (priority_sender, mut priority_receiver) = mpsc::channel(8);
     let mut changes;
     {
         let Ok(mut guard) = shared.lock() else { return };
@@ -932,9 +933,14 @@ async fn control_connection(
     let slots = Arc::new(tokio::sync::Semaphore::new(4));
     let reason = loop {
         tokio::select! {
+            biased;
             _ = shutdown.changed() => break "shutdown",
             _ = revoked.notified() => break "revoked",
             _ = replaced.notified() => break "replaced",
+            reply = priority_receiver.recv() => match reply {
+                Some(reply) => if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&reply)).await, Ok(Ok(()))) { break "delivery failed"; },
+                None => break "disconnected",
+            },
             _ = async { match &mut heartbeat { Some(tick) => { tick.tick().await; }, None => std::future::pending().await } } => {
                 let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
                 if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send_heartbeat(ts)).await, Ok(Ok(()))) { break "heartbeat send failed"; }
@@ -947,16 +953,12 @@ async fn control_connection(
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break "broadcast closed",
             },
-            reply = receiver.recv() => match reply {
-                Some(reply) => if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&reply)).await, Ok(Ok(()))) { break "delivery failed"; },
-                None => break "disconnected",
-            },
             event = session.next() => match event {
                 Ok(Event::Message(envelope)) if !matches!(envelope.message, Message::Heartbeat(_)) => {
                     let Ok(permit) = slots.clone().try_acquire_owned() else {
                         let request_id = envelope.id;
                         let error = Envelope::new(format!("busy-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Busy, message: "too many in-flight requests".into(), r#ref: Some(request_id) }));
-                        if let Err(error) = sender.try_send(error) { eprintln!("control {id}: dropping busy reply: {error}"); }
+                        if priority_sender.try_send(error).is_err() { break "busy reply delivery failed"; }
                         continue;
                     };
                     let shared = shared.clone();
@@ -978,6 +980,10 @@ async fn control_connection(
                 },
                 Ok(Event::Offline) | Err(_) => break "disconnect",
                 _ => {},
+            },
+            reply = receiver.recv() => match reply {
+                Some(reply) => if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&reply)).await, Ok(Ok(()))) { break "delivery failed"; },
+                None => break "disconnected",
             },
             Some(_) = requests.join_next(), if !requests.is_empty() => {},
         }

@@ -1029,6 +1029,86 @@ async fn control_chat_streams_and_does_not_block_attention() {
 }
 
 #[tokio::test]
+async fn busy_reply_survives_saturated_outbound_channel() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (_tmp, _store, server, mut client) = chat_fixture().await;
+    let (brain, fake) = tokio::io::duplex(128 * 1024);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let (flooded_tx, flooded_rx) = tokio::sync::oneshot::channel();
+    let fake_task = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        let prompt: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+        let event = format!(
+            "{}\n",
+            serde_json::json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"x".repeat(16 * 1024)}})
+        );
+        for _ in 0..1000 {
+            w.write_all(event.as_bytes()).await.unwrap();
+        }
+        let _ = flooded_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    for i in 0..4 {
+        client
+            .send(&Envelope::new(
+                format!("slow-{i}"),
+                "control",
+                None,
+                Message::ControlTextInput(nova_proto::ControlTextInput {
+                    text: "slow".into(),
+                    timeout_secs: None,
+                }),
+            ))
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(10), flooded_rx)
+        .await
+        .expect("brain flood")
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    client
+        .send(&Envelope::new(
+            "fifth",
+            "control",
+            None,
+            Message::ControlTextInput(nova_proto::ControlTextInput {
+                text: "slow".into(),
+                timeout_secs: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match client.next().await {
+                Ok(Event::Message(reply)) if reply.r#ref.as_deref() == Some("fifth") => {
+                    assert!(matches!(
+                        reply.message,
+                        Message::Error(nova_proto::ErrorPayload {
+                            code: nova_proto::ErrorCode::Busy,
+                            ..
+                        })
+                    ));
+                    break;
+                }
+                Ok(Event::Offline) | Err(_) => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("busy reply or disconnect within 3 seconds");
+    fake_task.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn control_chat_reports_errors() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
