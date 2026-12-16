@@ -1,0 +1,91 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod tray;
+
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Emitter, Manager, WindowEvent,
+};
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+// T6b can update the tray as attention state changes.
+fn set_attention(app: &tauri::AppHandle, attention: bool) -> tauri::Result<()> {
+    let bytes: &[u8] = if attention {
+        include_bytes!("../icons/tray-attention.png")
+    } else {
+        include_bytes!("../icons/tray.png")
+    };
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        tray.set_icon(Some(tauri::image::Image::from_bytes(bytes)?))?;
+    }
+    Ok(())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_main(app)
+        }))
+        .setup(|app| {
+            let open = MenuItem::with_id(app, "open", "Abrir", true, None::<&str>)?;
+            let pending = MenuItem::with_id(app, "pending", "Pendientes", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Cerrar app", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &pending, &quit])?;
+            TrayIconBuilder::with_id("main-tray")
+                .icon(tauri::image::Image::from_bytes(include_bytes!(
+                    "../icons/tray.png"
+                ))?)
+                .tooltip("Nova")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match tray::menu_action(event.id().as_ref()) {
+                    Some(tray::Action::Open) => show_main(app),
+                    Some(tray::Action::Pending) => {
+                        show_main(app);
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.emit("show-pending", ());
+                        }
+                    }
+                    Some(tray::Action::Quit) => app.exit(0),
+                    None => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(window) = app.get_webview_window("main") {
+                            if window.is_visible().unwrap_or(false) {
+                                let _ = window.hide();
+                            } else {
+                                show_main(app);
+                            }
+                        }
+                    }
+                })
+                .build(app)?;
+            set_attention(app.handle(), false)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if tray::hide_on_close() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("error running Nova");
+}
