@@ -39,6 +39,10 @@ async function answerAsk(ask, choice) {
       await invoke('answer_ask', {node: ask.node, session: ask.session, questionId: ask.question_id, attentionId: ask.attention_id, value: choice});
       ask.answered = true;
       ask.choice = choice;
+      if (currentAsks.includes(ask)) {
+        archiveCurrent();
+        Comic.clearCurrent();
+      }
       Comic.addHistory({who: 'user', text: choice});
     }
     await invoke('resolve_ask', {attentionId: ask.attention_id});

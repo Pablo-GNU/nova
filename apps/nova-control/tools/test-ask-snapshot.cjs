@@ -19,7 +19,7 @@ vm.runInNewContext(fs.readFileSync('apps/nova-control/dist/app.js','utf8'),{wind
   let resolves=0;
   retryWindow.__TAURI__={core:{invoke:async(name,args)=>{
     retryInvokes.push([name,args]);
-    if(name==='bridge_snapshot') return {transcript_version:1,pairing:{active:false},'conn-state':{state:'Conectado'},messages:[{chat_id:'p1',role:'assistant',origin:'push',text:'¿perro o gato?',asks:[{node:'desk',session:'s',question_id:'q',title:'Elige',options:['perro','gato'],attention_id:4,answered:false}]}]};
+    if(name==='bridge_snapshot') return {transcript_version:1,pairing:{active:false},'conn-state':{state:'Conectado'},messages:[{chat_id:'p1',role:'assistant',origin:'push',text:'¿perro o gato?',asks:[{node:'desk',session:'s',question_id:'q',title:'Elige',options:['perro','gato'],attention_id:4,answered:false},{node:'desk',session:'s',question_id:'q2',title:'Otro',options:['sí','no'],attention_id:5,answered:false}]}]};
     if(name==='resolve_ask' && ++resolves===1) throw Error('resolve failed');
   }},event:{listen:async(name,fn)=>{retryEvents[name]=fn;}}};
   vm.runInNewContext(fs.readFileSync('apps/nova-control/dist/app.js','utf8'),{window:retryWindow,document,localStorage:{getItem(){}},setTimeout,clearTimeout,console});
@@ -28,8 +28,14 @@ vm.runInNewContext(fs.readFileSync('apps/nova-control/dist/app.js','utf8'),{wind
   await current.onAnswer(pending,'gato');
   assert.equal(pending.answered,true); assert.equal(pending.resolved,undefined); assert.match(pending.error,/resolve failed/);
   assert.equal(retryCalls.filter(([name,arg])=>name==='addHistory'&&arg.text==='gato').length,1);
-  await current.onAnswer(pending,'gato');
+  retryEvents['nova-push']({payload:{chat_id:'p2',kind:'final',text:'Otro ping'}});
+  assert.deepEqual(retryCalls.filter(([name])=>name==='addHistory').map(([,arg])=>[arg.who,arg.text]), [['nova','¿perro o gato?'],['user','gato']], 'live history keeps question before choice');
+  const liveArchive=retryCalls.find(([name,arg])=>name==='addHistory'&&arg.text==='¿perro o gato?')[1];
+  assert.equal(liveArchive.asks[0],pending,'archive retains retryable ask state');
+  assert.equal(liveArchive.asks.length,2,'archive retains other pending controls');
+  await liveArchive.onAnswer(pending,'gato');
   assert.equal(pending.resolved,true); assert.equal(pending.error,'');
+  assert.equal(liveArchive.asks[1].resolved,undefined,'other ask remains pending');
   assert.deepEqual(retryInvokes.filter(([name])=>name==='answer_ask').map(([name,args])=>[name,JSON.stringify(args)]),[['answer_ask',JSON.stringify({node:'desk',session:'s',questionId:'q',attentionId:4,value:'gato'})]]);
   assert.equal(retryInvokes.filter(([name])=>name==='resolve_ask').length,2);
   assert.equal(retryCalls.filter(([name,arg])=>name==='addHistory'&&arg.text==='gato').length,1);
