@@ -110,9 +110,10 @@ mod platform {
             let n = (&mut *reader)
                 .take(LIMIT + 2)
                 .read_until(b'\n', &mut line)
-                .await?;
+                .await
+                .map_err(|e| err(format!("I/O error: {e}")))?;
             if n == 0 {
-                return Err(err("server connection closed"));
+                return Err(err("EOF"));
             }
             if line.last() != Some(&b'\n') || line.len() as u64 > LIMIT + 1 {
                 return Err(err("invalid or oversized server line"));
@@ -121,7 +122,8 @@ mod platform {
             if line.is_empty() {
                 continue;
             }
-            let value: Value = serde_json::from_slice(&line).map_err(err)?;
+            let value: Value =
+                serde_json::from_slice(&line).map_err(|e| err(format!("parse error: {e}")))?;
             if !value.is_object() {
                 return Err(err("server message is not an object"));
             }
@@ -138,7 +140,7 @@ mod platform {
     type Waiter = oneshot::Sender<Value>;
     #[derive(Default)]
     struct Pending {
-        closed: bool,
+        closed: Option<String>,
         waiters: HashMap<Key, VecDeque<(u64, Waiter)>>,
     }
     struct Registration {
@@ -157,8 +159,11 @@ mod platform {
             }
         }
     }
-    fn closed() -> io::Error {
-        io::Error::new(io::ErrorKind::ConnectionAborted, "server connection closed")
+    fn closed(reason: &str) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            format!("server connection closed: {reason}"),
+        )
     }
     fn route(state: &mut Pending, message: Value) -> Option<Value> {
         let typ = message["type"].as_str().unwrap_or("");
@@ -310,13 +315,19 @@ mod platform {
             let shared = pending.clone();
             let tx = events.clone();
             tokio::spawn(async move {
-                while let Ok(message) = read_message(&mut reader).await {
-                    if let Some(message) = route(&mut shared.lock().unwrap(), message) {
-                        let _ = tx.send(message);
+                let reason = loop {
+                    match read_message(&mut reader).await {
+                        Ok(message) => {
+                            if let Some(message) = route(&mut shared.lock().unwrap(), message) {
+                                let _ = tx.send(message);
+                            }
+                        }
+                        Err(e) => break e.to_string(),
                     }
-                }
+                };
+                eprintln!("server connection closed: {reason}");
                 let mut state = shared.lock().unwrap();
-                state.closed = true;
+                state.closed = Some(reason);
                 state.waiters.clear();
                 drop(state);
                 let _ = tx.send(json!({"type":"nova_gss_closed"}));
@@ -364,8 +375,8 @@ mod platform {
                     let token = self.ids.fetch_add(1, Ordering::Relaxed);
                     {
                         let mut state = self.pending.lock().unwrap();
-                        if state.closed {
-                            return Err(closed());
+                        if let Some(reason) = &state.closed {
+                            return Err(closed(reason));
                         }
                         state
                             .waiters
@@ -380,11 +391,14 @@ mod platform {
                     };
                     let mut bytes = serde_json::to_vec(&message).map_err(err)?;
                     bytes.push(b'\n');
-                    if writer.write_all(&bytes).await.is_err() {
+                    if let Err(e) = writer.write_all(&bytes).await {
                         let mut state = self.pending.lock().unwrap();
-                        state.closed = true;
+                        let reason = state
+                            .closed
+                            .get_or_insert_with(|| format!("write I/O error: {e}"))
+                            .clone();
                         state.waiters.clear();
-                        return Err(closed());
+                        return Err(closed(&reason));
                     }
                     drop(writer);
                     match timeout(wait, rx).await {
@@ -392,7 +406,10 @@ mod platform {
                             Err(err(v["message"].as_str().unwrap_or("server error")))
                         }
                         Ok(Ok(v)) => Ok(Some(v)),
-                        Ok(Err(_)) => Err(closed()),
+                        Ok(Err(_)) => {
+                            let state = self.pending.lock().unwrap();
+                            Err(closed(state.closed.as_deref().unwrap_or("unknown reason")))
+                        }
                         Err(_) if quiet_ok => Ok(None),
                         Err(_) => Err(err("server reply timed out")),
                     }
@@ -503,7 +520,7 @@ mod platform {
             self.events.subscribe()
         }
         pub(crate) fn is_closed(&self) -> bool {
-            self.pending.lock().unwrap().closed
+            self.pending.lock().unwrap().closed.is_some()
         }
     }
     #[cfg(test)]

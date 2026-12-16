@@ -275,7 +275,17 @@ mod unix {
                         .await;
                         let session = &background_session;
                         let result = async {
-                            bridge.attach(session).await.map_err(|(_, e)| ("attach", format!("session {session}: attach: {e}")))?;
+                            let attach = bridge.attach(session).await;
+                            let attach = match attach {
+                                Err((_, ref message)) if message.starts_with("server connection closed:") => {
+                                    match bridge.connect().await {
+                                        Ok(()) => bridge.attach(session).await,
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                other => other,
+                            };
+                            attach.map_err(|(_, e)| ("attach", format!("session {session}: attach: {e}")))?;
                             if let Some(title) = r.title {
                                 bridge.open_step(session, "set_session_name", json!({"type":"set_session_name","name":title})).await.map_err(|(_, e)| ("set_session_name", e))?;
                             }
@@ -444,7 +454,7 @@ mod unix {
             .lock()
             .await;
         let result = bridge.run(m).await;
-        if matches!(&result, Err((_, msg)) if msg == "server connection closed") {
+        if matches!(&result, Err((_, msg)) if msg.starts_with("server connection closed:")) {
             bridge.client = None;
             for b in bridge.buffers.lock().unwrap().values_mut() {
                 b.attached = false;

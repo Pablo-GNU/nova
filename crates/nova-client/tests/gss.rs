@@ -194,7 +194,10 @@ async fn eof_fails_all_waiters_and_future_calls() {
             server
         );
         for result in [a, b] {
-            assert!(result.unwrap_err().to_string().contains("closed"));
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("server connection closed: EOF"));
         }
         assert!(client
             .list()
@@ -293,7 +296,7 @@ async fn line_size_limit_accepts_boundary_and_closes_on_excess() {
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("closed"));
+                .contains("server connection closed: invalid or oversized server line"));
         };
         tokio::join!(server, calls);
     })
