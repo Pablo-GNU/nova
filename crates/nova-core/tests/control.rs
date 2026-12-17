@@ -820,6 +820,7 @@ async fn esp_spoken_reply_streams_paced_audio() {
     client.send(&Envelope::new("voice-on", "control", None, Message::ControlVoiceSet(nova_proto::ControlVoiceSet { speak: true }))).await.unwrap();
     send_turn(&mut client, "spoken", None).await;
     let (mut final_seen, mut stream, mut seq, mut bytes, mut last_seen, mut started) = (false, None, 0u32, 0usize, false, None);
+    let (mut early_bytes, mut early_elapsed) = (0usize, Duration::ZERO);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match client.next().await.unwrap() {
@@ -829,12 +830,16 @@ async fn esp_spoken_reply_streams_paced_audio() {
                     Message::ControlSpeakEnd(e) => { assert_eq!(Some(e.stream_id), stream); assert_eq!(e.reason, None); assert!(last_seen); break; },
                     _ => {}
                 },
-                Event::Frame(f) => { assert_eq!(Some(f.stream_id), stream); assert_eq!(f.kind, nova_proto::FrameKind::Audio); assert_eq!(f.seq, seq); assert!(!last_seen); assert!(f.payload.len() <= 1490); bytes += f.payload.len(); seq += 1; last_seen = f.last; },
+                Event::Frame(f) => { assert_eq!(Some(f.stream_id), stream); assert_eq!(f.kind, nova_proto::FrameKind::Audio); assert_eq!(f.seq, seq); assert!(!last_seen); assert!(f.payload.len() <= 1490); let elapsed = started.expect("speak start before frame").elapsed(); if elapsed < Duration::from_millis(200) { early_bytes += f.payload.len(); early_elapsed = elapsed; } bytes += f.payload.len(); seq += 1; last_seen = f.last; },
                 _ => {}
             }
         }
     }).await.expect("spoken reply did not complete");
     assert_eq!(bytes, 96000);
+    // Allow four frames for frame granularity and the offset between core's first-PCM clock and the client's clock.
+    let early_limit = 32_000 + (early_elapsed.as_micros() * 32_000 / 1_000_000) as usize + 4 * 640;
+    assert!(early_bytes <= early_limit, "early burst carried {early_bytes} bytes in {early_elapsed:?}, limit {early_limit}");
+    assert!(early_bytes * 2 < bytes, "early burst carried at least half the audio");
     assert!(started.unwrap().elapsed() >= Duration::from_millis(1800));
     fake_brain.await.unwrap(); tts.abort(); server.shutdown().await;
 }
@@ -884,6 +889,7 @@ async fn esp_voice_off_has_no_speech() {
     let (port, tts) = fake_tts().await;
     let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
     let brain = spoken_test_brain(&server);
+    voice_set(&mut client, true).await;
     voice_set(&mut client, false).await;
     send_turn(&mut client, "off", None).await;
     spoken_final(&mut client).await;
@@ -928,10 +934,25 @@ async fn esp_speak_supersedes_active_stream() {
     brain.abort(); tts.abort(); server.shutdown().await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn esp_tts_failure_falls_back_to_text() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port(); drop(listener);
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    #[repr(C)]
+    struct SockAddrIn { family: u16, port: u16, addr: u32, zero: [u8; 8] }
+    unsafe extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        fn bind(fd: i32, addr: *const SockAddrIn, len: u32) -> i32;
+        fn getsockname(fd: i32, addr: *mut SockAddrIn, len: *mut u32) -> i32;
+    }
+    let fd = unsafe { socket(2, 1, 0) };
+    assert!(fd >= 0);
+    let bound = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut addr = SockAddrIn { family: 2, port: 0, addr: u32::from_ne_bytes([127, 0, 0, 1]), zero: [0; 8] };
+    let mut len = std::mem::size_of::<SockAddrIn>() as u32;
+    assert_eq!(unsafe { bind(bound.as_raw_fd(), &addr, len) }, 0);
+    assert_eq!(unsafe { getsockname(bound.as_raw_fd(), &mut addr, &mut len) }, 0);
+    let port = u16::from_be(addr.port);
     let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
     let brain = spoken_test_brain(&server);
     voice_set(&mut client, true).await; send_turn(&mut client, "tts-down", None).await;
@@ -941,7 +962,7 @@ async fn esp_tts_failure_falls_back_to_text() {
         Event::Message(e) => if let Message::ControlSpeakEnd(end) = e.message { assert_eq!(end.stream_id, sid); assert_eq!(end.reason.as_deref(), Some("error")); break; },
         _ => {}
     } } }).await.unwrap();
-    brain.abort(); server.shutdown().await;
+    brain.abort(); server.shutdown().await; drop(bound);
 }
 
 #[tokio::test]
@@ -951,6 +972,48 @@ async fn voice_set_requires_audio_capability() {
     let event = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap();
     assert!(matches!(event, Event::Message(e) if e.r#ref.as_deref() == Some("voice-set") && matches!(e.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unsupported, .. }))));
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn refused_voice_set_replies_with_ref() {
+    let (port, tts) = fake_tts().await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let mut envelope = Envelope::new("refused", "control", None, Message::ControlVoiceSet(nova_proto::ControlVoiceSet { speak: true }));
+    envelope.crit = Some(vec!["future_field".into()]);
+    client.send(&envelope).await.unwrap();
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap() else { panic!("expected error") };
+    assert_eq!(reply.r#ref.as_deref(), Some("refused"));
+    assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unsupported, r#ref: Some(ref r), .. }) if r == "refused"));
+    tts.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn unknown_speak_cancel_replies_not_found_with_ref() {
+    let (port, tts) = fake_tts().await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    client.send(&Envelope::new("unknown", "control", None, Message::ControlSpeakCancel(nova_proto::ControlSpeakCancel { stream_id: 999 }))).await.unwrap();
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap() else { panic!("expected error") };
+    assert_eq!(reply.r#ref.as_deref(), Some("unknown"));
+    assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::NotFound, r#ref: Some(ref r), .. }) if r == "unknown"));
+    tts.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn speak_done_clears_active_stream() {
+    let (port, tts) = fake_tts().await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let brain = spoken_test_brain(&server);
+    voice_set(&mut client, true).await; send_turn(&mut client, "done", None).await;
+    spoken_final(&mut client).await; let sid = spoken_start(&mut client).await;
+    client.send(&Envelope::new("done", "control", None, Message::ControlSpeakDone(nova_proto::ControlSpeakDone { stream_id: sid }))).await.unwrap();
+    client.send(&Envelope::new("cancel-done", "control", None, Message::ControlSpeakCancel(nova_proto::ControlSpeakCancel { stream_id: sid }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async { loop { match client.next().await.unwrap() {
+        Event::Message(e) if matches!(e.message, Message::ControlSpeakEnd(_)) => panic!("unexpected end"),
+        Event::Message(e) if e.r#ref.as_deref() == Some("cancel-done") => { assert!(matches!(e.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::NotFound, .. }))); break; },
+        _ => {}
+    } } }).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(300), async { loop { if let Event::Message(e) = client.next().await.unwrap() { assert!(!matches!(e.message, Message::ControlSpeakEnd(_)), "unexpected end"); } } }).await.is_err());
+    brain.abort(); tts.abort(); server.shutdown().await;
 }
 
 #[tokio::test]
