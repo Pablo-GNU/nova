@@ -47,7 +47,8 @@
         if (view.resetSnapshot) view.resetSnapshot();
         for (const message of snapshot.messages || []) {
           if (message.role !== 'assistant') continue;
-          view.dispatch({type:message.origin === 'push' ? 'nova-push' : 'chat-event', snapshot:true, payload:{kind:'final', chat_id:message.chat_id, text:message.text, asks:message.asks}});
+          const kind = message.status === 'queued' ? 'queued' : message.status === 'running' ? 'delta' : 'final';
+          view.dispatch({type:message.origin === 'push' ? 'nova-push' : 'chat-event', snapshot:true, payload:{kind, chat_id:message.chat_id, text:message.text, asks:message.asks, position:message.position, messages:[message]}});
         }
         if (view.snapshotVersion) view.snapshotVersion(snapshot.transcript_version);
         for (const type of ['pairing', 'conn-state']) {

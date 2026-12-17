@@ -37,6 +37,18 @@ class Element {
   addEventListener(t,f){this.handlers[t]=f} setAttribute(k,v){this.attributes[k]=v} removeAttribute(k){delete this.attributes[k]}
   replaceChildren(){this.children=[]} append(c){this.children.push(c)} focus(){} querySelectorAll(){return []}
 }
+async function snapshotQueue() {
+  const ids=['stage','avatar','bubble','message','choices','badge','input','feedback','pablo','gentle','tail','tails','attention-icon','bubble-title','form','open-main'];
+  const elements=Object.fromEntries(ids.map(id=>[id,new Element()])); const doc=new Element();
+  doc.getElementById=id=>elements[id]; doc.createElement=()=>new Element();
+  const view=mount(doc,{send:async()=>{},answer:async()=>{},resolve:async()=>{}});
+  const handlers={}; let messages=[{role:'assistant',chat_id:'5',text:'',status:'queued',position:3,local:true}];
+  await connect(view,async(t,cb)=>{handlers[t]=cb;},async()=>({transcript_version:1,messages}));
+  assert.equal(elements.form.children[0].textContent,'⏳ en cola (3)');
+  messages=[{role:'assistant',chat_id:'5',text:'partial',status:'running',local:true}];
+  handlers['conversation-sync']({payload:{}}); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(elements.form.children[0].textContent,'');
+}
 async function clicks() {
   const ids=['stage','avatar','bubble','message','choices','badge','input','feedback','pablo','gentle','tail','tails','attention-icon','bubble-title','form','open-main'];
   const elements=Object.fromEntries(ids.map(id=>[id,new Element()])); const doc=new Element();
@@ -52,4 +64,4 @@ async function clicks() {
   assert.deepEqual(calls,['answer','resolve','resolve']); assert.deepEqual(elements.choices.children,[]);
   assert.equal(view.getState().badgeCount,0); assert.equal(elements['bubble-title'].textContent,'Nova · Reposo');
 }
-(async()=>{for(const test of [retries,reconnect,conversationRefresh,clicks]) { try { await test(); console.log(test.name+' passed'); } catch(e) { console.error(test.name, e); process.exitCode=1; } }})();
+(async()=>{for(const test of [retries,reconnect,conversationRefresh,snapshotQueue,clicks]) { try { await test(); console.log(test.name+' passed'); } catch(e) { console.error(test.name, e); process.exitCode=1; } }})();

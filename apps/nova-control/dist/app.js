@@ -24,7 +24,7 @@ const form = document.getElementById('chat-form');
 const led = document.getElementById('connection');
 let online = false;
 const turns = new Map(), ownIds = new Set();
-let runningId = null, lastVersion = -1, localSeq = 0;
+let runningId = null, lastVersion = -1, localSeq = 0, sending = 0;
 let changingConversation = false, initialSnapshotReady = false, conversationUncertain = false, mutationEvents = [];
 let connectionState = 'Conectando';
 let syncRequested = false, syncing = false;
@@ -103,7 +103,7 @@ function controls() {
   if (conversations) conversations.update();
 }
 function canChangeConversation() {
-  return online && initialSnapshotReady && !runningId && !changingConversation && ![...asksByAttention.values()].some(ask => ask.busy);
+  return online && initialSnapshotReady && !runningId && !sending && !changingConversation && ![...turns.values()].some(turn => turn.own && ['pending', 'queued', 'running'].includes(turn.status)) && ![...asksByAttention.values()].some(ask => ask.busy);
 }
 async function mutateConversation(name, args) {
   if (!canChangeConversation()) throw new Error('Esperá a que termine la operación actual.');
@@ -181,6 +181,7 @@ form.addEventListener('submit', async event => {
     return;
   }
   input.value = '';
+  sending++;
   controls();
   try {
     const id = await invoke('chat_send', {text});
@@ -191,8 +192,10 @@ form.addEventListener('submit', async event => {
     renderAll();
   } catch (error) {
     showError(error);
+  } finally {
+    sending--;
+    controls();
   }
-  controls();
 });
 input.addEventListener('keydown', event => {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
@@ -242,6 +245,12 @@ function upsert(value) {
       if (turn.user !== message.text) changed = true;
       turn.user = message.text;
     } else {
+      if (message.local === true) { ownIds.add(message.chat_id); turn.own = true; }
+      if (['queued', 'running', 'done'].includes(message.status)) {
+        turn.status = message.status; turn.position = message.position;
+        if (message.status === 'running') runningId = message.chat_id;
+        else if (runningId === message.chat_id) runningId = null;
+      }
       const error = (message.lines || []).filter(line => line.kind === 'error').map(line => line.text).join('\n');
       const text = [message.text, error].filter(Boolean).join('\n');
       if (turn.assistant !== text && message.chat_id !== value.chat_id) changed = true;

@@ -143,15 +143,24 @@ impl Chats {
         validated.apply_changed(value)?;
         let mut turns = std::mem::take(&mut self.turns);
         for (id, turn) in &turns.turns {
-            if (!same || *id <= watermark) && turn.local && !turn.finished {
-                self.included_local.insert(*id);
+            let terminal = matches!(turn.state, nova_control_app::TurnState::Done | nova_control_app::TurnState::Cancelled | nova_control_app::TurnState::Error);
+            if turn.local && !turn.finished {
+                if same && *id <= watermark && terminal {
+                    self.gate.finish_chat();
+                    self.streams.remove(&id.to_string());
+                } else if !same {
+                    self.included_local.insert(*id);
+                }
             }
         }
-        turns.turns.retain(|id, _| same && *id > watermark);
+        turns.turns.retain(|id, turn| same && (*id > watermark || (!turn.finished && matches!(turn.state, nova_control_app::TurnState::Queued | nova_control_app::TurnState::Running))));
         self.apply_changed(value)?;
         self.turns = turns;
         self.history_watermark = Some(watermark);
         Ok(())
+    }
+    fn discard_included_turn(&self, id: u64) -> bool {
+        self.history_watermark.is_some_and(|watermark| id <= watermark) && !self.turns.turns.contains_key(&id)
     }
     fn reset_transcript(&mut self) {
         self.retained_pushes = self.messages().as_array().unwrap().iter()
@@ -204,6 +213,14 @@ fn fail(app: &tauri::AppHandle, error: String) {
         json!({"state":"Sin conexión", "reason":error}),
     );
 }
+async fn handle_broadcast_error<F, Fut>(error: tokio::sync::broadcast::error::RecvError, resync: F) -> bool
+where F: FnOnce() -> Fut, Fut: std::future::Future<Output = ()> {
+    match error {
+        tokio::sync::broadcast::error::RecvError::Lagged(_) => { resync().await; true }
+        tokio::sync::broadcast::error::RecvError::Closed => false,
+    }
+}
+
 pub async fn start(app: tauri::AppHandle) {
     if let Err(e) = run(app.clone()).await {
         fail(&app, e);
@@ -241,22 +258,22 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let mut connection = client.connection_state();
     *app.state::<Bridge>().client.lock().unwrap() = Some(client.clone());
     let handle = app.clone();
+    let push_client = client.clone();
     tauri::async_runtime::spawn(async move {
         loop {
             match pushes.recv().await {
                 Ok(push) => push_event(&handle, &push.chat_id, push.event, json!(push.asks)),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Err(error) => if !handle_broadcast_error(error, || resync_conversation(&handle, &push_client)).await { break; },
             }
         }
     });
     let handle = app.clone();
+    let turn_client = client.clone();
     tauri::async_runtime::spawn(async move {
         loop {
             match turns.recv().await {
                 Ok(event) => turn_event(&handle, event),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Err(error) => if !handle_broadcast_error(error, || resync_conversation(&handle, &turn_client)).await { break; },
             }
         }
     });
@@ -431,7 +448,7 @@ fn turn_event(app: &tauri::AppHandle, event: nova_control_app::ControlTurnEvent)
     let state = app.state::<Bridge>();
     let mut chats = state.chats.lock().unwrap();
     let id = event.turn_id.to_string();
-    if chats.history_watermark.is_some_and(|watermark| event.turn_id <= watermark) { return; }
+    if chats.discard_included_turn(event.turn_id) { return; }
     chats.turns.apply_event(&event);
     let terminal = matches!(event.kind, Kind::Final | Kind::Error | Kind::Cancelled);
     let turn = chats.turns.turns.get_mut(&event.turn_id).unwrap();
@@ -479,7 +496,7 @@ fn own_turn_reply(app: &tauri::AppHandle, id: u64, event: ChatEvent) -> bool {
     let state = app.state::<Bridge>();
     let mut chats = state.chats.lock().unwrap();
     let done = matches!(event, ChatEvent::Final { .. } | ChatEvent::Error { .. });
-    if chats.included_local.contains(&id) || chats.history_watermark.is_some_and(|watermark| id <= watermark) {
+    if chats.included_local.contains(&id) || chats.discard_included_turn(id) {
         if done && chats.included_local.remove(&id) { chats.gate.finish_chat(); chats.streams.remove(&id.to_string()); }
         return done;
     }
@@ -719,17 +736,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lagged_broadcast_requests_resync_and_closed_stops() {
+        let count = std::cell::Cell::new(0);
+        tauri::async_runtime::block_on(async {
+            assert!(handle_broadcast_error(tokio::sync::broadcast::error::RecvError::Lagged(2), || async { count.set(count.get() + 1) }).await);
+            assert_eq!(count.get(), 1);
+            assert!(!handle_broadcast_error(tokio::sync::broadcast::error::RecvError::Closed, || async { count.set(count.get() + 1) }).await);
+            assert_eq!(count.get(), 1);
+        });
+    }
+
+    #[test]
     fn history_snapshot_discards_included_turns_and_keeps_newer() {
         let mut chats = Chats::default();
         for id in [4, 5, 6] {
             let event = serde_json::from_value(json!({"turn_id":id,"origin":"other","kind":"user","text":format!("turn {id}")})).unwrap();
             chats.turns.apply_event(&event);
+            if id <= 5 {
+                let final_event = serde_json::from_value(json!({"turn_id":id,"origin":"other","kind":"final","text":"done"})).unwrap();
+                chats.turns.apply_event(&final_event);
+            }
         }
         chats.apply_history(&json!({"id":"a","messages":[{"role":"user","text":"history"}],"last_turn_id":5})).unwrap();
         assert_eq!(chats.conversation_id.as_deref(), Some("a"));
         assert_eq!(chats.messages()[0]["text"], "history");
         assert_eq!(chats.turns.turns.keys().copied().collect::<Vec<_>>(), vec![6]);
         assert_eq!(chats.version, 1);
+    }
+
+    #[test]
+    fn history_preserves_live_turn_below_watermark_and_finishes_stale_local() {
+        let mut chats = Chats::default();
+        assert!(chats.start_chat().is_ok());
+        chats.turns.register_local(5, "live");
+        let started = serde_json::from_value(json!({"turn_id":5,"origin":"local","kind":"started"})).unwrap();
+        chats.turns.apply_event(&started);
+        assert!(chats.start_chat().is_ok());
+        chats.turns.register_local(4, "stale");
+        chats.turns.turns.get_mut(&4).unwrap().state = nova_control_app::TurnState::Done;
+        let remote = serde_json::from_value(json!({"turn_id":3,"origin":"other","kind":"started"})).unwrap();
+        chats.turns.apply_event(&remote);
+        chats.apply_history(&json!({"id":"a","messages":[],"last_turn_id":5})).unwrap();
+        assert!(chats.turns.turns.contains_key(&5));
+        assert!(chats.turns.turns.contains_key(&3));
+        assert!(!chats.discard_included_turn(3));
+        assert!(!chats.included_local.contains(&5));
+        assert!(!chats.turns.turns.contains_key(&4));
+        assert!(!chats.included_local.contains(&4));
+        assert!(!chats.discard_included_turn(5));
+        assert!(chats.discard_included_turn(4));
+        let delta = serde_json::from_value(json!({"turn_id":5,"origin":"local","kind":"delta","text":"more"})).unwrap();
+        if !chats.discard_included_turn(5) { chats.turns.apply_event(&delta); }
+        assert_eq!(chats.turns.turns[&5].assistant, "more");
+        assert!(!chats.begin_conversation());
+        chats.gate.finish_chat();
+        assert!(chats.begin_conversation());
     }
 
     #[test]

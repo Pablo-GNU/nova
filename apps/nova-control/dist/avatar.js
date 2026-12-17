@@ -95,6 +95,8 @@
         let turn=turns.get(message.chat_id);
         if (!turn) { turn={id:message.chat_id}; turns.set(message.chat_id,turn); }
         if (message.role==='assistant') {
+          if (message.local === true) ownIds.add(message.chat_id);
+          if (['queued','running','done'].includes(message.status)) { turn.status=message.status; turn.position=message.position; }
           const error=(message.lines || []).filter(line=>line.kind==='error').map(line=>line.text).join('\n');
           turn.assistant=[message.text,error].filter(Boolean).join('\n');
           if (message.chat_id===value.chat_id) matched=true;
@@ -231,7 +233,7 @@
     if (typeof window !== 'undefined') window.addEventListener('storage',e=>{if(e.key==='nova.avatar')theme();});
     if (typeof ResizeObserver !== 'undefined') { const observer=new ResizeObserver(layout); observer.observe(stage); observer.observe(bubble); }
     theme();render();
-    return {resetSnapshot(){state=reduceAvatar(undefined,{}); turns.clear(); lastVersion=-1; streaming=false; replyStreams.clear(); updateBadge(); render();},snapshotVersion(version){if(Number.isSafeInteger(version)) lastVersion=version;},snapshotPush(payload){
+    return {resetSnapshot(){state=reduceAvatar(undefined,{}); turns.clear(); ownIds.clear(); queueCaption(); lastVersion=-1; streaming=false; replyStreams.clear(); updateBadge(); render();},snapshotVersion(version){if(Number.isSafeInteger(version)) lastVersion=version;},snapshotPush(payload){
       if (payload.kind !== 'final') return;
       if (!Array.isArray(payload.asks) || !payload.asks.length) unread++;
       if (busy()) {
