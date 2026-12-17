@@ -19,7 +19,7 @@ wire strings, including the client-side `refused` fallback. `ask` returns a
 stream of tool, text, final, and error events. Dropping an unfinished stream attempts a
 non-blocking cancellation; with pre-minor-6 cores the client disconnects instead. A full
 cancellation queue can prevent the best-effort cancellation. `ask_with_turns` retains the
-optional turn ID on each reply; an accepted turn first produces an empty `Delta` with its ID (a no-op), and `subscribe_turns` receives the shared minor-8 turn
+optional turn ID on each reply; an accepted turn first produces an empty `Delta` with its ID (a no-op). The client deadline covers submission and acceptance, but not the accepted turn's queue wait. Once execution emits a delta or tool event, each subsequent receive has the requested timeout plus 15 seconds; a client timeout includes the known turn ID. `subscribe_turns` receives the shared minor-8 turn
 stream (lagging subscribers can miss events). `cancel_turn` queues a best-effort
 cancellation by turn ID for minor-8 cores; older cores ignore it. The `session_*` methods expose typed
 session operations and `Answer` represents question responses. `conversation_history()` explicitly fetches the active history and turn watermark; `subscribe_conversation()` receives validated conversation-change pushes (lagging receivers may miss events). Neither is invoked automatically on reconnect.

@@ -283,10 +283,11 @@ impl ControlClient {
         timeout_secs: Option<u64>,
     ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = ChatReply> + Send>> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let Some(deadline) = timeout_secs
+        let Some((timeout, deadline)) = timeout_secs
             .unwrap_or(300)
             .checked_add(15)
-            .and_then(|secs| tokio::time::Instant::now().checked_add(Duration::from_secs(secs)))
+            .map(Duration::from_secs)
+            .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout).map(|deadline| (timeout, deadline)))
         else {
             return Box::pin(futures_util::stream::once(async {
                 ChatReply { turn_id: None, event: ChatEvent::Error {
@@ -327,12 +328,16 @@ impl ControlClient {
             }
         }
         Box::pin(futures_util::stream::unfold(
-            (rx, false, guard),
-            move |(mut rx, done, mut guard)| async move {
+            (rx, false, guard, Some(deadline), None),
+            move |(mut rx, done, mut guard, mut receive_deadline, mut turn_id)| async move {
                 if done {
                     return None;
                 }
-                let (event, received) = match tokio::time::timeout_at(deadline, rx.recv()).await {
+                let result = match receive_deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline, rx.recv()).await,
+                    None => Ok(rx.recv().await),
+                };
+                let (event, received) = match result {
                     Ok(Some(event)) => (event, true),
                     Ok(None) => (
                         ChatReply { turn_id: None, event: ChatEvent::Error {
@@ -342,18 +347,31 @@ impl ControlClient {
                         true,
                     ),
                     Err(_) => (
-                        ChatReply { turn_id: None, event: ChatEvent::Error {
+                        ChatReply { turn_id, event: ChatEvent::Error {
                             code: "timeout".into(),
                             message: "request timed out".into(),
                         } },
                         false,
                     ),
                 };
+                let accepted = turn_id.is_none() && event.turn_id.is_some()
+                    && event.event == (ChatEvent::Delta { text: String::new() });
+                if event.turn_id.is_some() {
+                    turn_id = event.turn_id;
+                }
+                if received {
+                    if accepted {
+                        // The acceptance marker precedes queueing, not execution.
+                        receive_deadline = None;
+                    } else if matches!(event.event, ChatEvent::Delta { .. } | ChatEvent::Tool { .. }) {
+                        receive_deadline = tokio::time::Instant::now().checked_add(timeout);
+                    }
+                }
                 let done = matches!(event.event, ChatEvent::Final { .. } | ChatEvent::Error { .. });
                 if done && received {
                     guard.id = None;
                 }
-                Some((event, (rx, done, guard)))
+                Some((event, (rx, done, guard, receive_deadline, turn_id)))
             },
         ))
     }
@@ -911,6 +929,93 @@ mod tests {
         assert_eq!(reply.event, ChatEvent::Delta { text: String::new() });
         assert_eq!(events.recv().await.unwrap(), event);
         assert_eq!(pending.len(), 1);
+    }
+
+    fn chat_test_client() -> (ControlClient, mpsc::Receiver<Request>, mpsc::Receiver<Cancel>) {
+        let (requests, rx) = mpsc::channel(4);
+        let (cancellations, cancel_rx) = mpsc::channel(4);
+        let (_, state) = watch::channel(ConnState::Connected);
+        let client = ControlClient {
+            requests, cancellations, state,
+            attention: broadcast::channel(1).0,
+            chat_push: broadcast::channel(1).0,
+            turns: broadcast::channel(1).0,
+            conversation: broadcast::channel(1).0,
+            presence: mpsc::channel(1).0,
+        };
+        (client, rx, cancel_rx)
+    }
+
+    #[tokio::test]
+    async fn ask_hides_acceptance_and_keeps_legacy_replies() {
+        use futures_util::StreamExt;
+        let (client, mut requests, _) = chat_test_client();
+        let mut stream = client.ask("hello", None).await;
+        let request = requests.recv().await.unwrap();
+        let Reply::Chat(tx) = request.reply else { panic!("expected chat") };
+        tx.send(ChatReply { turn_id: Some(42), event: ChatEvent::Delta { text: String::new() } }).unwrap();
+        let delta = ChatEvent::Delta { text: "hello".into() };
+        tx.send(ChatReply { turn_id: None, event: delta.clone() }).unwrap();
+        let final_event = ChatEvent::Final { text: "hello".into(), aborted: false };
+        tx.send(ChatReply { turn_id: None, event: final_event.clone() }).unwrap();
+        assert_eq!(stream.next().await, Some(delta));
+        assert_eq!(stream.next().await, Some(final_event));
+        assert_eq!(stream.next().await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accepted_chat_waits_for_queued_execution() {
+        use futures_util::{FutureExt, StreamExt};
+        let (client, mut requests, mut cancellations) = chat_test_client();
+        let mut stream = client.ask_with_turns("hello", None).await;
+        let request = requests.recv().await.unwrap();
+        let Reply::Chat(tx) = request.reply else { panic!("expected chat") };
+        let marker = ChatReply { turn_id: Some(42), event: ChatEvent::Delta { text: String::new() } };
+        tx.send(marker.clone()).unwrap();
+        assert_eq!(stream.next().await, Some(marker));
+        tokio::time::advance(Duration::from_secs(316)).await;
+        assert!(stream.next().now_or_never().is_none());
+        assert!(cancellations.try_recv().is_err());
+        let final_reply = ChatReply { turn_id: Some(42), event: ChatEvent::Final { text: "hello".into(), aborted: false } };
+        tx.send(final_reply.clone()).unwrap();
+        assert_eq!(stream.next().await, Some(final_reply));
+        assert_eq!(stream.next().await, None);
+        drop(stream);
+        assert!(cancellations.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chat_without_acceptance_times_out() {
+        use futures_util::StreamExt;
+        let (client, mut requests, mut cancellations) = chat_test_client();
+        let mut stream = client.ask_with_turns("hello", None).await;
+        let request = requests.recv().await.unwrap();
+        tokio::time::advance(Duration::from_secs(315)).await;
+        assert_eq!(stream.next().await, Some(ChatReply { turn_id: None, event: ChatEvent::Error { code: "timeout".into(), message: "request timed out".into() } }));
+        drop(stream);
+        assert!(matches!(cancellations.try_recv(), Ok(Cancel::Ref(id)) if Some(&id) == request.id.as_ref()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn executing_chat_timeout_carries_turn_id() {
+        use futures_util::{FutureExt, StreamExt};
+        let (client, mut requests, mut cancellations) = chat_test_client();
+        let mut stream = client.ask_with_turns("hello", Some(10)).await;
+        let request = requests.recv().await.unwrap();
+        let Reply::Chat(tx) = request.reply else { panic!("expected chat") };
+        let marker = ChatReply { turn_id: Some(42), event: ChatEvent::Delta { text: String::new() } };
+        tx.send(marker.clone()).unwrap();
+        assert_eq!(stream.next().await, Some(marker));
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let delta = ChatReply { turn_id: Some(42), event: ChatEvent::Delta { text: "hi".into() } };
+        tx.send(delta.clone()).unwrap();
+        assert_eq!(stream.next().await, Some(delta));
+        tokio::time::advance(Duration::from_secs(24)).await;
+        assert!(stream.next().now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(stream.next().await, Some(ChatReply { turn_id: Some(42), event: ChatEvent::Error { code: "timeout".into(), message: "request timed out".into() } }));
+        drop(stream);
+        assert!(matches!(cancellations.try_recv(), Ok(Cancel::Ref(_))));
     }
 
     #[tokio::test]
