@@ -13,6 +13,8 @@ use std::{
 use tauri::{Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
+const UNCERTAIN_REASON: &str = "No se pudo confirmar la conversación activa. Elegí una conversación o iniciá una nueva antes de enviar mensajes.";
+
 pub struct Bridge {
     snapshot: Mutex<Value>,
     client: Mutex<Option<Arc<ControlClient>>>,
@@ -31,9 +33,20 @@ struct Chats {
     choices: super::transcript::Choices,
     retained_pushes: Vec<Value>,
     history: Vec<Value>,
+    conversation_uncertain: bool,
     gate: super::transcript::Gate,
 }
 impl Chats {
+    fn begin_conversation(&mut self) -> bool {
+        if !self.gate.start_mutation() { return false; }
+        self.conversation_uncertain = true;
+        true
+    }
+    fn start_chat(&mut self) -> Result<(), &'static str> {
+        if self.conversation_uncertain { return Err(UNCERTAIN_REASON); }
+        if !self.gate.start_chat() { return Err("Hay una conversación en curso"); }
+        Ok(())
+    }
     fn resolve(&mut self, id: i64) {
         self.resolved.insert(id);
         for asks in self.asks.values_mut() {
@@ -86,6 +99,7 @@ impl Chats {
         self.history = history;
         result["messages"] = self.messages();
         result["transcript_version"] = json!(self.version);
+        self.conversation_uncertain = false;
         Ok(())
     }
     fn reset_transcript(&mut self) {
@@ -263,18 +277,21 @@ async fn conversation_mutation(app: tauri::AppHandle, id: Option<String>) -> Res
     let state = app.state::<Bridge>();
     {
         let mut chats = state.chats.lock().unwrap();
-        if !chats.gate.start_mutation() {
+        if !chats.begin_conversation() {
             return Err("Hay una conversación en curso".into());
         }
+        let _ = app.emit("conversation-uncertain", json!({"uncertain":true, "reason":UNCERTAIN_REASON}));
     }
     let _guard = MutationGuard(&state);
     let switched = id.is_some();
     let mut result = match id {
         Some(id) => client.conversation_switch(id).await,
         None => client.conversation_new().await,
-    }.map_err(|error| error.to_string())?;
+    }.map_err(|error| format!("{UNCERTAIN_REASON} ({error})"))?;
     let mut chats = state.chats.lock().unwrap();
-    chats.apply_conversation(&mut result, switched)?;
+    chats.apply_conversation(&mut result, switched)
+        .map_err(|error| format!("{UNCERTAIN_REASON} ({error})"))?;
+    let _ = app.emit("conversation-uncertain", json!({"uncertain":false}));
     Ok(result)
 }
 
@@ -295,6 +312,7 @@ pub fn bridge_snapshot(app: tauri::AppHandle) -> Value {
     let chats = state.chats.lock().unwrap();
     snapshot["messages"] = chats.messages();
     snapshot["transcript_version"] = json!(chats.version);
+    snapshot["conversation_uncertain"] = json!(chats.conversation_uncertain);
     snapshot
 }
 fn chat_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) -> bool {
@@ -333,9 +351,7 @@ pub async fn chat_send(app: tauri::AppHandle, text: String) -> Result<String, St
     let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
     let id = {
         let mut chats = state.chats.lock().unwrap();
-        if !chats.gate.start_chat() {
-            return Err("Hay una conversación en curso".into());
-        }
+        chats.start_chat().map_err(str::to_string)?;
         let id = state.next_chat.fetch_add(1, Ordering::Relaxed).to_string();
         chats.transcript.start(&id, &text);
         chats.streams.insert(id.clone(), cancel);
@@ -539,6 +555,27 @@ pub async fn resolve_ask(app: tauri::AppHandle, attention_id: i64) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncertain_mutation_blocks_chat_until_confirmed_new_or_switch() {
+        let mut chats = Chats::default();
+        assert!(chats.begin_conversation());
+        chats.gate.finish_mutation(); // lost acknowledgement / reconnect
+        assert_eq!(chats.start_chat(), Err(UNCERTAIN_REASON));
+        assert!(chats.begin_conversation());
+        chats.apply_conversation(&mut json!({"id":"new"}), false).unwrap();
+        chats.gate.finish_mutation();
+        assert!(chats.start_chat().is_ok());
+        chats.gate.finish_chat();
+        assert!(chats.begin_conversation());
+        assert!(chats.apply_conversation(&mut json!({"id":"old"}), true).is_err());
+        chats.gate.finish_mutation();
+        assert_eq!(chats.start_chat(), Err(UNCERTAIN_REASON));
+        assert!(chats.begin_conversation());
+        chats.apply_conversation(&mut json!({"id":"old","messages":[]}), true).unwrap();
+        chats.gate.finish_mutation();
+        assert!(chats.start_chat().is_ok());
+    }
 
     #[test]
     fn switch_restores_history_across_new_and_later_snapshots() {

@@ -22,7 +22,8 @@ const form = document.getElementById('chat-form');
 const led = document.getElementById('connection');
 let online = false, streaming = false, chatId = null, sending = false;
 let currentText = '', pushId = null, queuedEvents = [], currentAsks = [];
-let changingConversation = false, initialSnapshotReady = false, mutationEvents = [];
+let changingConversation = false, initialSnapshotReady = false, conversationUncertain = false, mutationEvents = [];
+let connectionState = 'Conectando';
 let conversations = null;
 const seenAsks = new Set(), asksByAttention = new Map(), resolvedAttention = new Set();
 function attentionChanged(value) {
@@ -93,8 +94,9 @@ function pairing(value) {
   }
 }
 function controls() {
-  input.disabled = !online || streaming || changingConversation;
-  send.disabled = !online || streaming || changingConversation;
+  input.disabled = !online || !initialSnapshotReady || streaming || changingConversation || conversationUncertain;
+  send.disabled = input.disabled;
+  led.textContent = conversationUncertain ? `${connectionState} · Conversación incierta: elegí Nueva o Retomar` : connectionState;
   stop.hidden = !streaming;
   stop.disabled = !chatId;
   if (conversations) conversations.update();
@@ -116,6 +118,10 @@ async function mutateConversation(name, args) {
     seenAsks.clear(); asksByAttention.clear();
     restoreMessages(snapshot.messages);
     applied = true;
+    conversationUncertain = false;
+  } catch (error) {
+    conversationUncertain = true;
+    throw error;
   } finally {
     const pending = mutationEvents; mutationEvents = [];
     const representedPushes = new Set(applied ? snapshot.messages.filter(message => message.origin === 'push' && typeof message.chat_id === 'string').map(message => message.chat_id) : []);
@@ -140,7 +146,7 @@ function showError(message) {
 form.addEventListener('submit', async event => {
   event.preventDefault();
   const text = input.value.trim();
-  if (!online || streaming || changingConversation || !text) return;
+  if (!online || !initialSnapshotReady || streaming || changingConversation || conversationUncertain || !text) return;
   const command = window.Conversations && window.Conversations.classify(text);
   if (command) {
     if (!canChangeConversation()) return;
@@ -265,7 +271,7 @@ function pushEvent(value) {
 }
 function connection(value) {
   online = value.state === 'Conectado';
-  led.textContent = value.state;
+  connectionState = value.state;
   led.title = value.reason || '';
   led.dataset.state = online ? 'connected' : value.state === 'Conectando' ? 'connecting' : 'offline';
   controls();
@@ -302,6 +308,7 @@ async function init() {
   await listen('conn-state', event => { connectionEvents++; connection(event.payload); });
   const versions = [transcriptEvents, pairingEvents, connectionEvents];
   const snapshot = await invoke('bridge_snapshot');
+  conversationUncertain = snapshot.conversation_uncertain === true;
   const versioned = Number.isSafeInteger(snapshot.transcript_version);
   if (snapshot.messages && (versioned || (versions[0] === 0 && transcriptEvents === 0))) restoreMessages(snapshot.messages);
   loading = false;

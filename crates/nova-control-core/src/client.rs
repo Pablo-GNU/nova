@@ -340,6 +340,10 @@ impl ControlClient {
         if let Some(code) = Envelope::new("", "", None, message.clone()).refusal() {
             return Err(refusal_error(code));
         }
+        let switch_id = match &message {
+            Message::ControlBrainSwitch(request) => Some(request.id.clone()),
+            _ => None,
+        };
         let expected = match &message {
             Message::ControlBrainList(_) => "items",
             Message::ControlBrainNew(_) => "id",
@@ -347,7 +351,16 @@ impl ControlClient {
             _ => return Err(ClientError::Protocol("unexpected brain conversation request".into())),
         };
         match self.request(message).await? {
-            Message::ControlBrainResult(r) if nova_proto::valid_brain_result(&r.result)
+            Message::ControlBrainResult(mut r) if switch_id.is_some()
+                && nova_proto::valid_brain_result(&r.result)
+                && r.result.get("id").and_then(nova_proto::Value::as_str) == switch_id.as_deref() => {
+                    if let Some(object) = r.result.as_object_mut() {
+                        object.entry("messages").or_insert_with(|| nova_proto::Value::Array(vec![]));
+                    }
+                    Ok(r.result)
+                },
+            Message::ControlBrainResult(r) if switch_id.is_none()
+                && nova_proto::valid_brain_result(&r.result)
                 && r.result.get(expected).is_some()
                 && (expected != "id" || r.result.as_object().is_some_and(|o| o.len() == 1)) => Ok(r.result),
             _ => Err(ClientError::Protocol("unexpected brain conversation reply".into())),
@@ -844,7 +857,9 @@ mod tests {
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
         let invalid: nova_proto::Value = r#"{"id":"i","messages":[{"role":"tool","text":"x"}]}"#.parse().unwrap();
         let server = async {
-            for result in [id.clone(), switch.clone(), page.clone(), invalid, switch.clone(), id.clone()] {
+            let wrong_id: nova_proto::Value = r#"{"id":"other"}"#.parse().unwrap();
+            let wrong_history: nova_proto::Value = r#"{"id":"other","messages":[]}"#.parse().unwrap();
+            for result in [id.clone(), switch.clone(), page.clone(), invalid, switch.clone(), id.clone(), wrong_id, wrong_history] {
                 let request = rx.recv().await.unwrap();
                 if let Reply::Single(tx) = request.reply {
                     tx.send(Ok(Message::ControlBrainResult(nova_proto::ControlBrainResult { result }))).unwrap();
@@ -852,13 +867,15 @@ mod tests {
             }
         };
         let calls = async {
+            assert_eq!(client.conversation_switch("i".into()).await.unwrap(), switch);
             for result in [
-                client.conversation_switch("i".into()).await,
                 client.conversation_new().await,
                 client.conversation_switch("i".into()).await,
                 client.conversation_switch("i".into()).await,
                 client.conversation_list(None).await,
                 client.conversation_list(None).await,
+                client.conversation_switch("i".into()).await,
+                client.conversation_switch("i".into()).await,
             ] {
                 assert_eq!(result, Err(ClientError::Protocol("unexpected brain conversation reply".into())));
             }
