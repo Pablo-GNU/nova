@@ -36,6 +36,7 @@ pub struct Bridge {
 #[derive(Default)]
 struct Chats {
     transcript: nova_control_app::Transcript,
+    turns: nova_control_app::TurnTranscript,
     streams: HashMap<String, tokio::sync::oneshot::Sender<()>>,
     asks: HashMap<String, Vec<Value>>,
     resolved: HashSet<i64>,
@@ -66,6 +67,7 @@ impl Chats {
     }
     fn messages(&self) -> Value {
         let mut messages = json!(self.transcript.messages());
+        messages.as_array_mut().unwrap().extend(self.turns.to_messages().into_iter().map(|message| json!(message)));
         if let Some(messages) = messages.as_array_mut() {
             for message in messages.iter_mut() {
                 if message["origin"] == "push" {
@@ -119,6 +121,7 @@ impl Chats {
                 && message["asks"].as_array().is_some_and(|asks| !asks.is_empty()))
             .cloned().collect();
         self.transcript = Default::default();
+        self.turns.reset();
         self.history.clear();
         self.choices = Default::default();
         self.version += 1;
@@ -195,6 +198,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     );
     let mut changes = client.subscribe_attention();
     let mut pushes = client.subscribe_chat_push();
+    let mut turns = client.subscribe_turns();
     let mut connection = client.connection_state();
     *app.state::<Bridge>().client.lock().unwrap() = Some(client.clone());
     let handle = app.clone();
@@ -202,6 +206,16 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
         loop {
             match pushes.recv().await {
                 Ok(push) => push_event(&handle, &push.chat_id, push.event, json!(push.asks)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match turns.recv().await {
+                Ok(event) => turn_event(&handle, event),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -326,6 +340,26 @@ pub fn bridge_snapshot(app: tauri::AppHandle) -> Value {
     snapshot["conversation_uncertain"] = json!(chats.conversation_uncertain);
     snapshot
 }
+fn turn_event(app: &tauri::AppHandle, event: nova_control_app::ControlTurnEvent) {
+    use nova_control_app::ControlTurnEventKind as Kind;
+    let state = app.state::<Bridge>();
+    let mut chats = state.chats.lock().unwrap();
+    let id = event.turn_id.to_string();
+    chats.turns.apply_event(&event);
+    let terminal = matches!(event.kind, Kind::Final | Kind::Error | Kind::Cancelled);
+    let turn = chats.turns.turns.get_mut(&event.turn_id).unwrap();
+    if terminal && turn.local && !turn.finished {
+        turn.finished = true;
+        chats.gate.finish_chat();
+        chats.streams.remove(&id);
+    }
+    chats.version += 1;
+    let kind = match event.kind { Kind::Queued => "queued", Kind::User => "user", Kind::Started => "started", Kind::Delta => "delta", Kind::Tool => "tool", Kind::Final => "final", Kind::Error | Kind::Cancelled => "error" };
+    let mut value = json!({"kind":kind, "chat_id":id, "version":chats.version, "text":event.text, "tool":event.tool, "aborted":event.aborted, "code":event.code, "message":event.message, "position":event.position, "messages":chats.messages()});
+    if event.kind == Kind::Cancelled { value["code"] = json!("cancelled"); value["message"] = json!("cancelled"); }
+    let _ = app.emit("chat-event", value);
+}
+
 fn chat_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) -> bool {
     let state = app.state::<Bridge>();
     let mut chats = state.chats.lock().unwrap();
@@ -354,70 +388,86 @@ fn chat_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) -> bool {
     done
 }
 
+fn own_turn_reply(app: &tauri::AppHandle, id: u64, event: ChatEvent) -> bool {
+    let state = app.state::<Bridge>();
+    let mut chats = state.chats.lock().unwrap();
+    let done = matches!(event, ChatEvent::Final { .. } | ChatEvent::Error { .. });
+    let (kind, text, tool, aborted, code, message) = match &event {
+        ChatEvent::Delta { text } => ("delta", Some(text), None, None, None, None),
+        ChatEvent::Tool { name } => ("tool", None, Some(name), None, None, None),
+        ChatEvent::Final { text, aborted } => ("final", Some(text), None, Some(*aborted), None, None),
+        ChatEvent::Error { code, message } => ("error", None, None, None, Some(code), Some(message)),
+    };
+    let seen = chats.turns.turns.get(&id).is_some_and(|turn| turn.seen_events);
+    chats.turns.apply_own_reply(id, &event);
+    let turn = chats.turns.turns.get_mut(&id).unwrap();
+    if done && !turn.finished {
+        turn.finished = true;
+        chats.gate.finish_chat();
+    }
+    if done { chats.streams.remove(&id.to_string()); }
+    if !seen {
+        chats.version += 1;
+        let _ = app.emit("chat-event", json!({"kind":kind,"chat_id":id.to_string(),"version":chats.version,"text":text,"tool":tool,"aborted":aborted,"code":code,"message":message,"messages":chats.messages()}));
+    }
+    done
+}
+
 #[tauri::command]
 pub async fn chat_send(app: tauri::AppHandle, text: String) -> Result<String, String> {
     nova_control_app::validate_chat(&text).map_err(str::to_string)?;
     let client = client(&app)?;
-    let state = app.state::<Bridge>();
+    {
+        let state = app.state::<Bridge>();
+        state.chats.lock().unwrap().start_chat().map_err(str::to_string)?;
+    }
+    let mut stream = client.ask_with_turns(&text, None).await;
+    let first = stream.next().await;
     let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+    let shared = first.as_ref().and_then(|reply| reply.turn_id);
     let id = {
+        let state = app.state::<Bridge>();
         let mut chats = state.chats.lock().unwrap();
-        chats.start_chat().map_err(str::to_string)?;
-        let id = state.next_chat.fetch_add(1, Ordering::Relaxed).to_string();
-        chats.transcript.start(&id, &text);
+        let id = if let Some(id) = shared {
+            chats.turns.register_local(id, &text);
+            let turn = chats.turns.turns.get_mut(&id).unwrap();
+            if matches!(turn.state, nova_control_app::TurnState::Done | nova_control_app::TurnState::Cancelled | nova_control_app::TurnState::Error) && !turn.finished {
+                turn.finished = true;
+                chats.gate.finish_chat();
+            }
+            id.to_string()
+        } else {
+            let id = state.next_chat.fetch_add(1, Ordering::Relaxed).to_string();
+            chats.transcript.start(&id, &text);
+            id
+        };
         chats.streams.insert(id.clone(), cancel);
         id
     };
     let task_id = id.clone();
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        let mut stream = tokio::select! {
-            stream = client.ask(&text, None) => stream,
-            _ = &mut cancelled => {
-                chat_event(&handle, &task_id, ChatEvent::Error { code: "cancelled".into(), message: "cancelled".into() });
-                return;
-            }
-        };
+        let mut next = first.map(|reply| reply.event);
         loop {
-            let event = tokio::select! {
-                event = stream.next() => event,
-                _ = &mut cancelled => {
-                    drop(stream);
-                    chat_event(&handle, &task_id, ChatEvent::Error { code: "cancelled".into(), message: "cancelled".into() });
-                    return;
+            let event = if let Some(event) = next.take() { Some(event) } else {
+                tokio::select! {
+                    reply = stream.next() => reply.map(|reply| reply.event),
+                    _ = &mut cancelled => Some(ChatEvent::Error { code: "cancelled".into(), message: "cancelled".into() }),
                 }
-            };
-            match event {
-                Some(event) if chat_event(&handle, &task_id, event.clone()) => return,
-                Some(_) => {}
-                None => {
-                    chat_event(
-                        &handle,
-                        &task_id,
-                        ChatEvent::Error {
-                            code: "offline".into(),
-                            message: "Conexión perdida".into(),
-                        },
-                    );
-                    return;
-                }
-            }
+            }.unwrap_or_else(|| ChatEvent::Error { code: "offline".into(), message: "Conexión perdida".into() });
+            let done = if let Some(id) = shared { own_turn_reply(&handle, id, event) } else { chat_event(&handle, &task_id, event) };
+            if done { return; }
         }
     });
     Ok(id)
 }
 
 #[tauri::command]
-pub fn chat_cancel(app: tauri::AppHandle, chat_id: String) {
-    if let Some(cancel) = app
-        .state::<Bridge>()
-        .chats
-        .lock()
-        .unwrap()
-        .streams
-        .remove(&chat_id)
-    {
-        let _ = cancel.send(());
+pub async fn chat_cancel(app: tauri::AppHandle, chat_id: String) {
+    let cancel = app.state::<Bridge>().chats.lock().unwrap().streams.remove(&chat_id);
+    if let Some(cancel) = cancel { let _ = cancel.send(()); }
+    if let (Ok(id), Ok(client)) = (chat_id.parse::<u64>(), client(&app)) {
+        let _ = client.cancel_turn(id).await;
     }
 }
 
@@ -527,7 +577,7 @@ pub async fn answer_ask(
     let mut chats = state.chats.lock().unwrap();
     chats.in_flight.remove(&attention_id);
     if result.is_ok() {
-        let transcript_len = chats.transcript.messages().len();
+        let transcript_len = chats.transcript.messages().len() + chats.turns.to_messages().len();
         chats.choices.record(transcript_len, value.clone());
         chats.version += 1;
         for ask in chats
@@ -635,6 +685,23 @@ mod tests {
         assert!(chats.apply_conversation(&mut malformed, true).is_err());
         assert_eq!(chats.messages(), later);
         assert_eq!(chats.version, version);
+    }
+
+    #[test]
+    fn switch_resets_shared_turns_and_preserves_history() {
+        let mut chats = Chats::default();
+        let event: nova_control_app::ControlTurnEvent = serde_json::from_value(json!({"turn_id": 9, "origin": "other", "kind": "user", "text": "old shared"})).unwrap();
+        chats.turns.apply_event(&event);
+        assert_eq!(chats.messages()[0]["text"], "old shared");
+        let mut switched = json!({"id":"A", "messages":[{"role":"user","text":"history"}]});
+        chats.apply_conversation(&mut switched, true).unwrap();
+        assert_eq!(chats.messages().as_array().unwrap().len(), 1);
+        assert_eq!(chats.messages()[0]["text"], "history");
+        let mut later = event;
+        later.turn_id = 10;
+        later.text = Some("new shared".into());
+        chats.turns.apply_event(&later);
+        assert_eq!(chats.messages()[1]["text"], "new shared");
     }
 
     #[test]

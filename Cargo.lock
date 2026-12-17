@@ -669,6 +669,7 @@ name = "nova-control-app"
 version = "0.1.0"
 dependencies = [
  "nova-control-core",
+ "nova-proto",
  "serde",
  "serde_json",
  "tempfile",

@@ -1,4 +1,5 @@
 use nova_control_core::{ChatEvent, Status};
+pub use nova_proto::{ControlTurnEvent, ControlTurnEventKind};
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::Path};
 
@@ -86,6 +87,89 @@ impl Transcript {
                 })),
         }
     }
+}
+
+/// Shared turns, ordered by the core-assigned identifier.
+#[derive(Debug, Default)]
+pub struct TurnTranscript {
+    pub turns: std::collections::BTreeMap<u64, Turn>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TurnState { #[default] Queued, Running, Done, Cancelled, Error }
+
+#[derive(Debug, Default)]
+pub struct Turn {
+    pub origin: String,
+    pub local: bool,
+    pub user: Option<String>,
+    pub assistant: String,
+    pub lines: Vec<TranscriptLine>,
+    pub state: TurnState,
+    pub position: Option<u32>,
+    pub seen_events: bool,
+    pub finished: bool,
+}
+
+impl Turn {
+    fn reply(&mut self, event: &ChatEvent) {
+        match event {
+            ChatEvent::Delta { text } => self.assistant.push_str(text),
+            ChatEvent::Tool { name } => self.lines.push(TranscriptLine::Tool(name.clone())),
+            ChatEvent::Final { text, aborted } => {
+                self.assistant.clone_from(text);
+                if *aborted { self.lines.push(TranscriptLine::Error("Detenido".into())); }
+                self.state = TurnState::Done;
+            }
+            ChatEvent::Error { code, message } => {
+                self.lines.push(TranscriptLine::Error(if code == "cancelled" { "Detenido".into() } else { message.clone() }));
+                self.state = if code == "cancelled" { TurnState::Cancelled } else { TurnState::Error };
+            }
+        }
+    }
+}
+
+impl TurnTranscript {
+    pub fn register_local(&mut self, id: u64, text: &str) {
+        let turn = self.turns.entry(id).or_default();
+        turn.local = true;
+        turn.user = Some(text.into());
+    }
+    pub fn apply_own_reply(&mut self, id: u64, event: &ChatEvent) {
+        let turn = self.turns.entry(id).or_default();
+        if !turn.seen_events { turn.reply(event); }
+    }
+    pub fn apply_event(&mut self, event: &nova_proto::ControlTurnEvent) {
+        use nova_proto::ControlTurnEventKind::*;
+        let turn = self.turns.entry(event.turn_id).or_default();
+        if !turn.seen_events {
+            turn.assistant.clear();
+            turn.lines.clear();
+        }
+        turn.seen_events = true;
+        turn.origin.clone_from(&event.origin);
+        match event.kind {
+            User => { if !turn.local { turn.user.clone_from(&event.text); } }
+            Queued => { turn.state = TurnState::Queued; turn.position = event.position; }
+            Started => { turn.state = TurnState::Running; turn.position = None; }
+            Delta => turn.reply(&ChatEvent::Delta { text: event.text.clone().unwrap_or_default() }),
+            Tool => turn.reply(&ChatEvent::Tool { name: event.tool.clone().unwrap_or_default() }),
+            Final => turn.reply(&ChatEvent::Final { text: event.text.clone().unwrap_or_default(), aborted: event.aborted.unwrap_or(false) }),
+            Error => turn.reply(&ChatEvent::Error { code: event.code.clone().unwrap_or_default(), message: event.message.clone().unwrap_or_default() }),
+            Cancelled => turn.reply(&ChatEvent::Error { code: "cancelled".into(), message: "cancelled".into() }),
+        }
+    }
+    pub fn to_messages(&self) -> Vec<TranscriptMessage> {
+        let mut messages = Vec::new();
+        for (id, turn) in &self.turns {
+            if let Some(text) = &turn.user {
+                messages.push(TranscriptMessage { chat_id: id.to_string(), role: "user", origin: "reply", text: text.clone(), lines: Vec::new() });
+            }
+            messages.push(TranscriptMessage { chat_id: id.to_string(), role: "assistant", origin: "reply", text: turn.assistant.clone(), lines: turn.lines.clone() });
+        }
+        messages
+    }
+    pub fn reset(&mut self) { self.turns.clear(); }
 }
 
 /// A message displayed by the conversation view.
