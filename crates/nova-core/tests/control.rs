@@ -732,7 +732,8 @@ async fn chat_fixture_prepared_config(
         app: Some("control".into()),
         capabilities: Some(if esp { Capabilities {
             audio_in: Some(nova_proto::AudioIn { codecs: vec!["pcm16".into()], sample_rates: vec![16000], channels: 1, frame_ms: vec![20] }),
-            audio_out: Some(Default::default()),
+            audio_out: Some(nova_proto::AudioOut { codecs: vec!["pcm16".into()], sample_rates: vec![16000], channels: 1 }),
+            limits: Some(nova_proto::CapabilityLimits { max_frame_bytes: Some(1500), ..Default::default() }),
             screen: None,
             ..Default::default()
         } } else { Capabilities { audio_out: Some(Default::default()), ..Default::default() } }),
@@ -766,7 +767,7 @@ async fn chat_fixture_prepared_config(
 
 async fn chat_fixture_esp(port: u16, minor: u64) -> (tempfile::TempDir, Store, serve::ServeHandle, nova_link::Session) {
     chat_fixture_prepared_config(Duration::from_secs(3600), minor, move |dir| {
-        std::fs::write(dir.join("speech.json"), serde_json::to_vec(&serde_json::json!({"stt":{"kind":"wyoming","endpoint":format!("tcp://127.0.0.1:{port}")}})).unwrap()).unwrap();
+        std::fs::write(dir.join("speech.json"), serde_json::to_vec(&serde_json::json!({"stt":{"kind":"wyoming","endpoint":format!("tcp://127.0.0.1:{port}")},"tts":{"kind":"wyoming","endpoint":format!("tcp://127.0.0.1:{port}"),"voices":{"es":"x"},"out_rate":16000}})).unwrap()).unwrap();
     }, true).await
 }
 
