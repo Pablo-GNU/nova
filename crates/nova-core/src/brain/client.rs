@@ -279,14 +279,14 @@ impl BrainClient {
         self.events.subscribe()
     }
 
-    /// Abort a previous run and wait until it settles or the connection closes.
-    pub async fn settle(&self, timeout: Duration) -> bool {
+    /// Wait for a run to finish, optionally aborting a forcibly cancelled turn.
+    pub async fn settle(&self, timeout: Duration, abort: bool) -> bool {
         let mut run = self.run.subscribe();
         let mut closed = self.closed.clone();
         if *closed.borrow() || *run.borrow_and_update() == RunState::Idle {
             return true;
         }
-        let _ = self.lines.send(json!({"type":"abort"}));
+        if abort { let _ = self.lines.send(json!({"type":"abort"})); }
         tokio::time::timeout(timeout, async {
             tokio::select! {
                 _ = run.wait_for(|state| *state == RunState::Idle) => {},

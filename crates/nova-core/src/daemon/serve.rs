@@ -66,6 +66,7 @@ pub struct ServeHandle {
     brain: crate::brain::supervisor::BrainSupervisor,
     brain_override: Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
     brain_settle: Arc<Mutex<Duration>>,
+    brain_restart_observed: Arc<Notify>,
 }
 
 /// Dispatch decision and its bounded, non-blocking result stream when accepted.
@@ -91,6 +92,10 @@ impl ServeHandle {
     pub fn set_brain_settle_timeout_for_test(&self, timeout: Duration) {
         *self.brain_settle.lock().unwrap() = timeout;
     }
+
+    /// Observe settlement-triggered supervisor restart requests in integration tests.
+    #[doc(hidden)]
+    pub fn brain_restart_observer_for_test(&self) -> Arc<Notify> { self.brain_restart_observed.clone() }
 
     /// Inject a client with an isolated supervisor-owned conversation directory for tests.
     #[doc(hidden)]
@@ -444,6 +449,8 @@ async fn start_with_hello_policy_and_announcements(
     );
     let brain_watch = brain.watch();
     let brain_restart = brain.restarter();
+    let brain_restart_observed = Arc::new(Notify::new());
+    let handle_brain_restart_observed = brain_restart_observed.clone();
     let brain_settle = Arc::new(Mutex::new(BRAIN_SETTLE));
     let handle_brain_settle = brain_settle.clone();
     let brain_override = Arc::new(Mutex::new(None));
@@ -464,6 +471,8 @@ async fn start_with_hello_policy_and_announcements(
                 if *worker_shutdown.borrow() || worker_shutdown.has_changed().is_err() { break; }
                 let started = tokio::time::Instant::now();
                 let hub = worker_hub.clone();
+                let cancelled_turn = hub.cancelled_turn_flag();
+                let restart_observed = brain_restart_observed.clone();
                 let shared = worker_shared.clone();
                 let brain = worker_brain.clone();
                 let brain_settle = brain_settle.clone();
@@ -473,6 +482,8 @@ async fn start_with_hello_policy_and_announcements(
                         let shared = shared.clone();
                         let brain = brain.clone();
                         let brain_settle = brain_settle.clone();
+                        let cancelled_turn = cancelled_turn.clone();
+                        let restart_observed = restart_observed.clone();
                         async move {
                             if turn.minor >= crate::services::turns::TURN_EVENTS_MINOR {
                                 let event = turn.event(nova_proto::ControlTurnEventKind::Started, None);
@@ -481,10 +492,20 @@ async fn start_with_hello_policy_and_announcements(
                             let mut client = resolve_brain(&brain);
                             if let Some(current) = &client {
                                 let timeout = *brain_settle.lock().unwrap_or_else(|e| e.into_inner());
-                                if !current.settle(timeout).await {
+                                let cancelled = cancelled_turn.load(std::sync::atomic::Ordering::SeqCst);
+                                let settled = if cancelled {
+                                    current.settle(timeout, false).await
+                                } else {
+                                    while !current.settle(timeout, false).await {
+                                        eprintln!("waiting for non-turn brain run to settle");
+                                    }
+                                    true
+                                };
+                                if !settled {
                                     let mut watch = brain.0.clone();
                                     watch.borrow_and_update();
                                     brain.2.notify_one();
+                                    restart_observed.notify_one();
                                     let replaced = tokio::time::timeout(timeout, async {
                                         watch.changed().await.ok()?;
                                         watch.wait_for(|value| value.is_some()).await.ok()?;
@@ -494,6 +515,7 @@ async fn start_with_hello_policy_and_announcements(
                                         resolve_brain(&brain)
                                     } else { None };
                                 }
+                                cancelled_turn.store(false, std::sync::atomic::Ordering::SeqCst);
                             }
                             let conv_tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
                             let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;
@@ -632,6 +654,7 @@ async fn start_with_hello_policy_and_announcements(
         brain,
         brain_override: handle_brain_override,
         brain_settle: handle_brain_settle,
+        brain_restart_observed: handle_brain_restart_observed,
     })
 }
 
@@ -1360,6 +1383,7 @@ async fn control_connection(
         tick
     });
     let mut requests = JoinSet::new();
+    let in_flight = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
     let slots = Arc::new(tokio::sync::Semaphore::new(4));
     let reason = loop {
         tokio::select! {
@@ -1398,7 +1422,7 @@ async fn control_connection(
                         }
                         continue;
                     }
-                    if turns.contains(conn, &envelope.id) {
+                    if turns.contains(conn, &envelope.id) || in_flight.lock().unwrap_or_else(|e| e.into_inner()).contains(&envelope.id) {
                         let request_id = envelope.id;
                         let error = Envelope::new(format!("duplicate-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Invalid, message: "duplicate in-flight request id".into(), r#ref: Some(request_id) }));
                         if priority_sender.try_send(error).is_err() { break "duplicate reply delivery failed"; }
@@ -1426,8 +1450,12 @@ async fn control_connection(
                     let sender = sender.clone();
                     let id = id.clone();
                     let client = resolve_brain(&brain);
+                    let request_id = envelope.id.clone();
+                    in_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(request_id.clone());
+                    let in_flight = in_flight.clone();
                     requests.spawn(async move {
                         let reply = control_request(&shared, &id, envelope, client).await;
+                        in_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
                         let _ = sender.send(reply).await;
                         drop(permit);
                     });

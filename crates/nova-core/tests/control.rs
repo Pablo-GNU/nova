@@ -475,6 +475,27 @@ async fn session_fixture_with_idle(
 }
 
 #[tokio::test]
+async fn pending_non_chat_id_rejects_chat_and_non_chat_duplicates() {
+    let (_tmp, _store, server, mut control, mut node) = session_fixture().await;
+    let list = || Envelope::new("same", "control", None, Message::ControlSessionList(nova_proto::ControlSessionList { node: "node".into() }));
+    control.send(&list()).await.unwrap();
+    let Event::Message(request) = node.next().await.unwrap() else { panic!("expected node request") };
+    for duplicate in [list(), Envelope::new("same", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "hello".into(), timeout_secs: None }))] {
+        control.send(&duplicate).await.unwrap();
+        let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(2), control.next()).await.unwrap().unwrap() else { panic!("expected duplicate rejection") };
+        assert_eq!(reply.r#ref.as_deref(), Some("same"));
+        assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Invalid, ref message, .. }) if message == "duplicate in-flight request id"));
+    }
+    node.send(&Envelope::new("node-reply", "node", Some(request.id), Message::SessionListResult(nova_proto::SessionListResult { sessions: vec![] }))).await.unwrap();
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(2), control.next()).await.unwrap().unwrap() else { panic!("expected result") };
+    assert!(matches!(reply.message, Message::ControlSessionListResult(_)));
+    control.send(&list()).await.unwrap();
+    let Event::Message(request) = tokio::time::timeout(Duration::from_secs(2), node.next()).await.unwrap().unwrap() else { panic!("id should be reusable") };
+    assert!(matches!(request.message, Message::SessionList(_)));
+    drop(node); server.shutdown().await;
+}
+
+#[tokio::test]
 async fn control_sessions_success_and_unknown_node() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, mut control, mut node) = session_fixture().await;
@@ -1854,6 +1875,87 @@ async fn turn_event(client: &mut nova_link::Session, kind: nova_proto::ControlTu
             }
         }
     }).await.expect("turn event")
+}
+
+#[tokio::test]
+async fn cancelled_turn_settle_timeout_requests_restart() {
+    use nova_proto::ControlTurnEventKind::{Queued, Started};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (_tmp, _store, server, mut c) = chat_fixture().await;
+    server.set_brain_settle_timeout_for_test(Duration::from_millis(150));
+    let restart = server.brain_restart_observer_for_test();
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let (r, mut w) = tokio::io::split(fake); let mut lines = BufReader::new(r).lines();
+    send_turn(&mut c, "first", None).await;
+    assert_eq!(turn_event(&mut c, Started).await.turn_id, 1);
+    let p: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":p["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+    send_turn(&mut c, "blocked", None).await;
+    assert_eq!(turn_event(&mut c, Queued).await.turn_id, 2);
+    c.send(&Envelope::new("cancel", "control", None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: String::new(), turn_id: Some(1) }))).await.unwrap();
+    let f: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap(); assert_eq!(f["type"], "abort");
+    assert_eq!(turn_event(&mut c, Started).await.turn_id, 2);
+    tokio::time::timeout(Duration::from_secs(2), restart.notified()).await.expect("unsettled cancelled turn must request restart");
+    assert!(tokio::time::timeout(Duration::from_millis(250), lines.next_line()).await.is_err(), "old brain must not receive next prompt");
+    drop(w); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_turn_gates_next_prompt() {
+    use nova_proto::ControlTurnEventKind::{Queued, Started};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (_tmp, _store, server, mut c) = chat_fixture().await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let (r, mut w) = tokio::io::split(fake);
+    let mut lines = BufReader::new(r).lines();
+    send_turn(&mut c, "first", None).await;
+    assert_eq!(turn_event(&mut c, Started).await.turn_id, 1);
+    let p: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":p["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+    send_turn(&mut c, "blocked", None).await;
+    assert_eq!(turn_event(&mut c, Queued).await.turn_id, 2);
+    c.send(&Envelope::new("cancel", "control", None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: String::new(), turn_id: Some(1) }))).await.unwrap();
+    let f: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(f["type"], "abort");
+    assert_eq!(turn_event(&mut c, Started).await.turn_id, 2);
+    assert!(tokio::time::timeout(Duration::from_secs(1), lines.next_line()).await.is_err());
+    w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":true}\n").await.unwrap();
+    let p: serde_json::Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+    assert_eq!(p["type"], "prompt"); assert_eq!(p["message"], "blocked");
+    for event in [serde_json::json!({"type":"response","id":p["id"],"success":true,"data":{"disposition":"started"}}), serde_json::json!({"type":"agent_settled","aborted":false})] { w.write_all(format!("{event}\n").as_bytes()).await.unwrap(); }
+    let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":last["id"],"success":true,"data":{"text":"answer"}})).as_bytes()).await.unwrap();
+    loop { if let Event::Message(e) = next_reply(&mut c).await { if let Message::ControlTextReply(reply) = e.message { if reply.r#ref == "blocked" { assert_eq!(reply.turn_id, Some(2)); assert_eq!(reply.text.as_deref(), Some("answer")); break; } } } }
+    drop(w); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn user_turn_waits_for_non_turn_brain_run_without_aborting() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (_tmp, _store, server, mut client) = chat_fixture().await;
+    server.set_brain_settle_timeout_for_test(Duration::from_millis(100));
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    let brain = nova_core::brain::client::BrainClient::new(r, w);
+    server.set_brain_for_test(brain.clone());
+    let run = tokio::spawn(async move { brain.command(serde_json::json!({"type":"prompt","message":"announcer"})).await });
+    let (r, mut w) = tokio::io::split(fake);
+    let mut lines = BufReader::new(r).lines();
+    let p: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":p["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+    run.await.unwrap().unwrap();
+    send_turn(&mut client, "user", None).await;
+    assert_eq!(turn_event(&mut client, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
+    assert!(tokio::time::timeout(Duration::from_millis(350), lines.next_line()).await.is_err(), "no abort or prompt while the announcer is running");
+    w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
+    let p: serde_json::Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+    assert_eq!(p["type"], "prompt");
+    assert_eq!(p["message"], "user");
+    drop(w); server.shutdown().await;
 }
 
 #[tokio::test]
