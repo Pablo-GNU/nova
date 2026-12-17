@@ -14,4 +14,4 @@ Conversá con Nova en el chat. Si llega un mensaje proactivo mientras la ventana
 
 El avatar aparece sobre las demás ventanas, muestra una insignia de atención y, al hacer clic, abre el globo de conversación. Desde la bandeja podés elegir «Ocultar avatar» o «Mostrar avatar»; la visibilidad se recuerda al reiniciar y, por defecto, está visible.
 
-Limitación conocida: las zonas transparentes vacías de la ventana del avatar pueden interceptar clics destinados al escritorio.
+La ventana del avatar se ajusta al contenido. Limitación conocida: los píxeles transparentes dentro del recuadro del personaje aún interceptan clics destinados a otras ventanas.

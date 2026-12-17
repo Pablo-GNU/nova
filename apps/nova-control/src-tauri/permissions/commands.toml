@@ -6,4 +6,4 @@ commands.allow = ["bridge_snapshot", "conversation_list", "conversation_new", "c
 [[permission]]
 identifier = "avatar-commands"
 description = "Snapshot and chat/answer commands used by the avatar"
-commands.allow = ["bridge_snapshot", "chat_send", "answer_ask", "resolve_ask"]
+commands.allow = ["bridge_snapshot", "chat_send", "answer_ask", "resolve_ask", "avatar_resize"]

@@ -15,7 +15,7 @@ use tauri::{
 };
 #[cfg(test)]
 mod avatar_position_tests {
-    use super::{avatar_position, ignore_placement_error, load_avatar_visibility, save_avatar_visibility_in, startup_avatar_visibility};
+    use super::{avatar_position, clamp_avatar_size, ignore_placement_error, load_avatar_visibility, save_avatar_visibility_in, startup_avatar_visibility};
 
     struct Scratch(std::path::PathBuf);
     impl Scratch {
@@ -64,6 +64,14 @@ mod avatar_position_tests {
     }
 
     #[test]
+    fn resize_clamps_each_dimension() {
+        assert_eq!(clamp_avatar_size(0, 0), (64, 64));
+        assert_eq!(clamp_avatar_size(180, 200), (180, 200));
+        assert_eq!(clamp_avatar_size(u32::MAX, u32::MAX), (800, 900));
+        assert_eq!(clamp_avatar_size(64, 900), (64, 900));
+    }
+
+    #[test]
     fn positions_at_bottom_right_of_work_area() {
         assert_eq!(avatar_position((0, 0), (1920, 1040), (509, 420)), (1411, 620));
         assert_eq!(avatar_position((-1920, -50), (1920, 1000), (600, 500)), (-600, 450));
@@ -71,9 +79,33 @@ mod avatar_position_tests {
     }
 }
 
+fn clamp_avatar_size(width: u32, height: u32) -> (u32, u32) {
+    (width.clamp(64, 800), height.clamp(64, 900))
+}
+
 fn avatar_position(origin: (i32, i32), area: (u32, u32), window: (u32, u32)) -> (i32, i32) {
     (origin.0.saturating_add(area.0.saturating_sub(window.0).min(i32::MAX as u32) as i32),
      origin.1.saturating_add(area.1.saturating_sub(window.1).min(i32::MAX as u32) as i32))
+}
+
+#[tauri::command]
+fn avatar_resize(window: tauri::WebviewWindow, width: u32, height: u32) -> Result<(), String> {
+    let result = (|| -> Result<(), String> {
+        if window.label() != "avatar" {
+            return Err("Solo la ventana avatar puede cambiar su tamaño".into());
+        }
+        let monitor = window.primary_monitor().map_err(|error| error.to_string())?
+            .ok_or_else(|| "No se encontró el monitor principal".to_string())?;
+        let (width, height) = clamp_avatar_size(width, height);
+        window.set_size(tauri::LogicalSize::new(width, height)).map_err(|error| error.to_string())?;
+        let size = window.outer_size().map_err(|error| error.to_string())?;
+        let work = monitor.work_area();
+        let (x, y) = avatar_position((work.position.x, work.position.y), (work.size.width, work.size.height), (size.width, size.height));
+        window.set_position(tauri::PhysicalPosition::new(x, y)).map_err(|error| error.to_string())?;
+        Ok(())
+    })();
+    if let Err(error) = &result { eprintln!("No se pudo cambiar el tamaño del avatar: {error}"); }
+    result
 }
 
 fn ignore_placement_error<E>(result: Result<(), E>, report: impl FnOnce(E)) {
@@ -176,7 +208,8 @@ fn main() {
             bridge::chat_cancel,
             bridge::answer_ask,
             bridge::resolve_ask,
-            bridge::presence
+            bridge::presence,
+            avatar_resize
         ])
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {

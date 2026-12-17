@@ -8,7 +8,7 @@
     "withGlobalTauri": true,
     "windows": [
       { "label": "main", "title": "Nova", "width": 900, "height": 650, "zoomHotkeysEnabled": false, "devtools": false },
-      { "label": "avatar", "url": "avatar.html", "title": "Nova", "width": 509, "height": 420, "transparent": true, "decorations": false, "alwaysOnTop": true, "skipTaskbar": true, "resizable": false, "focus": false, "visible": false, "zoomHotkeysEnabled": false, "devtools": false }
+      { "label": "avatar", "url": "avatar.html", "title": "Nova", "width": 180, "height": 200, "transparent": true, "decorations": false, "shadow": false, "alwaysOnTop": true, "skipTaskbar": true, "resizable": false, "focus": false, "visible": false, "zoomHotkeysEnabled": false, "devtools": false }
     ],
     "security": { "csp": "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' asset: http://asset.localhost; connect-src ipc: http://ipc.localhost" }
   },
