@@ -1871,6 +1871,10 @@ async fn duplicate_running_and_queued_input_ids_are_invalid() {
     });
     send_turn(&mut client, "running", None).await;
     assert_eq!(turn_event(&mut client, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
+    client.send(&Envelope::new("running", "control", None, Message::ControlAttentionList(ControlAttentionList { all: None }))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected duplicate rejection") };
+    assert_eq!(reply.r#ref.as_deref(), Some("running"));
+    assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Invalid, ref message, .. }) if message == "duplicate in-flight request id"));
     send_turn(&mut client, "queued", None).await;
     assert_eq!(turn_event(&mut client, nova_proto::ControlTurnEventKind::Queued).await.turn_id, 2);
     for id in ["running", "queued"] {
@@ -1904,7 +1908,7 @@ async fn cross_connection_fifo_and_cancellation_identity() {
     b.send(&Envelope::new("b-turn", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "b-turn".into(), timeout_secs: None }))).await.unwrap();
     assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Queued).await.turn_id, 2);
     b.send(&Envelope::new("legacy", "control-b", None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: "a-turn".into(), turn_id: None }))).await.unwrap();
-    assert!(tokio::time::timeout(Duration::from_millis(200), next_reply(&mut a)).await.is_err());
+    assert!(tokio::time::timeout(serve::TURN_CANCEL_GRACE + Duration::from_secs(1), next_reply(&mut a)).await.is_err());
     b.send(&Envelope::new("by-id", "control-b", None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: String::new(), turn_id: Some(1) }))).await.unwrap();
     let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut a)).await.unwrap() else { panic!("cancelled reply") };
     assert!(matches!(reply.message, Message::ControlTextReply(nova_proto::ControlTextReply { turn_id: Some(1), kind: nova_proto::ControlTextReplyKind::Error, code: Some(ref code), .. }) if code == "cancelled"));
@@ -1932,7 +1936,7 @@ async fn disconnected_control_does_not_hold_other_control_turn() {
     b.send(&Envelope::new("b-turn", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "b-turn".into(), timeout_secs: None }))).await.unwrap();
     assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Queued).await.turn_id, 2);
     drop(a);
-    assert_eq!(tokio::time::timeout(Duration::from_secs(7), turn_event(&mut b, nova_proto::ControlTurnEventKind::Started)).await.expect("second connection must start within cancellation bound").turn_id, 2);
+    assert_eq!(tokio::time::timeout(serve::TURN_CANCEL_GRACE + Duration::from_secs(2), turn_event(&mut b, nova_proto::ControlTurnEventKind::Started)).await.expect("second connection must start within cancellation bound").turn_id, 2);
     task.abort(); server.shutdown().await;
 }
 
@@ -1970,6 +1974,7 @@ async fn queue_capacity_and_cancel_turn_ids() {
     send_turn(&mut client, "overflow", None).await;
     let Event::Message(error) = next_reply(&mut client).await else { panic!("expected busy") };
     assert_eq!(error.r#ref.as_deref(), Some("overflow"));
+    assert_eq!(error.id, "busy-overflow");
     assert!(matches!(error.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Busy, ref message, .. }) if message == "chat queue full (max 32 queued turns)"));
     let cancel = |id, turn_id, reference: &str| Envelope::new(id, "control", None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: reference.into(), turn_id: Some(turn_id) }));
     client.send(&cancel("unknown", 999, "running")).await.unwrap();

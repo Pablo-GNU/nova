@@ -6,7 +6,7 @@ use super::ServiceError;
 
 pub(crate) const MAX_QUEUED_TURNS: usize = 32;
 pub(crate) const TURN_EVENTS_MINOR: u64 = 8;
-const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+const CANCEL_GRACE: std::time::Duration = crate::daemon::serve::TURN_CANCEL_GRACE;
 
 pub(crate) struct Turn {
     pub turn_id: u64,
@@ -26,6 +26,20 @@ struct Running {
     conn: u64,
     request_id: String,
     cancel: watch::Sender<bool>,
+}
+
+struct RunningGuard {
+    inner: Arc<Mutex<Inner>>,
+    turn_id: u64,
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.running.as_ref().is_some_and(|running| running.turn_id == self.turn_id) {
+            inner.running = None;
+        }
+    }
 }
 
 struct Inner {
@@ -68,6 +82,12 @@ impl TurnHub {
 
     pub fn with_send_timeout(send_timeout: std::time::Duration) -> Self {
         Self { inner: Arc::new(Mutex::new(Inner { next_id: 1, queue: VecDeque::new(), running: None })), wake: Arc::new(Notify::new()), send_timeout }
+    }
+
+    pub fn contains(&self, conn: u64, request_id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.queue.iter().any(|turn| turn.conn == conn && turn.request_id == request_id)
+            || inner.running.as_ref().is_some_and(|turn| turn.conn == conn && turn.request_id == request_id)
     }
 
     /// Queue without waiting for outbound capacity; the worker waits for queued delivery.
@@ -146,6 +166,7 @@ impl TurnHub {
                 turn
             };
             if let Some(mut turn) = turn {
+                let _running_guard = RunningGuard { inner: self.inner.clone(), turn_id: turn.turn_id };
                 let mut cancel = turn.cancel.subscribe();
                 if let Some(mut ready) = turn.queued_ready.take() {
                     tokio::select! {
@@ -193,7 +214,6 @@ impl TurnHub {
                         });
                     }
                 }
-                self.inner.lock().unwrap_or_else(|e| e.into_inner()).running = None;
             } else {
                 tokio::select! { _ = shutdown.changed() => break, _ = notified => {} }
             }
@@ -284,6 +304,32 @@ mod tests {
         assert_eq!(tokio::time::timeout(CANCEL_GRACE + std::time::Duration::from_secs(2), seen.recv()).await.unwrap(), Some(2));
         let reply = rx.recv().await.unwrap();
         assert!(matches!(reply.message, Message::ControlTextReply(ControlTextReply { turn_id: Some(1), kind: ControlTextReplyKind::Error, code: Some(code), .. }) if code == "cancelled"));
+        stop.send(true).unwrap(); worker.await.unwrap();
+    }
+    #[tokio::test]
+    async fn restarted_worker_clears_stale_running_turn() {
+        struct PanicClone;
+        impl Clone for PanicClone { fn clone(&self) -> Self { panic!("clone panic"); } }
+        let hub = TurnHub::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        hub.enqueue(1, "same".into(), input(), "control".into(), tx.clone(), 8).unwrap();
+        rx.recv().await.unwrap();
+        let (_stop, shutdown) = watch::channel(false);
+        let failed_hub = hub.clone();
+        let captured = PanicClone;
+        let failed = tokio::spawn(async move {
+            failed_hub.worker(shutdown, move |_, _| { let _ = &captured; async {} }).await;
+        }).await.unwrap_err();
+        assert!(failed.is_panic());
+        let (stop, shutdown) = watch::channel(false);
+        let (ran, mut seen) = mpsc::unbounded_channel();
+        let restarted_hub = hub.clone();
+        let worker = tokio::spawn(async move {
+            restarted_hub.worker(shutdown, move |turn, _| { let ran = ran.clone(); async move { ran.send(turn.turn_id).unwrap(); } }).await;
+        });
+        tokio::task::yield_now().await;
+        hub.enqueue(1, "same".into(), input(), "control".into(), tx, 8).expect("stale turn must not block request id");
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(2), seen.recv()).await.unwrap().is_some());
         stop.send(true).unwrap(); worker.await.unwrap();
     }
     #[tokio::test]

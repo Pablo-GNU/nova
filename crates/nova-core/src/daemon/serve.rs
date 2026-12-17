@@ -19,6 +19,8 @@ use tokio::{
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+#[doc(hidden)]
+pub const TURN_CANCEL_GRACE: Duration = Duration::from_secs(5);
 const DISPATCH_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const SUBSCRIBER_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1355,12 +1357,19 @@ async fn control_connection(
                         }
                         continue;
                     }
+                    if turns.contains(conn, &envelope.id) {
+                        let request_id = envelope.id;
+                        let error = Envelope::new(format!("duplicate-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Invalid, message: "duplicate in-flight request id".into(), r#ref: Some(request_id) }));
+                        if priority_sender.try_send(error).is_err() { break "duplicate reply delivery failed"; }
+                        continue;
+                    }
                     if let Message::ControlTextInput(input) = &envelope.message {
                         if authorize(&id, envelope.message.type_name()) && envelope.refusal().is_none() {
                             if let Err(error) = turns.enqueue(conn, envelope.id.clone(), input.clone(), id.clone(), sender.clone(), minor) {
                                 let request_id = envelope.id;
                                 let code = if error.code == "invalid" { nova_proto::ErrorCode::Invalid } else { nova_proto::ErrorCode::Busy };
-                                let reply = Envelope::new(format!("error-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: error.message, r#ref: Some(request_id) }));
+                                let prefix = if code == nova_proto::ErrorCode::Busy { "busy" } else { "error" };
+                                let reply = Envelope::new(format!("{prefix}-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: error.message, r#ref: Some(request_id) }));
                                 if priority_sender.try_send(reply).is_err() { break "busy reply delivery failed"; }
                             }
                             continue;
