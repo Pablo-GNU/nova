@@ -22,8 +22,9 @@ const send = document.getElementById('chat-send');
 const stop = document.getElementById('chat-stop');
 const form = document.getElementById('chat-form');
 const led = document.getElementById('connection');
-let online = false, streaming = false, chatId = null, sending = false;
-let currentText = '', pushId = null, queuedEvents = [], currentAsks = [];
+let online = false;
+const turns = new Map(), ownIds = new Set();
+let runningId = null, lastVersion = -1, localSeq = 0;
 let changingConversation = false, initialSnapshotReady = false, conversationUncertain = false, mutationEvents = [];
 let connectionState = 'Conectando';
 let conversations = null;
@@ -45,11 +46,8 @@ async function answerAsk(ask, choice) {
       await invoke('answer_ask', {node: ask.node, session: ask.session, questionId: ask.question_id, attentionId: ask.attention_id, value: choice});
       ask.answered = true;
       ask.choice = choice;
-      if (currentAsks.includes(ask)) {
-        archiveCurrent();
-        Comic.clearCurrent();
-      }
-      Comic.addHistory({who: 'user', text: choice});
+      turns.set('a' + (++localSeq), {user: choice});
+      renderAll();
     }
     await invoke('resolve_ask', {attentionId: ask.attention_id});
     ask.resolved = true;
@@ -96,15 +94,15 @@ function pairing(value) {
   }
 }
 function controls() {
-  input.disabled = !online || !initialSnapshotReady || streaming || changingConversation || conversationUncertain;
+  input.disabled = !online || !initialSnapshotReady || changingConversation || conversationUncertain;
   send.disabled = input.disabled;
   led.textContent = conversationUncertain ? `${connectionState} · Conversación incierta: elegí Nueva o Retomar` : connectionState;
-  stop.hidden = !streaming;
-  stop.disabled = !chatId;
+  stop.hidden = !runningId;
+  stop.disabled = !runningId;
   if (conversations) conversations.update();
 }
 function canChangeConversation() {
-  return online && initialSnapshotReady && !streaming && !changingConversation && ![...asksByAttention.values()].some(ask => ask.busy);
+  return online && initialSnapshotReady && !runningId && !changingConversation && ![...asksByAttention.values()].some(ask => ask.busy);
 }
 async function mutateConversation(name, args) {
   if (!canChangeConversation()) throw new Error('Esperá a que termine la operación actual.');
@@ -115,10 +113,10 @@ async function mutateConversation(name, args) {
   try {
     snapshot = await invoke(name, args);
     if (!snapshot || !Array.isArray(snapshot.messages) || !Number.isSafeInteger(snapshot.transcript_version)) throw new Error('Respuesta de conversación inválida');
-    Comic.resetConversation();
-    currentText = ''; currentAsks = []; pushId = null; chatId = null; queuedEvents = [];
+    turns.clear(); ownIds.clear(); runningId = null; lastVersion = -1;
     seenAsks.clear(); asksByAttention.clear();
     restoreMessages(snapshot.messages);
+    lastVersion = snapshot.transcript_version;
     applied = true;
     conversationUncertain = false;
   } catch (error) {
@@ -129,7 +127,8 @@ async function mutateConversation(name, args) {
     const representedPushes = new Set(applied ? snapshot.messages.filter(message => message.origin === 'push' && typeof message.chat_id === 'string').map(message => message.chat_id) : []);
     changingConversation = false;
     for (const [handler, payload] of pending) {
-      if (!applied || !Number.isSafeInteger(payload.version) || payload.version > snapshot.transcript_version || (handler === pushEvent && !representedPushes.has(payload.chat_id))) handler(payload);
+      if (!applied || !Number.isSafeInteger(payload.version) || payload.version > snapshot.transcript_version) handler(payload);
+      else if (handler === pushEvent && !representedPushes.has(payload.chat_id)) handler({...payload, version: undefined});
     }
     controls();
   }
@@ -140,20 +139,14 @@ if (settings) {
   listen('open-settings', () => settings.open());
   listen('widget-changed', event => settings.widgetChanged(event.payload));
 }
-function archiveCurrent() {
-  if (currentText || currentAsks.length) Comic.addHistory(currentAsks.length ? {who: 'nova', text: currentText, asks: currentAsks, onAnswer: answerAsk} : {who: 'nova', text: currentText});
-  currentText = '';
-  currentAsks = [];
-}
 function showError(message) {
-  currentText = String(message);
-  Comic.setCurrent({text: currentText, streaming: false});
-  Comic.setState('idle');
+  turns.set('err' + (++localSeq), {assistant: String(message)});
+  renderAll();
 }
 form.addEventListener('submit', async event => {
   event.preventDefault();
   const text = input.value.trim();
-  if (!online || !initialSnapshotReady || streaming || changingConversation || conversationUncertain || !text) return;
+  if (!online || !initialSnapshotReady || changingConversation || conversationUncertain || !text) return;
   if (Comic.navigateQuestions?.(text)) { input.value = ''; return; }
   const command = window.Conversations && window.Conversations.classify(text);
   if (command) {
@@ -163,28 +156,16 @@ form.addEventListener('submit', async event => {
     else await conversations.open();
     return;
   }
-  archiveCurrent();
-  Comic.addHistory({who: 'user', text});
-  Comic.clearCurrent();
-  Comic.setState('thinking');
-  pushId = null;
-  streaming = true;
-  sending = true;
-  chatId = null;
-  queuedEvents = [];
   input.value = '';
   controls();
   try {
     const id = await invoke('chat_send', {text});
-    chatId = id;
-    sending = false;
-    const queued = queuedEvents;
-    queuedEvents = [];
-    for (const value of queued) chatEvent(value);
+    ownIds.add(id);
+    const turn = turns.get(id) || {id, status: 'pending'};
+    turn.user = text; turn.own = true;
+    turns.set(id, turn);
+    renderAll();
   } catch (error) {
-    sending = false;
-    streaming = false;
-    queuedEvents = [];
     showError(error);
   }
   controls();
@@ -196,11 +177,11 @@ input.addEventListener('keydown', event => {
   }
 });
 stop.addEventListener('click', async () => {
-  if (!chatId) return;
+  const id = runningId;
+  if (!id) return;
   stop.disabled = true;
   try {
-    // Tauri maps the Rust chat_id argument to camelCase; keep the wire name too.
-    await invoke('chat_cancel', {chat_id: chatId, chatId});
+    await invoke('chat_cancel', {chat_id: id, chatId: id});
   } catch (error) {
     showError(error);
     controls();
@@ -223,26 +204,70 @@ document.addEventListener('visibilitychange', () => {
   } else if (document.activeElement === input) reportPresence(true);
 });
 window.addEventListener('resize', () => Comic.relayout());
-function chatEvent(value) {
-  if (sending && chatId === null) { queuedEvents.push(value); return; }
-  if (!streaming || value.chat_id !== chatId) return;
-  if (value.kind === 'delta') {
-    currentText += value.text;
-    Comic.setCurrent({text: currentText, streaming: true});
-    Comic.setState('speaking');
-  } else if (value.kind === 'tool') {
-    Comic.setState('thinking');
-  } else if (value.kind === 'final') {
-    currentText = value.aborted && !value.text ? 'Detenido' : value.text;
-    Comic.setCurrent({text: currentText, streaming: false});
-    Comic.setState('idle');
-    streaming = false;
-    chatId = null;
-  } else if (value.kind === 'error' || value.kind === 'cancelled') {
-    showError(value.code === 'cancelled' || value.kind === 'cancelled' ? 'Detenido' : value.message);
-    streaming = false;
-    chatId = null;
+function upsert(value) {
+  if (Number.isSafeInteger(value.version)) {
+    if (value.version <= lastVersion) return null;
+    lastVersion = value.version;
   }
+  let changed = false, matched = false;
+  for (const message of value.messages || []) {
+    if (typeof message.chat_id !== 'string' || !['user', 'assistant'].includes(message.role)) continue;
+    let turn = turns.get(message.chat_id);
+    if (!turn) { turn = {id: message.chat_id, own: ownIds.has(message.chat_id)}; turns.set(message.chat_id, turn); changed = true; }
+    if (message.role === 'user') {
+      if (turn.user !== message.text) changed = true;
+      turn.user = message.text;
+    } else {
+      const error = (message.lines || []).filter(line => line.kind === 'error').map(line => line.text).join('\n');
+      const text = [message.text, error].filter(Boolean).join('\n');
+      if (turn.assistant !== text && message.chat_id !== value.chat_id) changed = true;
+      turn.assistant = text;
+      turn.origin = message.origin || turn.origin;
+      if (!turn.asks && message.asks) turn.asks = registerAsks(message.asks);
+      if (message.chat_id === value.chat_id) matched = true;
+    }
+  }
+  if (typeof value.chat_id !== 'string') return {changed};
+  let turn = turns.get(value.chat_id);
+  if (!turn) { turn = {id: value.chat_id, own: ownIds.has(value.chat_id)}; turns.set(value.chat_id, turn); changed = true; }
+  if (value.origin) turn.origin = value.origin;
+  if (value.kind === 'queued') { changed ||= turn.status !== 'queued' || turn.position !== value.position; turn.status = 'queued'; turn.position = value.position; }
+  else if (value.kind === 'started') { changed ||= turn.status !== 'running'; turn.status = 'running'; turn.position = null; runningId = value.chat_id; }
+  else if (value.kind === 'delta') { changed ||= turn.status !== 'running'; turn.status = 'running'; runningId = value.chat_id; if (!matched) turn.assistant = (turn.assistant || '') + (value.text || ''); }
+  else if (value.kind === 'final') {
+    turn.assistant = value.aborted && !value.text ? 'Detenido' : value.text;
+    turn.status = 'done'; if (runningId === value.chat_id) runningId = null;
+    if (!turn.asks && value.asks) turn.asks = registerAsks(value.asks);
+    changed = true;
+  } else if (value.kind === 'error' || value.kind === 'cancelled') {
+    turn.assistant = value.code === 'cancelled' || value.kind === 'cancelled' ? 'Detenido' : String(value.message);
+    turn.status = 'done'; if (runningId === value.chat_id) runningId = null; changed = true;
+  }
+  return {turn, changed};
+}
+function renderAll() {
+  Comic.resetConversation();
+  const all = [...turns.values()];
+  const last = all.filter(t => t.assistant || (t.asks && t.asks.length)).pop();
+  for (const t of all) {
+    if (t.user) Comic.addHistory({who: 'user', text: t.own && t.status === 'queued' ? t.user + '\n⏳ en cola (' + t.position + ')' : t.user});
+    if (t.assistant || (t.asks && t.asks.length)) {
+      const asks = t.asks && t.asks.length ? {asks: t.asks, onAnswer: answerAsk} : {};
+      if (t === last) Comic.setCurrent({text: t.assistant || '', streaming: t.status === 'running', ping: t.origin === 'push', ...asks});
+      else Comic.addHistory({who: 'nova', text: t.assistant || '', ...asks});
+    }
+  }
+  Comic.setState(runningId ? 'speaking' : 'idle');
+}
+function chatEvent(value) {
+  const result = upsert(value);
+  if (!result) return;
+  const {turn, changed} = result;
+  const last = [...turns.values()].filter(t => t.assistant || (t.asks && t.asks.length)).pop();
+  if (value.kind === 'delta' && turn === last && !changed) {
+    Comic.setCurrent({text: turn.assistant, streaming: true, ping: turn.origin === 'push', ...(turn.asks && turn.asks.length ? {asks: turn.asks, onAnswer: answerAsk} : {})});
+    Comic.setState('speaking');
+  } else if (changed || value.kind === 'delta') renderAll();
   controls();
 }
 function registerAsks(asks) {
@@ -255,28 +280,7 @@ function registerAsks(asks) {
     return true;
   }) : [];
 }
-function pushEvent(value) {
-  if (pushId !== value.chat_id) {
-    archiveCurrent();
-    pushId = value.chat_id;
-  }
-  if (value.kind === 'delta') {
-    currentText += value.text;
-    Comic.setCurrent({text: currentText, streaming: true, ping: true});
-    Comic.setState('speaking');
-  } else if (value.kind === 'tool') {
-    Comic.setState('thinking');
-  } else if (value.kind === 'final') {
-    currentText = value.aborted && !value.text ? 'Detenido' : value.text;
-    currentAsks = registerAsks(value.asks);
-    Comic.setCurrent(currentAsks.length ? {text: currentText, streaming: false, ping: true, asks: currentAsks, onAnswer: answerAsk} : {text: currentText, streaming: false, ping: true});
-    Comic.setState('idle');
-  } else if (value.kind === 'error' || value.kind === 'cancelled') {
-    currentText = value.code === 'cancelled' || value.kind === 'cancelled' ? 'Detenido' : String(value.message);
-    Comic.setCurrent({text: currentText, streaming: false, ping: true});
-    Comic.setState('idle');
-  }
-}
+function pushEvent(value) { chatEvent({...value, origin: 'push'}); }
 function connection(value) {
   online = value.state === 'Conectado';
   connectionState = value.state;
@@ -286,19 +290,14 @@ function connection(value) {
   if (online && !document.hidden && document.activeElement === input) reportPresence(true);
 }
 function restoreMessages(messages) {
-  const visible = messages.filter(message => message.role === 'user' || message.role === 'assistant');
-  for (let i = 0; i < visible.length; i++) {
-    const message = visible[i];
-    const error = (message.lines || []).filter(line => line.kind === 'error').map(line => line.text).join('\n');
-    const text = [message.text, error].filter(Boolean).join('\n');
-    const asks = message.origin === 'push' ? registerAsks(message.asks) : [];
-    if (!text && !asks.length) continue;
-    if (i === visible.length - 1 && message.role === 'assistant') {
-      currentText = text;
-      currentAsks = asks;
-      Comic.setCurrent(asks.length ? {text, streaming: false, ping: true, asks, onAnswer: answerAsk} : {text, streaming: false, ping: message.origin === 'push'});
-    } else Comic.addHistory(asks.length ? {who: 'nova', text, asks, onAnswer: answerAsk} : {who: message.role === 'user' ? 'user' : 'nova', text});
+  turns.clear(); ownIds.clear(); runningId = null;
+  let historySeq = 0;
+  for (const message of messages) {
+    if (message.role !== 'user' && message.role !== 'assistant') continue;
+    const id = typeof message.chat_id === 'string' ? message.chat_id : 'h' + (++historySeq);
+    upsert({messages: [{...message, chat_id: id}]});
   }
+  renderAll();
 }
 async function init() {
   let transcriptEvents = 0, pairingEvents = 0, connectionEvents = 0, loading = true;
@@ -319,6 +318,7 @@ async function init() {
   conversationUncertain = snapshot.conversation_uncertain === true;
   const versioned = Number.isSafeInteger(snapshot.transcript_version);
   if (snapshot.messages && (versioned || (versions[0] === 0 && transcriptEvents === 0))) restoreMessages(snapshot.messages);
+  lastVersion = versioned ? snapshot.transcript_version : -1;
   loading = false;
   for (const [handler, payload] of pending) {
     if (!versioned || !Number.isSafeInteger(payload.version) || payload.version > snapshot.transcript_version) handler(payload);

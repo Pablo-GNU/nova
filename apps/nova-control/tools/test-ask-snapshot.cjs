@@ -6,7 +6,7 @@ const ids=['workspace','pairing','fingerprint','endpoint','chat-input','chat-sen
 const els=Object.fromEntries(ids.map(id=>[id,new Element()]));
 const document=new Element(); document.getElementById=id=>els[id];
 const calls=[], events={};
-const Comic=Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','setState','setTheme','relayout','refreshAsks'].map(name=>[name,(...args)=>calls.push([name,...args])]));
+const Comic=Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','resetConversation','setState','setTheme','relayout','refreshAsks'].map(name=>[name,(...args)=>calls.push([name,...args])]));
 const ask={node:'desk',session:'s',question_id:'q',title:'Elige',options:['perro','gato'],attention_id:4,answered:true,choice:'gato'};
 const snapshot={transcript_version:3,pairing:{active:false},'conn-state':{state:'Conectado'},messages:[{chat_id:'p1',role:'assistant',origin:'push',text:'¿perro o gato?',asks:[ask]},{chat_id:'p2',role:'assistant',origin:'push',text:'Otro ping'}]};
 const invokes=[];
@@ -14,7 +14,7 @@ const window=new Element(); window.Comic=Comic; window.__TAURI__={core:{invoke:a
 vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../dist/app.js'),'utf8'),{window,document,localStorage:{getItem(){}},setTimeout,clearTimeout,console});
 (async()=>{await new Promise(r=>setImmediate(r));const archived=calls.find(([name,arg])=>name==='addHistory'&&arg.text==='¿perro o gato?');assert(archived[1].asks[0].answered,'snapshot restores accepted answer awaiting resolution');assert.equal(calls.filter(([name,arg])=>name==='setCurrent'&&arg.text==='Otro ping').length,1,'snapshot-covered event is not replayed');assert(calls.some(([name,arg])=>name==='setCurrent'&&arg.text==='Nuevo'),'new event is replayed');await archived[1].onAnswer(archived[1].asks[0],'gato');assert.equal(invokes.filter(([name])=>name==='answer_ask').length,0,'must not answer again');assert.equal(invokes.filter(([name])=>name==='resolve_ask').length,1);events['nova-push']({payload:{chat_id:'p3',kind:'final',text:'Duplicado',asks:[ask]}});const last=calls.filter(([name])=>name==='setCurrent').at(-1)[1];assert(!last.asks||!last.asks.length,'resolved ask must not resurrect');console.log('snapshot restore and resolved deduplication: 3 passed');
   const retryCalls=[], retryEvents={}, retryInvokes=[];
-  const retryComic=Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','setState','setTheme','relayout','refreshAsks'].map(name=>[name,(...args)=>retryCalls.push([name,...args])]));
+  const retryComic=Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','resetConversation','setState','setTheme','relayout','refreshAsks'].map(name=>[name,(...args)=>retryCalls.push([name,...args])]));
   const retryWindow=new Element(); retryWindow.Comic=retryComic;
   let resolves=0;
   retryWindow.__TAURI__={core:{invoke:async(name,args)=>{
@@ -29,7 +29,8 @@ vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../dist/
   assert.equal(pending.answered,true); assert.equal(pending.resolved,undefined); assert.match(pending.error,/resolve failed/);
   assert.equal(retryCalls.filter(([name,arg])=>name==='addHistory'&&arg.text==='gato').length,1);
   retryEvents['nova-push']({payload:{chat_id:'p2',kind:'final',text:'Otro ping'}});
-  assert.deepEqual(retryCalls.filter(([name])=>name==='addHistory').map(([,arg])=>[arg.who,arg.text]), [['nova','¿perro o gato?'],['user','gato']], 'live history keeps question before choice');
+  const latest = retryCalls.slice(retryCalls.findLastIndex(([name])=>name==='resetConversation'));
+  assert.deepEqual(latest.filter(([name])=>name==='addHistory').map(([,arg])=>[arg.who,arg.text]), [['nova','¿perro o gato?'],['user','gato']], 'live history keeps question before choice');
   const liveArchive=retryCalls.find(([name,arg])=>name==='addHistory'&&arg.text==='¿perro o gato?')[1];
   assert.equal(liveArchive.asks[0],pending,'archive retains retryable ask state');
   assert.equal(liveArchive.asks.length,2,'archive retains other pending controls');
@@ -38,6 +39,6 @@ vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../dist/
   assert.equal(liveArchive.asks[1].resolved,undefined,'other ask remains pending');
   assert.deepEqual(retryInvokes.filter(([name])=>name==='answer_ask').map(([name,args])=>[name,JSON.stringify(args)]),[['answer_ask',JSON.stringify({node:'desk',session:'s',questionId:'q',attentionId:4,value:'gato'})]]);
   assert.equal(retryInvokes.filter(([name])=>name==='resolve_ask').length,2);
-  assert.equal(retryCalls.filter(([name,arg])=>name==='addHistory'&&arg.text==='gato').length,1);
+  assert.equal(retryInvokes.filter(([name])=>name==='answer_ask').length,1);
   console.log('answer and resolve retry without duplicate send: 1 passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

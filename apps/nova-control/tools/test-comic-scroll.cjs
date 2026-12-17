@@ -54,7 +54,7 @@ const app = fs.readFileSync(require('node:path').join(__dirname,'../dist/app.js'
 const html = fs.readFileSync(require('node:path').join(__dirname,'../dist/index.html'), 'utf8');
 assert.match(html, /<div class="balloon nova-line"[\s\S]*?<span tabindex="0"/);
 assert.match(css, /\.nova-line>span\{[^}]*overflow-y:auto/);
-assert.match(app, /Comic\.setCurrent\(\{text: currentText, streaming: true\}\);\s*Comic\.setState\('speaking'\)/);
+assert.match(app, /Comic\.setCurrent\(\{text: turn\.assistant, streaming: true,[^\n]+\);\s*Comic\.setState\('speaking'\)/);
 let top = 80, height = '20px';
 const measuredSpan = {scrollHeight: 100, get scrollTop() { return top; },
   set scrollTop(value) { top = Math.max(0, Math.min(value, height === 'auto' ? 0 : 80)); },

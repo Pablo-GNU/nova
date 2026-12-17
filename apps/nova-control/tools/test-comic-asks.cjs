@@ -11,7 +11,7 @@ const ids = ['workspace','pairing','fingerprint','endpoint','chat-input','chat-s
 const els = Object.fromEntries(ids.map(id => [id, new Element()]));
 const document = new Element(); document.getElementById = id => els[id]; document.createElement = () => new Element(); document.createElementNS = () => new Element();
 const calls = [], events = {}, invocations = [];
-const Comic = Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','setState','setTheme','relayout','refreshAsks'].map(name => [name, (...args) => calls.push([name,...args])]));
+const Comic = Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','resetConversation','setState','setTheme','relayout','refreshAsks'].map(name => [name, (...args) => calls.push([name,...args])]));
 let rejectAnswer, resolveAnswer, rejectResolve, resolveResolve;
 const invoke = (name, args) => { invocations.push([name,args]); if (name === 'bridge_snapshot') return Promise.resolve({pairing:{active:false},'conn-state':{state:'Conectado'},messages:[]}); if (name === 'answer_ask') return new Promise((resolve,reject) => { resolveAnswer=resolve; rejectAnswer=reject; }); if (name === 'resolve_ask') return new Promise((resolve,reject) => { resolveResolve=resolve; rejectResolve=reject; }); return Promise.resolve(); };
 const window = new Element(); window.Comic = Comic; window.__TAURI__ = {core:{invoke},event:{listen:async (name,fn) => { events[name]=fn; }}};
