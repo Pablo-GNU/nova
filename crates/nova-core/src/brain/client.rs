@@ -98,6 +98,10 @@ pub struct BrainClient {
 }
 
 impl BrainClient {
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
     pub fn new<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'static>(
         reader: R,
         writer: W,

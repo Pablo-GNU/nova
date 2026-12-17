@@ -474,7 +474,7 @@ async fn start_with_hello_policy_and_announcements(
     let handle_brain_override = brain_override.clone();
     let peer_shared = shared.clone();
     let turns = crate::services::turns::TurnHub::with_peers(heartbeat_send_timeout, Arc::new(move || peer_shared.lock().unwrap_or_else(|e| e.into_inner()).7.values().map(|e| (e.id.clone(), e.minor, e.sender.clone(), e.replaced.clone())).collect()))
-        .with_settings(config.state_dir.clone(), brain_restart.clone(), brain_restart_observed.clone());
+        .with_settings(config.state_dir.clone(), brain_restart.clone(), brain_restart_observed.clone(), brain_watch.clone());
     let handle_cancelled_turn = turns.cancelled_turn_flag();
     let next_connection = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let announcement_idle = announcements.idle;

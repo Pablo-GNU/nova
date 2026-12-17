@@ -35,7 +35,9 @@ pub(crate) fn set(state: &Path, env: &BrainEnv, persona: &str) -> io::Result<()>
     }
     let data = format!("{{\"persona\":\"{persona}\"}}\n");
     atomic_write(&state.join("settings.json"), data.as_bytes())?;
-    reconcile(state, env)
+    reconcile(state, env).inspect_err(|error| {
+        eprintln!("settings persona reconciliation failed after persisting settings.json: {error}");
+    })
 }
 
 pub(crate) fn reconcile(state: &Path, env: &BrainEnv) -> io::Result<()> {

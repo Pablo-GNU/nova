@@ -307,6 +307,25 @@ async fn settings_get_set_push_and_audit() {
 }
 
 #[tokio::test]
+async fn settings_persona_write_failure_returns_error_after_persisting() {
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let state = tmp.path().join("state");
+    let env = nova_core::brain::BrainEnv::new(&state);
+    let blocker = env.root.join(".gentle-shell");
+    std::fs::create_dir_all(&env.root).unwrap();
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    client.send(&Envelope::new("set-fail", "control", None, Message::ControlSettingsSet(nova_proto::ControlSettingsSet { persona: "neutral".into() }))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected error") };
+    assert_eq!(reply.r#ref.as_deref(), Some("set-fail"));
+    assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Internal, .. })));
+    assert_eq!(std::fs::read_to_string(state.join("settings.json")).unwrap(), "{\"persona\":\"neutral\"}\n");
+    assert_eq!(std::fs::read(blocker).unwrap(), b"not a directory");
+    assert!(!env.persona_paths().1.exists());
+    assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "settings.persona.set"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn settings_restart_waits_for_running_turn() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (_tmp, _store, server, mut client) = chat_fixture().await;

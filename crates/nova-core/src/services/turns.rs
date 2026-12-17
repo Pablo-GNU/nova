@@ -9,6 +9,7 @@ pub(crate) const TURN_EVENTS_MINOR: u64 = 8;
 const MAX_BUFFERED_DELTAS: usize = 8;
 const MAX_OUTBOX_MESSAGES: usize = 256;
 const CANCEL_GRACE: std::time::Duration = crate::daemon::serve::TURN_CANCEL_GRACE;
+const SETTINGS_RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(crate) struct Turn {
     pub turn_id: u64,
@@ -191,6 +192,14 @@ struct Inner {
     running_op: Option<(u64, String)>,
     outboxes: Vec<(mpsc::WeakSender<Envelope>, Weak<Outbox>)>,
     pending_restart: bool,
+    restarting: Option<RestartWait>,
+}
+
+#[derive(Clone)]
+struct RestartWait {
+    clients: watch::Receiver<Option<crate::brain::client::BrainClient>>,
+    previous: Option<crate::brain::client::BrainClient>,
+    deadline: tokio::time::Instant,
 }
 
 impl Inner {
@@ -229,6 +238,7 @@ pub(crate) struct SettingsContext {
     pub lock: Mutex<()>,
     restart: Arc<Notify>,
     observed: Arc<Notify>,
+    clients: watch::Receiver<Option<crate::brain::client::BrainClient>>,
 }
 
 impl Turn {
@@ -258,11 +268,11 @@ impl TurnHub {
     pub fn with_send_timeout(timeout: std::time::Duration) -> Self { Self::with_peers(timeout, Arc::new(Vec::new)) }
 
     pub fn with_peers(_send_timeout: std::time::Duration, peers: PeerSnapshot) -> Self {
-        Self { inner: Arc::new(Mutex::new(Inner { next_id: 1, queue: VecDeque::new(), running: None, running_op: None, outboxes: Vec::new(), pending_restart: false })), wake: Arc::new(Notify::new()), cancelled_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)), peers, settings: None }
+        Self { inner: Arc::new(Mutex::new(Inner { next_id: 1, queue: VecDeque::new(), running: None, running_op: None, outboxes: Vec::new(), pending_restart: false, restarting: None })),  wake: Arc::new(Notify::new()), cancelled_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)), peers, settings: None }
     }
 
-    pub fn with_settings(mut self, state: std::path::PathBuf, restart: Arc<Notify>, observed: Arc<Notify>) -> Self {
-        self.settings = Some(Arc::new(SettingsContext { state, lock: Mutex::new(()), restart, observed }));
+    pub fn with_settings(mut self, state: std::path::PathBuf, restart: Arc<Notify>, observed: Arc<Notify>, clients: watch::Receiver<Option<crate::brain::client::BrainClient>>) -> Self {
+        self.settings = Some(Arc::new(SettingsContext { state, lock: Mutex::new(()), restart, observed, clients }));
         self
     }
 
@@ -271,23 +281,44 @@ impl TurnHub {
     #[allow(dead_code)] // The restart decision holds the same lock through notification.
     pub fn is_idle(&self) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.queue.is_empty() && inner.running.is_none() && inner.running_op.is_none()
+        inner.queue.is_empty() && inner.running.is_none() && inner.running_op.is_none() && inner.restarting.is_none()
     }
 
     pub fn request_settings_restart(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.pending_restart = true;
         self.restart_if_idle(&mut inner);
+        self.wake.notify_one();
     }
 
     fn restart_if_idle(&self, inner: &mut Inner) {
-        if inner.pending_restart && inner.queue.is_empty() && inner.running.is_none() && inner.running_op.is_none() {
+        if inner.pending_restart && inner.running.is_none() && inner.running_op.is_none() && inner.restarting.is_none() {
             inner.pending_restart = false;
             if let Some(settings) = &self.settings {
+                let mut clients = settings.clients.clone();
+                let previous = clients.borrow_and_update().clone();
+                inner.restarting = Some(RestartWait { clients, previous, deadline: tokio::time::Instant::now() + SETTINGS_RESTART_TIMEOUT });
                 settings.restart.notify_one();
                 settings.observed.notify_one();
             }
         }
+    }
+
+    async fn wait_for_restart(mut restart: RestartWait) {
+        let result = tokio::time::timeout_at(restart.deadline, async {
+            // With no published client at request time, a child may still be starting.
+            // Do not mistake its first publication for acknowledgement of the restart.
+            let mut saw_down = restart.previous.is_some();
+            loop {
+                restart.clients.changed().await.map_err(|_| ())?;
+                let current = restart.clients.borrow_and_update().clone();
+                if current.is_none() { saw_down = true; }
+                if saw_down && current.as_ref().is_some_and(|client| restart.previous.as_ref().is_none_or(|old| !client.same_instance(old))) {
+                    return Ok::<(), ()>(());
+                }
+            }
+        }).await;
+        if !matches!(result, Ok(Ok(()))) { eprintln!("settings brain restart did not complete before timeout or watch closed; continuing"); }
     }
 
     /// Latest allocated turn, or zero when no turn has been queued.
@@ -394,9 +425,20 @@ impl TurnHub {
           O: Fn(OpJob) -> OpFut + Clone + Send + 'static, OpFut: Future<Output = ()> + Send + 'static {
         loop {
             let notified = self.wake.notified();
-            let turn = {
+            let restart = {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 self.restart_if_idle(&mut inner);
+                inner.restarting.clone()
+            };
+            if let Some(restart) = restart {
+                tokio::select! { _ = shutdown.changed() => break, _ = Self::wait_for_restart(restart) => {} }
+                self.inner.lock().unwrap_or_else(|e| e.into_inner()).restarting = None;
+                continue;
+            }
+            let turn = {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                // A restart may have been requested between the two lock acquisitions.
+                if inner.restarting.is_some() || inner.pending_restart { continue; }
                 let turn = inner.queue.pop_front();
                 match &turn {
                     Some(Job::Chat(turn)) => inner.running = Some(Running { turn_id: turn.turn_id, conn: turn.conn, request_id: turn.request_id.clone(), cancel: turn.cancel.clone() }),
@@ -455,6 +497,54 @@ impl TurnHub {
 mod tests {
     use super::*;
     fn input() -> ControlTextInput { ControlTextInput { text: "hello".into(), timeout_secs: None } }
+
+    #[tokio::test]
+    async fn settings_restart_gates_idle_and_deferred_jobs_until_new_brain() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use crate::brain::client::BrainClient;
+        for deferred in [false, true] {
+            let (old_brain, old_fake) = tokio::io::duplex(8192);
+            let (old_read, old_write) = tokio::io::split(old_brain);
+            let old = BrainClient::new(old_read, old_write);
+            let (old_read, mut old_write) = tokio::io::split(old_fake);
+            let mut old_lines = BufReader::new(old_read).lines();
+            let (watch_tx, watch_rx) = watch::channel(Some(old));
+            let restart = Arc::new(Notify::new());
+            let observer = Arc::new(Notify::new());
+            let hub = TurnHub::new().with_settings(std::path::PathBuf::new(), restart, observer.clone(), watch_rx.clone());
+            let (stop, shutdown) = watch::channel(false);
+            let worker_hub = hub.clone();
+            let worker = tokio::spawn(async move {
+                worker_hub.worker(shutdown, move |turn, _| {
+                    let client = watch_rx.borrow().clone().unwrap();
+                    async move { let _ = client.command(serde_json::json!({"type":"prompt","message":turn.request_id})).await; }
+                }).await;
+            });
+            let (out, _recv) = mpsc::channel(32);
+            if deferred {
+                hub.enqueue(1, "first".into(), input(), "control".into(), out.clone(), 8).unwrap();
+                let prompt: serde_json::Value = serde_json::from_str(&tokio::time::timeout(std::time::Duration::from_secs(2), old_lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+                hub.request_settings_restart();
+                hub.enqueue(1, "second".into(), input(), "control".into(), out.clone(), 8).unwrap();
+                old_write.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true})).as_bytes()).await.unwrap();
+            } else { hub.request_settings_restart(); }
+            tokio::time::timeout(std::time::Duration::from_secs(2), observer.notified()).await.unwrap();
+            if !deferred { hub.enqueue(1, "second".into(), input(), "control".into(), out, 8).unwrap(); }
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(150), old_lines.next_line()).await.is_err(), "queued job reached old brain (deferred={deferred})");
+            watch_tx.send_replace(None);
+            let (new_brain, new_fake) = tokio::io::duplex(8192);
+            let (new_read, new_write) = tokio::io::split(new_brain);
+            let new = BrainClient::new(new_read, new_write);
+            let (new_read, mut new_write) = tokio::io::split(new_fake);
+            let mut new_lines = BufReader::new(new_read).lines();
+            watch_tx.send_replace(Some(new));
+            let prompt: serde_json::Value = serde_json::from_str(&tokio::time::timeout(std::time::Duration::from_secs(2), new_lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+            assert_eq!(prompt["message"], "second");
+            new_write.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true})).as_bytes()).await.unwrap();
+            stop.send(true).unwrap();
+            worker.await.unwrap();
+        }
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn forwarders_exit_after_turns_finish() {
         let hub = TurnHub::new();
