@@ -1497,15 +1497,82 @@ async fn control_connection(
         tick
     });
     let mut requests = JoinSet::new();
+    let mut voice_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut probe: Option<tokio::task::JoinHandle<bool>> = None;
+    let mut pending_start: Option<(String, u32, u32, Vec<Envelope>)> = None;
     let mut voice = crate::services::voice::Voice::default();
     let in_flight = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
     let slots = Arc::new(tokio::sync::Semaphore::new(4));
+    macro_rules! transcribe_voice {
+        ($stream_id:expr, $request_id:expr, $samples:expr) => {{
+            let stream_id = $stream_id;
+            let request_id = $request_id;
+            let samples = $samples;
+            let dropped = voice.dropped();
+            let speech = speech.clone();
+            let sender = sender.clone();
+            let turns = turns.clone();
+            let id = id.clone();
+            voice_task = Some(tokio::spawn(async move {
+                let result = if samples.is_empty() { Ok(String::new()) } else {
+                    let timeout = crate::services::speech::stt::timeout_for_samples(samples.len());
+                    let pcm = crate::services::speech::Pcm { rate: crate::services::voice::RATE, samples };
+                    match tokio::time::timeout(timeout, speech.stt.transcribe(&pcm, None)).await {
+                        Ok(result) => result.map(|t| t.text),
+                        Err(_) => Err(crate::services::ServiceError { code: "timeout".into(), message: "STT timed out".into() }),
+                    }
+                };
+                match result {
+                    Ok(mut text) => {
+                        if text.len() > nova_proto::MAX_CONTROL_TEXT_BYTES {
+                            let mut end = nova_proto::MAX_CONTROL_TEXT_BYTES;
+                            while !text.is_char_boundary(end) { end -= 1; }
+                            text.truncate(end);
+                            eprintln!("control {id}: transcript for stream {stream_id} truncated to {end} bytes");
+                        }
+                        let transcript = Envelope::new(format!("transcript-{stream_id}"), "core", Some(request_id), Message::ControlTranscript(nova_proto::ControlTranscript { stream_id, text: text.clone(), final_: true, provider: None }));
+                        if sender.send(transcript).await.is_err() { return; }
+                        if !text.is_empty() {
+                            let request_id = format!("voice-{stream_id}");
+                            let input = nova_proto::ControlTextInput { text, timeout_secs: None };
+                            if let Err(error) = turns.enqueue(conn, request_id.clone(), input, id.clone(), sender.clone(), minor) {
+                                eprintln!("control {id}: voice enqueue failed: {}: {}", error.code, error.message);
+                                let code = serde_json::from_value(serde_json::Value::String(error.code)).unwrap_or(nova_proto::ErrorCode::Internal);
+                                let reply = Envelope::new(format!("error-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: error.message, r#ref: Some(request_id) }));
+                                if sender.send(reply).await.is_err() { eprintln!("control {id}: voice enqueue error delivery failed"); }
+                            }
+                        }
+                    },
+                    Err(error) => {
+                        eprintln!("control {id}: stream {stream_id} end error, dropped {dropped}: {}", error.message);
+                        let reply = Envelope::new(format!("listen-end-{stream_id}"), "core", Some(request_id), Message::ControlListenEnd(nova_proto::ControlListenEnd { stream_id, reason: nova_proto::ControlListenEndReason::Error }));
+                        if sender.send(reply).await.is_err() { eprintln!("control {id}: transcription error delivery failed"); }
+                    },
+                }
+            }));
+        }};
+    }
     let reason = loop {
         tokio::select! {
             biased;
             _ = shutdown.changed() => break "shutdown",
             _ = revoked.notified() => break "revoked",
             _ = replaced.notified() => break "replaced",
+            _ = async { if let Some(task) = &mut voice_task { let _ = task.await; } }, if voice_task.is_some() => { voice_task = None; },
+            result = async { match &mut probe { Some(task) => task.await.unwrap_or(false), None => false } }, if probe.is_some() => {
+                probe = None;
+                if let Some((request_id, stream_id, max_secs, queued)) = pending_start.take() {
+                    let message = if result {
+                        Message::ControlListenAccept(nova_proto::ControlListenAccept { stream_id, codec: "pcm16".into(), sample_rate: crate::services::voice::RATE, frame_ms: crate::services::voice::FRAME_MS, max_secs })
+                    } else {
+                        voice.cancel(stream_id);
+                        Message::ControlListenReject(nova_proto::ControlListenReject { reason: nova_proto::ControlListenRejectReason::SttUnavailable })
+                    };
+                    let reply = Envelope::new(format!("listen-{request_id}"), "core", Some(request_id), message);
+                    if priority_sender.try_send(reply).is_err() { break "listen reply delivery failed"; }
+                    if queued.into_iter().any(|reply| priority_sender.try_send(reply).is_err()) { break "listen reply delivery failed"; }
+                }
+            },
             reply = priority_receiver.recv() => match reply {
                 Some(reply) => if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&reply)).await, Ok(Ok(()))) { break "delivery failed"; },
                 None => break "disconnected",
@@ -1523,9 +1590,11 @@ async fn control_connection(
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break "broadcast closed",
             },
             _ = async { match voice.deadline() { Some(deadline) => tokio::time::sleep_until(deadline.into()).await, None => std::future::pending().await } } => {
-                if let Some(stream_id) = voice.expire(std::time::Instant::now()) {
+                if let Some(crate::services::voice::FrameOutcome::Limit { stream_id, request_id, samples }) = voice.expire(std::time::Instant::now()) {
+                    eprintln!("control {id}: stream {stream_id} end limit, dropped {}", voice.dropped());
                     let reply = Envelope::new(format!("listen-end-{stream_id}"), "core", None, Message::ControlListenEnd(nova_proto::ControlListenEnd { stream_id, reason: nova_proto::ControlListenEndReason::Limit }));
                     if priority_sender.try_send(reply).is_err() { break "listen end delivery failed"; }
+                    transcribe_voice!(stream_id, request_id, samples);
                 }
             },
             event = session.next() => match event {
@@ -1547,24 +1616,44 @@ async fn control_connection(
                         if let Message::ControlListenStart(start) = &envelope.message {
                             let result = if envelope.refusal().is_some() {
                                 Err(nova_proto::ControlListenRejectReason::Unsupported)
-                            } else if !matches!(tokio::time::timeout(Duration::from_millis(500), speech.stt.health()).await, Ok(Ok(()))) {
-                                Err(nova_proto::ControlListenRejectReason::SttUnavailable)
+                            } else if voice_task.is_some() {
+                                Err(nova_proto::ControlListenRejectReason::Busy)
                             } else {
                                 voice.start(envelope.id.clone(), start, std::time::Instant::now())
                             };
-                            let message = match result {
-                                Ok((stream_id, max_secs)) => Message::ControlListenAccept(nova_proto::ControlListenAccept { stream_id, codec: "pcm16".into(), sample_rate: crate::services::voice::RATE, frame_ms: crate::services::voice::FRAME_MS, max_secs }),
-                                Err(reason) => Message::ControlListenReject(nova_proto::ControlListenReject { reason }),
-                            };
-                            let reply = Envelope::new(format!("listen-{}", envelope.id), "core", Some(envelope.id), message);
-                            if priority_sender.try_send(reply).is_err() { break "listen reply delivery failed"; }
+                            match result {
+                                Ok((stream_id, max_secs)) => {
+                                    let speech = speech.clone();
+                                    probe = Some(tokio::spawn(async move { matches!(tokio::time::timeout(Duration::from_millis(500), speech.stt.health()).await, Ok(Ok(()))) }));
+                                    pending_start = Some((envelope.id, stream_id, max_secs, Vec::new()));
+                                },
+                                Err(reason) => {
+                                    let reply = Envelope::new(format!("listen-{}", envelope.id), "core", Some(envelope.id), Message::ControlListenReject(nova_proto::ControlListenReject { reason }));
+                                    if let Some((_, _, _, queued)) = &mut pending_start {
+                                        if queued.len() >= 7 { break "listen reply queue full"; }
+                                        queued.push(reply);
+                                    } else if priority_sender.try_send(reply).is_err() { break "listen reply delivery failed"; }
+                                },
+                            }
                             continue;
                         }
                         if let Message::ControlListenCancel(cancel) = &envelope.message {
-                            if envelope.refusal().is_none() && voice.cancel(cancel.stream_id) {
-                                let reply = Envelope::new(format!("listen-end-{}", cancel.stream_id), "core", Some(envelope.id), Message::ControlListenEnd(nova_proto::ControlListenEnd { stream_id: cancel.stream_id, reason: nova_proto::ControlListenEndReason::Cancelled }));
-                                if priority_sender.try_send(reply).is_err() { break "listen end delivery failed"; }
-                            }
+                            let error = if let Some(code) = envelope.refusal() {
+                                Some((code, "invalid cancel envelope"))
+                            } else if cancel.stream_id == 0 {
+                                Some((nova_proto::ErrorCode::Invalid, "invalid stream id"))
+                            } else if !voice.cancel(cancel.stream_id) {
+                                Some((nova_proto::ErrorCode::NotFound, "stream not found"))
+                            } else { None };
+                            let request_id = envelope.id;
+                            let message = if let Some((code, message)) = error {
+                                Message::Error(nova_proto::ErrorPayload { code, message: message.into(), r#ref: Some(request_id.clone()) })
+                            } else {
+                                eprintln!("control {id}: stream {} end cancelled, dropped {}", cancel.stream_id, voice.dropped());
+                                Message::ControlListenEnd(nova_proto::ControlListenEnd { stream_id: cancel.stream_id, reason: nova_proto::ControlListenEndReason::Cancelled })
+                            };
+                            let reply = Envelope::new(format!("listen-cancel-{request_id}"), "core", Some(request_id), message);
+                            if priority_sender.try_send(reply).is_err() { break "listen cancel delivery failed"; }
                             continue;
                         }
                     }
@@ -1648,41 +1737,15 @@ async fn control_connection(
                     match voice.frame(frame, std::time::Instant::now()) {
                         FrameOutcome::Buffered | FrameOutcome::Dropped => {},
                         FrameOutcome::TooManyBad => break "too many bad frames",
-                        FrameOutcome::Limit { stream_id } => {
+                        FrameOutcome::Limit { stream_id, request_id, samples } => {
+                            eprintln!("control {id}: stream {stream_id} end limit, dropped {}", voice.dropped());
                             let reply = Envelope::new(format!("listen-end-{stream_id}"), "core", None, Message::ControlListenEnd(nova_proto::ControlListenEnd { stream_id, reason: nova_proto::ControlListenEndReason::Limit }));
                             if priority_sender.try_send(reply).is_err() { break "listen end delivery failed"; }
+                            transcribe_voice!(stream_id, request_id, samples);
                         },
                         FrameOutcome::Done { stream_id, request_id, samples } => {
-                            let speech = speech.clone();
-                            let sender = sender.clone();
-                            let priority_sender = priority_sender.clone();
-                            let turns = turns.clone();
-                            let id = id.clone();
-                            requests.spawn(async move {
-                                let result = if samples.is_empty() { Ok(String::new()) } else {
-                                    speech.stt.transcribe(&crate::services::speech::Pcm { rate: crate::services::voice::RATE, samples }, None).await.map(|t| t.text)
-                                };
-                                match result {
-                                    Ok(text) => {
-                                        let transcript = Envelope::new(format!("transcript-{stream_id}"), "core", Some(request_id), Message::ControlTranscript(nova_proto::ControlTranscript { stream_id, text: text.clone(), final_: true, provider: None }));
-                                        if sender.send(transcript).await.is_err() { return; }
-                                        if !text.is_empty() {
-                                            let request_id = format!("voice-{stream_id}");
-                                            let input = nova_proto::ControlTextInput { text, timeout_secs: None };
-                                            if let Err(error) = turns.enqueue(conn, request_id.clone(), input, id, sender, minor) {
-                                                let code = if error.code == "invalid" { nova_proto::ErrorCode::Invalid } else { nova_proto::ErrorCode::Busy };
-                                                let reply = Envelope::new(format!("error-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: error.message, r#ref: Some(request_id) }));
-                                                let _ = priority_sender.try_send(reply);
-                                            }
-                                        }
-                                    },
-                                    Err(error) => {
-                                        eprintln!("control {id}: transcription failed: {}", error.message);
-                                        let reply = Envelope::new(format!("listen-end-{stream_id}"), "core", Some(request_id), Message::ControlListenEnd(nova_proto::ControlListenEnd { stream_id, reason: nova_proto::ControlListenEndReason::Error }));
-                                        let _ = priority_sender.try_send(reply);
-                                    },
-                                }
-                            });
+                            eprintln!("control {id}: stream {stream_id} end done, dropped {}", voice.dropped());
+                            transcribe_voice!(stream_id, request_id, samples);
                         },
                     }
                 },
@@ -1696,7 +1759,12 @@ async fn control_connection(
             Some(_) = requests.join_next(), if !requests.is_empty() => {},
         }
     };
+    if let Some(stream_id) = voice.active_stream() {
+        eprintln!("control {id}: stream {stream_id} end {reason}, dropped {}", voice.dropped());
+    }
     voice.clear();
+    if let Some(task) = probe { task.abort(); }
+    if let Some(task) = voice_task { task.abort(); let _ = task.await; }
     turns.disconnect(conn);
     receiver.close();
     while tokio::time::timeout(heartbeat_send_timeout, requests.join_next())

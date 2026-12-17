@@ -10,7 +10,7 @@ pub const BAD_FRAME_LIMIT: u32 = 100;
 pub struct Uplink { pub stream_id: u32, pub request_id: String, buf: Vec<u8>, next_seq: u32, deadline: Instant, max_bytes: usize }
 pub struct Voice { next_stream: u32, active: Option<Uplink>, bad: u32, dropped: u64 }
 #[derive(Debug, PartialEq, Eq)]
-pub enum FrameOutcome { Buffered, Done { stream_id: u32, request_id: String, samples: Vec<i16> }, Limit { stream_id: u32 }, Dropped, TooManyBad }
+pub enum FrameOutcome { Buffered, Done { stream_id: u32, request_id: String, samples: Vec<i16> }, Limit { stream_id: u32, request_id: String, samples: Vec<i16> }, Dropped, TooManyBad }
 impl Default for Voice { fn default() -> Self { Self { next_stream: 1, active: None, bad: 0, dropped: 0 } } }
 impl Voice {
     pub fn start(&mut self, request_id: String, start: &ControlListenStart, now: Instant) -> Result<(u32, u32), ControlListenRejectReason> {
@@ -41,9 +41,11 @@ impl Voice {
         self.bad = 0;
         let u = self.active.as_mut().unwrap();
         if now >= u.deadline || f.payload.len() > u.max_bytes.saturating_sub(u.buf.len()) || (u.next_seq == u32::MAX && !f.last) {
-            let stream_id = u.stream_id;
-            self.active = None;
-            return FrameOutcome::Limit { stream_id };
+            if now < u.deadline {
+                let remaining = u.max_bytes.saturating_sub(u.buf.len());
+                u.buf.extend_from_slice(&f.payload[..remaining.min(f.payload.len())]);
+            }
+            return Self::limited(self.active.take().unwrap());
         }
         u.buf.extend_from_slice(&f.payload);
         if f.last {
@@ -58,9 +60,14 @@ impl Voice {
     pub fn cancel(&mut self, stream_id: u32) -> bool {
         if self.active.as_ref().is_some_and(|u| u.stream_id == stream_id) { self.active = None; true } else { false }
     }
+    pub fn active_stream(&self) -> Option<u32> { self.active.as_ref().map(|u| u.stream_id) }
     pub fn deadline(&self) -> Option<Instant> { self.active.as_ref().map(|u| u.deadline) }
-    pub fn expire(&mut self, now: Instant) -> Option<u32> {
-        if self.deadline().is_some_and(|deadline| now >= deadline) { self.active.take().map(|u| u.stream_id) } else { None }
+    fn limited(u: Uplink) -> FrameOutcome {
+        let samples = u.buf.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        FrameOutcome::Limit { stream_id: u.stream_id, request_id: u.request_id, samples }
+    }
+    pub fn expire(&mut self, now: Instant) -> Option<FrameOutcome> {
+        if self.deadline().is_some_and(|deadline| now >= deadline) { self.active.take().map(Self::limited) } else { None }
     }
     pub fn clear(&mut self) { self.active = None; }
     pub fn dropped(&self) -> u64 { self.dropped }
@@ -137,11 +144,11 @@ mod tests {
         let now = Instant::now(); let mut v = Voice::default(); let mut s = start(); s.max_ms = Some(1000);
         v.start("x".into(), &s, now).unwrap(); assert_eq!(v.deadline(), Some(now + Duration::from_secs(1)));
         assert_eq!(v.frame(frame(1, 0, false, &vec![0; 32_000]), now), FrameOutcome::Buffered);
-        assert_eq!(v.frame(frame(1, 1, false, &[0, 0]), now), FrameOutcome::Limit { stream_id: 1 });
+        assert_eq!(v.frame(frame(1, 1, false, &[0, 0]), now), FrameOutcome::Limit { stream_id: 1, request_id: "x".into(), samples: vec![0; 16_000] });
         assert_eq!(v.deadline(), None);
         v.start("x".into(), &s, now).unwrap(); assert_eq!(v.expire(now), None);
-        assert_eq!(v.expire(now + Duration::from_secs(1)), Some(2)); assert_eq!(v.expire(now + Duration::from_secs(2)), None);
+        assert_eq!(v.expire(now + Duration::from_secs(1)), Some(FrameOutcome::Limit { stream_id: 2, request_id: "x".into(), samples: vec![] })); assert_eq!(v.expire(now + Duration::from_secs(2)), None);
         v.start("x".into(), &s, now).unwrap();
-        assert_eq!(v.frame(frame(3, 0, true, &[]), now + Duration::from_secs(2)), FrameOutcome::Limit { stream_id: 3 });
+        assert_eq!(v.frame(frame(3, 0, true, &[]), now + Duration::from_secs(2)), FrameOutcome::Limit { stream_id: 3, request_id: "x".into(), samples: vec![] });
     }
 }
