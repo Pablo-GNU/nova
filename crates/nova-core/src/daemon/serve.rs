@@ -21,6 +21,7 @@ use tokio::{
 type Error = Box<dyn std::error::Error + Send + Sync>;
 #[doc(hidden)]
 pub const TURN_CANCEL_GRACE: Duration = Duration::from_secs(5);
+const BRAIN_SETTLE: Duration = Duration::from_secs(10);
 const DISPATCH_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const SUBSCRIBER_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -64,6 +65,7 @@ pub struct ServeHandle {
     shared: Shared,
     brain: crate::brain::supervisor::BrainSupervisor,
     brain_override: Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
+    brain_settle: Arc<Mutex<Duration>>,
 }
 
 /// Dispatch decision and its bounded, non-blocking result stream when accepted.
@@ -82,6 +84,12 @@ impl ServeHandle {
     #[doc(hidden)]
     pub fn set_brain_for_test(&self, client: crate::brain::client::BrainClient) {
         *self.brain_override.lock().unwrap() = Some(client);
+    }
+
+    /// Override the settlement deadline in integration tests.
+    #[doc(hidden)]
+    pub fn set_brain_settle_timeout_for_test(&self, timeout: Duration) {
+        *self.brain_settle.lock().unwrap() = timeout;
     }
 
     /// Inject a client with an isolated supervisor-owned conversation directory for tests.
@@ -435,6 +443,9 @@ async fn start_with_hello_policy_and_announcements(
         shutdown.clone(),
     );
     let brain_watch = brain.watch();
+    let brain_restart = brain.restarter();
+    let brain_settle = Arc::new(Mutex::new(BRAIN_SETTLE));
+    let handle_brain_settle = brain_settle.clone();
     let brain_override = Arc::new(Mutex::new(None));
     let handle_brain_override = brain_override.clone();
     let turns = crate::services::turns::TurnHub::with_send_timeout(heartbeat_send_timeout);
@@ -444,7 +455,7 @@ async fn start_with_hello_policy_and_announcements(
         let mut tasks = JoinSet::new();
         let worker_hub = turns.clone();
         let worker_shared = shared.clone();
-        let worker_brain = (brain_watch.clone(), brain_override.clone());
+        let worker_brain = (brain_watch.clone(), brain_override.clone(), brain_restart.clone());
         let mut worker_shutdown = shutdown.clone();
         tasks.spawn(async move {
             let mut delay = Duration::from_millis(50);
@@ -455,17 +466,35 @@ async fn start_with_hello_policy_and_announcements(
                 let hub = worker_hub.clone();
                 let shared = worker_shared.clone();
                 let brain = worker_brain.clone();
+                let brain_settle = brain_settle.clone();
                 let shutdown = worker_shutdown.clone();
                 let worker = tokio::spawn(async move {
                     hub.worker(shutdown, move |turn, cancel| {
                         let shared = shared.clone();
                         let brain = brain.clone();
+                        let brain_settle = brain_settle.clone();
                         async move {
                             if turn.minor >= crate::services::turns::TURN_EVENTS_MINOR {
                                 let event = turn.event(nova_proto::ControlTurnEventKind::Started, None);
                                 let _ = turn.sender.send(event);
                             }
-                            let client = resolve_brain(&brain);
+                            let mut client = resolve_brain(&brain);
+                            if let Some(current) = &client {
+                                let timeout = *brain_settle.lock().unwrap_or_else(|e| e.into_inner());
+                                if !current.settle(timeout).await {
+                                    let mut watch = brain.0.clone();
+                                    watch.borrow_and_update();
+                                    brain.2.notify_one();
+                                    let replaced = tokio::time::timeout(timeout, async {
+                                        watch.changed().await.ok()?;
+                                        watch.wait_for(|value| value.is_some()).await.ok()?;
+                                        Some(())
+                                    }).await;
+                                    client = if matches!(replaced, Ok(Some(()))) && brain.1.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                                        resolve_brain(&brain)
+                                    } else { None };
+                                }
+                            }
                             let conv_tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
                             let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;
                             let mut guard = AskGuard(Some(conv_tx));
@@ -488,7 +517,7 @@ async fn start_with_hello_policy_and_announcements(
         let (item_tx, item_rx) = mpsc::channel(256);
         let speaker = Arc::new(AnnouncerSpeaker {
             shared: shared.clone(),
-            brain: (brain_watch.clone(), brain_override.clone()),
+            brain: (brain_watch.clone(), brain_override.clone(), brain_restart.clone()),
         });
         let delivery = Arc::new(AnnouncerDelivery(shared.clone()));
         let mut announcement_shutdown = shutdown.clone();
@@ -579,7 +608,7 @@ async fn start_with_hello_policy_and_announcements(
                     }));
                 },
                 result = listener.accept() => match result {
-                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout, (brain_watch.clone(), brain_override.clone()), turns.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))); },
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout, (brain_watch.clone(), brain_override.clone(), brain_restart.clone()), turns.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))); },
                     Err(e) => {
                         eprintln!("accept: {e}");
                         tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
@@ -602,6 +631,7 @@ async fn start_with_hello_policy_and_announcements(
         shared: handle_shared,
         brain,
         brain_override: handle_brain_override,
+        brain_settle: handle_brain_settle,
     })
 }
 
@@ -934,6 +964,7 @@ async fn attention_feed(
 type BrainSources = (
     watch::Receiver<Option<crate::brain::client::BrainClient>>,
     Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
+    Arc<Notify>,
 );
 
 fn resolve_brain(brain: &BrainSources) -> Option<crate::brain::client::BrainClient> {

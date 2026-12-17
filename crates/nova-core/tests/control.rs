@@ -1917,6 +1917,75 @@ async fn cross_connection_fifo_and_cancellation_identity() {
 }
 
 #[tokio::test]
+async fn cancelled_turn_settles_before_next_prompt_deadline() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut a) = chat_fixture().await;
+    let mut b = second_control(&tmp, &store, &server).await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::with_timeouts(r, w, Duration::from_secs(120), Duration::from_secs(1)));
+    let task = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        let first: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(first["message"], "first");
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":first["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+        loop {
+            let line: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if line["type"] == "abort" { break; }
+        }
+        let delay = tokio::time::sleep(Duration::from_millis(1500));
+        tokio::pin!(delay);
+        loop {
+            tokio::select! {
+                _ = &mut delay => break,
+                line = lines.next_line() => {
+                    let line: serde_json::Value = serde_json::from_str(&line.unwrap().unwrap()).unwrap();
+                    assert_eq!(line["type"], "abort", "prompt arrived before settlement");
+                }
+            }
+        }
+        let settled_at = tokio::time::Instant::now();
+        w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":true}\n").await.unwrap();
+        let second = loop {
+            let line: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if line["type"] == "prompt" { break line; }
+        };
+        assert!(tokio::time::Instant::now() >= settled_at);
+        assert_eq!(second["message"], "second");
+        for event in [serde_json::json!({"type":"response","id":second["id"],"success":true,"data":{"disposition":"started"}}), serde_json::json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"second answer"}}), serde_json::json!({"type":"agent_settled","aborted":false})] {
+            w.write_all(format!("{event}\n").as_bytes()).await.unwrap();
+        }
+        let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(last["type"], "get_last_assistant_text");
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":last["id"],"success":true,"data":{"text":"second answer"}})).as_bytes()).await.unwrap();
+    });
+    send_turn(&mut a, "first", None).await;
+    assert_eq!(turn_event(&mut a, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
+    b.send(&Envelope::new("second", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "second".into(), timeout_secs: Some(1) }))).await.unwrap();
+    assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Queued).await.turn_id, 2);
+    a.send(&Envelope::new("cancel", "control", None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: String::new(), turn_id: Some(1) }))).await.unwrap();
+    let mut delta = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Event::Message(envelope) = b.next().await.unwrap() {
+                if let Message::ControlTextReply(reply) = envelope.message {
+                    if reply.turn_id != Some(2) { continue; }
+                    match reply.kind {
+                        nova_proto::ControlTextReplyKind::Delta => { assert_eq!(reply.text.as_deref(), Some("second answer")); delta = true; }
+                        nova_proto::ControlTextReplyKind::Final => { assert_eq!(reply.text.as_deref(), Some("second answer")); assert!(delta); break; }
+                        nova_proto::ControlTextReplyKind::Error => panic!("second turn failed: {reply:?}"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }).await.unwrap();
+    task.await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn disconnected_control_does_not_hold_other_control_turn() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (tmp, store, server, mut a) = chat_fixture().await;

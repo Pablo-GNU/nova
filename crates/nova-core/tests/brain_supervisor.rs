@@ -66,6 +66,26 @@ async fn shutdown_interrupts_unanswered_startup() {
 }
 
 #[tokio::test]
+async fn requested_restart_replaces_client() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let dir = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(dir.path());
+        launcher(&env);
+        let root = env.root.clone();
+        let (shutdown, rx) = watch::channel(false);
+        let supervisor = BrainSupervisor::start_with_backoff(env, rx, Duration::from_millis(50), Duration::from_millis(100), Duration::from_secs(300));
+        let mut clients = supervisor.watch();
+        some(&mut clients).await;
+        supervisor.restart();
+        clients.wait_for(|v| v.is_none()).await.unwrap();
+        some(&mut clients).await;
+        assert_eq!(fs::read_to_string(root.join("count")).unwrap().lines().count(), 2);
+        assert!(supervisor.client().unwrap().command(json!({"type":"get_state"})).await.is_ok());
+        shutdown.send(true).unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn starts_restarts_and_shuts_down() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let dir = tempfile::tempdir().unwrap();

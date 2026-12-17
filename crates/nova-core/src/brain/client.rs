@@ -279,6 +279,22 @@ impl BrainClient {
         self.events.subscribe()
     }
 
+    /// Abort a previous run and wait until it settles or the connection closes.
+    pub async fn settle(&self, timeout: Duration) -> bool {
+        let mut run = self.run.subscribe();
+        let mut closed = self.closed.clone();
+        if *closed.borrow() || *run.borrow_and_update() == RunState::Idle {
+            return true;
+        }
+        let _ = self.lines.send(json!({"type":"abort"}));
+        tokio::time::timeout(timeout, async {
+            tokio::select! {
+                _ = run.wait_for(|state| *state == RunState::Idle) => {},
+                _ = closed.wait_for(|closed| *closed) => {},
+            }
+        }).await.is_ok()
+    }
+
     pub async fn command(&self, mut cmd: Value) -> Result<Value, BrainError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let object = cmd

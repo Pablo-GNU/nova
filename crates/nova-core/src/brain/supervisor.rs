@@ -1,14 +1,15 @@
 //! Lifecycle management for the private RPC brain.
 use super::{client::BrainClient, retry_busy, BrainEnv};
-use std::{process::Stdio, time::Duration};
+use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    sync::watch,
+    sync::{watch, Notify},
     time::Instant,
 };
 
 pub struct BrainSupervisor {
     clients: watch::Receiver<Option<BrainClient>>,
+    restart: Arc<Notify>,
 }
 
 impl BrainSupervisor {
@@ -30,10 +31,17 @@ impl BrainSupervisor {
         healthy: Duration,
     ) -> Self {
         let (tx, clients) = watch::channel(None);
-        tokio::spawn(run(env, shutdown, tx, initial, max, healthy));
-        Self { clients }
+        let restart = Arc::new(Notify::new());
+        tokio::spawn(run(env, shutdown, tx, restart.clone(), initial, max, healthy));
+        Self { clients, restart }
     }
 
+    pub fn restarter(&self) -> Arc<Notify> {
+        self.restart.clone()
+    }
+    pub fn restart(&self) {
+        self.restart.notify_one();
+    }
     pub fn client(&self) -> Option<BrainClient> {
         self.clients.borrow().clone()
     }
@@ -46,6 +54,7 @@ async fn run(
     mut env: BrainEnv,
     mut shutdown: watch::Receiver<bool>,
     tx: watch::Sender<Option<BrainClient>>,
+    restart: Arc<Notify>,
     initial: Duration,
     max: Duration,
     healthy: Duration,
@@ -111,7 +120,13 @@ async fn run(
                 } else {
                     tokio::select! {
                         status = child.wait() => { eprintln!("brain exited: {status:?}"); false }
-                        _ = shutdown.wait_for(|v| *v) => true,
+                        _ = async { let _ = shutdown.wait_for(|v| *v).await; } => true,
+                        _ = restart.notified() => {
+                            eprintln!("restarting unsettled brain");
+                            backoff = initial;
+                            if let Err(error) = child.kill().await { eprintln!("brain restart kill failed: {error}"); }
+                            false
+                        }
                     }
                 };
                 tx.send_replace(None);
