@@ -69,6 +69,10 @@ impl CaptureGate {
     }
 }
 
+pub fn settings_rejection(command: nova_control_core::VoiceCommandKind) -> bool {
+    matches!(command, nova_control_core::VoiceCommandKind::SetVoice)
+}
+
 impl Phase {
     pub fn accepts_rejection(self, command: nova_control_core::VoiceCommandKind, stream_id: Option<u32>) -> bool {
         use nova_control_core::VoiceCommandKind::*;
@@ -157,6 +161,15 @@ mod tests {
         assert_eq!(listening.transition(Event::ListenLimit(7)), Phase::Transcribing(7));
         assert_eq!(listening.transition(Event::ListenLimit(8)), listening);
         assert_eq!(Phase::Transcribing(7).transition(Event::ListenLimit(7)), Phase::Transcribing(7));
+    }
+    #[test]
+    fn set_voice_rejection_is_a_settings_notice_not_a_stream_error() {
+        use nova_control_core::VoiceCommandKind::*;
+        assert!(settings_rejection(SetVoice));
+        assert!(!settings_rejection(ListenCancel));
+        assert!(!settings_rejection(SpeakDone));
+        assert!(!settings_rejection(SpeakCancel));
+        assert!(!Phase::Idle.accepts_rejection(SetVoice, None));
     }
     #[test]
     fn rejection_only_matches_its_current_interaction() {

@@ -257,10 +257,14 @@ fn load_avatar_visibility(dir: &Path) -> bool {
 }
 
 fn save_avatar_visibility_in(dir: &Path, visible: bool) -> std::io::Result<()> {
+    save_json_in(dir, "avatar-visibility.json", &tray::serialize_avatar_visibility(visible))
+}
+
+fn save_json_in(dir: &Path, name: &str, json: &str) -> std::io::Result<()> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(dir)?;
     let (path, mut file) = loop {
-        let path = dir.join(format!(".avatar-visibility-{}-{}.tmp", std::process::id(), NEXT_TEMP.fetch_add(1, Ordering::Relaxed)));
+        let path = dir.join(format!(".{name}-{}-{}.tmp", std::process::id(), NEXT_TEMP.fetch_add(1, Ordering::Relaxed)));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => break (path, file),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -268,10 +272,10 @@ fn save_avatar_visibility_in(dir: &Path, visible: bool) -> std::io::Result<()> {
         }
     };
     let result = (|| {
-        file.write_all(tray::serialize_avatar_visibility(visible).as_bytes())?;
+        file.write_all(json.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&path, dir.join("avatar-visibility.json"))
+        std::fs::rename(&path, dir.join(name))
     })();
     if result.is_err() { let _ = std::fs::remove_file(&path); }
     result
@@ -312,6 +316,7 @@ fn main() {
             bridge::settings_get,
             bridge::settings_set_widget,
             bridge::settings_set_autostart,
+            bridge::settings_set_voice,
             bridge::persona_get,
             bridge::persona_set,
             voice::voice_listen_start,

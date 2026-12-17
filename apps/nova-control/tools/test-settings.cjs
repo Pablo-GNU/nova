@@ -8,12 +8,15 @@ const css = fs.readFileSync(path.join(dist, 'app.css'), 'utf8');
 assert.match(html, /id="settings-dialog"[^>]*role="dialog"/);
 assert.match(html, /class="settings-panel comic-panel"/);
 assert.match(html, /Personalidad del cerebro/);
+assert.match(html, /Respuestas habladas/);
+assert.match(html, /id="settings-voice"[^>]*type="checkbox"/);
 assert.match(html, /id="settings-persona-gentleman"[^>]*type="radio"/);
 assert.match(html, /id="settings-persona-neutral"[^>]*type="radio"/);
 assert.match(html, /Se aplica al terminar la respuesta en curso\./);
 assert.match(css, /\.settings-switch/);
 const app = fs.readFileSync(path.join(dist, 'app.js'), 'utf8');
 assert.match(app, /listen\('widget-changed',\s*event\s*=>\s*settings\.widgetChanged\(event\.payload\)\)/);
+assert.match(app, /listen\('settings-voice-rejected',\s*event\s*=>\s*settings\.voiceRejected\(event\.payload\.message\)\)/);
 class Element {
   constructor() { this.handlers = {}; this.hidden = false; this.disabled = false; this.checked = false; this.textContent = ''; this.dataset = {}; }
   set disabled(value) { if (value && typeof document !== 'undefined' && document.activeElement === this) document.activeElement = null; this._disabled = value; }
@@ -23,7 +26,7 @@ class Element {
   insertAdjacentElement(_position, element) { nodes[element.id] = element; }
   focus() { document.activeElement = this; }
 }
-const ids = ['settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error'];
+const ids = ['settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-voice','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error'];
 const nodes = Object.fromEntries(ids.map(id => [id, new Element()]));
 nodes['settings-dialog'].hidden = true;
 const document = {activeElement: nodes['settings-open'], handlers: {}, getElementById: id => nodes[id], createElement: () => new Element(), addEventListener(name, fn) { this.handlers[name] = fn; }};
@@ -34,7 +37,7 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   let fail = false, savedWidget = true;
   const modal = window.Settings.create({invoke: async (name, args) => {
     calls.push([name, args]);
-    if (name === 'settings_get') return {widget: savedWidget, autostart: {state: 'disabled'}};
+    if (name === 'settings_get') return {widget: savedWidget, voice: false, autostart: {state: 'disabled'}};
     if (name === 'persona_get') return 'gentleman';
     if (fail) throw 'No se pudo guardar.';
     if (name === 'settings_set_widget') savedWidget = args.enabled;
@@ -42,6 +45,13 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   await modal.open();
   assert.equal(nodes['settings-widget'].checked, true);
   assert.equal(nodes['settings-autostart'].checked, false);
+  assert.equal(nodes['settings-voice'].checked, false);
+  nodes['settings-voice'].checked = true;
+  await nodes['settings-voice'].handlers.change();
+  assert.equal(calls.find(call => call[0] === 'settings_set_voice')[1].enabled, true);
+  modal.voiceRejected('Tu Nova no puede hablar en este equipo.');
+  assert.equal(nodes['settings-voice'].checked, false);
+  assert.equal(nodes['settings-status'].textContent, 'Tu Nova no puede hablar en este equipo.');
   nodes['settings-widget'].focus();
   nodes['settings-widget'].checked = false;
   await nodes['settings-widget'].handlers.change();
@@ -135,6 +145,21 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   nodes['settings-persona-neutral'].focus();
   document.handlers.keydown({key:'Tab', preventDefault(){}});
   assert.equal(document.activeElement, nodes['settings-close']);
+  nodes['settings-close'].handlers.click();
+  let finishVoiceSave;
+  const voiceRace = window.Settings.create({invoke: name => name === 'settings_get'
+    ? Promise.resolve({widget: false, voice: false, autostart: {state: 'disabled'}})
+    : name === 'persona_get' ? Promise.resolve('gentleman') : new Promise(resolve => { finishVoiceSave = resolve; })});
+  await voiceRace.open();
+  nodes['settings-voice'].checked = true;
+  const voiceSaving = nodes['settings-voice'].handlers.change();
+  voiceRace.voiceRejected('Tu Nova no puede hablar en este equipo.');
+  finishVoiceSave(); await voiceSaving;
+  assert.equal(nodes['settings-voice'].checked, false, 'rejection wins over pending save');
+  nodes['settings-close'].handlers.click();
+  voiceRace.voiceRejected('Tu Nova no puede hablar en este equipo.');
+  await voiceRace.open();
+  assert.equal(nodes['settings-status'].textContent, 'Tu Nova no puede hablar en este equipo.');
   nodes['settings-close'].handlers.click();
   let finishLoad;
   const independent = window.Settings.create({invoke: name => name === 'persona_get'

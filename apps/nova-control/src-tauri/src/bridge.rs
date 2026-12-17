@@ -24,6 +24,18 @@ pub fn settings_set_widget(app: tauri::AppHandle, enabled: bool) -> Result<(), S
 #[tauri::command]
 pub fn settings_set_autostart(enabled: bool) -> Result<(), String> { super::settings::set_autostart(enabled) }
 
+#[tauri::command]
+pub async fn settings_set_voice(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    super::settings::set_voice(enabled)?;
+    if let Ok(client) = client(&app) {
+        let connected = matches!(*client.connection_state().borrow(), ConnState::Connected);
+        if connected {
+            if let Err(error) = client.set_voice(enabled).await { eprintln!("No se pudo sincronizar la voz: {error}"); }
+        }
+    }
+    Ok(())
+}
+
 const UNCERTAIN_REASON: &str = "No se pudo confirmar la conversación activa. Elegí una conversación o iniciá una nueva antes de enviar mensajes.";
 
 pub struct Bridge {
@@ -352,6 +364,9 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             };
             publish(&handle, "conn-state", payload);
             if connected {
+                if let Ok(speak) = super::settings::voice() {
+                    if let Err(error) = connected_client.set_voice(speak).await { eprintln!("No se pudo sincronizar la voz: {error}"); }
+                }
                 resync_conversation(&handle, &connected_client).await;
                 resync_persona(&handle, &connected_client).await;
                 if let Ok(list) = connected_client.attention_list(false).await {

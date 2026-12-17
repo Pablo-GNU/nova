@@ -2,7 +2,7 @@
 function create({invoke}) {
   const el = id => document.getElementById(`settings-${id}`);
   const openButton = el('open'), dialog = el('dialog'), closeButton = el('close');
-  const widget = el('widget'), autostart = el('autostart'), status = el('status');
+  const widget = el('widget'), voice = el('voice'), autostart = el('autostart'), status = el('status');
   const gentleman = el('persona-gentleman'), neutral = el('persona-neutral'), personaError = el('persona-error');
   const radios = [gentleman, neutral];
   let personaValue = null, personaReady = false, personaRevision = 0;
@@ -16,16 +16,17 @@ function create({invoke}) {
   autostartError.setAttribute('role', 'status');
   autostart.insertAdjacentElement('afterend', autostartError);
   let busy = false, returnFocus = null, widgetValue = false, autostartValue = false;
-  let widgetReady = false, autostartReady = false;
-  function update() { widget.disabled = busy || !widgetReady; autostart.disabled = busy || !autostartReady; radios.forEach(radio => { radio.disabled = busy || !personaReady; }); }
+  let widgetReady = false, autostartReady = false, voiceReady = false, voiceValue = false, voiceRevision = 0, voiceNotice = '';
+  function update() { widget.disabled = busy || !widgetReady; voice.disabled = busy || !voiceReady; autostart.disabled = busy || !autostartReady; radios.forEach(radio => { radio.disabled = busy || !personaReady; }); }
   function errorMessage(error) { status.textContent = String(error); status.dataset.state = 'error'; }
   function clearError() { status.textContent = ''; status.dataset.state = ''; }
   async function open() {
     if (!dialog.hidden || busy) return;
     returnFocus = document.activeElement || openButton;
-    dialog.hidden = false; closeButton.focus(); widgetReady = autostartReady = false; busy = true; update(); clearError();
+    dialog.hidden = false; closeButton.focus(); widgetReady = autostartReady = voiceReady = false; busy = true; update(); clearError();
+    if (voiceNotice) errorMessage(voiceNotice);
     autostartError.textContent = ''; personaError.textContent = ''; personaReady = false; update();
-    const revision = personaRevision;
+    const revision = personaRevision, voiceLoadRevision = voiceRevision;
     invoke('persona_get').then(mode => {
       if (revision === personaRevision) personaChanged(mode);
     }).catch(() => {
@@ -34,6 +35,8 @@ function create({invoke}) {
     try {
       const value = await invoke('settings_get');
       widget.checked = widgetValue = value.widget; widgetReady = true;
+      if (voiceLoadRevision === voiceRevision) voice.checked = voiceValue = !!value.voice;
+      voiceReady = true;
       if (value.autostart.error) autostartError.textContent = value.autostart.error;
       else {
         autostart.checked = autostartValue = value.autostart.state === 'enabled';
@@ -49,14 +52,16 @@ function create({invoke}) {
     if (returnFocus && returnFocus.focus) returnFocus.focus();
   }
   async function change(control, name) {
-    if (busy || (name === 'widget' ? !widgetReady : !autostartReady)) return;
-    const enabled = control.checked, focused = document.activeElement === control;
+    if (busy || (name === 'widget' ? !widgetReady : name === 'voice' ? !voiceReady : !autostartReady)) return;
+    const enabled = control.checked, focused = document.activeElement === control, revision = voiceRevision;
     busy = true; update(); clearError();
+    if (name === 'voice') voiceNotice = '';
     try {
       if (name === 'widget') { await invoke('settings_set_widget', {enabled}); widgetValue = enabled; }
+      else if (name === 'voice') { await invoke('settings_set_voice', {enabled}); if (revision === voiceRevision) voiceValue = enabled; }
       else { await invoke('settings_set_autostart', {enabled}); autostartValue = enabled; autostartError.textContent = ''; }
     } catch (error) {
-      control.checked = name === 'widget' ? widgetValue : autostartValue;
+      control.checked = name === 'widget' ? widgetValue : name === 'voice' ? voiceValue : autostartValue;
       errorMessage(error);
     } finally { busy = false; update(); if (focused && !dialog.hidden) control.focus(); }
   }
@@ -77,6 +82,7 @@ function create({invoke}) {
   openButton.addEventListener('click', open);
   closeButton.addEventListener('click', close);
   widget.addEventListener('change', () => change(widget, 'widget'));
+  voice.addEventListener('change', () => change(voice, 'voice'));
   autostart.addEventListener('change', () => change(autostart, 'autostart'));
   gentleman.addEventListener('change', () => changePersona('gentleman', gentleman));
   neutral.addEventListener('change', () => changePersona('neutral', neutral));
@@ -84,12 +90,12 @@ function create({invoke}) {
     if (dialog.hidden) return;
     if (event.key === 'Escape') { event.preventDefault(); close(); return; }
     if (event.key !== 'Tab') return;
-    const focusable = [closeButton, widget, autostart, ...radios].filter(item => !item.disabled && !item.hidden);
+    const focusable = [closeButton, widget, voice, autostart, ...radios].filter(item => !item.disabled && !item.hidden);
     const pos = focusable.indexOf(document.activeElement);
     if (event.shiftKey && pos <= 0) { event.preventDefault(); focusable[focusable.length - 1].focus(); }
     else if (!event.shiftKey && (pos < 0 || pos === focusable.length - 1)) { event.preventDefault(); focusable[0].focus(); }
   });
-  return {open, personaChanged, widgetChanged(enabled) { widget.checked = widgetValue = enabled; }};
+  return {open, personaChanged, widgetChanged(enabled) { widget.checked = widgetValue = enabled; }, voiceRejected(message) { voiceRevision++; voice.checked = voiceValue = false; voiceNotice = message; errorMessage(message); }};
 }
 window.Settings = {create};
 })();

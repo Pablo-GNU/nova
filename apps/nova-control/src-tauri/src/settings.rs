@@ -12,12 +12,12 @@ fn autostart_state(value: Option<&str>, exe: &str) -> &'static str {
         Some(_) => "mismatch",
     }
 }
-fn settings_json(widget: bool, autostart: Result<&str, String>) -> Value {
+fn settings_json(widget: bool, voice: bool, autostart: Result<&str, String>) -> Value {
     let autostart = match autostart {
         Ok(state) => json!({"state": state}),
         Err(error) => json!({"error": error}),
     };
-    json!({"widget": widget, "autostart": autostart})
+    json!({"widget": widget, "voice": voice, "autostart": autostart})
 }
 
 #[cfg(windows)]
@@ -52,8 +52,20 @@ fn autostart_get() -> Result<&'static str, String> { Err("El inicio automático 
 #[cfg(not(windows))]
 fn autostart_set(_: bool) -> Result<(), String> { Err("El inicio automático solo está disponible en Windows.".into()) }
 
+fn load_voice_in(dir: &std::path::Path) -> bool {
+    std::fs::read_to_string(dir.join("voice.json")).ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("speak").and_then(Value::as_bool)).unwrap_or(false)
+}
+fn save_voice_in(dir: &std::path::Path, enabled: bool) -> std::io::Result<()> {
+    super::save_json_in(dir, "voice.json", &json!({"speak": enabled}).to_string())
+}
+pub fn voice() -> Result<bool, String> { Ok(load_voice_in(&super::bridge::state_dir()?)) }
+pub fn set_voice(enabled: bool) -> Result<(), String> {
+    save_voice_in(&super::bridge::state_dir()?, enabled).map_err(|e| e.to_string())
+}
 pub fn get() -> Result<Value, String> {
-    Ok(settings_json(super::WIDGET_ENABLED.load(std::sync::atomic::Ordering::SeqCst), autostart_get()))
+    Ok(settings_json(super::WIDGET_ENABLED.load(std::sync::atomic::Ordering::SeqCst), voice()?, autostart_get()))
 }
 pub fn set_autostart(enabled: bool) -> Result<(), String> { autostart_set(enabled) }
 
@@ -75,12 +87,29 @@ mod tests {
     #[test]
     fn mismatch_and_read_failure_are_distinct() {
         assert_eq!(autostart_state(Some("\"C:\\other.exe\""), "C:\\Nova.exe"), "mismatch");
-        assert_eq!(settings_json(true, Err("error".into())), serde_json::json!({"widget": true, "autostart": {"error": "error"}}));
+        assert_eq!(settings_json(true, false, Err("error".into())), serde_json::json!({"widget": true, "voice": false, "autostart": {"error": "error"}}));
+    }
+
+    #[test]
+    fn voice_persistence_defaults_off_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("nova-voice-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!load_voice_in(&dir));
+        std::fs::write(dir.join("voice.json"), "not json").unwrap();
+        assert!(!load_voice_in(&dir));
+        std::fs::write(dir.join("voice.json"), r#"{"speak":"true"}"#).unwrap();
+        assert!(!load_voice_in(&dir));
+        save_voice_in(&dir, true).unwrap();
+        assert!(load_voice_in(&dir));
+        save_voice_in(&dir, false).unwrap();
+        assert!(!load_voice_in(&dir));
+        std::fs::remove_file(dir.join("voice.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
     fn settings_json_uses_public_boolean_fields() {
-        assert_eq!(settings_json(true, Ok("disabled")), serde_json::json!({"widget": true, "autostart": {"state": "disabled"}}));
-        assert_eq!(settings_json(false, Ok("enabled")), serde_json::json!({"widget": false, "autostart": {"state": "enabled"}}));
+        assert_eq!(settings_json(true, true, Ok("disabled")), serde_json::json!({"widget": true, "voice": true, "autostart": {"state": "disabled"}}));
+        assert_eq!(settings_json(false, false, Ok("enabled")), serde_json::json!({"widget": false, "voice": false, "autostart": {"state": "enabled"}}));
     }
 }

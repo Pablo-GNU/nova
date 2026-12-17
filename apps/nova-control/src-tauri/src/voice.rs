@@ -385,6 +385,14 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
             if let Some(active) = capture { let _ = active.task.await; }
         }
         VoiceEvent::VoiceRejected { command, stream_id, code, message } => {
+            if super::voice_state::settings_rejection(command) {
+                let notice = match super::settings::set_voice(false) {
+                    Ok(()) => "Tu Nova no puede hablar en este equipo.".to_string(),
+                    Err(error) => format!("Tu Nova no puede hablar en este equipo. No se pudo guardar el ajuste: {error}"),
+                };
+                let _ = app.emit("settings-voice-rejected", serde_json::json!({"message": notice}));
+                return;
+            }
             let current = state.phase.lock().unwrap().accepts_rejection(command, stream_id);
             if !current {
                 eprintln!("ignoring stale voice rejection: {command:?} {stream_id:?}: {code}: {message}");
