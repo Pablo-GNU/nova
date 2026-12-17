@@ -1058,7 +1058,8 @@ async fn control_brain_new_uses_supervised_client_and_audits() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     tokio::time::timeout(Duration::from_secs(20), async {
-        let (_tmp, store, server, mut control) = chat_fixture().await;
+        let (tmp, store, server, mut control) = chat_fixture().await;
+        let mut old = second_control_with_minor(&tmp, &store, &server, 7).await;
         let (brain, fake) = tokio::io::duplex(8192);
         let (r, w) = tokio::io::split(brain);
         server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
@@ -1076,10 +1077,18 @@ async fn control_brain_new_uses_supervised_client_and_audits() {
             }
         });
         control.send(&Envelope::new("brain-new", "control", None, Message::ControlBrainNew(nova_proto::ControlBrainNew {}))).await.unwrap();
+        let Event::Message(push) = next_reply(&mut control).await else { panic!("expected change") };
+        let Message::ControlConversationChanged(change) = push.message else { panic!("expected change") };
+        assert_eq!(change.id, "opaque-new-id");
+        assert!(change.messages.is_empty());
+        assert_eq!(change.origin.as_deref(), Some("control"));
         let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected reply") };
         assert_eq!(reply.r#ref.as_deref(), Some("brain-new"));
         let Message::ControlBrainResult(result) = reply.message else { panic!("expected brain result") };
         assert_eq!(result.result, json!({"id":"opaque-new-id"}));
+        assert!(tokio::time::timeout(Duration::from_millis(300), async {
+            loop { if let Event::Message(e) = old.next().await.unwrap() { if matches!(e.message, Message::ControlConversationChanged(_)) { break; } } }
+        }).await.is_err(), "minor 7 peer received conversation change");
         fake_task.await.unwrap();
         let audit = store.list_audit().unwrap();
         let entry = audit.iter().find(|e| e.actor == "control:control" && e.action == "brain.conversation.new").unwrap();
@@ -1094,7 +1103,8 @@ async fn control_brain_list_and_switch_roundtrip() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     tokio::time::timeout(Duration::from_secs(20), async {
-        let (_tmp, store, server, mut control) = chat_fixture().await;
+        let (tmp, store, server, mut control) = chat_fixture().await;
+        let mut peer = second_control(&tmp, &store, &server).await;
         let root = tempfile::tempdir().unwrap();
         let sessions = root.path().join("sessions");
         std::fs::create_dir(&sessions).unwrap();
@@ -1149,6 +1159,13 @@ async fn control_brain_list_and_switch_roundtrip() {
             assert_eq!(request["type"], kind);
             if kind == "switch_session" { assert_eq!(request["sessionPath"], sessions.join("2026-12-16T12-00-00-000Z_session01.jsonl").to_str().unwrap()); }
             w.write_all(format!("{}\n", json!({"type":"response","id":request["id"],"success":true,"data":data})).as_bytes()).await.unwrap();
+        }
+        for client in [&mut control, &mut peer] {
+            let Event::Message(push) = next_reply(client).await else { panic!("expected change") };
+            let Message::ControlConversationChanged(change) = push.message else { panic!("expected change") };
+            assert_eq!(change.id, "session01");
+            assert_eq!(change.messages, messages);
+            assert_eq!(change.origin.as_deref(), Some("control"));
         }
         let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected switch reply") };
         assert_eq!(reply.r#ref.as_deref(), Some("switch"));

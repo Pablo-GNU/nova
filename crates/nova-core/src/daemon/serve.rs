@@ -1650,6 +1650,8 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
     use nova_proto::{ErrorCode, ErrorPayload, SessionCloseResult};
     let request_id = request.id;
     let kind = request.message.type_name();
+    let conversation_change = matches!(kind, "control.brain.new" | "control.brain.switch");
+    let conversation_new = kind == "control.brain.new";
     let result: Result<Message, ServiceError> =
         if !authorize(id, kind) {
             Err(ServiceError {
@@ -1747,6 +1749,22 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                 }
             }
         };
+    if conversation_change {
+        if let Ok(Message::ControlBrainResult(reply)) = &result {
+            let change = nova_proto::ControlConversationChanged {
+                id: reply.result["id"].as_str().expect("validated conversation id").into(),
+                messages: if conversation_new { Vec::new() } else { reply.result["messages"].as_array().cloned().unwrap_or_default() },
+                origin: Some(id.into()),
+            };
+            let event = Envelope::new("conversation-changed", "core", None, Message::ControlConversationChanged(change));
+            let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            for control in guard.7.values().filter(|control| control.minor >= crate::services::turns::TURN_EVENTS_MINOR) {
+                if let Err(mpsc::error::TrySendError::Full(_)) = control.sender.try_send(event.clone()) {
+                    eprintln!("control {}: conversation change dropped: outbound queue full", control.id);
+                }
+            }
+        }
+    }
     let message = result.unwrap_or_else(|error| {
         let code = serde_json::from_value(serde_json::Value::String(error.code))
             .unwrap_or(ErrorCode::Internal);
