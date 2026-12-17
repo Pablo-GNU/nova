@@ -7,10 +7,11 @@ PCM16, 16 kHz mono stream; `send_audio` sends 20 ms frames and returns the next
 sequence number. Each call accepts at most one second (16,000 samples); callers
 should send 20 ms chunks. `listen_cancel`, `speak_cancel`, and `speak_done` control
 streams. These three commands and `set_voice` are fire-and-forget: they succeed once
-written, and a correlated core error arrives as `VoiceEvent::VoiceRejected`. Only the
+written, and a correlated core error arrives as `VoiceEvent::VoiceRejected`, carrying
+`command` (`VoiceCommandKind`) and `stream_id` (`None` for `SetVoice`). Only the
 16 most recent outstanding command references are tracked; errors for older references
 are silently dropped. `subscribe_voice` receives `VoiceEvent::ListenEnded` with the
-stream ID and wire reason (`limit`, `cancelled`, or `error`), final
+stream ID and wire reason (`limit`, `cancelled`, `error`, or `unknown`), final
 transcripts, and speech start, audio, and end events; lagging subscribers can miss events. The ESP client can mirror
 the same protocol without additional codecs.
 

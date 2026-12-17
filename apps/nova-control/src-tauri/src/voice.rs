@@ -301,7 +301,30 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
                 let _ = active.task.await;
             }
         }
-        VoiceEvent::VoiceRejected { .. } => cleanup_error(app, client, "La solicitud de voz fue rechazada.").await,
+        VoiceEvent::VoiceRejected { command, stream_id, code, message } => {
+            let current = state.phase.lock().unwrap().accepts_rejection(command, stream_id);
+            if !current {
+                eprintln!("ignoring stale voice rejection: {command:?} {stream_id:?}: {code}: {message}");
+                return;
+            }
+            // Tear down only the rejected stream, never an unrelated capture.
+            if matches!(command, nova_control_core::VoiceCommandKind::ListenCancel) {
+                let capture = {
+                    let mut slot = state.capture.lock().await;
+                    if slot.active.as_ref().is_some_and(|c| Some(c.id) == stream_id) {
+                        slot.gate.cancel();
+                        slot.active.take()
+                    } else { None }
+                };
+                if let Some(capture) = capture { capture.action.store(2, Ordering::SeqCst); let _ = capture.task.await; }
+            } else {
+                let mut playback = state.playback.lock().await;
+                if playback.as_ref().is_some_and(|p| Some(p.id) == stream_id) {
+                    stop_playback(&playback.take().unwrap());
+                }
+            }
+            transition(app, Event::Error, Some("La solicitud de voz fue rechazada."));
+        }
     }
 }
 

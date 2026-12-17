@@ -24,6 +24,14 @@ impl CaptureGate {
 }
 
 impl Phase {
+    pub fn accepts_rejection(self, command: nova_control_core::VoiceCommandKind, stream_id: Option<u32>) -> bool {
+        use nova_control_core::VoiceCommandKind::*;
+        match (self, command, stream_id) {
+            (Self::Listening(id) | Self::Transcribing(id), ListenCancel, Some(other)) => id == other,
+            (Self::Speaking(id), SpeakCancel | SpeakDone, Some(other)) => id == other,
+            _ => false,
+        }
+    }
     pub fn transition(self, event: Event) -> Self {
         match (self, event) {
             (_, Event::Offline) => Self::Idle,
@@ -46,6 +54,17 @@ impl Phase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejection_only_matches_its_current_interaction() {
+        use nova_control_core::VoiceCommandKind::*;
+        assert!(Phase::Listening(7).accepts_rejection(ListenCancel, Some(7)));
+        assert!(Phase::Transcribing(7).accepts_rejection(ListenCancel, Some(7)));
+        assert!(!Phase::Listening(8).accepts_rejection(ListenCancel, Some(7)));
+        assert!(Phase::Speaking(7).accepts_rejection(SpeakDone, Some(7)));
+        assert!(Phase::Speaking(7).accepts_rejection(SpeakCancel, Some(7)));
+        assert!(!Phase::Listening(7).accepts_rejection(SpeakCancel, Some(7)));
+        assert!(!Phase::Listening(7).accepts_rejection(SetVoice, None));
+    }
     #[test]
     fn normal_end_waits_for_drain_but_reason_ends_immediately() {
         let speaking = Phase::Speaking(8);

@@ -173,6 +173,10 @@ pub enum Answer {
     Value(String),
     Cancel,
 }
+/// Fire-and-forget voice command that can be rejected asynchronously.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceCommandKind { SetVoice, ListenCancel, SpeakCancel, SpeakDone }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceEvent {
     ListenEnded { stream_id: u32, reason: String },
@@ -180,7 +184,7 @@ pub enum VoiceEvent {
     SpeakStart { turn_id: u64, stream_id: u32, sample_rate: u32, text: String },
     SpeakAudio { stream_id: u32, seq: u32, pcm: Vec<i16>, last: bool },
     SpeakEnd { stream_id: u32, reason: Option<String> },
-    VoiceRejected { code: String, message: String },
+    VoiceRejected { command: VoiceCommandKind, stream_id: Option<u32>, code: String, message: String },
 }
 
 struct VoiceCmd {
@@ -208,11 +212,11 @@ fn gate_voice_command(cmd: VoiceCmd, epoch: u64, minor: u64) -> Option<VoiceCmd>
 }
 
 /// Returns true for handled voice messages, including discarded partial transcripts.
-fn route_voice(env: &Envelope, tx: &broadcast::Sender<VoiceEvent>, speak: &mut Option<u32>, refs: &mut VecDeque<String>) -> bool {
+fn route_voice(env: &Envelope, tx: &broadcast::Sender<VoiceEvent>, speak: &mut Option<u32>, refs: &mut VecDeque<(String, VoiceCommandKind, Option<u32>)>) -> bool {
     if let Message::Error(error) = &env.message {
-        if let Some(position) = env.r#ref.as_ref().and_then(|id| refs.iter().position(|tracked| tracked == id)) {
-            refs.remove(position);
-            let _ = tx.send(VoiceEvent::VoiceRejected { code: wire_code(error.code).into(), message: error.message.clone() });
+        if let Some(position) = env.r#ref.as_ref().and_then(|id| refs.iter().position(|(tracked, _, _)| tracked == id)) {
+            let (_, command, stream_id) = refs.remove(position).unwrap();
+            let _ = tx.send(VoiceEvent::VoiceRejected { command, stream_id, code: wire_code(error.code).into(), message: error.message.clone() });
             return true;
         }
     }
@@ -1006,9 +1010,16 @@ async fn run(
                             match kind {
                                 VoiceCmdKind::Msg(message) => {
                                     let id = match next_id() { Ok(id) => id, Err(e) => { let _ = ack.send(Err(e)); continue; } };
+                                    let (command, stream_id) = match &message {
+                                        Message::ControlVoiceSet(_) => (VoiceCommandKind::SetVoice, None),
+                                        Message::ControlListenCancel(m) => (VoiceCommandKind::ListenCancel, Some(m.stream_id)),
+                                        Message::ControlSpeakCancel(m) => (VoiceCommandKind::SpeakCancel, Some(m.stream_id)),
+                                        Message::ControlSpeakDone(m) => (VoiceCommandKind::SpeakDone, Some(m.stream_id)),
+                                        _ => unreachable!("only fire-and-forget voice messages are queued"),
+                                    };
                                     let env = Envelope::new(&id, &hello.node_id, None, message);
                                     if voice_refs.len() == MAX_VOICE_REFS { voice_refs.pop_front(); }
-                                    voice_refs.push_back(id);
+                                    voice_refs.push_back((id, command, stream_id));
                                     let result = session.send(&env).await.map_err(|_| ClientError::Offline);
                                     let failed = result.is_err();
                                     let _ = ack.send(result);

@@ -1,4 +1,4 @@
-use nova_control_core::{pair, ConnState, ControlClient, VoiceEvent};
+use nova_control_core::{pair, ConnState, ControlClient, VoiceCommandKind, VoiceEvent};
 use nova_link::{Acceptor, CertStatus, Config, Event, HelloPolicy};
 use nova_pair::{connect, hex, App, Bundle};
 use nova_pki::{Ca, PkiKey};
@@ -90,7 +90,7 @@ async fn voice_roundtrip() {
             session.send(&Envelope::new("error", "core", Some(request.id.clone()), Message::Error(ErrorPayload { code: ErrorCode::Unsupported, message: "no audio".into(), r#ref: Some(request.id) }))).await.unwrap();
         });
         result.unwrap();
-        assert_eq!(voice.recv().await.unwrap(), VoiceEvent::VoiceRejected { code: "unsupported".into(), message: "no audio".into() });
+        assert_eq!(voice.recv().await.unwrap(), VoiceEvent::VoiceRejected { command: VoiceCommandKind::SetVoice, stream_id: None, code: "unsupported".into(), message: "no audio".into() });
         assert!(matches!(client.send_audio(7, 0, &vec![0; 16001], false).await, Err(nova_control_core::ClientError::Core { code, .. }) if code == "invalid"));
         assert!(client.send_audio(7, u32::MAX, &[0], true).await.is_err());
         for kind in 0..3 {
@@ -107,7 +107,7 @@ async fn voice_roundtrip() {
                 session.send(&Envelope::new("cancel-error", "core", Some(request.id.clone()), Message::Error(ErrorPayload { code: ErrorCode::Denied, message: kind.to_string(), r#ref: Some(request.id) }))).await.unwrap();
             });
             result.unwrap();
-            assert_eq!(tokio::time::timeout(Duration::from_secs(1), voice.recv()).await.unwrap().unwrap(), VoiceEvent::VoiceRejected { code: "denied".into(), message: kind.to_string() });
+            assert_eq!(tokio::time::timeout(Duration::from_secs(1), voice.recv()).await.unwrap().unwrap(), VoiceEvent::VoiceRejected { command: [VoiceCommandKind::ListenCancel, VoiceCommandKind::SpeakCancel, VoiceCommandKind::SpeakDone][kind], stream_id: Some(7), code: "denied".into(), message: kind.to_string() });
         }
         let mut ids = Vec::new();
         for _ in 0..(MAX_VOICE_REFS + 4) {
@@ -123,7 +123,7 @@ async fn voice_roundtrip() {
             session.send(&Envelope::new(format!("err-{i}"), "core", Some(id.clone()), Message::Error(ErrorPayload { code: ErrorCode::Denied, message: i.to_string(), r#ref: Some(id) }))).await.unwrap();
         }
         for i in 4..(MAX_VOICE_REFS + 4) {
-            assert_eq!(voice.recv().await.unwrap(), VoiceEvent::VoiceRejected { code: "denied".into(), message: i.to_string() });
+            assert_eq!(voice.recv().await.unwrap(), VoiceEvent::VoiceRejected { command: VoiceCommandKind::SetVoice, stream_id: None, code: "denied".into(), message: i.to_string() });
         }
         session.send(&Envelope::new("marker", "core", None, Message::ControlTranscript(ControlTranscript { stream_id: 7, text: "marker".into(), final_: true, provider: None }))).await.unwrap();
         assert_eq!(voice.recv().await.unwrap(), VoiceEvent::Transcript { stream_id: 7, text: "marker".into() });
