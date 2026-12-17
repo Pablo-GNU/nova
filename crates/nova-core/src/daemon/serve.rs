@@ -22,6 +22,8 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 #[doc(hidden)]
 pub const TURN_CANCEL_GRACE: Duration = Duration::from_secs(5);
 const BRAIN_SETTLE: Duration = Duration::from_secs(10);
+// Announcer uses brain::ask's default 300-second timeout; allow 30 seconds for cleanup.
+const MAX_FOREIGN_RUN_WAIT: Duration = Duration::from_secs(330);
 const DISPATCH_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const SUBSCRIBER_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -66,6 +68,8 @@ pub struct ServeHandle {
     brain: crate::brain::supervisor::BrainSupervisor,
     brain_override: Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
     brain_settle: Arc<Mutex<Duration>>,
+    foreign_run_wait: Arc<Mutex<Duration>>,
+    cancelled_turn: Arc<std::sync::atomic::AtomicBool>,
     brain_restart_observed: Arc<Notify>,
 }
 
@@ -87,10 +91,21 @@ impl ServeHandle {
         *self.brain_override.lock().unwrap() = Some(client);
     }
 
+    #[doc(hidden)]
+    pub fn clear_brain_for_test(&self) { *self.brain_override.lock().unwrap() = None; }
+
+    #[doc(hidden)]
+    pub fn cancelled_turn_for_test(&self) -> bool { self.cancelled_turn.load(std::sync::atomic::Ordering::SeqCst) }
+
     /// Override the settlement deadline in integration tests.
     #[doc(hidden)]
     pub fn set_brain_settle_timeout_for_test(&self, timeout: Duration) {
         *self.brain_settle.lock().unwrap() = timeout;
+    }
+
+    #[doc(hidden)]
+    pub fn set_foreign_run_wait_for_test(&self, timeout: Duration) {
+        *self.foreign_run_wait.lock().unwrap() = timeout;
     }
 
     /// Observe settlement-triggered supervisor restart requests in integration tests.
@@ -451,11 +466,14 @@ async fn start_with_hello_policy_and_announcements(
     let brain_restart = brain.restarter();
     let brain_restart_observed = Arc::new(Notify::new());
     let handle_brain_restart_observed = brain_restart_observed.clone();
+    let foreign_run_wait = Arc::new(Mutex::new(MAX_FOREIGN_RUN_WAIT));
+    let handle_foreign_run_wait = foreign_run_wait.clone();
     let brain_settle = Arc::new(Mutex::new(BRAIN_SETTLE));
     let handle_brain_settle = brain_settle.clone();
     let brain_override = Arc::new(Mutex::new(None));
     let handle_brain_override = brain_override.clone();
     let turns = crate::services::turns::TurnHub::with_send_timeout(heartbeat_send_timeout);
+    let handle_cancelled_turn = turns.cancelled_turn_flag();
     let next_connection = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let announcement_idle = announcements.idle;
     let task = tokio::spawn(async move {
@@ -476,7 +494,9 @@ async fn start_with_hello_policy_and_announcements(
                 let shared = worker_shared.clone();
                 let brain = worker_brain.clone();
                 let brain_settle = brain_settle.clone();
+                let foreign_run_wait = foreign_run_wait.clone();
                 let shutdown = worker_shutdown.clone();
+                let gate_shutdown = shutdown.clone();
                 let worker = tokio::spawn(async move {
                     hub.worker(shutdown, move |turn, cancel| {
                         let shared = shared.clone();
@@ -484,22 +504,36 @@ async fn start_with_hello_policy_and_announcements(
                         let brain_settle = brain_settle.clone();
                         let cancelled_turn = cancelled_turn.clone();
                         let restart_observed = restart_observed.clone();
+                        let foreign_run_wait = foreign_run_wait.clone();
+                        let mut gate_shutdown = gate_shutdown.clone();
                         async move {
                             if turn.minor >= crate::services::turns::TURN_EVENTS_MINOR {
                                 let event = turn.event(nova_proto::ControlTurnEventKind::Started, None);
                                 let _ = turn.sender.send(event);
                             }
                             let mut client = resolve_brain(&brain);
+                            let cancelled = cancelled_turn.load(std::sync::atomic::Ordering::SeqCst);
                             if let Some(current) = &client {
                                 let timeout = *brain_settle.lock().unwrap_or_else(|e| e.into_inner());
-                                let cancelled = cancelled_turn.load(std::sync::atomic::Ordering::SeqCst);
                                 let settled = if cancelled {
                                     current.settle(timeout, false).await
                                 } else {
-                                    while !current.settle(timeout, false).await {
+                                    let max_wait = *foreign_run_wait.lock().unwrap_or_else(|e| e.into_inner());
+                                    let deadline = tokio::time::Instant::now() + max_wait;
+                                    loop {
+                                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                                        if remaining.is_zero() {
+                                            eprintln!("foreign brain run exceeded {max_wait:?}; aborting and restarting");
+                                            let _ = current.settle(Duration::ZERO, true).await;
+                                            break false;
+                                        }
+                                        let settled = tokio::select! {
+                                            _ = gate_shutdown.changed() => return,
+                                            settled = current.settle(timeout.min(remaining), false) => settled,
+                                        };
+                                        if settled { break true; }
                                         eprintln!("waiting for non-turn brain run to settle");
                                     }
-                                    true
                                 };
                                 if !settled {
                                     let mut watch = brain.0.clone();
@@ -515,8 +549,8 @@ async fn start_with_hello_policy_and_announcements(
                                         resolve_brain(&brain)
                                     } else { None };
                                 }
-                                cancelled_turn.store(false, std::sync::atomic::Ordering::SeqCst);
                             }
+                            cancelled_turn.store(false, std::sync::atomic::Ordering::SeqCst);
                             let conv_tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
                             let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;
                             let mut guard = AskGuard(Some(conv_tx));
@@ -654,6 +688,8 @@ async fn start_with_hello_policy_and_announcements(
         brain,
         brain_override: handle_brain_override,
         brain_settle: handle_brain_settle,
+        foreign_run_wait: handle_foreign_run_wait,
+        cancelled_turn: handle_cancelled_turn,
         brain_restart_observed: handle_brain_restart_observed,
     })
 }
@@ -1343,6 +1379,17 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
     )
 }
 
+struct InFlightGuard {
+    ids: Arc<Mutex<std::collections::HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.ids.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
+
 async fn control_connection(
     mut session: nova_link::Session,
     shared: Shared,
@@ -1452,10 +1499,10 @@ async fn control_connection(
                     let client = resolve_brain(&brain);
                     let request_id = envelope.id.clone();
                     in_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(request_id.clone());
-                    let in_flight = in_flight.clone();
+                    let guard = InFlightGuard { ids: in_flight.clone(), id: request_id };
                     requests.spawn(async move {
                         let reply = control_request(&shared, &id, envelope, client).await;
-                        in_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
+                        drop(guard);
                         let _ = sender.send(reply).await;
                         drop(permit);
                     });
@@ -2172,6 +2219,15 @@ async fn forward_unwritten(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inflight_guard_releases_id_on_panic() {
+        let ids = Arc::new(Mutex::new(std::collections::HashSet::from(["same".to_string()])));
+        let guard = InFlightGuard { ids: ids.clone(), id: "same".into() };
+        let result = tokio::spawn(async move { let _guard = guard; panic!("request panic"); }).await;
+        assert!(result.unwrap_err().is_panic());
+        assert!(ids.lock().unwrap().insert("same".into()));
+    }
 
     struct TestEcho(mpsc::UnboundedSender<String>);
     impl crate::services::announcer::Speaker for TestEcho {
