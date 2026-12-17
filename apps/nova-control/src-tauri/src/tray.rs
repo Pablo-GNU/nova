@@ -27,24 +27,15 @@ pub fn serialize_avatar_visibility(visible: bool) -> String {
     serde_json::json!({"visible": visible}).to_string()
 }
 
-pub fn widget_visible(enabled: bool, main_visible: bool) -> bool {
-    enabled && !main_visible
-}
-
-pub fn proactive_delivery(main_visible: bool, widget_enabled: bool) -> (bool, bool) {
-    (widget_visible(widget_enabled, main_visible), !main_visible && !widget_enabled)
-}
-
-pub fn widget_visible_with_minimized(enabled: bool, visible: bool, minimized: bool) -> bool {
-    widget_visible(enabled, visible && !minimized)
-}
-
-pub fn visibility_or_hidden<E>(visible: Result<bool, E>) -> bool {
-    visible.unwrap_or(false)
-}
-
-pub fn proactive_delivery_with_minimized(visible: bool, minimized: bool, enabled: bool) -> (bool, bool) {
-    proactive_delivery(visible && !minimized, enabled)
+// None means visibility could not be determined; use both channels as a fail-safe.
+pub fn proactive_delivery(visible: Option<bool>, minimized: bool, enabled: bool) -> (bool, bool) {
+    match visible {
+        None => (enabled, true),
+        Some(visible) => {
+            let hidden = !visible || minimized;
+            (enabled && hidden, !enabled && hidden)
+        }
+    }
 }
 
 pub fn avatar_label(enabled: bool) -> &'static str {
@@ -60,40 +51,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn widget_visibility_requires_enabled_and_hidden_main() {
-        assert!(!widget_visible(false, false));
-        assert!(!widget_visible(false, true));
-        assert!(widget_visible(true, false));
-        assert!(!widget_visible(true, true));
-    }
-
-    #[test]
-    fn proactive_delivery_respects_visibility_and_preference() {
-        assert_eq!(proactive_delivery(false, true), (true, false));
-        assert_eq!(proactive_delivery(false, false), (false, true));
-        assert_eq!(proactive_delivery(true, true), (false, false));
-        assert_eq!(proactive_delivery(true, false), (false, false));
-    }
-
-    #[test]
-    fn minimized_main_is_hidden_for_widget_and_push() {
-        for visible in [false, true] {
+    fn delivery_matrix_including_visibility_error() {
+        for visible in [Some(false), Some(true), None] {
             for minimized in [false, true] {
                 for enabled in [false, true] {
-                    let hidden = !visible || minimized;
-                    assert_eq!(widget_visible_with_minimized(enabled, visible, minimized), enabled && hidden);
-                    assert_eq!(proactive_delivery_with_minimized(visible, minimized, enabled), (enabled && hidden, !enabled && hidden));
+                    let expected = match visible {
+                        None => (enabled, true),
+                        Some(value) => {
+                            let hidden = !value || minimized;
+                            (enabled && hidden, !enabled && hidden)
+                        }
+                    };
+                    assert_eq!(proactive_delivery(visible, minimized, enabled), expected,
+                        "visible={visible:?}, minimized={minimized}, enabled={enabled}");
                 }
             }
         }
-    }
-
-    #[test]
-    fn visibility_query_error_uses_hidden_delivery_rule() {
-        let visible = visibility_or_hidden(Err::<bool, _>("query failed"));
-        assert_eq!(proactive_delivery_with_minimized(visible, false, true), (true, false));
-        assert_eq!(proactive_delivery_with_minimized(visible, false, false), (false, true));
-        assert!(visibility_or_hidden(Ok::<_, &str>(true)));
     }
 
     #[test]

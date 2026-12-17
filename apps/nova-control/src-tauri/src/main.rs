@@ -16,7 +16,7 @@ use tauri::{
 };
 #[cfg(test)]
 mod avatar_position_tests {
-    use super::{avatar_position, clamp_avatar_size, ignore_placement_error, load_avatar_visibility, save_avatar_visibility_in};
+    use super::{avatar_position, clamp_avatar_size, ignore_setup_error, load_avatar_visibility, save_avatar_visibility_in};
 
     struct Scratch(std::path::PathBuf);
     impl Scratch {
@@ -49,10 +49,19 @@ mod avatar_position_tests {
     #[test]
     fn placement_failure_is_reported_without_aborting_setup() {
         let mut errors = Vec::new();
-        ignore_placement_error(Err::<(), _>("monitor failed"), |error| errors.push(error));
+        ignore_setup_error(Err::<(), _>("monitor failed"), |error| errors.push(error));
         assert_eq!(errors, ["monitor failed"]);
-        ignore_placement_error(Ok::<_, &str>(()), |error| errors.push(error));
+        ignore_setup_error(Ok::<_, &str>(()), |error| errors.push(error));
         assert_eq!(errors, ["monitor failed"]);
+    }
+
+    #[test]
+    fn notification_registration_failure_is_reported_without_aborting_setup() {
+        let mut errors = Vec::new();
+        ignore_setup_error(Err::<(), _>("registration failed"), |error| errors.push(error));
+        assert_eq!(errors, ["registration failed"]);
+        ignore_setup_error(Ok::<_, &str>(()), |error| errors.push(error));
+        assert_eq!(errors, ["registration failed"]);
     }
 
     #[test]
@@ -100,7 +109,7 @@ fn avatar_resize(window: tauri::WebviewWindow, width: u32, height: u32) -> Resul
     result
 }
 
-fn ignore_placement_error<E>(result: Result<(), E>, report: impl FnOnce(E)) {
+fn ignore_setup_error<E>(result: Result<(), E>, report: impl FnOnce(E)) {
     if let Err(error) = result { report(error); }
 }
 
@@ -167,16 +176,15 @@ fn sync_widget(app: &tauri::AppHandle) {
         eprintln!("No se encontró la ventana del avatar");
         return;
     };
-    // On a query error, hide the widget rather than overlap a potentially visible main window.
-    let main_visible = main.is_visible().unwrap_or_else(|error| {
+    let main_visible = main.is_visible().map_err(|error| {
         eprintln!("No se pudo consultar la visibilidad de la ventana principal: {error}");
-        true
-    });
+    }).ok();
     let minimized = main.is_minimized().unwrap_or_else(|error| {
         eprintln!("No se pudo consultar si la ventana principal está minimizada: {error}");
         false
     });
-    let result = if tray::widget_visible_with_minimized(WIDGET_ENABLED.load(Ordering::SeqCst), main_visible, minimized) {
+    let (show_widget, _) = tray::proactive_delivery(main_visible, minimized, WIDGET_ENABLED.load(Ordering::SeqCst));
+    let result = if show_widget {
         let was_visible = avatar.is_visible().unwrap_or(false);
         let result = avatar.show();
         if result.is_ok() && !was_visible {
@@ -184,7 +192,7 @@ fn sync_widget(app: &tauri::AppHandle) {
         }
         result
     } else {
-        if main_visible && !minimized { let _ = app.emit_to("avatar", "main-visible", ()); }
+        if main_visible == Some(true) && !minimized { let _ = app.emit_to("avatar", "main-visible", ()); }
         avatar.hide()
     }; 
     if let Err(error) = result { eprintln!("No se pudo cambiar la visibilidad del widget: {error}"); }
@@ -321,13 +329,12 @@ fn main() {
                     }
                     Ok(())
                 })();
-                ignore_placement_error(placement, |error| eprintln!("No se pudo posicionar el avatar: {error}"));
+                ignore_setup_error(placement, |error| eprintln!("No se pudo posicionar el avatar: {error}"));
             }
             sync_widget(app.handle());
             let handle = app.handle().clone();
-            if let Err(error) = app.notification().on_action(move |action| notification_activation(action.action_id(), || show_main(&handle))) {
-                eprintln!("No se pudo registrar la acción de notificación: {error}");
-            }
+            ignore_setup_error(app.notification().on_action(move |action| notification_activation(action.action_id(), || show_main(&handle))),
+                |error| eprintln!("No se pudo registrar la acción de notificación: {error}"));
             let open = MenuItem::with_id(app, "open", "Abrir", true, None::<&str>)?;
             let avatar = MenuItem::with_id(app, "avatar", tray::avatar_label(saved_visible), true, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "Ajustes…", true, None::<&str>)?;

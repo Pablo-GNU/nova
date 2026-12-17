@@ -8,7 +8,7 @@ El estado se guarda en `%LOCALAPPDATA%\\nova-control`. Para cambiar la direcció
 
 Por defecto escucha en todas las interfaces. Usá la IP de la máquina Windows desde core y permití el puerto configurado en redes privadas mientras emparejás; Nova no modifica el firewall. Un archivo JSON o una dirección inválida se informa como error; corregilo y reiniciá la aplicación.
 
-Conversá con Nova en el chat. Si llega un mensaje proactivo mientras la ventana está visible, aparece en el chat. Si está oculta o minimizada, aparece en el widget cuando está activado, sin notificación de Windows; si el widget está desactivado, Nova muestra una notificación de Windows. Usá «Abrir» en la bandeja para volver al chat. Cerrar la ventana la oculta; «Cerrar app» termina la aplicación.
+Conversá con Nova en el chat. Si llega un mensaje proactivo mientras la ventana está visible, aparece en el chat. Si está oculta o minimizada, aparece en el widget cuando está activado, sin notificación de Windows; si el widget está desactivado, Nova muestra una notificación de Windows. Si no se puede consultar la visibilidad de la ventana, Nova muestra una notificación de Windows y también el widget si está activado. Usá «Abrir» en la bandeja para volver al chat. Cerrar la ventana la oculta; «Cerrar app» termina la aplicación.
 
 ## Ajustes
 
