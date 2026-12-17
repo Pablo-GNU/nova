@@ -10,6 +10,10 @@ Por defecto escucha en todas las interfaces. Usá la IP de la máquina Windows d
 
 Conversá con Nova en el chat. Si llega un mensaje proactivo mientras la ventana está oculta o minimizada, Nova muestra una notificación; usá «Abrir» en la bandeja para volver al chat. Cerrar la ventana la oculta; «Cerrar app» termina la aplicación.
 
+## Ajustes
+
+Abrí «Ajustes» en la ventana principal o en la bandeja para activar o desactivar el widget de escritorio y el inicio automático con Windows. Esta última opción guarda la ruta de Nova en el inicio del usuario actual; para desactivarla elimina esa entrada. Si Windows no permite leer o guardar la configuración, el modal muestra un error.
+
 ## Avatar flotante
 
 El widget es el modo reducido de la aplicación: cuando está activado y la ventana principal está oculta, el avatar aparece sobre las demás ventanas, muestra una insignia de atención y, al hacer clic, abre el globo de conversación. Mientras la ventana principal está visible, el widget permanece oculto. Desde la bandeja podés «Activar widget» o «Desactivar widget»; la preferencia se recuerda al reiniciar y está activada por defecto. Al iniciar se muestra la ventana principal, no el widget. Minimizar la ventana no la oculta ni activa el widget; cerrala o usá el clic izquierdo en la bandeja para ocultarla.

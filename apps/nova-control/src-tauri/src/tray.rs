@@ -1,6 +1,7 @@
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Open,
+    Settings,
     ToggleAvatar,
     Quit,
 }
@@ -8,6 +9,7 @@ pub enum Action {
 pub fn menu_action(id: &str) -> Option<Action> {
     match id {
         "open" => Some(Action::Open),
+        "settings" => Some(Action::Settings),
         "avatar" => Some(Action::ToggleAvatar),
         "quit" => Some(Action::Quit),
         _ => None,
@@ -52,6 +54,7 @@ mod tests {
     #[test]
     fn menu_ids_map_to_actions() {
         assert_eq!(menu_action("open"), Some(Action::Open));
+        assert_eq!(menu_action("settings"), Some(Action::Settings));
         assert_eq!(menu_action("avatar"), Some(Action::ToggleAvatar));
         assert_eq!(menu_action("pending"), None);
         assert_eq!(menu_action("quit"), Some(Action::Quit));

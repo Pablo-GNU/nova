@@ -135,6 +135,11 @@ async function mutateConversation(name, args) {
   }
 }
 if (window.Conversations) conversations = window.Conversations.create({invoke, canChange: canChangeConversation, mutate: mutateConversation});
+const settings = window.Settings ? window.Settings.create({invoke}) : null;
+if (settings) {
+  listen('open-settings', () => settings.open());
+  listen('widget-changed', event => settings.widgetChanged(event.payload));
+}
 function archiveCurrent() {
   if (currentText || currentAsks.length) Comic.addHistory(currentAsks.length ? {who: 'nova', text: currentText, asks: currentAsks, onAnswer: answerAsk} : {who: 'nova', text: currentText});
   currentText = '';

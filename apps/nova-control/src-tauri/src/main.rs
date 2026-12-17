@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
+mod settings;
 mod transcript;
 mod tray;
 
@@ -11,7 +12,7 @@ use tauri_plugin_notification::NotificationExt;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, WindowEvent,
+    Emitter, Manager, WindowEvent,
 };
 #[cfg(test)]
 mod avatar_position_tests {
@@ -104,6 +105,20 @@ fn ignore_placement_error<E>(result: Result<(), E>, report: impl FnOnce(E)) {
 }
 
 static WIDGET_ENABLED: AtomicBool = AtomicBool::new(true);
+static WIDGET_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+struct WidgetMenu(MenuItem<tauri::Wry>);
+
+fn set_widget(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    let _guard = WIDGET_LOCK.lock().map_err(|_| "No se pudo guardar la preferencia del widget.".to_string())?;
+    save_avatar_visibility(enabled).map_err(|_| "No se pudo guardar la preferencia del widget.".to_string())?;
+    WIDGET_ENABLED.store(enabled, Ordering::SeqCst);
+    if let Some(menu) = app.try_state::<WidgetMenu>() {
+        if let Err(error) = menu.0.set_text(tray::avatar_label(enabled)) { eprintln!("No se pudo actualizar el menú del widget: {error}"); }
+    }
+    sync_widget(app);
+    if let Err(error) = app.emit_to("main", "widget-changed", enabled) { eprintln!("No se pudo comunicar el cambio del widget: {error}"); }
+    Ok(())
+}
 static PENDING: AtomicBool = AtomicBool::new(false);
 static UNSEEN: AtomicBool = AtomicBool::new(false);
 
@@ -223,6 +238,9 @@ fn main() {
             bridge::answer_ask,
             bridge::resolve_ask,
             bridge::presence,
+            bridge::settings_get,
+            bridge::settings_set_widget,
+            bridge::settings_set_autostart,
             avatar_resize
         ])
         .plugin(tauri_plugin_notification::init())
@@ -247,8 +265,10 @@ fn main() {
             sync_widget(app.handle());
             let open = MenuItem::with_id(app, "open", "Abrir", true, None::<&str>)?;
             let avatar = MenuItem::with_id(app, "avatar", tray::avatar_label(saved_visible), true, None::<&str>)?;
+            let settings = MenuItem::with_id(app, "settings", "Ajustes…", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Cerrar app", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &avatar, &quit])?;
+            let menu = Menu::with_items(app, &[&open, &settings, &avatar, &quit])?;
+            app.manage(WidgetMenu(avatar));
             TrayIconBuilder::with_id("main-tray")
                 .icon(tauri::image::Image::from_bytes(include_bytes!(
                     "../icons/tray.png"
@@ -258,18 +278,18 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match tray::menu_action(event.id().as_ref()) {
                     Some(tray::Action::Open) => show_main(app),
+                    Some(tray::Action::Settings) => {
+                        show_main(app);
+                        if let Err(error) = app.emit_to("main", "open-settings", ()) { eprintln!("No se pudieron abrir los ajustes: {error}"); }
+                    }
                     Some(tray::Action::ToggleAvatar) => {
-                        let enabled = !WIDGET_ENABLED.fetch_xor(true, Ordering::SeqCst);
-                        if let Err(error) = avatar.set_text(tray::avatar_label(enabled)) {
-                            eprintln!("No se pudo actualizar el menú del widget: {error}");
-                        }
-                        if let Err(error) = save_avatar_visibility(enabled) {
-                            eprintln!("No se pudo guardar la preferencia del widget: {error}");
-                            if let Err(notification_error) = app.notification().builder().title("Nova").body("No se pudo guardar la preferencia de visibilidad del avatar.").show() {
+                        let enabled = !WIDGET_ENABLED.load(Ordering::SeqCst);
+                        if let Err(error) = set_widget(app, enabled) {
+                            eprintln!("{error}");
+                            if let Err(notification_error) = app.notification().builder().title("Nova").body(&error).show() {
                                 eprintln!("No se pudo mostrar la notificación: {notification_error}");
                             }
                         }
-                        sync_widget(app);
                     }
                     Some(tray::Action::Quit) => app.exit(0),
                     None => {}

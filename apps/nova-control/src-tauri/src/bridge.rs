@@ -13,6 +13,17 @@ use std::{
 use tauri::{Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
+#[tauri::command]
+pub fn settings_get() -> Result<Value, String> { super::settings::get() }
+
+#[tauri::command]
+pub fn settings_set_widget(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    super::set_widget(&app, enabled)
+}
+
+#[tauri::command]
+pub fn settings_set_autostart(enabled: bool) -> Result<(), String> { super::settings::set_autostart(enabled) }
+
 const UNCERTAIN_REASON: &str = "No se pudo confirmar la conversación activa. Elegí una conversación o iniciá una nueva antes de enviar mensajes.";
 
 pub struct Bridge {
