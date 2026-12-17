@@ -171,7 +171,11 @@
       const scrollToBottom=following && (delta || (streaming && chat && payload.kind === 'final'));
       if (chat && (delta || payload.kind === 'final' || payload.kind === 'error' || payload.kind === 'cancelled')) streaming=delta;
       const top=message.scrollTop;
-      state=reduceAvatar(state,event);render();
+      state=reduceAvatar(state,event);
+      if (event.type === 'nova-push' && !event.snapshot && payload.kind === 'final' && bubble.hidden) {
+        bubble.hidden=false; showTail(true); avatar.setAttribute('aria-expanded','true');
+      }
+      render();
       if (scrollToBottom) message.scrollTop=message.scrollHeight;
       else if (chat && (delta || payload.kind === 'final')) message.scrollTop=top;
     },getState(){return state;}};

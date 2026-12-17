@@ -31,6 +31,10 @@ pub fn widget_visible(enabled: bool, main_visible: bool) -> bool {
     enabled && !main_visible
 }
 
+pub fn proactive_delivery(main_visible: bool, widget_enabled: bool) -> (bool, bool) {
+    (widget_visible(widget_enabled, main_visible), !main_visible)
+}
+
 pub fn avatar_label(enabled: bool) -> &'static str {
     if enabled { "Desactivar widget" } else { "Activar widget" }
 }
@@ -49,6 +53,14 @@ mod tests {
         assert!(!widget_visible(false, true));
         assert!(widget_visible(true, false));
         assert!(!widget_visible(true, true));
+    }
+
+    #[test]
+    fn proactive_delivery_respects_visibility_and_preference() {
+        assert_eq!(proactive_delivery(false, true), (true, true));
+        assert_eq!(proactive_delivery(false, false), (false, true));
+        assert_eq!(proactive_delivery(true, true), (false, false));
+        assert_eq!(proactive_delivery(true, false), (false, false));
     }
 
     #[test]

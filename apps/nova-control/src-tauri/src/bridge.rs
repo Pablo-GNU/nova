@@ -462,14 +462,20 @@ fn push_event(app: &tauri::AppHandle, id: &str, event: ChatEvent, asks: Value) {
     value["chat_id"] = json!(id);
     value["asks"] = json!(chats.asks.get(id));
     value["messages"] = chats.messages();
-    let _ = app.emit("nova-push", value);
+    let main_visible = app.get_webview_window("main")
+        .map(|window| window.is_visible().unwrap_or(true))
+        .unwrap_or(true);
+    let (emit_avatar, notify) = super::tray::proactive_delivery(
+        main_visible, super::WIDGET_ENABLED.load(Ordering::SeqCst));
+    let _ = app.emit_to("main", "nova-push", value.clone());
+    if emit_avatar { let _ = app.emit_to("avatar", "nova-push", value); }
     drop(chats);
-    if let Some(text) = final_text {
-        if let Some(window) = app.get_webview_window("main") {
-            if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
-                super::set_unseen(app);
-                let body = nova_control_app::notification_body(&text);
-                let _ = app.notification().builder().title("Nova").body(body).show();
+    if notify {
+        if let Some(text) = final_text {
+            super::set_unseen(app);
+            let body = nova_control_app::notification_body(&text);
+            if let Err(error) = app.notification().builder().title("Nova").body(body).show() {
+                eprintln!("No se pudo mostrar la notificación: {error}");
             }
         }
     }

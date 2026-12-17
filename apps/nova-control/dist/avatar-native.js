@@ -45,7 +45,7 @@
         const snapshot = await invoke('bridge_snapshot');
         for (const message of snapshot.messages || []) {
           if (message.role !== 'assistant') continue;
-          view.dispatch({type:message.origin === 'push' ? 'nova-push' : 'chat-event', payload:{kind:'final', chat_id:message.chat_id, text:message.text, asks:message.asks}});
+          view.dispatch({type:message.origin === 'push' ? 'nova-push' : 'chat-event', snapshot:true, payload:{kind:'final', chat_id:message.chat_id, text:message.text, asks:message.asks}});
         }
         for (const type of ['pairing', 'conn-state']) {
           if (snapshot[type] && !pending.some(event => event.type === type)) {

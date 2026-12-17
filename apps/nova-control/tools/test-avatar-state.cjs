@@ -32,8 +32,9 @@ const answered={node:'n',session:'s',question_id:'answered',attention_id:2,optio
 view.dispatch({type:'nova-push',payload:{kind:'final',text:'Question',asks:[answered]}});
 assert.deepEqual(elements.choices.children.slice(-2).map(e=>e.textContent),['Respuesta: yes','Reintentar resolución']);
 assert.equal(elements.choices.children.slice(-2)[0].type, undefined);
-elements.avatar.handlers.click();assert.equal(elements.bubble.hidden,false);assert.equal('hidden' in elements.tails.attributes,false);assert.match(elements.tail.attributes.d,/^M /);assert.equal(elements.bubble.style.width,'320px');
-elements.avatar.handlers.click();assert('hidden' in elements.tails.attributes);
+assert.equal(elements.bubble.hidden,false);assert.equal('hidden' in elements.tails.attributes,false);assert.match(elements.tail.attributes.d,/^M /);assert.equal(elements.bubble.style.width,'320px');
+elements.avatar.handlers.click();assert.equal(elements.bubble.hidden,true);assert('hidden' in elements.tails.attributes);
+elements.avatar.handlers.click();assert.equal(elements.bubble.hidden,false);assert.equal('hidden' in elements.tails.attributes,false);
 (async()=>{let calls=[];let fail=true;const c=createController({send:async x=>calls.push(['send',x]),answer:async(a,x)=>calls.push(['answer',x]),resolve:async()=>{calls.push(['resolve']);if(fail)throw Error('offline')}});
 await c.send('hola'); try{await c.answer(ask,'azul')}catch{} fail=false;await c.answer(ask,'azul');await c.answer(ask,'azul');
 assert.deepEqual(calls.map(x=>x[0]),['send','answer','resolve','resolve']);
