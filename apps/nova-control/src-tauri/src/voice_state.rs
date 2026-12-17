@@ -2,7 +2,16 @@
 pub enum Phase { #[default] Idle, Listening(u32), Transcribing(u32), Speaking(u32), Error }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Event { Listening(u32), Transcribing(u32), Transcript(u32), ListenEnded(u32, bool), Speaking(u32), SpeakEndReceived(u32, bool), SpeakEnded(u32), Error, Offline }
+pub enum Event { Listening(u32), Transcribing(u32), Transcript(u32), ListenEnded(u32, bool), ListenLimit(u32), Speaking(u32), SpeakEndReceived(u32, bool), SpeakEnded(u32), Error, Offline }
+
+pub fn capture_stop(action: &std::sync::atomic::AtomicU8, target: u8) {
+    use std::sync::atomic::Ordering;
+    let _ = action.compare_exchange(0, target, Ordering::SeqCst, Ordering::SeqCst);
+}
+pub fn capture_core_ended(action: &std::sync::atomic::AtomicU8) {
+    use std::sync::atomic::Ordering;
+    let _ = action.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| (current != 3).then_some(4));
+}
 
 #[derive(Default)]
 pub struct CaptureGate { next: u64, starting: Option<u64>, active: bool }
@@ -37,7 +46,7 @@ impl Phase {
             (_, Event::Offline) => Self::Idle,
             (_, Event::Error) => Self::Error,
             (_, Event::Listening(id)) => Self::Listening(id),
-            (Self::Listening(id), Event::Transcribing(other)) if id == other => Self::Transcribing(id),
+            (Self::Listening(id), Event::Transcribing(other) | Event::ListenLimit(other)) if id == other => Self::Transcribing(id),
             (Self::Listening(id) | Self::Transcribing(id), Event::Transcript(other)) if id == other => Self::Idle,
             (Self::Listening(id) | Self::Transcribing(id), Event::ListenEnded(other, error)) if id == other => if error { Self::Error } else { Self::Idle },
             (_, Event::Speaking(id)) => Self::Speaking(id),
@@ -54,6 +63,27 @@ impl Phase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_stop_and_core_end_do_not_hide_microphone_failure() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let action = AtomicU8::new(0);
+        capture_stop(&action, 1);
+        assert_eq!(action.load(Ordering::SeqCst), 1);
+        action.store(3, Ordering::SeqCst);
+        capture_stop(&action, 2);
+        capture_core_ended(&action);
+        assert_eq!(action.load(Ordering::SeqCst), 3);
+        action.store(1, Ordering::SeqCst);
+        capture_core_ended(&action);
+        assert_eq!(action.load(Ordering::SeqCst), 4);
+    }
+    #[test]
+    fn limit_ends_listening_in_transcribing_without_cancelling() {
+        let listening = Phase::Listening(7);
+        assert_eq!(listening.transition(Event::ListenLimit(7)), Phase::Transcribing(7));
+        assert_eq!(listening.transition(Event::ListenLimit(8)), listening);
+        assert_eq!(Phase::Transcribing(7).transition(Event::ListenLimit(7)), Phase::Transcribing(7));
+    }
     #[test]
     fn rejection_only_matches_its_current_interaction() {
         use nova_control_core::VoiceCommandKind::*;
