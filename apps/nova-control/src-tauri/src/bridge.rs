@@ -161,7 +161,7 @@ impl Chats {
         turns.turns.retain(|id, turn| same && (*id > watermark || (!turn.finished && matches!(turn.state, nova_control_app::TurnState::Queued | nova_control_app::TurnState::Running))));
         if let Some(running) = value.get("running_turn_id").and_then(Value::as_u64) {
             for (id, turn) in &mut turns.turns {
-                if *id <= watermark && *id != running {
+                if *id <= watermark && *id != running && matches!(turn.state, nova_control_app::TurnState::Running) {
                     turn.state = nova_control_app::TurnState::Done;
                     turn.position = None;
                     if turn.local && !turn.finished {
@@ -845,6 +845,26 @@ mod tests {
             assert_eq!(chats.turns.turns[&5].state, expected);
             assert_eq!(chats.turns.turns[&7].state, nova_control_app::TurnState::Running);
         }
+    }
+
+    #[test]
+    fn history_keeps_local_queued_turn_and_stream() {
+        let mut chats = Chats::default();
+        let started = serde_json::from_value(json!({"turn_id":5,"origin":"other","kind":"started"})).unwrap();
+        chats.turns.apply_event(&started);
+        chats.start_chat().unwrap();
+        chats.turns.register_local(6, "queued");
+        let queued = serde_json::from_value(json!({"turn_id":6,"origin":"local","kind":"queued","position":1})).unwrap();
+        chats.turns.apply_event(&queued);
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        chats.streams.insert("6".into(), sender);
+        chats.apply_history(&json!({"id":"a","messages":[],"last_turn_id":6,"running_turn_id":5})).unwrap();
+        assert_eq!(chats.turns.turns[&5].state, nova_control_app::TurnState::Running);
+        assert_eq!(chats.turns.turns[&6].state, nova_control_app::TurnState::Queued);
+        assert!(!chats.turns.turns[&6].finished);
+        assert!(chats.streams.contains_key("6"));
+        assert!(matches!(receiver.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        assert!(!chats.begin_conversation());
     }
 
     #[test]
