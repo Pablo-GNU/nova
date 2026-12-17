@@ -4,7 +4,10 @@ mod bridge;
 mod transcript;
 mod tray;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tauri_plugin_notification::NotificationExt;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -12,7 +15,44 @@ use tauri::{
 };
 #[cfg(test)]
 mod avatar_position_tests {
-    use super::{avatar_position, ignore_placement_error};
+    use super::{avatar_position, ignore_placement_error, load_avatar_visibility, save_avatar_visibility_in, startup_avatar_visibility};
+
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("nova-avatar-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) { std::fs::remove_dir_all(&self.0).unwrap(); }
+    }
+
+    #[test]
+    fn avatar_visibility_file_defaults_and_round_trips() {
+        let dir = Scratch::new();
+        let path = dir.0.join("avatar-visibility.json");
+        assert!(load_avatar_visibility(&dir.0));
+        std::fs::create_dir(&path).unwrap(); // reading a directory is an error
+        assert!(load_avatar_visibility(&dir.0));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "invalid json").unwrap();
+        assert!(load_avatar_visibility(&dir.0));
+        save_avatar_visibility_in(&dir.0, false).unwrap();
+        assert!(!load_avatar_visibility(&dir.0));
+        save_avatar_visibility_in(&dir.0, true).unwrap();
+        assert!(load_avatar_visibility(&dir.0));
+    }
+
+    #[test]
+    fn startup_show_failure_is_nonfatal_and_label_uses_outcome() {
+        let mut errors = Vec::new();
+        assert!(!startup_avatar_visibility(true, || Err("show failed"), |e| errors.push(e)));
+        assert_eq!(errors, ["show failed"]);
+        assert!(startup_avatar_visibility(true, || Ok::<_, &str>(()), |_| panic!()));
+        assert!(!startup_avatar_visibility(false, || -> Result<(), &str> { panic!() }, |_| panic!()));
+    }
 
     #[test]
     fn placement_failure_is_reported_without_aborting_setup() {
@@ -71,18 +111,44 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
-fn avatar_visibility() -> bool {
-    bridge::state_dir().ok()
-        .and_then(|dir| std::fs::read_to_string(dir.join("avatar-visibility.json")).ok())
+fn load_avatar_visibility(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("avatar-visibility.json"))
         .map(|json| tray::parse_avatar_visibility(&json))
         .unwrap_or(true)
 }
 
+fn startup_avatar_visibility<E>(visible: bool, show: impl FnOnce() -> Result<(), E>, report: impl FnOnce(E)) -> bool {
+    if !visible { return false; }
+    match show() {
+        Ok(()) => true,
+        Err(error) => { report(error); false }
+    }
+}
+
+fn save_avatar_visibility_in(dir: &Path, visible: bool) -> std::io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(dir)?;
+    let (path, mut file) = loop {
+        let path = dir.join(format!(".avatar-visibility-{}-{}.tmp", std::process::id(), NEXT_TEMP.fetch_add(1, Ordering::Relaxed)));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => break (path, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let result = (|| {
+        file.write_all(tray::serialize_avatar_visibility(visible).as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&path, dir.join("avatar-visibility.json"))
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&path); }
+    result
+}
+
 fn save_avatar_visibility(visible: bool) -> Result<(), String> {
     let dir = bridge::state_dir()?;
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    std::fs::write(dir.join("avatar-visibility.json"), tray::serialize_avatar_visibility(visible))
-        .map_err(|error| error.to_string())
+    save_avatar_visibility_in(&dir, visible).map_err(|error| error.to_string())
 }
 
 // T6b can update the tray as attention state changes.
@@ -117,7 +183,8 @@ fn main() {
             show_main(app)
         }))
         .setup(|app| {
-            let visible = avatar_visibility();
+            let saved_visible = bridge::state_dir().map(|dir| load_avatar_visibility(&dir)).unwrap_or(true);
+            let mut visible = false;
             if let Some(window) = app.get_webview_window("avatar") {
                 let placement = (|| -> tauri::Result<()> {
                     if let Some(monitor) = window.primary_monitor()? {
@@ -129,8 +196,10 @@ fn main() {
                     Ok(())
                 })();
                 ignore_placement_error(placement, |error| eprintln!("No se pudo posicionar el avatar: {error}"));
-                if visible {
-                    window.show()?;
+                visible = startup_avatar_visibility(saved_visible, || window.show(), |error| eprintln!("No se pudo mostrar el avatar: {error}"));
+                match window.is_visible() {
+                    Ok(actual) => visible = actual,
+                    Err(error) => eprintln!("No se pudo consultar la visibilidad del avatar: {error}"),
                 }
             }
             let open = MenuItem::with_id(app, "open", "Abrir", true, None::<&str>)?;
@@ -159,10 +228,15 @@ fn main() {
                                     }
                                     if let Err(error) = save_avatar_visibility(visible) {
                                         eprintln!("No se pudo guardar la visibilidad del avatar: {error}");
+                                        if let Err(notification_error) = app.notification().builder().title("Nova").body("No se pudo guardar la preferencia de visibilidad del avatar.").show() {
+                                            eprintln!("No se pudo mostrar la notificación: {notification_error}");
+                                        }
                                     }
                                 }
                                 Err(error) => eprintln!("No se pudo cambiar la visibilidad del avatar: {error}"),
                             }
+                        } else {
+                            eprintln!("No se encontró la ventana del avatar");
                         }
                     }
                     Some(tray::Action::Quit) => app.exit(0),
