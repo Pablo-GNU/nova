@@ -435,7 +435,7 @@ async fn start_with_hello_policy_and_announcements(
     let brain_watch = brain.watch();
     let brain_override = Arc::new(Mutex::new(None));
     let handle_brain_override = brain_override.clone();
-    let turns = crate::services::turns::TurnHub::new();
+    let turns = crate::services::turns::TurnHub::with_send_timeout(heartbeat_send_timeout);
     let next_connection = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let announcement_idle = announcements.idle;
     let task = tokio::spawn(async move {
@@ -445,22 +445,35 @@ async fn start_with_hello_policy_and_announcements(
         let worker_brain = (brain_watch.clone(), brain_override.clone());
         let worker_shutdown = shutdown.clone();
         tasks.spawn(async move {
-            worker_hub.worker(worker_shutdown, move |turn, cancel| {
+            loop {
+                if *worker_shutdown.borrow() { break; }
+                let hub = worker_hub.clone();
                 let shared = worker_shared.clone();
                 let brain = worker_brain.clone();
-                async move {
-                    if turn.minor >= 8 {
-                        let event = turn.event(nova_proto::ControlTurnEventKind::Started, None);
-                        if turn.sender.send(event).await.is_err() { return; }
-                    }
-                    let client = brain.1.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| brain.0.borrow().clone());
-                    let conv_tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
-                    let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;
-                    let mut guard = AskGuard(Some(conv_tx));
-                    control_chat(&shared, &turn.actor_id, &turn.request_id, &turn.input, client, &turn.sender, turn.turn_id, cancel).await;
-                    guard.finish().await;
-                }
-            }).await;
+                let shutdown = worker_shutdown.clone();
+                let worker = tokio::spawn(async move {
+                    hub.worker(shutdown, move |turn, cancel| {
+                        let shared = shared.clone();
+                        let brain = brain.clone();
+                        async move {
+                            if turn.minor >= crate::services::turns::TURN_EVENTS_MINOR {
+                                let event = turn.event(nova_proto::ControlTurnEventKind::Started, None);
+                                if !matches!(tokio::time::timeout(heartbeat_send_timeout, turn.sender.send(event)).await, Ok(Ok(()))) { return; }
+                            }
+                            let client = resolve_brain(&brain);
+                            let conv_tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
+                            let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;
+                            let mut guard = AskGuard(Some(conv_tx));
+                            control_chat(&shared, &turn.actor_id, &turn.request_id, &turn.input, client, &turn.sender, turn.turn_id, cancel, heartbeat_send_timeout).await;
+                            guard.finish().await;
+                        }
+                    }).await;
+                });
+                let result = worker.await;
+                if *worker_shutdown.borrow() { break; }
+                eprintln!("turn worker exited unexpectedly: {result:?}; restarting");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         });
         let (item_tx, item_rx) = mpsc::channel(256);
         let speaker = Arc::new(AnnouncerSpeaker {
@@ -911,6 +924,10 @@ type BrainSources = (
     Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
 );
 
+fn resolve_brain(brain: &BrainSources) -> Option<crate::brain::client::BrainClient> {
+    brain.1.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| brain.0.borrow().clone())
+}
+
 async fn connection(
     tcp: TcpStream,
     acceptor: Arc<Acceptor>,
@@ -1342,7 +1359,8 @@ async fn control_connection(
                         if authorize(&id, envelope.message.type_name()) && envelope.refusal().is_none() {
                             if let Err(error) = turns.enqueue(conn, envelope.id.clone(), input.clone(), id.clone(), sender.clone(), minor) {
                                 let request_id = envelope.id;
-                                let reply = Envelope::new(format!("busy-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Busy, message: error.message, r#ref: Some(request_id) }));
+                                let code = if error.code == "invalid" { nova_proto::ErrorCode::Invalid } else { nova_proto::ErrorCode::Busy };
+                                let reply = Envelope::new(format!("error-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: error.message, r#ref: Some(request_id) }));
                                 if priority_sender.try_send(reply).is_err() { break "busy reply delivery failed"; }
                             }
                             continue;
@@ -1357,7 +1375,7 @@ async fn control_connection(
                     let shared = shared.clone();
                     let sender = sender.clone();
                     let id = id.clone();
-                    let client = brain.1.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| brain.0.borrow().clone());
+                    let client = resolve_brain(&brain);
                     requests.spawn(async move {
                         let reply = control_request(&shared, &id, envelope, client).await;
                         let _ = sender.send(reply).await;
@@ -1405,6 +1423,7 @@ async fn control_chat(
     sender: &mpsc::Sender<Envelope>,
     turn_id: u64,
     mut cancel: watch::Receiver<bool>,
+    send_timeout: Duration,
 ) {
     use crate::services::{
         brain::{self, BrainEvent},
@@ -1453,7 +1472,7 @@ async fn control_chat(
                     BrainEvent::Text { delta } => (ControlTextReplyKind::Delta, Some(delta), None),
                 };
                 tokio::select! {
-                    result = sender.send(send(kind, text, tool, None, None, None)) => if result.is_err() { if let Some(tx) = cancel_tx.take() { let _ = tx.send(()); } },
+                    result = tokio::time::timeout(send_timeout, sender.send(send(kind, text, tool, None, None, None))) => if !matches!(result, Ok(Ok(()))) { if let Some(tx) = cancel_tx.take() { let _ = tx.send(()); } },
                     _ = cancel.changed() => if let Some(tx) = cancel_tx.take() { let _ = tx.send(()); },
                 }
             },
@@ -1465,11 +1484,7 @@ async fn control_chat(
             BrainEvent::Tool { name } => (ControlTextReplyKind::Tool, None, Some(name)),
             BrainEvent::Text { delta } => (ControlTextReplyKind::Delta, Some(delta), None),
         };
-        if sender
-            .send(send(kind, text, tool, None, None, None))
-            .await
-            .is_err()
-        {
+        if !matches!(tokio::time::timeout(send_timeout, sender.send(send(kind, text, tool, None, None, None))).await, Ok(Ok(()))) {
             return;
         }
     }
@@ -1491,7 +1506,7 @@ async fn control_chat(
             Some(error.message),
         ),
     };
-    let _ = sender.send(reply).await;
+    let _ = tokio::time::timeout(send_timeout, sender.send(reply)).await;
 }
 
 async fn control_request(shared: &Shared, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>) -> Envelope {

@@ -873,7 +873,7 @@ async fn disconnected_control_session_is_audited() {
 }
 
 #[tokio::test]
-async fn cancel_chat_frees_slot_and_audits_cancellation() {
+async fn attention_remains_available_and_chat_cancellation_is_audited() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (_tmp, store, server, mut client) = chat_fixture().await;
     let (brain, fake) = tokio::io::duplex(8192);
@@ -929,7 +929,7 @@ async fn cancel_chat_frees_slot_and_audits_cancellation() {
     w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
     client
         .send(&Envelope::new(
-            "busy-check",
+            "attention-check",
             "control",
             None,
             Message::ControlAttentionList(ControlAttentionList { all: None }),
@@ -943,7 +943,7 @@ async fn cancel_chat_frees_slot_and_audits_cancellation() {
     else {
         panic!("expected reply")
     };
-    assert_eq!(reply.r#ref.as_deref(), Some("busy-check"));
+    assert_eq!(reply.r#ref.as_deref(), Some("attention-check"));
     assert!(matches!(reply.message, Message::ControlAttentionListResult(_)));
     let cancel = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"cancel","node":"control","type":"control.text.cancel","payload":{"ref":"ask-0"}}).to_string()).unwrap();
     client.send(&cancel).await.unwrap();
@@ -1857,6 +1857,96 @@ async fn turn_event(client: &mut nova_link::Session, kind: nova_proto::ControlTu
 }
 
 #[tokio::test]
+async fn duplicate_running_and_queued_input_ids_are_invalid() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (_tmp, _store, server, mut client) = chat_fixture().await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let task = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake); let mut lines = BufReader::new(r).lines();
+        let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    send_turn(&mut client, "running", None).await;
+    assert_eq!(turn_event(&mut client, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
+    send_turn(&mut client, "queued", None).await;
+    assert_eq!(turn_event(&mut client, nova_proto::ControlTurnEventKind::Queued).await.turn_id, 2);
+    for id in ["running", "queued"] {
+        send_turn(&mut client, id, None).await;
+        let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected error") };
+        assert_eq!(reply.r#ref.as_deref(), Some(id));
+        assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Invalid, ref message, .. }) if message == "duplicate in-flight request id"));
+    }
+    send_turn(&mut client, "third", None).await;
+    assert_eq!(turn_event(&mut client, nova_proto::ControlTurnEventKind::Queued).await.turn_id, 3);
+    task.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cross_connection_fifo_and_cancellation_identity() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut a) = chat_fixture().await;
+    let mut b = second_control(&tmp, &store, &server).await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let task = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake); let mut lines = BufReader::new(r).lines();
+        let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(prompt["message"], "a-turn");
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    send_turn(&mut a, "a-turn", None).await;
+    assert_eq!(turn_event(&mut a, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
+    b.send(&Envelope::new("b-turn", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "b-turn".into(), timeout_secs: None }))).await.unwrap();
+    assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Queued).await.turn_id, 2);
+    b.send(&Envelope::new("legacy", "control-b", None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: "a-turn".into(), turn_id: None }))).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(200), next_reply(&mut a)).await.is_err());
+    b.send(&Envelope::new("by-id", "control-b", None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: String::new(), turn_id: Some(1) }))).await.unwrap();
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut a)).await.unwrap() else { panic!("cancelled reply") };
+    assert!(matches!(reply.message, Message::ControlTextReply(nova_proto::ControlTextReply { turn_id: Some(1), kind: nova_proto::ControlTextReplyKind::Error, code: Some(ref code), .. }) if code == "cancelled"));
+    assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Started).await.turn_id, 2);
+    task.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn disconnected_control_does_not_hold_other_control_turn() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut a) = chat_fixture().await;
+    let mut b = second_control(&tmp, &store, &server).await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let task = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake); let mut lines = BufReader::new(r).lines();
+        let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+        // Keep the fake brain alive without acknowledging abort.
+        std::future::pending::<()>().await;
+    });
+    send_turn(&mut a, "a-turn", None).await;
+    assert_eq!(turn_event(&mut a, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
+    b.send(&Envelope::new("b-turn", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "b-turn".into(), timeout_secs: None }))).await.unwrap();
+    assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Queued).await.turn_id, 2);
+    drop(a);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(7), turn_event(&mut b, nova_proto::ControlTurnEventKind::Started)).await.expect("second connection must start within cancellation bound").turn_id, 2);
+    task.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn node_cannot_submit_control_text_input() {
+    let (_tmp, _store, server, _control, mut node) = session_fixture().await;
+    node.send(&Envelope::new("unauthorized-chat", "node", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "forbidden".into(), timeout_secs: None }))).await.unwrap();
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), node.next()).await.unwrap().unwrap() else { panic!("expected refusal") };
+    assert_eq!(reply.r#ref.as_deref(), Some("unauthorized-chat"));
+    assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unauthorized, .. })));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn queue_capacity_and_cancel_turn_ids() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (_tmp, store, server, mut client) = chat_fixture().await;
@@ -2017,6 +2107,7 @@ async fn busy_reply_survives_saturated_outbound_channel() {
         .await
         .expect("brain flood")
         .unwrap();
+    // One of the initial four is running; add 29 to reach MAX_QUEUED_TURNS (32).
     for i in 4..33 {
         client.send(&Envelope::new(format!("slow-{i}"), "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "slow".into(), timeout_secs: None }))).await.unwrap();
     }
