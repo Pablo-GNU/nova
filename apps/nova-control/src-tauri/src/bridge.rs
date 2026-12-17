@@ -159,6 +159,19 @@ impl Chats {
             }
         }
         turns.turns.retain(|id, turn| same && (*id > watermark || (!turn.finished && matches!(turn.state, nova_control_app::TurnState::Queued | nova_control_app::TurnState::Running))));
+        if let Some(running) = value.get("running_turn_id").and_then(Value::as_u64) {
+            for (id, turn) in &mut turns.turns {
+                if *id <= watermark && *id != running {
+                    turn.state = nova_control_app::TurnState::Done;
+                    turn.position = None;
+                    if turn.local && !turn.finished {
+                        turn.finished = true;
+                        self.gate.finish_chat();
+                        self.streams.remove(&id.to_string());
+                    }
+                }
+            }
+        }
         self.apply_changed(value)?;
         self.turns = turns;
         self.history_watermark = Some(watermark);
@@ -818,6 +831,39 @@ mod tests {
         assert_eq!(chats.messages()[0]["text"], "history");
         assert_eq!(chats.turns.turns.keys().copied().collect::<Vec<_>>(), vec![6]);
         assert_eq!(chats.version, 1);
+    }
+
+    #[test]
+    fn history_reconciles_remote_live_turns_against_running_id() {
+        for (running, expected) in [(6, nova_control_app::TurnState::Done), (5, nova_control_app::TurnState::Running)] {
+            let mut chats = Chats::default();
+            for id in [5, 7] {
+                let event = serde_json::from_value(json!({"turn_id":id,"origin":"other","kind":"started"})).unwrap();
+                chats.turns.apply_event(&event);
+            }
+            chats.apply_history(&json!({"id":"a","messages":[],"last_turn_id":6,"running_turn_id":running})).unwrap();
+            assert_eq!(chats.turns.turns[&5].state, expected);
+            assert_eq!(chats.turns.turns[&7].state, nova_control_app::TurnState::Running);
+        }
+    }
+
+    #[test]
+    fn history_finishes_lost_local_turn_once_and_removes_stream() {
+        let mut chats = Chats::default();
+        chats.start_chat().unwrap();
+        chats.turns.register_local(5, "local");
+        let event = serde_json::from_value(json!({"turn_id":5,"origin":"local","kind":"started"})).unwrap();
+        chats.turns.apply_event(&event);
+        let (sender, _receiver) = tokio::sync::oneshot::channel();
+        chats.streams.insert("5".into(), sender);
+        let snapshot = json!({"id":"a","messages":[],"last_turn_id":6,"running_turn_id":6});
+        chats.apply_history(&snapshot).unwrap();
+        assert_eq!(chats.turns.turns[&5].state, nova_control_app::TurnState::Done);
+        assert!(chats.turns.turns[&5].finished);
+        assert!(!chats.streams.contains_key("5"));
+        chats.start_chat().unwrap();
+        chats.apply_history(&snapshot).unwrap();
+        assert!(!chats.begin_conversation());
     }
 
     #[test]
