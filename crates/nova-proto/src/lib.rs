@@ -30,9 +30,11 @@ pub use serde_json::Value;
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.8).
+/// Highest minor version this crate speaks (wire 1.9).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 8;
+pub const PROTOCOL_MINOR: u64 = 9;
+/// Minimum negotiated minor for voice messages.
+pub const VOICE_MINOR: u64 = 9;
 
 /// Maximum UTF-8 bytes in a brain conversation ID, cursor or title.
 pub const MAX_BRAIN_FIELD_BYTES: usize = 4096;
@@ -213,6 +215,12 @@ impl Envelope {
             return Some(ErrorCode::Unsupported);
         }
         let invalid = match &self.message {
+            Message::ControlListenStart(r) => r.format != "pcm16" || !(8000..=48000).contains(&r.rate) || r.channels != 1,
+            Message::ControlListenAccept(r) => r.codec != "pcm16" || !(8000..=48000).contains(&r.sample_rate),
+            Message::ControlListenReject(r) => r.reason == ControlListenRejectReason::Unknown,
+            Message::ControlListenEnd(r) => r.reason == ControlListenEndReason::Unknown,
+            Message::ControlTranscript(r) => r.text.len() > MAX_CONTROL_TEXT_BYTES,
+            Message::ControlSpeakStart(r) => r.codec != "pcm16" || !(8000..=48000).contains(&r.sample_rate) || r.text.len() > MAX_CONTROL_TEXT_BYTES,
             Message::ControlSettingsSet(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),
             Message::ControlSettingsResult(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),
             Message::ControlSettingsChanged(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),

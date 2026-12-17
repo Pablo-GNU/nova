@@ -116,6 +116,17 @@ messages! {
     SessionClose(SessionClose) = "session.close" ["session"],
     SessionCloseResult(SessionCloseResult) = "session.close.result" ["ok"],
     AttentionEvent(AttentionEvent) = "attention.event" ["session", "kind", "title", "cwd", "since", "detail", "question_id", "options"],
+    ControlListenStart(ControlListenStart) = "control.listen.start" ["format", "rate", "channels", "max_ms"],
+    ControlListenCancel(ControlListenCancel) = "control.listen.cancel" ["stream_id"],
+    ControlSpeakCancel(ControlSpeakCancel) = "control.speak.cancel" ["stream_id"],
+    ControlSpeakDone(ControlSpeakDone) = "control.speak.done" ["stream_id"],
+    ControlVoiceSet(ControlVoiceSet) = "control.voice.set" ["speak"],
+    ControlListenAccept(ControlListenAccept) = "control.listen.accept" ["stream_id", "codec", "sample_rate", "frame_ms", "max_secs"],
+    ControlListenReject(ControlListenReject) = "control.listen.reject" ["reason"],
+    ControlListenEnd(ControlListenEnd) = "control.listen.end" ["stream_id", "reason"],
+    ControlTranscript(ControlTranscript) = "control.transcript" ["stream_id", "text", "final", "provider"],
+    ControlSpeakStart(ControlSpeakStart) = "control.speak.start" ["turn_id", "stream_id", "codec", "sample_rate", "text"],
+    ControlSpeakEnd(ControlSpeakEnd) = "control.speak.end" ["stream_id", "reason"],
     ControlSettingsGet(ControlSettingsGet) = "control.settings.get" [],
     ControlSettingsResult(ControlSettingsResult) = "control.settings.result" ["persona"],
     ControlSettingsSet(ControlSettingsSet) = "control.settings.set" ["persona"],
@@ -552,6 +563,74 @@ pub struct SessionClose {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionCloseResult {
     pub ok: bool,
+}
+
+/// Begin an utterance; the envelope id identifies it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlListenStart {
+    pub format: String,
+    pub rate: u32,
+    pub channels: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ms: Option<u32>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlListenCancel { pub stream_id: u32 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSpeakCancel { pub stream_id: u32 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSpeakDone { pub stream_id: u32 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlVoiceSet { pub speak: bool }
+/// The envelope ref identifies the listen request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlListenAccept {
+    pub stream_id: u32,
+    pub codec: String,
+    pub sample_rate: u32,
+    pub frame_ms: u32,
+    pub max_secs: u32,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlListenRejectReason {
+    Busy, SttUnavailable, RateLimited, Muted, Unauthorized, Unsupported,
+    #[serde(other)]
+    Unknown,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlListenReject { pub reason: ControlListenRejectReason }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlListenEndReason {
+    Limit, Cancelled, Error,
+    #[serde(other)]
+    Unknown,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlListenEnd { pub stream_id: u32, pub reason: ControlListenEndReason }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlTranscript {
+    pub stream_id: u32,
+    pub text: String,
+    #[serde(rename = "final")]
+    pub final_: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSpeakStart {
+    pub turn_id: u64,
+    pub stream_id: u32,
+    pub codec: String,
+    pub sample_rate: u32,
+    pub text: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSpeakEnd {
+    pub stream_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Request the core-wide brain settings.

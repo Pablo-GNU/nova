@@ -310,6 +310,43 @@ async fn role_comes_from_certificate_not_hello() {
 }
 
 #[tokio::test]
+async fn voice_controls_and_bidirectional_audio() {
+    let w = world();
+    let (mut c, mut s, _) = setup(&w, "n", PkiRole::Control, control_hello("n")).await;
+    for (i, (kind, payload)) in [
+        ("control.listen.start", serde_json::json!({"format":"pcm16","rate":16000,"channels":1})),
+        ("control.listen.cancel", serde_json::json!({"stream_id":1})),
+        ("control.speak.cancel", serde_json::json!({"stream_id":1})),
+        ("control.speak.done", serde_json::json!({"stream_id":1})),
+        ("control.voice.set", serde_json::json!({"speak":true})),
+    ].into_iter().enumerate() {
+        c.send(&env(&format!("request{i}"), unknown(kind, payload))).await.unwrap();
+        assert!(matches!(s.next().await.unwrap(), Event::Message(e) if e.message.type_name() == kind));
+    }
+    for (i, (kind, payload)) in [
+        ("control.listen.accept", serde_json::json!({"stream_id":1,"codec":"pcm16","sample_rate":16000,"frame_ms":20,"max_secs":30})),
+        ("control.listen.reject", serde_json::json!({"reason":"busy"})),
+        ("control.listen.end", serde_json::json!({"stream_id":1,"reason":"limit"})),
+        ("control.transcript", serde_json::json!({"stream_id":1,"text":"hi","final":true})),
+        ("control.speak.start", serde_json::json!({"turn_id":1,"stream_id":2,"codec":"pcm16","sample_rate":16000,"text":"hi"})),
+        ("control.speak.end", serde_json::json!({"stream_id":2})),
+    ].into_iter().enumerate() {
+        let id = format!("push{i}");
+        c.send(&env(&id, unknown(kind, payload.clone()))).await.unwrap();
+        c.send(&env("heartbeat", hb())).await.unwrap();
+        assert!(matches!(s.next().await.unwrap(), Event::Message(e) if e.id == "heartbeat"));
+        expect_error(&mut c, ErrorCode::Unauthorized, &id).await;
+        s.send(&env(&id, unknown(kind, payload))).await.unwrap();
+        assert!(matches!(c.next().await.unwrap(), Event::Message(e) if e.message.type_name() == kind));
+    }
+    let f = Frame { kind: FrameKind::Audio, last: true, stream_id: 1, seq: 0, payload: vec![0; 640] };
+    c.send_frame(&f).await.unwrap();
+    assert!(matches!(s.next().await.unwrap(), Event::Frame(received) if received == f));
+    s.send_frame(&f).await.unwrap();
+    assert!(matches!(c.next().await.unwrap(), Event::Frame(received) if received == f));
+}
+
+#[tokio::test]
 async fn acl_node_cannot_send_control_kinds_or_frames() {
     let w = world();
     let (mut c, mut s, _) = setup(&w, "n", PkiRole::Node, hello("n", 0, None)).await;
