@@ -1140,7 +1140,16 @@ async fn control_brain_list_and_switch_roundtrip() {
         }
         ids.sort(); ids.dedup(); assert_eq!(ids.len(), 12);
         assert!(tokio::time::timeout(Duration::from_millis(100), lines.next_line()).await.is_err(), "listing uses inventory, not RPC");
+        peer.send(&Envelope::new("held-switch-turn", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "held-switch-turn".into(), timeout_secs: None }))).await.unwrap();
+        let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(prompt["type"], "prompt");
+        w.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
         control.send(&Envelope::new("switch", "control", None, Message::ControlBrainSwitch(nova_proto::ControlBrainSwitch { id: "session01".into() }))).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(100), next_reply(&mut control)).await.is_err(), "switch replied before the active turn completed");
+        assert!(tokio::time::timeout(Duration::from_millis(100), lines.next_line()).await.is_err(), "switch reached the brain before the turn completed");
+        w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
+        let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        w.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"done"}})).as_bytes()).await.unwrap();
         let messages: Vec<Value> = (0..20).map(|i| {
             let role = if i % 2 == 0 { "user" } else { "assistant" };
             let text = if i == 19 { "é".repeat(1024) } else { format!("private-switch-body-{i}") };
@@ -1155,17 +1164,24 @@ async fn control_brain_list_and_switch_roundtrip() {
             ("get_state", json!({"sessionId":"session01","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true})),
             ("get_messages", json!({"messages":native_messages})),
         ] {
-            let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let request: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(3), lines.next_line()).await.expect("switch RPC timed out").unwrap().unwrap()).unwrap();
             assert_eq!(request["type"], kind);
             if kind == "switch_session" { assert_eq!(request["sessionPath"], sessions.join("2026-12-16T12-00-00-000Z_session01.jsonl").to_str().unwrap()); }
             w.write_all(format!("{}\n", json!({"type":"response","id":request["id"],"success":true,"data":data})).as_bytes()).await.unwrap();
         }
-        for client in [&mut control, &mut peer] {
-            let Event::Message(push) = next_reply(client).await else { panic!("expected change") };
-            let Message::ControlConversationChanged(change) = push.message else { panic!("expected change") };
-            assert_eq!(change.id, "session01");
-            assert_eq!(change.messages, messages);
-            assert_eq!(change.origin.as_deref(), Some("control"));
+        let Event::Message(push) = next_reply(&mut control).await else { panic!("expected change") };
+        let Message::ControlConversationChanged(change) = push.message else { panic!("expected change") };
+        assert_eq!(change.id, "session01");
+        assert_eq!(change.messages, messages);
+        assert_eq!(change.origin.as_deref(), Some("control"));
+        loop {
+            let Event::Message(push) = next_reply(&mut peer).await else { continue };
+            if let Message::ControlConversationChanged(change) = push.message {
+                assert_eq!(change.id, "session01");
+                assert_eq!(change.messages, messages);
+                assert_eq!(change.origin.as_deref(), Some("control"));
+                break;
+            }
         }
         let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected switch reply") };
         assert_eq!(reply.r#ref.as_deref(), Some("switch"));
@@ -2000,6 +2016,34 @@ async fn turn_event(client: &mut nova_link::Session, kind: nova_proto::ControlTu
             }
         }
     }).await.expect("turn event")
+}
+
+#[tokio::test]
+async fn conversation_ops_wait_in_turn_queue_instead_of_using_request_slots() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (_tmp, _store, server, mut control) = chat_fixture().await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let (r, mut w) = tokio::io::split(fake);
+    let mut lines = BufReader::new(r).lines();
+    send_turn(&mut control, "held-turn", None).await;
+    let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(prompt["type"], "prompt");
+    w.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+    for i in 0..5 {
+        control.send(&Envelope::new(format!("op-{i}"), "control", None, Message::ControlBrainNew(nova_proto::ControlBrainNew {}))).await.unwrap();
+    }
+    let reply = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            if let Event::Message(envelope) = control.next().await.unwrap() {
+                if envelope.r#ref.as_deref().is_some_and(|id| id.starts_with("op-")) { break envelope; }
+            }
+        }
+    }).await;
+    assert!(reply.is_err(), "queued operations must not reply while the turn runs: {reply:?}");
+    server.shutdown().await;
 }
 
 #[tokio::test]

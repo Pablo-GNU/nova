@@ -499,63 +499,49 @@ async fn start_with_hello_policy_and_announcements(
                 let foreign_run_wait = foreign_run_wait.clone();
                 let shutdown = worker_shutdown.clone();
                 let gate_shutdown = shutdown.clone();
+                let op_shared = shared.clone();
+                let op_brain = brain.clone();
+                let op_brain_settle = brain_settle.clone();
+                let op_cancelled_turn = cancelled_turn.clone();
+                let op_restart_observed = restart_observed.clone();
+                let op_foreign_run_wait = foreign_run_wait.clone();
+                let op_shutdown = gate_shutdown.clone();
                 let worker = tokio::spawn(async move {
-                    hub.worker(shutdown, move |turn, cancel| {
+                    hub.worker_with_ops(shutdown, move |turn, cancel| {
                         let shared = shared.clone();
                         let brain = brain.clone();
                         let brain_settle = brain_settle.clone();
                         let cancelled_turn = cancelled_turn.clone();
                         let restart_observed = restart_observed.clone();
                         let foreign_run_wait = foreign_run_wait.clone();
-                        let mut gate_shutdown = gate_shutdown.clone();
+                        let gate_shutdown = gate_shutdown.clone();
                         async move {
                             let event = turn.event(nova_proto::ControlTurnEventKind::Started, None);
                             turn.sender.publish(event);
-                            let mut client = resolve_brain(&brain);
-                            let cancelled = cancelled_turn.load(std::sync::atomic::Ordering::SeqCst);
-                            if let Some(current) = &client {
-                                let timeout = *brain_settle.lock().unwrap_or_else(|e| e.into_inner());
-                                let settled = if cancelled {
-                                    current.settle(timeout, false).await
-                                } else {
-                                    let max_wait = *foreign_run_wait.lock().unwrap_or_else(|e| e.into_inner());
-                                    let deadline = tokio::time::Instant::now() + max_wait;
-                                    loop {
-                                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                                        if remaining.is_zero() {
-                                            eprintln!("foreign brain run exceeded {max_wait:?}; aborting and restarting");
-                                            let _ = current.settle(Duration::ZERO, true).await;
-                                            break false;
-                                        }
-                                        let settled = tokio::select! {
-                                            _ = gate_shutdown.changed() => return,
-                                            settled = current.settle(timeout.min(remaining), false) => settled,
-                                        };
-                                        if settled { break true; }
-                                        eprintln!("waiting for non-turn brain run to settle");
-                                    }
-                                };
-                                if !settled {
-                                    let mut watch = brain.0.clone();
-                                    watch.borrow_and_update();
-                                    brain.2.notify_one();
-                                    restart_observed.notify_one();
-                                    let replaced = tokio::time::timeout(timeout, async {
-                                        watch.changed().await.ok()?;
-                                        watch.wait_for(|value| value.is_some()).await.ok()?;
-                                        Some(())
-                                    }).await;
-                                    client = if matches!(replaced, Ok(Some(()))) && brain.1.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-                                        resolve_brain(&brain)
-                                    } else { None };
-                                }
-                            }
-                            cancelled_turn.store(false, std::sync::atomic::Ordering::SeqCst);
+                            let Some(client) = settle_brain(&brain, &brain_settle, &foreign_run_wait, &cancelled_turn, &restart_observed, gate_shutdown).await else { return }; 
                             let conv_tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
                             let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;
                             let mut guard = AskGuard(Some(conv_tx));
                             control_chat(&shared, &turn.actor_id, &turn.request_id, &turn.input, client, &turn.sender, turn.turn_id, cancel).await;
                             guard.finish().await;
+                        }
+                    }, move |op| {
+                        let shared = op_shared.clone();
+                        let brain = op_brain.clone();
+                        let brain_settle = op_brain_settle.clone();
+                        let foreign_run_wait = op_foreign_run_wait.clone();
+                        let cancelled_turn = op_cancelled_turn.clone();
+                        let restart_observed = op_restart_observed.clone();
+                        let shutdown = op_shutdown.clone();
+                        async move {
+                            let Some(client) = settle_brain(&brain, &brain_settle, &foreign_run_wait, &cancelled_turn, &restart_observed, shutdown).await else { return };
+                            if op.reply.is_closed() { return; }
+                            let request = match op.kind {
+                                crate::services::turns::OpKind::New => crate::services::brain::ConversationRequest::New,
+                                crate::services::turns::OpKind::Switch { id } => crate::services::brain::ConversationRequest::Switch(id),
+                            };
+                            let result = crate::services::brain::conversation(&shared, client, &crate::services::Actor::Control(op.actor_id), request).await;
+                            let _ = op.reply.send(result);
                         }
                     }).await;
                 });
@@ -1043,6 +1029,55 @@ fn resolve_brain(brain: &BrainSources) -> Option<crate::brain::client::BrainClie
     brain.1.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| brain.0.borrow().clone())
 }
 
+async fn settle_brain(
+    brain: &BrainSources,
+    brain_settle: &Mutex<Duration>,
+    foreign_run_wait: &Mutex<Duration>,
+    cancelled_turn: &std::sync::atomic::AtomicBool,
+    restart_observed: &Notify,
+    mut shutdown: watch::Receiver<bool>,
+) -> Option<Option<crate::brain::client::BrainClient>> {
+    let mut client = resolve_brain(brain);
+    let cancelled = cancelled_turn.load(std::sync::atomic::Ordering::SeqCst);
+    if let Some(current) = &client {
+        let timeout = *brain_settle.lock().unwrap_or_else(|e| e.into_inner());
+        let settled = if cancelled {
+            current.settle(timeout, false).await
+        } else {
+            let max_wait = *foreign_run_wait.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = tokio::time::Instant::now() + max_wait;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    eprintln!("foreign brain run exceeded {max_wait:?}; aborting and restarting");
+                    let _ = current.settle(Duration::ZERO, true).await;
+                    break false;
+                }
+                let settled = tokio::select! {
+                    _ = shutdown.changed() => return None,
+                    settled = current.settle(timeout.min(remaining), false) => settled,
+                };
+                if settled { break true; }
+                eprintln!("waiting for non-turn brain run to settle");
+            }
+        };
+        if !settled {
+            let mut watch = brain.0.clone();
+            watch.borrow_and_update();
+            brain.2.notify_one();
+            restart_observed.notify_one();
+            let replaced = tokio::time::timeout(timeout, async {
+                watch.changed().await.ok()?;
+                watch.wait_for(|value| value.is_some()).await.ok()?;
+                Some(())
+            }).await;
+            client = if matches!(replaced, Ok(Some(()))) && brain.1.lock().unwrap_or_else(|e| e.into_inner()).is_none() { resolve_brain(brain) } else { None };
+        }
+    }
+    cancelled_turn.store(false, std::sync::atomic::Ordering::SeqCst);
+    Some(client)
+}
+
 async fn connection(
     tcp: TcpStream,
     acceptor: Arc<Acceptor>,
@@ -1503,6 +1538,42 @@ async fn control_connection(
                             continue;
                         }
                     }
+                    let op = match &envelope.message {
+                        Message::ControlBrainNew(_) => Some(crate::services::turns::OpKind::New),
+                        Message::ControlBrainSwitch(switch) => Some(crate::services::turns::OpKind::Switch { id: switch.id.clone() }),
+                        _ => None,
+                    };
+                    if let Some(kind) = op {
+                        if authorize(&id, envelope.message.type_name()) && envelope.refusal().is_none() {
+                            let request_id = envelope.id.clone();
+                            let is_new = matches!(kind, crate::services::turns::OpKind::New);
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            let job = crate::services::turns::OpJob { conn, request_id: request_id.clone(), actor_id: id.clone(), kind, reply: tx };
+                            if let Err(error) = turns.enqueue_op(job) {
+                                let code = if error.code == "invalid" { nova_proto::ErrorCode::Invalid } else { nova_proto::ErrorCode::Busy };
+                                let reply = Envelope::new(format!("error-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: error.message, r#ref: Some(request_id) }));
+                                if priority_sender.try_send(reply).is_err() { break "operation reply delivery failed"; }
+                            } else {
+                                let shared = shared.clone();
+                                let sender = sender.clone();
+                                let actor = id.clone();
+                                in_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(request_id.clone());
+                                let guard = InFlightGuard { ids: in_flight.clone(), id: request_id.clone() };
+                                requests.spawn(async move {
+                                    let result = rx.await.unwrap_or_else(|_| Err(crate::services::ServiceError { code: "internal".into(), message: "conversation operation interrupted".into() }));
+                                    if let Ok(value) = &result { broadcast_conversation(&shared, &actor, value, is_new); }
+                                    let message = result.map(|result| Message::ControlBrainResult(nova_proto::ControlBrainResult { result })).unwrap_or_else(|error| {
+                                        let code = serde_json::from_value(serde_json::Value::String(error.code)).unwrap_or(nova_proto::ErrorCode::Internal);
+                                        Message::Error(nova_proto::ErrorPayload { code, message: error.message, r#ref: Some(request_id.clone()) })
+                                    });
+                                    let reply = Envelope::new(format!("reply-{request_id}"), "core", Some(request_id), message);
+                                    drop(guard);
+                                    let _ = sender.send(reply).await;
+                                });
+                            }
+                            continue;
+                        }
+                    }
                     let Ok(permit) = slots.clone().try_acquire_owned() else {
                         let request_id = envelope.id;
                         let error = Envelope::new(format!("busy-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Busy, message: "too many in-flight requests".into(), r#ref: Some(request_id) }));
@@ -1750,20 +1821,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
             }
         };
     if conversation_change {
-        if let Ok(Message::ControlBrainResult(reply)) = &result {
-            let change = nova_proto::ControlConversationChanged {
-                id: reply.result["id"].as_str().expect("validated conversation id").into(),
-                messages: if conversation_new { Vec::new() } else { reply.result["messages"].as_array().cloned().unwrap_or_default() },
-                origin: Some(id.into()),
-            };
-            let event = Envelope::new("conversation-changed", "core", None, Message::ControlConversationChanged(change));
-            let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-            for control in guard.7.values().filter(|control| control.minor >= crate::services::turns::TURN_EVENTS_MINOR) {
-                if let Err(mpsc::error::TrySendError::Full(_)) = control.sender.try_send(event.clone()) {
-                    eprintln!("control {}: conversation change dropped: outbound queue full", control.id);
-                }
-            }
-        }
+        if let Ok(Message::ControlBrainResult(reply)) = &result { broadcast_conversation(shared, id, &reply.result, conversation_new); }
     }
     let message = result.unwrap_or_else(|error| {
         let code = serde_json::from_value(serde_json::Value::String(error.code))
@@ -1780,6 +1838,21 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
         Some(request_id),
         message,
     )
+}
+
+fn broadcast_conversation(shared: &Shared, id: &str, result: &serde_json::Value, is_new: bool) {
+    let change = nova_proto::ControlConversationChanged {
+        id: result["id"].as_str().expect("validated conversation id").into(),
+        messages: if is_new { Vec::new() } else { result["messages"].as_array().cloned().unwrap_or_default() },
+        origin: Some(id.into()),
+    };
+    let event = Envelope::new("conversation-changed", "core", None, Message::ControlConversationChanged(change));
+    let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+    for control in guard.7.values().filter(|control| control.minor >= crate::services::turns::TURN_EVENTS_MINOR) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = control.sender.try_send(event.clone()) {
+            eprintln!("control {}: conversation change dropped: outbound queue full", control.id);
+        }
+    }
 }
 
 fn drain_child(

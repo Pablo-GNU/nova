@@ -1,6 +1,6 @@
 //! FIFO scheduling for control chat turns.
 use std::{collections::{HashSet, VecDeque}, future::Future, sync::{Arc, Mutex, Weak}};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use nova_proto::{ControlTextInput, ControlTextReply, ControlTextReplyKind, ControlTurnEvent, ControlTurnEventKind, Envelope, Message};
 use super::ServiceError;
 
@@ -18,6 +18,21 @@ pub(crate) struct Turn {
     pub actor_id: String,
     pub sender: TurnSender,
     cancel: watch::Sender<bool>,
+}
+
+pub(crate) enum OpKind { New, Switch { id: String } }
+pub(crate) struct OpJob {
+    pub conn: u64,
+    pub request_id: String,
+    pub actor_id: String,
+    pub kind: OpKind,
+    pub reply: oneshot::Sender<Result<serde_json::Value, ServiceError>>,
+}
+enum Job { Chat(Turn), Op(OpJob) }
+impl Job {
+    fn identity(&self) -> (u64, &str) {
+        match self { Self::Chat(turn) => (turn.conn, &turn.request_id), Self::Op(op) => (op.conn, &op.request_id) }
+    }
 }
 
 struct OutboxState {
@@ -171,8 +186,9 @@ impl Drop for RunningGuard {
 
 struct Inner {
     next_id: u64,
-    queue: VecDeque<Turn>,
+    queue: VecDeque<Job>,
     running: Option<Running>,
+    running_op: Option<(u64, String)>,
     outboxes: Vec<(mpsc::WeakSender<Envelope>, Weak<Outbox>)>,
 }
 
@@ -233,7 +249,7 @@ impl TurnHub {
     pub fn with_send_timeout(timeout: std::time::Duration) -> Self { Self::with_peers(timeout, Arc::new(Vec::new)) }
 
     pub fn with_peers(_send_timeout: std::time::Duration, peers: PeerSnapshot) -> Self {
-        Self { inner: Arc::new(Mutex::new(Inner { next_id: 1, queue: VecDeque::new(), running: None, outboxes: Vec::new() })), wake: Arc::new(Notify::new()), cancelled_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)), peers }
+        Self { inner: Arc::new(Mutex::new(Inner { next_id: 1, queue: VecDeque::new(), running: None, running_op: None, outboxes: Vec::new() })), wake: Arc::new(Notify::new()), cancelled_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)), peers }
     }
 
     /// Latest allocated turn, or zero when no turn has been queued.
@@ -245,16 +261,18 @@ impl TurnHub {
 
     pub fn contains(&self, conn: u64, request_id: &str) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.queue.iter().any(|turn| turn.conn == conn && turn.request_id == request_id)
+        inner.queue.iter().any(|job| job.identity() == (conn, request_id))
             || inner.running.as_ref().is_some_and(|turn| turn.conn == conn && turn.request_id == request_id)
+            || inner.running_op.as_ref().is_some_and(|(owner, id)| *owner == conn && id == request_id)
     }
 
     /// Queue without waiting for the originating connection's outbound capacity.
     pub fn enqueue(&self, conn: u64, request_id: String, input: ControlTextInput, actor_id: String, sender: mpsc::Sender<Envelope>, minor: u64) -> Result<(u64, u32), ServiceError> {
         let peers = (self.peers)();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.queue.iter().any(|turn| turn.conn == conn && turn.request_id == request_id)
-            || inner.running.as_ref().is_some_and(|turn| turn.conn == conn && turn.request_id == request_id) {
+        if inner.queue.iter().any(|job| job.identity() == (conn, request_id.as_str()))
+            || inner.running.as_ref().is_some_and(|turn| turn.conn == conn && turn.request_id == request_id)
+            || inner.running_op.as_ref().is_some_and(|(owner, id)| *owner == conn && *id == request_id) {
             return Err(ServiceError { code: "invalid".into(), message: "duplicate in-flight request id".into() });
         }
         if inner.queue.len() >= MAX_QUEUED_TURNS {
@@ -272,10 +290,26 @@ impl TurnHub {
         let mut user = turn.event(ControlTurnEventKind::User, None);
         if let Message::ControlTurnEvent(event) = &mut user.message { event.text = Some(turn.input.text.clone()); }
         turn.sender.publish_accept(user, &turn.request_id);
-        inner.queue.push_back(turn);
+        inner.queue.push_back(Job::Chat(turn));
         drop(inner);
         self.wake.notify_one();
         Ok((turn_id, position))
+    }
+
+    pub fn enqueue_op(&self, op: OpJob) -> Result<(), ServiceError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.queue.iter().any(|job| job.identity() == (op.conn, op.request_id.as_str()))
+            || inner.running.as_ref().is_some_and(|turn| turn.conn == op.conn && turn.request_id == op.request_id)
+            || inner.running_op.as_ref().is_some_and(|(conn, id)| *conn == op.conn && *id == op.request_id) {
+            return Err(ServiceError { code: "invalid".into(), message: "duplicate in-flight request id".into() });
+        }
+        if inner.queue.len() >= MAX_QUEUED_TURNS {
+            return Err(ServiceError { code: "busy".into(), message: format!("chat queue full (max {MAX_QUEUED_TURNS} queued turns)") });
+        }
+        inner.queue.push_back(Job::Op(op));
+        drop(inner);
+        self.wake.notify_one();
+        Ok(())
     }
 
     /// A turn id takes precedence; legacy references are scoped to a connection.
@@ -283,8 +317,8 @@ impl TurnHub {
         let removed = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let matches = |id, owner, reference: &str| match turn_id { Some(target) => id == target, None => owner == conn && request_id == Some(reference) };
-            if let Some(index) = inner.queue.iter().position(|t| matches(t.turn_id, t.conn, &t.request_id)) {
-                inner.queue.remove(index)
+            if let Some(index) = inner.queue.iter().position(|job| match job { Job::Chat(t) => matches(t.turn_id, t.conn, &t.request_id), Job::Op(_) => false }) {
+                match inner.queue.remove(index) { Some(Job::Chat(turn)) => Some(turn), _ => unreachable!() }
             } else {
                 if let Some(running) = &inner.running {
                     if matches(running.turn_id, running.conn, &running.request_id) {
@@ -303,26 +337,39 @@ impl TurnHub {
 
     pub fn disconnect(&self, conn: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.queue.retain(|turn| turn.conn != conn);
+        inner.queue.retain(|job| job.identity().0 != conn);
         if let Some(running) = &inner.running {
             if running.conn == conn { running.cancel.send_replace(true); }
         }
     }
 
     /// Process one turn at a time; the callback owns the actual chat operation.
-    pub async fn worker<F, Fut>(&self, mut shutdown: watch::Receiver<bool>, run: F)
+    #[cfg(test)]
+    pub async fn worker<F, Fut>(&self, shutdown: watch::Receiver<bool>, run: F)
     where F: Fn(Turn, watch::Receiver<bool>) -> Fut + Clone + Send + 'static, Fut: Future<Output = ()> + Send + 'static {
+        self.worker_with_ops(shutdown, run, |_| async {}).await;
+    }
+
+    pub async fn worker_with_ops<F, Fut, O, OpFut>(&self, mut shutdown: watch::Receiver<bool>, run: F, run_op: O)
+    where F: Fn(Turn, watch::Receiver<bool>) -> Fut + Clone + Send + 'static, Fut: Future<Output = ()> + Send + 'static,
+          O: Fn(OpJob) -> OpFut + Clone + Send + 'static, OpFut: Future<Output = ()> + Send + 'static {
         loop {
             let notified = self.wake.notified();
             let turn = {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let turn = inner.queue.pop_front();
-                if let Some(turn) = &turn {
-                    inner.running = Some(Running { turn_id: turn.turn_id, conn: turn.conn, request_id: turn.request_id.clone(), cancel: turn.cancel.clone() });
+                match &turn {
+                    Some(Job::Chat(turn)) => inner.running = Some(Running { turn_id: turn.turn_id, conn: turn.conn, request_id: turn.request_id.clone(), cancel: turn.cancel.clone() }),
+                    Some(Job::Op(op)) => inner.running_op = Some((op.conn, op.request_id.clone())),
+                    None => {}
                 }
                 turn
             };
-            if let Some(turn) = turn {
+            if let Some(Job::Op(op)) = turn {
+                let mut task = tokio::spawn(run_op.clone()(op));
+                tokio::select! { _ = shutdown.changed() => { task.abort(); let _ = task.await; break; }, result = &mut task => { if let Err(error) = result { eprintln!("conversation operation task failed: {error}"); } } }
+                self.inner.lock().unwrap_or_else(|e| e.into_inner()).running_op = None;
+            } else if let Some(Job::Chat(turn)) = turn {
                 let _running_guard = RunningGuard { inner: self.inner.clone(), turn_id: turn.turn_id };
                 let mut cancel = turn.cancel.subscribe();
                 let cancelled = *cancel.borrow();
