@@ -13,6 +13,24 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[tokio::test]
+async fn persisted_persona_is_reconciled_before_brain_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    std::fs::write(dir.join("settings.json"), b"{\"persona\":\"neutral\"}\n").unwrap();
+    let env = nova_core::brain::BrainEnv::new(&dir);
+    let (global, project) = env.persona_paths();
+    assert_eq!(global, dir.join("brain/root/.gentle-shell/config/gentle-ai/persona.json"));
+    assert_eq!(project, dir.join("brain/root/work/.pi/gentle-ai/persona.json"));
+    let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    for path in [global, project] {
+        assert_eq!(std::fs::read(path).unwrap(), b"{\"mode\":\"neutral\"}\n");
+    }
+    server.shutdown().await;
+}
+
 async fn next_reply(client: &mut nova_link::Session) -> Event {
     loop {
         let event = client.next().await.unwrap();

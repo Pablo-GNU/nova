@@ -23,6 +23,12 @@ pub mod brain {
         pub fn launcher(&self) -> PathBuf {
             self.root.join(".gentle-shell/bin/gentle-shell")
         }
+        pub fn persona_paths(&self) -> (PathBuf, PathBuf) {
+            (self.root.join(".gentle-shell/config/gentle-ai/persona.json"), self.root.join("work/.pi/gentle-ai/persona.json"))
+        }
+        pub fn reconcile_persona(&self, state: &Path) -> std::io::Result<()> {
+            crate::services::settings::reconcile(state, self)
+        }
         pub fn command<I, S>(&self, args: I) -> Command
         where
             I: IntoIterator<Item = S>,

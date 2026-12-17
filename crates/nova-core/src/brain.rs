@@ -372,6 +372,8 @@ fn setup_with(
         fs::write(&marker, "5.3.0")?;
     }
     configure(env, nova)?;
+    let state = brain.parent().ok_or("brain has no state directory")?;
+    env.reconcile_persona(state)?;
     match fs::remove_dir_all(brain.join("tmp")) {
         Ok(()) => (),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),

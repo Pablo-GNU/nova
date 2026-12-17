@@ -459,10 +459,9 @@ async fn start_with_hello_policy_and_announcements(
     let heartbeat_send_timeout = link_config.timeouts.write;
     let acceptor = Arc::new(Acceptor::new(tls, ca, link_config, revocation));
     let (stop, mut shutdown) = watch::channel(false);
-    let brain = crate::brain::supervisor::BrainSupervisor::start(
-        crate::brain::BrainEnv::new(&config.state_dir),
-        shutdown.clone(),
-    );
+    let brain_env = crate::brain::BrainEnv::new(&config.state_dir);
+    brain_env.reconcile_persona(&config.state_dir)?;
+    let brain = crate::brain::supervisor::BrainSupervisor::start(brain_env, shutdown.clone());
     let brain_watch = brain.watch();
     let brain_restart = brain.restarter();
     let brain_restart_observed = Arc::new(Notify::new());
