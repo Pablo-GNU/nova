@@ -1111,13 +1111,13 @@ async fn connection(
     let setup = async {
         let mut session = acceptor.accept(tcp).await?;
         let negotiated = session.serve_hello(&policy).await?;
-        Ok::<_, nova_link::LinkError>((session, negotiated.accepted_minor))
+        Ok::<_, nova_link::LinkError>((session, negotiated.accepted_minor, negotiated.hello.capabilities))
     };
-    let (mut session, accepted_minor) = tokio::select! { _ = shutdown.changed() => return, result = setup => match result { Ok(s) => s, Err(e) => { eprintln!("connection: {e}"); return; } } };
+    let (mut session, accepted_minor, caps) = tokio::select! { _ = shutdown.changed() => return, result = setup => match result { Ok(s) => s, Err(e) => { eprintln!("connection: {e}"); return; } } };
     let peer = session.peer().expect("TLS peer");
     let id = peer.id.clone();
     if peer.role == nova_proto::Role::Control {
-        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor).await;
+        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps).await;
         return;
     }
     let replaced = Arc::new(Notify::new());
@@ -1436,6 +1436,9 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
             | "control.text.cancel"
             | "control.listen.start"
             | "control.listen.cancel"
+            | "control.voice.set"
+            | "control.speak.cancel"
+            | "control.speak.done"
             | "control.settings.get"
             | "control.settings.set"
             | "control.brain.list"
@@ -1451,6 +1454,60 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
             | "control.session.answer"
             | "control.session.close"
     )
+}
+
+enum SpeakOut { Msg(u32, Envelope), Frame(nova_proto::Frame), Done(u32) }
+
+fn speak_end(stream_id: u32, reason: Option<&str>) -> Envelope {
+    Envelope::new(format!("speak-end-{stream_id}"), "core", None, Message::ControlSpeakEnd(nova_proto::ControlSpeakEnd { stream_id, reason: reason.map(str::to_owned) }))
+}
+
+async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mpsc::Sender<SpeakOut>, stream_id: u32, turn_id: u64, text: String, frame_limit: usize) {
+    let start = Envelope::new(format!("speak-start-{stream_id}"), "core", None, Message::ControlSpeakStart(nova_proto::ControlSpeakStart { turn_id, stream_id, codec: "pcm16".into(), sample_rate: 16000, text: text.clone() }));
+    if tx.send(SpeakOut::Msg(stream_id, start)).await.is_err() { return; }
+    let payload_limit = frame_limit.saturating_sub(10).min(640) & !1;
+    if payload_limit < 2 {
+        let _ = tx.send(SpeakOut::Msg(stream_id, speak_end(stream_id, Some("error")))).await;
+        let _ = tx.send(SpeakOut::Done(stream_id)).await;
+        return;
+    }
+    let (pcm_tx, mut pcm_rx) = mpsc::channel(4);
+    let synth = speech.tts.synthesize_stream(&text, None, None, pcm_tx);
+    tokio::pin!(synth);
+    let mut result = None;
+    let mut pending: Option<Vec<u8>> = None;
+    let mut seq = 0u32;
+    let mut sent = 0u64;
+    let t0 = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            r = &mut synth, if result.is_none() => { result = Some(r); },
+            pcm = pcm_rx.recv() => match pcm {
+                Some(pcm) => {
+                    let samples = if pcm.rate == 16000 { pcm.samples } else { crate::services::speech::resample::resample_s16(&pcm.samples, pcm.rate, 16000) };
+                    let bytes: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
+                    for chunk in bytes.chunks(payload_limit) {
+                        if let Some(payload) = pending.replace(chunk.to_vec()) {
+                            sent += payload.len() as u64;
+                            tokio::time::sleep_until(t0 + Duration::from_micros(sent * 1_000_000 / 64_000)).await;
+                            let frame = nova_proto::Frame { kind: nova_proto::FrameKind::Audio, last: false, stream_id, seq, payload };
+                            if tx.send(SpeakOut::Frame(frame)).await.is_err() { return; }
+                            let Some(next) = seq.checked_add(1) else { return }; seq = next;
+                        }
+                    }
+                },
+                None => break,
+            }
+        }
+    }
+    let error = result.is_none_or(|r| r.is_err());
+    if !error {
+        let payload = pending.unwrap_or_default();
+        sent += payload.len() as u64;
+        tokio::time::sleep_until(t0 + Duration::from_micros(sent * 1_000_000 / 64_000)).await;
+        if tx.send(SpeakOut::Frame(nova_proto::Frame { kind: nova_proto::FrameKind::Audio, last: true, stream_id, seq, payload })).await.is_err() { return; }
+    }
+    if tx.send(SpeakOut::Msg(stream_id, speak_end(stream_id, error.then_some("error")))).await.is_ok() { let _ = tx.send(SpeakOut::Done(stream_id)).await; }
 }
 
 struct InFlightGuard {
@@ -1476,7 +1533,14 @@ async fn control_connection(
     stt_probe_delay: Arc<Mutex<Duration>>,
     conn: u64,
     minor: u64,
+    caps: Option<nova_proto::Capabilities>,
 ) {
+    let voice_caps_ok = caps.as_ref().and_then(|c| c.audio_out.as_ref()).is_some_and(|a| a.codecs.iter().any(|c| c == "pcm16") && a.sample_rates.contains(&16000));
+    let frame_limit = caps.as_ref().and_then(|c| c.limits.as_ref()).and_then(|l| l.max_frame_bytes).unwrap_or(4096).min(4096) as usize;
+    let mut voice_out = false;
+    let mut speak_next = 1u32;
+    let mut speak_active: Option<(u32, JoinHandle<()>)> = None;
+    let (speak_tx, mut speak_rx) = mpsc::channel(8);
     let replaced = Arc::new(Notify::new());
     let revoked = Arc::new(Notify::new());
     let (sender, mut receiver) = mpsc::channel(64);
@@ -1633,6 +1697,28 @@ async fn control_connection(
                         continue;
                     }
                     if minor >= nova_proto::VOICE_MINOR && authorize(&id, envelope.message.type_name()) {
+                        if let Message::ControlVoiceSet(set) = &envelope.message {
+                            if envelope.refusal().is_none() {
+                                voice_out = set.speak && voice_caps_ok;
+                                if !voice_out { if let Some((_, task)) = speak_active.take() { task.abort(); } }
+                            }
+                            continue;
+                        }
+                        if let Message::ControlSpeakCancel(cancel) = &envelope.message {
+                            let request_id = envelope.id.clone();
+                            let error = if let Some(code) = envelope.refusal() { Some(code) } else if speak_active.as_ref().is_none_or(|(sid, _)| *sid != cancel.stream_id) { Some(nova_proto::ErrorCode::NotFound) } else { None };
+                            let reply = if let Some(code) = error {
+                                Envelope::new(format!("speak-cancel-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: "stream not found".into(), r#ref: Some(request_id) }))
+                            } else {
+                                let (sid, task) = speak_active.take().unwrap(); task.abort(); speak_end(sid, Some("cancelled"))
+                            };
+                            if priority_sender.try_send(reply).is_err() { break "speak cancel delivery failed"; }
+                            continue;
+                        }
+                        if let Message::ControlSpeakDone(done) = &envelope.message {
+                            if envelope.refusal().is_none() && speak_active.as_ref().is_some_and(|(sid, _)| *sid == done.stream_id) { let (_, task) = speak_active.take().unwrap(); task.abort(); }
+                            continue;
+                        }
                         if let Message::ControlListenStart(start) = &envelope.message {
                             let result = if envelope.refusal().is_some() {
                                 Err(nova_proto::ControlListenRejectReason::Unsupported)
@@ -1794,8 +1880,26 @@ async fn control_connection(
                 _ => {},
             },
             reply = receiver.recv() => match reply {
-                Some(reply) => if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&reply)).await, Ok(Ok(()))) { break "delivery failed"; },
+                Some(reply) => {
+                    let speak = match &reply.message {
+                        Message::ControlTextReply(r) if voice_out && r.kind == nova_proto::ControlTextReplyKind::Final && r.aborted != Some(true) => r.turn_id.zip(r.text.as_ref().filter(|t| !t.is_empty()).map(|t| t.chars().take(2000).collect::<String>())),
+                        _ => None,
+                    };
+                    if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&reply)).await, Ok(Ok(()))) { break "delivery failed"; }
+                    if let Some((turn_id, text)) = speak {
+                        if let Some((sid, task)) = speak_active.take() { task.abort(); if priority_sender.try_send(speak_end(sid, Some("superseded"))).is_err() { break "speak supersede delivery failed"; } }
+                        let sid = speak_next;
+                        let Some(next) = speak_next.checked_add(1) else { break "speak stream ids exhausted" }; speak_next = next;
+                        speak_active = Some((sid, tokio::spawn(speak_audio(speech.clone(), speak_tx.clone(), sid, turn_id, text, frame_limit))));
+                    }
+                },
                 None => break "disconnected",
+            },
+            item = speak_rx.recv() => match item {
+                Some(SpeakOut::Msg(sid, msg)) if speak_active.as_ref().is_some_and(|(active, _)| *active == sid) => if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&msg)).await, Ok(Ok(()))) { break "speak delivery failed"; },
+                Some(SpeakOut::Frame(frame)) if speak_active.as_ref().is_some_and(|(active, _)| *active == frame.stream_id) => if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send_frame(&frame)).await, Ok(Ok(()))) { break "speak frame delivery failed"; },
+                Some(SpeakOut::Done(sid)) if speak_active.as_ref().is_some_and(|(active, _)| *active == sid) => { speak_active = None; },
+                _ => {},
             },
             Some(_) = requests.join_next(), if !requests.is_empty() => {},
         }
@@ -1806,6 +1910,7 @@ async fn control_connection(
     voice.clear();
     if let Some(task) = probe { task.abort(); }
     if let Some(task) = voice_task { task.abort(); let _ = task.await; }
+    if let Some((_, task)) = speak_active { task.abort(); let _ = task.await; }
     turns.disconnect(conn);
     receiver.close();
     while tokio::time::timeout(heartbeat_send_timeout, requests.join_next())
