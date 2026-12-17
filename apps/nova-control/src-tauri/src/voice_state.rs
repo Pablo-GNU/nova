@@ -4,13 +4,41 @@ pub enum Phase { #[default] Idle, Listening(u32), Transcribing(u32), Speaking(u3
 #[derive(Clone, Copy, Debug)]
 pub enum Event { Listening(u32), Transcribing(u32), Transcript(u32), ListenEnded(u32, bool), ListenLimit(u32), Speaking(u32), SpeakEndReceived(u32, bool), SpeakEnded(u32), Error, Offline }
 
-pub fn capture_stop(action: &std::sync::atomic::AtomicU8, target: u8) {
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureAction { Running, Finish, Cancel, Error, CoreEnded }
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackStatus { Running, Stopped, Error, Drained }
+
+pub fn capture_stop(action: &std::sync::atomic::AtomicU8, target: CaptureAction) {
     use std::sync::atomic::Ordering;
-    let _ = action.compare_exchange(0, target, Ordering::SeqCst, Ordering::SeqCst);
+    let _ = action.compare_exchange(CaptureAction::Running as u8, target as u8, Ordering::SeqCst, Ordering::SeqCst);
 }
 pub fn capture_core_ended(action: &std::sync::atomic::AtomicU8) {
     use std::sync::atomic::Ordering;
-    let _ = action.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| (current != 3).then_some(4));
+    let _ = action.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| (current != CaptureAction::Error as u8).then_some(CaptureAction::CoreEnded as u8));
+}
+
+pub fn capture_diagnostic(id: u32, dropped: u64) -> Option<String> {
+    (dropped != 0).then(|| format!("voice capture {id}: dropped {dropped} buffers"))
+}
+pub fn playback_diagnostic(id: u32, underruns: u64, dropped: u64) -> Option<String> {
+    (underruns != 0 || dropped != 0).then(|| format!("voice playback {id}: underruns {underruns}, dropped {dropped} samples"))
+}
+
+#[derive(Default)]
+pub struct OutputAvailability { unavailable: bool, cancelled: Option<u32> }
+impl OutputAvailability {
+    pub fn can_start(&self) -> bool { !self.unavailable }
+    pub fn fail(&mut self) -> bool { let first = !self.unavailable; self.unavailable = true; first }
+    pub fn cancel_stream(&mut self, id: u32) -> bool {
+        // Core allocates increasing speech stream IDs within a connection.
+        if self.cancelled.is_some_and(|last| id <= last) { return false; }
+        self.cancelled = Some(id); true
+    }
+    pub fn disconnect(&mut self) { self.cancelled = None; }
 }
 
 #[derive(Default)]
@@ -78,6 +106,28 @@ impl Phase {
 mod tests {
     use super::*;
     #[test]
+    fn stream_diagnostics_only_report_nonzero_counts() {
+        assert_eq!(capture_diagnostic(7, 0), None);
+        assert_eq!(capture_diagnostic(7, 2).as_deref(), Some("voice capture 7: dropped 2 buffers"));
+        assert_eq!(playback_diagnostic(8, 0, 0), None);
+        assert_eq!(playback_diagnostic(8, 1, 3).as_deref(), Some("voice playback 8: underruns 1, dropped 3 samples"));
+    }
+    #[test]
+    fn output_failure_is_reported_once_and_future_starts_are_skipped() {
+        let mut output = OutputAvailability::default();
+        assert!(output.can_start());
+        assert!(output.fail());
+        assert!(!output.can_start());
+        assert!(!output.fail());
+        assert!(!output.can_start());
+        assert!(output.cancel_stream(7));
+        assert!(!output.cancel_stream(7));
+        assert!(output.cancel_stream(8));
+        assert!(!output.cancel_stream(7));
+        output.disconnect();
+        assert!(output.cancel_stream(7));
+    }
+    #[test]
     fn startup_remembers_matching_end_only_until_reservation_is_cancelled() {
         let mut gate = CaptureGate::default();
         gate.record_end(3, "limit");
@@ -101,10 +151,10 @@ mod tests {
     fn capture_stop_and_core_end_do_not_hide_microphone_failure() {
         use std::sync::atomic::{AtomicU8, Ordering};
         let action = AtomicU8::new(0);
-        capture_stop(&action, 1);
+        capture_stop(&action, CaptureAction::Finish);
         assert_eq!(action.load(Ordering::SeqCst), 1);
         action.store(3, Ordering::SeqCst);
-        capture_stop(&action, 2);
+        capture_stop(&action, CaptureAction::Cancel);
         capture_core_ended(&action);
         assert_eq!(action.load(Ordering::SeqCst), 3);
         action.store(1, Ordering::SeqCst);

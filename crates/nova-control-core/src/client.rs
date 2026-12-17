@@ -13,8 +13,8 @@ use std::{
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 const VOICE_MINOR: u64 = 9;
-const SAMPLE_RATE: u32 = 16_000;
-const FRAME_SAMPLES: usize = 320;
+use crate::VOICE_SAMPLE_RATE as SAMPLE_RATE;
+const FRAME_SAMPLES: usize = SAMPLE_RATE as usize / 50;
 const MAX_VOICE_REFS: usize = 16;
 const VOICE_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(1);
 

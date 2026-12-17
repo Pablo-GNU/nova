@@ -71,8 +71,6 @@ impl StreamingResampler {
         self.finished = true;
         self.produce(true)
     }
-    /// Equivalent to `flush`, retained for existing callers.
-    pub fn finish(&mut self) -> Vec<i16> { self.flush() }
     fn produce(&mut self, last: bool) -> Vec<i16> {
         let limit = self.received as u128 * self.to as u128 / self.from as u128;
         let mut out = Vec::new();
@@ -82,7 +80,8 @@ impl StreamingResampler {
             let frac = (pos % self.to as u128) as f64 / self.to as f64;
             if frac != 0.0 && index + 1 >= self.received && !last { break; }
             let a = self.samples[(index - self.base) as usize] as f64;
-            let b = self.samples[(index.min(self.received - 1).saturating_add(1).min(self.received - 1) - self.base) as usize] as f64;
+            // Flush extends the last received sample when lookahead is unavailable.
+            let b = self.samples[((index + 1).min(self.received - 1) - self.base) as usize] as f64;
             out.push((a + (b - a) * frac).round() as i16);
             self.emitted += 1;
         }
@@ -92,8 +91,8 @@ impl StreamingResampler {
     }
 }
 
-pub const CHUNK_SAMPLES: usize = 320;
-pub const CAP_SAMPLES: usize = 480_000;
+pub const CHUNK_SAMPLES: usize = nova_control_core::VOICE_SAMPLE_RATE as usize / 50;
+pub const CAP_SAMPLES: usize = nova_control_core::VOICE_SAMPLE_RATE as usize * nova_control_core::VOICE_MAX_SECONDS as usize;
 
 #[derive(Default)]
 pub struct Chunker { pending: Vec<i16>, total: usize }
@@ -115,6 +114,7 @@ impl Chunker {
 }
 
 /// Playback queue, bounded to ten seconds; counters survive `clear`.
+/// The larger margin tolerates device stalls even though core sends at most one second ahead.
 pub struct JitterBuffer {
     samples: VecDeque<i16>, threshold: usize, capacity: usize,
     started: bool, last: bool, underruns: u64, dropped: u64,
@@ -175,21 +175,21 @@ mod tests {
         let mut r = StreamingResampler::new(48000, 16000).unwrap();
         let mut output = Vec::new();
         for chunk in input.chunks(137) { output.extend(r.push(chunk)); }
-        output.extend(r.finish());
+        output.extend(r.flush());
         assert_eq!(output.len(), 16000);
         let crossings = output.windows(2).filter(|w| w[0] <= 0 && w[1] > 0).count();
         assert!((439..=441).contains(&crossings));
         let mut whole = StreamingResampler::new(48000, 16000).unwrap();
-        let mut expected = whole.push(&input); expected.extend(whole.finish());
+        let mut expected = whole.push(&input); expected.extend(whole.flush());
         assert_eq!(output, expected);
         let mut up = StreamingResampler::new(16000, 48000).unwrap();
         let mut result = Vec::new();
         for chunk in output.chunks(113) { result.extend(up.push(chunk)); }
-        result.extend(up.finish());
+        result.extend(up.flush());
         assert_eq!(result.len(), 48000);
         let mut identity = StreamingResampler::new(16000, 16000).unwrap();
         assert_eq!(identity.push(&[1, 2, 3]), vec![1, 2, 3]);
-        assert!(identity.finish().is_empty());
+        assert!(identity.flush().is_empty());
     }
 
     #[test]
@@ -215,7 +215,7 @@ mod tests {
             assert!(r.flush().is_empty());
             let mut whole = StreamingResampler::new(from, to).unwrap();
             let mut expected = whole.push(&input);
-            expected.extend(whole.finish());
+            expected.extend(whole.flush());
             assert_eq!(output, expected);
         }
         assert!(StreamingResampler::new(16000, 48000).unwrap().flush().is_empty());

@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 //! Platform-independent backend building blocks for nova-control.
 
+/// Required PCM sample rate for voice streams.
+pub const VOICE_SAMPLE_RATE: u32 = 16_000;
+/// Maximum duration of one captured utterance, in seconds.
+pub const VOICE_MAX_SECONDS: u32 = 30;
+
 mod client;
 pub use client::{
     Answer, AttentionChanged, AttentionList, ChatEvent, ChatPush, ChatReply, ClientError, ConnState,

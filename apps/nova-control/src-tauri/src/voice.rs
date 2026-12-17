@@ -1,20 +1,29 @@
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering}, mpsc};
 use tauri::{Emitter, Manager};
 use nova_control_app::audio::{downmix_f32, downmix_i16, downmix_u16, Chunker, JitterBuffer, StreamingResampler};
-use nova_control_core::{ControlClient, VoiceEvent};
-use super::voice_state::{capture_core_ended, capture_stop, CaptureGate, Event, Phase};
+use nova_control_core::{ControlClient, VoiceEvent, VOICE_MAX_SECONDS, VOICE_SAMPLE_RATE};
+use super::voice_state::{capture_core_ended, capture_diagnostic, capture_stop, playback_diagnostic, CaptureAction, CaptureGate, Event, OutputAvailability, Phase, PlaybackStatus};
 
 const MIC_ERROR: &str = "Micrófono no disponible o bloqueado en Privacidad de Windows.";
 const AUDIO_ERROR: &str = "No se pudo procesar el audio. Intentá de nuevo.";
+const CAPTURE_CANCELLED: &str = "Grabación cancelada.";
 
 #[derive(Default)]
 pub struct VoiceState {
     capture: tokio::sync::Mutex<CaptureSlot>,
     playback: tokio::sync::Mutex<Option<Playback>>,
     phase: Mutex<Phase>,
+    output: Mutex<OutputAvailability>,
 }
 #[derive(Default)]
 struct CaptureSlot { gate: CaptureGate, starting_action: Option<Arc<AtomicU8>>, active: Option<Capture>, finishing: Option<(u32, Arc<AtomicU8>, Arc<AtomicBool>)> }
+impl CaptureSlot {
+    fn take_capture(&mut self) -> Option<Capture> {
+        self.gate.cancel();
+        if let Some(starting) = self.starting_action.take() { starting.store(CaptureAction::Cancel as u8, Ordering::SeqCst); }
+        self.active.take()
+    }
+}
 struct Capture { id: u32, action: Arc<AtomicU8>, core_ended: Arc<AtomicBool>, task: tauri::async_runtime::JoinHandle<Result<(), String>> }
 struct Playback {
     id: u32,
@@ -51,10 +60,10 @@ fn startup_ended(app: &tauri::AppHandle, id: u32, reason: &str) -> Result<(), St
 #[tauri::command]
 pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
     let state = app.state::<VoiceState>();
-    let action = Arc::new(AtomicU8::new(0));
+    let action = Arc::new(AtomicU8::new(CaptureAction::Running as u8));
     let (token, previous) = {
         let mut slot = state.capture.lock().await;
-        let previous = if slot.active.as_ref().is_some_and(|c| c.action.load(Ordering::SeqCst) != 0) {
+        let previous = if slot.active.as_ref().is_some_and(|c| c.action.load(Ordering::SeqCst) != CaptureAction::Running as u8) {
             slot.gate.cancel();
             slot.active.take()
         } else { None };
@@ -64,7 +73,7 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
         (token, previous)
     };
     if let Some(previous) = previous { let _ = previous.task.await; }
-    if action.load(Ordering::SeqCst) != 0 { return Err("Grabación cancelada.".into()); }
+    if action.load(Ordering::SeqCst) != CaptureAction::Running as u8 { return Err(CAPTURE_CANCELLED.into()); }
     let client = match super::bridge::client(&app) {
         Ok(c) => c,
         Err(e) => { if abandon_start(&state, token).await { transition(&app, Event::Error, Some("Sin conexión.")); } return Err(e); }
@@ -77,9 +86,9 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
             return Err(AUDIO_ERROR.into());
         }
     }
-    if action.load(Ordering::SeqCst) != 0 { return Err("Grabación cancelada.".into()); }
+    if action.load(Ordering::SeqCst) != CaptureAction::Running as u8 { return Err(CAPTURE_CANCELLED.into()); }
     let started = std::time::Instant::now();
-    let accepted = match client.listen_start(Some(30_000)).await {
+    let accepted = match client.listen_start(Some(VOICE_MAX_SECONDS * 1000)).await {
         Ok(value) => value,
         Err(_) => { if abandon_start(&state, token).await { transition(&app, Event::Error, Some(AUDIO_ERROR)); } return Err(AUDIO_ERROR.into()); }
     };
@@ -89,7 +98,7 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
         if !slot.gate.is_starting(token) {
             drop(slot);
             let _ = client.listen_cancel(id).await;
-            return Err("Grabación cancelada.".into());
+            return Err(CAPTURE_CANCELLED.into());
         }
         slot.gate.set_starting_id(token, id);
         if let Some(reason) = slot.gate.take_end(token, id) {
@@ -100,7 +109,7 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
     let (samples_tx, samples_rx) = mpsc::sync_channel::<Vec<i16>>(32);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let capture_action = action.clone();
-    std::thread::spawn(move || input_thread(capture_action, samples_tx, ready_tx));
+    std::thread::spawn(move || input_thread(id, capture_action, samples_tx, ready_tx));
     let ready = ready_rx.await;
     let mut slot = state.capture.lock().await;
     if let Some(reason) = slot.gate.take_end(token, id) {
@@ -111,7 +120,7 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
     let rate = match ready {
         Ok(Ok(rate)) => rate,
         _ => {
-            action.store(2, Ordering::SeqCst);
+            action.store(CaptureAction::Cancel as u8, Ordering::SeqCst);
             let owned = slot.gate.is_starting(token);
             if owned { slot.gate.cancel(); slot.starting_action = None; }
             drop(slot);
@@ -122,9 +131,9 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
     };
     if !slot.gate.activate(token) {
         drop(slot);
-        action.store(2, Ordering::SeqCst);
+        action.store(CaptureAction::Cancel as u8, Ordering::SeqCst);
         let _ = client.listen_cancel(id).await;
-        return Err("Grabación cancelada.".into());
+        return Err(CAPTURE_CANCELLED.into());
     }
     slot.starting_action = None;
     transition(&app, Event::Listening(id), None);
@@ -137,13 +146,11 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-async fn finish_capture(app: tauri::AppHandle, action: u8) -> Result<(), String> {
+async fn finish_capture(app: tauri::AppHandle, action: CaptureAction) -> Result<(), String> {
     let state = app.state::<VoiceState>();
     let capture = {
         let mut slot = state.capture.lock().await;
-        slot.gate.cancel();
-        if let Some(starting) = slot.starting_action.take() { starting.store(2, Ordering::SeqCst); }
-        let capture = slot.active.take();
+        let capture = slot.take_capture();
         if let Some(capture) = &capture { slot.finishing = Some((capture.id, capture.action.clone(), capture.core_ended.clone())); }
         capture
     };
@@ -155,22 +162,23 @@ async fn finish_capture(app: tauri::AppHandle, action: u8) -> Result<(), String>
     result?
 }
 #[tauri::command]
-pub async fn voice_listen_stop(app: tauri::AppHandle) -> Result<(), String> { finish_capture(app, 1).await }
+pub async fn voice_listen_stop(app: tauri::AppHandle) -> Result<(), String> { finish_capture(app, CaptureAction::Finish).await }
 #[tauri::command]
-pub async fn voice_listen_cancel(app: tauri::AppHandle) -> Result<(), String> { finish_capture(app, 2).await }
+pub async fn voice_listen_cancel(app: tauri::AppHandle) -> Result<(), String> { finish_capture(app, CaptureAction::Cancel).await }
 
 #[cfg(windows)]
-fn input_thread(action: Arc<AtomicU8>, tx: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<u32, ()>>) {
+fn input_thread(id: u32, action: Arc<AtomicU8>, tx: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<u32, ()>>) {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let dropped = Arc::new(AtomicU64::new(0));
     let result = (|| -> Result<(cpal::Stream, u32), ()> {
         let device = cpal::default_host().default_input_device().ok_or(())?;
         let config = device.default_input_config().map_err(|_| ())?;
         let rate = config.sample_rate().0;
         let channels = config.channels() as usize;
-        let dropped = Arc::new(AtomicU64::new(0));
-        let send = move |data: Vec<i16>| { if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(data) { dropped.fetch_add(1, Ordering::Relaxed); } };
+        let dropped_callback = dropped.clone();
+        let send = move |data: Vec<i16>| { if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(data) { dropped_callback.fetch_add(1, Ordering::Relaxed); } };
         let error_action = action.clone();
-        let on_error = move |_| { error_action.store(3, Ordering::SeqCst); };
+        let on_error = move |_| { error_action.store(CaptureAction::Error as u8, Ordering::SeqCst); };
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => device.build_input_stream(&config.clone().into(), move |data: &[f32], _| send(downmix_f32(data, channels)), on_error, None),
             cpal::SampleFormat::I16 => device.build_input_stream(&config.clone().into(), move |data: &[i16], _| send(downmix_i16(data, channels)), on_error, None),
@@ -180,13 +188,14 @@ fn input_thread(action: Arc<AtomicU8>, tx: mpsc::SyncSender<Vec<i16>>, ready: to
         stream.play().map_err(|_| ())?;
         Ok((stream, rate))
     })();
-    match result { Ok((stream, rate)) => { let _ = ready.send(Ok(rate)); while action.load(Ordering::SeqCst) == 0 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
+    match result { Ok((stream, rate)) => { let _ = ready.send(Ok(rate)); while action.load(Ordering::SeqCst) == CaptureAction::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
+    if let Some(message) = capture_diagnostic(id, dropped.load(Ordering::Relaxed)) { eprintln!("{message}"); }
 }
 #[cfg(not(windows))]
-fn input_thread(_: Arc<AtomicU8>, _: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<u32, ()>>) { let _ = ready.send(Err(())); }
+fn input_thread(_: u32, _: Arc<AtomicU8>, _: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<u32, ()>>) { let _ = ready.send(Err(())); }
 
 async fn capture_worker(app: tauri::AppHandle, client: Arc<ControlClient>, id: u32, rate: u32, rx: mpsc::Receiver<Vec<i16>>, action: Arc<AtomicU8>, core_ended: Arc<AtomicBool>, started: std::time::Instant) -> Result<(), String> {
-    let mut resampler = StreamingResampler::new(rate, 16_000).map_err(|_| AUDIO_ERROR.to_string())?;
+    let mut resampler = StreamingResampler::new(rate, VOICE_SAMPLE_RATE).map_err(|_| AUDIO_ERROR.to_string())?;
     let mut chunker = Chunker::new();
     let mut seq = 0;
     let error_app = app.clone();
@@ -195,8 +204,8 @@ async fn capture_worker(app: tauri::AppHandle, client: Arc<ControlClient>, id: u
     let error_core_ended = core_ended.clone();
     let result: Result<(), String> = async move {
         loop {
-            if started.elapsed() >= std::time::Duration::from_millis(30_500) { let _ = action.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst); }
-            if action.load(Ordering::SeqCst) >= 2 { break; }
+            if started.elapsed() >= std::time::Duration::from_millis(u64::from(VOICE_MAX_SECONDS) * 1000 + 500) { let _ = action.compare_exchange(CaptureAction::Running as u8, CaptureAction::Finish as u8, Ordering::SeqCst, Ordering::SeqCst); }
+            if action.load(Ordering::SeqCst) >= CaptureAction::Cancel as u8 { break; }
             match rx.try_recv() {
                 Ok(samples) => for chunk in chunker.push(&resampler.push(&samples)) {
                     // The core silently drops frames already in flight after stream end.
@@ -204,16 +213,16 @@ async fn capture_worker(app: tauri::AppHandle, client: Arc<ControlClient>, id: u
                     seq = client.send_audio(id, seq, &chunk, false).await.map_err(|_| AUDIO_ERROR.to_string())?;
                 },
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    if action.load(Ordering::SeqCst) == 0 { return Err(MIC_ERROR.into()); }
+                    if action.load(Ordering::SeqCst) == CaptureAction::Running as u8 { return Err(MIC_ERROR.into()); }
                     break;
                 },
                 Err(mpsc::TryRecvError::Empty) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
             }
         }
         match action.load(Ordering::SeqCst) {
-            2 => { if !core_ended.load(Ordering::SeqCst) { let _ = client.listen_cancel(id).await; transition(&app, Event::ListenEnded(id, false), None); } },
-            3 => return Err(MIC_ERROR.into()),
-            4 => {}, // The core already ended this stream: do not send a tail or cancel.
+            value if value == CaptureAction::Cancel as u8 => { if !core_ended.load(Ordering::SeqCst) { let _ = client.listen_cancel(id).await; transition(&app, Event::ListenEnded(id, false), None); } },
+            value if value == CaptureAction::Error as u8 => return Err(MIC_ERROR.into()),
+            value if value == CaptureAction::CoreEnded as u8 => {}, // The core already ended this stream: do not send a tail or cancel.
             _ => {
                 for chunk in chunker.push(&resampler.flush()) {
                     if core_ended.load(Ordering::SeqCst) { break; }
@@ -227,8 +236,8 @@ async fn capture_worker(app: tauri::AppHandle, client: Arc<ControlClient>, id: u
         }
         Ok(())
     }.await;
-    if error_action.load(Ordering::SeqCst) == 4 { return Ok(()); }
-    if let Err(error) = &result { error_action.store(3, Ordering::SeqCst); if !error_core_ended.load(Ordering::SeqCst) { let _ = error_client.listen_cancel(id).await; } transition(&error_app, Event::Error, Some(error)); }
+    if error_action.load(Ordering::SeqCst) == CaptureAction::CoreEnded as u8 { return Ok(()); }
+    if let Err(error) = &result { error_action.store(CaptureAction::Error as u8, Ordering::SeqCst); if !error_core_ended.load(Ordering::SeqCst) { let _ = error_client.listen_cancel(id).await; } transition(&error_app, Event::Error, Some(error)); }
     result
 }
 
@@ -236,12 +245,11 @@ pub async fn offline(app: &tauri::AppHandle) {
     let state = app.state::<VoiceState>();
     let capture = {
         let mut slot = state.capture.lock().await;
-        slot.gate.cancel();
-        if let Some(starting) = slot.starting_action.take() { starting.store(2, Ordering::SeqCst); }
-        slot.active.take()
+        slot.take_capture()
     };
-    if let Some(capture) = capture { capture.action.store(2, Ordering::SeqCst); capture.task.abort(); }
+    if let Some(capture) = capture { capture.action.store(CaptureAction::Cancel as u8, Ordering::SeqCst); capture.task.abort(); }
     if let Some(playback) = state.playback.lock().await.take() { stop_playback(&playback); }
+    state.output.lock().unwrap().disconnect();
     transition(app, Event::Offline, None);
 }
 
@@ -250,7 +258,7 @@ pub async fn voice_desync(app: &tauri::AppHandle, client: &Arc<ControlClient>) {
 }
 
 async fn cleanup_error(app: &tauri::AppHandle, client: &Arc<ControlClient>, message: &str) {
-    let _ = finish_capture(app.clone(), 2).await;
+    let _ = finish_capture(app.clone(), CaptureAction::Cancel).await;
     let state = app.state::<VoiceState>();
     if let Some(playback) = state.playback.lock().await.take() {
         stop_playback(&playback);
@@ -260,8 +268,11 @@ async fn cleanup_error(app: &tauri::AppHandle, client: &Arc<ControlClient>, mess
 }
 
 fn stop_playback(playback: &Playback) {
-    playback.action.store(1, Ordering::SeqCst);
-    if let Ok(mut jitter) = playback.jitter.lock() { jitter.clear(); }
+    playback.action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst);
+    if let Ok(mut jitter) = playback.jitter.lock() {
+        if let Some(message) = playback_diagnostic(playback.id, jitter.underruns(), jitter.dropped_samples()) { eprintln!("{message}"); }
+        jitter.clear();
+    }
 }
 
 pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, event: VoiceEvent) {
@@ -270,17 +281,25 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
         VoiceEvent::SpeakStart { stream_id, sample_rate, .. } => {
             let mut slot = state.playback.lock().await;
             if let Some(old) = slot.take() { stop_playback(&old); }
-            let action = Arc::new(AtomicU8::new(0));
+            let skip = {
+                let mut output = state.output.lock().unwrap();
+                if output.can_start() { None } else { Some(output.cancel_stream(stream_id)) }
+            };
+            if let Some(cancel) = skip {
+                if cancel { let _ = client.speak_cancel(stream_id).await; }
+                return;
+            }
+            let action = Arc::new(AtomicU8::new(PlaybackStatus::Running as u8));
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
             let thread_action = action.clone();
             std::thread::spawn(move || output_thread(thread_action, ready_tx));
             let (rate, jitter) = match ready_rx.await {
                 Ok(Ok(value)) => value,
-                _ => { action.store(1, Ordering::SeqCst); let _ = client.speak_cancel(stream_id).await; transition(app, Event::Error, Some("Altavoz no disponible.")); return; }
+                _ => { action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); let first = { let mut output = state.output.lock().unwrap(); let first = output.fail(); output.cancel_stream(stream_id); first }; let _ = client.speak_cancel(stream_id).await; if first { transition(app, Event::Error, Some("Altavoz no disponible.")); } return; }
             };
             let resampler = match StreamingResampler::new(sample_rate, rate) {
                 Ok(value) => value,
-                Err(_) => { action.store(1, Ordering::SeqCst); let _ = client.speak_cancel(stream_id).await; transition(app, Event::Error, Some(AUDIO_ERROR)); return; }
+                Err(_) => { action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); let _ = client.speak_cancel(stream_id).await; transition(app, Event::Error, Some(AUDIO_ERROR)); return; }
             };
             *slot = Some(Playback { id: stream_id, action: action.clone(), jitter, resampler });
             transition(app, Event::Speaking(stream_id), None);
@@ -290,19 +309,20 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     let status = action.load(Ordering::SeqCst);
-                    if status == 0 { continue; }
+                    if status == PlaybackStatus::Running as u8 { continue; }
                     let state = handle.state::<VoiceState>();
                     let mut slot = state.playback.lock().await;
                     if !slot.as_ref().is_some_and(|p| p.id == stream_id && Arc::ptr_eq(&p.action, &action)) { return; }
                     let playback = slot.take().unwrap();
                     stop_playback(&playback);
                     drop(slot);
-                    if status == 3 {
+                    if status == PlaybackStatus::Drained as u8 {
                         if client.speak_done(stream_id).await.is_ok() { transition(&handle, Event::SpeakEnded(stream_id), None); }
                         else { transition(&handle, Event::Error, Some(AUDIO_ERROR)); }
-                    } else if status == 2 {
+                    } else if status == PlaybackStatus::Error as u8 {
+                        let first = { let mut output = state.output.lock().unwrap(); let first = output.fail(); output.cancel_stream(stream_id); first };
                         let _ = client.speak_cancel(stream_id).await;
-                        transition(&handle, Event::Error, Some("No se pudo reproducir el audio."));
+                        if first { transition(&handle, Event::Error, Some("Altavoz no disponible.")); }
                     }
                     return;
                 }
@@ -310,7 +330,7 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
         }
         VoiceEvent::SpeakAudio { stream_id, pcm, last, .. } => {
             let mut slot = state.playback.lock().await;
-            if let Some(playback) = slot.as_mut().filter(|p| p.id == stream_id && p.action.load(Ordering::SeqCst) == 0) {
+            if let Some(playback) = slot.as_mut().filter(|p| p.id == stream_id && p.action.load(Ordering::SeqCst) == PlaybackStatus::Running as u8) {
                 let mut samples = playback.resampler.push(&pcm);
                 if last { samples.extend(playback.resampler.flush()); }
                 if let Ok(mut jitter) = playback.jitter.lock() { jitter.push(&samples); if last { jitter.mark_last(); } }
@@ -363,7 +383,7 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
                         slot.active.take()
                     } else { None }
                 };
-                if let Some(capture) = capture { capture_stop(&capture.action, 2); let _ = capture.task.await; }
+                if let Some(capture) = capture { capture_stop(&capture.action, CaptureAction::Cancel); let _ = capture.task.await; }
             } else {
                 let mut playback = state.playback.lock().await;
                 if playback.as_ref().is_some_and(|p| Some(p.id) == stream_id) {
@@ -382,7 +402,7 @@ fn fill_output<T: Copy>(output: &mut [T], channels: usize, jitter: &Mutex<Jitter
         let mut mono = vec![0; output.len() / channels];
         buffer.fill(&mut mono);
         for (frame, sample) in output.chunks_exact_mut(channels).zip(mono) { frame.fill(convert(sample)); }
-        if buffer.is_drained() { let _ = action.compare_exchange(0, 3, Ordering::SeqCst, Ordering::SeqCst); }
+        if buffer.is_drained() { let _ = action.compare_exchange(PlaybackStatus::Running as u8, PlaybackStatus::Drained as u8, Ordering::SeqCst, Ordering::SeqCst); }
     }
 }
 
@@ -398,7 +418,7 @@ fn output_thread(action: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Resu
         let callback_jitter = jitter.clone();
         let callback_action = action.clone();
         let error_action = action.clone();
-        let on_error = move |_| { let _ = error_action.compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst); };
+        let on_error = move |_| { let _ = error_action.compare_exchange(PlaybackStatus::Running as u8, PlaybackStatus::Error as u8, Ordering::SeqCst, Ordering::SeqCst); };
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => device.build_output_stream(&config.clone().into(), move |out: &mut [f32], _| fill_output(out, channels, &callback_jitter, &callback_action, 0.0, to_f32), on_error, None),
             cpal::SampleFormat::I16 => device.build_output_stream(&config.clone().into(), move |out: &mut [i16], _| fill_output(out, channels, &callback_jitter, &callback_action, 0, |v| v), on_error, None),
@@ -408,7 +428,7 @@ fn output_thread(action: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Resu
         stream.play().map_err(|_| ())?;
         Ok((stream, rate, jitter))
     })();
-    match result { Ok((stream, rate, jitter)) => { let _ = ready.send(Ok((rate, jitter))); while action.load(Ordering::SeqCst) == 0 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
+    match result { Ok((stream, rate, jitter)) => { let _ = ready.send(Ok((rate, jitter))); while action.load(Ordering::SeqCst) == PlaybackStatus::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
 }
 #[cfg(not(windows))]
 fn output_thread(_: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>), ()>>) { let _ = ready.send(Err(())); }
@@ -425,16 +445,16 @@ mod tests {
         let jitter = Mutex::new(JitterBuffer::new(10).unwrap());
         jitter.lock().unwrap().push(&[i16::MIN, 0, i16::MAX]);
         jitter.lock().unwrap().mark_last();
-        let action = AtomicU8::new(0);
+        let action = AtomicU8::new(PlaybackStatus::Running as u8);
         let held = jitter.lock().unwrap();
         let mut output = [0_u16; 6];
         fill_output(&mut output, 2, &jitter, &action, 32768, to_u16);
         assert_eq!(output, [32768; 6]);
-        assert_eq!(action.load(Ordering::SeqCst), 0);
+        assert_eq!(action.load(Ordering::SeqCst), PlaybackStatus::Running as u8);
         drop(held);
         fill_output(&mut output, 2, &jitter, &action, 32768, to_u16);
         assert_eq!(output, [0, 0, 32768, 32768, 65535, 65535]);
-        assert_eq!(action.load(Ordering::SeqCst), 3);
+        assert_eq!(action.load(Ordering::SeqCst), PlaybackStatus::Drained as u8);
     }
     #[test]
     fn pcm_output_conversions_preserve_silence_and_extremes() {

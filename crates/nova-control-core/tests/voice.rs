@@ -1,4 +1,4 @@
-use nova_control_core::{pair, ConnState, ControlClient, VoiceCommandKind, VoiceEvent};
+use nova_control_core::{pair, ConnState, ControlClient, VoiceCommandKind, VoiceEvent, VOICE_MAX_SECONDS, VOICE_SAMPLE_RATE};
 use nova_link::{Acceptor, CertStatus, Config, Event, HelloPolicy};
 use nova_pair::{connect, hex, App, Bundle};
 use nova_pki::{Ca, PkiKey};
@@ -10,6 +10,8 @@ const MAX_VOICE_REFS: usize = 16;
 
 #[tokio::test]
 async fn voice_roundtrip() {
+    assert_eq!(VOICE_MAX_SECONDS, 30);
+    assert_eq!(VOICE_SAMPLE_RATE, 16_000);
     tokio::time::timeout(Duration::from_secs(20), async {
         let tmp = tempfile::tempdir().unwrap();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
