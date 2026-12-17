@@ -76,6 +76,11 @@
     const stage=doc.getElementById('stage'), avatar=doc.getElementById('avatar'), bubble=doc.getElementById('bubble'), message=doc.getElementById('message'), choices=doc.getElementById('choices'), badge=doc.getElementById('badge'), input=doc.getElementById('input'), feedback=doc.getElementById('feedback');
     const controller=createController(transport);
     let state=reduceAvatar(undefined,{}), character='linux-1', resizeTimer, lastSize='', desiredSize, inFlight=false, retryDelay=50;
+    let following=true, streaming=false;
+    message.addEventListener('scroll',()=>{
+      if (streaming && typeof window !== 'undefined' && window.Comic)
+        following=window.Comic.shouldFollow(message.scrollTop,message.scrollHeight,message.clientHeight,true);
+    });
     function requestSize(size) {
       if (!transport.resize) return;
       const key=size.width+','+size.height;
@@ -157,7 +162,18 @@
     if (typeof window !== 'undefined') window.addEventListener('storage',e=>{if(e.key==='nova.avatar')theme();});
     if (typeof ResizeObserver !== 'undefined') { const observer=new ResizeObserver(layout); observer.observe(stage); observer.observe(bubble); }
     theme();render();
-    return {dispatch(event){state=reduceAvatar(state,event);render();},getState(){return state;}};
+    return {dispatch(event){
+      const payload=event.payload || {};
+      const chat=event.type === 'chat-event' || event.type === 'nova-push';
+      const delta=chat && payload.kind === 'delta';
+      if (delta && (!streaming || state.streamId !== payload.chat_id || state.streamType !== event.type)) following=true;
+      const scrollToBottom=following && (delta || (streaming && chat && payload.kind === 'final'));
+      if (chat && (delta || payload.kind === 'final' || payload.kind === 'error' || payload.kind === 'cancelled')) streaming=delta;
+      const top=message.scrollTop;
+      state=reduceAvatar(state,event);render();
+      if (scrollToBottom) message.scrollTop=message.scrollHeight;
+      else if (chat && (delta || payload.kind === 'final')) message.scrollTop=top;
+    },getState(){return state;}};
   }
   return {reduceAvatar,avatarGeometry,contentSize,createController,stateLabel,mount};
 });

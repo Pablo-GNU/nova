@@ -35,3 +35,15 @@ textarea,input{user-select:text;-webkit-user-select:text;cursor:text!important}
 .ask-group{margin-top:8px;padding:6px;border:2px solid var(--hot);background:var(--paper)}
 .has-asks>.balloon-bg .shape{stroke:var(--hot)}
 .ask-error{color:#a30020;font-size:12px;overflow-wrap:anywhere}
+/* Current balloons already occupy the safe space beside/above the face. History
+   balloons may expand only to the width of their own history container. */
+.frame{--table-balloon-max-width:100%}
+.history-scroll .history-item:has(table){width:max-content;min-width:80%;max-width:var(--table-balloon-max-width)}
+.history-scroll .user-history:has(table){min-width:75%}
+.nova-line>span{overflow-x:hidden}
+.history-scroll{overflow-x:hidden}
+.balloon table{border-collapse:collapse;max-width:100%;table-layout:auto}
+.balloon th,.balloon td{border:1px solid var(--ink);padding:3px 6px;overflow-wrap:break-word;word-break:normal}
+.balloon th{text-align:center}
+.balloon span :is(h1,h2,h3,h4,h5,h6){font:inherit;font-weight:800;text-transform:none;line-height:1.28;margin:0.35em 0}
+

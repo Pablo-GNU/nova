@@ -33,6 +33,13 @@ function renderMarkdown(text) {
       }
       result += '</tbody></table>'; previousText = false; continue;
     }
+    const heading = line.match(/^ {0,3}(#{1,6})[ \t]+(.+?)\s*$/);
+    if (heading) {
+      if (list) { result += `</${list}>`; list = null; }
+      const level = heading[1].length;
+      result += `<h${level}>${inline(heading[2])}</h${level}>`;
+      previousText = false; continue;
+    }
     const match = line.match(/^\s*(?:(-)|\d+\.)\s+(.+)$/);
     const kind = match ? (match[1] ? 'ul' : 'ol') : null;
     if (list && list !== kind) { result += `</${list}>`; list = null; }

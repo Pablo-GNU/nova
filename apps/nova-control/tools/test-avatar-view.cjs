@@ -22,6 +22,17 @@ class Element {
  assert.match(e.message.innerHTML,/<table>.*<strong>ok<\/strong>.*<\/table>/);
  await wait();assert.deepEqual(calls.at(-1),[452,362]);
  e.message.tables=[{scrollWidth:900,style:{}}];view.dispatch({type:'chat-event',payload:{kind:'final',text:'large table'}});await wait();assert.deepEqual(calls.at(-1),[580,362]);
+ e.message.tables=[]; Object.assign(e.message,{scrollTop:0,scrollHeight:100,clientHeight:20});
+ view.dispatch({type:'chat-event',payload:{kind:'delta',chat_id:1,text:'first'}});
+ assert.equal(e.message.scrollTop,100,'first delta follows bottom');
+ e.message.scrollHeight=120;view.dispatch({type:'chat-event',payload:{kind:'delta',chat_id:1,text:' second'}});
+ assert.equal(e.message.scrollTop,120,'growth follows bottom');
+ e.message.scrollTop=30;e.message.handlers.scroll({currentTarget:e.message});e.message.scrollHeight=150;
+ view.dispatch({type:'chat-event',payload:{kind:'delta',chat_id:1,text:' third'}});
+ assert.equal(e.message.scrollTop,30,'manual scroll up preserved');
+ e.message.scrollTop=127;e.message.handlers.scroll({currentTarget:e.message});e.message.scrollHeight=180;
+ view.dispatch({type:'chat-event',payload:{kind:'delta',chat_id:1,text:' fourth'}});
+ assert.equal(e.message.scrollTop,180,'return to bottom resumes following');
  const css=fs.readFileSync(path.join(__dirname,'../dist/avatar.css'),'utf8');
  assert.match(css,/#message\{[^}]*overflow-x:hidden/);
  assert.match(css,/#message table\{[^}]*table-layout:auto/);

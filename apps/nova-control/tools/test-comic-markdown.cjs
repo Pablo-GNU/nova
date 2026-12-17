@@ -14,4 +14,6 @@ assert.equal(render('- one\nafter\nnext'), '<ul><li>one</li></ul>after<br>next')
 assert.equal(render('| Nodo | Estado |\n| :--- | ---: |\n| **uno** | `a|b` |'), '<table><thead><tr><th style="text-align:left"> Nodo </th><th style="text-align:right"> Estado </th></tr></thead><tbody><tr><td style="text-align:left"> <strong>uno</strong> </td><td style="text-align:right"> <code>a|b</code> </td></tr></tbody></table>');
 assert.equal(render('uno | dos'), 'uno | dos');
 assert.match(render('| <img> | x |\n| --- | --- |\n| & | y |'), /&lt;img&gt;.*&amp;/);
-console.log('markdown: 9 passed');
+for (let level = 1; level <= 6; level++) assert.equal(render('#'.repeat(level) + ' 🧠 Inteligencia & <nova>'), `<h${level}>🧠 Inteligencia &amp; &lt;nova&gt;</h${level}>`);
+assert.equal(render('text # tag\n`# code`\n####### not heading'), 'text # tag<br><code># code</code><br>####### not heading');
+console.log('markdown headings and existing cases passed');
