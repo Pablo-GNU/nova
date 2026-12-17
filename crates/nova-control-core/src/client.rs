@@ -187,6 +187,23 @@ pub enum VoiceEvent {
     VoiceRejected { command: VoiceCommandKind, stream_id: Option<u32>, code: String, message: String },
 }
 
+fn voice_command_identity(message: &Message) -> Result<(VoiceCommandKind, Option<u32>), ClientError> {
+    match message {
+        Message::ControlVoiceSet(_) => Ok((VoiceCommandKind::SetVoice, None)),
+        Message::ControlListenCancel(m) => Ok((VoiceCommandKind::ListenCancel, Some(m.stream_id))),
+        Message::ControlSpeakCancel(m) => Ok((VoiceCommandKind::SpeakCancel, Some(m.stream_id))),
+        Message::ControlSpeakDone(m) => Ok((VoiceCommandKind::SpeakDone, Some(m.stream_id))),
+        _ => Err(ClientError::Protocol("invalid fire-and-forget voice command".into())),
+    }
+}
+
+fn prepare_voice_message(message: &Message, ack: oneshot::Sender<Result<(), ClientError>>) -> Option<(VoiceCommandKind, Option<u32>, oneshot::Sender<Result<(), ClientError>>)> {
+    match voice_command_identity(message) {
+        Ok((command, stream_id)) => Some((command, stream_id, ack)),
+        Err(error) => { let _ = ack.send(Err(error)); None }
+    }
+}
+
 struct VoiceCmd {
     epoch: u64,
     kind: VoiceCmdKind,
@@ -1009,14 +1026,8 @@ async fn run(
                             let VoiceCmd { kind, ack, .. } = cmd;
                             match kind {
                                 VoiceCmdKind::Msg(message) => {
+                                    let Some((command, stream_id, ack)) = prepare_voice_message(&message, ack) else { continue; };
                                     let id = match next_id() { Ok(id) => id, Err(e) => { let _ = ack.send(Err(e)); continue; } };
-                                    let (command, stream_id) = match &message {
-                                        Message::ControlVoiceSet(_) => (VoiceCommandKind::SetVoice, None),
-                                        Message::ControlListenCancel(m) => (VoiceCommandKind::ListenCancel, Some(m.stream_id)),
-                                        Message::ControlSpeakCancel(m) => (VoiceCommandKind::SpeakCancel, Some(m.stream_id)),
-                                        Message::ControlSpeakDone(m) => (VoiceCommandKind::SpeakDone, Some(m.stream_id)),
-                                        _ => unreachable!("only fire-and-forget voice messages are queued"),
-                                    };
                                     let env = Envelope::new(&id, &hello.node_id, None, message);
                                     if voice_refs.len() == MAX_VOICE_REFS { voice_refs.pop_front(); }
                                     voice_refs.push_back((id, command, stream_id));
@@ -1455,6 +1466,18 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn invalid_voice_command_is_rejected_on_ack() {
+        let (ack, result) = oneshot::channel();
+        assert!(prepare_voice_message(&Message::ControlSettingsGet(nova_proto::ControlSettingsGet {}), ack).is_none());
+        assert_eq!(result.await.unwrap(), Err(ClientError::Protocol("invalid fire-and-forget voice command".into())));
+    }
+    #[test]
+    fn voice_command_identity_rejects_non_voice_messages() {
+        assert_eq!(voice_command_identity(&Message::ControlVoiceSet(nova_proto::ControlVoiceSet { speak: true })), Ok((VoiceCommandKind::SetVoice, None)));
+        assert_eq!(voice_command_identity(&Message::ControlListenCancel(nova_proto::ControlListenCancel { stream_id: 17 })), Ok((VoiceCommandKind::ListenCancel, Some(17))));
+        assert_eq!(voice_command_identity(&Message::ControlSettingsGet(nova_proto::ControlSettingsGet {})), Err(ClientError::Protocol("invalid fire-and-forget voice command".into())));
+    }
     #[test]
     fn address_hosts_strip_ipv6_brackets() {
         assert_eq!(address_host("[::1]:7443"), Some("::1"));

@@ -14,6 +14,7 @@ pub struct VoiceState {
     playback: tokio::sync::Mutex<Option<Playback>>,
     phase: Mutex<Phase>,
     output: Mutex<OutputAvailability>,
+    capture_finished: tokio::sync::Notify,
 }
 #[derive(Default)]
 struct CaptureSlot { gate: CaptureGate, starting_action: Option<Arc<AtomicU8>>, active: Option<Capture>, finishing: Option<(u32, Arc<AtomicU8>, Arc<AtomicBool>)> }
@@ -57,20 +58,37 @@ fn startup_ended(app: &tauri::AppHandle, id: u32, reason: &str) -> Result<(), St
     if reason == "error" { Err(AUDIO_ERROR.into()) } else { Ok(()) }
 }
 
+async fn wait_for_finishing(slot: &tokio::sync::Mutex<CaptureSlot>, notify: &tokio::sync::Notify, timeout: std::time::Duration) -> bool {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if slot.lock().await.finishing.is_none() { break; }
+            notified.await;
+        }
+    }).await.is_ok()
+}
+
 #[tauri::command]
 pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
     let state = app.state::<VoiceState>();
     let action = Arc::new(AtomicU8::new(CaptureAction::Running as u8));
-    let (token, previous) = {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let (token, previous) = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !wait_for_finishing(&state.capture, &state.capture_finished, remaining).await {
+            return Err("Ya hay una grabación en curso.".into());
+        }
         let mut slot = state.capture.lock().await;
+        if slot.finishing.is_some() { continue; }
         let previous = if slot.active.as_ref().is_some_and(|c| c.action.load(Ordering::SeqCst) != CaptureAction::Running as u8) {
             slot.gate.cancel();
             slot.active.take()
         } else { None };
-        if slot.finishing.is_some() { return Err("Ya hay una grabación en curso.".into()); }
         let token = slot.gate.reserve().ok_or_else(|| "Ya hay una grabación en curso.".to_string())?;
         slot.starting_action = Some(action.clone());
-        (token, previous)
+        break (token, previous);
     };
     if let Some(previous) = previous { let _ = previous.task.await; }
     if action.load(Ordering::SeqCst) != CaptureAction::Running as u8 { return Err(CAPTURE_CANCELLED.into()); }
@@ -156,10 +174,16 @@ async fn finish_capture(app: tauri::AppHandle, action: CaptureAction) -> Result<
     };
     let Some(capture) = capture else { return Ok(()); };
     capture_stop(&capture.action, action);
-    let result = capture.task.await.map_err(|_| AUDIO_ERROR.to_string());
-    let mut slot = state.capture.lock().await;
-    if slot.finishing.as_ref().is_some_and(|(_, action, _)| Arc::ptr_eq(action, &capture.action)) { slot.finishing = None; }
-    result?
+    // The supervisor owns and joins the capture even if the command caller goes away.
+    let (done, result) = tokio::sync::oneshot::channel();
+    tauri::async_runtime::spawn(async move {
+        let outcome = capture.task.await.map_err(|_| AUDIO_ERROR.to_string()).and_then(|result| result);
+        let state = app.state::<VoiceState>();
+        let mut slot = state.capture.lock().await;
+        if slot.finishing.as_ref().is_some_and(|(_, action, _)| Arc::ptr_eq(action, &capture.action)) { slot.finishing = None; state.capture_finished.notify_waiters(); }
+        let _ = done.send(outcome);
+    });
+    result.await.map_err(|_| AUDIO_ERROR.to_string())?
 }
 #[tauri::command]
 pub async fn voice_listen_stop(app: tauri::AppHandle) -> Result<(), String> { finish_capture(app, CaptureAction::Finish).await }
@@ -281,22 +305,15 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
         VoiceEvent::SpeakStart { stream_id, sample_rate, .. } => {
             let mut slot = state.playback.lock().await;
             if let Some(old) = slot.take() { stop_playback(&old); }
-            let skip = {
-                let mut output = state.output.lock().unwrap();
-                if output.can_start() { None } else { Some(output.cancel_stream(stream_id)) }
-            };
-            if let Some(cancel) = skip {
-                if cancel { let _ = client.speak_cancel(stream_id).await; }
-                return;
-            }
             let action = Arc::new(AtomicU8::new(PlaybackStatus::Running as u8));
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
             let thread_action = action.clone();
             std::thread::spawn(move || output_thread(thread_action, ready_tx));
             let (rate, jitter) = match ready_rx.await {
                 Ok(Ok(value)) => value,
-                _ => { action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); let first = { let mut output = state.output.lock().unwrap(); let first = output.fail(); output.cancel_stream(stream_id); first }; let _ = client.speak_cancel(stream_id).await; if first { transition(app, Event::Error, Some("Altavoz no disponible.")); } return; }
+                _ => { action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); let first = state.output.lock().unwrap().fail(); let _ = client.speak_cancel(stream_id).await; if first { transition(app, Event::Error, Some("Altavoz no disponible.")); } return; }
             };
+            state.output.lock().unwrap().opened();
             let resampler = match StreamingResampler::new(sample_rate, rate) {
                 Ok(value) => value,
                 Err(_) => { action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); let _ = client.speak_cancel(stream_id).await; transition(app, Event::Error, Some(AUDIO_ERROR)); return; }
@@ -320,9 +337,8 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
                         if client.speak_done(stream_id).await.is_ok() { transition(&handle, Event::SpeakEnded(stream_id), None); }
                         else { transition(&handle, Event::Error, Some(AUDIO_ERROR)); }
                     } else if status == PlaybackStatus::Error as u8 {
-                        let first = { let mut output = state.output.lock().unwrap(); let first = output.fail(); output.cancel_stream(stream_id); first };
                         let _ = client.speak_cancel(stream_id).await;
-                        if first { transition(&handle, Event::Error, Some("Altavoz no disponible.")); }
+                        transition(&handle, Event::Error, Some("No se pudo reproducir el audio."));
                     }
                     return;
                 }
@@ -440,6 +456,24 @@ fn to_f32(sample: i16) -> f32 { sample as f32 / 32768.0 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn starting_waits_for_finishing_capture_without_taking_it() {
+        let slot = Arc::new(tokio::sync::Mutex::new(CaptureSlot::default()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        assert!(wait_for_finishing(&slot, &notify, std::time::Duration::from_millis(50)).await);
+        slot.lock().await.finishing = Some((7, Arc::new(AtomicU8::new(1)), Arc::new(AtomicBool::new(false))));
+        assert!(!wait_for_finishing(&slot, &notify, std::time::Duration::from_millis(5)).await);
+        assert!(slot.lock().await.finishing.is_some());
+        let other_slot = slot.clone();
+        let other_notify = notify.clone();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            other_slot.lock().await.finishing = None;
+            other_notify.notify_waiters();
+        });
+        assert!(wait_for_finishing(&slot, &notify, std::time::Duration::from_secs(1)).await);
+        task.await.unwrap();
+    }
     #[test]
     fn output_duplicates_mono_and_uses_silence_on_contention() {
         let jitter = Mutex::new(JitterBuffer::new(10).unwrap());

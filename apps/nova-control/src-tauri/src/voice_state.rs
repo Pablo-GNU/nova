@@ -29,16 +29,11 @@ pub fn playback_diagnostic(id: u32, underruns: u64, dropped: u64) -> Option<Stri
 }
 
 #[derive(Default)]
-pub struct OutputAvailability { unavailable: bool, cancelled: Option<u32> }
+pub struct OutputAvailability { notice_shown: bool }
 impl OutputAvailability {
-    pub fn can_start(&self) -> bool { !self.unavailable }
-    pub fn fail(&mut self) -> bool { let first = !self.unavailable; self.unavailable = true; first }
-    pub fn cancel_stream(&mut self, id: u32) -> bool {
-        // Core allocates increasing speech stream IDs within a connection.
-        if self.cancelled.is_some_and(|last| id <= last) { return false; }
-        self.cancelled = Some(id); true
-    }
-    pub fn disconnect(&mut self) { self.cancelled = None; }
+    pub fn fail(&mut self) -> bool { let first = !self.notice_shown; self.notice_shown = true; first }
+    pub fn opened(&mut self) { self.notice_shown = false; }
+    pub fn disconnect(&mut self) { self.opened(); }
 }
 
 #[derive(Default)]
@@ -113,19 +108,14 @@ mod tests {
         assert_eq!(playback_diagnostic(8, 1, 3).as_deref(), Some("voice playback 8: underruns 1, dropped 3 samples"));
     }
     #[test]
-    fn output_failure_is_reported_once_and_future_starts_are_skipped() {
+    fn output_open_failure_is_noticed_once_until_success_or_reconnect() {
         let mut output = OutputAvailability::default();
-        assert!(output.can_start());
         assert!(output.fail());
-        assert!(!output.can_start());
         assert!(!output.fail());
-        assert!(!output.can_start());
-        assert!(output.cancel_stream(7));
-        assert!(!output.cancel_stream(7));
-        assert!(output.cancel_stream(8));
-        assert!(!output.cancel_stream(7));
+        output.opened();
+        assert!(output.fail());
         output.disconnect();
-        assert!(output.cancel_stream(7));
+        assert!(output.fail());
     }
     #[test]
     fn startup_remembers_matching_end_only_until_reservation_is_cancelled() {
