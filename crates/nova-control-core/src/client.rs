@@ -175,6 +175,7 @@ pub enum Answer {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceEvent {
+    ListenEnded { stream_id: u32, reason: String },
     Transcript { stream_id: u32, text: String },
     SpeakStart { turn_id: u64, stream_id: u32, sample_rate: u32, text: String },
     SpeakAudio { stream_id: u32, seq: u32, pcm: Vec<i16>, last: bool },
@@ -216,6 +217,11 @@ fn route_voice(env: &Envelope, tx: &broadcast::Sender<VoiceEvent>, speak: &mut O
         }
     }
     let event = match &env.message {
+        Message::ControlListenEnd(end) => {
+            use nova_proto::ControlListenEndReason::*;
+            let reason = match end.reason { Limit => "limit", Cancelled => "cancelled", Error => "error", Unknown => "unknown" };
+            VoiceEvent::ListenEnded { stream_id: end.stream_id, reason: reason.into() }
+        },
         Message::ControlTranscript(t) if t.final_ => VoiceEvent::Transcript { stream_id: t.stream_id, text: t.text.clone() },
         Message::ControlTranscript(_) => return true,
         Message::ControlSpeakStart(s) => { *speak = Some(s.stream_id); VoiceEvent::SpeakStart { turn_id: s.turn_id, stream_id: s.stream_id, sample_rate: s.sample_rate, text: s.text.clone() } },

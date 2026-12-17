@@ -66,6 +66,10 @@ async fn voice_roundtrip() {
             session.send(&Envelope::new("reject", "core", Some(request.id), Message::ControlListenReject(ControlListenReject { reason: ControlListenRejectReason::Busy }))).await.unwrap();
         });
         assert!(matches!(rejected, Err(nova_control_core::ClientError::Core { code, .. }) if code == "busy"));
+        for (stream_id, reason, expected) in [(7, ControlListenEndReason::Limit, "limit"), (8, ControlListenEndReason::Cancelled, "cancelled"), (9, ControlListenEndReason::Error, "error")] {
+            session.send(&Envelope::new("listen-end", "core", None, Message::ControlListenEnd(ControlListenEnd { stream_id, reason }))).await.unwrap();
+            assert_eq!(voice.recv().await.unwrap(), VoiceEvent::ListenEnded { stream_id, reason: expected.into() });
+        }
         session.send(&Envelope::new("partial", "core", None, Message::ControlTranscript(ControlTranscript { stream_id: 7, text: "partial".into(), final_: false, provider: None }))).await.unwrap();
         session.send(&Envelope::new("transcript", "core", None, Message::ControlTranscript(ControlTranscript { stream_id: 7, text: "hello".into(), final_: true, provider: None }))).await.unwrap();
         session.send(&Envelope::new("start", "core", None, Message::ControlSpeakStart(ControlSpeakStart { turn_id: 9, stream_id: 10, codec: "pcm16".into(), sample_rate: 16000, text: "hi".into() }))).await.unwrap();

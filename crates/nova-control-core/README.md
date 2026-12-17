@@ -9,8 +9,9 @@ should send 20 ms chunks. `listen_cancel`, `speak_cancel`, and `speak_done` cont
 streams. These three commands and `set_voice` are fire-and-forget: they succeed once
 written, and a correlated core error arrives as `VoiceEvent::VoiceRejected`. Only the
 16 most recent outstanding command references are tracked; errors for older references
-are silently dropped. `subscribe_voice` receives final transcripts and speech start,
-audio, and end events; lagging subscribers can miss events. The ESP client can mirror
+are silently dropped. `subscribe_voice` receives `VoiceEvent::ListenEnded` with the
+stream ID and wire reason (`limit`, `cancelled`, or `error`), final
+transcripts, and speech start, audio, and end events; lagging subscribers can miss events. The ESP client can mirror
 the same protocol without additional codecs.
 
 Rust backend for nova-control without a Tauri dependency. `state_path` resolves a
