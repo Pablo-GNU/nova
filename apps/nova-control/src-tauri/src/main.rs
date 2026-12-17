@@ -10,6 +10,23 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Manager, WindowEvent,
 };
+#[cfg(test)]
+mod avatar_position_tests {
+    use super::avatar_position;
+
+    #[test]
+    fn positions_at_bottom_right_of_work_area() {
+        assert_eq!(avatar_position((0, 0), (1920, 1040), (509, 420)), (1411, 620));
+        assert_eq!(avatar_position((-1920, -50), (1920, 1000), (600, 500)), (-600, 450));
+        assert_eq!(avatar_position((10, 20), (300, 200), (509, 420)), (10, 20));
+    }
+}
+
+fn avatar_position(origin: (i32, i32), area: (u32, u32), window: (u32, u32)) -> (i32, i32) {
+    (origin.0.saturating_add(area.0.saturating_sub(window.0).min(i32::MAX as u32) as i32),
+     origin.1.saturating_add(area.1.saturating_sub(window.1).min(i32::MAX as u32) as i32))
+}
+
 static PENDING: AtomicBool = AtomicBool::new(false);
 static UNSEEN: AtomicBool = AtomicBool::new(false);
 
@@ -73,6 +90,14 @@ fn main() {
             show_main(app)
         }))
         .setup(|app| {
+            if let Some(window) = app.get_webview_window("avatar") {
+                if let Some(monitor) = window.primary_monitor()? {
+                    let work = monitor.work_area();
+                    let size = window.outer_size()?;
+                    let (x, y) = avatar_position((work.position.x, work.position.y), (work.size.width, work.size.height), (size.width, size.height));
+                    window.set_position(tauri::PhysicalPosition::new(x, y))?;
+                }
+            }
             let open = MenuItem::with_id(app, "open", "Abrir", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Cerrar app", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;

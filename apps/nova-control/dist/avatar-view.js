@@ -1,6 +1,6 @@
-// The native window adapter supplies this interface in T10b-2.
-window.avatarView = window.Avatar.mount(document, window.avatarTransport || {
-  send: async () => { throw new Error('Transporte no disponible'); },
-  answer: async () => { throw new Error('Transporte no disponible'); },
-  resolve: async () => { throw new Error('Transporte no disponible'); }
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+window.avatarView = window.Avatar.mount(document, window.AvatarNative.createTransport(invoke));
+window.AvatarNative.connect(window.avatarView, listen, invoke).catch(error => {
+  document.getElementById('feedback').textContent = String(error);
 });

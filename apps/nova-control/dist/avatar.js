@@ -54,7 +54,8 @@
         if (!ask.options.includes(choice)) return;
         const key = JSON.stringify([ask.node,ask.session,ask.question_id]);
         let entry = answers.get(key);
-        if (!entry) { entry = {busy:false,answered:false,resolved:false}; answers.set(key,entry); }
+        if (!entry) { entry = {busy:false,answered:ask.answered === true,resolved:false,choice:ask.choice}; answers.set(key,entry); }
+        if (ask.answered === true) entry.answered = true;
         if (entry.busy || entry.resolved) return;
         entry.busy = true;
         try {

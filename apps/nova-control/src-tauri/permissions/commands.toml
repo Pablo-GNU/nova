@@ -1,0 +1,9 @@
+[[permission]]
+identifier = "main-commands"
+description = "Commands used by the main Nova window"
+commands.allow = ["bridge_snapshot", "conversation_list", "conversation_new", "conversation_switch", "chat_send", "chat_cancel", "answer_ask", "resolve_ask", "presence"]
+
+[[permission]]
+identifier = "avatar-commands"
+description = "Snapshot and chat/answer commands used by the avatar"
+commands.allow = ["bridge_snapshot", "chat_send", "answer_ask", "resolve_ask"]
