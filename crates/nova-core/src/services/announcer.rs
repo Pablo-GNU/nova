@@ -32,6 +32,7 @@ pub(crate) trait Speaker: Send + Sync {
     fn speak(&self, prompt: String) -> mpsc::Receiver<SpeakEvent>;
 }
 pub(crate) trait Delivery: Send + Sync {
+    fn refresh(&self, summaries: &mut std::collections::HashMap<i64, AttentionItemSummary>) -> bool;
     fn online(&self) -> bool;
     fn start(self: Arc<Self>, asks: Vec<nova_proto::PushAsk>) -> Box<dyn DeliverySession>;
 }
@@ -85,6 +86,17 @@ pub(crate) async fn run(
             },
             _ = async { tokio::time::sleep_until(tokio::time::Instant::from_std(deadline.unwrap())).await }, if deadline.is_some() => {
                 if let Decision::Announce(mut ids) = state.decide(Instant::now()) {
+                    // Feed events establish order, not freshness. Retry rather than send stale options.
+                    if !delivery.refresh(&mut summaries) {
+                        retry_at = Instant::now().checked_add(retry);
+                        continue;
+                    }
+                    ids.retain(|id| {
+                        if summaries.contains_key(id) { return true; }
+                        state.item_removed(*id);
+                        false
+                    });
+                    if ids.is_empty() { continue; }
                     // Only actionable asks consume wire capacity; retain the preceding notices.
                     let mut asks = 0;
                     let end = ids.iter().position(|id| {
@@ -203,6 +215,9 @@ mod tests {
         }
     }
     impl Delivery for Fake {
+        fn refresh(&self, _: &mut std::collections::HashMap<i64, AttentionItemSummary>) -> bool {
+            true
+        }
         fn online(&self) -> bool {
             self.online.load(Ordering::SeqCst)
         }
@@ -402,6 +417,9 @@ mod tests {
         }
     }
     impl Delivery for Controlled {
+        fn refresh(&self, _: &mut std::collections::HashMap<i64, AttentionItemSummary>) -> bool {
+            true
+        }
         fn online(&self) -> bool {
             self.online.load(Ordering::SeqCst)
         }

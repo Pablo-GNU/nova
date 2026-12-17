@@ -682,6 +682,17 @@ impl crate::services::announcer::Delivery for AnnouncerDelivery {
     fn online(&self) -> bool {
         self.0.lock().is_ok_and(|g| !g.7.is_empty())
     }
+    fn refresh(&self, summaries: &mut HashMap<i64, crate::services::announcer::AttentionItemSummary>) -> bool {
+        if !self.online() { return false; }
+        let Some(rows) = self.0.lock().ok().and_then(|g| g.0.list_attention(true).ok()) else {
+            return false;
+        };
+        summaries.clear();
+        for row in rows {
+            summaries.insert(row.id, attention_summary(row));
+        }
+        true
+    }
     fn start(self: Arc<Self>, asks: Vec<nova_proto::PushAsk>) -> Box<dyn crate::services::announcer::DeliverySession> {
         let controls = self
             .0
@@ -803,12 +814,25 @@ fn send_presence(tx: &mpsc::Sender<crate::services::announcer::ConvEvent>, activ
     let _ = tx.try_send(crate::services::announcer::ConvEvent::Presence(active));
 }
 
+fn attention_summary(item: crate::storage::Attention) -> crate::services::announcer::AttentionItemSummary {
+    crate::services::announcer::AttentionItemSummary {
+        id: item.id,
+        node: item.node,
+        session: item.session,
+        kind: item.kind,
+        title: item.title,
+        detail: item.detail,
+        question_id: item.question_id,
+        options: item.options,
+    }
+}
+
 async fn attention_feed(
     shared: Shared,
     sender: mpsc::Sender<crate::services::announcer::ItemEvent>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    use crate::services::announcer::{AttentionItemSummary, ItemEvent};
+    use crate::services::announcer::ItemEvent;
     let mut changes = shared
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -831,16 +855,7 @@ async fn attention_feed(
             }
             for item in items {
                 if sender
-                    .send(ItemEvent::Open(AttentionItemSummary {
-                        id: item.id,
-                        node: item.node,
-                        session: item.session,
-                        kind: item.kind,
-                        title: item.title,
-                        detail: item.detail,
-                        question_id: item.question_id,
-                        options: item.options,
-                    }))
+                    .send(ItemEvent::Open(attention_summary(item)))
                     .await
                     .is_err()
                 {
@@ -2066,6 +2081,71 @@ async fn forward_unwritten(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn announcement_refreshes_options_without_a_second_feed_event() {
+        use crate::services::announcer::{self, ItemEvent, SpeakEvent, Speaker};
+        struct Echo;
+        impl Speaker for Echo {
+            fn speak(&self, prompt: String) -> mpsc::Receiver<SpeakEvent> {
+                let (tx, rx) = mpsc::channel(1);
+                tx.try_send(SpeakEvent::Final { text: prompt, aborted: false }).unwrap();
+                rx
+            }
+        }
+        let store = Store::open_in_memory().unwrap();
+        let (mut row, _) = store.upsert_attention(&crate::storage::Attention {
+            id: 0, node: "node".into(), session: "session".into(), kind: "needs_you".into(),
+            title: "before".into(), cwd: "/tmp".into(), detail: None,
+            question_id: Some("q1".into()), options: Some(vec!["old".into(), "skip".into()]),
+            since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None,
+        }).unwrap();
+        let (sender, mut receiver) = mpsc::channel(2);
+        let shared: Shared = Arc::new(Mutex::new((
+            store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT,
+            HashMap::new(), INVENTORY_TIMEOUT,
+            HashMap::from([("test".into(), ControlEntry {
+                sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()),
+            })]),
+            tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0,
+        )));
+        // Confirm discovery, then stop the feed before updating SQLite.
+        let (tx, mut rx) = mpsc::channel(1);
+        let (stop, shutdown) = watch::channel(false);
+        let feed = tokio::spawn(attention_feed(shared.clone(), tx, shutdown));
+        let stale = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(&stale, ItemEvent::Open(item) if item.id == row.id && item.title == "before"));
+        stop.send(true).unwrap();
+        feed.await.unwrap();
+        row.options = Some(vec!["yes".into(), "no".into()]);
+        row.question_id = Some("q2".into());
+        row.title = "after".into();
+        row.updated_at = 2;
+        let (saved, inserted) = shared.lock().unwrap().0.upsert_attention(&row).unwrap();
+        assert!(!inserted);
+        assert_eq!(saved.id, row.id);
+
+        let (items, input) = mpsc::channel(1);
+        items.try_send(stale).unwrap();
+        let (done, shutdown) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(announcer::run(
+            Duration::ZERO, input, mpsc::channel(1).1, Arc::new(Echo),
+            Arc::new(AnnouncerDelivery(shared)), shutdown,
+        ));
+        let envelope = tokio::time::timeout(Duration::from_secs(3), receiver.recv()).await.unwrap().unwrap();
+        done.send(()).unwrap();
+        task.await.unwrap();
+        let Message::ControlChatPush(push) = envelope.message else { panic!("expected push") };
+        let asks = push.asks.unwrap();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].attention_id, row.id);
+        assert_eq!(asks[0].options, row.options.unwrap());
+        assert_eq!(asks[0].question_id, "q2");
+        assert_eq!(asks[0].title, "after");
+        let prompt = push.text.unwrap();
+        assert!(prompt.contains("after") && prompt.contains("q2"));
+        assert!(!prompt.contains("before") && !prompt.contains("q1"));
+    }
 
     #[tokio::test]
     async fn announcement_slow_control_receives_complete_stream() {
