@@ -1,5 +1,5 @@
 //! FIFO scheduling for control chat turns.
-use std::{collections::VecDeque, future::Future, sync::{Arc, Mutex, Weak}};
+use std::{collections::{HashSet, VecDeque}, future::Future, sync::{Arc, Mutex, Weak}};
 use tokio::sync::{mpsc, watch, Notify};
 use nova_proto::{ControlTextInput, ControlTextReply, ControlTextReplyKind, ControlTurnEvent, ControlTurnEventKind, Envelope, Message};
 use super::ServiceError;
@@ -7,6 +7,7 @@ use super::ServiceError;
 pub(crate) const MAX_QUEUED_TURNS: usize = 32;
 pub(crate) const TURN_EVENTS_MINOR: u64 = 8;
 const MAX_BUFFERED_DELTAS: usize = 8;
+const MAX_OUTBOX_MESSAGES: usize = 256;
 const CANCEL_GRACE: std::time::Duration = crate::daemon::serve::TURN_CANCEL_GRACE;
 
 pub(crate) struct Turn {
@@ -21,16 +22,19 @@ pub(crate) struct Turn {
 
 struct OutboxState {
     messages: VecDeque<Envelope>,
-    dropped_logged: bool,
+    dropped_turns: HashSet<Option<u64>>,
     senders: usize,
     stopped: bool,
+    lagging: bool,
 }
 struct Outbox {
     state: Mutex<OutboxState>,
     wake: Notify,
+    id: String,
+    disconnect: Arc<Notify>,
 }
 
-pub(crate) type PeerSnapshot = Arc<dyn Fn() -> Vec<(String, mpsc::Sender<Envelope>)> + Send + Sync>;
+pub(crate) type PeerSnapshot = Arc<dyn Fn() -> Vec<(String, u64, mpsc::Sender<Envelope>, Arc<Notify>)> + Send + Sync>;
 
 pub(crate) struct TurnSender { outbox: Arc<Outbox>, fan: Option<Arc<Fan>> }
 struct Fan { turn_id: u64, origin: String, origin_events: bool, peers: Vec<TurnSender> }
@@ -53,13 +57,28 @@ fn delta_class(message: &Envelope) -> Option<(u8, Option<u64>)> {
 impl TurnSender {
     fn push(&self, message: Envelope) {
         let mut state = self.outbox.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.lagging { return; }
         if let Some(class) = delta_class(&message) {
             if state.messages.iter().filter(|m| delta_class(m) == Some(class)).count() >= MAX_BUFFERED_DELTAS {
                 if let Some(index) = state.messages.iter().position(|m| delta_class(m) == Some(class)) { state.messages.remove(index); }
-                if !state.dropped_logged { eprintln!("turn outbox: dropping oldest delta for slow control"); state.dropped_logged = true; }
+                if state.dropped_turns.insert(class.1) { eprintln!("turn outbox: control {} turn_id={}: dropping oldest delta", self.outbox.id, class.1.map_or_else(|| "unknown".into(), |id| id.to_string())); }
             }
         }
-        state.messages.push_back(message);
+        if state.messages.len() >= MAX_OUTBOX_MESSAGES {
+            state.lagging = true;
+            state.messages.clear();
+            state.dropped_turns.clear();
+            eprintln!("turn outbox: control {} exceeded buffer limit; disconnecting", self.outbox.id);
+            self.outbox.disconnect.notify_one();
+        } else {
+            let terminal = match &message.message {
+                Message::ControlTextReply(reply) if matches!(reply.kind, ControlTextReplyKind::Final | ControlTextReplyKind::Error) => reply.turn_id,
+                Message::ControlTurnEvent(event) if matches!(event.kind, ControlTurnEventKind::Final | ControlTurnEventKind::Error | ControlTurnEventKind::Cancelled) => Some(event.turn_id),
+                _ => None,
+            };
+            if let Some(turn_id) = terminal { state.dropped_turns.remove(&Some(turn_id)); }
+            state.messages.push_back(message);
+        }
         drop(state);
         self.outbox.wake.notify_one();
     }
@@ -99,18 +118,19 @@ impl Drop for TurnSender {
     }
 }
 
-fn spawn_outbox(sender: mpsc::Sender<Envelope>) -> Arc<Outbox> {
-    let outbox = Arc::new(Outbox { state: Mutex::new(OutboxState { messages: VecDeque::new(), dropped_logged: false, senders: 1, stopped: false }), wake: Notify::new() });
+fn spawn_outbox(sender: mpsc::Sender<Envelope>, id: String, disconnect: Arc<Notify>) -> Arc<Outbox> {
+    let outbox = Arc::new(Outbox { state: Mutex::new(OutboxState { messages: VecDeque::new(), dropped_turns: HashSet::new(), senders: 1, stopped: false, lagging: false }), wake: Notify::new(), id, disconnect });
     let outbound = outbox.clone();
     tokio::spawn(async move {
         loop {
             let notified = outbound.wake.notified();
-            let (empty, closed) = { let mut state = outbound.state.lock().unwrap_or_else(|e| e.into_inner()); let empty = state.messages.is_empty(); let closed = empty && state.senders == 0; if closed { state.stopped = true; } (empty, closed) };
+            let (empty, closed, lagging) = { let mut state = outbound.state.lock().unwrap_or_else(|e| e.into_inner()); let empty = state.messages.is_empty(); let closed = empty && state.senders == 0; if closed { state.stopped = true; } (empty, closed, state.lagging) };
+            if lagging { sender.closed().await; break; }
             if empty {
                 if closed { break; }
                 tokio::select! { _ = sender.closed() => break, _ = notified => {} }
             } else {
-                let permit = tokio::select! { _ = sender.closed() => break, result = sender.reserve() => match result { Ok(permit) => permit, Err(_) => break } };
+                let permit = tokio::select! { _ = sender.closed() => break, _ = notified => continue, result = sender.reserve() => match result { Ok(permit) => permit, Err(_) => break } };
                 if let Some(message) = outbound.state.lock().unwrap_or_else(|e| e.into_inner()).messages.pop_front() { permit.send(message); }
             }
         }
@@ -147,13 +167,13 @@ struct Inner {
 }
 
 impl Inner {
-    fn outbox(&mut self, sender: mpsc::Sender<Envelope>) -> Arc<Outbox> {
+    fn outbox(&mut self, sender: mpsc::Sender<Envelope>, id: String, disconnect: Arc<Notify>) -> Arc<Outbox> {
         self.outboxes.retain(|(channel, outbox)| channel.upgrade().is_some() && outbox.strong_count() > 0);
         for (channel, weak) in &self.outboxes {
             if channel.upgrade().is_some_and(|existing| existing.same_channel(&sender)) {
                 if let Some(outbox) = weak.upgrade() {
                     let mut state = outbox.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if !state.stopped {
+                    if !state.stopped || state.lagging {
                         state.senders += 1;
                         drop(state);
                         return outbox;
@@ -162,7 +182,7 @@ impl Inner {
             }
         }
         let weak_sender = sender.downgrade();
-        let outbox = spawn_outbox(sender);
+        let outbox = spawn_outbox(sender, id, disconnect);
         self.outboxes.push((weak_sender, Arc::downgrade(&outbox)));
         outbox
     }
@@ -229,9 +249,10 @@ impl TurnHub {
         inner.next_id = inner.next_id.checked_add(1).expect("turn id exhausted");
         let position = (inner.queue.len() + 1) as u32;
         let (cancel, _) = watch::channel(false);
-        let peers = peers.into_iter().filter(|(id, _)| id != &actor_id).map(|(_, sender)| TurnSender { outbox: inner.outbox(sender), fan: None }).collect();
+        let disconnect = peers.iter().find(|(_, _, peer, _)| peer.same_channel(&sender)).map(|(_, _, _, notify)| notify.clone()).unwrap_or_else(|| Arc::new(Notify::new()));
+        let peers = peers.into_iter().filter(|(id, minor, _, _)| id != &actor_id && *minor >= TURN_EVENTS_MINOR).map(|(id, _, sender, disconnect)| TurnSender { outbox: inner.outbox(sender, id, disconnect), fan: None }).collect();
         let fan = Fan { turn_id, origin: actor_id.clone(), origin_events: minor >= TURN_EVENTS_MINOR, peers };
-        let turn = Turn { turn_id, conn, request_id, input, actor_id, sender: TurnSender { outbox: inner.outbox(sender), fan: Some(Arc::new(fan)) }, cancel };
+        let turn = Turn { turn_id, conn, request_id, input, sender: TurnSender { outbox: inner.outbox(sender, actor_id.clone(), disconnect), fan: Some(Arc::new(fan)) }, actor_id, cancel };
         turn.sender.publish(turn.event(ControlTurnEventKind::Queued, Some(position)));
         let mut user = turn.event(ControlTurnEventKind::User, None);
         if let Message::ControlTurnEvent(event) = &mut user.message { event.text = Some(turn.input.text.clone()); }
@@ -349,7 +370,7 @@ mod tests {
     async fn slow_peer_preserves_cross_turn_order_without_blocking_worker() {
         let (peer, mut rx) = mpsc::channel(1);
         peer.send(Envelope::new("occupied", "core", None, Message::ControlTextInput(input()))).await.unwrap();
-        let snapshot = Arc::new(move || vec![("peer".into(), peer.clone())]);
+        let snapshot = Arc::new(move || vec![("peer".into(), 8, peer.clone(), Arc::new(Notify::new()))]);
         let hub = TurnHub::with_peers(std::time::Duration::from_secs(1), snapshot);
         let (a, mut a_rx) = mpsc::channel(32);
         hub.enqueue(1, "one".into(), input(), "a".into(), a.clone(), 8).unwrap();
@@ -388,6 +409,114 @@ mod tests {
         }
         assert_eq!(deltas, [8, 8]);
         assert!(final_one);
+        stop.send(true).unwrap(); worker.await.unwrap();
+    }
+    #[tokio::test]
+    async fn stalled_peer_outbox_is_bounded() {
+        let (peer, _peer_rx) = mpsc::channel(1);
+        peer.send(Envelope::new("occupied", "core", None, Message::ControlTextInput(input()))).await.unwrap();
+        let peer_check = peer.clone();
+        let (healthy, mut healthy_rx) = mpsc::channel(512);
+        let disconnect = Arc::new(Notify::new());
+        let peer_disconnect = disconnect.clone();
+        let hub = TurnHub::with_peers(std::time::Duration::from_secs(1), Arc::new(move || vec![("slow".into(), 8, peer.clone(), peer_disconnect.clone()), ("healthy".into(), 8, healthy.clone(), Arc::new(Notify::new()))]));
+        let (origin, mut origin_rx) = mpsc::channel(512);
+        hub.enqueue(1, "one".into(), input(), "origin".into(), origin, 8).unwrap();
+        let (done, done_rx) = tokio::sync::oneshot::channel();
+        let done = Arc::new(Mutex::new(Some(done)));
+        let (stop, shutdown) = watch::channel(false);
+        let worker_hub = hub.clone();
+        let worker = tokio::spawn(async move { worker_hub.worker(shutdown, move |turn, _| {
+            let done = done.clone();
+            async move {
+                for _ in 0..300 { turn.sender.publish(turn.event(ControlTurnEventKind::Started, None)); tokio::task::yield_now().await; }
+                done.lock().unwrap().take().unwrap().send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        }).await; });
+        tokio::time::timeout(std::time::Duration::from_secs(2), done_rx).await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), disconnect.notified()).await.expect("stalled peer must be disconnected");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            for _ in 0..302 { assert!(origin_rx.recv().await.is_some()); assert!(healthy_rx.recv().await.is_some()); }
+        }).await.expect("origin and healthy peer must receive every lifecycle event");
+        let inner = hub.inner.lock().unwrap();
+        let outbox = inner.outboxes.iter().find(|(channel, _)| channel.upgrade().is_some_and(|s| s.same_channel(&peer_check))).unwrap().1.upgrade().unwrap();
+        let state = outbox.state.lock().unwrap();
+        assert!(state.lagging);
+        assert_eq!(state.messages.len(), 0, "stalled peer accumulated events after disconnect");
+        drop(state);
+        drop(inner);
+        stop.send(true).unwrap(); worker.await.unwrap();
+    }
+    async fn receive_kind(rx: &mut mpsc::Receiver<Envelope>, id: u64, kind: ControlTurnEventKind) -> ControlTurnEvent {
+        tokio::time::timeout(CANCEL_GRACE + std::time::Duration::from_secs(2), async {
+            loop { if let Message::ControlTurnEvent(event) = rx.recv().await.unwrap().message { if event.turn_id == id && event.kind == kind { return event; } } }
+        }).await.expect("turn event")
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_panic_events_reach_origin_and_peer() {
+        let (peer, mut peer_rx) = mpsc::channel(64);
+        let hub = TurnHub::with_peers(std::time::Duration::from_secs(1), Arc::new(move || vec![("peer".into(), 8, peer.clone(), Arc::new(Notify::new()))]));
+        let (origin, mut origin_rx) = mpsc::channel(64);
+        hub.enqueue(1, "queued".into(), input(), "origin".into(), origin.clone(), 8).unwrap();
+        assert!(hub.cancel(1, None, Some(1)));
+        for rx in [&mut origin_rx, &mut peer_rx] {
+            let event = receive_kind(rx, 1, ControlTurnEventKind::Cancelled).await;
+            assert_eq!(event.origin, "origin"); assert_eq!(event.code.as_deref(), Some("cancelled"));
+        }
+        hub.enqueue(1, "running".into(), input(), "origin".into(), origin.clone(), 8).unwrap();
+        let (started, mut started_rx) = mpsc::unbounded_channel();
+        let (stop, shutdown) = watch::channel(false); let worker_hub = hub.clone();
+        let worker = tokio::spawn(async move { worker_hub.worker(shutdown, move |turn, _| {
+            let started = started.clone();
+            async move { if turn.turn_id == 2 { started.send(()).unwrap(); std::future::pending::<()>().await; } else { panic!("test panic"); } }
+        }).await; });
+        started_rx.recv().await.unwrap();
+        assert!(hub.cancel(1, None, Some(2)));
+        for rx in [&mut origin_rx, &mut peer_rx] {
+            let event = receive_kind(rx, 2, ControlTurnEventKind::Cancelled).await;
+            assert_eq!(event.origin, "origin"); assert_eq!(event.code.as_deref(), Some("cancelled"));
+        }
+        hub.enqueue(1, "panic".into(), input(), "origin".into(), origin, 8).unwrap();
+        for rx in [&mut origin_rx, &mut peer_rx] {
+            let event = receive_kind(rx, 3, ControlTurnEventKind::Error).await;
+            assert_eq!(event.origin, "origin"); assert_eq!(event.code.as_deref(), Some("internal")); assert_eq!(event.message.as_deref(), Some("turn task failed"));
+        }
+        stop.send(true).unwrap(); worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_origin_fans_out_and_late_peer_misses_running_turn() {
+        let (peer, mut peer_rx) = mpsc::channel(32);
+        let peers = Arc::new(Mutex::new(vec![("peer".into(), 8, peer, Arc::new(Notify::new()))]));
+        let snapshot = peers.clone();
+        let hub = TurnHub::with_peers(std::time::Duration::from_secs(1), Arc::new(move || snapshot.lock().unwrap().clone()));
+        let (origin, mut origin_rx) = mpsc::channel(32);
+        hub.enqueue(1, "legacy".into(), input(), "legacy".into(), origin, 7).unwrap();
+        let (started, started_rx) = tokio::sync::oneshot::channel(); let started = Arc::new(Mutex::new(Some(started)));
+        let (release, release_rx) = watch::channel(false);
+        let (stop, shutdown) = watch::channel(false); let worker_hub = hub.clone();
+        let worker = tokio::spawn(async move { worker_hub.worker(shutdown, move |turn, _| {
+            let started = started.clone(); let mut release_rx = release_rx.clone();
+            async move {
+                turn.sender.publish(turn.event(ControlTurnEventKind::Started, None));
+                started.lock().unwrap().take().unwrap().send(()).unwrap();
+                release_rx.changed().await.unwrap();
+                turn.sender.send(Envelope::new("final", "core", Some(turn.request_id.clone()), Message::ControlTextReply(ControlTextReply { r#ref: turn.request_id, turn_id: Some(turn.turn_id), kind: ControlTextReplyKind::Final, text: Some("done".into()), tool: None, aborted: Some(false), code: None, message: None }))).unwrap();
+            }
+        }).await; });
+        started_rx.await.unwrap();
+        let (late, mut late_rx) = mpsc::channel(32);
+        peers.lock().unwrap().push(("late".into(), 8, late, Arc::new(Notify::new())));
+        release.send(true).unwrap();
+        for kind in [ControlTurnEventKind::Queued, ControlTurnEventKind::User, ControlTurnEventKind::Started, ControlTurnEventKind::Final] {
+            assert_eq!(receive_kind(&mut peer_rx, 1, kind).await.origin, "legacy");
+        }
+        assert!(matches!(origin_rx.recv().await.unwrap().message, Message::ControlTextReply(ControlTextReply { kind: ControlTextReplyKind::Final, .. })));
+        assert!(origin_rx.try_recv().is_err());
+        // Mid-turn catch-up requires the resynchronization planned in T11b-3.
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), late_rx.recv()).await.is_err());
         stop.send(true).unwrap(); worker.await.unwrap();
     }
     #[tokio::test]
