@@ -18,5 +18,8 @@ requests return typed offline, timeout, core, or protocol errors. Core error cod
 wire strings, including the client-side `refused` fallback. `ask` returns a
 stream of tool, text, final, and error events. Dropping an unfinished stream attempts a
 non-blocking cancellation; with pre-minor-6 cores the client disconnects instead. A full
-cancellation queue can prevent the best-effort cancellation. The `session_*` methods expose typed
+cancellation queue can prevent the best-effort cancellation. `ask_with_turns` retains the
+optional turn ID on each reply, and `subscribe_turns` receives the shared minor-8 turn
+stream (lagging subscribers can miss events). `cancel_turn` queues a best-effort
+cancellation by turn ID for minor-8 cores; older cores ignore it. The `session_*` methods expose typed
 session operations and `Answer` represents question responses.

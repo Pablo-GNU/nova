@@ -3,7 +3,7 @@
 
 mod client;
 pub use client::{
-    Answer, AttentionChanged, AttentionList, ChatEvent, ChatPush, ClientError, ConnState,
+    Answer, AttentionChanged, AttentionList, ChatEvent, ChatPush, ChatReply, ClientError, ConnState,
     ControlClient,
 };
 

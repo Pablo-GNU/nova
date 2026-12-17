@@ -37,7 +37,7 @@ pub enum ClientError {
 
 enum Reply {
     Single(oneshot::Sender<Result<Message, ClientError>>),
-    Chat(mpsc::UnboundedSender<ChatEvent>),
+    Chat(mpsc::UnboundedSender<ChatReply>),
 }
 impl Reply {
     fn is_closed(&self) -> bool {
@@ -53,7 +53,7 @@ impl Reply {
             }
             Self::Chat(tx) => {
                 let (code, message) = error_parts(error);
-                let _ = tx.send(ChatEvent::Error { code, message });
+                let _ = tx.send(ChatReply { turn_id: None, event: ChatEvent::Error { code, message } });
             }
         }
     }
@@ -90,6 +90,13 @@ pub enum ChatEvent {
     Final { text: String, aborted: bool },
     Error { code: String, message: String },
 }
+/// A reply event and the optional shared turn identifier supplied by core.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatReply {
+    pub turn_id: Option<u64>,
+    pub event: ChatEvent,
+}
+
 /// One event in an unsolicited Nova chat stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatPush {
@@ -151,10 +158,11 @@ struct Request {
 /// Owns the request channel to a single background link task.
 pub struct ControlClient {
     requests: mpsc::Sender<Request>,
-    cancellations: mpsc::Sender<String>,
+    cancellations: mpsc::Sender<Cancel>,
     state: watch::Receiver<ConnState>,
     attention: broadcast::Sender<AttentionChanged>,
     chat_push: broadcast::Sender<ChatPush>,
+    turns: broadcast::Sender<nova_proto::ControlTurnEvent>,
     presence: mpsc::Sender<bool>,
 }
 
@@ -221,6 +229,7 @@ impl ControlClient {
         let (state_tx, state) = watch::channel(ConnState::Connecting);
         let (attention, _) = broadcast::channel(64);
         let (chat_push, _) = broadcast::channel(64);
+        let (turns, _) = broadcast::channel(64);
         let (presence, presence_rx) = mpsc::channel(64);
         tokio::spawn(run(
             identity,
@@ -229,7 +238,7 @@ impl ControlClient {
             rx,
             cancel_rx,
             state_tx,
-            (attention.clone(), chat_push.clone(), presence_rx),
+            (attention.clone(), chat_push.clone(), turns.clone(), presence_rx),
         ));
         Ok(Self {
             requests,
@@ -237,6 +246,7 @@ impl ControlClient {
             state,
             attention,
             chat_push,
+            turns,
             presence,
         })
     }
@@ -246,6 +256,16 @@ impl ControlClient {
         text: &str,
         timeout_secs: Option<u64>,
     ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = ChatEvent> + Send>> {
+        use futures_util::StreamExt;
+        Box::pin(self.ask_with_turns(text, timeout_secs).await.map(|reply| reply.event))
+    }
+
+    /// Like `ask`, retaining the optional turn ID on each reply.
+    pub async fn ask_with_turns(
+        &self,
+        text: &str,
+        timeout_secs: Option<u64>,
+    ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = ChatReply> + Send>> {
         let (tx, rx) = mpsc::unbounded_channel();
         let Some(deadline) = timeout_secs
             .unwrap_or(300)
@@ -253,10 +273,10 @@ impl ControlClient {
             .and_then(|secs| tokio::time::Instant::now().checked_add(Duration::from_secs(secs)))
         else {
             return Box::pin(futures_util::stream::once(async {
-                ChatEvent::Error {
+                ChatReply { turn_id: None, event: ChatEvent::Error {
                     code: "invalid".into(),
                     message: "timeout is too large".into(),
-                }
+                }} 
             }));
         };
         let id = match next_id() {
@@ -264,7 +284,7 @@ impl ControlClient {
             Err(error) => {
                 let (code, message) = error_parts(error);
                 return Box::pin(futures_util::stream::once(async move {
-                    ChatEvent::Error { code, message }
+                    ChatReply { turn_id: None, event: ChatEvent::Error { code, message } }
                 }));
             }
         };
@@ -299,21 +319,21 @@ impl ControlClient {
                 let (event, received) = match tokio::time::timeout_at(deadline, rx.recv()).await {
                     Ok(Some(event)) => (event, true),
                     Ok(None) => (
-                        ChatEvent::Error {
+                        ChatReply { turn_id: None, event: ChatEvent::Error {
                             code: "offline".into(),
                             message: "connection lost".into(),
-                        },
+                        } },
                         true,
                     ),
                     Err(_) => (
-                        ChatEvent::Error {
+                        ChatReply { turn_id: None, event: ChatEvent::Error {
                             code: "timeout".into(),
                             message: "request timed out".into(),
-                        },
+                        } },
                         false,
                     ),
                 };
-                let done = matches!(event, ChatEvent::Final { .. } | ChatEvent::Error { .. });
+                let done = matches!(event.event, ChatEvent::Final { .. } | ChatEvent::Error { .. });
                 if done && received {
                     guard.id = None;
                 }
@@ -527,6 +547,19 @@ impl ControlClient {
         self.chat_push.subscribe()
     }
 
+    /// Subscribe to the shared turn stream; lagging receivers miss events.
+    pub fn subscribe_turns(&self) -> broadcast::Receiver<nova_proto::ControlTurnEvent> {
+        self.turns.subscribe()
+    }
+
+    /// Queue cancellation by shared turn ID (minor 8 or later).
+    pub async fn cancel_turn(&self, turn_id: u64) -> Result<(), ClientError> {
+        if !matches!(*self.state.borrow(), ConnState::Connected) {
+            return Err(ClientError::Offline);
+        }
+        self.cancellations.send(Cancel::Turn(turn_id)).await.map_err(|_| ClientError::Offline)
+    }
+
     /// Queue a best-effort activity signal; older cores silently ignore it.
     pub async fn presence(&self, active: bool) {
         if matches!(*self.state.borrow(), ConnState::Connected) {
@@ -650,14 +683,16 @@ fn next_id() -> Result<String, ClientError> {
     Ok(String::from_utf8_lossy(&id).into_owned())
 }
 
+enum Cancel { Ref(String), Turn(u64) }
+
 struct ChatGuard {
     id: Option<String>,
-    cancellations: mpsc::Sender<String>,
+    cancellations: mpsc::Sender<Cancel>,
 }
 impl Drop for ChatGuard {
     fn drop(&mut self) {
         if let Some(id) = self.id.take() {
-            let _ = self.cancellations.try_send(id);
+            let _ = self.cancellations.try_send(Cancel::Ref(id));
         }
     }
 }
@@ -667,15 +702,16 @@ async fn run(
     dialers: Vec<Dialer>,
     hello: Hello,
     mut rx: mpsc::Receiver<Request>,
-    mut cancel_rx: mpsc::Receiver<String>,
+    mut cancel_rx: mpsc::Receiver<Cancel>,
     state: watch::Sender<ConnState>,
     channels: (
         broadcast::Sender<AttentionChanged>,
         broadcast::Sender<ChatPush>,
+        broadcast::Sender<nova_proto::ControlTurnEvent>,
         mpsc::Receiver<bool>,
     ),
 ) {
-    let (attention, chat_push, mut presence_rx) = channels;
+    let (attention, chat_push, turns, mut presence_rx) = channels;
     let mut attempt = 0u32;
     loop {
         if rx.is_closed() {
@@ -719,11 +755,18 @@ async fn run(
                 loop {
                     tokio::select! {
                         biased;
-                        Some(id) = cancel_rx.recv() => {
-                            if matches!(pending.remove(&id), Some(Reply::Chat(_))) {
-                                if accepted_minor < 6 { break; }
+                        Some(cancel) = cancel_rx.recv() => {
+                            let message = match cancel {
+                                Cancel::Ref(id) if matches!(pending.remove(&id), Some(Reply::Chat(_))) => {
+                                    if accepted_minor < 6 { break; }
+                                    Some(nova_proto::ControlTextCancel { r#ref: id, turn_id: None })
+                                }
+                                Cancel::Turn(turn_id) if accepted_minor >= 8 => Some(nova_proto::ControlTextCancel { r#ref: String::new(), turn_id: Some(turn_id) }),
+                                _ => None,
+                            };
+                            if let Some(message) = message {
                                 let cancel_id = match next_id() { Ok(id) => id, Err(_) => break };
-                                let env = Envelope::new(cancel_id, &hello.node_id, None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: id, turn_id: None }));
+                                let env = Envelope::new(cancel_id, &hello.node_id, None, Message::ControlTextCancel(message));
                                 if session.send(&env).await.is_err() { break; }
                             }
                         },
@@ -751,7 +794,9 @@ async fn run(
                         },
                         event = session.next() => match event {
                             Ok(Event::Message(env)) => {
+                                if let Message::ControlTurnEvent(turn) = &env.message { let _ = turns.send(turn.clone()); continue; }
                                 if route_chat_push(&env.message, &chat_push) { continue; }
+                                if env.r#ref.is_none() && matches!(&env.message, Message::Unknown(_)) { eprintln!("ignoring unknown push: {:?}", env.message); continue; }
                                 if let Some(code) = env.refusal() { if let Some(reply) = env.r#ref.as_ref().and_then(|id| pending.remove(id)) { reply.fail(refusal_error(code)); } continue; }
                                 if env.r#ref.is_some() && !matches!(&env.message, Message::Error(_) | Message::ControlTextReply(nova_proto::ControlTextReply { kind: nova_proto::ControlTextReplyKind::Error, .. }) | Message::ControlAttentionResolveResult(nova_proto::SessionCloseResult { ok: false })) {
                                     successful_reply |= env.r#ref.as_deref() == Some(sync_id.as_str()) && matches!(&env.message, Message::ControlAttentionListResult(_))
@@ -769,11 +814,11 @@ async fn run(
                                             (Reply::Chat(tx), Message::ControlTextReply(reply)) => {
                                                 use nova_proto::ControlTextReplyKind::*;
                                                 let (event, terminal) = match reply.kind { Tool => (ChatEvent::Tool { name: reply.tool.unwrap_or_default() }, false), Delta => (ChatEvent::Delta { text: reply.text.unwrap_or_default() }, false), Final => (ChatEvent::Final { text: reply.text.unwrap_or_default(), aborted: reply.aborted.unwrap_or(false) }, true), Error => (ChatEvent::Error { code: reply.code.unwrap_or_else(|| "protocol".into()), message: reply.message.unwrap_or_default() }, true) };
-                                                let _ = tx.send(event);
+                                                let _ = tx.send(ChatReply { turn_id: reply.turn_id, event });
                                                 if !terminal { pending.insert(id.clone(), Reply::Chat(tx)); }
                                             }
-                                            (Reply::Chat(tx), Message::Error(e)) => { let (code, message) = error_parts(ClientError::Core { code: wire_code(e.code).into(), message: e.message }); let _ = tx.send(ChatEvent::Error { code, message }); }
-                                            (Reply::Chat(tx), _) => { let _ = tx.send(ChatEvent::Error { code: "protocol".into(), message: "unexpected chat response".into() }); }
+                                            (Reply::Chat(tx), Message::Error(e)) => { let (code, message) = error_parts(ClientError::Core { code: wire_code(e.code).into(), message: e.message }); let _ = tx.send(ChatReply { turn_id: None, event: ChatEvent::Error { code, message } }); }
+                                            (Reply::Chat(tx), _) => { let _ = tx.send(ChatReply { turn_id: None, event: ChatEvent::Error { code: "protocol".into(), message: "unexpected chat response".into() } }); }
                                         }
                                     }
                                 }
@@ -818,7 +863,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { requests, cancellations, state, attention, chat_push, presence };
+        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: broadcast::channel(1).0, presence };
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
         let new: nova_proto::Value = r#"{"id":"new"}"#.parse().unwrap();
         let old: nova_proto::Value = r#"{"id":"old","messages":[{"role":"user","text":"hi"},{"role":"assistant","text":"hello"}]}"#.parse().unwrap();
@@ -851,7 +896,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { requests, cancellations, state, attention, chat_push, presence };
+        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: broadcast::channel(1).0, presence };
         let id: nova_proto::Value = r#"{"id":"i"}"#.parse().unwrap();
         let switch: nova_proto::Value = r#"{"id":"i","messages":[]}"#.parse().unwrap();
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();

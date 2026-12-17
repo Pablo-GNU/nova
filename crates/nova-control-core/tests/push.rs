@@ -1,4 +1,5 @@
 use nova_control_core::{pair, ChatEvent, ChatPush, ConnState, ControlClient};
+use futures_util::StreamExt;
 use nova_link::{Acceptor, CertStatus, Config, Event, HelloPolicy};
 use nova_pair::{connect, hex, App, Bundle};
 use nova_pki::{Ca, PkiKey};
@@ -35,6 +36,7 @@ async fn fake_core_push_and_presence() {
         pairing.await.unwrap();
         let client = ControlClient::connect(tmp.path()).await.unwrap();
         let mut pushes = client.subscribe_chat_push();
+        let mut turns = client.subscribe_turns();
         let (tcp, _) = listener.accept().await.unwrap();
         let mut session = acceptor.accept(tcp).await.unwrap();
         session.serve_hello(&HelloPolicy::default()).await.unwrap();
@@ -47,6 +49,25 @@ async fn fake_core_push_and_presence() {
         session.send(&Envelope::new("final", "core", None, Message::ControlChatPush(ControlChatPush { chat_id: "id".into(), kind: ControlChatPushKind::Final, text: Some("choose".into()), aborted: Some(false), code: None, message: None, origin: ControlChatOrigin::Nova, asks: Some(asks.clone()) }))).await.unwrap();
         let final_push = pushes.recv().await.unwrap();
         assert_eq!(final_push, ChatPush { chat_id: "id".into(), event: ChatEvent::Final { text: "choose".into(), aborted: false }, origin: "nova".into(), asks: Some(asks) });
+        use nova_proto::{ControlTurnEvent, ControlTurnEventKind, ControlTextReply, ControlTextReplyKind};
+        for kind in [ControlTurnEventKind::Queued, ControlTurnEventKind::Started] {
+            let event = ControlTurnEvent { conversation_id: None, turn_id: 42, origin: "control".into(), kind, text: None, tool: None, aborted: None, code: None, message: None, position: None };
+            session.send(&Envelope::new("turn", "core", None, Message::ControlTurnEvent(event.clone()))).await.unwrap();
+            assert_eq!(turns.recv().await.unwrap(), event);
+        }
+        session.send(&Envelope::new("unknown", "core", None, Message::Unknown(nova_proto::UnknownMessage { type_name: "control.future.push".into(), payload: serde_json::json!({}) }))).await.unwrap();
+        assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::Error(_)) && env.r#ref.as_deref() == Some("unknown")));
+        let mut chat = client.ask_with_turns("hello", None).await;
+        let Event::Message(request) = session.next().await.unwrap() else { panic!("expected input") };
+        assert!(matches!(request.message, Message::ControlTextInput(_)));
+        session.send(&Envelope::new("reply", "core", Some(request.id.clone()), Message::ControlTextReply(ControlTextReply { r#ref: request.id, turn_id: Some(42), kind: ControlTextReplyKind::Final, text: Some("hi".into()), tool: None, aborted: Some(false), code: None, message: None }))).await.unwrap();
+        let item = chat.next().await.unwrap();
+        assert_eq!(item.turn_id, Some(42));
+        assert_eq!(item.event, ChatEvent::Final { text: "hi".into(), aborted: false });
+        assert!(chat.next().await.is_none());
+        client.cancel_turn(42).await.unwrap();
+        let cancellation = session.next().await.unwrap();
+        assert!(matches!(&cancellation, Event::Message(env) if matches!(env.message, Message::ControlTextCancel(ref c) if c.turn_id == Some(42) && c.r#ref.is_empty()) && env.r#ref.is_none()), "{cancellation:?}");
         client.presence(true).await;
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlPresence(ref p) if p.active)));
     }).await.unwrap();
