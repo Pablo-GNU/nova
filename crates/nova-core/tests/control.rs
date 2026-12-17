@@ -839,6 +839,92 @@ async fn listen_start(client: &mut nova_link::Session, id: &str) {
 }
 
 #[tokio::test]
+async fn esp_start_cancel_and_restart_preserves_stream_lifecycle() {
+    let (port, fake) = fake_stt().await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let first = accept_listen(&mut client, "first").await;
+    client.send(&Envelope::new("cancel", "control", None, Message::ControlListenCancel(nova_proto::ControlListenCancel { stream_id: first }))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected end") };
+    assert_eq!(reply.r#ref.as_deref(), Some("cancel"));
+    assert!(matches!(reply.message, Message::ControlListenEnd(e) if e.stream_id == first && e.reason == nova_proto::ControlListenEndReason::Cancelled));
+    assert!(accept_listen(&mut client, "next").await > first);
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn esp_pending_probe_rejects_rapid_starts_immediately() {
+    let (port, fake) = fake_stt().await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    server.set_stt_probe_delay_for_test(Duration::from_secs(2));
+    listen_start(&mut client, "first").await;
+    for i in 1..20 { listen_start(&mut client, &format!("extra-{i}")).await; }
+    for i in 1..20 {
+        let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(1), next_reply(&mut client)).await.expect("immediate busy") else { panic!("expected busy") };
+        assert_eq!(reply.r#ref.as_deref(), Some(format!("extra-{i}").as_str()));
+        assert!(matches!(reply.message, Message::ControlListenReject(nova_proto::ControlListenReject { reason: nova_proto::ControlListenRejectReason::Busy })));
+    }
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap() else { panic!("expected accept") };
+    assert_eq!(reply.r#ref.as_deref(), Some("first"));
+    assert!(matches!(reply.message, Message::ControlListenAccept(_)));
+    client.send(&Envelope::new("alive", "control", None, Message::ControlAttentionList(ControlAttentionList { all: None }))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected alive reply") };
+    assert_eq!(reply.r#ref.as_deref(), Some("alive"));
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn esp_pending_probe_cancel_success_and_failure() {
+    for success in [true, false] {
+        let (port, mut fake) = fake_stt().await;
+        if !success { fake.abort(); let _ = (&mut fake).await; }
+        let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+        server.set_stt_probe_delay_for_test(Duration::from_millis(600));
+        listen_start(&mut client, "first").await;
+        client.send(&Envelope::new("cancel", "control", None, Message::ControlListenCancel(nova_proto::ControlListenCancel { stream_id: 1 }))).await.unwrap();
+        let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(2), next_reply(&mut client)).await.unwrap() else { panic!("expected start reply") };
+        assert_eq!(reply.r#ref.as_deref(), Some("first"));
+        if success {
+            assert!(matches!(reply.message, Message::ControlListenAccept(a) if a.stream_id == 1));
+            let Event::Message(end) = next_reply(&mut client).await else { panic!("expected end") };
+            assert_eq!(end.r#ref.as_deref(), Some("cancel"));
+            assert!(matches!(end.message, Message::ControlListenEnd(e) if e.stream_id == 1 && e.reason == nova_proto::ControlListenEndReason::Cancelled));
+        } else {
+            assert!(matches!(reply.message, Message::ControlListenReject(nova_proto::ControlListenReject { reason: nova_proto::ControlListenRejectReason::SttUnavailable })));
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(150), next_reply(&mut client)).await.is_err(), "unexpected end or other reply");
+        client.send(&Envelope::new("again", "control", None, Message::ControlListenCancel(nova_proto::ControlListenCancel { stream_id: 1 }))).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected not found") };
+        assert!(matches!(reply.message, Message::Error(e) if e.code == nova_proto::ErrorCode::NotFound));
+        if success { fake.abort(); }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn esp_transcription_busy_logs_stream_and_elapsed() {
+    const CHILD: &str = "NOVA_TEST_STT_BUSY_LOG_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "esp_transcription_busy_logs_stream_and_elapsed", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed: {stderr}");
+        assert!(stderr.lines().any(|line| line.contains("control control:") && line.contains("stream 1") && line.contains("transcription") && line.contains("busy") && line.contains("elapsed")), "missing busy diagnostic: {stderr}");
+        return;
+    }
+    let (port, mut started, _release, fake) = gated_stt().await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let stream = accept_listen(&mut client, "first").await;
+    voice_frame(&mut client, stream, 0, true, 640).await;
+    tokio::time::timeout(Duration::from_secs(3), started.recv()).await.unwrap().unwrap();
+    listen_start(&mut client, "busy").await;
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected busy") };
+    assert_eq!(reply.r#ref.as_deref(), Some("busy"));
+    assert!(matches!(reply.message, Message::ControlListenReject(nova_proto::ControlListenReject { reason: nova_proto::ControlListenRejectReason::Busy })));
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
 async fn esp_listen_transcript_and_turn() {
     let (port, fake) = fake_stt().await;
     let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;

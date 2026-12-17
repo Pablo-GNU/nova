@@ -69,6 +69,7 @@ pub struct ServeHandle {
     brain: crate::brain::supervisor::BrainSupervisor,
     brain_override: Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
     brain_settle: Arc<Mutex<Duration>>,
+    stt_probe_delay: Arc<Mutex<Duration>>,
     foreign_run_wait: Arc<Mutex<Duration>>,
     cancelled_turn: Arc<std::sync::atomic::AtomicBool>,
     brain_restart_observed: Arc<Notify>,
@@ -102,6 +103,12 @@ impl ServeHandle {
     #[doc(hidden)]
     pub fn set_brain_settle_timeout_for_test(&self, timeout: Duration) {
         *self.brain_settle.lock().unwrap() = timeout;
+    }
+
+    /// Delay STT probe results in integration tests.
+    #[doc(hidden)]
+    pub fn set_stt_probe_delay_for_test(&self, delay: Duration) {
+        *self.stt_probe_delay.lock().unwrap() = delay;
     }
 
     #[doc(hidden)]
@@ -478,6 +485,8 @@ async fn start_with_hello_policy_and_announcements(
     let handle_brain_restart_observed = brain_restart_observed.clone();
     let foreign_run_wait = Arc::new(Mutex::new(MAX_FOREIGN_RUN_WAIT));
     let handle_foreign_run_wait = foreign_run_wait.clone();
+    let stt_probe_delay = Arc::new(Mutex::new(Duration::ZERO));
+    let handle_stt_probe_delay = stt_probe_delay.clone();
     let brain_settle = Arc::new(Mutex::new(BRAIN_SETTLE));
     let handle_brain_settle = brain_settle.clone();
     let brain_override = Arc::new(Mutex::new(None));
@@ -663,7 +672,7 @@ async fn start_with_hello_policy_and_announcements(
                     }));
                 },
                 result = listener.accept() => match result {
-                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout, (brain_watch.clone(), brain_override.clone(), brain_restart.clone()), turns.clone(), speech.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))); },
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout, (brain_watch.clone(), brain_override.clone(), brain_restart.clone()), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))); },
                     Err(e) => {
                         eprintln!("accept: {e}");
                         tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
@@ -687,6 +696,7 @@ async fn start_with_hello_policy_and_announcements(
         brain,
         brain_override: handle_brain_override,
         brain_settle: handle_brain_settle,
+        stt_probe_delay: handle_stt_probe_delay,
         foreign_run_wait: handle_foreign_run_wait,
         cancelled_turn: handle_cancelled_turn,
         brain_restart_observed: handle_brain_restart_observed,
@@ -1096,7 +1106,7 @@ async fn connection(
     mut shutdown: watch::Receiver<bool>,
     mut gate: Option<watch::Receiver<bool>>,
     handoff: Option<Arc<tokio::sync::Notify>>,
-    (policy, heartbeat_send_timeout, brain, turns, speech, conn): (HelloPolicy, Duration, BrainSources, crate::services::turns::TurnHub, Arc<crate::services::speech::SpeechService>, u64),
+    (policy, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn): (HelloPolicy, Duration, BrainSources, crate::services::turns::TurnHub, Arc<crate::services::speech::SpeechService>, Arc<Mutex<Duration>>, u64),
 ) {
     let setup = async {
         let mut session = acceptor.accept(tcp).await?;
@@ -1107,7 +1117,7 @@ async fn connection(
     let peer = session.peer().expect("TLS peer");
     let id = peer.id.clone();
     if peer.role == nova_proto::Role::Control {
-        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, conn, accepted_minor).await;
+        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor).await;
         return;
     }
     let replaced = Arc::new(Notify::new());
@@ -1463,6 +1473,7 @@ async fn control_connection(
     brain: BrainSources,
     turns: crate::services::turns::TurnHub,
     speech: Arc<crate::services::speech::SpeechService>,
+    stt_probe_delay: Arc<Mutex<Duration>>,
     conn: u64,
     minor: u64,
 ) {
@@ -1498,8 +1509,9 @@ async fn control_connection(
     });
     let mut requests = JoinSet::new();
     let mut voice_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut transcription: Option<(u32, std::time::Instant)> = None;
     let mut probe: Option<tokio::task::JoinHandle<bool>> = None;
-    let mut pending_start: Option<(String, u32, u32, Vec<Envelope>)> = None;
+    let mut pending_start: Option<(String, u32, u32, Option<String>)> = None;
     let mut voice = crate::services::voice::Voice::default();
     let in_flight = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
     let slots = Arc::new(tokio::sync::Semaphore::new(4));
@@ -1508,6 +1520,7 @@ async fn control_connection(
             let stream_id = $stream_id;
             let request_id = $request_id;
             let samples = $samples;
+            transcription = Some((stream_id, std::time::Instant::now()));
             let dropped = voice.dropped();
             let speech = speech.clone();
             let sender = sender.clone();
@@ -1558,10 +1571,10 @@ async fn control_connection(
             _ = shutdown.changed() => break "shutdown",
             _ = revoked.notified() => break "revoked",
             _ = replaced.notified() => break "replaced",
-            _ = async { if let Some(task) = &mut voice_task { let _ = task.await; } }, if voice_task.is_some() => { voice_task = None; },
+            _ = async { if let Some(task) = &mut voice_task { let _ = task.await; } }, if voice_task.is_some() => { voice_task = None; transcription = None; },
             result = async { match &mut probe { Some(task) => task.await.unwrap_or(false), None => false } }, if probe.is_some() => {
                 probe = None;
-                if let Some((request_id, stream_id, max_secs, queued)) = pending_start.take() {
+                if let Some((request_id, stream_id, max_secs, cancel)) = pending_start.take() {
                     let message = if result {
                         Message::ControlListenAccept(nova_proto::ControlListenAccept { stream_id, codec: "pcm16".into(), sample_rate: crate::services::voice::RATE, frame_ms: crate::services::voice::FRAME_MS, max_secs })
                     } else {
@@ -1570,7 +1583,14 @@ async fn control_connection(
                     };
                     let reply = Envelope::new(format!("listen-{request_id}"), "core", Some(request_id), message);
                     if priority_sender.try_send(reply).is_err() { break "listen reply delivery failed"; }
-                    if queued.into_iter().any(|reply| priority_sender.try_send(reply).is_err()) { break "listen reply delivery failed"; }
+                    if result {
+                        if let Some(request_id) = cancel {
+                            voice.cancel(stream_id);
+                            eprintln!("control {id}: stream {stream_id} end cancelled, dropped {}", voice.dropped());
+                            let reply = Envelope::new(format!("listen-cancel-{request_id}"), "core", Some(request_id), Message::ControlListenEnd(nova_proto::ControlListenEnd { stream_id, reason: nova_proto::ControlListenEndReason::Cancelled }));
+                            if priority_sender.try_send(reply).is_err() { break "listen cancel delivery failed"; }
+                        }
+                    }
                 }
             },
             reply = priority_receiver.recv() => match reply {
@@ -1616,7 +1636,12 @@ async fn control_connection(
                         if let Message::ControlListenStart(start) = &envelope.message {
                             let result = if envelope.refusal().is_some() {
                                 Err(nova_proto::ControlListenRejectReason::Unsupported)
+                            } else if pending_start.is_some() {
+                                Err(nova_proto::ControlListenRejectReason::Busy)
                             } else if voice_task.is_some() {
+                                if let Some((stream_id, started)) = transcription {
+                                    eprintln!("control {id}: stream {stream_id} busy: transcription in flight, elapsed {:?}", started.elapsed());
+                                }
                                 Err(nova_proto::ControlListenRejectReason::Busy)
                             } else {
                                 voice.start(envelope.id.clone(), start, std::time::Instant::now())
@@ -1624,20 +1649,36 @@ async fn control_connection(
                             match result {
                                 Ok((stream_id, max_secs)) => {
                                     let speech = speech.clone();
-                                    probe = Some(tokio::spawn(async move { matches!(tokio::time::timeout(Duration::from_millis(500), speech.stt.health()).await, Ok(Ok(()))) }));
-                                    pending_start = Some((envelope.id, stream_id, max_secs, Vec::new()));
+                                    let delay = *stt_probe_delay.lock().unwrap_or_else(|e| e.into_inner());
+                                    probe = Some(tokio::spawn(async move {
+                                        let result = matches!(tokio::time::timeout(Duration::from_millis(500), speech.stt.health()).await, Ok(Ok(())));
+                                        tokio::time::sleep(delay).await;
+                                        result
+                                    }));
+                                    pending_start = Some((envelope.id, stream_id, max_secs, None));
                                 },
                                 Err(reason) => {
                                     let reply = Envelope::new(format!("listen-{}", envelope.id), "core", Some(envelope.id), Message::ControlListenReject(nova_proto::ControlListenReject { reason }));
-                                    if let Some((_, _, _, queued)) = &mut pending_start {
-                                        if queued.len() >= 7 { break "listen reply queue full"; }
-                                        queued.push(reply);
-                                    } else if priority_sender.try_send(reply).is_err() { break "listen reply delivery failed"; }
+                                    if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&reply)).await, Ok(Ok(()))) { break "listen reply delivery failed"; }
                                 },
                             }
                             continue;
                         }
                         if let Message::ControlListenCancel(cancel) = &envelope.message {
+                            if envelope.refusal().is_none() {
+                                if let Some((_, stream_id, _, pending_cancel)) = &mut pending_start {
+                                    if cancel.stream_id == *stream_id && pending_cancel.is_none() {
+                                        *pending_cancel = Some(envelope.id);
+                                        continue;
+                                    }
+                                    if cancel.stream_id == *stream_id && pending_cancel.is_some() {
+                                        let request_id = envelope.id;
+                                        let reply = Envelope::new(format!("listen-cancel-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::NotFound, message: "stream not found".into(), r#ref: Some(request_id) }));
+                                        if priority_sender.try_send(reply).is_err() { break "listen cancel delivery failed"; }
+                                        continue;
+                                    }
+                                }
+                            }
                             let error = if let Some(code) = envelope.refusal() {
                                 Some((code, "invalid cancel envelope"))
                             } else if cancel.stream_id == 0 {
