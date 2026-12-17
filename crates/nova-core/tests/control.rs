@@ -329,6 +329,74 @@ async fn settings_get_set_push_and_audit() {
 }
 
 #[tokio::test]
+async fn settings_audit_failure_still_restarts_and_pushes() {
+    const CHILD: &str = "NOVA_TEST_SETTINGS_AUDIT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "settings_audit_failure_still_restarts_and_pushes", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed: {}\n{stderr}", String::from_utf8_lossy(&output.stdout));
+        assert!(stderr.contains("settings persona audit failed") && stderr.contains("neutral") && stderr.contains("control:control") && stderr.contains("audit unavailable"), "missing audit diagnostic: {stderr}");
+        return;
+    }
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let restart = server.brain_restart_observer_for_test();
+    let state = tmp.path().join("state");
+    rusqlite::Connection::open(state.join("core.db")).unwrap().execute_batch(
+        "CREATE TRIGGER refuse_settings_audit BEFORE INSERT ON audit_log WHEN NEW.action='settings.persona.set' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;"
+    ).unwrap();
+    client.send(&Envelope::new("set-audit-fail", "control", None, Message::ControlSettingsSet(nova_proto::ControlSettingsSet { persona: "neutral".into() }))).await.unwrap();
+    let mut result = false;
+    let mut push = false;
+    while !result || !push {
+        let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), client.next()).await.unwrap().unwrap() else { continue };
+        match reply.message {
+            Message::ControlSettingsResult(value) => { assert_eq!(reply.r#ref.as_deref(), Some("set-audit-fail")); assert_eq!(value.persona, "neutral"); result = true; }
+            Message::ControlSettingsChanged(value) => { assert!(reply.r#ref.is_none()); assert_eq!(value.persona, "neutral"); push = true; }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(3), restart.notified()).await.expect("restart requested");
+    assert_eq!(std::fs::read_to_string(state.join("settings.json")).unwrap(), "{\"persona\":\"neutral\"}\n");
+    let env = nova_core::brain::BrainEnv::new(&state);
+    for path in [env.persona_paths().0, env.persona_paths().1] {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{\"mode\":\"neutral\"}\n");
+    }
+    assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "settings.persona.set"));
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settings_read_does_not_block_runtime() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, sync::atomic::{AtomicBool, Ordering}, io::Write};
+    unsafe extern "C" { fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32; }
+    let (tmp, _store, server, mut client) = chat_fixture().await;
+    let path = tmp.path().join("state/settings.json");
+    let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { mkfifo(name.as_ptr(), 0o600) }, 0);
+    let progressed = Arc::new(AtomicBool::new(false));
+    let thread_flag = progressed.clone();
+    let writer = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !thread_flag.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let before_write = thread_flag.load(Ordering::SeqCst);
+        std::fs::OpenOptions::new().write(true).open(path).unwrap().write_all(b"{\"persona\":\"gentleman\"}").unwrap();
+        before_write
+    });
+    client.send(&Envelope::new("get-blocking", "control", None, Message::ControlSettingsGet(nova_proto::ControlSettingsGet {}))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    progressed.store(true, Ordering::SeqCst);
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected result") };
+    assert!(matches!(reply.message, Message::ControlSettingsResult(r) if r.persona == "gentleman"));
+    assert!(writer.join().unwrap(), "settings I/O blocked the runtime");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn settings_same_persona_is_noop() {
     let (tmp, store, server, mut client) = chat_fixture().await;
     let restart = server.brain_restart_observer_for_test();
@@ -348,8 +416,9 @@ async fn settings_same_persona_is_noop() {
 }
 
 #[tokio::test]
-async fn settings_persona_write_failure_returns_error_after_persisting() {
+async fn settings_persona_write_failure_returns_error_without_persisting() {
     let (tmp, store, server, mut client) = chat_fixture().await;
+    let restart = server.brain_restart_observer_for_test();
     let state = tmp.path().join("state");
     let env = nova_core::brain::BrainEnv::new(&state);
     let blocker = env.root.join(".gentle-shell");
@@ -359,9 +428,60 @@ async fn settings_persona_write_failure_returns_error_after_persisting() {
     let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected error") };
     assert_eq!(reply.r#ref.as_deref(), Some("set-fail"));
     assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Internal, .. })));
-    assert_eq!(std::fs::read_to_string(state.join("settings.json")).unwrap(), "{\"persona\":\"neutral\"}\n");
+    assert!(!state.join("settings.json").exists());
     assert_eq!(std::fs::read(blocker).unwrap(), b"not a directory");
     assert!(!env.persona_paths().1.exists());
+    assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(200), client.next()).await.is_err());
+    assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "settings.persona.set"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn settings_second_persona_failure_restores_first() {
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let restart = server.brain_restart_observer_for_test();
+    let state = tmp.path().join("state");
+    let env = nova_core::brain::BrainEnv::new(&state);
+    let (global, project) = env.persona_paths();
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    std::fs::write(&global, b"original global").unwrap();
+    std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    client.send(&Envelope::new("set-fail", "control", None, Message::ControlSettingsSet(nova_proto::ControlSettingsSet { persona: "neutral".into() }))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected error") };
+    assert_eq!(reply.r#ref.as_deref(), Some("set-fail"));
+    assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Internal, .. })));
+    assert_eq!(std::fs::read(&global).unwrap(), b"original global");
+    assert!(project.is_dir());
+    assert!(!state.join("settings.json").exists());
+    assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(200), client.next()).await.is_err());
+    assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "settings.persona.set"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn settings_commit_failure_restores_both_persona_files() {
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let restart = server.brain_restart_observer_for_test();
+    let state = tmp.path().join("state");
+    let env = nova_core::brain::BrainEnv::new(&state);
+    let (global, project) = env.persona_paths();
+    for path in [&global, &project] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"original").unwrap();
+    }
+    std::fs::create_dir(state.join("settings.json")).unwrap();
+    client.send(&Envelope::new("set-fail", "control", None, Message::ControlSettingsSet(nova_proto::ControlSettingsSet { persona: "neutral".into() }))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected error") };
+    assert_eq!(reply.r#ref.as_deref(), Some("set-fail"));
+    assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Internal, .. })));
+    assert_eq!(std::fs::read(global).unwrap(), b"original");
+    assert_eq!(std::fs::read(project).unwrap(), b"original");
+    assert!(state.join("settings.json").is_dir());
+    assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(200), client.next()).await.is_err());
     assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "settings.persona.set"));
     server.shutdown().await;
 }

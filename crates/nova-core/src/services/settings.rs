@@ -39,11 +39,39 @@ pub(crate) fn set(state: &Path, env: &BrainEnv, persona: &str) -> io::Result<()>
     if !valid(persona) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid persona"));
     }
-    let data = format!("{{\"persona\":\"{persona}\"}}\n");
-    atomic_write(&state.join("settings.json"), data.as_bytes())?;
-    reconcile(state, env).inspect_err(|error| {
-        eprintln!("settings persona reconciliation failed after persisting settings.json: {error}");
-    })
+    let (global, project) = env.persona_paths();
+    let paths = [global, project];
+    let mut previous = Vec::new();
+    for path in &paths {
+        match fs::read(path) {
+            Ok(data) => previous.push(Some(data)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => previous.push(None),
+            Err(error) => return Err(error),
+        }
+    }
+    let data = format!("{{\"mode\":\"{persona}\"}}\n");
+    let settings = format!("{{\"persona\":\"{persona}\"}}\n");
+    let mut written = 0;
+    let result = (|| {
+        for path in &paths {
+            atomic_write(path, data.as_bytes())?;
+            written += 1;
+        }
+        atomic_write(&state.join("settings.json"), settings.as_bytes())
+    })();
+    if let Err(error) = result {
+        for index in (0..written).rev() {
+            let restored = match &previous[index] {
+                Some(data) => atomic_write(&paths[index], data),
+                None => fs::remove_file(&paths[index]),
+            };
+            if let Err(restore_error) = restored {
+                eprintln!("failed to restore persona file {}: {restore_error}", paths[index].display());
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub(crate) fn reconcile(state: &Path, env: &BrainEnv) -> io::Result<()> {

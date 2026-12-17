@@ -306,9 +306,8 @@ impl TurnHub {
 
     async fn wait_for_restart(mut restart: RestartWait) {
         let result = tokio::time::timeout_at(restart.deadline, async {
-            // With no published client at request time, a child may still be starting.
-            // Do not mistake its first publication for acknowledgement of the restart.
-            let mut saw_down = restart.previous.is_some();
+            // When no client was published, its first publication completes the gate.
+            let mut saw_down = true;
             loop {
                 restart.clients.changed().await.map_err(|_| ())?;
                 let current = restart.clients.borrow_and_update().clone();
@@ -318,7 +317,11 @@ impl TurnHub {
                 }
             }
         }).await;
-        if !matches!(result, Ok(Ok(()))) { eprintln!("settings brain restart did not complete before timeout or watch closed; continuing"); }
+        match result {
+            Err(_) => eprintln!("warning: settings brain restart did not complete within 60 seconds; continuing"),
+            Ok(Err(())) => eprintln!("warning: settings brain restart watch closed; continuing"),
+            Ok(Ok(())) => (),
+        }
     }
 
     /// Latest allocated turn, or zero when no turn has been queued.
@@ -497,6 +500,33 @@ impl TurnHub {
 mod tests {
     use super::*;
     fn input() -> ControlTextInput { ControlTextInput { text: "hello".into(), timeout_secs: None } }
+
+    #[tokio::test]
+    async fn settings_restart_without_client_unblocks_on_first_publication() {
+        let (watch_tx, watch_rx) = watch::channel(None);
+        let observer = Arc::new(Notify::new());
+        let hub = TurnHub::new().with_settings(std::path::PathBuf::new(), Arc::new(Notify::new()), observer.clone(), watch_rx);
+        let (stop, shutdown) = watch::channel(false);
+        let (ran, mut received) = mpsc::channel(1);
+        let worker_hub = hub.clone();
+        let worker = tokio::spawn(async move {
+            worker_hub.worker(shutdown, move |turn, _| {
+                let ran = ran.clone();
+                async move { ran.send(turn.request_id).await.unwrap(); }
+            }).await;
+        });
+        hub.request_settings_restart();
+        tokio::time::timeout(std::time::Duration::from_secs(2), observer.notified()).await.unwrap();
+        let (out, _recv) = mpsc::channel(32);
+        hub.enqueue(1, "queued".into(), input(), "control".into(), out, 8).unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), received.recv()).await.is_err());
+        let (brain, _fake) = tokio::io::duplex(8192);
+        let (read, write) = tokio::io::split(brain);
+        watch_tx.send_replace(Some(crate::brain::client::BrainClient::new(read, write)));
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(2), received.recv()).await.unwrap().as_deref(), Some("queued"));
+        stop.send(true).unwrap();
+        worker.await.unwrap();
+    }
 
     #[tokio::test]
     async fn settings_restart_gates_idle_and_deferred_jobs_until_new_brain() {

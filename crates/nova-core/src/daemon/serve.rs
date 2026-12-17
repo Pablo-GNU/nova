@@ -459,10 +459,16 @@ async fn start_with_hello_policy_and_announcements(
     let heartbeat_send_timeout = link_config.timeouts.write;
     let acceptor = Arc::new(Acceptor::new(tls, ca, link_config, revocation));
     let (stop, mut shutdown) = watch::channel(false);
-    let brain_env = crate::brain::BrainEnv::new(&config.state_dir);
-    if let Err(error) = brain_env.reconcile_persona(&config.state_dir) {
-        eprintln!("startup persona reconciliation failed: {error}");
+    let state_dir = config.state_dir.clone();
+    let reconciliation = tokio::task::spawn_blocking(move || {
+        crate::brain::BrainEnv::new(&state_dir).reconcile_persona(&state_dir)
+    }).await;
+    match reconciliation {
+        Ok(Ok(())) => (),
+        Ok(Err(error)) => eprintln!("startup persona reconciliation failed: {error}"),
+        Err(error) => eprintln!("startup persona reconciliation task failed: {error}"),
     }
+    let brain_env = crate::brain::BrainEnv::new(&config.state_dir);
     let brain = crate::brain::supervisor::BrainSupervisor::start(brain_env, shutdown.clone());
     let brain_watch = brain.watch();
     let brain_restart = brain.restarter();
@@ -1783,13 +1789,20 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
             } else {
                 match request.message {
                     Message::ControlSettingsGet(_) => {
-                        let settings = turns.settings();
-                        let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
-                        crate::services::settings::get(&settings.state)
-                            .map(|persona| Message::ControlSettingsResult(nova_proto::ControlSettingsResult { persona }))
-                            .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })
+                        let turns = turns.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let settings = turns.settings();
+                            let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
+                            crate::services::settings::get(&settings.state)
+                                .map(|persona| Message::ControlSettingsResult(nova_proto::ControlSettingsResult { persona }))
+                                .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })
+                        }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result)
                     }
                     Message::ControlSettingsSet(request) => {
+                        let turns = turns.clone();
+                        let shared = shared.clone();
+                        let id = id.to_owned();
+                        tokio::task::spawn_blocking(move || {
                         let settings = turns.settings();
                         let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
                         let env = crate::brain::BrainEnv::new(&settings.state);
@@ -1799,9 +1812,15 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                         crate::services::settings::set(&settings.state, &env, &request.persona)
                             .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })
                             .and_then(|()| {
+                                let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id).as_audit(), action: "settings.persona.set".into(), target_node: None, params_json: serde_json::json!({"persona": request.persona}).to_string(), outcome: "ok".into() };
+                                let audit_result = match shared.lock() {
+                                    Ok(guard) => guard.0.append_audit(&audit).map_err(|error| error.to_string()),
+                                    Err(_) => Err("audit lock poisoned".into()),
+                                };
+                                if let Err(error) = audit_result {
+                                    eprintln!("settings persona audit failed: persona={} actor={}: {error}", request.persona, audit.actor);
+                                }
                                 turns.request_settings_restart();
-                                let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id.into()).as_audit(), action: "settings.persona.set".into(), target_node: None, params_json: serde_json::json!({"persona": request.persona}).to_string(), outcome: "ok".into() };
-                                shared.lock().map_err(|_| ServiceError { code: "internal".into(), message: "audit unavailable".into() })?.0.append_audit(&audit).map_err(ServiceError::from)?;
                                 let event = Envelope::new("settings-changed", "core", None, Message::ControlSettingsChanged(nova_proto::ControlSettingsChanged { persona: request.persona.clone() }));
                                 let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                                 for control in guard.7.values().filter(|control| control.minor >= crate::services::turns::TURN_EVENTS_MINOR) {
@@ -1810,6 +1829,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                 Ok(Message::ControlSettingsResult(nova_proto::ControlSettingsResult { persona: request.persona }))
                             })
                         }
+                        }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result)
                     }
                     Message::ControlConversationHistory(_) => {
                         // Capture before the RPCs so later allocated turns are never hidden by the watermark.
