@@ -4,11 +4,14 @@
 
 Voice requires negotiated protocol minor 9 or later. `listen_start` requests a
 PCM16, 16 kHz mono stream; `send_audio` sends 20 ms frames and returns the next
-sequence number. `listen_cancel`, `speak_cancel`, and `speak_done` control streams.
-`subscribe_voice` receives final transcripts and speech start, audio, and end events;
-lagging subscribers can miss events. `set_voice` is fire-and-forget: it succeeds
-once written, and a correlated core error arrives as `VoiceEvent::VoiceRejected`.
-The ESP client can mirror the same protocol without additional codecs.
+sequence number. Each call accepts at most one second (16,000 samples); callers
+should send 20 ms chunks. `listen_cancel`, `speak_cancel`, and `speak_done` control
+streams. These three commands and `set_voice` are fire-and-forget: they succeed once
+written, and a correlated core error arrives as `VoiceEvent::VoiceRejected`. Only the
+16 most recent outstanding command references are tracked; errors for older references
+are silently dropped. `subscribe_voice` receives final transcripts and speech start,
+audio, and end events; lagging subscribers can miss events. The ESP client can mirror
+the same protocol without additional codecs.
 
 Rust backend for nova-control without a Tauri dependency. `state_path` resolves a
 platform-specific state path. `fingerprint` creates or loads the control identity;

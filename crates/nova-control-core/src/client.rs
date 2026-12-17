@@ -12,6 +12,12 @@ use std::{
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+const VOICE_MINOR: u64 = 9;
+const SAMPLE_RATE: u32 = 16_000;
+const FRAME_SAMPLES: usize = 320;
+const MAX_VOICE_REFS: usize = 16;
+const VOICE_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(1);
+
 pub use nova_proto::{
     ControlAttentionChanged as AttentionChanged, ControlAttentionListResult as AttentionList,
 };
@@ -176,17 +182,31 @@ pub enum VoiceEvent {
     VoiceRejected { code: String, message: String },
 }
 
-enum VoiceCmd {
-    Msg { message: Message, track: bool, ack: oneshot::Sender<Result<(), ClientError>> },
-    Frames { frames: Vec<nova_proto::Frame>, ack: oneshot::Sender<Result<(), ClientError>> },
+struct VoiceCmd {
+    epoch: u64,
+    kind: VoiceCmdKind,
+    ack: oneshot::Sender<Result<(), ClientError>>,
+}
+enum VoiceCmdKind {
+    Msg(Message),
+    Frames(Vec<nova_proto::Frame>),
 }
 impl VoiceCmd {
-    fn fail(self, error: ClientError) {
-        let ack = match self { Self::Msg { ack, .. } | Self::Frames { ack, .. } => ack };
-        let _ = ack.send(Err(error));
-    }
+    fn fail(self, error: ClientError) { let _ = self.ack.send(Err(error)); }
 }
 
+fn voice_unsupported() -> ClientError {
+    ClientError::Core { code: "unsupported".into(), message: "voice requires protocol minor 9".into() }
+}
+
+fn gate_voice_command(cmd: VoiceCmd, epoch: u64, minor: u64) -> Option<VoiceCmd> {
+    let error = if cmd.epoch != epoch { Some(ClientError::Offline) }
+        else if minor < VOICE_MINOR { Some(voice_unsupported()) }
+        else { None };
+    if let Some(error) = error { cmd.fail(error); None } else { Some(cmd) }
+}
+
+/// Returns true for handled voice messages, including discarded partial transcripts.
 fn route_voice(env: &Envelope, tx: &broadcast::Sender<VoiceEvent>, speak: &mut Option<u32>, refs: &mut VecDeque<String>) -> bool {
     if let Message::Error(error) = &env.message {
         if let Some(position) = env.r#ref.as_ref().and_then(|id| refs.iter().position(|tracked| tracked == id)) {
@@ -205,6 +225,7 @@ fn route_voice(env: &Envelope, tx: &broadcast::Sender<VoiceEvent>, speak: &mut O
     let _ = tx.send(event);
     true
 }
+/// Drops non-audio, inactive-stream and odd-length PCM frames.
 fn route_voice_frame(f: &nova_proto::Frame, tx: &broadcast::Sender<VoiceEvent>, speak: Option<u32>) {
     if f.kind == nova_proto::FrameKind::Audio && speak == Some(f.stream_id) && f.payload.len() % 2 == 0 {
         let pcm = f.payload.chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]])).collect();
@@ -231,6 +252,7 @@ pub struct ControlClient {
     presence: mpsc::Sender<bool>,
     voice: broadcast::Sender<VoiceEvent>,
     voice_cmds: mpsc::Sender<VoiceCmd>,
+    voice_epoch: watch::Receiver<Option<u64>>,
 }
 
 impl ControlClient {
@@ -288,8 +310,8 @@ impl ControlClient {
                 text_in: true,
                 text_out: true,
                 screen: Some(Default::default()),
-                audio_in: Some(nova_proto::AudioIn { codecs: vec!["pcm16".into()], sample_rates: vec![16000], channels: 1, frame_ms: vec![20] }),
-                audio_out: Some(nova_proto::AudioOut { codecs: vec!["pcm16".into()], sample_rates: vec![16000], channels: 1 }),
+                audio_in: Some(nova_proto::AudioIn { codecs: vec!["pcm16".into()], sample_rates: vec![SAMPLE_RATE], channels: 1, frame_ms: vec![20] }),
+                audio_out: Some(nova_proto::AudioOut { codecs: vec!["pcm16".into()], sample_rates: vec![SAMPLE_RATE], channels: 1 }),
                 ..Default::default()
             }),
         };
@@ -304,6 +326,7 @@ impl ControlClient {
         let (presence, presence_rx) = mpsc::channel(64);
         let (voice, _) = broadcast::channel(256);
         let (voice_cmds, voice_rx) = mpsc::channel(64);
+        let (voice_epoch_tx, voice_epoch) = watch::channel(None);
         tokio::spawn(run(
             identity,
             dialers,
@@ -311,7 +334,7 @@ impl ControlClient {
             rx,
             cancel_rx,
             state_tx,
-            (attention.clone(), chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), presence_rx, voice.clone(), voice_rx),
+            (attention.clone(), chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), presence_rx, voice.clone(), voice_rx, voice_epoch_tx),
         ));
         Ok(Self {
             requests,
@@ -325,6 +348,7 @@ impl ControlClient {
             presence,
             voice,
             voice_cmds,
+            voice_epoch,
         })
     }
     /// Submit a chat request and receive events until the terminal reply or deadline.
@@ -693,7 +717,7 @@ impl ControlClient {
 
     /// Start listening in PCM16 mono at 16 kHz.
     pub async fn listen_start(&self, max_ms: Option<u32>) -> Result<nova_proto::ControlListenAccept, ClientError> {
-        match self.request(Message::ControlListenStart(nova_proto::ControlListenStart { format: "pcm16".into(), rate: 16000, channels: 1, max_ms })).await? {
+        match self.request(Message::ControlListenStart(nova_proto::ControlListenStart { format: "pcm16".into(), rate: SAMPLE_RATE, channels: 1, max_ms })).await? {
             Message::ControlListenAccept(result) => Ok(result),
             Message::ControlListenReject(reject) => {
                 use nova_proto::ControlListenRejectReason::*;
@@ -703,29 +727,30 @@ impl ControlClient {
             _ => Err(ClientError::Protocol("unexpected listen reply".into())),
         }
     }
-    async fn voice_cmd(&self, build: impl FnOnce(oneshot::Sender<Result<(), ClientError>>) -> VoiceCmd) -> Result<(), ClientError> {
-        if !matches!(*self.state.borrow(), ConnState::Connected) { return Err(ClientError::Offline); }
+    async fn voice_cmd(&self, kind: VoiceCmdKind) -> Result<(), ClientError> {
+        let epoch = (*self.voice_epoch.borrow()).ok_or(ClientError::Offline)?;
         let (ack, result) = oneshot::channel();
-        self.voice_cmds.send(build(ack)).await.map_err(|_| ClientError::Offline)?;
+        tokio::time::timeout(VOICE_ENQUEUE_TIMEOUT, self.voice_cmds.send(VoiceCmd { epoch, kind, ack }))
+            .await.map_err(|_| ClientError::Timeout)?.map_err(|_| ClientError::Offline)?;
         result.await.map_err(|_| ClientError::Offline)?
     }
-    /// Send 20 ms PCM16 frames, returning the next sequence number.
+    /// Send at most one second of PCM16, returning the next sequence number.
     pub async fn send_audio(&self, stream_id: u32, seq: u32, pcm: &[i16], last: bool) -> Result<u32, ClientError> {
-        let count = if pcm.is_empty() { usize::from(last) } else { pcm.len().div_ceil(320) };
-        let next = seq.checked_add(u32::try_from(count).map_err(|_| ClientError::Protocol("audio sequence overflow".into()))?).ok_or_else(|| ClientError::Protocol("audio sequence overflow".into()))?;
-        let mut frames: Vec<_> = pcm.chunks(320).enumerate().map(|(i, chunk)| nova_proto::Frame { kind: nova_proto::FrameKind::Audio, stream_id, seq: seq + i as u32, last: last && i + 1 == count, payload: chunk.iter().flat_map(|sample| sample.to_le_bytes()).collect() }).collect();
-        if pcm.is_empty() && last { frames.push(nova_proto::Frame { kind: nova_proto::FrameKind::Audio, stream_id, seq, last: true, payload: vec![] }); }
-        self.voice_cmd(|ack| VoiceCmd::Frames { frames, ack }).await?;
+        if pcm.len() > SAMPLE_RATE as usize {
+            return Err(ClientError::Core { code: "invalid".into(), message: "audio exceeds one second".into() });
+        }
+        let (frames, next) = voice_frames(stream_id, seq, pcm, last)?;
+        self.voice_cmd(VoiceCmdKind::Frames(frames)).await?;
         Ok(next)
     }
-    async fn voice_message(&self, message: Message, track: bool) -> Result<(), ClientError> {
-        self.voice_cmd(|ack| VoiceCmd::Msg { message, track, ack }).await
+    async fn voice_message(&self, message: Message) -> Result<(), ClientError> {
+        self.voice_cmd(VoiceCmdKind::Msg(message)).await
     }
     /// Set spoken replies; asynchronous errors arrive as `VoiceRejected`.
-    pub async fn set_voice(&self, speak: bool) -> Result<(), ClientError> { self.voice_message(Message::ControlVoiceSet(nova_proto::ControlVoiceSet { speak }), true).await }
-    pub async fn listen_cancel(&self, stream_id: u32) -> Result<(), ClientError> { self.voice_message(Message::ControlListenCancel(nova_proto::ControlListenCancel { stream_id }), false).await }
-    pub async fn speak_cancel(&self, stream_id: u32) -> Result<(), ClientError> { self.voice_message(Message::ControlSpeakCancel(nova_proto::ControlSpeakCancel { stream_id }), false).await }
-    pub async fn speak_done(&self, stream_id: u32) -> Result<(), ClientError> { self.voice_message(Message::ControlSpeakDone(nova_proto::ControlSpeakDone { stream_id }), false).await }
+    pub async fn set_voice(&self, speak: bool) -> Result<(), ClientError> { self.voice_message(Message::ControlVoiceSet(nova_proto::ControlVoiceSet { speak })).await }
+    pub async fn listen_cancel(&self, stream_id: u32) -> Result<(), ClientError> { self.voice_message(Message::ControlListenCancel(nova_proto::ControlListenCancel { stream_id })).await }
+    pub async fn speak_cancel(&self, stream_id: u32) -> Result<(), ClientError> { self.voice_message(Message::ControlSpeakCancel(nova_proto::ControlSpeakCancel { stream_id })).await }
+    pub async fn speak_done(&self, stream_id: u32) -> Result<(), ClientError> { self.voice_message(Message::ControlSpeakDone(nova_proto::ControlSpeakDone { stream_id })).await }
 
     /// Queue cancellation by shared turn ID (minor 8 or later).
     pub async fn cancel_turn(&self, turn_id: u64) -> Result<(), ClientError> {
@@ -789,6 +814,18 @@ impl ControlClient {
             .await?,
         )
     }
+}
+
+fn voice_frames(stream_id: u32, seq: u32, pcm: &[i16], last: bool) -> Result<(Vec<nova_proto::Frame>, u32), ClientError> {
+    let count = if pcm.is_empty() { usize::from(last) } else { pcm.len().div_ceil(FRAME_SAMPLES) };
+    let next = seq.checked_add(count as u32).ok_or_else(|| ClientError::Protocol("audio sequence overflow".into()))?;
+    // LAST belongs only to the final chunk; an empty final input still closes the stream.
+    let mut frames: Vec<_> = pcm.chunks(FRAME_SAMPLES).enumerate().map(|(i, chunk)| nova_proto::Frame {
+        kind: nova_proto::FrameKind::Audio, stream_id, seq: seq + i as u32,
+        last: last && i + 1 == count, payload: chunk.iter().flat_map(|sample| sample.to_le_bytes()).collect(),
+    }).collect();
+    if pcm.is_empty() && last { frames.push(nova_proto::Frame { kind: nova_proto::FrameKind::Audio, stream_id, seq, last: true, payload: vec![] }); }
+    Ok((frames, next))
 }
 
 fn address_host(addr: &str) -> Option<&str> {
@@ -888,9 +925,11 @@ async fn run(
         mpsc::Receiver<bool>,
         broadcast::Sender<VoiceEvent>,
         mpsc::Receiver<VoiceCmd>,
+        watch::Sender<Option<u64>>,
     ),
 ) {
-    let (attention, chat_push, turns, conversation, settings, mut presence_rx, voice, mut voice_rx) = channels;
+    let (attention, chat_push, turns, conversation, settings, mut presence_rx, voice, mut voice_rx, voice_epoch) = channels;
+    let mut epoch = 0u64;
     let mut attempt = 0u32;
     loop {
         if rx.is_closed() {
@@ -915,6 +954,7 @@ async fn run(
             let mut successful_reply = false;
             let mut pending: HashMap<String, Reply> = HashMap::new();
             let mut voice_refs = VecDeque::new();
+            let mut unmatched_errors = 0u64;
             let mut speak_stream = None;
             let sync_id = match initial_id(next_id(), &state) {
                 Ok(id) => id,
@@ -927,6 +967,9 @@ async fn run(
                 Message::ControlAttentionList(ControlAttentionList { all: Some(false) }),
             );
             if session.send(&sync).await.is_ok() {
+                let Some(next_epoch) = epoch.checked_add(1) else { return; };
+                epoch = next_epoch;
+                voice_epoch.send_replace(Some(epoch));
                 state.send_replace(ConnState::Connected);
                 let interval = session
                     .heartbeat_interval()
@@ -952,24 +995,20 @@ async fn run(
                             }
                         },
                         Some(cmd) = voice_rx.recv() => {
-                            if accepted_minor < 9 {
-                                cmd.fail(ClientError::Core { code: "unsupported".into(), message: "voice requires protocol minor 9".into() });
-                                continue;
-                            }
-                            match cmd {
-                                VoiceCmd::Msg { message, track, ack } => {
+                            let Some(cmd) = gate_voice_command(cmd, epoch, accepted_minor) else { continue; };
+                            let VoiceCmd { kind, ack, .. } = cmd;
+                            match kind {
+                                VoiceCmdKind::Msg(message) => {
                                     let id = match next_id() { Ok(id) => id, Err(e) => { let _ = ack.send(Err(e)); continue; } };
                                     let env = Envelope::new(&id, &hello.node_id, None, message);
-                                    if track {
-                                        if voice_refs.len() == 16 { voice_refs.pop_front(); }
-                                        voice_refs.push_back(id);
-                                    }
+                                    if voice_refs.len() == MAX_VOICE_REFS { voice_refs.pop_front(); }
+                                    voice_refs.push_back(id);
                                     let result = session.send(&env).await.map_err(|_| ClientError::Offline);
                                     let failed = result.is_err();
                                     let _ = ack.send(result);
                                     if failed { break; }
                                 }
-                                VoiceCmd::Frames { frames, ack } => {
+                                VoiceCmdKind::Frames(frames) => {
                                     let mut result = Ok(());
                                     for frame in frames { if session.send_frame(&frame).await.is_err() { result = Err(ClientError::Offline); break; } }
                                     let failed = result.is_err();
@@ -988,8 +1027,8 @@ async fn run(
                         req = rx.recv() => match req {
                             None => return,
                             Some(req) if req.reply.is_closed() => {},
-                            Some(req) if accepted_minor < 9 && matches!(req.message, Message::ControlListenStart(_)) => {
-                                req.reply.fail(ClientError::Core { code: "unsupported".into(), message: "voice requires protocol minor 9".into() });
+                            Some(req) if accepted_minor < VOICE_MINOR && matches!(req.message, Message::ControlListenStart(_)) => {
+                                req.reply.fail(voice_unsupported());
                             },
                             Some(req) => {
                                 let id = match req.id { Some(id) => id, None => match next_id() { Ok(id) => id, Err(e) => { req.reply.fail(e); continue; } } };
@@ -1037,8 +1076,8 @@ async fn run(
                                             (Reply::Chat(tx), Message::Error(e)) => { let (code, message) = error_parts(ClientError::Core { code: wire_code(e.code).into(), message: e.message }); let _ = tx.send(ChatReply { turn_id: None, event: ChatEvent::Error { code, message } }); }
                                             (Reply::Chat(tx), _) => { let _ = tx.send(ChatReply { turn_id: None, event: ChatEvent::Error { code: "protocol".into(), message: "unexpected chat response".into() } }); }
                                         }
-                                    } else if let Message::Error(error) = &env.message {
-                                        eprintln!("unmatched core error for {id}: {}: {}", wire_code(error.code), error.message);
+                                    } else if matches!(&env.message, Message::Error(_)) {
+                                        unmatched_errors = unmatched_errors.saturating_add(1);
                                     }
                                 }
                             },
@@ -1049,6 +1088,7 @@ async fn run(
                     }
                 }
             }
+            voice_epoch.send_replace(None);
             if reset_backoff(connected_at.elapsed(), successful_reply) {
                 attempt = 0;
             }
@@ -1077,6 +1117,30 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn voice_queue_rejects_stale_epoch_and_minor_eight() {
+        let (mut client, _requests, _cancellations) = chat_test_client();
+        let (tx, mut rx) = mpsc::channel(2);
+        let (epoch_tx, epoch_rx) = watch::channel(Some(1));
+        client.voice_cmds = tx;
+        client.voice_epoch = epoch_rx;
+        let (result, ()) = tokio::join!(client.set_voice(true), async {
+            let cmd = rx.recv().await.unwrap();
+            epoch_tx.send_replace(None);
+            epoch_tx.send_replace(Some(2));
+            assert!(gate_voice_command(cmd, 2, VOICE_MINOR).is_none());
+        });
+        assert_eq!(result, Err(ClientError::Offline));
+        let (result, ()) = tokio::join!(client.speak_done(7), async {
+            let cmd = rx.recv().await.unwrap();
+            assert!(gate_voice_command(cmd, 2, VOICE_MINOR - 1).is_none());
+        });
+        assert_eq!(result, Err(voice_unsupported()));
+        epoch_tx.send_replace(None);
+        assert_eq!(client.listen_cancel(7).await, Err(ClientError::Offline));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn accepted_turn_reaches_chat_before_reply() {
         use futures_util::StreamExt;
         let (requests, mut rx) = mpsc::channel::<Request>(4);
@@ -1086,7 +1150,7 @@ mod tests {
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
         let (turns, mut events) = broadcast::channel(4);
-        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0 };
+        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let mut stream = client.ask_with_turns("hello", None).await;
         let request = rx.recv().await.unwrap();
         let id = request.id.unwrap();
@@ -1114,6 +1178,7 @@ mod tests {
             presence: mpsc::channel(1).0,
             voice: broadcast::channel(1).0,
             voice_cmds: mpsc::channel(1).0,
+            voice_epoch: watch::channel(Some(1)).1,
         };
         (client, rx, cancel_rx)
     }
@@ -1221,7 +1286,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0 };
+        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
         let new: nova_proto::Value = r#"{"id":"new"}"#.parse().unwrap();
         let old: nova_proto::Value = r#"{"id":"old","messages":[{"role":"user","text":"hi"},{"role":"assistant","text":"hello"}]}"#.parse().unwrap();
@@ -1254,7 +1319,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0 };
+        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let id: nova_proto::Value = r#"{"id":"i"}"#.parse().unwrap();
         let switch: nova_proto::Value = r#"{"id":"i","messages":[]}"#.parse().unwrap();
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
