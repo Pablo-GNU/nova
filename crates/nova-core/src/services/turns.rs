@@ -1,5 +1,5 @@
 //! FIFO scheduling for control chat turns.
-use std::{collections::VecDeque, future::Future, sync::{Arc, Mutex}};
+use std::{collections::VecDeque, future::Future, sync::{Arc, Mutex, Weak}};
 use tokio::sync::{mpsc, watch, Notify};
 use nova_proto::{ControlTextInput, ControlTextReply, ControlTextReplyKind, ControlTurnEvent, ControlTurnEventKind, Envelope, Message};
 use super::ServiceError;
@@ -23,6 +23,7 @@ struct OutboxState {
     messages: VecDeque<Envelope>,
     dropped_logged: bool,
     senders: usize,
+    stopped: bool,
 }
 struct Outbox {
     state: Mutex<OutboxState>,
@@ -41,10 +42,10 @@ impl Clone for TurnSender {
     }
 }
 
-fn delta_class(message: &Envelope) -> Option<u8> {
+fn delta_class(message: &Envelope) -> Option<(u8, Option<u64>)> {
     match &message.message {
-        Message::ControlTextReply(reply) if reply.kind == ControlTextReplyKind::Delta => Some(1),
-        Message::ControlTurnEvent(event) if event.kind == ControlTurnEventKind::Delta => Some(2),
+        Message::ControlTextReply(reply) if reply.kind == ControlTextReplyKind::Delta => Some((1, reply.turn_id)),
+        Message::ControlTurnEvent(event) if event.kind == ControlTurnEventKind::Delta => Some((2, Some(event.turn_id))),
         _ => None,
     }
 }
@@ -99,12 +100,12 @@ impl Drop for TurnSender {
 }
 
 fn spawn_outbox(sender: mpsc::Sender<Envelope>) -> Arc<Outbox> {
-    let outbox = Arc::new(Outbox { state: Mutex::new(OutboxState { messages: VecDeque::new(), dropped_logged: false, senders: 1 }), wake: Notify::new() });
+    let outbox = Arc::new(Outbox { state: Mutex::new(OutboxState { messages: VecDeque::new(), dropped_logged: false, senders: 1, stopped: false }), wake: Notify::new() });
     let outbound = outbox.clone();
     tokio::spawn(async move {
         loop {
             let notified = outbound.wake.notified();
-            let (empty, closed) = { let state = outbound.state.lock().unwrap_or_else(|e| e.into_inner()); (state.messages.is_empty(), state.senders == 0) };
+            let (empty, closed) = { let mut state = outbound.state.lock().unwrap_or_else(|e| e.into_inner()); let empty = state.messages.is_empty(); let closed = empty && state.senders == 0; if closed { state.stopped = true; } (empty, closed) };
             if empty {
                 if closed { break; }
                 tokio::select! { _ = sender.closed() => break, _ = notified => {} }
@@ -142,6 +143,29 @@ struct Inner {
     next_id: u64,
     queue: VecDeque<Turn>,
     running: Option<Running>,
+    outboxes: Vec<(mpsc::WeakSender<Envelope>, Weak<Outbox>)>,
+}
+
+impl Inner {
+    fn outbox(&mut self, sender: mpsc::Sender<Envelope>) -> Arc<Outbox> {
+        self.outboxes.retain(|(channel, outbox)| channel.upgrade().is_some() && outbox.strong_count() > 0);
+        for (channel, weak) in &self.outboxes {
+            if channel.upgrade().is_some_and(|existing| existing.same_channel(&sender)) {
+                if let Some(outbox) = weak.upgrade() {
+                    let mut state = outbox.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !state.stopped {
+                        state.senders += 1;
+                        drop(state);
+                        return outbox;
+                    }
+                }
+            }
+        }
+        let weak_sender = sender.downgrade();
+        let outbox = spawn_outbox(sender);
+        self.outboxes.push((weak_sender, Arc::downgrade(&outbox)));
+        outbox
+    }
 }
 
 #[derive(Clone)]
@@ -179,7 +203,7 @@ impl TurnHub {
     pub fn with_send_timeout(timeout: std::time::Duration) -> Self { Self::with_peers(timeout, Arc::new(Vec::new)) }
 
     pub fn with_peers(_send_timeout: std::time::Duration, peers: PeerSnapshot) -> Self {
-        Self { inner: Arc::new(Mutex::new(Inner { next_id: 1, queue: VecDeque::new(), running: None })), wake: Arc::new(Notify::new()), cancelled_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)), peers }
+        Self { inner: Arc::new(Mutex::new(Inner { next_id: 1, queue: VecDeque::new(), running: None, outboxes: Vec::new() })), wake: Arc::new(Notify::new()), cancelled_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)), peers }
     }
 
     pub fn cancelled_turn_flag(&self) -> Arc<std::sync::atomic::AtomicBool> { self.cancelled_turn.clone() }
@@ -205,9 +229,9 @@ impl TurnHub {
         inner.next_id = inner.next_id.checked_add(1).expect("turn id exhausted");
         let position = (inner.queue.len() + 1) as u32;
         let (cancel, _) = watch::channel(false);
-        let peers = peers.into_iter().filter(|(id, _)| id != &actor_id).map(|(_, sender)| TurnSender { outbox: spawn_outbox(sender), fan: None }).collect();
+        let peers = peers.into_iter().filter(|(id, _)| id != &actor_id).map(|(_, sender)| TurnSender { outbox: inner.outbox(sender), fan: None }).collect();
         let fan = Fan { turn_id, origin: actor_id.clone(), origin_events: minor >= TURN_EVENTS_MINOR, peers };
-        let turn = Turn { turn_id, conn, request_id, input, actor_id, sender: TurnSender { outbox: spawn_outbox(sender), fan: Some(Arc::new(fan)) }, cancel };
+        let turn = Turn { turn_id, conn, request_id, input, actor_id, sender: TurnSender { outbox: inner.outbox(sender), fan: Some(Arc::new(fan)) }, cancel };
         turn.sender.publish(turn.event(ControlTurnEventKind::Queued, Some(position)));
         let mut user = turn.event(ControlTurnEventKind::User, None);
         if let Message::ControlTurnEvent(event) = &mut user.message { event.text = Some(turn.input.text.clone()); }
@@ -319,6 +343,51 @@ mod tests {
             hub.enqueue(1, n.to_string(), input(), "control".into(), tx, 8).unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(2), async { while rx.recv().await.is_some() {} }).await.expect("forwarder must drop sender after the turn ends");
         }
+        stop.send(true).unwrap(); worker.await.unwrap();
+    }
+    #[tokio::test]
+    async fn slow_peer_preserves_cross_turn_order_without_blocking_worker() {
+        let (peer, mut rx) = mpsc::channel(1);
+        peer.send(Envelope::new("occupied", "core", None, Message::ControlTextInput(input()))).await.unwrap();
+        let snapshot = Arc::new(move || vec![("peer".into(), peer.clone())]);
+        let hub = TurnHub::with_peers(std::time::Duration::from_secs(1), snapshot);
+        let (a, mut a_rx) = mpsc::channel(32);
+        hub.enqueue(1, "one".into(), input(), "a".into(), a.clone(), 8).unwrap();
+        tokio::task::yield_now().await;
+        hub.enqueue(1, "two".into(), input(), "a".into(), a, 8).unwrap();
+        let (done, mut completed) = mpsc::unbounded_channel();
+        let (stop, shutdown) = watch::channel(false);
+        let worker_hub = hub.clone();
+        let worker = tokio::spawn(async move {
+            worker_hub.worker(shutdown, move |turn, _| {
+                let done = done.clone();
+                async move {
+                    turn.sender.publish(turn.event(ControlTurnEventKind::Started, None));
+                    for n in 0..10 {
+                        turn.sender.send(Envelope::new("delta", "core", Some(turn.request_id.clone()), Message::ControlTextReply(ControlTextReply { r#ref: turn.request_id.clone(), turn_id: Some(turn.turn_id), kind: ControlTextReplyKind::Delta, text: Some(n.to_string()), tool: None, aborted: None, code: None, message: None }))).unwrap();
+                    }
+                    turn.sender.send(Envelope::new("final", "core", Some(turn.request_id.clone()), Message::ControlTextReply(ControlTextReply { r#ref: turn.request_id.clone(), turn_id: Some(turn.turn_id), kind: ControlTextReplyKind::Final, text: Some("done".into()), tool: None, aborted: Some(false), code: None, message: None }))).unwrap();
+                    done.send(turn.turn_id).unwrap();
+                }
+            }).await;
+        });
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(2), completed.recv()).await.unwrap(), Some(1));
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(2), completed.recv()).await.unwrap(), Some(2));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop { if matches!(a_rx.recv().await.unwrap().message, Message::ControlTextReply(ControlTextReply { turn_id: Some(2), kind: ControlTextReplyKind::Final, .. })) { break; } }
+        }).await.expect("slow peer must not block origin replies");
+        assert_eq!(rx.recv().await.unwrap().id, "occupied");
+        let mut final_one = false;
+        let mut deltas = [0, 0];
+        for _ in 0..24 {
+            let envelope = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+            let Message::ControlTurnEvent(event) = envelope.message else { panic!("expected event") };
+            if event.kind == ControlTurnEventKind::Delta { deltas[(event.turn_id - 1) as usize] += 1; }
+            if event.turn_id == 1 && event.kind == ControlTurnEventKind::Final { final_one = true; }
+            if event.turn_id == 2 && event.kind == ControlTurnEventKind::Started { assert!(final_one, "turn 2 started before turn 1 final"); }
+        }
+        assert_eq!(deltas, [8, 8]);
+        assert!(final_one);
         stop.send(true).unwrap(); worker.await.unwrap();
     }
     #[tokio::test]

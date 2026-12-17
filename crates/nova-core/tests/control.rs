@@ -1220,6 +1220,15 @@ async fn second_control(
     store: &Store,
     server: &serve::ServeHandle,
 ) -> nova_link::Session {
+    second_control_with_minor(tmp, store, server, nova_proto::PROTOCOL_MINOR).await
+}
+
+async fn second_control_with_minor(
+    tmp: &tempfile::TempDir,
+    store: &Store,
+    server: &serve::ServeHandle,
+    minor: u64,
+) -> nova_link::Session {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -1278,7 +1287,7 @@ async fn second_control(
         protocol_version: 1,
         os: "linux".into(),
         child_nodes: vec![],
-        protocol_minor: nova_proto::PROTOCOL_MINOR,
+        protocol_minor: minor,
         app: Some("control".into()),
         capabilities: Some(Capabilities {
             audio_out: Some(Default::default()),
@@ -1888,6 +1897,105 @@ async fn other_control_receives_accepted_user_turn() {
     assert_eq!(event.origin, "control");
     assert_eq!(event.text.as_deref(), Some("shared-input"));
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn shared_streams_and_fifo_reach_both_controls() {
+    use nova_proto::ControlTurnEventKind::{Queued, User, Started};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut a) = chat_fixture().await;
+    let mut b = second_control(&tmp, &store, &server).await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let fake_task = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake); let mut lines = BufReader::new(r).lines();
+        let mut wait = Some(wait);
+        for (index, text) in ["first", "second"].into_iter().enumerate() {
+            let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(prompt["message"], text);
+            w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+            if index == 0 { wait.take().unwrap().await.unwrap(); }
+            for event in [serde_json::json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":text}}), serde_json::json!({"type":"agent_settled","aborted":false})] { w.write_all(format!("{event}\n").as_bytes()).await.unwrap(); }
+            let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":last["id"],"success":true,"data":{"text":text}})).as_bytes()).await.unwrap();
+        }
+    });
+    send_turn(&mut a, "first", None).await;
+    for client in [&mut a, &mut b] {
+        let q = turn_event(client, Queued).await; assert_eq!((q.turn_id, q.origin.as_str()), (1, "control"));
+        let u = turn_event(client, User).await; assert_eq!((u.turn_id, u.origin.as_str(), u.text.as_deref()), (1, "control", Some("first")));
+        let s = turn_event(client, Started).await; assert_eq!((s.turn_id, s.origin.as_str()), (1, "control"));
+    }
+    b.send(&Envelope::new("second", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "second".into(), timeout_secs: None }))).await.unwrap();
+    for client in [&mut a, &mut b] {
+        let q = turn_event(client, Queued).await; assert_eq!((q.turn_id, q.origin.as_str()), (2, "control-b"));
+        let u = turn_event(client, User).await; assert_eq!((u.turn_id, u.origin.as_str(), u.text.as_deref()), (2, "control-b", Some("second")));
+    }
+    release.send(()).unwrap();
+    async fn collect(client: &mut nova_link::Session, own: u64) {
+        use nova_proto::ControlTurnEventKind::{Started, Delta, Final};
+        let mut events = Vec::new(); let mut replies = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while events.len() < 5 || !replies.iter().any(|(id, kind)| *id == own && *kind == nova_proto::ControlTextReplyKind::Final) {
+                if let Event::Message(envelope) = client.next().await.unwrap() {
+                    match envelope.message {
+                        Message::ControlTurnEvent(event) if matches!(event.kind, Started | Delta | Final) => {
+                            let expected = if event.turn_id == 1 { "control" } else { "control-b" };
+                            assert_eq!(event.origin, expected);
+                            if matches!(event.kind, Delta | Final) { assert_eq!(event.text.as_deref(), Some(if event.turn_id == 1 { "first" } else { "second" })); }
+                            events.push((event.turn_id, event.kind));
+                        }
+                        Message::ControlTextReply(reply) => replies.push((reply.turn_id.unwrap(), reply.kind)),
+                        _ => {}
+                    }
+                }
+            }
+        }).await.unwrap();
+        assert_eq!(events, vec![(1, Delta), (1, Final), (2, Started), (2, Delta), (2, Final)]);
+        assert!(replies.contains(&(own, nova_proto::ControlTextReplyKind::Delta)));
+    }
+    tokio::join!(collect(&mut a, 1), collect(&mut b, 2));
+    fake_task.await.unwrap(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn minor_seven_peer_gets_no_shared_events() {
+    let (tmp, store, server, mut a) = chat_fixture().await;
+    let mut b = second_control_with_minor(&tmp, &store, &server, 7).await;
+    send_turn(&mut a, "first", None).await;
+    let event = turn_event(&mut a, nova_proto::ControlTurnEventKind::User).await;
+    assert_eq!((event.turn_id, event.text.as_deref()), (1, Some("first")));
+    assert!(tokio::time::timeout(Duration::from_millis(300), async {
+        loop { if let Event::Message(e) = b.next().await.unwrap() { if matches!(e.message, Message::ControlTurnEvent(_)) { break; } } }
+    }).await.is_err(), "minor 7 peer received a turn event");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn peer_disconnect_mid_turn_does_not_affect_origin() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut a) = chat_fixture().await;
+    let mut b = second_control(&tmp, &store, &server).await;
+    let (brain, fake) = tokio::io::duplex(8192); let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake); let mut lines = BufReader::new(r).lines();
+        let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+        wait.await.unwrap();
+        w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
+        let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":last["id"],"success":true,"data":{"text":"done"}})).as_bytes()).await.unwrap();
+    });
+    send_turn(&mut a, "first", None).await;
+    assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
+    drop(b); release.send(()).unwrap();
+    let Event::Message(e) = tokio::time::timeout(Duration::from_secs(5), next_reply(&mut a)).await.unwrap() else { panic!("expected reply") };
+    assert!(matches!(e.message, Message::ControlTextReply(nova_proto::ControlTextReply { turn_id: Some(1), kind: nova_proto::ControlTextReplyKind::Final, text: Some(text), .. }) if text == "done"));
+    task.await.unwrap(); server.shutdown().await;
 }
 
 #[tokio::test]
