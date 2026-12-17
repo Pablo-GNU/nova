@@ -138,6 +138,36 @@ function init(rootEl) {
   relayout();
 }
 const actionable = new Map();
+let focusedAsk = null;
+function pendingAsks() {
+  const unique = new Set();
+  for (const {asks} of actionable.values()) {
+    for (const ask of asks) if (!ask.resolved) unique.add(ask);
+  }
+  return [...unique];
+}
+function showPending(step = 0) {
+  const pending = pendingAsks();
+  if (!pending.length) return false;
+  const index = Math.max(0, pending.indexOf(focusedAsk));
+  focusedAsk = pending[(index + step + pending.length) % pending.length];
+  refreshAsks();
+  relayout();
+  const target = [...actionable].find(([, entry]) => entry.asks.includes(focusedAsk));
+  if (target) {
+    target[0].scrollIntoView({block: 'center', behavior: 'instant'});
+    target[0].querySelector('.ask-group')?.scrollIntoView({block: 'nearest'});
+  }
+  return true;
+}
+function navigateQuestions(text) {
+  const intent = text.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[.!?]+$/, '');
+  if (/^(muestrame una( pregunta)?|ver preguntas pendientes)$/.test(intent)) return showPending();
+  if (!focusedAsk || pendingAsks().length < 2) return false;
+  if (/^(pasa (a )?la siguiente|siguiente( pregunta)?)$/.test(intent)) return showPending(1);
+  if (/^(vuelve a la anterior|anterior( pregunta)?)$/.test(intent)) return showPending(-1);
+  return false;
+}
 let chip;
 function attachAsks(owner, asks, onAnswer) {
   const hadAsks = actionable.delete(owner);
@@ -145,11 +175,13 @@ function attachAsks(owner, asks, onAnswer) {
   if (hadAsks || (asks && asks.length)) refreshAsks();
 }
 function refreshAsks() {
+  if (focusedAsk && !pendingAsks().includes(focusedAsk)) focusedAsk = null;
   if (!frame) return;
   if (!chip) {
     chip = document.createElement('button');
     chip.type = 'button'; chip.className = 'ask-chip';
     chip.addEventListener('click', () => {
+      if (focusedAsk) { showPending(1); return; }
       const target = [...actionable].find(([, entry]) => entry.asks.some(ask => !ask.resolved));
       if (target) target[0].scrollIntoView({block: 'center', behavior: 'smooth'});
     });
@@ -163,6 +195,7 @@ function refreshAsks() {
     for (const ask of entry.asks) {
       if (ask.resolved) continue;
       count++;
+      if (focusedAsk && ask !== focusedAsk) continue;
       const group = document.createElement('div'); group.className = 'ask-group';
       const title = document.createElement('div'); title.textContent = ask.title || 'Pregunta'; group.append(title);
       const choices = document.createElement('div'); choices.className = 'choices';
@@ -299,6 +332,6 @@ function measure() {
     'halfLine', 'doubleScrollbars', 'deadScrollbars', 'currentLines'];
   return Object.fromEntries(keys.map(key => [key, Number(frame.dataset[key] || 0)]));
 }
-window.Comic = {init, addHistory, setCurrent, clearCurrent, resetConversation, setState, setTheme, relayout, measure, shouldFollow, slotFor, balloonRect, renderMarkdown, refreshAsks};
+window.Comic = {init, addHistory, setCurrent, clearCurrent, resetConversation, setState, setTheme, relayout, measure, shouldFollow, slotFor, balloonRect, renderMarkdown, refreshAsks, navigateQuestions};
 
 })();

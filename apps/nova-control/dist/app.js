@@ -147,6 +147,7 @@ form.addEventListener('submit', async event => {
   event.preventDefault();
   const text = input.value.trim();
   if (!online || !initialSnapshotReady || streaming || changingConversation || conversationUncertain || !text) return;
+  if (Comic.navigateQuestions?.(text)) { input.value = ''; return; }
   const command = window.Conversations && window.Conversations.classify(text);
   if (command) {
     if (!canChangeConversation()) return;

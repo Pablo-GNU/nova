@@ -39,5 +39,16 @@ vm.runInNewContext(fs.readFileSync('apps/nova-control/dist/app.js','utf8'), {win
   assert.equal(invocations.filter(([name]) => name === 'answer_ask').length,2,'successful answer cannot be duplicated');
   assert.deepEqual(JSON.parse(JSON.stringify(invocations.find(([name]) => name === 'answer_ask')[1])), {node:'desk',session:'s',questionId:'q',attentionId:4,value:'gato'});
   assert.equal(invocations.filter(([name]) => name === 'resolve_ask').length,2);
-  console.log('actionable asks: archive, duplicate prevention, retry and choice passed');
+  Comic.navigateQuestions = text => text === 'Siguiente';
+  const beforeCalls = calls.length, beforeSends = invocations.filter(([name]) => name === 'chat_send').length;
+  els['chat-input'].value = 'Siguiente'; await els['chat-form'].fire('submit');
+  assert.equal(els['chat-input'].value, '');
+  assert.equal(invocations.filter(([name]) => name === 'chat_send').length, beforeSends);
+  assert.equal(calls.length, beforeCalls, 'navigation does not add history or change chat');
+  els['chat-input'].value = 'Hola'; await els['chat-form'].fire('submit');
+  assert.equal(els['chat-input'].value, '');
+  assert.equal(invocations.filter(([name]) => name === 'chat_send').length, beforeSends + 1);
+  assert.equal(invocations.find(([name]) => name === 'chat_send')[1].text, 'Hola');
+  assert(calls.some(([name,arg]) => name === 'addHistory' && arg.who === 'user' && arg.text === 'Hola'));
+  console.log('actionable asks and navigation submit passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
