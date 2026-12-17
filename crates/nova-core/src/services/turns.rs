@@ -6,6 +6,7 @@ use super::ServiceError;
 
 pub(crate) const MAX_QUEUED_TURNS: usize = 32;
 pub(crate) const TURN_EVENTS_MINOR: u64 = 8;
+const MAX_BUFFERED_DELTAS: usize = 8;
 const CANCEL_GRACE: std::time::Duration = crate::daemon::serve::TURN_CANCEL_GRACE;
 
 pub(crate) struct Turn {
@@ -14,9 +15,43 @@ pub(crate) struct Turn {
     pub request_id: String,
     pub input: ControlTextInput,
     pub actor_id: String,
-    pub sender: mpsc::UnboundedSender<Envelope>,
+    pub sender: TurnSender,
     pub minor: u64,
     cancel: watch::Sender<bool>,
+}
+
+struct OutboxState {
+    messages: VecDeque<Envelope>,
+    dropped_logged: bool,
+}
+struct Outbox {
+    state: Mutex<OutboxState>,
+    wake: Notify,
+}
+
+#[derive(Clone)]
+pub(crate) struct TurnSender(Arc<Outbox>);
+
+fn is_delta(message: &Envelope) -> bool {
+    matches!(&message.message, Message::ControlTextReply(reply) if reply.kind == ControlTextReplyKind::Delta)
+}
+
+impl TurnSender {
+    pub fn send(&self, message: Envelope) -> Result<(), ()> {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if is_delta(&message) && state.messages.iter().filter(|message| is_delta(message)).count() >= MAX_BUFFERED_DELTAS {
+            if let Some(index) = state.messages.iter().position(is_delta) { state.messages.remove(index); }
+            if !state.dropped_logged { eprintln!("turn outbox: dropping oldest delta for slow control"); state.dropped_logged = true; }
+        }
+        state.messages.push_back(message);
+        drop(state);
+        self.0.wake.notify_one();
+        Ok(())
+    }
+}
+
+impl Drop for TurnSender {
+    fn drop(&mut self) { self.0.wake.notify_one(); }
 }
 
 struct Running {
@@ -100,19 +135,22 @@ impl TurnHub {
         inner.next_id = inner.next_id.checked_add(1).expect("turn id exhausted");
         let position = (inner.queue.len() + 1) as u32;
         let (cancel, _) = watch::channel(false);
-        let (outbox, mut outgoing) = mpsc::unbounded_channel();
+        let outbox = Arc::new(Outbox { state: Mutex::new(OutboxState { messages: VecDeque::new(), dropped_logged: false }), wake: Notify::new() });
+        let outbound = outbox.clone();
         tokio::spawn(async move {
             loop {
-                tokio::select! {
-                    _ = sender.closed() => break,
-                    message = outgoing.recv() => match message {
-                        Some(message) => if sender.send(message).await.is_err() { break; },
-                        None => break,
-                    }
+                let notified = outbound.wake.notified();
+                let empty = outbound.state.lock().unwrap_or_else(|e| e.into_inner()).messages.is_empty();
+                if empty {
+                    if Arc::strong_count(&outbound) == 1 { break; }
+                    tokio::select! { _ = sender.closed() => break, _ = notified => {} }
+                } else {
+                    let permit = tokio::select! { _ = sender.closed() => break, result = sender.reserve() => match result { Ok(permit) => permit, Err(_) => break } };
+                    if let Some(message) = outbound.state.lock().unwrap_or_else(|e| e.into_inner()).messages.pop_front() { permit.send(message); }
                 }
             }
         });
-        let turn = Turn { turn_id, conn, request_id, input, actor_id, sender: outbox, minor, cancel };
+        let turn = Turn { turn_id, conn, request_id, input, actor_id, sender: TurnSender(outbox), minor, cancel };
         if minor >= TURN_EVENTS_MINOR {
             let _ = turn.sender.send(turn.event(ControlTurnEventKind::Queued, Some(position)));
         }
@@ -260,6 +298,39 @@ mod tests {
         assert!(matches!(started.message, Message::ControlTurnEvent(ControlTurnEvent { kind: ControlTurnEventKind::Started, .. })));
         assert!(matches!(slow_rx.recv().await.unwrap().message, Message::ControlTextReply(ControlTextReply { kind: ControlTextReplyKind::Final, .. })));
         assert!(fast_rx.recv().await.is_some());
+        stop.send(true).unwrap(); worker.await.unwrap();
+    }
+    #[tokio::test]
+    async fn slow_outbox_discards_oldest_deltas_but_keeps_terminal() {
+        let hub = TurnHub::new();
+        let (sender, mut rx) = mpsc::channel(1);
+        sender.send(Envelope::new("occupied", "core", None, Message::ControlTextInput(input()))).await.unwrap();
+        hub.enqueue(1, "chat".into(), input(), "control".into(), sender, 8).unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        let (done, done_rx) = tokio::sync::oneshot::channel();
+        let done = Arc::new(Mutex::new(Some(done)));
+        let worker_hub = hub.clone();
+        let worker = tokio::spawn(async move {
+            worker_hub.worker(shutdown, move |turn, _| {
+                let done = done.clone();
+                async move {
+                    turn.sender.send(turn.event(ControlTurnEventKind::Started, None)).unwrap();
+                    for n in 0..12 {
+                        turn.sender.send(Envelope::new("delta", "core", Some("chat".into()), Message::ControlTextReply(ControlTextReply { r#ref: "chat".into(), turn_id: Some(1), kind: ControlTextReplyKind::Delta, text: Some(n.to_string()), tool: None, aborted: None, code: None, message: None }))).unwrap();
+                    }
+                    turn.sender.send(Envelope::new("final", "core", Some("chat".into()), Message::ControlTextReply(ControlTextReply { r#ref: "chat".into(), turn_id: Some(1), kind: ControlTextReplyKind::Final, text: Some("done".into()), tool: None, aborted: Some(false), code: None, message: None }))).unwrap();
+                    done.lock().unwrap().take().unwrap().send(()).unwrap();
+                }
+            }).await;
+        });
+        done_rx.await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().id, "occupied");
+        assert!(matches!(rx.recv().await.unwrap().message, Message::ControlTurnEvent(ControlTurnEvent { kind: ControlTurnEventKind::Queued, .. })));
+        assert!(matches!(rx.recv().await.unwrap().message, Message::ControlTurnEvent(ControlTurnEvent { kind: ControlTurnEventKind::Started, .. })));
+        for n in 4..12 {
+            assert!(matches!(rx.recv().await.unwrap().message, Message::ControlTextReply(ControlTextReply { kind: ControlTextReplyKind::Delta, text: Some(text), .. }) if text == n.to_string()));
+        }
+        assert!(matches!(rx.recv().await.unwrap().message, Message::ControlTextReply(ControlTextReply { kind: ControlTextReplyKind::Final, .. })));
         stop.send(true).unwrap(); worker.await.unwrap();
     }
     #[tokio::test]

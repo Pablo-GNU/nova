@@ -1439,7 +1439,7 @@ async fn control_chat(
     request_id: &str,
     input: &nova_proto::ControlTextInput,
     client: Option<crate::brain::client::BrainClient>,
-    sender: &mpsc::UnboundedSender<Envelope>,
+    sender: &crate::services::turns::TurnSender,
     turn_id: u64,
     mut cancel: watch::Receiver<bool>,
 ) {
