@@ -1,0 +1,114 @@
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  if (root) root.Avatar = api;
+})(typeof window === 'undefined' ? null : window, function () {
+  'use strict';
+  function reduceAvatar(previous, event) {
+    const s = previous || {state:'idle', lastMessage:'', asks:[], badgeCount:0};
+    let {state, lastMessage, asks} = s;
+    const value = event.payload || {};
+    if (event.type === 'presence') state = event.active ? 'thinking' : (asks.length ? 'attention' : 'idle');
+    if (event.type === 'chat-event' || event.type === 'nova-push') {
+      if (value.kind === 'delta') { lastMessage = (s.streamId === value.chat_id && s.streamType === event.type ? lastMessage : '') + (value.text || ''); state = 'speaking'; }
+      if (value.kind === 'tool') state = 'thinking';
+      if (value.kind === 'final') {
+        lastMessage = value.aborted && !value.text ? 'Detenido' : (value.text || '');
+        if (event.type === 'nova-push' && Array.isArray(value.asks)) {
+          asks = asks.slice();
+          for (const ask of value.asks) if (ask && Array.isArray(ask.options) && ask.options.length && Number.isSafeInteger(ask.attention_id) && !asks.some(a => a.attention_id === ask.attention_id)) asks.push(ask);
+        }
+        state = asks.length ? 'attention' : 'idle';
+      }
+      if (value.kind === 'error' || value.kind === 'cancelled') { lastMessage = value.code === 'cancelled' || value.kind === 'cancelled' ? 'Detenido' : String(value.message || ''); state = asks.length ? 'attention' : 'idle'; }
+    }
+    if (event.type === 'attention-changed' && value.item && value.item.resolved_at != null) {
+      asks = asks.filter(a => a.attention_id !== value.item.id);
+      if (state === 'attention' && !asks.length) state = 'idle';
+    }
+    return {state, lastMessage, asks, badgeCount:asks.length, streamId:value.chat_id, streamType:event.type};
+  }
+  function stateLabel(state) {
+    return 'Nova · ' + ({idle:'Reposo', thinking:'Pensando', speaking:'Respondiendo', attention:'Atención'}[state] || 'Reposo');
+  }
+  function avatarGeometry(width, height, character, balloonHeight = 190) {
+    const slot = {x:width-180,y:height-180,width:160,height:160};
+    const badge = {x:slot.x+121,y:slot.y-42,width:39,height:26};
+    const balloonWidth = Math.min(320, Math.max(1, slot.x-32));
+    const balloon = {x:slot.x-12-balloonWidth,y:slot.y-20-balloonHeight,width:balloonWidth,height:balloonHeight};
+    // The 320×207 eye image is contained and vertically centred in the 160px slot.
+    const tip = character === 'gentleman' ? {x:slot.x+80,y:slot.y+68.25} : {x:slot.x+29,y:slot.y+55};
+    return {balloon,slot,badge,tip};
+  }
+  function badgeSvg(count) {
+    const digits = ['111101101101111','010110010010111','111001111100111','111001111001111','101101111001001','111100111001111','111100111101111','111001001001001','111101111101111','111101111001111'];
+    const chars=String(count), pixels=[];
+    for (let i=0;i<chars.length;i++) for(let p=0;p<15;p++) if(digits[Number(chars[i])][p]==='1') pixels.push('<rect x="'+(10+i*4+p%3)+'" y="'+(1+Math.floor(p/3))+'" width="1" height="1"/>');
+    return '<svg viewBox="0 0 '+(11+chars.length*4)+' 8" aria-hidden="true"><path d="M1 1h1v6H1zM2 1h5v1h1v3H7v1H2z"/>'+pixels.join('')+'</svg>';
+  }
+  function createController(transport) {
+    const answers = new Map();
+    return {
+      send(text) { return transport.send(text); },
+      async answer(ask, choice) {
+        if (!ask.options.includes(choice)) return;
+        const key = JSON.stringify([ask.node,ask.session,ask.question_id]);
+        let entry = answers.get(key);
+        if (!entry) { entry = {busy:false,answered:false,resolved:false}; answers.set(key,entry); }
+        if (entry.busy || entry.resolved) return;
+        entry.busy = true;
+        try {
+          if (!entry.answered) { await transport.answer(ask,choice); entry.answered = true; entry.choice = choice; }
+          await transport.resolve(ask); entry.resolved = true;
+        } finally { entry.busy = false; }
+      }
+    };
+  }
+  function mount(doc, transport) {
+    const stage=doc.getElementById('stage'), avatar=doc.getElementById('avatar'), bubble=doc.getElementById('bubble'), message=doc.getElementById('message'), choices=doc.getElementById('choices'), badge=doc.getElementById('badge'), input=doc.getElementById('input'), feedback=doc.getElementById('feedback');
+    const controller=createController(transport);
+    let state=reduceAvatar(undefined,{}), character='linux-1';
+    function theme() {
+      try { character=localStorage.getItem('nova.avatar') === 'gentleman' ? 'gentleman' : 'linux-1'; } catch (_) {}
+      stage.classList.toggle('gentle', character === 'gentleman');
+      doc.getElementById('pablo').hidden=character !== 'linux-1';
+      doc.getElementById('gentle').hidden=character !== 'gentleman';
+      layout();
+    }
+    function layout() {
+      const width=stage.clientWidth,height=stage.clientHeight;
+      if (!width || !height) return;
+      const g=avatarGeometry(width,height,character,bubble.offsetHeight || 190), path=doc.getElementById('tail');
+      const b=g.balloon, slot=g.slot, badgeRect=g.badge;
+      for (const [el,r] of [[avatar,slot],[badge,badgeRect]]) Object.assign(el.style,{left:r.x+'px',top:r.y+'px',width:r.width+'px',height:r.height+'px'});
+      Object.assign(bubble.style,{left:b.x+'px',width:b.width+'px',bottom:(height-slot.y+20)+'px'});
+      doc.getElementById('attention-icon').style.left=(slot.x+75)+'px';
+      doc.getElementById('attention-icon').style.top=(slot.y-47)+'px';
+      doc.getElementById('tails').setAttribute('viewBox',`0 0 ${width} ${height}`);
+      const x=b.x+b.width-30,y=slot.y-22;
+      path.setAttribute('d',character === 'gentleman' ? `M ${x-22} ${y} C ${x+26} ${y} ${slot.x+12} ${slot.y+9} ${slot.x+72} ${slot.y+12} Q ${slot.x+80} ${slot.y+12} ${g.tip.x} ${g.tip.y} Q ${slot.x+76} ${slot.y+20} ${slot.x+69} ${slot.y+20} C ${slot.x+19} ${slot.y+16} ${x+38} ${y+4} ${x+22} ${y} Z` : `M ${x-22} ${y} L ${g.tip.x} ${g.tip.y} L ${x+22} ${y} Z`);
+    }
+    function render() {
+      stage.dataset.state=state.state; message.textContent=state.lastMessage;
+      doc.getElementById('bubble-title').textContent=stateLabel(state.state);
+      badge.hidden=!state.badgeCount; badge.innerHTML=badgeSvg(state.badgeCount); badge.setAttribute('aria-label',state.badgeCount+' pendientes');
+      choices.replaceChildren();
+      for (const ask of state.asks) for (const choice of ask.options) {
+        const button=doc.createElement('button'); button.type='button'; button.textContent=choice;
+        button.addEventListener('click',async()=>{button.disabled=true;feedback.textContent='';try {await controller.answer(ask,choice);} catch(error) {feedback.textContent=String(error);} finally {button.disabled=false;}});
+        choices.append(button);
+      }
+    }
+    function showTail(show) { const svg=doc.getElementById('tails'); if(show) svg.removeAttribute('hidden'); else svg.setAttribute('hidden',''); }
+    avatar.addEventListener('click',()=>{bubble.hidden=!bubble.hidden;showTail(!bubble.hidden);avatar.setAttribute('aria-expanded',String(!bubble.hidden));if(!bubble.hidden){layout();input.focus();}});
+    doc.getElementById('form').addEventListener('submit',async e=>{e.preventDefault();const text=input.value.trim();if(!text)return;feedback.textContent='';try{await controller.send(text);input.value='';}catch(error){feedback.textContent=String(error);}});
+    doc.addEventListener('contextmenu',e=>e.preventDefault()); doc.addEventListener('dragstart',e=>e.preventDefault());
+    doc.addEventListener('wheel',e=>{if(e.ctrlKey)e.preventDefault();},{passive:false});
+    doc.addEventListener('keydown',e=>{const key=e.key.toLowerCase();if(key==='escape'&&!bubble.hidden){bubble.hidden=true;showTail(false);avatar.setAttribute('aria-expanded','false');avatar.focus();}if(key==='f5'||key==='f12'||(e.ctrlKey&&(['r','p','f','+','-','=','0'].includes(key)||(e.shiftKey&&['i','j','c'].includes(key)))))e.preventDefault();});
+    if (typeof window !== 'undefined') window.addEventListener('storage',e=>{if(e.key==='nova.avatar')theme();});
+    if (typeof ResizeObserver !== 'undefined') { const observer=new ResizeObserver(layout); observer.observe(stage); observer.observe(bubble); }
+    theme();render();
+    return {dispatch(event){state=reduceAvatar(state,event);render();},getState(){return state;}};
+  }
+  return {reduceAvatar,avatarGeometry,createController,stateLabel,mount};
+});
