@@ -35,6 +35,14 @@ pub fn proactive_delivery(main_visible: bool, widget_enabled: bool) -> (bool, bo
     (widget_visible(widget_enabled, main_visible), !main_visible)
 }
 
+pub fn widget_visible_with_minimized(enabled: bool, visible: bool, minimized: bool) -> bool {
+    widget_visible(enabled, visible && !minimized)
+}
+
+pub fn proactive_delivery_with_minimized(visible: bool, minimized: bool, enabled: bool) -> (bool, bool) {
+    proactive_delivery(visible && !minimized, enabled)
+}
+
 pub fn avatar_label(enabled: bool) -> &'static str {
     if enabled { "Desactivar widget" } else { "Activar widget" }
 }
@@ -61,6 +69,19 @@ mod tests {
         assert_eq!(proactive_delivery(false, false), (false, true));
         assert_eq!(proactive_delivery(true, true), (false, false));
         assert_eq!(proactive_delivery(true, false), (false, false));
+    }
+
+    #[test]
+    fn minimized_main_is_hidden_for_widget_and_push() {
+        for visible in [false, true] {
+            for minimized in [false, true] {
+                for enabled in [false, true] {
+                    let hidden = !visible || minimized;
+                    assert_eq!(widget_visible_with_minimized(enabled, visible, minimized), enabled && hidden);
+                    assert_eq!(proactive_delivery_with_minimized(visible, minimized, enabled), (enabled && hidden, hidden));
+                }
+            }
+        }
     }
 
     #[test]

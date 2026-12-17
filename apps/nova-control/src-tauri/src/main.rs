@@ -172,11 +172,16 @@ fn sync_widget(app: &tauri::AppHandle) {
         eprintln!("No se pudo consultar la visibilidad de la ventana principal: {error}");
         true
     });
-    let result = if tray::widget_visible(WIDGET_ENABLED.load(Ordering::SeqCst), main_visible) {
+    let minimized = main.is_minimized().unwrap_or_else(|error| {
+        eprintln!("No se pudo consultar si la ventana principal está minimizada: {error}");
+        false
+    });
+    let result = if tray::widget_visible_with_minimized(WIDGET_ENABLED.load(Ordering::SeqCst), main_visible, minimized) {
         avatar.show()
     } else {
+        if main_visible && !minimized { let _ = app.emit_to("avatar", "main-visible", ()); }
         avatar.hide()
-    };
+    }; 
     if let Err(error) = result { eprintln!("No se pudo cambiar la visibilidad del widget: {error}"); }
 }
 
@@ -190,8 +195,21 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+fn notification_activation(action: &str, open: impl FnOnce()) {
+    if action == "tap" { open(); }
+}
+
 fn require_avatar(label: &str) -> Result<(), String> {
     if label == "avatar" { Ok(()) } else { Err("Solo la ventana avatar puede abrir Nova".into()) }
+}
+
+#[cfg(test)]
+#[test]
+fn notification_tap_opens_main() {
+    let opened = std::cell::Cell::new(0);
+    notification_activation("tap", || opened.set(opened.get() + 1));
+    notification_activation("dismiss", || opened.set(opened.get() + 1));
+    assert_eq!(opened.get(), 1);
 }
 
 #[cfg(test)]
@@ -301,6 +319,8 @@ fn main() {
                 ignore_placement_error(placement, |error| eprintln!("No se pudo posicionar el avatar: {error}"));
             }
             sync_widget(app.handle());
+            let handle = app.handle().clone();
+            app.notification().on_action(move |action| notification_activation(action.action_id(), || show_main(&handle)))?;
             let open = MenuItem::with_id(app, "open", "Abrir", true, None::<&str>)?;
             let avatar = MenuItem::with_id(app, "avatar", tray::avatar_label(saved_visible), true, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "Ajustes…", true, None::<&str>)?;
@@ -358,6 +378,9 @@ fn main() {
             if let WindowEvent::Focused(true) = event {
                 clear_unseen(window.app_handle());
                 if window.label() == "main" { sync_widget(window.app_handle()); }
+            }
+            if window.label() == "main" && matches!(event, WindowEvent::Resized(_) | WindowEvent::Focused(false)) {
+                sync_widget(window.app_handle());
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if tray::hide_on_close() {

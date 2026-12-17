@@ -31,12 +31,12 @@
       }
     };
     async function refresh() {
-      if (loading && registered.size === 5) { refreshRequested = true; return; }
+      if (loading && registered.size === 6) { refreshRequested = true; return; }
       loading = true;
       let attempt = 0;
       for (;;) {
       try {
-        for (const type of ['chat-event', 'nova-push', 'attention-changed', 'pairing', 'conn-state']) {
+        for (const type of ['chat-event', 'nova-push', 'attention-changed', 'pairing', 'conn-state', 'main-visible']) {
           if (!registered.has(type)) {
             await listen(type, event => receive(type, event.payload));
             registered.add(type);
@@ -57,7 +57,7 @@
         refreshRequested = false;
         loading = false;
         for (const event of pending.splice(0)) {
-          if (event.type === 'attention-changed' || !Number.isSafeInteger(snapshot.transcript_version) || !Number.isSafeInteger(event.payload.version) || event.payload.version > snapshot.transcript_version) view.dispatch(event);
+          if (event.type === 'main-visible' || event.type === 'attention-changed' || !Number.isSafeInteger(snapshot.transcript_version) || !Number.isSafeInteger(event.payload.version) || event.payload.version > snapshot.transcript_version) view.dispatch(event);
         }
         if (refreshAfter) await refresh();
         return;

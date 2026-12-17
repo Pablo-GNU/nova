@@ -76,7 +76,18 @@
     const stage=doc.getElementById('stage'), avatar=doc.getElementById('avatar'), bubble=doc.getElementById('bubble'), message=doc.getElementById('message'), choices=doc.getElementById('choices'), badge=doc.getElementById('badge'), input=doc.getElementById('input'), feedback=doc.getElementById('feedback');
     const controller=createController(transport);
     let state=reduceAvatar(undefined,{}), character='linux-1', resizeTimer, lastSize='', desiredSize, inFlight=false, retryDelay=50;
-    let following=true, streaming=false;
+    let following=true, streaming=false, replyStreaming=false, unread=0, deferred=null;
+    const deferredAsks=new Set();
+    function busy() { return doc.activeElement === input || !!(input.value || '').trim() || replyStreaming; }
+    function updateBadge() {
+      state.badgeCount=state.asks.length+unread;
+      if (state.badgeCount && state.state === 'idle') state.state='attention';
+      if (!state.badgeCount && state.state === 'attention') state.state='idle';
+    }
+    function showDeferred() {
+      if (!deferred) return;
+      state.lastMessage=deferred; deferred=null; deferredAsks.clear();
+    }
     message.addEventListener('scroll',()=>{
       if (streaming && typeof window !== 'undefined' && window.Comic)
         following=window.Comic.shouldFollow(message.scrollTop,message.scrollHeight,message.clientHeight,true);
@@ -142,19 +153,20 @@
       badge.hidden=!state.badgeCount; badge.innerHTML=badgeSvg(state.badgeCount); badge.setAttribute('aria-label',state.badgeCount+' pendientes');
       choices.replaceChildren();
       for (const ask of state.asks) {
+        if (deferredAsks.has(ask.attention_id)) continue;
         if (ask.answered) {
           const accepted=doc.createElement('span'); accepted.textContent='Respuesta: '+ask.choice; choices.append(accepted);
         }
         for (const choice of ask.answered ? [ask.choice] : ask.options) {
           const button=doc.createElement('button'); button.type='button'; button.textContent=ask.answered ? 'Reintentar resolución' : choice;
-          button.addEventListener('click',async()=>{button.disabled=true;feedback.textContent='';try {if (await controller.answer(ask,choice)) state=reduceAvatar(state,{type:'attention-changed',payload:{item:{id:ask.attention_id,resolved_at:Date.now()}}});} catch(error) {feedback.textContent=String(error);} finally {button.disabled=false;render();}});
+          button.addEventListener('click',async()=>{button.disabled=true;feedback.textContent='';try {if (await controller.answer(ask,choice)) state=reduceAvatar(state,{type:'attention-changed',payload:{item:{id:ask.attention_id,resolved_at:Date.now()}}});} catch(error) {feedback.textContent=String(error);} finally {button.disabled=false;updateBadge();render();}});
           choices.append(button);
         }
       }
       layout();
     }
     function showTail(show) { const svg=doc.getElementById('tails'); if(show) svg.removeAttribute('hidden'); else svg.setAttribute('hidden',''); }
-    avatar.addEventListener('click',()=>{bubble.hidden=!bubble.hidden;showTail(!bubble.hidden);avatar.setAttribute('aria-expanded',String(!bubble.hidden));layout();if(!bubble.hidden)input.focus();});
+    avatar.addEventListener('click',()=>{bubble.hidden=!bubble.hidden;showTail(!bubble.hidden);avatar.setAttribute('aria-expanded',String(!bubble.hidden));if(!bubble.hidden){showDeferred();unread=0;updateBadge();render();input.focus();}else layout();});
     doc.getElementById('open-main').addEventListener('click',async()=>{feedback.textContent='';try{await transport.openMain();}catch(error){feedback.textContent=String(error);}});
     doc.getElementById('form').addEventListener('submit',async e=>{e.preventDefault();const text=input.value.trim();if(!text)return;feedback.textContent='';try{await controller.send(text);input.value='';}catch(error){feedback.textContent=String(error);}});
     doc.addEventListener('contextmenu',e=>e.preventDefault()); doc.addEventListener('dragstart',e=>e.preventDefault());
@@ -165,16 +177,36 @@
     theme();render();
     return {dispatch(event){
       const payload=event.payload || {};
+      if (event.type === 'main-visible') { unread=0; deferred=null; deferredAsks.clear(); updateBadge(); render(); return; }
+      const push=event.type === 'nova-push' && !event.snapshot;
+      const deferPush=push && busy();
+      if (deferPush && payload.kind !== 'final') return;
       const chat=event.type === 'chat-event' || event.type === 'nova-push';
       const delta=chat && payload.kind === 'delta';
       if (delta && (!streaming || state.streamId !== payload.chat_id || state.streamType !== event.type)) following=true;
       const scrollToBottom=following && (delta || (streaming && chat && payload.kind === 'final'));
       if (chat && (delta || payload.kind === 'final' || payload.kind === 'error' || payload.kind === 'cancelled')) streaming=delta;
       const top=message.scrollTop;
-      state=reduceAvatar(state,event);
-      if (event.type === 'nova-push' && !event.snapshot && payload.kind === 'final' && bubble.hidden) {
-        bubble.hidden=false; showTail(true); avatar.setAttribute('aria-expanded','true');
+      if (event.type === 'chat-event') {
+        if (payload.kind === 'delta' || payload.kind === 'tool') replyStreaming=true;
+        if (payload.kind === 'final' || payload.kind === 'error' || payload.kind === 'cancelled') replyStreaming=false;
       }
+      const previous=state;
+      state=reduceAvatar(state,event);
+      if (push && payload.kind === 'final') {
+        if (!Array.isArray(payload.asks) || !payload.asks.length) unread++;
+        if (deferPush) {
+          deferred=state.lastMessage;
+          if (Array.isArray(payload.asks)) for (const ask of payload.asks) if (ask) deferredAsks.add(ask.attention_id);
+          state.lastMessage=previous.lastMessage;
+          state.state=previous.state;
+          state.streamId=previous.streamId; state.streamType=previous.streamType;
+        } else if (bubble.hidden) {
+          bubble.hidden=false; showTail(true); avatar.setAttribute('aria-expanded','true');
+        }
+      }
+      if (event.type === 'chat-event' && !busy() && deferred && payload.kind === 'final') showDeferred();
+      updateBadge();
       render();
       if (scrollToBottom) message.scrollTop=message.scrollHeight;
       else if (chat && (delta || payload.kind === 'final')) message.scrollTop=top;
