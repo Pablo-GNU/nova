@@ -113,9 +113,9 @@
     }
     let state=reduceAvatar(undefined,{}), character='linux-1', resizeTimer, lastSize='', desiredSize, inFlight=false, retryDelay=50;
     const MAX_DEFERRED_PUSHES=100;
-    let following=true, streaming=false, replyStreaming=false, unread=0, deferred=[];
-    const deferredAsks=new Set();
-    function busy() { return !!(input.value || '').trim() || replyStreaming; }
+    let following=true, streaming=false, unread=0, deferred=[];
+    const replyStreams=new Set(), deferredAsks=new Set();
+    function busy() { return !!(input.value || '').trim() || replyStreams.size>0; }
     function updateBadge() {
       state.badgeCount=state.asks.length+unread;
       if (state.badgeCount && state.state === 'idle') state.state='attention';
@@ -136,6 +136,14 @@
       state.lastMessage=next.text;
       for (const id of next.asks) if (!deferred.some(item=>item.asks.includes(id))) deferredAsks.delete(id);
     }
+    function openBubble() { bubble.hidden=false; showTail(true); avatar.setAttribute('aria-expanded','true'); }
+    function flushDeferred() {
+      if (busy() || !deferred.length) return;
+      showDeferred();
+      if (bubble.hidden) openBubble();
+      updateBadge(); render();
+    }
+    input.addEventListener('input',flushDeferred);
     message.addEventListener('scroll',()=>{
       if (streaming && typeof window !== 'undefined' && window.Comic)
         following=window.Comic.shouldFollow(message.scrollTop,message.scrollHeight,message.clientHeight,true);
@@ -216,14 +224,14 @@
     function showTail(show) { const svg=doc.getElementById('tails'); if(show) svg.removeAttribute('hidden'); else svg.setAttribute('hidden',''); }
     avatar.addEventListener('click',()=>{bubble.hidden=!bubble.hidden;showTail(!bubble.hidden);avatar.setAttribute('aria-expanded',String(!bubble.hidden));if(!bubble.hidden){showDeferred();unread=0;updateBadge();render();input.focus();}else layout();});
     doc.getElementById('open-main').addEventListener('click',async()=>{feedback.textContent='';try{await transport.openMain();}catch(error){feedback.textContent=String(error);}});
-    form.addEventListener('submit',async e=>{e.preventDefault();const text=input.value.trim();if(!text || input.disabled)return;feedback.textContent='';try{const id=await controller.send(text);if(typeof id==='string') ownIds.add(id);queueCaption();if(input.value.trim()===text)input.value='';}catch(error){feedback.textContent=String(error);}});
+    form.addEventListener('submit',async e=>{e.preventDefault();const text=input.value.trim();if(!text || input.disabled)return;feedback.textContent='';try{const id=await controller.send(text);if(typeof id==='string') ownIds.add(id);queueCaption();if(input.value.trim()===text)input.value='';flushDeferred();}catch(error){feedback.textContent=String(error);}});
     doc.addEventListener('contextmenu',e=>e.preventDefault()); doc.addEventListener('dragstart',e=>e.preventDefault());
     doc.addEventListener('wheel',e=>{if(e.ctrlKey)e.preventDefault();},{passive:false});
     doc.addEventListener('keydown',e=>{const key=e.key.toLowerCase();if(key==='escape'&&!bubble.hidden){bubble.hidden=true;showTail(false);avatar.setAttribute('aria-expanded','false');layout();avatar.focus();}if(key==='f5'||key==='f12'||(e.ctrlKey&&(['r','p','f','+','-','=','0'].includes(key)||(e.shiftKey&&['i','j','c'].includes(key)))))e.preventDefault();});
     if (typeof window !== 'undefined') window.addEventListener('storage',e=>{if(e.key==='nova.avatar')theme();});
     if (typeof ResizeObserver !== 'undefined') { const observer=new ResizeObserver(layout); observer.observe(stage); observer.observe(bubble); }
     theme();render();
-    return {resetSnapshot(){state=reduceAvatar(undefined,{}); turns.clear(); lastVersion=-1; streaming=false; replyStreaming=false; updateBadge(); render();},snapshotVersion(version){if(Number.isSafeInteger(version)) lastVersion=version;},snapshotPush(payload){
+    return {resetSnapshot(){state=reduceAvatar(undefined,{}); turns.clear(); lastVersion=-1; streaming=false; replyStreams.clear(); updateBadge(); render();},snapshotVersion(version){if(Number.isSafeInteger(version)) lastVersion=version;},snapshotPush(payload){
       if (payload.kind !== 'final') return;
       if (!Array.isArray(payload.asks) || !payload.asks.length) unread++;
       if (busy()) {
@@ -252,13 +260,13 @@
       if (chat && (delta || payload.kind === 'final' || payload.kind === 'error' || payload.kind === 'cancelled')) streaming=delta;
       const top=message.scrollTop;
       if (event.type === 'chat-event') {
-        if (payload.kind === 'delta' || payload.kind === 'tool') replyStreaming=true;
-        if (payload.kind === 'final' || payload.kind === 'error' || payload.kind === 'cancelled') replyStreaming=false;
+        if (payload.kind === 'delta' || payload.kind === 'tool') replyStreams.add(payload.chat_id);
+        if (payload.kind === 'final' || payload.kind === 'error' || payload.kind === 'cancelled') replyStreams.delete(payload.chat_id);
       }
       const previous=state;
       state=reduceAvatar(state,event);
       if (event.type === 'chat-event' && typeof payload.chat_id === 'string') {
-        const latest=[...turns.values()].filter(turn=>turn.assistant !== undefined).pop();
+        const latest=['final','error','cancelled'].includes(payload.kind) ? turns.get(payload.chat_id) : [...turns.values()].filter(turn=>turn.assistant !== undefined).pop();
         if (latest) state.lastMessage=latest.assistant;
       }
       if (push && payload.kind === 'final') {
@@ -269,10 +277,22 @@
           state.state=previous.state;
           state.streamId=previous.streamId; state.streamType=previous.streamType;
         } else if (bubble.hidden) {
-          bubble.hidden=false; showTail(true); avatar.setAttribute('aria-expanded','true');
+          openBubble();
         }
       }
-      if (event.type === 'chat-event' && !busy() && deferred.length && payload.kind === 'final') showDeferred();
+      if (event.type === 'chat-event' && !event.snapshot && bubble.hidden && (payload.kind === 'final' || payload.kind === 'error')) {
+        unread++;
+        if (busy() || deferred.length) {
+          deferMessage(state.lastMessage,[]);
+          state.lastMessage=previous.lastMessage;
+          state.state=previous.state;
+          state.streamId=previous.streamId; state.streamType=previous.streamType;
+        } else openBubble();
+      }
+      if (event.type === 'chat-event' && !busy() && deferred.length && (payload.kind === 'final' || payload.kind === 'error' || payload.kind === 'cancelled')) {
+        showDeferred();
+        if (bubble.hidden) openBubble();
+      }
       updateBadge();
       render();
       if (scrollToBottom) message.scrollTop=message.scrollHeight;
