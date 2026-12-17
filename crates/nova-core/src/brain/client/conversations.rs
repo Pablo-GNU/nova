@@ -74,17 +74,19 @@ pub(crate) fn prepare_sessions(root: &Path) -> Result<PathBuf, BrainError> {
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     match builder.create(&dir) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Never chmod a symlink, foreign directory or shared writable tree.
-            verify_owned_dir(&dir, 0o022)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-                    .map_err(|_| invalid())?;
-            }
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(_) => return Err(invalid()),
+    }
+    // A restrictive umask can strip owner write access even on fresh creation.
+    verify_owned_dir(&dir, 0o022)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|_| invalid())?;
+        let meta = fs::symlink_metadata(&dir).map_err(|_| invalid())?;
+        if meta.permissions().mode() & 0o777 != 0o700 {
+            return Err(invalid());
+        }
     }
     verify_dir(&dir)?;
     Ok(dir)
@@ -960,6 +962,29 @@ mod tests {
             .await
             .is_err());
     }
+    #[cfg(unix)]
+    #[test]
+    fn private_creation_under_restrictive_umask() {
+        use std::{env, os::unix::fs::PermissionsExt, process::Command};
+        const CHILD: &str = "NOVA_TEST_RESTRICTIVE_UMASK_CHILD";
+        if env::var_os(CHILD).is_some() {
+            let root = tempfile::tempdir().unwrap();
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let dir = super::prepare_sessions(root.path()).unwrap();
+            assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+            fs::write(dir.join("probe"), b"ok").unwrap();
+            return;
+        }
+        // umask is process-wide; do not change it in the parallel test runner.
+        let status = Command::new("/bin/sh")
+            .args(["-c", "umask 0277; exec \"$1\" private_creation_under_restrictive_umask --nocapture", "sh"])
+            .arg(env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn legacy_state_root_preserves_access_and_secures_sessions() {
