@@ -19,7 +19,8 @@
     const sleep = options.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
     const receive = (type, payload) => {
       const connected = type === 'conn-state' && payload && payload.state === 'Conectado';
-      const transition = (connected && connectionState !== 'Conectado') || type === 'widget-visible';
+      const transition = (connected && connectionState !== 'Conectado') || type === 'widget-visible' || type === 'conversation-sync';
+      if (type === 'conversation-sync') { if (loading) refreshRequested = true; else void refresh(); return; }
       if (type === 'conn-state') connectionState = payload && payload.state;
       if (loading) {
         if (pending.length === maxPending) { pending.shift(); console.warn('Avatar: dropped oldest buffered event'); }
@@ -31,12 +32,12 @@
       }
     };
     async function refresh() {
-      if (loading && registered.size === 7) { refreshRequested = true; return; }
+      if (loading && registered.size === 8) { refreshRequested = true; return; }
       loading = true;
       let attempt = 0;
       for (;;) {
       try {
-        for (const type of ['chat-event', 'nova-push', 'attention-changed', 'pairing', 'conn-state', 'main-visible', 'widget-visible']) {
+        for (const type of ['chat-event', 'nova-push', 'attention-changed', 'pairing', 'conn-state', 'main-visible', 'widget-visible', 'conversation-sync']) {
           if (!registered.has(type)) {
             await listen(type, event => receive(type, event.payload));
             registered.add(type);

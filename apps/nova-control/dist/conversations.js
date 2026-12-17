@@ -27,6 +27,17 @@ function create({invoke, canChange, mutate}) {
     caption(result.message); status.dataset.state = 'error'; status.title = String(error);
     if (result.code) { const code = document.createElement('small'); code.className = 'conversation-error-code'; code.textContent = `Código: ${result.code}`; status.append(code); }
   }
+  function setCurrentId(id) {
+    currentId = typeof id === 'string' ? id : null;
+    for (const item of items.children) {
+      const existing = item.children[2];
+      if (existing) { if (existing.remove) existing.remove(); else item.children.splice(2, 1); }
+      if (item.removeAttribute) item.removeAttribute('aria-current');
+      if (item.conversationId === currentId) {
+        const badge = document.createElement('small'); badge.className = 'conversation-current'; badge.textContent = 'Actual'; item.append(badge); item.setAttribute('aria-current', 'true');
+      }
+    }
+  }
   function update() {
     openButton.disabled = busy || !canChange(); newButton.disabled = busy || !canChange();
     prev.disabled = busy || index === 0; next.disabled = busy || nextCursor == null;
@@ -48,7 +59,7 @@ function create({invoke, canChange, mutate}) {
       index = target; nextCursor = result.next_cursor;
       items.replaceChildren();
       for (const item of result.items) {
-        const button = document.createElement('button'); button.type = 'button'; button.className = 'conversation-item';
+        const button = document.createElement('button'); button.type = 'button'; button.className = 'conversation-item'; button.conversationId = item.id;
         const title = document.createElement('span'); title.textContent = item.title || 'Conversación sin título';
         const date = document.createElement('small');
         const d = new Date(item.updated_at * 1000);
@@ -79,8 +90,8 @@ function create({invoke, canChange, mutate}) {
     if (!dialog.hidden) closeButton.focus();
     caption(name === 'conversation_new' ? 'Creando conversación…' : 'Abriendo conversación…');
     try {
-      await mutate(name, args);
-      currentId = name === 'conversation_switch' ? args.id : null;
+      const result = await mutate(name, args);
+      setCurrentId(result?.id ?? (name === 'conversation_switch' ? args.id : null));
       caption('');
       busy = false; update(); close();
     } catch (error) {
@@ -102,7 +113,7 @@ function create({invoke, canChange, mutate}) {
     else if (!event.shiftKey && (pos < 0 || pos === focusable.length - 1)) { event.preventDefault(); focusable[0].focus(); }
   });
   update();
-  return {open, newConversation: () => change('conversation_new'), update};
+  return {open, newConversation: () => change('conversation_new'), update, setCurrentId};
 }
 window.Conversations = {classify, create, errorMessage};
 })();

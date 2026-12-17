@@ -71,6 +71,8 @@ assert.equal(classify('hablamos de otra conversación'), null);
   release({id:'a',messages:[],transcript_version:2}); await pending;
   assert.equal(applied.length,1); assert.equal(els['conversation-dialog'].hidden,true);
   await picker.open(); assert.equal(els['conversation-items'].children[0].children[2].textContent, 'Actual');
+  picker.setCurrentId(null); assert.equal(els['conversation-items'].children[0].children.length, 2);
+  picker.setCurrentId('a'); assert.equal(els['conversation-items'].children[0].children[2].textContent, 'Actual');
   rejectNew = false; await picker.newConversation(); assert.equal(applied.length,2);
   rejectList = true; await picker.open(); assert.match(els['conversation-status'].textContent,/No se pudo/); assert.match(els['conversation-status'].title,/sin red/);
   assert.equal(document.activeElement, els['conversation-close']);

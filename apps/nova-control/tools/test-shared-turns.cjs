@@ -11,10 +11,10 @@ class Element {
 (async () => {
   const nodes = Object.fromEntries(['workspace','pairing','fingerprint','endpoint','chat-input','chat-send','chat-stop','chat-form','connection'].map(id => [id, new Element()]));
   const document = new Element(); document.getElementById = id => nodes[id];
-  const calls = [], events = {}, renders = [];
+  const calls = [], events = {}, renders = []; let snapshot = {transcript_version:0,messages:[],pairing:{active:false},'conn-state':{state:'Conectado'}};
   const comic = Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','resetConversation','setState','setTheme','relayout','refreshAsks'].map(name => [name, (...args) => renders.push([name,...args])]));
   const window = new Element(); window.Comic = comic;
-  window.__TAURI__ = {core:{invoke:async (name,args) => { calls.push([name,args]); if (name === 'bridge_snapshot') return {transcript_version:0,messages:[],pairing:{active:false},'conn-state':{state:'Conectado'}}; if (name === 'chat_send') return String(calls.filter(([n]) => n === 'chat_send').length); }},event:{listen:async(name,fn)=>{events[name]=fn;}}};
+  window.__TAURI__ = {core:{invoke:async (name,args) => { calls.push([name,args]); if (name === 'bridge_snapshot') return snapshot; if (name === 'chat_send') return String(calls.filter(([n]) => n === 'chat_send').length); }},event:{listen:async(name,fn)=>{events[name]=fn;}}};
   vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../dist/app.js'),'utf8'), {window,document,localStorage:{getItem(){}},setTimeout,clearTimeout,console});
   await new Promise(resolve => setImmediate(resolve));
   const send = async text => { nodes['chat-input'].value = text; await nodes['chat-form'].handlers.submit({preventDefault(){}}); };
@@ -37,5 +37,9 @@ class Element {
   events['chat-event']({payload:{kind:'started',chat_id:'remote',version:7,messages:[{role:'user',chat_id:'remote',text:'remoto'}]}});
   await nodes['chat-stop'].handlers.click();
   assert(calls.some(([name,args])=>name==='chat_cancel' && args.chat_id==='remote'), 'remote running turn is cancelled');
+  snapshot = {transcript_version:8,conversation_id:'new',messages:[{role:'assistant',origin:'history',text:'synced'}]};
+  events['conversation-sync']({payload:{version:8}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert(renders.some(([name,arg])=>name==='setCurrent' && arg.text==='synced'), 'remote change refreshes main window');
   console.log('shared turns, queued input and remote cancellation passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

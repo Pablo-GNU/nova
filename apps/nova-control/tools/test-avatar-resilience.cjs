@@ -17,6 +17,13 @@ async function retries() {
   assert(delays.every(ms=>ms<=30000)); assert.equal(delays.at(-1),30000);
   assert.deepEqual(events.map(e=>e.payload.text),['old','new']);
 }
+async function conversationRefresh() {
+  const handlers={}, events=[]; let snapshots=0, resets=0;
+  await connect({dispatch:e=>events.push(e),resetSnapshot:()=>resets++},async(t,cb)=>{handlers[t]=cb;},async()=>({transcript_version:++snapshots,messages:[{role:'assistant',text:snapshots===1?'old':'new'}]}));
+  handlers['conversation-sync']({payload:{version:2}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(snapshots,2); assert.equal(resets,2); assert.equal(events.at(-1).payload.text,'new');
+}
 async function reconnect() {
   const handlers={}, events=[]; let snapshots=0;
   await connect({dispatch:e=>events.push(e)},async(t,cb)=>{handlers[t]=cb;},async()=>({transcript_version:++snapshots,messages: snapshots===1?[]:[{role:'assistant',text:'recovered'}]}));
@@ -45,4 +52,4 @@ async function clicks() {
   assert.deepEqual(calls,['answer','resolve','resolve']); assert.deepEqual(elements.choices.children,[]);
   assert.equal(view.getState().badgeCount,0); assert.equal(elements['bubble-title'].textContent,'Nova · Reposo');
 }
-(async()=>{for(const test of [retries,reconnect,clicks]) { try { await test(); console.log(test.name+' passed'); } catch(e) { console.error(test.name, e); process.exitCode=1; } }})();
+(async()=>{for(const test of [retries,reconnect,conversationRefresh,clicks]) { try { await test(); console.log(test.name+' passed'); } catch(e) { console.error(test.name, e); process.exitCode=1; } }})();

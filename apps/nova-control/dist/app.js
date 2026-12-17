@@ -27,6 +27,7 @@ const turns = new Map(), ownIds = new Set();
 let runningId = null, lastVersion = -1, localSeq = 0;
 let changingConversation = false, initialSnapshotReady = false, conversationUncertain = false, mutationEvents = [];
 let connectionState = 'Conectando';
+let syncRequested = false, syncing = false;
 let conversations = null;
 const seenAsks = new Set(), asksByAttention = new Map(), resolvedAttention = new Set();
 function attentionChanged(value) {
@@ -119,6 +120,7 @@ async function mutateConversation(name, args) {
     lastVersion = snapshot.transcript_version;
     applied = true;
     conversationUncertain = false;
+    if (conversations?.setCurrentId) conversations.setCurrentId(snapshot.id);
   } catch (error) {
     conversationUncertain = true;
     throw error;
@@ -131,7 +133,29 @@ async function mutateConversation(name, args) {
       else if (handler === pushEvent && !representedPushes.has(payload.chat_id)) handler({...payload, version: undefined});
     }
     controls();
+    if (syncRequested) void refreshConversation();
   }
+  return snapshot;
+}
+async function refreshConversation() {
+  syncRequested = true;
+  if (syncing || changingConversation || !initialSnapshotReady) return;
+  syncing = true;
+  try {
+    while (syncRequested && !changingConversation) {
+      syncRequested = false;
+      const snapshot = await invoke('bridge_snapshot');
+      if (changingConversation) { syncRequested = true; break; }
+      if (Number.isSafeInteger(snapshot.transcript_version) && snapshot.transcript_version < lastVersion) { syncRequested = true; continue; }
+      seenAsks.clear(); asksByAttention.clear();
+      restoreMessages(snapshot.messages || []);
+      lastVersion = snapshot.transcript_version;
+      conversationUncertain = snapshot.conversation_uncertain === true;
+      if (conversations?.setCurrentId) conversations.setCurrentId(snapshot.conversation_id);
+      controls();
+    }
+  } catch (error) { console.warn('No se pudo actualizar la conversación', error); }
+  finally { syncing = false; }
 }
 if (window.Conversations) conversations = window.Conversations.create({invoke, canChange: canChangeConversation, mutate: mutateConversation});
 const settings = window.Settings ? window.Settings.create({invoke}) : null;
@@ -311,6 +335,7 @@ async function init() {
   await listen('chat-event', event => receive(chatEvent, event.payload));
   await listen('nova-push', event => receive(pushEvent, event.payload));
   await listen('attention-changed', event => attentionChanged(event.payload));
+  await listen('conversation-sync', () => { void refreshConversation(); });
   await listen('pairing', event => { pairingEvents++; pairing(event.payload); });
   await listen('conn-state', event => { connectionEvents++; connection(event.payload); });
   const versions = [transcriptEvents, pairingEvents, connectionEvents];
@@ -326,7 +351,9 @@ async function init() {
   if (versions[1] === pairingEvents && snapshot.pairing) pairing(snapshot.pairing);
   if (versions[2] === connectionEvents && snapshot['conn-state']) connection(snapshot['conn-state']);
   initialSnapshotReady = true;
+  if (conversations?.setCurrentId) conversations.setCurrentId(snapshot.conversation_id);
   controls();
+  if (syncRequested) void refreshConversation();
 }
 controls();
 init().catch(error => { connection({state: 'Sin conexión', reason: String(error)}); });

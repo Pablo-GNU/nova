@@ -45,6 +45,11 @@ struct Chats {
     choices: super::transcript::Choices,
     retained_pushes: Vec<Value>,
     history: Vec<Value>,
+    conversation_id: Option<String>,
+    conversation_revision: u64,
+    mutation_in_progress: bool,
+    history_watermark: Option<u64>,
+    included_local: HashSet<u64>,
     conversation_uncertain: bool,
     gate: super::transcript::Gate,
 }
@@ -52,6 +57,8 @@ impl Chats {
     fn begin_conversation(&mut self) -> bool {
         if !self.gate.start_mutation() { return false; }
         self.conversation_uncertain = true;
+        self.mutation_in_progress = true;
+        self.conversation_revision += 1;
         true
     }
     fn start_chat(&mut self) -> Result<(), &'static str> {
@@ -108,11 +115,42 @@ impl Chats {
         } else {
             Vec::new()
         };
+        for (id, turn) in &self.turns.turns {
+            if turn.local && !turn.finished { self.included_local.insert(*id); }
+        }
         self.reset_transcript();
         self.history = history;
+        self.conversation_id = result.get("id").and_then(Value::as_str).map(str::to_owned);
+        self.conversation_revision += 1;
+        self.history_watermark = None;
         result["messages"] = self.messages();
         result["transcript_version"] = json!(self.version);
         self.conversation_uncertain = false;
+        Ok(())
+    }
+    fn apply_changed(&mut self, value: &Value) -> Result<(), String> {
+        let mut result = value.clone();
+        self.apply_conversation(&mut result, true)
+    }
+    fn apply_history(&mut self, value: &Value) -> Result<(), String> {
+        let watermark = value.get("last_turn_id").and_then(Value::as_u64)
+            .ok_or_else(|| "Historial de conversación inválido".to_string())?;
+        let id = value.get("id").and_then(Value::as_str)
+            .ok_or_else(|| "Historial de conversación inválido".to_string())?;
+        let same = self.conversation_id.as_deref().is_none_or(|old| old == id);
+        // Validate before touching live turns.
+        let mut validated = Chats::default();
+        validated.apply_changed(value)?;
+        let mut turns = std::mem::take(&mut self.turns);
+        for (id, turn) in &turns.turns {
+            if (!same || *id <= watermark) && turn.local && !turn.finished {
+                self.included_local.insert(*id);
+            }
+        }
+        turns.turns.retain(|id, _| same && *id > watermark);
+        self.apply_changed(value)?;
+        self.turns = turns;
+        self.history_watermark = Some(watermark);
         Ok(())
     }
     fn reset_transcript(&mut self) {
@@ -199,6 +237,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let mut changes = client.subscribe_attention();
     let mut pushes = client.subscribe_chat_push();
     let mut turns = client.subscribe_turns();
+    let mut conversations = client.subscribe_conversation();
     let mut connection = client.connection_state();
     *app.state::<Bridge>().client.lock().unwrap() = Some(client.clone());
     let handle = app.clone();
@@ -222,6 +261,25 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
         }
     });
     let handle = app.clone();
+    let conversation_client = client.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match conversations.recv().await {
+                Ok(change) => {
+                    let state = handle.state::<Bridge>();
+                    let mut chats = state.chats.lock().unwrap();
+                    if chats.apply_changed(&json!(change)).is_ok() {
+                        let _ = handle.emit("conversation-sync", json!({"version":chats.version}));
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    resync_conversation(&handle, &conversation_client).await;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    let handle = app.clone();
     let connected_client = client.clone();
     tauri::async_runtime::spawn(async move {
         loop {
@@ -234,6 +292,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             };
             publish(&handle, "conn-state", payload);
             if connected {
+                resync_conversation(&handle, &connected_client).await;
                 if let Ok(list) = connected_client.attention_list(false).await {
                     update_tray(&handle, list.counts.attention);
                 }
@@ -264,6 +323,21 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     }
     Ok(())
 }
+async fn resync_conversation(app: &tauri::AppHandle, client: &ControlClient) {
+    let revision = {
+        let state = app.state::<Bridge>();
+        let chats = state.chats.lock().unwrap();
+        if chats.mutation_in_progress { return; }
+        chats.conversation_revision
+    };
+    if let Ok(history) = client.conversation_history().await {
+        let state = app.state::<Bridge>();
+        let mut chats = state.chats.lock().unwrap();
+        if !chats.mutation_in_progress && chats.conversation_revision == revision && chats.apply_history(&json!(history)).is_ok() {
+            let _ = app.emit("conversation-sync", json!({"version":chats.version}));
+        }
+    }
+}
 fn update_tray(app: &tauri::AppHandle, count: u64) {
     let (attention, tooltip) = nova_control_app::tray_state(count);
     super::set_pending_attention(app, attention);
@@ -290,10 +364,21 @@ pub async fn conversation_list(
         .map_err(|error| error.to_string())
 }
 
-struct MutationGuard<'a>(&'a Bridge);
+struct MutationGuard<'a> {
+    bridge: &'a Bridge,
+    app: tauri::AppHandle,
+    client: Arc<ControlClient>,
+}
 impl Drop for MutationGuard<'_> {
     fn drop(&mut self) {
-        self.0.chats.lock().unwrap().gate.finish_mutation();
+        {
+            let mut chats = self.bridge.chats.lock().unwrap();
+            chats.mutation_in_progress = false;
+            chats.gate.finish_mutation();
+        }
+        let app = self.app.clone();
+        let client = self.client.clone();
+        tauri::async_runtime::spawn(async move { resync_conversation(&app, &client).await; });
     }
 }
 
@@ -307,7 +392,7 @@ async fn conversation_mutation(app: tauri::AppHandle, id: Option<String>) -> Res
         }
         let _ = app.emit("conversation-uncertain", json!({"uncertain":true, "reason":UNCERTAIN_REASON}));
     }
-    let _guard = MutationGuard(&state);
+    let _guard = MutationGuard { bridge: &state, app: app.clone(), client: client.clone() };
     let switched = id.is_some();
     let mut result = match id {
         Some(id) => client.conversation_switch(id).await,
@@ -338,6 +423,7 @@ pub fn bridge_snapshot(app: tauri::AppHandle) -> Value {
     snapshot["messages"] = chats.messages();
     snapshot["transcript_version"] = json!(chats.version);
     snapshot["conversation_uncertain"] = json!(chats.conversation_uncertain);
+    snapshot["conversation_id"] = json!(chats.conversation_id);
     snapshot
 }
 fn turn_event(app: &tauri::AppHandle, event: nova_control_app::ControlTurnEvent) {
@@ -345,6 +431,7 @@ fn turn_event(app: &tauri::AppHandle, event: nova_control_app::ControlTurnEvent)
     let state = app.state::<Bridge>();
     let mut chats = state.chats.lock().unwrap();
     let id = event.turn_id.to_string();
+    if chats.history_watermark.is_some_and(|watermark| event.turn_id <= watermark) { return; }
     chats.turns.apply_event(&event);
     let terminal = matches!(event.kind, Kind::Final | Kind::Error | Kind::Cancelled);
     let turn = chats.turns.turns.get_mut(&event.turn_id).unwrap();
@@ -392,6 +479,10 @@ fn own_turn_reply(app: &tauri::AppHandle, id: u64, event: ChatEvent) -> bool {
     let state = app.state::<Bridge>();
     let mut chats = state.chats.lock().unwrap();
     let done = matches!(event, ChatEvent::Final { .. } | ChatEvent::Error { .. });
+    if chats.included_local.contains(&id) || chats.history_watermark.is_some_and(|watermark| id <= watermark) {
+        if done && chats.included_local.remove(&id) { chats.gate.finish_chat(); chats.streams.remove(&id.to_string()); }
+        return done;
+    }
     let (kind, text, tool, aborted, code, message) = match &event {
         ChatEvent::Delta { text } => ("delta", Some(text), None, None, None, None),
         ChatEvent::Tool { name } => ("tool", None, Some(name), None, None, None),
@@ -622,6 +713,31 @@ pub async fn resolve_ask(app: tauri::AppHandle, attention_id: i64) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_snapshot_discards_included_turns_and_keeps_newer() {
+        let mut chats = Chats::default();
+        for id in [4, 5, 6] {
+            let event = serde_json::from_value(json!({"turn_id":id,"origin":"other","kind":"user","text":format!("turn {id}")})).unwrap();
+            chats.turns.apply_event(&event);
+        }
+        chats.apply_history(&json!({"id":"a","messages":[{"role":"user","text":"history"}],"last_turn_id":5})).unwrap();
+        assert_eq!(chats.conversation_id.as_deref(), Some("a"));
+        assert_eq!(chats.messages()[0]["text"], "history");
+        assert_eq!(chats.turns.turns.keys().copied().collect::<Vec<_>>(), vec![6]);
+        assert_eq!(chats.version, 1);
+    }
+
+    #[test]
+    fn changed_push_replaces_id_history_and_turns() {
+        let mut chats = Chats::default();
+        chats.turns.register_local(1, "old");
+        chats.apply_changed(&json!({"id":"b","messages":[{"role":"assistant","text":"new"}]})).unwrap();
+        assert_eq!(chats.conversation_id.as_deref(), Some("b"));
+        assert!(chats.turns.turns.is_empty());
+        assert_eq!(chats.messages()[0]["text"], "new");
+        assert_eq!(chats.version, 1);
+    }
 
     #[test]
     fn uncertain_mutation_blocks_chat_until_confirmed_new_or_switch() {
