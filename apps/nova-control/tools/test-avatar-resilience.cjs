@@ -28,7 +28,7 @@ async function reconnect() {
 class Element {
   constructor(){this.handlers={};this.style={};this.dataset={};this.attributes={};this.classList={toggle(){}};this.children=[];this.clientWidth=1280;this.clientHeight=720;this.offsetHeight=150;}
   addEventListener(t,f){this.handlers[t]=f} setAttribute(k,v){this.attributes[k]=v} removeAttribute(k){delete this.attributes[k]}
-  replaceChildren(){this.children=[]} append(c){this.children.push(c)} focus(){}
+  replaceChildren(){this.children=[]} append(c){this.children.push(c)} focus(){} querySelectorAll(){return []}
 }
 async function clicks() {
   const ids=['stage','avatar','bubble','message','choices','badge','input','feedback','pablo','gentle','tail','tails','attention-icon','bubble-title','form'];

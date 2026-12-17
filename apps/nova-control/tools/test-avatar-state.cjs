@@ -20,7 +20,7 @@ assert.equal(s.badgeCount,0); assert.equal(s.state,'idle');
 class Element {
  constructor(){this.handlers={};this.style={};this.dataset={};this.attributes={};this.classList={toggle(){}};this.children=[];this.hidden=false;this.clientWidth=1280;this.clientHeight=720;this.offsetHeight=150;}
  addEventListener(type,fn){this.handlers[type]=fn} setAttribute(k,v){this.attributes[k]=v} removeAttribute(k){delete this.attributes[k]}
- replaceChildren(){this.children=[]} append(child){this.children.push(child)} focus(){}
+ replaceChildren(){this.children=[]} append(child){this.children.push(child)} focus(){} querySelectorAll(){return []}
 }
 const ids=['stage','avatar','bubble','message','choices','badge','input','feedback','pablo','gentle','tail','tails','attention-icon','bubble-title','form'];
 const elements=Object.fromEntries(ids.map(id=>[id,new Element()]));elements.bubble.hidden=true;elements.tails.setAttribute('hidden','');

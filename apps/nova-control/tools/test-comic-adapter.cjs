@@ -8,7 +8,7 @@ if (!process.env.NOVA_ADAPTER_TEST_CHILD) {
   try {
     const script = path.join(dir, 'test.cjs');
     fs.copyFileSync(__filename, script);
-    const result = child.spawnSync(process.execPath, [script], {stdio: 'inherit', env: {...process.env, NOVA_ADAPTER_TEST_CHILD: '1'}});
+    const result = child.spawnSync(process.execPath, [script, path.join(__dirname, '../dist/app.js')], {stdio: 'inherit', env: {...process.env, NOVA_ADAPTER_TEST_CHILD: '1'}});
     process.exitCode = result.status === null ? 1 : result.status;
   } finally { fs.rmSync(dir, {recursive: true, force: true}); }
 } else {
@@ -32,7 +32,7 @@ if (!process.env.NOVA_ADAPTER_TEST_CHILD) {
   const window = new Element(); window.Comic = Comic; window.__TAURI__ = {core:{invoke},event:{listen:async (name, fn) => { events[name] = fn; }}};
   const localStorage = {getItem: () => null, setItem() {}};
   const context = {window, document, localStorage, setTimeout, clearTimeout, console};
-  vm.runInNewContext(fs.readFileSync('apps/nova-control/dist/app.js', 'utf8'), context);
+  vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), context);
   const plain = value => JSON.parse(JSON.stringify(value));
   (async () => {
     await new Promise(resolve => setImmediate(resolve));

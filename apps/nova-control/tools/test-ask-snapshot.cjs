@@ -11,7 +11,7 @@ const ask={node:'desk',session:'s',question_id:'q',title:'Elige',options:['perro
 const snapshot={transcript_version:3,pairing:{active:false},'conn-state':{state:'Conectado'},messages:[{chat_id:'p1',role:'assistant',origin:'push',text:'¿perro o gato?',asks:[ask]},{chat_id:'p2',role:'assistant',origin:'push',text:'Otro ping'}]};
 const invokes=[];
 const window=new Element(); window.Comic=Comic; window.__TAURI__={core:{invoke:async(name,args)=>{invokes.push([name,args]);if(name==='bridge_snapshot'){events['nova-push']({payload:{version:3,chat_id:'p2',kind:'final',text:'Otro ping'}});events['nova-push']({payload:{version:4,chat_id:'p4',kind:'final',text:'Nuevo'}});return snapshot;}}},event:{listen:async(name,fn)=>{events[name]=fn;}}};
-vm.runInNewContext(fs.readFileSync('apps/nova-control/dist/app.js','utf8'),{window,document,localStorage:{getItem(){}},setTimeout,clearTimeout,console});
+vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../dist/app.js'),'utf8'),{window,document,localStorage:{getItem(){}},setTimeout,clearTimeout,console});
 (async()=>{await new Promise(r=>setImmediate(r));const archived=calls.find(([name,arg])=>name==='addHistory'&&arg.text==='¿perro o gato?');assert(archived[1].asks[0].answered,'snapshot restores accepted answer awaiting resolution');assert.equal(calls.filter(([name,arg])=>name==='setCurrent'&&arg.text==='Otro ping').length,1,'snapshot-covered event is not replayed');assert(calls.some(([name,arg])=>name==='setCurrent'&&arg.text==='Nuevo'),'new event is replayed');await archived[1].onAnswer(archived[1].asks[0],'gato');assert.equal(invokes.filter(([name])=>name==='answer_ask').length,0,'must not answer again');assert.equal(invokes.filter(([name])=>name==='resolve_ask').length,1);events['nova-push']({payload:{chat_id:'p3',kind:'final',text:'Duplicado',asks:[ask]}});const last=calls.filter(([name])=>name==='setCurrent').at(-1)[1];assert(!last.asks||!last.asks.length,'resolved ask must not resurrect');console.log('snapshot restore and resolved deduplication: 3 passed');
   const retryCalls=[], retryEvents={}, retryInvokes=[];
   const retryComic=Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','setState','setTheme','relayout','refreshAsks'].map(name=>[name,(...args)=>retryCalls.push([name,...args])]));
@@ -22,7 +22,7 @@ vm.runInNewContext(fs.readFileSync('apps/nova-control/dist/app.js','utf8'),{wind
     if(name==='bridge_snapshot') return {transcript_version:1,pairing:{active:false},'conn-state':{state:'Conectado'},messages:[{chat_id:'p1',role:'assistant',origin:'push',text:'¿perro o gato?',asks:[{node:'desk',session:'s',question_id:'q',title:'Elige',options:['perro','gato'],attention_id:4,answered:false},{node:'desk',session:'s',question_id:'q2',title:'Otro',options:['sí','no'],attention_id:5,answered:false}]}]};
     if(name==='resolve_ask' && ++resolves===1) throw Error('resolve failed');
   }},event:{listen:async(name,fn)=>{retryEvents[name]=fn;}}};
-  vm.runInNewContext(fs.readFileSync('apps/nova-control/dist/app.js','utf8'),{window:retryWindow,document,localStorage:{getItem(){}},setTimeout,clearTimeout,console});
+  vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../dist/app.js'),'utf8'),{window:retryWindow,document,localStorage:{getItem(){}},setTimeout,clearTimeout,console});
   await new Promise(r=>setImmediate(r));
   const current=retryCalls.find(([name,arg])=>name==='setCurrent'&&arg.asks)[1], pending=current.asks[0];
   await current.onAnswer(pending,'gato');

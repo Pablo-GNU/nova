@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const window = {};
-vm.runInNewContext(fs.readFileSync('apps/nova-control/dist/comic.js', 'utf8'), {window});
+vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../dist/comic.js'), 'utf8'), {window});
 const render = window.Comic.renderMarkdown;
 assert.equal(typeof render, 'function');
 assert.equal(render('**bold** and *italic* and `code`'), '<strong>bold</strong> and <em>italic</em> and <code>code</code>');

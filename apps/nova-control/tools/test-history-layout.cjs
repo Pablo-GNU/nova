@@ -1,8 +1,8 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const css = fs.readFileSync('apps/nova-control/dist/app.css', 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
-const js = fs.readFileSync('apps/nova-control/dist/comic.js', 'utf8');
+const css = fs.readFileSync(require('node:path').join(__dirname,'../dist/app.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+const js = fs.readFileSync(require('node:path').join(__dirname,'../dist/comic.js'), 'utf8');
 const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)];
 function declarations(selector) {
   return Object.fromEntries(rules.filter(([, s]) => s.trim() === selector)

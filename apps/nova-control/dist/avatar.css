@@ -3,8 +3,8 @@ html,body{border:0;outline:0;box-shadow:none;background:none}
 .balloon{max-height:268px;border:0;background:transparent;box-shadow:none;padding:16px}
 #tails{z-index:1}
 .thought{right:20px;bottom:200px}
-#message table{border-collapse:collapse;white-space:nowrap}#message th,#message td{border:1px solid var(--ink);padding:3px 5px}#message ul,#message ol{padding-left:1.5em;margin:4px 0}#message code{font-family:monospace}
-#message{flex:0 1 auto;max-height:10.8em;line-height:1.35}
+#message table{border-collapse:collapse;max-width:100%;table-layout:auto}#message th,#message td{border:1px solid var(--ink);padding:3px 6px;overflow-wrap:break-word;word-break:normal}#message th{text-align:center}#message ul,#message ol{padding-left:1.5em;margin:4px 0}#message code{font-family:monospace}
+#message{flex:0 1 auto;max-height:10.8em;line-height:1.35;overflow-x:hidden;overflow-y:auto}
 #choices:not(:empty){margin-top:6px;flex:none}
 #badge svg{width:26px;height:15px;fill:var(--ink);shape-rendering:crispEdges}
 #attention-icon{display:none;position:absolute;z-index:5;font:bold 29px monospace;color:#fff;text-shadow:2px 2px var(--ink);pointer-events:none}

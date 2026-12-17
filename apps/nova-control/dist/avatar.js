@@ -31,19 +31,19 @@
   function stateLabel(state) {
     return 'Nova · ' + ({idle:'Reposo', thinking:'Pensando', speaking:'Respondiendo', attention:'Atención'}[state] || 'Reposo');
   }
-  function avatarGeometry(width, height, character, balloonHeight = 190) {
-    const slot = {x:width-180,y:height-180,width:160,height:160};
+  const SIZE = Object.freeze({balloonWidth:320, balloonMaxWidth:560, balloonPadding:32, slot:160, margin:20, gap:32, fallbackHeight:190, openMaxHeight:480, closedHeight:200, thinkingHeight:264});
+  function avatarGeometry(width, height, character, balloonHeight = SIZE.fallbackHeight, balloonWidth = SIZE.balloonWidth) {
+    const slot = {x:width-SIZE.slot-SIZE.margin,y:height-SIZE.slot-SIZE.margin,width:SIZE.slot,height:SIZE.slot};
     const badge = {x:slot.x+132,y:slot.y+8,width:39,height:26};
     const icon = {x:slot.x+112,y:slot.y+8,width:18,height:34};
-    const balloonWidth = 320;
-    const balloon = {x:slot.x+slot.width-balloonWidth,y:slot.y-32-balloonHeight,width:balloonWidth,height:balloonHeight};
+    const balloon = {x:slot.x+slot.width-balloonWidth,y:slot.y-SIZE.gap-balloonHeight,width:balloonWidth,height:balloonHeight};
     // Both faces are centred in the slot; stop above the hood or eye image.
     const tip = {x:slot.x+80,y:slot.y-6};
     const tail = {x:tip.x-20,y:balloon.y+balloon.height-3,width:40,height:tip.y-(balloon.y+balloon.height-3)};
     return {balloon,slot,badge,icon,tip,tail};
   }
-  function contentSize(open, thinking, balloonHeight, hasBadge = false) {
-    return {width:open ? 340 : 180, height:open ? Math.min(480, Math.ceil(212 + balloonHeight)) : thinking ? 264 : 190};
+  function contentSize(open, thinking, balloonHeight, balloonWidth = SIZE.balloonWidth) {
+    return {width:open ? balloonWidth + SIZE.margin : SIZE.slot + SIZE.margin, height:open ? Math.min(SIZE.openMaxHeight, Math.ceil(SIZE.slot + SIZE.margin + SIZE.gap + balloonHeight)) : thinking ? SIZE.thinkingHeight : SIZE.closedHeight};
   }
   function badgeSvg(count) {
     const digits = ['111101101101111','010110010010111','111001111100111','111001111001111','101101111001001','111100111001111','111100111101111','111001001001001','111101111101111','111101111001111'];
@@ -75,17 +75,36 @@
   function mount(doc, transport) {
     const stage=doc.getElementById('stage'), avatar=doc.getElementById('avatar'), bubble=doc.getElementById('bubble'), message=doc.getElementById('message'), choices=doc.getElementById('choices'), badge=doc.getElementById('badge'), input=doc.getElementById('input'), feedback=doc.getElementById('feedback');
     const controller=createController(transport);
-    let state=reduceAvatar(undefined,{}), character='linux-1', resizeTimer, lastSize='';
-    function requestSize() {
+    let state=reduceAvatar(undefined,{}), character='linux-1', resizeTimer, lastSize='', desiredSize, inFlight=false, retryDelay=50;
+    function requestSize(size) {
       if (!transport.resize) return;
+      const key=size.width+','+size.height;
+      if (!desiredSize || desiredSize.key !== key) { desiredSize={...size,key}; retryDelay=50; }
       clearTimeout(resizeTimer);
-      resizeTimer=setTimeout(() => {
-        const size=contentSize(!bubble.hidden,state.state==='thinking',bubble.offsetHeight || 150,!!state.badgeCount);
-        const key=size.width+','+size.height;
-        if (key===lastSize) return;
-        lastSize=key;
-        Promise.resolve(transport.resize(size.width,size.height)).catch(error=>{lastSize='';feedback.textContent=String(error);});
-      }, 30);
+      if (!inFlight && key !== lastSize) resizeTimer=setTimeout(sendSize,30);
+    }
+    function sendSize() {
+      if (inFlight || !desiredSize || desiredSize.key === lastSize) return;
+      const sent=desiredSize; inFlight=true;
+      Promise.resolve().then(()=>transport.resize(sent.width,sent.height)).then(()=>{
+        lastSize=sent.key; retryDelay=50;
+      },error=>{
+        feedback.textContent=String(error);
+        if (desiredSize.key === sent.key) { resizeTimer=setTimeout(sendSize,retryDelay); retryDelay=Math.min(retryDelay*2,2000); }
+      }).finally(()=>{
+        inFlight=false;
+        if (desiredSize.key !== sent.key) { clearTimeout(resizeTimer); resizeTimer=setTimeout(sendSize,30); }
+      });
+    }
+    function measuredWidth() {
+      let width=SIZE.balloonWidth;
+      for (const table of message.querySelectorAll('table')) {
+        const oldWidth=table.style.width, oldWhiteSpace=table.style.whiteSpace, oldMaxWidth=table.style.maxWidth, oldLayout=table.style.tableLayout;
+        table.style.width='max-content'; table.style.whiteSpace='nowrap'; table.style.maxWidth='none'; table.style.tableLayout='auto';
+        width=Math.max(width,table.scrollWidth+SIZE.balloonPadding);
+        table.style.width=oldWidth; table.style.whiteSpace=oldWhiteSpace; table.style.maxWidth=oldMaxWidth; table.style.tableLayout=oldLayout;
+      }
+      return Math.min(SIZE.balloonMaxWidth,Math.ceil(width));
     }
     function theme() {
       try { character=localStorage.getItem('nova.avatar') === 'gentleman' ? 'gentleman' : 'linux-1'; } catch (_) {}
@@ -97,17 +116,18 @@
     function layout() {
       const width=stage.clientWidth,height=stage.clientHeight;
       if (!width || !height) return;
-      const g=avatarGeometry(width,height,character,bubble.offsetHeight || 190), path=doc.getElementById('tail');
+      const balloonWidth=measuredWidth(), balloonHeight=bubble.offsetHeight || SIZE.fallbackHeight;
+      const g=avatarGeometry(width,height,character,balloonHeight,balloonWidth), path=doc.getElementById('tail');
       const b=g.balloon, slot=g.slot;
       for (const [el,r] of [[avatar,slot],[badge,g.badge],[doc.getElementById('attention-icon'),g.icon]]) Object.assign(el.style,{left:r.x+'px',top:r.y+'px',width:r.width+'px',height:r.height+'px'});
-      Object.assign(bubble.style,{left:b.x+'px',width:b.width+'px',bottom:(height-slot.y+32)+'px'});
+      Object.assign(bubble.style,{left:b.x+'px',width:b.width+'px',bottom:(height-slot.y+SIZE.gap)+'px'});
       doc.getElementById('tails').setAttribute('viewBox',`0 0 ${width} ${height}`);
       const comic=typeof window !== 'undefined' && window.Comic;
       if (comic) {
         path.setAttribute('transform',`translate(${b.x} ${b.y})`);
         path.setAttribute('d',comic.balloonPath(b.width,b.height,'nova-above',{x:g.tip.x-b.x,y:g.tip.y-b.y},20));
       } else path.setAttribute('d',`M ${g.tip.x-20} ${b.y+b.height} L ${g.tip.x} ${g.tip.y} L ${g.tip.x+20} ${b.y+b.height} Z`);
-      requestSize();
+      requestSize(contentSize(!bubble.hidden,state.state==='thinking',balloonHeight,balloonWidth));
     }
     function render() {
       stage.dataset.state=state.state;
@@ -126,14 +146,14 @@
           choices.append(button);
         }
       }
-      layout(); requestSize();
+      layout();
     }
     function showTail(show) { const svg=doc.getElementById('tails'); if(show) svg.removeAttribute('hidden'); else svg.setAttribute('hidden',''); }
-    avatar.addEventListener('click',()=>{bubble.hidden=!bubble.hidden;showTail(!bubble.hidden);avatar.setAttribute('aria-expanded',String(!bubble.hidden));layout();requestSize();if(!bubble.hidden)input.focus();});
+    avatar.addEventListener('click',()=>{bubble.hidden=!bubble.hidden;showTail(!bubble.hidden);avatar.setAttribute('aria-expanded',String(!bubble.hidden));layout();if(!bubble.hidden)input.focus();});
     doc.getElementById('form').addEventListener('submit',async e=>{e.preventDefault();const text=input.value.trim();if(!text)return;feedback.textContent='';try{await controller.send(text);input.value='';}catch(error){feedback.textContent=String(error);}});
     doc.addEventListener('contextmenu',e=>e.preventDefault()); doc.addEventListener('dragstart',e=>e.preventDefault());
     doc.addEventListener('wheel',e=>{if(e.ctrlKey)e.preventDefault();},{passive:false});
-    doc.addEventListener('keydown',e=>{const key=e.key.toLowerCase();if(key==='escape'&&!bubble.hidden){bubble.hidden=true;showTail(false);avatar.setAttribute('aria-expanded','false');layout();requestSize();avatar.focus();}if(key==='f5'||key==='f12'||(e.ctrlKey&&(['r','p','f','+','-','=','0'].includes(key)||(e.shiftKey&&['i','j','c'].includes(key)))))e.preventDefault();});
+    doc.addEventListener('keydown',e=>{const key=e.key.toLowerCase();if(key==='escape'&&!bubble.hidden){bubble.hidden=true;showTail(false);avatar.setAttribute('aria-expanded','false');layout();avatar.focus();}if(key==='f5'||key==='f12'||(e.ctrlKey&&(['r','p','f','+','-','=','0'].includes(key)||(e.shiftKey&&['i','j','c'].includes(key)))))e.preventDefault();});
     if (typeof window !== 'undefined') window.addEventListener('storage',e=>{if(e.key==='nova.avatar')theme();});
     if (typeof ResizeObserver !== 'undefined') { const observer=new ResizeObserver(layout); observer.observe(stage); observer.observe(bubble); }
     theme();render();

@@ -9,7 +9,7 @@ class El {
 }
 const frame=new El(),history=new El(),stage=new El(),current=new El(),span=new El('span'),art=new El(),input=new El('textarea');history.className='history-scroll';stage.className='stage';current.className='nova-line';art.className='art';input.className='input';current.append(span);stage.append(current);frame.append(history,stage,art,input);const baseQuery=frame.querySelector.bind(frame);frame.querySelector=s=>s==='.composer .input'?input:baseQuery(s);
 const document={createElement:t=>new El(t),createElementNS:(_,t)=>new El(t),querySelectorAll:()=>[],body:new El()};const window={};const getComputedStyle=()=>({overflowY:'hidden',scrollbarWidth:'none',lineHeight:'0',paddingTop:'0',paddingBottom:'0'});
-vm.runInNewContext(fs.readFileSync('apps/nova-control/dist/comic.js','utf8'),{window,document,getComputedStyle,ResizeObserver:class{observe(){} disconnect(){}}});
+vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../dist/comic.js'),'utf8'),{window,document,getComputedStyle,ResizeObserver:class{observe(){} disconnect(){}}});
 const comic=window.Comic;comic.init(frame);
 const ask={title:'Elige',options:['perro','gato']};let selected;const onAnswer=(a,v)=>{selected=[a,v];};
 comic.setCurrent({text:'Pregunta',asks:[ask],onAnswer});let chip=frame.querySelector('.ask-chip');assert.equal(chip.textContent,'⚑ 1');assert.equal(current.querySelectorAll('.choice').length,2);current.querySelectorAll('.choice')[1].click();assert.equal(selected[1],'gato');

@@ -15,7 +15,7 @@ const Comic = Object.fromEntries(['init','addHistory','setCurrent','clearCurrent
 let rejectAnswer, resolveAnswer, rejectResolve, resolveResolve;
 const invoke = (name, args) => { invocations.push([name,args]); if (name === 'bridge_snapshot') return Promise.resolve({pairing:{active:false},'conn-state':{state:'Conectado'},messages:[]}); if (name === 'answer_ask') return new Promise((resolve,reject) => { resolveAnswer=resolve; rejectAnswer=reject; }); if (name === 'resolve_ask') return new Promise((resolve,reject) => { resolveResolve=resolve; rejectResolve=reject; }); return Promise.resolve(); };
 const window = new Element(); window.Comic = Comic; window.__TAURI__ = {core:{invoke},event:{listen:async (name,fn) => { events[name]=fn; }}};
-vm.runInNewContext(fs.readFileSync('apps/nova-control/dist/app.js','utf8'), {window,document,localStorage:{getItem(){},setItem(){}},setTimeout,clearTimeout,console});
+vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../dist/app.js'),'utf8'), {window,document,localStorage:{getItem(){},setItem(){}},setTimeout,clearTimeout,console});
 (async () => {
   await new Promise(resolve => setImmediate(resolve));
   const ask = {node:'desk',session:'s',question_id:'q',title:'Elige',options:['perro','gato'],attention_id:4};

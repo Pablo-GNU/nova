@@ -2,7 +2,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs'),zlib=require('node:zlib');
 const {avatarGeometry}=require('../dist/avatar.js');
 // Decode the RGBA asset, including PNG row filters, rather than assuming eye positions.
-const png=fs.readFileSync('apps/nova-control/dist/assets/gentleman-eyes.png');
+const png=fs.readFileSync(require('node:path').join(__dirname,'../dist/assets/gentleman-eyes.png'));
 const width=png.readUInt32BE(16),height=png.readUInt32BE(20);
 assert.equal(png[24],8);assert.equal(png[25],6);assert.equal(png[28],0);
 let chunks=[];for(let p=8;p<png.length;){const n=png.readUInt32BE(p),type=png.toString('ascii',p+4,p+8);if(type==='IDAT')chunks.push(png.subarray(p+8,p+8+n));p+=n+12;}
@@ -34,8 +34,7 @@ for(const viewport of [[509,420],[1280,720]]) for(const character of ['linux-1',
  }
 }
 const {contentSize}=require('../dist/avatar.js');
-assert.deepEqual(contentSize(false,false,150),{width:180,height:190});
-assert.deepEqual(contentSize(false,false,150,true),{width:180,height:190});
+assert.deepEqual(contentSize(false,false,150),{width:180,height:200});
 assert.deepEqual(contentSize(true,false,150),{width:340,height:362});
 assert.deepEqual(contentSize(true,false,999),{width:340,height:480});
 assert.deepEqual(contentSize(false,true,150),{width:180,height:264});
