@@ -37,6 +37,7 @@ async fn fake_core_push_and_presence() {
         let client = ControlClient::connect(tmp.path()).await.unwrap();
         let mut pushes = client.subscribe_chat_push();
         let mut turns = client.subscribe_turns();
+        let mut conversations = client.subscribe_conversation();
         let (tcp, _) = listener.accept().await.unwrap();
         let mut session = acceptor.accept(tcp).await.unwrap();
         session.serve_hello(&HelloPolicy::default()).await.unwrap();
@@ -55,6 +56,20 @@ async fn fake_core_push_and_presence() {
             session.send(&Envelope::new("turn", "core", None, Message::ControlTurnEvent(event.clone()))).await.unwrap();
             assert_eq!(turns.recv().await.unwrap(), event);
         }
+        let change = nova_proto::ControlConversationChanged { id: "active".into(), messages: vec![serde_json::json!({"role":"assistant","text":"hi"})], origin: Some("control".into()) };
+        let invalid = nova_proto::ControlConversationChanged { id: String::new(), ..change.clone() };
+        session.send(&Envelope::new("invalid-change", "core", None, Message::ControlConversationChanged(invalid))).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(100), conversations.recv()).await.is_err());
+        assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::Error(_)) && env.r#ref.as_deref() == Some("invalid-change")));
+        session.send(&Envelope::new("change", "core", None, Message::ControlConversationChanged(change.clone()))).await.unwrap();
+        assert_eq!(conversations.recv().await.unwrap(), change);
+        let history = nova_proto::ControlConversationHistoryResult { id: "active".into(), messages: change.messages.clone(), last_turn_id: 42 };
+        let (actual, ()) = tokio::join!(client.conversation_history(), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected history request") };
+            assert!(matches!(request.message, Message::ControlConversationHistory(_)));
+            session.send(&Envelope::new("history", "core", Some(request.id), Message::ControlConversationHistoryResult(history.clone()))).await.unwrap();
+        });
+        assert_eq!(actual.unwrap(), history);
         session.send(&Envelope::new("unknown", "core", None, Message::Unknown(nova_proto::UnknownMessage { type_name: "control.future.push".into(), payload: serde_json::json!({}) }))).await.unwrap();
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::Error(_)) && env.r#ref.as_deref() == Some("unknown")));
         let mut chat = client.ask_with_turns("hello", None).await;

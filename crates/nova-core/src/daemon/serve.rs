@@ -1381,6 +1381,7 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
             | "control.brain.list"
             | "control.brain.new"
             | "control.brain.switch"
+            | "control.conversation.history"
             | "control.attention.list"
             | "control.attention.resolve"
             | "control.session.list"
@@ -1512,11 +1513,12 @@ async fn control_connection(
                     let sender = sender.clone();
                     let id = id.clone();
                     let client = resolve_brain(&brain);
+                    let turns = turns.clone();
                     let request_id = envelope.id.clone();
                     in_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(request_id.clone());
                     let guard = InFlightGuard { ids: in_flight.clone(), id: request_id };
                     requests.spawn(async move {
-                        let reply = control_request(&shared, &id, envelope, client).await;
+                        let reply = control_request(&shared, &id, envelope, client, &turns).await;
                         drop(guard);
                         let _ = sender.send(reply).await;
                         drop(permit);
@@ -1643,7 +1645,7 @@ async fn control_chat(
     let _ = sender.send(reply);
 }
 
-async fn control_request(shared: &Shared, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>) -> Envelope {
+async fn control_request(shared: &Shared, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>, turns: &crate::services::turns::TurnHub) -> Envelope {
     use crate::services::{attention, brain, sessions, Actor, ServiceError};
     use nova_proto::{ErrorCode, ErrorPayload, SessionCloseResult};
     let request_id = request.id;
@@ -1703,6 +1705,17 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                     })
             } else {
                 match request.message {
+                    Message::ControlConversationHistory(_) => {
+                        // Capture before the RPCs so later allocated turns are never hidden by the watermark.
+                        let last_turn_id = turns.last_turn_id();
+                        brain::conversation(shared, client, &Actor::Control(id.into()), brain::ConversationRequest::History).await.and_then(|mut value| {
+                            let invalid = || ServiceError { code: "internal".into(), message: "invalid brain history result".into() };
+                            value.as_object_mut().ok_or_else(invalid)?.insert("last_turn_id".into(), last_turn_id.into());
+                            let result = serde_json::from_value::<nova_proto::ControlConversationHistoryResult>(value).map_err(|_| invalid())?;
+                            if nova_proto::valid_conversation_history(&result) { Ok(Message::ControlConversationHistoryResult(result)) }
+                            else { Err(invalid()) }
+                        })
+                    }
                     Message::ControlBrainList(list) => brain::conversation(shared, client, &Actor::Control(id.into()), brain::ConversationRequest::List(list.cursor)).await.map(|result| Message::ControlBrainResult(nova_proto::ControlBrainResult { result })),
                     Message::ControlBrainNew(_) => brain::conversation(shared, client, &Actor::Control(id.into()), brain::ConversationRequest::New).await.map(|result| Message::ControlBrainResult(nova_proto::ControlBrainResult { result })),
                     Message::ControlBrainSwitch(switch) => brain::conversation(shared, client, &Actor::Control(id.into()), brain::ConversationRequest::Switch(switch.id)).await.map(|result| Message::ControlBrainResult(nova_proto::ControlBrainResult { result })),

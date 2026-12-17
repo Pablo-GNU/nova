@@ -106,6 +106,7 @@ pub async fn ask(
 /// Control operations on the core-owned brain, never on a node session.
 pub enum ConversationRequest {
     List(Option<String>),
+    History,
     New,
     Switch(String),
 }
@@ -119,6 +120,7 @@ pub async fn conversation(
     use crate::{brain::client::BrainError, daemon::serve::now, storage::NewAuditEntry};
     let (action, is_list) = match &request {
         ConversationRequest::List(_) => ("brain.conversation.list", true),
+        ConversationRequest::History => ("brain.conversation.history", false),
         ConversationRequest::New => ("brain.conversation.new", false),
         ConversationRequest::Switch(_) => ("brain.conversation.switch", false),
     };
@@ -126,6 +128,7 @@ pub async fn conversation(
     let result = if let Some(client) = client {
         let result = match request {
             ConversationRequest::List(cursor) => client.conversation_list(cursor).await,
+            ConversationRequest::History => client.conversation_history().await,
             ConversationRequest::New => client.conversation_new().await,
             ConversationRequest::Switch(id) => client.conversation_switch(id).await,
         };

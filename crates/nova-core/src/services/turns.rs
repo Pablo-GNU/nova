@@ -226,6 +226,11 @@ impl TurnHub {
         Self { inner: Arc::new(Mutex::new(Inner { next_id: 1, queue: VecDeque::new(), running: None, outboxes: Vec::new() })), wake: Arc::new(Notify::new()), cancelled_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)), peers }
     }
 
+    /// Latest allocated turn, or zero when no turn has been queued.
+    pub fn last_turn_id(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).next_id - 1
+    }
+
     pub fn cancelled_turn_flag(&self) -> Arc<std::sync::atomic::AtomicBool> { self.cancelled_turn.clone() }
 
     pub fn contains(&self, conn: u64, request_id: &str) -> bool {

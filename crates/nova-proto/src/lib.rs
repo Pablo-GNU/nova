@@ -47,6 +47,26 @@ fn valid_brain_token(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_BRAIN_FIELD_BYTES
 }
 
+fn valid_public_messages(messages: &[Value]) -> bool {
+    messages.len() <= MAX_BRAIN_SWITCH_MESSAGES && messages.iter().all(|message| {
+        let Some(message) = message.as_object() else { return false; };
+        message.len() == 2
+            && matches!(message.get("role").and_then(Value::as_str), Some("user" | "assistant"))
+            && message.get("text").and_then(Value::as_str).is_some_and(|text| text.len() <= MAX_BRAIN_MESSAGE_BYTES)
+    })
+}
+
+/// Validate a typed history snapshot without widening brain result shapes.
+pub fn valid_conversation_history(result: &ControlConversationHistoryResult) -> bool {
+    valid_brain_token(&result.id) && valid_public_messages(&result.messages)
+}
+
+/// Validate a typed conversation-change push.
+pub fn valid_conversation_changed(change: &ControlConversationChanged) -> bool {
+    valid_brain_token(&change.id) && valid_public_messages(&change.messages)
+        && change.origin.as_deref().is_none_or(valid_brain_token)
+}
+
 /// Validate the exact public result shapes, without paths or tool metadata.
 pub fn valid_brain_result(value: &Value) -> bool {
     let Some(object) = value.as_object() else { return false; };
@@ -56,13 +76,7 @@ pub fn valid_brain_result(value: &Value) -> bool {
     if object.len() != 2 { return false; }
     if let Some(messages) = object.get("messages").and_then(Value::as_array) {
         return object.get("id").and_then(Value::as_str).is_some_and(valid_brain_token)
-            && messages.len() <= MAX_BRAIN_SWITCH_MESSAGES
-            && messages.iter().all(|message| {
-                let Some(message) = message.as_object() else { return false; };
-                message.len() == 2
-                    && matches!(message.get("role").and_then(Value::as_str), Some("user" | "assistant"))
-                    && message.get("text").and_then(Value::as_str).is_some_and(|text| text.len() <= MAX_BRAIN_MESSAGE_BYTES)
-            });
+            && valid_public_messages(messages);
     }
     let Some(items) = object.get("items").and_then(Value::as_array) else { return false; };
     let cursor = object.get("next_cursor");
@@ -201,6 +215,8 @@ impl Envelope {
             Message::ControlBrainList(r) => r.cursor.as_deref().is_some_and(|s| !valid_brain_token(s)),
             Message::ControlBrainSwitch(r) => !valid_brain_token(&r.id),
             Message::ControlBrainResult(r) => !valid_brain_result(&r.result),
+            Message::ControlConversationHistoryResult(r) => !valid_conversation_history(r),
+            Message::ControlConversationChanged(r) => !valid_conversation_changed(r),
             Message::ControlTextCancel(r) => r.r#ref.is_empty() && r.turn_id.is_none(),
             Message::ControlTextInput(r) => {
                 r.text.is_empty()

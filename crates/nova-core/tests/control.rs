@@ -1172,6 +1172,67 @@ async fn control_brain_list_and_switch_roundtrip() {
 }
 
 #[tokio::test]
+async fn control_conversation_history_including_during_turn() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, _store, server, mut control) = chat_fixture().await;
+        let (brain, fake) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(brain);
+        server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        for (request_id, last_turn_id) in [("history-before", 0), ("history-during", 1)] {
+            if last_turn_id == 1 {
+                send_turn(&mut control, "hello", None).await;
+                assert_eq!(turn_event(&mut control, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
+                let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(prompt["type"], "prompt");
+                w.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+            }
+            control.send(&Envelope::new(request_id, "control", None, Message::ControlConversationHistory(nova_proto::ControlConversationHistory {}))).await.unwrap();
+            for (kind, data) in [
+                ("get_state", json!({"sessionId":"active-id","isStreaming":last_turn_id == 1})),
+                ("get_messages", json!({"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]},{"role":"assistant","content":[{"type":"text","text":"reply"}]}]})),
+            ] {
+                let request: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+                assert_eq!(request["type"], kind);
+                w.write_all(format!("{}\n", json!({"type":"response","id":request["id"],"success":true,"data":data})).as_bytes()).await.unwrap();
+            }
+            loop {
+                let Event::Message(reply) = next_reply(&mut control).await else { continue };
+                if reply.r#ref.as_deref() != Some(request_id) { continue; }
+                let Message::ControlConversationHistoryResult(result) = reply.message else { panic!("expected history: {:?}", reply.message) };
+                assert_eq!(result.id, "active-id");
+                assert_eq!(result.messages, vec![json!({"role":"user","text":"hello"}), json!({"role":"assistant","text":"reply"})]);
+                assert_eq!(result.last_turn_id, last_turn_id);
+                break;
+            }
+        }
+        for rejected in ["get_state", "get_messages"] {
+            let id = format!("history-rejected-{rejected}");
+            control.send(&Envelope::new(&id, "control", None, Message::ControlConversationHistory(nova_proto::ControlConversationHistory {}))).await.unwrap();
+            for kind in if rejected == "get_state" { vec!["get_state"] } else { vec!["get_state", "get_messages"] } {
+                let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request["type"], kind);
+                let response = if kind == rejected { json!({"type":"response","id":request["id"],"success":false,"error":"private failure"}) }
+                    else { json!({"type":"response","id":request["id"],"success":true,"data":{"sessionId":"active-id"}}) };
+                w.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+            }
+            loop {
+                let Event::Message(reply) = next_reply(&mut control).await else { continue };
+                if reply.r#ref.as_deref() != Some(&id) { continue; }
+                assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Busy, ref message, .. }) if message == "brain is busy"));
+                break;
+            }
+        }
+        w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
+        drop(w);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn control_brain_list_during_foreign_turn() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

@@ -120,6 +120,9 @@ messages! {
     ControlBrainNew(ControlBrainNew) = "control.brain.new" [],
     ControlBrainSwitch(ControlBrainSwitch) = "control.brain.switch" ["id"],
     ControlBrainResult(ControlBrainResult) = "control.brain.result" ["result"],
+    ControlConversationHistory(ControlConversationHistory) = "control.conversation.history" [],
+    ControlConversationHistoryResult(ControlConversationHistoryResult) = "control.conversation.history.result" ["id", "messages", "last_turn_id"],
+    ControlConversationChanged(ControlConversationChanged) = "control.conversation.changed" ["id", "messages", "origin"],
     ControlPresence(ControlPresence) = "control.presence" ["active"],
     ControlChatPush(ControlChatPush) = "control.chat.push" ["chat_id", "kind", "text", "aborted", "code", "message", "origin", "asks"],
     ControlTurnEvent(ControlTurnEvent) = "control.turn.event" ["conversation_id", "turn_id", "origin", "kind", "text", "tool", "aborted", "code", "message", "position"],
@@ -563,6 +566,27 @@ pub struct ControlBrainSwitch {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlBrainResult {
     pub result: Value,
+}
+
+/// Request the active conversation's public history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlConversationHistory {}
+
+/// Snapshot of the active conversation and the latest allocated turn ID.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlConversationHistoryResult {
+    pub id: String,
+    pub messages: Vec<Value>,
+    pub last_turn_id: u64,
+}
+
+/// Unsolicited active-conversation change.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlConversationChanged {
+    pub id: String,
+    pub messages: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// Cancel a control input identified by its envelope id.

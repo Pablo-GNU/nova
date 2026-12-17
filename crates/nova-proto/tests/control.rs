@@ -37,6 +37,39 @@ fn brain_conversations_wire_and_bounds() {
 }
 
 #[test]
+fn conversation_history_and_changed_wire_and_bounds() {
+    for (kind, payload) in [
+        ("control.conversation.history", json!({})),
+        ("control.conversation.history.result", json!({"id":"i","messages":[],"last_turn_id":0})),
+        ("control.conversation.history.result", json!({"id":"i","messages":vec![json!({"role":"user","text":"é".repeat(1024)});20],"last_turn_id":u64::MAX})),
+        ("control.conversation.changed", json!({"id":"i","messages":[]})),
+        ("control.conversation.changed", json!({"id":"i","messages":[{"role":"assistant","text":"hello"}],"origin":"control"})),
+    ] {
+        let e = envelope(kind, payload.clone());
+        assert!(!matches!(e.message, Message::Unknown(_)), "{kind}");
+        assert_eq!(e.refusal(), None, "{kind}");
+        let encoded = encode_frame(&e).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap()["payload"], payload);
+        assert_eq!(decode_frame(&encoded).unwrap(), e);
+    }
+    for (kind, payload) in [
+        ("control.conversation.history.result", json!({"id":"","messages":[],"last_turn_id":0})),
+        ("control.conversation.history.result", json!({"id":"i","messages":vec![json!({"role":"user","text":"x"});21],"last_turn_id":0})),
+        ("control.conversation.history.result", json!({"id":"i","messages":[{"role":"assistant","text":"é".repeat(1025)}],"last_turn_id":0})),
+        ("control.conversation.changed", json!({"id":"i","messages":[{"role":"tool","text":"x"}]})),
+        ("control.conversation.changed", json!({"id":"i","messages":[{"role":"user","text":"x","private":true}]})),
+        ("control.conversation.changed", json!({"id":"i","messages":[],"origin":""})),
+    ] {
+        assert_eq!(envelope(kind, payload).refusal(), Some(ErrorCode::Invalid), "{kind}");
+    }
+    for payload in [json!({"id":"i","messages":[]}), json!({"id":"i","messages":[],"last_turn_id":-1})] {
+        assert!(decode_frame(&json!({"v":1,"id":"a","node":"n","type":"control.conversation.history.result","payload":payload}).to_string()).is_err());
+    }
+    assert!(!valid_brain_result(&json!({"id":"i","messages":[],"last_turn_id":0})));
+    assert_eq!(PROTOCOL_MINOR, 8);
+}
+
+#[test]
 fn brain_switch_result_shape_and_bounds() {
     let message = json!({"role":"user","text":"é".repeat(1024)});
     for result in [

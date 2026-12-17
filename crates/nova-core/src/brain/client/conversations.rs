@@ -379,6 +379,23 @@ impl BrainClient {
             .map_err(|_| BrainError::Timeout)?
             .map_err(|_| BrainError::Closed)?
     }
+    /// Read the active session without taking the turn gate. Pi may refuse a
+    /// read while streaming; callers receive a busy error in that case.
+    pub async fn conversation_history(&self) -> Result<Value, BrainError> {
+        let read = |error| match error {
+            BrainError::Command(_) => BrainError::Command("brain is busy".into()),
+            other => other,
+        };
+        let state = self.command(json!({"type":"get_state"})).await.map_err(read)?;
+        let id = state["sessionId"].as_str().ok_or_else(|| BrainError::Protocol("invalid brain session id".into()))?;
+        let data = self.command(json!({"type":"get_messages"})).await.map_err(read)?;
+        let result = json!({"id":id,"messages":public_messages(&data)?});
+        if !nova_proto::valid_brain_result(&result) {
+            return Err(BrainError::Protocol("invalid brain history".into()));
+        }
+        Ok(result)
+    }
+
     pub async fn conversation_switch(&self, id: String) -> Result<Value, BrainError> {
         if !id_valid(&id) {
             return Err(invalid());
