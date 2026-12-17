@@ -445,10 +445,13 @@ async fn start_with_hello_policy_and_announcements(
         let worker_hub = turns.clone();
         let worker_shared = shared.clone();
         let worker_brain = (brain_watch.clone(), brain_override.clone());
-        let worker_shutdown = shutdown.clone();
+        let mut worker_shutdown = shutdown.clone();
         tasks.spawn(async move {
+            let mut delay = Duration::from_millis(50);
+            let mut last_log: Option<tokio::time::Instant> = None;
             loop {
-                if *worker_shutdown.borrow() { break; }
+                if *worker_shutdown.borrow() || worker_shutdown.has_changed().is_err() { break; }
+                let started = tokio::time::Instant::now();
                 let hub = worker_hub.clone();
                 let shared = worker_shared.clone();
                 let brain = worker_brain.clone();
@@ -460,21 +463,26 @@ async fn start_with_hello_policy_and_announcements(
                         async move {
                             if turn.minor >= crate::services::turns::TURN_EVENTS_MINOR {
                                 let event = turn.event(nova_proto::ControlTurnEventKind::Started, None);
-                                if !matches!(tokio::time::timeout(heartbeat_send_timeout, turn.sender.send(event)).await, Ok(Ok(()))) { return; }
+                                let _ = turn.sender.send(event);
                             }
                             let client = resolve_brain(&brain);
                             let conv_tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
                             let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;
                             let mut guard = AskGuard(Some(conv_tx));
-                            control_chat(&shared, &turn.actor_id, &turn.request_id, &turn.input, client, &turn.sender, turn.turn_id, cancel, heartbeat_send_timeout).await;
+                            control_chat(&shared, &turn.actor_id, &turn.request_id, &turn.input, client, &turn.sender, turn.turn_id, cancel).await;
                             guard.finish().await;
                         }
                     }).await;
                 });
                 let result = worker.await;
-                if *worker_shutdown.borrow() { break; }
-                eprintln!("turn worker exited unexpectedly: {result:?}; restarting");
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                if *worker_shutdown.borrow() || worker_shutdown.has_changed().is_err() { break; }
+                if started.elapsed() >= Duration::from_secs(30) { delay = Duration::from_millis(50); }
+                if last_log.is_none_or(|last| last.elapsed() >= Duration::from_secs(5)) {
+                    eprintln!("turn worker exited unexpectedly: {result:?}; restarting in {delay:?}");
+                    last_log = Some(tokio::time::Instant::now());
+                }
+                tokio::select! { _ = worker_shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
+                delay = next_worker_restart_delay(delay);
             }
         });
         let (item_tx, item_rx) = mpsc::channel(256);
@@ -596,6 +604,8 @@ async fn start_with_hello_policy_and_announcements(
         brain_override: handle_brain_override,
     })
 }
+
+fn next_worker_restart_delay(delay: Duration) -> Duration { (delay * 2).min(Duration::from_secs(5)) }
 
 fn next_accept_delay(delay: Duration, success: bool) -> Duration {
     if success {
@@ -1429,10 +1439,9 @@ async fn control_chat(
     request_id: &str,
     input: &nova_proto::ControlTextInput,
     client: Option<crate::brain::client::BrainClient>,
-    sender: &mpsc::Sender<Envelope>,
+    sender: &mpsc::UnboundedSender<Envelope>,
     turn_id: u64,
     mut cancel: watch::Receiver<bool>,
-    send_timeout: Duration,
 ) {
     use crate::services::{
         brain::{self, BrainEvent},
@@ -1480,10 +1489,7 @@ async fn control_chat(
                     BrainEvent::Tool { name } => (ControlTextReplyKind::Tool, None, Some(name)),
                     BrainEvent::Text { delta } => (ControlTextReplyKind::Delta, Some(delta), None),
                 };
-                tokio::select! {
-                    result = tokio::time::timeout(send_timeout, sender.send(send(kind, text, tool, None, None, None))) => if !matches!(result, Ok(Ok(()))) { if let Some(tx) = cancel_tx.take() { let _ = tx.send(()); } },
-                    _ = cancel.changed() => if let Some(tx) = cancel_tx.take() { let _ = tx.send(()); },
-                }
+                let _ = sender.send(send(kind, text, tool, None, None, None));
             },
             result = &mut ask => break result,
         }
@@ -1493,9 +1499,7 @@ async fn control_chat(
             BrainEvent::Tool { name } => (ControlTextReplyKind::Tool, None, Some(name)),
             BrainEvent::Text { delta } => (ControlTextReplyKind::Delta, Some(delta), None),
         };
-        if !matches!(tokio::time::timeout(send_timeout, sender.send(send(kind, text, tool, None, None, None))).await, Ok(Ok(()))) {
-            return;
-        }
+        let _ = sender.send(send(kind, text, tool, None, None, None));
     }
     let reply = match result {
         Ok(answer) => send(
@@ -1515,7 +1519,7 @@ async fn control_chat(
             Some(error.message),
         ),
     };
-    let _ = tokio::time::timeout(send_timeout, sender.send(reply)).await;
+    let _ = sender.send(reply);
 }
 
 async fn control_request(shared: &Shared, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>) -> Envelope {
@@ -2611,6 +2615,13 @@ mod tests {
             store.list_audit().unwrap().last().unwrap().action,
             "child.refused"
         );
+    }
+
+    #[test]
+    fn worker_restart_backoff_doubles_and_caps() {
+        assert_eq!(next_worker_restart_delay(Duration::from_millis(50)), Duration::from_millis(100));
+        assert_eq!(next_worker_restart_delay(Duration::from_secs(3)), Duration::from_secs(5));
+        assert_eq!(next_worker_restart_delay(Duration::from_secs(5)), Duration::from_secs(5));
     }
 
     #[test]

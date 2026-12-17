@@ -14,11 +14,9 @@ pub(crate) struct Turn {
     pub request_id: String,
     pub input: ControlTextInput,
     pub actor_id: String,
-    pub sender: mpsc::Sender<Envelope>,
+    pub sender: mpsc::UnboundedSender<Envelope>,
     pub minor: u64,
     cancel: watch::Sender<bool>,
-    queued_ready: Option<tokio::sync::oneshot::Receiver<()>>,
-    send_timeout: std::time::Duration,
 }
 
 struct Running {
@@ -52,7 +50,6 @@ struct Inner {
 pub(crate) struct TurnHub {
     inner: Arc<Mutex<Inner>>,
     wake: Arc<Notify>,
-    send_timeout: std::time::Duration,
 }
 
 impl Turn {
@@ -65,14 +62,13 @@ impl Turn {
 }
 
 impl Turn {
-    async fn send_cancelled(mut self) {
-        if let Some(ready) = self.queued_ready.take() { let _ = ready.await; }
+    fn send_cancelled(self) {
         let reply = Envelope::new(format!("reply-{}", self.request_id), "core", Some(self.request_id.clone()), Message::ControlTextReply(ControlTextReply {
             r#ref: self.request_id.clone(), turn_id: Some(self.turn_id), kind: ControlTextReplyKind::Error,
             text: None, tool: None, aborted: None, code: Some("cancelled".into()), message: Some("request cancelled".into()),
         }));
-        let _ = tokio::time::timeout(self.send_timeout, self.sender.send(reply)).await;
-        if self.minor >= TURN_EVENTS_MINOR { let _ = tokio::time::timeout(self.send_timeout, self.sender.send(self.event(ControlTurnEventKind::Cancelled, None))).await; }
+        let _ = self.sender.send(reply);
+        if self.minor >= TURN_EVENTS_MINOR { let _ = self.sender.send(self.event(ControlTurnEventKind::Cancelled, None)); }
     }
 }
 
@@ -80,8 +76,8 @@ impl TurnHub {
     #[cfg(test)]
     pub fn new() -> Self { Self::with_send_timeout(std::time::Duration::from_secs(10)) }
 
-    pub fn with_send_timeout(send_timeout: std::time::Duration) -> Self {
-        Self { inner: Arc::new(Mutex::new(Inner { next_id: 1, queue: VecDeque::new(), running: None })), wake: Arc::new(Notify::new()), send_timeout }
+    pub fn with_send_timeout(_send_timeout: std::time::Duration) -> Self {
+        Self { inner: Arc::new(Mutex::new(Inner { next_id: 1, queue: VecDeque::new(), running: None })), wake: Arc::new(Notify::new()) }
     }
 
     pub fn contains(&self, conn: u64, request_id: &str) -> bool {
@@ -90,7 +86,7 @@ impl TurnHub {
             || inner.running.as_ref().is_some_and(|turn| turn.conn == conn && turn.request_id == request_id)
     }
 
-    /// Queue without waiting for outbound capacity; the worker waits for queued delivery.
+    /// Queue without waiting for the originating connection's outbound capacity.
     pub fn enqueue(&self, conn: u64, request_id: String, input: ControlTextInput, actor_id: String, sender: mpsc::Sender<Envelope>, minor: u64) -> Result<(u64, u32), ServiceError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.queue.iter().any(|turn| turn.conn == conn && turn.request_id == request_id)
@@ -104,16 +100,21 @@ impl TurnHub {
         inner.next_id = inner.next_id.checked_add(1).expect("turn id exhausted");
         let position = (inner.queue.len() + 1) as u32;
         let (cancel, _) = watch::channel(false);
-        let mut turn = Turn { turn_id, conn, request_id, input, actor_id, sender, minor, cancel, queued_ready: None, send_timeout: self.send_timeout };
-        if minor >= TURN_EVENTS_MINOR {
-            let event = turn.event(ControlTurnEventKind::Queued, Some(position));
-            if let Err(mpsc::error::TrySendError::Full(event)) = turn.sender.try_send(event) {
-                let (done, ready) = tokio::sync::oneshot::channel();
-                let sender = turn.sender.clone();
-                let send_timeout = turn.send_timeout;
-                tokio::spawn(async move { let _ = tokio::time::timeout(send_timeout, sender.send(event)).await; let _ = done.send(()); });
-                turn.queued_ready = Some(ready);
+        let (outbox, mut outgoing) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = sender.closed() => break,
+                    message = outgoing.recv() => match message {
+                        Some(message) => if sender.send(message).await.is_err() { break; },
+                        None => break,
+                    }
+                }
             }
+        });
+        let turn = Turn { turn_id, conn, request_id, input, actor_id, sender: outbox, minor, cancel };
+        if minor >= TURN_EVENTS_MINOR {
+            let _ = turn.sender.send(turn.event(ControlTurnEventKind::Queued, Some(position)));
         }
         inner.queue.push_back(turn);
         drop(inner);
@@ -139,7 +140,7 @@ impl TurnHub {
             }
         };
         if let Some(turn) = removed {
-            tokio::spawn(async move { turn.send_cancelled().await; });
+            turn.send_cancelled();
             true
         } else { false }
     }
@@ -165,19 +166,12 @@ impl TurnHub {
                 }
                 turn
             };
-            if let Some(mut turn) = turn {
+            if let Some(turn) = turn {
                 let _running_guard = RunningGuard { inner: self.inner.clone(), turn_id: turn.turn_id };
                 let mut cancel = turn.cancel.subscribe();
-                if let Some(mut ready) = turn.queued_ready.take() {
-                    tokio::select! {
-                        _ = shutdown.changed() => break,
-                        _ = cancel.changed() => { turn.queued_ready = Some(ready); },
-                        _ = &mut ready => {}
-                    }
-                }
                 let cancelled = *cancel.borrow();
                 if cancelled {
-                    tokio::spawn(async move { turn.send_cancelled().await; });
+                    turn.send_cancelled();
                 } else {
                     let sender = turn.sender.clone();
                     let request_id = turn.request_id.clone();
@@ -185,7 +179,6 @@ impl TurnHub {
                     let mut error_event = turn.event(ControlTurnEventKind::Error, None);
                     if let Message::ControlTurnEvent(event) = &mut error_event.message { event.code = Some("internal".into()); event.message = Some("turn task failed".into()); }
                     let minor = turn.minor;
-                    let send_timeout = turn.send_timeout;
                     let runner = run.clone();
                     let turn_cancel = cancel.clone();
                     let mut task = tokio::spawn(async move { runner(turn, turn_cancel).await; });
@@ -208,10 +201,8 @@ impl TurnHub {
                     if let Some((code, message, kind)) = failure {
                         let reply = Envelope::new(format!("reply-{request_id}"), "core", Some(request_id.clone()), Message::ControlTextReply(ControlTextReply { r#ref: request_id, turn_id: Some(turn_id), kind: ControlTextReplyKind::Error, text: None, tool: None, aborted: None, code: Some(code.into()), message: Some(message.into()) }));
                         if let Message::ControlTurnEvent(event) = &mut error_event.message { event.kind = kind; event.code = Some(code.into()); event.message = Some(message.into()); }
-                        tokio::spawn(async move {
-                            let _ = tokio::time::timeout(send_timeout, sender.send(reply)).await;
-                            if minor >= TURN_EVENTS_MINOR { let _ = tokio::time::timeout(send_timeout, sender.send(error_event)).await; }
-                        });
+                        let _ = sender.send(reply);
+                        if minor >= TURN_EVENTS_MINOR { let _ = sender.send(error_event); }
                     }
                 }
             } else {
@@ -236,6 +227,42 @@ mod tests {
         assert_eq!(result.unwrap(), (1, 1));
     }
     #[tokio::test]
+    async fn slow_origin_keeps_events_and_does_not_block_next_turn() {
+        let hub = TurnHub::with_send_timeout(std::time::Duration::from_millis(50));
+        let (slow, mut slow_rx) = mpsc::channel(1);
+        slow.send(Envelope::new("occupied", "core", None, Message::ControlTextInput(input()))).await.unwrap();
+        let (fast, mut fast_rx) = mpsc::channel(8);
+        hub.enqueue(1, "slow".into(), input(), "a".into(), slow, 8).unwrap();
+        hub.enqueue(2, "fast".into(), input(), "b".into(), fast, 8).unwrap();
+        let (ran, mut seen) = mpsc::unbounded_channel();
+        let (stop, shutdown) = watch::channel(false);
+        let worker_hub = hub.clone();
+        let worker = tokio::spawn(async move {
+            worker_hub.worker(shutdown, move |turn, cancel| {
+                let ran = ran.clone();
+                async move {
+                    assert!(!*cancel.borrow(), "slow delivery must not cancel the turn");
+                    let event = turn.event(ControlTurnEventKind::Started, None);
+                    let final_reply = Envelope::new("final", "core", Some(turn.request_id.clone()), Message::ControlTextReply(ControlTextReply { r#ref: turn.request_id.clone(), turn_id: Some(turn.turn_id), kind: ControlTextReplyKind::Final, text: Some("done".into()), tool: None, aborted: Some(false), code: None, message: None }));
+                    let _ = turn.sender.send(event);
+                    let _ = turn.sender.send(final_reply);
+                    ran.send(turn.turn_id).unwrap();
+                }
+            }).await;
+        });
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(2), seen.recv()).await.unwrap(), Some(1));
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(2), seen.recv()).await.unwrap(), Some(2));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(slow_rx.recv().await.unwrap().id, "occupied");
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), slow_rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(queued.message, Message::ControlTurnEvent(ControlTurnEvent { kind: ControlTurnEventKind::Queued, .. })));
+        let started = slow_rx.recv().await.unwrap();
+        assert!(matches!(started.message, Message::ControlTurnEvent(ControlTurnEvent { kind: ControlTurnEventKind::Started, .. })));
+        assert!(matches!(slow_rx.recv().await.unwrap().message, Message::ControlTextReply(ControlTextReply { kind: ControlTextReplyKind::Final, .. })));
+        assert!(fast_rx.recv().await.is_some());
+        stop.send(true).unwrap(); worker.await.unwrap();
+    }
+    #[tokio::test]
     async fn deferred_queued_precedes_started() {
         let hub = TurnHub::new();
         let (tx, mut rx) = mpsc::channel(1);
@@ -246,7 +273,7 @@ mod tests {
         let worker = tokio::spawn(async move {
             worker_hub.worker(shutdown, |turn, _| async move {
                 let event = turn.event(ControlTurnEventKind::Started, None);
-                turn.sender.send(event).await.unwrap();
+                turn.sender.send(event).unwrap();
             }).await;
         });
         assert_eq!(rx.recv().await.unwrap().id, "occupied");
@@ -340,7 +367,7 @@ mod tests {
         let error = hub.enqueue(1, "same".into(), input(), "control".into(), tx.clone(), 8).unwrap_err();
         assert_eq!((error.code.as_str(), error.message.as_str()), ("invalid", "duplicate in-flight request id"));
         assert_eq!(hub.enqueue(2, "same".into(), input(), "other".into(), tx, 8).unwrap().0, 2);
-        assert!(rx.try_recv().is_ok()); assert!(rx.try_recv().is_ok()); assert!(rx.try_recv().is_err());
+        assert!(rx.recv().await.is_some()); assert!(rx.recv().await.is_some()); assert!(rx.try_recv().is_err());
     }
     #[tokio::test]
     async fn positions_and_capacity() {
