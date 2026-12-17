@@ -1700,26 +1700,28 @@ async fn control_connection(
                     }
                     if minor >= nova_proto::VOICE_MINOR && authorize(&id, envelope.message.type_name()) {
                         if let Message::ControlVoiceSet(set) = &envelope.message {
-                            let error = if envelope.refusal().is_some() { Some((nova_proto::ErrorCode::Invalid, "invalid voice set envelope")) } else if set.speak && !voice_caps_ok { Some((nova_proto::ErrorCode::Unsupported, "audio_out pcm16 16 kHz required")) } else { None };
+                            // nova-link answers refused envelopes before they reach this handler.
+                            let error = if set.speak && !voice_caps_ok { Some((nova_proto::ErrorCode::Unsupported, "audio_out pcm16 16 kHz required")) } else { None };
                             if let Some((code, message)) = error {
                                 let request_id = envelope.id.clone();
                                 let reply = Envelope::new(format!("voice-set-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: message.into(), r#ref: Some(request_id) }));
-                                if priority_sender.try_send(reply).is_err() { break "voice set delivery failed"; }
+                                if let Err(error) = priority_sender.try_send(reply) { eprintln!("control {id}: warning: voice set advisory dropped: {error}"); }
                             } else {
                                 voice_out = set.speak;
-                                if !voice_out { if let Some((sid, task)) = speak_active.take() { task.abort(); if priority_sender.try_send(speak_end(sid, Some("cancelled"))).is_err() { break "voice set delivery failed"; } } }
+                                if !voice_out { if let Some((sid, task)) = speak_active.take() { task.abort(); if let Err(error) = priority_sender.try_send(speak_end(sid, Some("cancelled"))) { eprintln!("control {id}: warning: cancelled speak end for {sid} dropped: {error}"); } } }
                             }
                             continue;
                         }
                         if let Message::ControlSpeakCancel(cancel) = &envelope.message {
                             let request_id = envelope.id.clone();
                             let error = if let Some(code) = envelope.refusal() { Some(code) } else if speak_active.as_ref().is_none_or(|(sid, _)| *sid != cancel.stream_id) { Some(nova_proto::ErrorCode::NotFound) } else { None };
-                            let reply = if let Some(code) = error {
-                                Envelope::new(format!("speak-cancel-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: "stream not found".into(), r#ref: Some(request_id) }))
+                            if let Some(code) = error {
+                                let reply = Envelope::new(format!("speak-cancel-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: "stream not found".into(), r#ref: Some(request_id) }));
+                                if priority_sender.try_send(reply).is_err() { break "speak cancel delivery failed"; }
                             } else {
-                                let (sid, task) = speak_active.take().unwrap(); task.abort(); speak_end(sid, Some("cancelled"))
-                            };
-                            if priority_sender.try_send(reply).is_err() { break "speak cancel delivery failed"; }
+                                let (sid, task) = speak_active.take().unwrap(); task.abort();
+                                if let Err(error) = priority_sender.try_send(speak_end(sid, Some("cancelled"))) { eprintln!("control {id}: warning: cancelled speak end for {sid} dropped: {error}"); }
+                            }
                             continue;
                         }
                         if let Message::ControlSpeakDone(done) = &envelope.message {
@@ -1894,7 +1896,7 @@ async fn control_connection(
                     };
                     if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&reply)).await, Ok(Ok(()))) { break "delivery failed"; }
                     if let Some((turn_id, text)) = speak {
-                        if let Some((sid, task)) = speak_active.take() { task.abort(); if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&speak_end(sid, Some("superseded")))).await, Ok(Ok(()))) { break "speak supersede delivery failed"; } }
+                        if let Some((sid, task)) = speak_active.take() { task.abort(); if let Err(error) = priority_sender.try_send(speak_end(sid, Some("superseded"))) { eprintln!("control {id}: warning: superseded speak end for {sid} dropped: {error}"); } }
                         let sid = speak_next;
                         let Some(next) = speak_next.checked_add(1) else { break "speak stream ids exhausted" }; speak_next = next;
                         speak_active = Some((sid, tokio::spawn(speak_audio(speech.clone(), speak_tx.clone(), sid, turn_id, text, frame_limit))));
@@ -1903,7 +1905,10 @@ async fn control_connection(
                 None => break "disconnected",
             },
             item = speak_rx.recv() => match item {
-                Some(SpeakOut::Msg(sid, msg)) if speak_active.as_ref().is_some_and(|(active, _)| *active == sid) => if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&msg)).await, Ok(Ok(()))) { break "speak delivery failed"; },
+                Some(SpeakOut::Msg(sid, msg)) if speak_active.as_ref().is_some_and(|(active, _)| *active == sid) => {
+                    if matches!(msg.message, Message::ControlSpeakEnd(_)) { speak_active = None; }
+                    if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&msg)).await, Ok(Ok(()))) { break "speak delivery failed"; }
+                },
                 Some(SpeakOut::Frame(frame)) if speak_active.as_ref().is_some_and(|(active, _)| *active == frame.stream_id) => if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send_frame(&frame)).await, Ok(Ok(()))) { break "speak frame delivery failed"; },
                 Some(SpeakOut::Done(sid)) if speak_active.as_ref().is_some_and(|(active, _)| *active == sid) => { speak_active = None; },
                 _ => {},

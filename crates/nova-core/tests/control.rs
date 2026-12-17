@@ -934,25 +934,15 @@ async fn esp_speak_supersedes_active_stream() {
     brain.abort(); tts.abort(); server.shutdown().await;
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn esp_tts_failure_falls_back_to_text() {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    #[repr(C)]
-    struct SockAddrIn { family: u16, port: u16, addr: u32, zero: [u8; 8] }
-    unsafe extern "C" {
-        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
-        fn bind(fd: i32, addr: *const SockAddrIn, len: u32) -> i32;
-        fn getsockname(fd: i32, addr: *mut SockAddrIn, len: *mut u32) -> i32;
-    }
-    let fd = unsafe { socket(2, 1, 0) };
-    assert!(fd >= 0);
-    let bound = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mut addr = SockAddrIn { family: 2, port: 0, addr: u32::from_ne_bytes([127, 0, 0, 1]), zero: [0; 8] };
-    let mut len = std::mem::size_of::<SockAddrIn>() as u32;
-    assert_eq!(unsafe { bind(bound.as_raw_fd(), &addr, len) }, 0);
-    assert_eq!(unsafe { getsockname(bound.as_raw_fd(), &mut addr, &mut len) }, 0);
-    let port = u16::from_be(addr.port);
+    let bound = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    bound.set_nonblocking(true).unwrap();
+    let port = bound.local_addr().unwrap().port();
+    let listener = tokio::net::TcpListener::from_std(bound).unwrap();
+    let drop_connections = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await { drop(stream); }
+    });
     let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
     let brain = spoken_test_brain(&server);
     voice_set(&mut client, true).await; send_turn(&mut client, "tts-down", None).await;
@@ -962,7 +952,58 @@ async fn esp_tts_failure_falls_back_to_text() {
         Event::Message(e) => if let Message::ControlSpeakEnd(end) = e.message { assert_eq!(end.stream_id, sid); assert_eq!(end.reason.as_deref(), Some("error")); break; },
         _ => {}
     } } }).await.unwrap();
-    brain.abort(); server.shutdown().await; drop(bound);
+    brain.abort(); server.shutdown().await; drop_connections.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_off_at_short_stream_completion_has_one_end() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tts = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let _ = BufReader::new(read).lines().next_line().await;
+                let _ = write.write_all(b"{\"type\":\"audio-start\",\"data\":{\"rate\":16000,\"width\":2,\"channels\":1}}\n{\"type\":\"audio-chunk\",\"payload_length\":2}\n\0\0{\"type\":\"audio-stop\"}\n").await;
+            });
+        }
+    });
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let brain = spoken_test_brain(&server);
+    let mut ended = std::collections::HashSet::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for i in 0..30 {
+            voice_set(&mut client, true).await;
+            send_turn(&mut client, &format!("short-{i}"), None).await;
+            let mut sid = None;
+            loop {
+                match client.next().await.unwrap() {
+                    Event::Message(e) => match e.message {
+                        Message::ControlSpeakStart(s) => { sid = Some(s.stream_id); },
+                        Message::ControlSpeakEnd(end) => { assert!(ended.insert(end.stream_id), "duplicate end for {}", end.stream_id); assert_eq!(Some(end.stream_id), sid); break; },
+                        _ => {}
+                    },
+                    Event::Frame(frame) => {
+                        assert!(!ended.contains(&frame.stream_id), "audio after end");
+                        assert_eq!(Some(frame.stream_id), sid);
+                        if frame.last { voice_set(&mut client, false).await; }
+                    },
+                    _ => {}
+                }
+            }
+            voice_set(&mut client, false).await;
+        }
+        while let Ok(event) = tokio::time::timeout(Duration::from_millis(200), client.next()).await {
+            match event.unwrap() {
+                Event::Message(e) => if let Message::ControlSpeakEnd(end) = e.message { assert!(ended.insert(end.stream_id), "duplicate end for {}", end.stream_id); },
+                Event::Frame(frame) => assert!(!ended.contains(&frame.stream_id), "audio after end"),
+                _ => {}
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(ended.len(), 30);
+    brain.abort(); tts.abort(); server.shutdown().await;
 }
 
 #[tokio::test]
