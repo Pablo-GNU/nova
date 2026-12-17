@@ -58,14 +58,13 @@ fn tts_then_stt_wav_round_trip() {
 #[tokio::test(flavor = "multi_thread")]
 async fn real_core_speech_errors_are_reported() {
     use nova_core::daemon::{init, serve::{self, Config}};
-    use std::net::TcpListener;
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
-    let absent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let absent = tokio::net::TcpSocket::new_v4().unwrap();
+    absent.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let endpoint = format!("tcp://{}", absent.local_addr().unwrap());
     std::fs::write(dir.join("speech.json"), serde_json::json!({"stt":{"endpoint":endpoint},"tts":{"endpoint":endpoint}}).to_string()).unwrap();
-    drop(absent);
     let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
     let wav = tmp.path().join("bad.wav");
     std::fs::write(&wav, b"not a wav").unwrap();

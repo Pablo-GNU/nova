@@ -4,6 +4,7 @@ use tokio::io::BufReader;
 use super::{error, wyoming::{connect, read_event, write_event}, Pcm, Transcript};
 use crate::services::ServiceError;
 
+const STT_TIMEOUT_MIN: Duration = Duration::from_secs(15);
 const STT_TIMEOUT_BASE: Duration = Duration::from_secs(10);
 const STT_TIMEOUT_AUDIO_FACTOR: u32 = 1;
 const STT_SAMPLE_RATE: u32 = 16000;
@@ -17,7 +18,7 @@ impl Stt {
         if pcm.rate != 16000 || pcm.samples.len() > 16000 * 30 { return Err(error("invalid", "STT requires at most 30 seconds of 16 kHz PCM")); }
         let Self::Wyoming(p) = self; let stream = connect(&p.endpoint).await?;
         let audio_duration = Duration::from_secs_f64(pcm.samples.len() as f64 / STT_SAMPLE_RATE as f64);
-        let timeout = STT_TIMEOUT_BASE + audio_duration * STT_TIMEOUT_AUDIO_FACTOR;
+        let timeout = STT_TIMEOUT_MIN.max(STT_TIMEOUT_BASE + audio_duration * STT_TIMEOUT_AUDIO_FACTOR);
         tokio::time::timeout(timeout, async {
             let (r, mut w) = stream.into_split(); let mut r = BufReader::new(r);
             let data = match lang { Some(l) => json!({"language": l}), None => json!({}) };

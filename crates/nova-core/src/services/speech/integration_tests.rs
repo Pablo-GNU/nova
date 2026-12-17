@@ -159,36 +159,40 @@ async fn error_bounds_and_refusal() {
 #[tokio::test]
 async fn stt_timeout_without_reply() {
     let (listener, endpoint) = listener().await;
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut reader = BufReader::new(stream);
-        loop { if read_event(&mut reader).await.unwrap().kind == "audio-stop" { break; } }
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-    });
     let stt = Stt::Wyoming(WyomingStt::new(endpoint));
-    assert_eq!(stt.transcribe(&Pcm { rate: 16000, samples: vec![] }, None).await.unwrap_err().code, "timeout");
-    server.abort();
+    let client = tokio::spawn(async move { stt.transcribe(&Pcm { rate: 16000, samples: vec![] }, None).await });
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut reader = BufReader::new(stream);
+    loop { if read_event(&mut reader).await.unwrap().kind == "audio-stop" { break; } }
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(14)).await;
+    tokio::task::yield_now().await;
+    assert!(!client.is_finished(), "short clips must have at least 15 seconds");
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    assert_eq!(client.await.unwrap().unwrap_err().code, "timeout");
 }
 
 #[tokio::test]
 async fn stt_allows_processing_time_proportional_to_audio() {
     let (listener, endpoint) = listener().await;
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (r, mut w) = stream.into_split();
-        let mut reader = BufReader::new(r);
-        let mut bytes = 0;
-        loop {
-            let event = read_event(&mut reader).await.unwrap();
-            bytes += event.payload.len();
-            if event.kind == "audio-stop" { break; }
-        }
-        tokio::time::sleep(std::time::Duration::from_secs((bytes / 32000) as u64)).await;
-        write_event(&mut w, "transcript", json!({"text":"delayed"}), &[]).await.unwrap();
-    });
     let stt = Stt::Wyoming(WyomingStt::new(endpoint));
-    assert_eq!(stt.transcribe(&Pcm { rate: 16000, samples: vec![0; 16 * 16000] }, None).await.unwrap().text, "delayed");
-    server.await.unwrap();
+    let client = tokio::spawn(async move { stt.transcribe(&Pcm { rate: 16000, samples: vec![0; 16 * 16000] }, None).await });
+    let (stream, _) = listener.accept().await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let mut reader = BufReader::new(r);
+    let mut bytes = 0;
+    loop {
+        let event = read_event(&mut reader).await.unwrap();
+        bytes += event.payload.len();
+        if event.kind == "audio-stop" { break; }
+    }
+    assert_eq!(bytes, 16 * 32000);
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(16)).await;
+    tokio::task::yield_now().await;
+    assert!(!client.is_finished());
+    write_event(&mut w, "transcript", json!({"text":"delayed"}), &[]).await.unwrap();
+    assert_eq!(client.await.unwrap().unwrap().text, "delayed");
 }
 
 #[tokio::test]

@@ -464,10 +464,31 @@ mod server {
                 let _ = write_json(writer, &serde_json::json!({"id":id,"ok":true,"event":"done"})).await;
             }
             Err(error) => {
-                eprintln!("operator speech id={} action={} code={}", id, request["action"].as_str().unwrap_or("<invalid>"), error.code);
+                eprintln!("operator speech id={} action={:?} code={}", id, request["action"].as_str().unwrap_or("<invalid>"), error.code);
                 let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":error.code,"message":error.message}})).await;
             }
         }
+    }
+
+    #[test]
+    fn speech_action_log_escapes_newlines() {
+        const CHILD: &str = "NOVA_SPEECH_ACTION_LOG_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let (stream, _peer) = UnixStream::pair().unwrap();
+                let (_, mut writer) = stream.into_split();
+                let (_tx, mut shutdown) = watch::channel(false);
+                let speech = crate::services::speech::SpeechService::new(Default::default());
+                speech_request(serde_json::json!({"id":1,"action":"bad\nforged"}), &speech, &mut writer, &mut shutdown).await;
+            });
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "daemon::operator::server::speech_action_log_escapes_newlines", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), "operator speech id=1 action=\"bad\\nforged\" code=invalid\n");
     }
 
     async fn brain_ask(
