@@ -82,6 +82,12 @@ impl ServeHandle {
         *self.brain_override.lock().unwrap() = Some(client);
     }
 
+    /// Inject a client with an isolated supervisor-owned conversation directory for tests.
+    #[doc(hidden)]
+    pub fn set_brain_with_sessions_for_test(&self, client: crate::brain::client::BrainClient, sessions: PathBuf) {
+        self.set_brain_for_test(client.with_sessions(sessions));
+    }
+
     /// Dispatch and subscribe atomically with respect to connection lifecycle events.
     pub async fn dispatch(
         &self,
@@ -1190,6 +1196,9 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
         kind,
         "control.text.input"
             | "control.text.cancel"
+            | "control.brain.list"
+            | "control.brain.new"
+            | "control.brain.switch"
             | "control.attention.list"
             | "control.attention.resolve"
             | "control.session.list"
@@ -1331,7 +1340,7 @@ async fn control_connection(
                                 return Some((request_id, chat_cancel));
                             }
                         }
-                        let reply = control_request(&shared, &id, envelope).await;
+                        let reply = control_request(&shared, &id, envelope, client).await;
                         let _ = sender.send(reply).await;
                         drop(permit);
                         None
@@ -1466,8 +1475,8 @@ async fn control_chat(
     let _ = sender.send(reply).await;
 }
 
-async fn control_request(shared: &Shared, id: &str, request: Envelope) -> Envelope {
-    use crate::services::{attention, sessions, Actor, ServiceError};
+async fn control_request(shared: &Shared, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>) -> Envelope {
+    use crate::services::{attention, brain, sessions, Actor, ServiceError};
     use nova_proto::{ErrorCode, ErrorPayload, SessionCloseResult};
     let request_id = request.id;
     let kind = request.message.type_name();
@@ -1526,6 +1535,9 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope) -> Envelo
                     })
             } else {
                 match request.message {
+                    Message::ControlBrainList(list) => brain::conversation(shared, client, &Actor::Control(id.into()), brain::ConversationRequest::List(list.cursor)).await.map(|result| Message::ControlBrainResult(nova_proto::ControlBrainResult { result })),
+                    Message::ControlBrainNew(_) => brain::conversation(shared, client, &Actor::Control(id.into()), brain::ConversationRequest::New).await.map(|result| Message::ControlBrainResult(nova_proto::ControlBrainResult { result })),
+                    Message::ControlBrainSwitch(switch) => brain::conversation(shared, client, &Actor::Control(id.into()), brain::ConversationRequest::Switch(switch.id)).await.map(|result| Message::ControlBrainResult(nova_proto::ControlBrainResult { result })),
                     Message::ControlAttentionList(list) => {
                         attention::list(shared, list.all.unwrap_or(false)).and_then(|value| {
                             serde_json::from_value(value)

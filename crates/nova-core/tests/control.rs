@@ -1026,6 +1026,168 @@ async fn disconnected_control_chat_is_audited() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn control_brain_new_uses_supervised_client_and_audits() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, mut control) = chat_fixture().await;
+        let (brain, fake) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(brain);
+        server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+        let fake_task = tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(fake);
+            let mut lines = BufReader::new(r).lines();
+            for (kind, data) in [
+                ("get_state", json!({"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true})),
+                ("new_session", json!({"cancelled":false})),
+                ("get_state", json!({"sessionId":"opaque-new-id","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true})),
+            ] {
+                let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request["type"], kind);
+                w.write_all(format!("{}\n", json!({"type":"response","id":request["id"],"success":true,"data":data})).as_bytes()).await.unwrap();
+            }
+        });
+        control.send(&Envelope::new("brain-new", "control", None, Message::ControlBrainNew(nova_proto::ControlBrainNew {}))).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected reply") };
+        assert_eq!(reply.r#ref.as_deref(), Some("brain-new"));
+        let Message::ControlBrainResult(result) = reply.message else { panic!("expected brain result") };
+        assert_eq!(result.result, json!({"id":"opaque-new-id"}));
+        fake_task.await.unwrap();
+        let audit = store.list_audit().unwrap();
+        let entry = audit.iter().find(|e| e.actor == "control:control" && e.action == "brain.conversation.new").unwrap();
+        assert_eq!(entry.outcome, "ok");
+        assert!(!entry.params_json.contains("opaque-new-id"));
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn control_brain_list_and_switch_roundtrip() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, mut control) = chat_fixture().await;
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for n in 0..12 {
+            let id = format!("session{n:02}");
+            std::fs::write(sessions.join(format!("2026-12-16T12-00-00-000Z_{id}.jsonl")), format!("{{\"type\":\"session\",\"id\":\"{id}\"}}\n{{\"private\":\"transcript\"}}\n")).unwrap();
+        }
+        let (brain, fake) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(brain);
+        server.set_brain_with_sessions_for_test(nova_core::brain::client::BrainClient::new(r, w), sessions.clone());
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        let mut cursor = None;
+        let mut ids = Vec::new();
+        for page in 0..2 {
+            let request_id = format!("list-{page}");
+            control.send(&Envelope::new(&request_id, "control", None, Message::ControlBrainList(nova_proto::ControlBrainList { cursor: cursor.take() }))).await.unwrap();
+            let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected reply") };
+            assert_eq!(reply.r#ref.as_deref(), Some(request_id.as_str()));
+            let Message::ControlBrainResult(result) = reply.message else { panic!("expected list result: {:?}", reply.message) };
+            let items = result.result["items"].as_array().unwrap();
+            assert_eq!(items.len(), if page == 0 { 10 } else { 2 });
+            ids.extend(items.iter().map(|item| item["id"].as_str().unwrap().to_owned()));
+            assert!(!result.result.to_string().contains("transcript"));
+            assert!(!result.result.to_string().contains(root.path().to_str().unwrap()));
+            cursor = result.result["next_cursor"].as_str().map(str::to_owned);
+            assert_eq!(cursor.is_some(), page == 0);
+        }
+        ids.sort(); ids.dedup(); assert_eq!(ids.len(), 12);
+        assert!(tokio::time::timeout(Duration::from_millis(100), lines.next_line()).await.is_err(), "listing uses inventory, not RPC");
+        control.send(&Envelope::new("switch", "control", None, Message::ControlBrainSwitch(nova_proto::ControlBrainSwitch { id: "session01".into() }))).await.unwrap();
+        let messages: Vec<Value> = (0..20).map(|i| {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            let text = if i == 19 { "é".repeat(1024) } else { format!("private-switch-body-{i}") };
+            json!({"role":role,"text":text})
+        }).collect();
+        let native_messages: Vec<Value> = messages.iter().map(|message| json!({
+            "role":message["role"], "content":[{"type":"text","text":message["text"]}]
+        })).collect();
+        for (kind, data) in [
+            ("get_state", json!({"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true})),
+            ("switch_session", json!({"cancelled":false})),
+            ("get_state", json!({"sessionId":"session01","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true})),
+            ("get_messages", json!({"messages":native_messages})),
+        ] {
+            let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["type"], kind);
+            if kind == "switch_session" { assert_eq!(request["sessionPath"], sessions.join("2026-12-16T12-00-00-000Z_session01.jsonl").to_str().unwrap()); }
+            w.write_all(format!("{}\n", json!({"type":"response","id":request["id"],"success":true,"data":data})).as_bytes()).await.unwrap();
+        }
+        let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected switch reply") };
+        assert_eq!(reply.r#ref.as_deref(), Some("switch"));
+        let Message::ControlBrainResult(result) = reply.message else { panic!("expected switch result") };
+        assert_eq!(result.result, json!({"id":"session01", "messages":messages}));
+        let returned = result.result["messages"].as_array().unwrap();
+        assert_eq!(returned.len(), 20);
+        assert!(returned.iter().all(|message| message["text"].as_str().unwrap().len() <= 2048));
+        assert_eq!(returned[19]["text"].as_str().unwrap().len(), 2048);
+        let audit = store.list_audit().unwrap();
+        assert!(!format!("{audit:?}").contains("private-switch-body"));
+        assert!(!format!("{audit:?}").contains(&"é".repeat(1024)));
+        for action in ["brain.conversation.list", "brain.conversation.switch"] {
+            let entry = audit.iter().find(|e| e.actor == "control:control" && e.action == action).unwrap();
+            assert_eq!(entry.outcome, "ok");
+            assert!(!entry.params_json.contains("session01"));
+            assert!(!entry.params_json.contains(root.path().to_str().unwrap()));
+        }
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn control_brain_refuses_invalid_unavailable_and_busy() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, mut control) = chat_fixture().await;
+        control.send(&Envelope::new("offline", "control", None, Message::ControlBrainNew(nova_proto::ControlBrainNew {}))).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected offline") };
+        assert_eq!(reply.r#ref.as_deref(), Some("offline"));
+        assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Offline, .. })));
+        let (brain, fake) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(brain);
+        server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        let invalid = nova_proto::decode_frame(&json!({"v":1,"id":"invalid","node":"control","type":"control.brain.switch","payload":{"id":""}}).to_string()).unwrap();
+        control.send(&invalid).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected invalid") };
+        assert_eq!(reply.r#ref.as_deref(), Some("invalid"));
+        assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Invalid, .. })));
+        let critical = nova_proto::decode_frame(&json!({"v":1,"id":"critical","node":"control","type":"control.brain.new","crit":["future"],"payload":{}}).to_string()).unwrap();
+        control.send(&critical).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected unsupported") };
+        assert_eq!(reply.r#ref.as_deref(), Some("critical"));
+        assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unsupported, .. })));
+        assert!(tokio::time::timeout(Duration::from_millis(100), lines.next_line()).await.is_err());
+        control.send(&Envelope::new("busy-brain", "control", None, Message::ControlBrainNew(nova_proto::ControlBrainNew {}))).await.unwrap();
+        let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(request["type"], "get_state");
+        w.write_all(format!("{}\n", json!({"type":"response","id":request["id"],"success":true,"data":{"isStreaming":true,"isCompacting":false,"autoCompactionEnabled":true}})).as_bytes()).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected busy") };
+        assert_eq!(reply.r#ref.as_deref(), Some("busy-brain"));
+        assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Busy, .. })));
+        assert!(tokio::time::timeout(Duration::from_millis(100), lines.next_line()).await.is_err());
+        let audit = store.list_audit().unwrap();
+        assert_eq!(audit.iter().filter(|e| e.action == "brain.conversation.new" && e.outcome == "error").count(), 2);
+        control.send(&Envelope::new("attention-preserved", "control", None, Message::ControlAttentionList(ControlAttentionList { all: None }))).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected attention result") };
+        assert_eq!(reply.r#ref.as_deref(), Some("attention-preserved"));
+        assert!(matches!(reply.message, Message::ControlAttentionListResult(_)));
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
 async fn second_control(
     tmp: &tempfile::TempDir,
     store: &Store,

@@ -103,6 +103,59 @@ pub async fn ask(
     result
 }
 
+/// Control operations on the core-owned brain, never on a node session.
+pub enum ConversationRequest {
+    List(Option<String>),
+    New,
+    Switch(String),
+}
+
+pub async fn conversation(
+    shared: &Shared,
+    client: Option<BrainClient>,
+    actor: &Actor,
+    request: ConversationRequest,
+) -> Result<serde_json::Value, ServiceError> {
+    use crate::{brain::client::BrainError, daemon::serve::now, storage::NewAuditEntry};
+    let (action, is_list) = match &request {
+        ConversationRequest::List(_) => ("brain.conversation.list", true),
+        ConversationRequest::New => ("brain.conversation.new", false),
+        ConversationRequest::Switch(_) => ("brain.conversation.switch", false),
+    };
+    let err = |code: &str, message: &str| ServiceError { code: code.into(), message: message.into() };
+    let result = if let Some(client) = client {
+        let result = match request {
+            ConversationRequest::List(cursor) => client.conversation_list(cursor).await,
+            ConversationRequest::New => client.conversation_new().await,
+            ConversationRequest::Switch(id) => client.conversation_switch(id).await,
+        };
+        result.map_err(|error| match error {
+            BrainError::Timeout => err("timeout", "brain operation timed out"),
+            BrainError::Closed => err("offline", "brain is not running"),
+            BrainError::Command(message) if message.contains("busy") => err("busy", "brain is busy"),
+            BrainError::Protocol(_) => err("invalid", "invalid brain conversation operation"),
+            _ => err("internal", "brain conversation operation failed"),
+        }).and_then(|value| {
+            if nova_proto::valid_brain_result(&value)
+                && if is_list { value.get("items").is_some() } else { value.get("id").is_some() }
+            {
+                Ok(value)
+            } else {
+                Err(err("internal", "invalid brain conversation result"))
+            }
+        })
+    } else {
+        Err(err("offline", "brain is not running"))
+    };
+    let audit = NewAuditEntry {
+        ts: now(), actor: actor.as_audit(), action: action.into(), target_node: None,
+        params_json: "{}".into(), outcome: if result.is_ok() { "ok" } else { "error" }.into(),
+    };
+    shared.lock().map_err(|_| err("internal", "audit unavailable"))?.0.append_audit(&audit)
+        .map_err(|_| err("internal", "audit unavailable"))?;
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
