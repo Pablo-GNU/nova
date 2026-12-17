@@ -1172,6 +1172,44 @@ async fn control_brain_list_and_switch_roundtrip() {
 }
 
 #[tokio::test]
+async fn control_brain_list_during_foreign_turn() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, _store, server, mut control) = chat_fixture().await;
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(sessions.join("2026-12-16T12-00-00-000Z_session01.jsonl"), "{\"type\":\"session\",\"id\":\"session01\"}\n").unwrap();
+        let (brain, fake) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(brain);
+        let brain = nova_core::brain::client::BrainClient::new(r, w);
+        server.set_brain_with_sessions_for_test(brain.clone(), sessions);
+        let run = tokio::spawn(async move { brain.command(json!({"type":"prompt","message":"foreign"})).await });
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(prompt["type"], "prompt");
+        w.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+        run.await.unwrap().unwrap();
+        control.send(&Envelope::new("list-busy", "control", None, Message::ControlBrainList(nova_proto::ControlBrainList { cursor: None }))).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected list") };
+        assert_eq!(reply.r#ref.as_deref(), Some("list-busy"));
+        let Message::ControlBrainResult(result) = reply.message else { panic!("expected list result: {:?}", reply.message) };
+        assert_eq!(result.result["items"].as_array().unwrap().len(), 1);
+        assert_eq!(result.result["items"][0]["id"], "session01");
+        assert!(tokio::time::timeout(Duration::from_millis(100), lines.next_line()).await.is_err());
+        w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn control_brain_refuses_invalid_unavailable_and_busy() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

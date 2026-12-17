@@ -373,16 +373,7 @@ impl BrainClient {
     pub async fn conversation_list(&self, cursor: Option<String>) -> Result<Value, BrainError> {
         let dir = self.sessions.as_ref().ok_or_else(invalid)?.clone();
         let cursor = cursor.as_deref().map(decode_cursor).transpose()?;
-        let guard = tokio::time::timeout(COMMAND_TIMEOUT, self.ask_lock.clone().lock_owned())
-            .await
-            .map_err(|_| BrainError::Timeout)?;
-        if *self.run.borrow() != RunState::Idle {
-            return Err(BrainError::Command("brain is busy".into()));
-        }
-        let work = tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            page(&dir, cursor)
-        });
+        let work = tokio::task::spawn_blocking(move || page(&dir, cursor));
         tokio::time::timeout(COMMAND_TIMEOUT, work)
             .await
             .map_err(|_| BrainError::Timeout)?
@@ -658,24 +649,15 @@ mod tests {
             .is_err());
     }
     #[tokio::test]
-    async fn list_waits_for_the_ask_gate() {
+    async fn list_does_not_wait_for_the_ask_gate() {
         let (temp, client, _, _) = setup();
         add(&temp, "session01");
-        let guard = client.ask_lock.lock().await;
-        let task = tokio::spawn({
-            let client = client.clone();
-            async move { client.conversation_list(None).await }
-        });
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(!task.is_finished());
-        drop(guard);
-        assert_eq!(
-            task.await.unwrap().unwrap()["items"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
+        let _guard = client.ask_lock.lock().await;
+        let page = tokio::time::timeout(Duration::from_secs(2), client.conversation_list(None))
+            .await
+            .expect("inventory must not wait for the ask gate")
+            .unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
     }
     #[tokio::test]
     async fn startup_enables_compaction_for_existing_session() {
