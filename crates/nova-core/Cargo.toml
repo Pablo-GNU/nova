@@ -28,7 +28,7 @@ sha2 = "=0.10.9"
 thiserror = "2"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "fs"] }
 
 [dev-dependencies]
 nova-client = { path = "../nova-client" }
