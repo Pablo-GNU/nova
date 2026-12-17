@@ -15,10 +15,36 @@ use std::{
 
 #[tokio::test]
 async fn startup_survives_invalid_settings_and_reports_default() {
-    let (_tmp, _store, server, mut client) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |dir| {
+    let (tmp, _store, server, mut client) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |dir| {
         std::fs::write(dir.join("settings.json"), b"invalid json").unwrap();
+        let env = nova_core::brain::BrainEnv::new(dir);
+        for path in [env.persona_paths().0, env.persona_paths().1] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"{\"mode\":\"neutral\"}\n").unwrap();
+        }
     }).await;
     client.send(&Envelope::new("get", "control", None, Message::ControlSettingsGet(nova_proto::ControlSettingsGet {}))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected error") };
+    assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Internal, .. })));
+    let restart = server.brain_restart_observer_for_test();
+    client.send(&Envelope::new("repair", "control", None, Message::ControlSettingsSet(nova_proto::ControlSettingsSet { persona: "gentleman".into() }))).await.unwrap();
+    let mut result = false;
+    let mut push = false;
+    while !result || !push {
+        let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected reply") };
+        match reply.message {
+            Message::ControlSettingsResult(r) => { assert_eq!(r.persona, "gentleman"); result = true; }
+            Message::ControlSettingsChanged(r) => { assert_eq!(r.persona, "gentleman"); push = true; }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(3), restart.notified()).await.unwrap();
+    let state = tmp.path().join("state");
+    let env = nova_core::brain::BrainEnv::new(&state);
+    for path in [env.persona_paths().0, env.persona_paths().1] {
+        assert_eq!(std::fs::read(path).unwrap(), b"{\"mode\":\"gentleman\"}\n");
+    }
+    client.send(&Envelope::new("get-after", "control", None, Message::ControlSettingsGet(nova_proto::ControlSettingsGet {}))).await.unwrap();
     let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected result") };
     assert!(matches!(reply.message, Message::ControlSettingsResult(r) if r.persona == "gentleman"));
     server.shutdown().await;
@@ -402,13 +428,18 @@ async fn settings_same_persona_is_noop() {
     let restart = server.brain_restart_observer_for_test();
     let state = tmp.path().join("state");
     let env = nova_core::brain::BrainEnv::new(&state);
+    std::fs::write(state.join("settings.json"), b"{\"persona\":\"gentleman\"}\n").unwrap();
+    for path in [env.persona_paths().0, env.persona_paths().1] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"{\"mode\":\"gentleman\"}\n").unwrap();
+    }
     client.send(&Envelope::new("same", "control", None, Message::ControlSettingsSet(nova_proto::ControlSettingsSet { persona: "gentleman".into() }))).await.unwrap();
     let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected result") };
     assert_eq!(reply.r#ref.as_deref(), Some("same"));
     assert!(matches!(reply.message, Message::ControlSettingsResult(r) if r.persona == "gentleman"));
-    assert!(!state.join("settings.json").exists());
-    assert!(!env.persona_paths().0.exists());
-    assert!(!env.persona_paths().1.exists());
+    assert_eq!(std::fs::read(state.join("settings.json")).unwrap(), b"{\"persona\":\"gentleman\"}\n");
+    assert!(env.persona_paths().0.exists());
+    assert!(env.persona_paths().1.exists());
     assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
     assert!(tokio::time::timeout(Duration::from_millis(200), client.next()).await.is_err());
     assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "settings.persona.set"));

@@ -25,14 +25,25 @@ fn read_existing(state: &Path) -> io::Result<Option<Settings>> {
     Ok(Some(settings))
 }
 
+pub(crate) fn read_state(state: &Path) -> io::Result<Option<String>> {
+    read_existing(state).map(|settings| settings.map(|settings| settings.persona))
+        .map_err(|error| io::Error::new(error.kind(), format!("cannot read persona settings: {error}")))
+}
+
 pub(crate) fn get(state: &Path) -> io::Result<String> {
-    match read_existing(state) {
-        Ok(settings) => Ok(settings.map_or_else(|| "gentleman".into(), |settings| settings.persona)),
-        Err(error) => {
-            eprintln!("cannot read persona settings, using gentleman: {error}");
-            Ok("gentleman".into())
-        }
+    Ok(read_state(state)?.unwrap_or_else(|| "gentleman".into()))
+}
+
+pub(crate) fn matches_files(state: &Path, env: &BrainEnv, persona: &str) -> bool {
+    if !matches!(read_state(state), Ok(Some(current)) if current == persona) {
+        return false;
     }
+    let (global, project) = env.persona_paths();
+    [global, project].iter().all(|path| {
+        fs::read(path).ok()
+            .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+            .is_some_and(|value| value.get("mode").and_then(|mode| mode.as_str()) == Some(persona))
+    })
 }
 
 pub(crate) fn set(state: &Path, env: &BrainEnv, persona: &str) -> io::Result<()> {

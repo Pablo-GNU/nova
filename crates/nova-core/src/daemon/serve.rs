@@ -1806,7 +1806,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                         let settings = turns.settings();
                         let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
                         let env = crate::brain::BrainEnv::new(&settings.state);
-                        if crate::services::settings::get(&settings.state).is_ok_and(|persona| persona == request.persona) {
+                        if crate::services::settings::matches_files(&settings.state, &env, &request.persona) {
                             Ok(Message::ControlSettingsResult(nova_proto::ControlSettingsResult { persona: request.persona }))
                         } else {
                         crate::services::settings::set(&settings.state, &env, &request.persona)
