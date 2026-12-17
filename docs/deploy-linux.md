@@ -29,7 +29,11 @@ The core unit protects the rest of the filesystem, while allowing writes to its 
 
 On the homelab, the optional user services run resident CPU-based faster-whisper speech-to-text and Piper text-to-speech. They listen only on localhost, at TCP ports 10300 and 10200 respectively. Core works without them; voice is unavailable when they are stopped.
 
-As the core user, install the services and models (requires `python3` with `venv` and pip, `curl`, network access, and a running systemd user manager):
+The pins at the top of `deploy/linux/install-speech.sh` are verified against the homelab install and the immutable voice revision. To update them, set `UV_VERSION`, `WHISPER_PKG_VERSION` and `PIPER_PKG_VERSION` to exact package versions, and `PIPER_VOICES_REV` to an immutable Hugging Face piper-voices commit hash, not a branch or tag. Set `ES_ONNX_SHA256`, `ES_JSON_SHA256`, `EN_ONNX_SHA256` and `EN_JSON_SHA256` to the SHA-256 digests of the respective Spanish and English `.onnx` and `.onnx.json` files from that revision. Verify the source and hashes independently before updating them. Update the revision and all four hashes together when changing voices. The installer refuses to run if any pin is empty or contains `__FILL__`, verifies existing and downloaded voice files, and deletes a file that fails verification; rerun after correcting the pins or source.
+
+The tested homelab set also included faster-whisper 1.2.1, piper-tts 1.9.2 and wyoming 1.12.0; these transitive versions are recorded for reference, not enforced by the installer.
+
+As the core user, install the services and models (requires `python3` with `venv` and pip, `curl`, `sha256sum`, network access, and a running systemd user manager):
 
 ```sh
 sh deploy/linux/install-speech.sh
@@ -37,7 +41,7 @@ sh deploy/linux/install-speech.sh
 sh deploy/linux/install-speech.sh --enable
 ```
 
-The installer bootstraps uv in `~/.local/share/nova-speech/uv`, uses it to install Python 3.12 and create the speech venv, installs the Wyoming packages, downloads Spanish and English Piper voices, and pre-downloads the Whisper small model. It prints the installed package versions. New installations resolve the latest versions; existing installations retain already-satisfied versions. To pin versions, record the printed versions and install exact versions with `~/.local/share/nova-speech/uv/bin/uv pip install --python ~/.local/share/nova-speech/venv/bin/python 'wyoming-faster-whisper==VERSION' 'wyoming-piper==VERSION'`, replacing each `VERSION` with the desired version. The model downloads and first installation can take time and disk space.
+The installer bootstraps the pinned uv version in `~/.local/share/nova-speech/uv`, uses it to install Python 3.12 and create the speech venv, installs the pinned Wyoming package versions, downloads Spanish and English Piper voices, and pre-downloads the Whisper small model. It prints the installed Wyoming package versions. Package transitive dependencies, Python and the Whisper model are not hash-pinned by this installer. The model downloads and first installation can take time and disk space.
 
 The Whisper unit uses `--beam-size 1`: on the homelab, a 2.8 s utterance took ~2.5 s versus ~3.4 s with the default beam size, with the same transcript quality in Spanish and English.
 
