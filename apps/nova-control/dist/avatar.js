@@ -57,11 +57,12 @@
         if (!entry) { entry = {busy:false,answered:ask.answered === true,resolved:false,choice:ask.choice}; answers.set(key,entry); }
         if (ask.answered === true) { entry.answered = true; entry.choice = ask.choice; }
         if (entry.answered && choice !== entry.choice) throw new Error('La respuesta ya fue enviada');
-        if (entry.busy || entry.resolved) return;
+        if (entry.resolved) return true;
+        if (entry.busy) return false;
         entry.busy = true;
         try {
           if (!entry.answered) { await transport.answer(ask,choice); entry.answered = true; entry.choice = choice; ask.answered = true; ask.choice = choice; }
-          await transport.resolve(ask); entry.resolved = true;
+          await transport.resolve(ask); entry.resolved = true; return true;
         } finally { entry.busy = false; }
       }
     };
@@ -101,7 +102,7 @@
         }
         for (const choice of ask.answered ? [ask.choice] : ask.options) {
           const button=doc.createElement('button'); button.type='button'; button.textContent=ask.answered ? 'Reintentar resolución' : choice;
-          button.addEventListener('click',async()=>{button.disabled=true;feedback.textContent='';try {await controller.answer(ask,choice);} catch(error) {feedback.textContent=String(error);} finally {button.disabled=false;render();}});
+          button.addEventListener('click',async()=>{button.disabled=true;feedback.textContent='';try {if (await controller.answer(ask,choice)) state=reduceAvatar(state,{type:'attention-changed',payload:{item:{id:ask.attention_id,resolved_at:Date.now()}}});} catch(error) {feedback.textContent=String(error);} finally {button.disabled=false;render();}});
           choices.append(button);
         }
       }

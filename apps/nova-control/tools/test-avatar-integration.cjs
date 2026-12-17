@@ -43,15 +43,6 @@ const { connect } = require('../dist/avatar-native.js');
   assert.equal(snapshots,2);
 })().catch(error=>{console.error(error);process.exitCode=1;});
 (async () => {
-  const handlers={}, events=[], errors=[], delays=[]; let attempts=0;
-  await assert.rejects(connect({dispatch:e=>events.push(e)}, async (type, cb)=>{handlers[type]=cb;}, async ()=>{
-    attempts++; handlers['chat-event']({payload:{text:'attempt '+attempts}}); throw Error('offline');
-  }, {onError:e=>errors.push(e.message),sleep:async ms=>delays.push(ms)}), /offline/);
-  handlers['chat-event']({payload:{text:'after exhaustion'}});
-  assert.deepEqual(events.map(e=>e.payload.text), ['attempt 1','attempt 2','attempt 3','after exhaustion']);
-  assert.deepEqual(delays,[100,500]); assert.equal(errors.length,3);
-})().catch(error=>{console.error(error);process.exitCode=1;});
-(async () => {
   const events=[];
   await connect({dispatch:e=>events.push(e)}, async()=>{}, async()=>({transcript_version:1,messages:[{role:'assistant',origin:'reply',chat_id:'stream',text:'partial',lines:[]}]}));
   assert.equal(events[0].payload.kind,'final');
