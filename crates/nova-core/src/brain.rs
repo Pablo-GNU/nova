@@ -373,7 +373,9 @@ fn setup_with(
     }
     configure(env, nova)?;
     let state = brain.parent().ok_or("brain has no state directory")?;
-    env.reconcile_persona(state)?;
+    if let Err(error) = env.reconcile_persona(state) {
+        eprintln!("brain persona reconciliation failed after setup: {error}");
+    }
     match fs::remove_dir_all(brain.join("tmp")) {
         Ok(()) => (),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),

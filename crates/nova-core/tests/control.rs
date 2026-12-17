@@ -14,6 +14,28 @@ use std::{
 };
 
 #[tokio::test]
+async fn startup_survives_invalid_settings_and_reports_default() {
+    let (_tmp, _store, server, mut client) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |dir| {
+        std::fs::write(dir.join("settings.json"), b"invalid json").unwrap();
+    }).await;
+    client.send(&Envelope::new("get", "control", None, Message::ControlSettingsGet(nova_proto::ControlSettingsGet {}))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected result") };
+    assert!(matches!(reply.message, Message::ControlSettingsResult(r) if r.persona == "gentleman"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn startup_survives_unwritable_persona_path() {
+    let (_tmp, _store, server, _client) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |dir| {
+        std::fs::write(dir.join("settings.json"), b"{\"persona\":\"neutral\"}").unwrap();
+        let env = nova_core::brain::BrainEnv::new(dir);
+        std::fs::create_dir_all(&env.root).unwrap();
+        std::fs::write(env.root.join(".gentle-shell"), b"not a directory").unwrap();
+    }).await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn persisted_persona_is_reconciled_before_brain_start() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
@@ -307,6 +329,25 @@ async fn settings_get_set_push_and_audit() {
 }
 
 #[tokio::test]
+async fn settings_same_persona_is_noop() {
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let restart = server.brain_restart_observer_for_test();
+    let state = tmp.path().join("state");
+    let env = nova_core::brain::BrainEnv::new(&state);
+    client.send(&Envelope::new("same", "control", None, Message::ControlSettingsSet(nova_proto::ControlSettingsSet { persona: "gentleman".into() }))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected result") };
+    assert_eq!(reply.r#ref.as_deref(), Some("same"));
+    assert!(matches!(reply.message, Message::ControlSettingsResult(r) if r.persona == "gentleman"));
+    assert!(!state.join("settings.json").exists());
+    assert!(!env.persona_paths().0.exists());
+    assert!(!env.persona_paths().1.exists());
+    assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(200), client.next()).await.is_err());
+    assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "settings.persona.set"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn settings_persona_write_failure_returns_error_after_persisting() {
     let (tmp, store, server, mut client) = chat_fixture().await;
     let state = tmp.path().join("state");
@@ -382,6 +423,19 @@ async fn chat_fixture_with_minor(
     serve::ServeHandle,
     nova_link::Session,
 ) {
+    chat_fixture_prepared(idle, minor, |_| {}).await
+}
+
+async fn chat_fixture_prepared(
+    idle: Duration,
+    minor: u64,
+    prepare: impl FnOnce(&std::path::Path),
+) -> (
+    tempfile::TempDir,
+    Store,
+    serve::ServeHandle,
+    nova_link::Session,
+) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -430,6 +484,7 @@ async fn chat_fixture_with_minor(
             revoke_reason: None,
         })
         .unwrap();
+    prepare(&dir);
     let server = serve::start_with_announcement_config(
         Config {
             state_dir: dir,

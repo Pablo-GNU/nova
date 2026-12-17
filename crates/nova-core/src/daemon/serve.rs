@@ -460,7 +460,9 @@ async fn start_with_hello_policy_and_announcements(
     let acceptor = Arc::new(Acceptor::new(tls, ca, link_config, revocation));
     let (stop, mut shutdown) = watch::channel(false);
     let brain_env = crate::brain::BrainEnv::new(&config.state_dir);
-    brain_env.reconcile_persona(&config.state_dir)?;
+    if let Err(error) = brain_env.reconcile_persona(&config.state_dir) {
+        eprintln!("startup persona reconciliation failed: {error}");
+    }
     let brain = crate::brain::supervisor::BrainSupervisor::start(brain_env, shutdown.clone());
     let brain_watch = brain.watch();
     let brain_restart = brain.restarter();
@@ -1791,6 +1793,9 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                         let settings = turns.settings();
                         let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
                         let env = crate::brain::BrainEnv::new(&settings.state);
+                        if crate::services::settings::get(&settings.state).is_ok_and(|persona| persona == request.persona) {
+                            Ok(Message::ControlSettingsResult(nova_proto::ControlSettingsResult { persona: request.persona }))
+                        } else {
                         crate::services::settings::set(&settings.state, &env, &request.persona)
                             .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })
                             .and_then(|()| {
@@ -1804,6 +1809,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                 }
                                 Ok(Message::ControlSettingsResult(nova_proto::ControlSettingsResult { persona: request.persona }))
                             })
+                        }
                     }
                     Message::ControlConversationHistory(_) => {
                         // Capture before the RPCs so later allocated turns are never hidden by the watermark.

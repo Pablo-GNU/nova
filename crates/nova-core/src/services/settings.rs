@@ -26,7 +26,13 @@ fn read_existing(state: &Path) -> io::Result<Option<Settings>> {
 }
 
 pub(crate) fn get(state: &Path) -> io::Result<String> {
-    Ok(read_existing(state)?.map_or_else(|| "gentleman".into(), |settings| settings.persona))
+    match read_existing(state) {
+        Ok(settings) => Ok(settings.map_or_else(|| "gentleman".into(), |settings| settings.persona)),
+        Err(error) => {
+            eprintln!("cannot read persona settings, using gentleman: {error}");
+            Ok("gentleman".into())
+        }
+    }
 }
 
 pub(crate) fn set(state: &Path, env: &BrainEnv, persona: &str) -> io::Result<()> {
