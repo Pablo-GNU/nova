@@ -1,5 +1,15 @@
 # nova-control-core
 
+## Voice API
+
+Voice requires negotiated protocol minor 9 or later. `listen_start` requests a
+PCM16, 16 kHz mono stream; `send_audio` sends 20 ms frames and returns the next
+sequence number. `listen_cancel`, `speak_cancel`, and `speak_done` control streams.
+`subscribe_voice` receives final transcripts and speech start, audio, and end events;
+lagging subscribers can miss events. `set_voice` is fire-and-forget: it succeeds
+once written, and a correlated core error arrives as `VoiceEvent::VoiceRejected`.
+The ESP client can mirror the same protocol without additional codecs.
+
 Rust backend for nova-control without a Tauri dependency. `state_path` resolves a
 platform-specific state path. `fingerprint` creates or loads the control identity;
 `status` reads its durable state. `pair` announces a control identity through a

@@ -1,0 +1,79 @@
+use nova_control_core::{pair, ConnState, ControlClient, VoiceEvent};
+use nova_link::{Acceptor, CertStatus, Config, Event, HelloPolicy};
+use nova_pair::{connect, hex, App, Bundle};
+use nova_pki::{Ca, PkiKey};
+use nova_proto::*;
+use std::{sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
+use tokio::net::TcpListener;
+
+#[tokio::test]
+async fn voice_roundtrip() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let ca = Ca::generate(now).unwrap();
+        let key = PkiKey::generate().unwrap();
+        let cert = ca.issue_server(&["127.0.0.1".into()], &key, now).unwrap();
+        let tls = nova_pki::server_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+        let acceptor = Acceptor::new(tls, ca.cert_der().to_vec(), Config::new("core"), Arc::new(|_| CertStatus::Valid));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let path = tmp.path().to_owned();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let pairing = tokio::spawn(async move { pair(&path, "127.0.0.1:0".parse().unwrap(), "control", |a| { let _ = tx.send(a); }).await.unwrap() });
+        let announcement = rx.await.unwrap();
+        let mut contact = connect(&announcement.endpoint, None).await.unwrap();
+        let csr = contact.fetch_csr().await.unwrap();
+        let cert = ca.issue_client(&csr, "control", App::Control.role(), now).unwrap();
+        let bundle = Bundle { node_id: "control".into(), role: "control".into(), nonce: contact.hello.nonce.clone(), core_addrs: vec![addr.to_string()], ca_cert: hex(ca.cert_der()), client_cert: hex(&cert.der) };
+        contact.send_bundle(&bundle.sign(&ca).unwrap()).await.unwrap();
+        pairing.await.unwrap();
+        let client = ControlClient::connect(tmp.path()).await.unwrap();
+        let mut voice = client.subscribe_voice();
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut session = acceptor.accept(tcp).await.unwrap();
+        let hello = session.serve_hello(&HelloPolicy::default()).await.unwrap().hello;
+        let caps = hello.capabilities.unwrap();
+        assert_eq!(caps.audio_in.unwrap(), AudioIn { codecs: vec!["pcm16".into()], sample_rates: vec![16000], channels: 1, frame_ms: vec![20] });
+        assert_eq!(caps.audio_out.unwrap(), AudioOut { codecs: vec!["pcm16".into()], sample_rates: vec![16000], channels: 1 });
+        assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlAttentionList(_))));
+        let mut state = client.connection_state();
+        while !matches!(*state.borrow_and_update(), ConnState::Connected) { state.changed().await.unwrap(); }
+        let (listen, ()) = tokio::join!(client.listen_start(Some(1000)), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!() };
+            assert!(matches!(request.message, Message::ControlListenStart(ControlListenStart { max_ms: Some(1000), .. })));
+            session.send(&Envelope::new("accept", "core", Some(request.id), Message::ControlListenAccept(ControlListenAccept { stream_id: 7, codec: "pcm16".into(), sample_rate: 16000, frame_ms: 20, max_secs: 30 }))).await.unwrap();
+        });
+        let listen = listen.unwrap();
+        assert_eq!((listen.stream_id, listen.sample_rate, listen.frame_ms, listen.max_secs), (7,16000,20,30));
+        let samples: Vec<i16> = (0..400).map(|x| x as i16 - 200).collect();
+        let (sent, ()) = tokio::join!(client.send_audio(7, 0, &samples, true), async {
+            for (seq, chunk) in samples.chunks(320).enumerate() {
+                let Event::Frame(frame) = session.next().await.unwrap() else { panic!() };
+                assert_eq!(frame, Frame { kind: FrameKind::Audio, stream_id: 7, seq: seq as u32, last: seq == 1, payload: chunk.iter().flat_map(|x| x.to_le_bytes()).collect() });
+            }
+        });
+        sent.unwrap();
+        let (rejected, ()) = tokio::join!(client.listen_start(None), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!() };
+            session.send(&Envelope::new("reject", "core", Some(request.id), Message::ControlListenReject(ControlListenReject { reason: ControlListenRejectReason::Busy }))).await.unwrap();
+        });
+        assert!(rejected.is_err());
+        session.send(&Envelope::new("transcript", "core", None, Message::ControlTranscript(ControlTranscript { stream_id: 7, text: "hello".into(), final_: true, provider: None }))).await.unwrap();
+        session.send(&Envelope::new("start", "core", None, Message::ControlSpeakStart(ControlSpeakStart { turn_id: 9, stream_id: 10, codec: "pcm16".into(), sample_rate: 16000, text: "hi".into() }))).await.unwrap();
+        session.send_frame(&Frame { kind: FrameKind::Audio, stream_id: 99, seq: 0, last: true, payload: vec![0,0] }).await.unwrap();
+        session.send_frame(&Frame { kind: FrameKind::Audio, stream_id: 10, seq: 0, last: true, payload: vec![0xfe,0xff,0x34,0x12] }).await.unwrap();
+        session.send(&Envelope::new("end", "core", None, Message::ControlSpeakEnd(ControlSpeakEnd { stream_id: 10, reason: None }))).await.unwrap();
+        assert_eq!(voice.recv().await.unwrap(), VoiceEvent::Transcript { stream_id: 7, text: "hello".into() });
+        assert_eq!(voice.recv().await.unwrap(), VoiceEvent::SpeakStart { turn_id: 9, stream_id: 10, sample_rate: 16000, text: "hi".into() });
+        assert_eq!(voice.recv().await.unwrap(), VoiceEvent::SpeakAudio { stream_id: 10, seq: 0, pcm: vec![-2, 0x1234], last: true });
+        assert_eq!(voice.recv().await.unwrap(), VoiceEvent::SpeakEnd { stream_id: 10, reason: None });
+        let (result, ()) = tokio::join!(client.set_voice(true), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!() };
+            assert!(matches!(request.message, Message::ControlVoiceSet(_)));
+            session.send(&Envelope::new("error", "core", Some(request.id.clone()), Message::Error(ErrorPayload { code: ErrorCode::Unsupported, message: "no audio".into(), r#ref: Some(request.id) }))).await.unwrap();
+        });
+        result.unwrap();
+        assert_eq!(voice.recv().await.unwrap(), VoiceEvent::VoiceRejected { code: "unsupported".into(), message: "no audio".into() });
+    }).await.unwrap();
+}
