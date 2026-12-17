@@ -22,7 +22,7 @@ class Element {
  addEventListener(type,fn){this.handlers[type]=fn} setAttribute(k,v){this.attributes[k]=v} removeAttribute(k){delete this.attributes[k]}
  replaceChildren(){this.children=[]} append(child){this.children.push(child)} focus(){} querySelectorAll(){return []}
 }
-const ids=['stage','avatar','bubble','message','choices','badge','input','feedback','pablo','gentle','tail','tails','attention-icon','bubble-title','form'];
+const ids=['stage','avatar','bubble','message','choices','badge','input','feedback','pablo','gentle','tail','tails','attention-icon','bubble-title','form','open-main'];
 const elements=Object.fromEntries(ids.map(id=>[id,new Element()]));elements.bubble.hidden=true;elements.tails.setAttribute('hidden','');
 const doc=new Element();doc.getElementById=id=>elements[id];doc.createElement=()=>new Element();
 const view=mount(doc,{send:async()=>{},answer:async()=>{},resolve:async()=>{}});

@@ -10,13 +10,21 @@ class Element {
  replaceChildren(){this.children=[]} append(c){this.children.push(c)} focus(){} querySelectorAll(s){return s==='table'?this.tables:[]}
 }
 (async()=>{
- const ids=['stage','avatar','bubble','message','choices','badge','input','feedback','pablo','gentle','tail','tails','attention-icon','bubble-title','form'];
+ const ids=['stage','avatar','bubble','message','choices','badge','input','feedback','pablo','gentle','tail','tails','attention-icon','bubble-title','form','open-main'];
  const e=Object.fromEntries(ids.map(id=>[id,new Element()]));e.bubble.hidden=true;
  const doc=new Element();doc.getElementById=id=>e[id];doc.createElement=()=>new Element();
- const calls=[];let reject=true;const view=mount(doc,{resize:async(w,h)=>{calls.push([w,h]);if(reject){reject=false;throw Error('resize failed')}}});
+ const html=fs.readFileSync(path.join(__dirname,'../dist/avatar.html'),'utf8');
+ assert.match(html,/<section id="bubble"[^>]*>.*<button id="open-main" type="button" aria-label="Abrir Nova" title="Abrir Nova"/);
+ const calls=[];let opened=0;let reject=true;const view=mount(doc,{openMain:async()=>{opened++},resize:async(w,h)=>{calls.push([w,h]);if(reject){reject=false;throw Error('resize failed')}}});
  const wait=()=>new Promise(r=>setTimeout(r,200));
  await wait();assert.deepEqual(calls,[[180,200],[180,200]],'rejected resize retried');
  e.avatar.handlers.click();await wait();assert.deepEqual(calls.at(-1),[340,362]);
+ for (const event of [null,{type:'chat-event',payload:{kind:'delta',text:'Hola'}},{type:'nova-push',payload:{kind:'final',text:'Atención',asks:[{attention_id:1,options:['sí']}]}},{type:'chat-event',payload:{kind:'final',text:'largo '.repeat(200)}},{type:'chat-event',payload:{kind:'final',text:'| A | B |\n| --- | --- |\n| 1 | 2 |'}}]) {
+   if(event)view.dispatch(event);
+   assert.equal(e.bubble.hidden,false);assert.equal(typeof e['open-main'].handlers.click,'function');
+   await e['open-main'].handlers.click();
+ }
+ assert.equal(opened,5);
  e.message.tables=[{scrollWidth:400,style:{}}];
  view.dispatch({type:'chat-event',payload:{kind:'final',text:'| Nodo | Estado |\n| --- | --- |\n| uno | **ok** |'}});
  assert.match(e.message.innerHTML,/<table>.*<strong>ok<\/strong>.*<\/table>/);

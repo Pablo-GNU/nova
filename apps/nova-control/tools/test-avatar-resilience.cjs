@@ -31,7 +31,7 @@ class Element {
   replaceChildren(){this.children=[]} append(c){this.children.push(c)} focus(){} querySelectorAll(){return []}
 }
 async function clicks() {
-  const ids=['stage','avatar','bubble','message','choices','badge','input','feedback','pablo','gentle','tail','tails','attention-icon','bubble-title','form'];
+  const ids=['stage','avatar','bubble','message','choices','badge','input','feedback','pablo','gentle','tail','tails','attention-icon','bubble-title','form','open-main'];
   const elements=Object.fromEntries(ids.map(id=>[id,new Element()])); const doc=new Element();
   doc.getElementById=id=>elements[id]; doc.createElement=()=>new Element();
   let failures=1; const calls=[];

@@ -155,6 +155,7 @@
     }
     function showTail(show) { const svg=doc.getElementById('tails'); if(show) svg.removeAttribute('hidden'); else svg.setAttribute('hidden',''); }
     avatar.addEventListener('click',()=>{bubble.hidden=!bubble.hidden;showTail(!bubble.hidden);avatar.setAttribute('aria-expanded',String(!bubble.hidden));layout();if(!bubble.hidden)input.focus();});
+    doc.getElementById('open-main').addEventListener('click',async()=>{feedback.textContent='';try{await transport.openMain();}catch(error){feedback.textContent=String(error);}});
     doc.getElementById('form').addEventListener('submit',async e=>{e.preventDefault();const text=input.value.trim();if(!text)return;feedback.textContent='';try{await controller.send(text);input.value='';}catch(error){feedback.textContent=String(error);}});
     doc.addEventListener('contextmenu',e=>e.preventDefault()); doc.addEventListener('dragstart',e=>e.preventDefault());
     doc.addEventListener('wheel',e=>{if(e.ctrlKey)e.preventDefault();},{passive:false});

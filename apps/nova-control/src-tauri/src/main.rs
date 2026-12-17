@@ -190,6 +190,26 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+fn require_avatar(label: &str) -> Result<(), String> {
+    if label == "avatar" { Ok(()) } else { Err("Solo la ventana avatar puede abrir Nova".into()) }
+}
+
+#[cfg(test)]
+#[test]
+fn open_main_requires_avatar_label() {
+    assert!(require_avatar("avatar").is_ok());
+    for label in ["main", "", "avatar-other"] {
+        assert_eq!(require_avatar(label).unwrap_err(), "Solo la ventana avatar puede abrir Nova");
+    }
+}
+
+#[tauri::command]
+fn avatar_open_main(window: tauri::WebviewWindow) -> Result<(), String> {
+    require_avatar(window.label())?;
+    show_main(window.app_handle());
+    Ok(())
+}
+
 fn hide_main(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         if let Err(error) = window.hide() { eprintln!("No se pudo ocultar la ventana principal: {error}"); }
@@ -258,7 +278,8 @@ fn main() {
             bridge::settings_get,
             bridge::settings_set_widget,
             bridge::settings_set_autostart,
-            avatar_resize
+            avatar_resize,
+            avatar_open_main
         ])
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {

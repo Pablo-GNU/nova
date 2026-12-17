@@ -6,6 +6,7 @@
   'use strict';
   function createTransport(invoke) {
     return {
+      openMain: () => invoke('avatar_open_main'),
       resize: (width, height) => invoke('avatar_resize', {width, height}),
       send: text => invoke('chat_send', {text}),
       answer: (ask, value) => invoke('answer_ask', {node:ask.node, session:ask.session, questionId:ask.question_id, attentionId:ask.attention_id, value}),

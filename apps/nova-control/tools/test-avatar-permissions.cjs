@@ -14,7 +14,7 @@ assert(main.permissions.includes('main-commands'));
 assert.deepEqual(avatar.windows, ['avatar']);
 assert.deepEqual(avatar.permissions, ['core:event:allow-listen', 'avatar-commands']);
 assert.deepEqual(commands('main-commands').sort(), ['bridge_snapshot','conversation_list','conversation_new','conversation_switch','chat_send','chat_cancel','answer_ask','resolve_ask','presence','settings_get','settings_set_widget','settings_set_autostart'].sort());
-assert.deepEqual(commands('avatar-commands').sort(), ['bridge_snapshot','chat_send','answer_ask','resolve_ask','avatar_resize'].sort());
+assert.deepEqual(commands('avatar-commands').sort(), ['bridge_snapshot','chat_send','answer_ask','resolve_ask','avatar_resize','avatar_open_main'].sort());
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const names = (source, pattern) => [...new Set([...source.matchAll(pattern)].map(m => m[1]))].sort();
 const handlers = read('src/main.rs').split('generate_handler![')[1].split(']')[0];

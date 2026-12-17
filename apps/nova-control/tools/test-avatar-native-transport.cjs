@@ -8,11 +8,13 @@ const { createTransport } = require('../dist/avatar-native.js');
   await transport.answer(ask, 'sí');
   await transport.resolve(ask);
   await transport.resize(340,384);
+  await transport.openMain();
   assert.deepEqual(calls, [
     ['chat_send', {text:'hola'}],
     ['answer_ask', {node:'n', session:'s', questionId:'q', attentionId:7, value:'sí'}],
     ['resolve_ask', {attentionId:7}],
-    ['avatar_resize', {width:340,height:384}]
+    ['avatar_resize', {width:340,height:384}],
+    ['avatar_open_main', undefined]
   ]);
   console.log('avatar native transport passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
