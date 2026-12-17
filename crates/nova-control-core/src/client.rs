@@ -723,7 +723,7 @@ async fn run(
                             if matches!(pending.remove(&id), Some(Reply::Chat(_))) {
                                 if accepted_minor < 6 { break; }
                                 let cancel_id = match next_id() { Ok(id) => id, Err(_) => break };
-                                let env = Envelope::new(cancel_id, &hello.node_id, None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: id }));
+                                let env = Envelope::new(cancel_id, &hello.node_id, None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: id, turn_id: None }));
                                 if session.send(&env).await.is_err() { break; }
                             }
                         },

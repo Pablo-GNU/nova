@@ -201,7 +201,7 @@ impl Envelope {
             Message::ControlBrainList(r) => r.cursor.as_deref().is_some_and(|s| !valid_brain_token(s)),
             Message::ControlBrainSwitch(r) => !valid_brain_token(&r.id),
             Message::ControlBrainResult(r) => !valid_brain_result(&r.result),
-            Message::ControlTextCancel(r) => r.r#ref.is_empty(),
+            Message::ControlTextCancel(r) => r.r#ref.is_empty() && r.turn_id.is_none(),
             Message::ControlTextInput(r) => {
                 r.text.is_empty()
                     || r.text.len() > MAX_CONTROL_TEXT_BYTES

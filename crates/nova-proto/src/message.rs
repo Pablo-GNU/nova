@@ -124,7 +124,7 @@ messages! {
     ControlChatPush(ControlChatPush) = "control.chat.push" ["chat_id", "kind", "text", "aborted", "code", "message", "origin", "asks"],
     ControlTurnEvent(ControlTurnEvent) = "control.turn.event" ["conversation_id", "turn_id", "origin", "kind", "text", "tool", "aborted", "code", "message", "position"],
     ControlTextInput(ControlTextInput) = "control.text.input" ["text", "timeout_secs"],
-    ControlTextCancel(ControlTextCancel) = "control.text.cancel" ["ref"],
+    ControlTextCancel(ControlTextCancel) = "control.text.cancel" ["ref", "turn_id"],
     ControlTextReply(ControlTextReply) = "control.text.reply" ["ref", "kind", "text", "tool", "aborted", "code", "message", "turn_id"],
     ControlAttentionList(ControlAttentionList) = "control.attention.list" ["all"],
     ControlAttentionListResult(ControlAttentionListResult) = "control.attention.list.result" ["items", "counts"],
@@ -568,8 +568,10 @@ pub struct ControlBrainResult {
 /// Cancel a control input identified by its envelope id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlTextCancel {
-    #[serde(rename = "ref")]
+    #[serde(rename = "ref", default, skip_serializing_if = "String::is_empty")]
     pub r#ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
 }
 
 /// Control input; the envelope id identifies the streamed conversation.

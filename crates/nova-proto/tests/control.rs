@@ -151,6 +151,14 @@ fn cancel_roundtrip_and_validation() {
         envelope("control.text.cancel", json!({"ref":""})).refusal(),
         Some(ErrorCode::Invalid)
     );
+    for payload in [json!({"turn_id":42}), json!({"ref":"request","turn_id":42})] {
+        let cancel = envelope("control.text.cancel", payload.clone());
+        assert_eq!(cancel.refusal(), None);
+        let encoded = encode_frame(&cancel).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap()["payload"], payload);
+        assert_eq!(decode_frame(&encoded).unwrap(), cancel);
+    }
+    assert_eq!(envelope("control.text.cancel", json!({})).refusal(), Some(ErrorCode::Invalid));
     assert_eq!(PROTOCOL_MINOR, 8);
 }
 
