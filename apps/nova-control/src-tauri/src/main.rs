@@ -4,6 +4,7 @@ mod bridge;
 mod settings;
 mod transcript;
 mod tray;
+mod voice;
 
 use std::io::Write;
 use std::path::Path;
@@ -296,6 +297,7 @@ fn set_attention(app: &tauri::AppHandle, attention: bool) -> tauri::Result<()> {
 fn main() {
     tauri::Builder::default()
         .manage(bridge::Bridge::default())
+        .manage(voice::VoiceState::default())
         .invoke_handler(tauri::generate_handler![
             bridge::bridge_snapshot,
             bridge::conversation_list,
@@ -311,6 +313,9 @@ fn main() {
             bridge::settings_set_autostart,
             bridge::persona_get,
             bridge::persona_set,
+            voice::voice_listen_start,
+            voice::voice_listen_stop,
+            voice::voice_listen_cancel,
             avatar_resize,
             avatar_open_main
         ])

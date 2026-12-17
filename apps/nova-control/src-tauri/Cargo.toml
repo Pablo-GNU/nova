@@ -21,3 +21,4 @@ tauri-plugin-notification = "2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
+cpal = "0.15"

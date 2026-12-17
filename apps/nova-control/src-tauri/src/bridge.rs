@@ -421,7 +421,7 @@ fn update_tray(app: &tauri::AppHandle, count: u64) {
         let _ = tray.set_tooltip(Some(tooltip));
     }
 }
-fn client(app: &tauri::AppHandle) -> Result<Arc<ControlClient>, String> {
+pub(crate) fn client(app: &tauri::AppHandle) -> Result<Arc<ControlClient>, String> {
     app.state::<Bridge>()
         .client
         .lock()

@@ -1,7 +1,7 @@
 [[permission]]
 identifier = "main-commands"
 description = "Commands used by the main Nova window"
-commands.allow = ["bridge_snapshot", "conversation_list", "conversation_new", "conversation_switch", "chat_send", "chat_cancel", "answer_ask", "resolve_ask", "presence", "settings_get", "settings_set_widget", "settings_set_autostart", "persona_get", "persona_set"]
+commands.allow = ["bridge_snapshot", "conversation_list", "conversation_new", "conversation_switch", "chat_send", "chat_cancel", "answer_ask", "resolve_ask", "presence", "settings_get", "settings_set_widget", "settings_set_autostart", "persona_get", "persona_set", "voice_listen_start", "voice_listen_stop", "voice_listen_cancel"]
 
 [[permission]]
 identifier = "avatar-commands"
