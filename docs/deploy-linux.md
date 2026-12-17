@@ -39,6 +39,8 @@ sh deploy/linux/install-speech.sh --enable
 
 The installer bootstraps uv in `~/.local/share/nova-speech/uv`, uses it to install Python 3.12 and create the speech venv, installs the Wyoming packages, downloads Spanish and English Piper voices, and pre-downloads the Whisper small model. It prints the installed package versions. New installations resolve the latest versions; existing installations retain already-satisfied versions. To pin versions, record the printed versions and install exact versions with `~/.local/share/nova-speech/uv/bin/uv pip install --python ~/.local/share/nova-speech/venv/bin/python 'wyoming-faster-whisper==VERSION' 'wyoming-piper==VERSION'`, replacing each `VERSION` with the desired version. The model downloads and first installation can take time and disk space.
 
+The Whisper unit uses `--beam-size 1`: on the homelab, a 2.8 s utterance took ~2.5 s versus ~3.4 s with the default beam size, with the same transcript quality in Spanish and English.
+
 Inspect logs with `journalctl --user -u nova-whisper.service -b` and `journalctl --user -u nova-piper.service -b`. Core only wants these services; their failure does not prevent core from starting.
 
 ## Each Linux client
