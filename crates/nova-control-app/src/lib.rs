@@ -17,6 +17,12 @@ pub struct TranscriptMessage {
     pub origin: &'static str,
     pub text: String,
     pub lines: Vec<TranscriptLine>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<u32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
 }
 
 #[derive(Debug, Default)]
@@ -35,6 +41,9 @@ impl Transcript {
                 origin: "reply",
                 text: text.into(),
                 lines: Vec::new(),
+                status: None,
+                position: None,
+                local: false,
             });
         }
     }
@@ -50,6 +59,9 @@ impl Transcript {
                 origin: "push",
                 text: String::new(),
                 lines: Vec::new(),
+                status: None,
+                position: None,
+                local: false,
             });
         }
         self.apply_origin(id, "push", event);
@@ -163,9 +175,14 @@ impl TurnTranscript {
         let mut messages = Vec::new();
         for (id, turn) in &self.turns {
             if let Some(text) = &turn.user {
-                messages.push(TranscriptMessage { chat_id: id.to_string(), role: "user", origin: "reply", text: text.clone(), lines: Vec::new() });
+                messages.push(TranscriptMessage { chat_id: id.to_string(), role: "user", origin: "reply", text: text.clone(), lines: Vec::new(), status: None, position: None, local: false });
             }
-            messages.push(TranscriptMessage { chat_id: id.to_string(), role: "assistant", origin: "reply", text: turn.assistant.clone(), lines: turn.lines.clone() });
+            let status = if turn.local && turn.finished { "done" } else { match turn.state {
+                TurnState::Queued => "queued",
+                TurnState::Running => "running",
+                TurnState::Done | TurnState::Cancelled | TurnState::Error => "done",
+            }};
+            messages.push(TranscriptMessage { chat_id: id.to_string(), role: "assistant", origin: "reply", text: turn.assistant.clone(), lines: turn.lines.clone(), status: Some(status), position: turn.position, local: turn.local });
         }
         messages
     }
