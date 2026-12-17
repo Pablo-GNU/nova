@@ -13,16 +13,16 @@ const avatar = JSON.parse(fs.readFileSync(path.join(root, 'capabilities/avatar.j
 assert(main.permissions.includes('main-commands'));
 assert.deepEqual(avatar.windows, ['avatar']);
 assert.deepEqual(avatar.permissions, ['core:event:allow-listen', 'avatar-commands']);
-assert.deepEqual(commands('main-commands').sort(), ['bridge_snapshot','conversation_list','conversation_new','conversation_switch','chat_send','chat_cancel','answer_ask','resolve_ask','presence','settings_get','settings_set_widget','settings_set_autostart','persona_get','persona_set'].sort());
+assert.deepEqual(commands('main-commands').sort(), ['bridge_snapshot','conversation_list','conversation_new','conversation_switch','chat_send','chat_cancel','answer_ask','resolve_ask','presence','settings_get','settings_set_widget','settings_set_autostart','persona_get','persona_set','voice_listen_start','voice_listen_stop','voice_listen_cancel'].sort());
 assert.deepEqual(commands('avatar-commands').sort(), ['bridge_snapshot','chat_send','answer_ask','resolve_ask','avatar_resize','avatar_open_main'].sort());
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const names = (source, pattern) => [...new Set([...source.matchAll(pattern)].map(m => m[1]))].sort();
 const handlers = read('src/main.rs').split('generate_handler![')[1].split(']')[0];
-assert.deepEqual(commands('main-commands').sort(), names(handlers, /bridge::(\w+)/g));
+assert.deepEqual(commands('main-commands').sort(), names(handlers, /(?:bridge|voice)::(\w+)/g));
 for (const [page, cap, label] of [['index', main, 'main'], ['avatar', avatar, 'avatar']]) {
   const scripts = names(read(`../dist/${page}.html`), /script [^>]*src="([^"]+)"/g);
   const js = scripts.map(file => read(`../dist/${file}`)).join('\n');
-  assert.deepEqual(commands(`${label}-commands`).sort(), names(js, /(?:invoke|change)\(['"](\w+)['"]/g));
+  assert.deepEqual(commands(`${label}-commands`).sort(), names(js, /(?:invoke|change|voiceCommand)\(['"](\w+)['"]/g));
   assert.deepEqual(cap.windows, [label]);
   assert(!cap.webviews && !cap.remote);
 }

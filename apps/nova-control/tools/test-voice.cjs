@@ -6,6 +6,9 @@ class Element {
   constructor() { this.handlers = {}; this.dataset = {}; this.value = ''; this.textContent = ''; this.hidden = false; this.disabled = false; const classes = new Set(); this.classList = {add: x => classes.add(x), remove: (...xs) => xs.forEach(x => classes.delete(x)), toggle: (x, on) => on ? classes.add(x) : classes.delete(x), contains: x => classes.has(x)}; }
   addEventListener(name, fn) { (this.handlers[name] ||= []).push(fn); }
   fire(name, event = {}) { event.preventDefault ||= () => { event.prevented = true; }; for (const fn of this.handlers[name] || []) fn(event); return event; }
+  setPointerCapture(id) { (this.captured ||= new Set()).add(id); }
+  hasPointerCapture(id) { return this.captured?.has(id) || false; }
+  releasePointerCapture(id) { this.captured?.delete(id); }
   querySelector() { return new Element(); } setAttribute() {} replaceChildren() {}
 }
 (async () => {
@@ -15,18 +18,38 @@ class Element {
   const ids = ['workspace','pairing','fingerprint','endpoint','chat-input','chat-send','chat-stop','chat-form','connection','chat-mic','voice-status'];
   const nodes = Object.fromEntries(ids.map(id => [id, new Element()]));
   const document = new Element(); document.getElementById = id => nodes[id];
-  const calls = [], events = {};
+  const calls = [], events = {}, rejections = [];
   const window = new Element(); window.Comic = Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','resetConversation','setState','setTheme','relayout','refreshAsks'].map(name => [name, () => {}]));
-  window.__TAURI__ = {core:{invoke:async name => { calls.push(name); if (name === 'bridge_snapshot') return {messages:[],pairing:{active:false},'conn-state':{state:'Conectado'}}; }},event:{listen:async (name, fn) => {events[name] = fn;}}};
+  window.__TAURI__ = {core:{invoke:async name => { calls.push(name); if (name === 'voice_listen_start' && rejections.length) return new Promise((resolve, reject) => rejections.shift()(reject)); if (name === 'bridge_snapshot') return {messages:[],pairing:{active:false},'conn-state':{state:'Conectado'}}; }},event:{listen:async (name, fn) => {events[name] = fn;}}};
   vm.runInNewContext(fs.readFileSync(path.join(dist, 'app.js'), 'utf8'), {window,document,localStorage:{getItem(){}},setTimeout,clearTimeout,console});
   await new Promise(resolve => setImmediate(resolve));
   const mic = nodes['chat-mic'], status = nodes['voice-status'];
   const voiceCalls = () => calls.filter(name => name.startsWith('voice_listen_'));
+  let rejectFirst;
+  rejections.push(reject => { rejectFirst = reject; });
+  mic.fire('pointerdown', {button:0, pointerId:1}); mic.fire('pointerup', {pointerId:1});
+  mic.fire('pointerdown', {button:0, pointerId:2});
+  rejectFirst('Grabación cancelada.'); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(status.textContent, '');
+  mic.fire('pointerup', {pointerId:2});
+  assert.deepEqual(voiceCalls(), ['voice_listen_start','voice_listen_stop','voice_listen_start','voice_listen_stop']);
+  calls.length = 0;
+  rejections.push(reject => reject('Micrófono bloqueado'));
+  mic.fire('pointerdown', {button:0, pointerId:1}); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(status.textContent, 'Micrófono bloqueado');
+  mic.fire('pointerup', {pointerId:1});
+  assert.deepEqual(voiceCalls(), ['voice_listen_start']);
+  events['voice-state']({payload:{state:'idle'}}); calls.length = 0;
   mic.fire('pointerdown', {button:0, pointerId:1}); mic.fire('pointerdown', {button:0, pointerId:1}); mic.fire('pointerup', {pointerId:1}); mic.fire('pointerup', {pointerId:1});
   assert.deepEqual(voiceCalls(), ['voice_listen_start','voice_listen_stop']);
-  for (const event of ['pointercancel','pointerleave']) { mic.fire('pointerdown', {button:0, pointerId:1}); mic.fire(event, {pointerId:1}); }
+  mic.fire('pointerdown', {button:0, pointerId:1}); assert(mic.hasPointerCapture(1));
+  mic.fire('pointerleave', {pointerId:1}); assert(mic.hasPointerCapture(1));
+  mic.fire('pointerup', {pointerId:1}); assert(!mic.hasPointerCapture(1));
+  mic.fire('pointerdown', {button:0, pointerId:1}); assert(mic.hasPointerCapture(1));
+  mic.fire('pointercancel', {pointerId:1}); assert(!mic.hasPointerCapture(1));
   mic.fire('pointerdown', {button:0, pointerId:1}); window.fire('blur');
-  assert.deepEqual(voiceCalls().slice(2), ['voice_listen_start','voice_listen_cancel','voice_listen_start','voice_listen_cancel','voice_listen_start','voice_listen_cancel']);
+  assert(!mic.hasPointerCapture(1));
+  assert.deepEqual(voiceCalls().slice(2), ['voice_listen_start','voice_listen_stop','voice_listen_start','voice_listen_cancel','voice_listen_start','voice_listen_cancel']);
   document.activeElement = nodes['chat-input'];
   document.fire('keydown', {key:' ', code:'Space', ctrlKey:false});
   document.fire('keydown', {key:' ', code:'Space', ctrlKey:true});

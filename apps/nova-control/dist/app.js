@@ -171,7 +171,7 @@ function showError(message) {
   turns.set('err' + (++localSeq), {assistant: String(message)});
   renderAll();
 }
-let voiceHeld = null;
+let voiceHeld = null, voiceToken = 0;
 function voiceState(value) {
   if (!mic || !voiceStatus) return;
   const state = ['listening', 'transcribing', 'speaking'].includes(value.state) ? value.state : 'idle';
@@ -180,24 +180,36 @@ function voiceState(value) {
   voiceStatus.textContent = value.state === 'error' ? (value.message || 'No se pudo usar el micrófono.') : ({listening:'¡Te escucho!', transcribing:'Transcribiendo…', speaking:'Hablando…'}[state] || '');
   voiceStatus.dataset.state = value.state === 'error' ? 'error' : state;
 }
-function voiceCommand(command) {
-  invoke(command).catch(error => { voiceHeld = null; voiceState({state:'error', message:String(error)}); });
+function voiceCommand(command, token) {
+  invoke(command).catch(error => {
+    if (token !== voiceToken) return;
+    if (voiceHeld?.token === token) {
+      if (voiceHeld.source === 'pointer' && mic.hasPointerCapture(voiceHeld.pointerId)) mic.releasePointerCapture(voiceHeld.pointerId);
+      voiceHeld = null;
+    }
+    const message = error?.message || String(error);
+    if (message !== 'Grabación cancelada.') voiceState({state:'error', message});
+  });
 }
 function startVoice(source, pointerId) {
   if (voiceHeld) return;
-  voiceHeld = {source, pointerId};
-  voiceCommand('voice_listen_start');
+  const token = ++voiceToken;
+  voiceHeld = {source, pointerId, token};
+  if (source === 'pointer') mic.setPointerCapture(pointerId);
+  voiceCommand('voice_listen_start', token);
 }
 function endVoice(source, cancel, pointerId) {
   if (!voiceHeld || voiceHeld.source !== source || (source === 'pointer' && pointerId !== undefined && voiceHeld.pointerId !== pointerId)) return;
+  const {token} = voiceHeld;
+  if (source === 'pointer' && mic.hasPointerCapture(voiceHeld.pointerId)) mic.releasePointerCapture(voiceHeld.pointerId);
   voiceHeld = null;
-  voiceCommand(cancel ? 'voice_listen_cancel' : 'voice_listen_stop');
+  if (cancel) voiceCommand('voice_listen_cancel', token);
+  else voiceCommand('voice_listen_stop', token);
 }
 if (mic) {
   mic.addEventListener('pointerdown', event => { if (event.button !== 0) return; event.preventDefault(); startVoice('pointer', event.pointerId); });
   mic.addEventListener('pointerup', event => endVoice('pointer', false, event.pointerId));
   mic.addEventListener('pointercancel', event => endVoice('pointer', true, event.pointerId));
-  mic.addEventListener('pointerleave', event => endVoice('pointer', true, event.pointerId));
   document.addEventListener('keyup', event => { if (event.code === 'Space' || event.key === ' ' || event.key === 'Control') endVoice('keyboard', false); });
   window.addEventListener('blur', () => { if (voiceHeld) endVoice(voiceHeld.source, true); });
   voiceState({state:'idle'});
