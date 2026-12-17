@@ -36,6 +36,11 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Transcribe or synthesize speech via the core
+    Speech {
+        #[command(subcommand)]
+        command: SpeechCommand,
+    },
     /// Serve MCP over standard input and output
     Mcp {
         /// Enable audited commands that modify nodes
@@ -105,6 +110,13 @@ enum Command {
         #[command(subcommand)]
         command: NodeCommand,
     },
+}
+#[derive(Subcommand)]
+enum SpeechCommand {
+    /// Transcribe a WAV file
+    Stt { file: PathBuf, #[arg(long, value_parser = ["es", "en"])] language: Option<String> },
+    /// Synthesize speech into a WAV file
+    Tts { text: String, #[arg(short, long)] output: PathBuf, #[arg(long, value_parser = ["es", "en"])] language: Option<String>, #[arg(long)] voice: Option<String> },
 }
 #[derive(Subcommand)]
 enum AttentionCommand {
@@ -247,6 +259,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         },
     }
     let command = match command {
+        Command::Speech { command } => return speech(&dir, command),
         Command::Mcp {
             allow_exec,
             allow_write,
@@ -423,6 +436,53 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             }
         }
     }
+    Ok(0)
+}
+#[cfg(unix)]
+fn speech(dir: &std::path::Path, command: SpeechCommand) -> Result<i32, Box<dyn std::error::Error>> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let (mut request, output) = match command {
+        SpeechCommand::Stt { file, language } => {
+            let path = std::fs::canonicalize(file)?;
+            let path = path.to_str().ok_or("path is not UTF-8")?;
+            (serde_json::json!({"id":1,"op":"speech","action":"stt","path":path,"language":language}), None)
+        }
+        SpeechCommand::Tts { text, output, language, voice } =>
+            (serde_json::json!({"id":1,"op":"speech","action":"tts","text":text,"language":language,"voice":voice}), Some(output)),
+    };
+    if let Some(obj) = request.as_object_mut() { obj.retain(|_, v| !v.is_null()); }
+    let mut operator = Operator::connect(dir, &request)?;
+    let mut audio = Vec::new();
+    let mut rate = None;
+    let mut transcript = None;
+    loop {
+        let event = operator.read()?;
+        match event["event"].as_str() {
+            Some("transcript") if output.is_none() && transcript.is_none() => transcript = Some(event["text"].as_str().ok_or("missing transcript")?.to_owned()),
+            Some("audio") if output.is_some() => {
+                let r = event["rate"].as_u64().filter(|r| *r > 0 && *r <= 192000).ok_or("invalid audio rate")? as u32;
+                if rate.is_some_and(|old| old != r) { return Err("inconsistent audio rate".into()); }
+                rate = Some(r);
+                let encoded = event["data"].as_str().ok_or("missing audio data")?;
+                if encoded.len() > 4096 { return Err("audio chunk too large".into()); }
+                let chunk = STANDARD.decode(encoded)?;
+                if chunk.len() > 3072 || chunk.len() % 2 != 0 || audio.len() + chunk.len() > 192000 * 60 * 2 { return Err("invalid audio chunk".into()); }
+                audio.extend_from_slice(&chunk);
+            }
+            Some("done") if event["ok"] == true => break,
+            _ => return Err("invalid operator event".into()),
+        }
+    }
+    if let Some(path) = output {
+        let rate = rate.ok_or("missing audio")?;
+        let size = u32::try_from(audio.len())?;
+        let mut wav = Vec::with_capacity(audio.len() + 44);
+        wav.extend_from_slice(b"RIFF"); wav.extend_from_slice(&(36 + size).to_le_bytes()); wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes()); wav.extend_from_slice(&1u16.to_le_bytes()); wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes()); wav.extend_from_slice(&(rate * 2).to_le_bytes()); wav.extend_from_slice(&2u16.to_le_bytes()); wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data"); wav.extend_from_slice(&size.to_le_bytes()); wav.extend_from_slice(&audio);
+        std::fs::write(path, wav)?;
+    } else { stdoutln!("{}", transcript.ok_or("missing transcript")?); }
     Ok(0)
 }
 #[cfg(unix)]
