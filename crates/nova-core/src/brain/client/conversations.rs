@@ -47,29 +47,36 @@ fn verify_components(path: &Path) -> Result<(), BrainError> {
     }
     Ok(())
 }
-fn verify_private(path: &Path) -> Result<(), BrainError> {
+// State roots can be readable, but only the service may replace entries.
+fn verify_owned_dir(path: &Path, forbidden: u32) -> Result<(), BrainError> {
     verify_components(path)?;
     let meta = fs::symlink_metadata(path).map_err(|_| invalid())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & forbidden != 0 {
             return Err(invalid());
         }
     }
     #[cfg(not(unix))]
-    let _ = meta;
+    let _ = (meta, forbidden);
     Ok(())
 }
 fn verify_dir(path: &Path) -> Result<(), BrainError> {
-    verify_private(path.parent().ok_or_else(invalid)?)?;
-    verify_private(path)
+    verify_owned_dir(path.parent().ok_or_else(invalid)?, 0o022)?;
+    verify_owned_dir(path, 0o077)
 }
 pub(crate) fn prepare_sessions(root: &Path) -> Result<PathBuf, BrainError> {
-    verify_private(root)?;
+    verify_owned_dir(root, 0o022)?;
     let dir = root.join("sessions");
-    match fs::create_dir(&dir) {
-        Ok(()) => {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match builder.create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Never chmod a symlink, foreign directory or shared writable tree.
+            verify_owned_dir(&dir, 0o022)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -77,7 +84,6 @@ pub(crate) fn prepare_sessions(root: &Path) -> Result<PathBuf, BrainError> {
                     .map_err(|_| invalid())?;
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(_) => return Err(invalid()),
     }
     verify_dir(&dir)?;
@@ -954,6 +960,47 @@ mod tests {
             .await
             .is_err());
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_state_root_preserves_access_and_secures_sessions() {
+        use super::prepare_sessions;
+        use std::{os::unix::fs::PermissionsExt, path::Path};
+        let (temp, client, _, _) = setup();
+        let root = temp.path();
+        let dir = root.join("sessions");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let chmod = |path: &Path, bits| {
+            fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
+        };
+        chmod(root, 0o755);
+        for bits in [0o700, 0o755] {
+            chmod(&dir, bits);
+            assert_eq!(prepare_sessions(root).unwrap(), dir);
+            assert_eq!(mode(root), 0o755);
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(
+                client.conversation_list(None).await.unwrap()["items"],
+                json!([])
+            );
+        }
+        chmod(root, 0o775);
+        assert!(prepare_sessions(root).is_err());
+        chmod(root, 0o755);
+        chmod(&dir, 0o777);
+        assert!(prepare_sessions(root).is_err());
+        assert_eq!(mode(&dir), 0o777);
+        let target = root.join("outside");
+        fs::rename(&dir, &target).unwrap();
+        chmod(&target, 0o755);
+        std::os::unix::fs::symlink(&target, &dir).unwrap();
+        assert!(prepare_sessions(root).is_err());
+        assert_eq!(mode(&target), 0o755);
+        fs::remove_file(&dir).unwrap(); // Only the synthetic symlink.
+        assert_eq!(prepare_sessions(root).unwrap(), dir);
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(root), 0o755);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn unsafe_session_symlink_and_directory_are_rejected() {
