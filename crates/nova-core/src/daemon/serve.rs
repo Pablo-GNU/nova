@@ -22,6 +22,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 #[doc(hidden)]
 pub const TURN_CANCEL_GRACE: Duration = Duration::from_secs(5);
 const BRAIN_SETTLE: Duration = Duration::from_secs(10);
+const ANNOUNCE_BRAIN_WAIT: Duration = Duration::from_secs(30);
 // Announcer uses brain::ask's default 300-second timeout; allow 30 seconds for cleanup.
 const MAX_FOREIGN_RUN_WAIT: Duration = Duration::from_secs(330);
 const DISPATCH_SEND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -574,6 +575,8 @@ async fn start_with_hello_policy_and_announcements(
         let speaker = Arc::new(AnnouncerSpeaker {
             shared: shared.clone(),
             brain: (brain_watch.clone(), brain_override.clone(), brain_restart.clone()),
+            shutdown: shutdown.clone(),
+            brain_wait: ANNOUNCE_BRAIN_WAIT,
         });
         let delivery = Arc::new(AnnouncerDelivery(shared.clone()));
         let mut announcement_shutdown = shutdown.clone();
@@ -763,6 +766,8 @@ impl Drop for DispatchGuard {
 struct AnnouncerSpeaker {
     shared: Shared,
     brain: BrainSources,
+    shutdown: watch::Receiver<bool>,
+    brain_wait: Duration,
 }
 impl crate::services::announcer::Speaker for AnnouncerSpeaker {
     fn speak(&self, prompt: String) -> mpsc::Receiver<crate::services::announcer::SpeakEvent> {
@@ -772,15 +777,22 @@ impl crate::services::announcer::Speaker for AnnouncerSpeaker {
             Actor,
         };
         let shared = self.shared.clone();
-        let client = self
-            .brain
-            .1
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .or_else(|| self.brain.0.borrow().clone());
+        let mut brain = self.brain.clone();
+        let mut shutdown = self.shutdown.clone();
+        let brain_wait = self.brain_wait;
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
+            if *shutdown.borrow() || shutdown.has_changed().is_err() { return; }
+            let mut client = resolve_brain(&brain);
+            if client.is_none() {
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = shutdown.changed() => return,
+                    result = tokio::time::timeout(brain_wait, brain.0.wait_for(|client| client.is_some())) => {
+                        if let Ok(Ok(value)) = result { client = value.clone(); }
+                    }
+                }
+            }
             let (events, mut incoming) = mpsc::unbounded_channel();
             let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
             let actor = Actor::Core;
@@ -2237,6 +2249,86 @@ mod tests {
             tx.try_send(crate::services::announcer::SpeakEvent::Final { text: prompt, aborted: false }).unwrap();
             rx
         }
+    }
+
+    fn test_announcement_speaker(wait: Duration) -> (AnnouncerSpeaker, watch::Sender<Option<crate::brain::client::BrainClient>>, watch::Sender<bool>) {
+        let (shared, _, _) = announcement_fixture(Store::open_in_memory().unwrap());
+        let (brain_tx, brain_rx) = watch::channel(None);
+        let (stop, shutdown) = watch::channel(false);
+        (AnnouncerSpeaker { shared, brain: (brain_rx, Arc::new(Mutex::new(None)), Arc::new(Notify::new())), shutdown, brain_wait: wait }, brain_tx, stop)
+    }
+
+    #[tokio::test]
+    async fn announcer_speaker_waits_for_brain() {
+        use crate::services::announcer::{SpeakEvent, Speaker};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (speaker, brain_tx, _stop) = test_announcement_speaker(Duration::from_secs(1));
+        let mut events = speaker.speak("hello".into());
+        let (client, fake) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(client);
+        let client = crate::brain::client::BrainClient::new(r, w);
+        let fake_task = tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(fake);
+            let mut lines = BufReader::new(r).lines();
+            let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            for event in [
+                serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}),
+                serde_json::json!({"type":"agent_settled","aborted":false}),
+            ] { w.write_all(format!("{event}\n").as_bytes()).await.unwrap(); }
+            let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":last["id"],"success":true,"data":{"text":"ok"}})).as_bytes()).await.unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        brain_tx.send(Some(client)).unwrap();
+        let mut final_seen = false;
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap() {
+            match event {
+                SpeakEvent::Final { text, aborted } => { assert_eq!(text, "ok"); assert!(!aborted); final_seen = true; }
+                SpeakEvent::Error { code, message } => panic!("unexpected {code}: {message}"),
+                SpeakEvent::Delta(_) => {}
+            }
+        }
+        assert!(final_seen);
+        fake_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn announcer_speaker_uses_existing_override() {
+        use crate::services::announcer::{SpeakEvent, Speaker};
+        let (speaker, _brain_tx, _stop) = test_announcement_speaker(Duration::from_secs(30));
+        let (client, fake) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(client);
+        *speaker.brain.1.lock().unwrap() = Some(crate::brain::client::BrainClient::new(r, w));
+        drop(fake);
+        let mut events = speaker.speak("hello".into());
+        match tokio::time::timeout(Duration::from_secs(1), events.recv()).await.unwrap().unwrap() {
+            SpeakEvent::Error { code, message } => { assert_eq!(code, "unavailable"); assert_eq!(message, "brain connection closed"); }
+            _ => panic!("expected closed brain error"),
+        }
+        assert!(events.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn announcer_speaker_brain_timeout() {
+        use crate::services::announcer::{SpeakEvent, Speaker};
+        let (speaker, _brain_tx, _stop) = test_announcement_speaker(Duration::from_millis(100));
+        let mut events = speaker.speak("hello".into());
+        assert!(tokio::time::timeout(Duration::from_millis(40), events.recv()).await.is_err());
+        match tokio::time::timeout(Duration::from_secs(1), events.recv()).await.unwrap().unwrap() {
+            SpeakEvent::Error { code, message } => { assert_eq!(code, "unavailable"); assert_eq!(message, "brain is not running (run nova-core brain setup, then restart nova-core)"); }
+            _ => panic!("expected unavailable"),
+        }
+        assert!(events.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn announcer_speaker_shutdown_during_brain_wait() {
+        use crate::services::announcer::Speaker;
+        let (speaker, _brain_tx, stop) = test_announcement_speaker(Duration::from_secs(30));
+        let mut events = speaker.speak("hello".into());
+        assert!(tokio::time::timeout(Duration::from_millis(40), events.recv()).await.is_err());
+        stop.send(true).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), events.recv()).await.unwrap().is_none());
     }
 
     fn announcement_fixture(store: Store) -> (Shared, crate::storage::Attention, mpsc::Receiver<Envelope>) {
