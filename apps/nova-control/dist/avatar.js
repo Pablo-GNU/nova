@@ -75,6 +75,42 @@
   function mount(doc, transport) {
     const stage=doc.getElementById('stage'), avatar=doc.getElementById('avatar'), bubble=doc.getElementById('bubble'), message=doc.getElementById('message'), choices=doc.getElementById('choices'), badge=doc.getElementById('badge'), input=doc.getElementById('input'), feedback=doc.getElementById('feedback');
     const controller=createController(transport);
+    const form=doc.getElementById('form'), caption=doc.createElement('span');
+    caption.setAttribute('role','status'); form.append(caption);
+    const turns=new Map(), ownIds=new Set();
+    let lastVersion=-1, online=true, pairing=false;
+    function controls() { input.disabled=!online || pairing; }
+    function queueCaption() {
+      const queued=[...turns.values()].filter(turn=>ownIds.has(turn.id) && turn.status==='queued').pop();
+      caption.textContent=queued ? '⏳ en cola ('+queued.position+')' : '';
+    }
+    function upsert(value) {
+      if (Number.isSafeInteger(value.version)) {
+        if (value.version<=lastVersion) return false;
+        lastVersion=value.version;
+      }
+      let matched=false;
+      for (const message of value.messages || []) {
+        if (typeof message.chat_id !== 'string' || !['user','assistant'].includes(message.role)) continue;
+        let turn=turns.get(message.chat_id);
+        if (!turn) { turn={id:message.chat_id}; turns.set(message.chat_id,turn); }
+        if (message.role==='assistant') {
+          const error=(message.lines || []).filter(line=>line.kind==='error').map(line=>line.text).join('\n');
+          turn.assistant=[message.text,error].filter(Boolean).join('\n');
+          if (message.chat_id===value.chat_id) matched=true;
+        }
+      }
+      if (typeof value.chat_id !== 'string') return true;
+      let turn=turns.get(value.chat_id);
+      if (!turn) { turn={id:value.chat_id}; turns.set(value.chat_id,turn); }
+      if (value.kind==='queued') { turn.status='queued'; turn.position=value.position; }
+      else if (value.kind==='started') turn.status='running';
+      else if (value.kind==='delta') { turn.status='running'; if (!matched) turn.assistant=(turn.assistant || '')+(value.text || ''); }
+      else if (value.kind==='final') { turn.status='done'; turn.assistant=value.aborted && !value.text ? 'Detenido' : (value.text || ''); }
+      else if (value.kind==='error' || value.kind==='cancelled') { turn.status='done'; turn.assistant=value.code==='cancelled' || value.kind==='cancelled' ? 'Detenido' : String(value.message || ''); }
+      queueCaption();
+      return true;
+    }
     let state=reduceAvatar(undefined,{}), character='linux-1', resizeTimer, lastSize='', desiredSize, inFlight=false, retryDelay=50;
     const MAX_DEFERRED_PUSHES=100;
     let following=true, streaming=false, replyStreaming=false, unread=0, deferred=[];
@@ -180,14 +216,14 @@
     function showTail(show) { const svg=doc.getElementById('tails'); if(show) svg.removeAttribute('hidden'); else svg.setAttribute('hidden',''); }
     avatar.addEventListener('click',()=>{bubble.hidden=!bubble.hidden;showTail(!bubble.hidden);avatar.setAttribute('aria-expanded',String(!bubble.hidden));if(!bubble.hidden){showDeferred();unread=0;updateBadge();render();input.focus();}else layout();});
     doc.getElementById('open-main').addEventListener('click',async()=>{feedback.textContent='';try{await transport.openMain();}catch(error){feedback.textContent=String(error);}});
-    doc.getElementById('form').addEventListener('submit',async e=>{e.preventDefault();const text=input.value.trim();if(!text)return;feedback.textContent='';try{await controller.send(text);input.value='';}catch(error){feedback.textContent=String(error);}});
+    form.addEventListener('submit',async e=>{e.preventDefault();const text=input.value.trim();if(!text || input.disabled)return;feedback.textContent='';try{const id=await controller.send(text);if(typeof id==='string') ownIds.add(id);queueCaption();if(input.value.trim()===text)input.value='';}catch(error){feedback.textContent=String(error);}});
     doc.addEventListener('contextmenu',e=>e.preventDefault()); doc.addEventListener('dragstart',e=>e.preventDefault());
     doc.addEventListener('wheel',e=>{if(e.ctrlKey)e.preventDefault();},{passive:false});
     doc.addEventListener('keydown',e=>{const key=e.key.toLowerCase();if(key==='escape'&&!bubble.hidden){bubble.hidden=true;showTail(false);avatar.setAttribute('aria-expanded','false');layout();avatar.focus();}if(key==='f5'||key==='f12'||(e.ctrlKey&&(['r','p','f','+','-','=','0'].includes(key)||(e.shiftKey&&['i','j','c'].includes(key)))))e.preventDefault();});
     if (typeof window !== 'undefined') window.addEventListener('storage',e=>{if(e.key==='nova.avatar')theme();});
     if (typeof ResizeObserver !== 'undefined') { const observer=new ResizeObserver(layout); observer.observe(stage); observer.observe(bubble); }
     theme();render();
-    return {resetSnapshot(){state=reduceAvatar(undefined,{}); streaming=false; replyStreaming=false; updateBadge(); render();},snapshotPush(payload){
+    return {resetSnapshot(){state=reduceAvatar(undefined,{}); turns.clear(); lastVersion=-1; streaming=false; replyStreaming=false; updateBadge(); render();},snapshotVersion(version){if(Number.isSafeInteger(version)) lastVersion=version;},snapshotPush(payload){
       if (payload.kind !== 'final') return;
       if (!Array.isArray(payload.asks) || !payload.asks.length) unread++;
       if (busy()) {
@@ -199,6 +235,13 @@
     },dispatch(event){
       const payload=event.payload || {};
       if (event.type === 'main-visible') { unread=0; deferred=[]; deferredAsks.clear(); updateBadge(); render(); return; }
+      if (event.type === 'conn-state') { online=payload.state==='Conectado'; controls(); }
+      if (event.type === 'pairing') { pairing=!!payload.active; controls(); }
+      if (event.type === 'chat-event' && !upsert(payload)) return;
+      if (event.type === 'nova-push' && Number.isSafeInteger(payload.version)) {
+        if (payload.version<=lastVersion) return;
+        lastVersion=payload.version;
+      }
       const push=event.type === 'nova-push' && !event.snapshot;
       const deferPush=push && busy();
       if (deferPush && payload.kind !== 'final') return;
@@ -214,6 +257,10 @@
       }
       const previous=state;
       state=reduceAvatar(state,event);
+      if (event.type === 'chat-event' && typeof payload.chat_id === 'string') {
+        const latest=[...turns.values()].filter(turn=>turn.assistant !== undefined).pop();
+        if (latest) state.lastMessage=latest.assistant;
+      }
       if (push && payload.kind === 'final') {
         if (!Array.isArray(payload.asks) || !payload.asks.length) unread++;
         if (deferPush) {
