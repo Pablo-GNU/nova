@@ -14,7 +14,7 @@ pub fn capture_core_ended(action: &std::sync::atomic::AtomicU8) {
 }
 
 #[derive(Default)]
-pub struct CaptureGate { next: u64, starting: Option<u64>, active: bool }
+pub struct CaptureGate { next: u64, starting: Option<u64>, starting_id: Option<u32>, active: bool, ends: std::collections::VecDeque<(u32, String)> }
 impl CaptureGate {
     pub fn reserve(&mut self) -> Option<u64> {
         if self.starting.is_some() || self.active { return None; }
@@ -22,11 +22,25 @@ impl CaptureGate {
         self.starting = Some(self.next);
         Some(self.next)
     }
-    pub fn cancel(&mut self) { self.starting = None; self.active = false; }
+    pub fn cancel(&mut self) { self.starting = None; self.starting_id = None; self.active = false; self.ends.clear(); }
+    pub fn set_starting_id(&mut self, token: u64, id: u32) { if self.is_starting(token) { self.starting_id = Some(id); } }
+    pub fn starting_stream(&self, id: u32) -> bool { self.starting.is_some() && self.starting_id == Some(id) }
+    pub fn record_end(&mut self, id: u32, reason: &str) {
+        if self.starting.is_none() { return; }
+        if self.ends.len() == 16 { self.ends.pop_front(); }
+        self.ends.push_back((id, reason.to_owned()));
+    }
+    pub fn take_end(&mut self, token: u64, id: u32) -> Option<String> {
+        if !self.is_starting(token) { return None; }
+        let position = self.ends.iter().position(|(stream, _)| *stream == id)?;
+        self.ends.remove(position).map(|(_, reason)| reason)
+    }
     pub fn is_starting(&self, token: u64) -> bool { self.starting == Some(token) }
     pub fn activate(&mut self, token: u64) -> bool {
         if !self.is_starting(token) { return false; }
         self.starting = None;
+        self.starting_id = None;
+        self.ends.clear();
         self.active = true;
         true
     }
@@ -63,6 +77,26 @@ impl Phase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_remembers_matching_end_only_until_reservation_is_cancelled() {
+        let mut gate = CaptureGate::default();
+        gate.record_end(3, "limit");
+        let token = gate.reserve().unwrap();
+        assert!(!gate.starting_stream(7));
+        gate.set_starting_id(token, 7);
+        assert!(gate.starting_stream(7));
+        assert!(!gate.starting_stream(8));
+        gate.record_end(8, "error");
+        gate.record_end(7, "limit");
+        assert_eq!(gate.take_end(token, 7).as_deref(), Some("limit"));
+        assert_eq!(gate.take_end(token, 7), None);
+        assert_eq!(gate.take_end(token, 8).as_deref(), Some("error"));
+        gate.record_end(7, "cancelled");
+        gate.cancel();
+        let next = gate.reserve().unwrap();
+        assert_eq!(gate.take_end(next, 7), None);
+        assert_eq!(gate.take_end(token, 3), None);
+    }
     #[test]
     fn capture_stop_and_core_end_do_not_hide_microphone_failure() {
         use std::sync::atomic::{AtomicU8, Ordering};

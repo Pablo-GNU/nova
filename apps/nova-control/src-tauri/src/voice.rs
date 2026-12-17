@@ -41,6 +41,13 @@ async fn abandon_start(state: &VoiceState, token: u64) -> bool {
     true
 }
 
+fn startup_ended(app: &tauri::AppHandle, id: u32, reason: &str) -> Result<(), String> {
+    transition(app, Event::Listening(id), None);
+    if reason == "limit" { transition(app, Event::ListenLimit(id), None); }
+    else { transition(app, Event::ListenEnded(id, reason == "error"), if reason == "error" { Some(AUDIO_ERROR) } else { None }); }
+    if reason == "error" { Err(AUDIO_ERROR.into()) } else { Ok(()) }
+}
+
 #[tauri::command]
 pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
     let state = app.state::<VoiceState>();
@@ -77,25 +84,42 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
         Err(_) => { if abandon_start(&state, token).await { transition(&app, Event::Error, Some(AUDIO_ERROR)); } return Err(AUDIO_ERROR.into()); }
     };
     let id = accepted.stream_id;
-    if !state.capture.lock().await.gate.is_starting(token) {
-        let _ = client.listen_cancel(id).await;
-        return Err("Grabación cancelada.".into());
+    {
+        let mut slot = state.capture.lock().await;
+        if !slot.gate.is_starting(token) {
+            drop(slot);
+            let _ = client.listen_cancel(id).await;
+            return Err("Grabación cancelada.".into());
+        }
+        slot.gate.set_starting_id(token, id);
+        if let Some(reason) = slot.gate.take_end(token, id) {
+            slot.gate.cancel(); slot.starting_action = None;
+            return startup_ended(&app, id, &reason);
+        }
     }
     let (samples_tx, samples_rx) = mpsc::sync_channel::<Vec<i16>>(32);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let capture_action = action.clone();
     std::thread::spawn(move || input_thread(capture_action, samples_tx, ready_tx));
-    let rate = match ready_rx.await {
+    let ready = ready_rx.await;
+    let mut slot = state.capture.lock().await;
+    if let Some(reason) = slot.gate.take_end(token, id) {
+        capture_core_ended(&action);
+        slot.gate.cancel(); slot.starting_action = None;
+        return startup_ended(&app, id, &reason);
+    }
+    let rate = match ready {
         Ok(Ok(rate)) => rate,
         _ => {
             action.store(2, Ordering::SeqCst);
-            let owned = abandon_start(&state, token).await;
+            let owned = slot.gate.is_starting(token);
+            if owned { slot.gate.cancel(); slot.starting_action = None; }
+            drop(slot);
             let _ = client.listen_cancel(id).await;
             if owned { transition(&app, Event::Error, Some(MIC_ERROR)); }
             return Err(MIC_ERROR.into());
         }
     };
-    let mut slot = state.capture.lock().await;
     if !slot.gate.activate(token) {
         drop(slot);
         action.store(2, Ordering::SeqCst);
@@ -174,7 +198,11 @@ async fn capture_worker(app: tauri::AppHandle, client: Arc<ControlClient>, id: u
             if started.elapsed() >= std::time::Duration::from_millis(30_500) { let _ = action.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst); }
             if action.load(Ordering::SeqCst) >= 2 { break; }
             match rx.try_recv() {
-                Ok(samples) => for chunk in chunker.push(&resampler.push(&samples)) { seq = client.send_audio(id, seq, &chunk, false).await.map_err(|_| AUDIO_ERROR.to_string())?; },
+                Ok(samples) => for chunk in chunker.push(&resampler.push(&samples)) {
+                    // The core silently drops frames already in flight after stream end.
+                    if core_ended.load(Ordering::SeqCst) { break; }
+                    seq = client.send_audio(id, seq, &chunk, false).await.map_err(|_| AUDIO_ERROR.to_string())?;
+                },
                 Err(mpsc::TryRecvError::Disconnected) => {
                     if action.load(Ordering::SeqCst) == 0 { return Err(MIC_ERROR.into()); }
                     break;
@@ -187,9 +215,14 @@ async fn capture_worker(app: tauri::AppHandle, client: Arc<ControlClient>, id: u
             3 => return Err(MIC_ERROR.into()),
             4 => {}, // The core already ended this stream: do not send a tail or cancel.
             _ => {
-                for chunk in chunker.push(&resampler.flush()) { seq = client.send_audio(id, seq, &chunk, false).await.map_err(|_| AUDIO_ERROR.to_string())?; }
-                client.send_audio(id, seq, &chunker.finish(), true).await.map_err(|_| AUDIO_ERROR.to_string())?;
-                transition(&app, Event::Transcribing(id), None);
+                for chunk in chunker.push(&resampler.flush()) {
+                    if core_ended.load(Ordering::SeqCst) { break; }
+                    seq = client.send_audio(id, seq, &chunk, false).await.map_err(|_| AUDIO_ERROR.to_string())?;
+                }
+                if !core_ended.load(Ordering::SeqCst) {
+                    client.send_audio(id, seq, &chunker.finish(), true).await.map_err(|_| AUDIO_ERROR.to_string())?;
+                    transition(&app, Event::Transcribing(id), None);
+                }
             }
         }
         Ok(())
@@ -301,6 +334,8 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
             let matches_stream = { matches!(*state.phase.lock().unwrap(), Phase::Listening(id) | Phase::Transcribing(id) if id == stream_id) };
             let capture = {
                 let mut slot = state.capture.lock().await;
+                slot.gate.record_end(stream_id, &reason);
+                if slot.gate.starting_stream(stream_id) { if let Some(action) = &slot.starting_action { capture_core_ended(action); } }
                 if let Some((id, action, ended)) = &slot.finishing { if *id == stream_id { ended.store(true, Ordering::SeqCst); capture_core_ended(action); } }
                 if slot.active.as_ref().is_some_and(|c| c.id == stream_id) {
                     slot.gate.cancel();
