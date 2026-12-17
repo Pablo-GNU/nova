@@ -8,6 +8,7 @@ pub mod sessions;
 pub mod speech;
 pub(crate) mod settings;
 pub(crate) mod turns;
+pub(crate) mod voice;
 
 #[derive(Debug)]
 #[allow(dead_code)] // Control is used by the forthcoming control transport.
