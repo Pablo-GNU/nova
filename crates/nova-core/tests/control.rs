@@ -52,12 +52,25 @@ async fn startup_survives_invalid_settings_and_reports_default() {
 
 #[tokio::test]
 async fn startup_survives_unwritable_persona_path() {
-    let (_tmp, _store, server, _client) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |dir| {
+    const CHILD: &str = "NOVA_TEST_UNWRITABLE_PERSONA_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "startup_survives_unwritable_persona_path", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed: {}\n{stderr}", String::from_utf8_lossy(&output.stdout));
+        assert!(stderr.contains("startup persona reconciliation failed:"), "missing reconciliation diagnostic: {stderr}");
+        return;
+    }
+    let (_tmp, _store, server, mut client) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |dir| {
         std::fs::write(dir.join("settings.json"), b"{\"persona\":\"neutral\"}").unwrap();
         let env = nova_core::brain::BrainEnv::new(dir);
         std::fs::create_dir_all(&env.root).unwrap();
         std::fs::write(env.root.join(".gentle-shell"), b"not a directory").unwrap();
     }).await;
+    client.send(&Envelope::new("get", "control", None, Message::ControlSettingsGet(nova_proto::ControlSettingsGet {}))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected result") };
+    assert!(matches!(reply.message, Message::ControlSettingsResult(r) if r.persona == "neutral"));
     server.shutdown().await;
 }
 
@@ -447,6 +460,42 @@ async fn settings_same_persona_is_noop() {
 }
 
 #[tokio::test]
+async fn settings_repairs_missing_persona_file() { assert_persona_repair(true).await; }
+
+#[tokio::test]
+async fn settings_repairs_mismatched_persona_file() { assert_persona_repair(false).await; }
+
+async fn assert_persona_repair(missing: bool) {
+    {
+        let (tmp, store, server, mut client) = chat_fixture().await;
+        let restart = server.brain_restart_observer_for_test();
+        let state = tmp.path().join("state");
+        let env = nova_core::brain::BrainEnv::new(&state);
+        let (global, project) = env.persona_paths();
+        std::fs::write(state.join("settings.json"), b"{\"persona\":\"gentleman\"}\n").unwrap();
+        for path in [&global, &project] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&global, b"{\"mode\":\"gentleman\"}\n").unwrap();
+        if !missing { std::fs::write(&project, b"{\"mode\":\"neutral\"}\n").unwrap(); }
+        client.send(&Envelope::new("repair", "control", None, Message::ControlSettingsSet(nova_proto::ControlSettingsSet { persona: "gentleman".into() }))).await.unwrap();
+        let (mut result, mut push) = (false, false);
+        while !result || !push {
+            let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap() else { panic!("expected reply") };
+            match reply.message {
+                Message::ControlSettingsResult(r) => { assert_eq!(r.persona, "gentleman"); assert_eq!(reply.r#ref.as_deref(), Some("repair")); result = true; }
+                Message::ControlSettingsChanged(r) => { assert_eq!(r.persona, "gentleman"); push = true; }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(3), restart.notified()).await.unwrap();
+        for path in [global, project] { assert_eq!(std::fs::read(path).unwrap(), b"{\"mode\":\"gentleman\"}\n"); }
+        assert!(store.list_audit().unwrap().iter().any(|entry| entry.action == "settings.persona.set" && entry.outcome == "ok"));
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn settings_persona_write_failure_returns_error_without_persisting() {
     let (tmp, store, server, mut client) = chat_fixture().await;
     let restart = server.brain_restart_observer_for_test();
@@ -468,8 +517,10 @@ async fn settings_persona_write_failure_returns_error_without_persisting() {
     server.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn settings_second_persona_failure_restores_first() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let (tmp, store, server, mut client) = chat_fixture().await;
     let restart = server.brain_restart_observer_for_test();
     let state = tmp.path().join("state");
@@ -477,14 +528,22 @@ async fn settings_second_persona_failure_restores_first() {
     let (global, project) = env.persona_paths();
     std::fs::create_dir_all(global.parent().unwrap()).unwrap();
     std::fs::write(&global, b"original global").unwrap();
+    let original = std::fs::File::open(&global).unwrap();
+    let original_inode = original.metadata().unwrap().ino();
     std::fs::create_dir_all(project.parent().unwrap()).unwrap();
-    std::fs::create_dir(&project).unwrap();
+    std::fs::write(&project, b"original project").unwrap();
+    let parent = project.parent().unwrap();
+    let original_permissions = std::fs::metadata(parent).unwrap().permissions();
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555)).unwrap();
     client.send(&Envelope::new("set-fail", "control", None, Message::ControlSettingsSet(nova_proto::ControlSettingsSet { persona: "neutral".into() }))).await.unwrap();
-    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected error") };
+    let reply = next_reply(&mut client).await;
+    std::fs::set_permissions(parent, original_permissions).unwrap();
+    let Event::Message(reply) = reply else { panic!("expected error") };
     assert_eq!(reply.r#ref.as_deref(), Some("set-fail"));
     assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Internal, .. })));
     assert_eq!(std::fs::read(&global).unwrap(), b"original global");
-    assert!(project.is_dir());
+    assert_ne!(std::fs::metadata(&global).unwrap().ino(), original_inode, "first file was never replaced");
+    assert_eq!(std::fs::read(&project).unwrap(), b"original project");
     assert!(!state.join("settings.json").exists());
     assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
     assert!(tokio::time::timeout(Duration::from_millis(200), client.next()).await.is_err());

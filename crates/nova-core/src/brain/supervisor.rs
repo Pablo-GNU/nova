@@ -101,7 +101,7 @@ async fn run(
                         }
                     }
                 });
-                let client = BrainClient::new(stdout, stdin).with_sessions(env.root.join("sessions"));
+                let client = BrainClient::new(stdout, stdin).with_spawned_at(started).with_sessions(env.root.join("sessions"));
                 let stopping = tokio::select! {
                     result = client.check_state_and_compaction() => {
                         match result {

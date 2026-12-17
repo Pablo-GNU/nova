@@ -95,12 +95,16 @@ pub struct BrainClient {
     stop: watch::Sender<bool>,
     stuck_reset: Duration,
     abort_settle_wait: Duration,
+    spawned_at: tokio::time::Instant,
 }
 
 impl BrainClient {
-    pub(crate) fn same_instance(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.state, &other.state)
+    pub(crate) fn with_spawned_at(mut self, spawned_at: tokio::time::Instant) -> Self {
+        self.spawned_at = spawned_at;
+        self
     }
+
+    pub(crate) fn spawned_at(&self) -> tokio::time::Instant { self.spawned_at }
 
     pub fn new<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'static>(
         reader: R,
@@ -267,6 +271,7 @@ impl BrainClient {
             stop,
             stuck_reset,
             abort_settle_wait,
+            spawned_at: tokio::time::Instant::now(),
         }
     }
 

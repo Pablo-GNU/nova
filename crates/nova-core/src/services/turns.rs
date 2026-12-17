@@ -198,7 +198,7 @@ struct Inner {
 #[derive(Clone)]
 struct RestartWait {
     clients: watch::Receiver<Option<crate::brain::client::BrainClient>>,
-    previous: Option<crate::brain::client::BrainClient>,
+    requested: tokio::time::Instant,
     deadline: tokio::time::Instant,
 }
 
@@ -296,8 +296,9 @@ impl TurnHub {
             inner.pending_restart = false;
             if let Some(settings) = &self.settings {
                 let mut clients = settings.clients.clone();
-                let previous = clients.borrow_and_update().clone();
-                inner.restarting = Some(RestartWait { clients, previous, deadline: tokio::time::Instant::now() + SETTINGS_RESTART_TIMEOUT });
+                clients.borrow_and_update();
+                let requested = tokio::time::Instant::now();
+                inner.restarting = Some(RestartWait { clients, requested, deadline: requested + SETTINGS_RESTART_TIMEOUT });
                 settings.restart.notify_one();
                 settings.observed.notify_one();
             }
@@ -306,19 +307,16 @@ impl TurnHub {
 
     async fn wait_for_restart(mut restart: RestartWait) {
         let result = tokio::time::timeout_at(restart.deadline, async {
-            // When no client was published, its first publication completes the gate.
-            let mut saw_down = true;
             loop {
                 restart.clients.changed().await.map_err(|_| ())?;
                 let current = restart.clients.borrow_and_update().clone();
-                if current.is_none() { saw_down = true; }
-                if saw_down && current.as_ref().is_some_and(|client| restart.previous.as_ref().is_none_or(|old| !client.same_instance(old))) {
+                if current.as_ref().is_some_and(|client| client.spawned_at() > restart.requested) {
                     return Ok::<(), ()>(());
                 }
             }
         }).await;
         match result {
-            Err(_) => eprintln!("warning: settings brain restart did not complete within 60 seconds; continuing"),
+            Err(_) => eprintln!("warning: settings brain restart did not complete within {:?}; continuing", restart.deadline.duration_since(restart.requested)),
             Ok(Err(())) => eprintln!("warning: settings brain restart watch closed; continuing"),
             Ok(Ok(())) => (),
         }
@@ -515,11 +513,15 @@ mod tests {
                 async move { ran.send(turn.request_id).await.unwrap(); }
             }).await;
         });
+        let (stale_brain, _stale_fake) = tokio::io::duplex(8192);
+        let (stale_read, stale_write) = tokio::io::split(stale_brain);
+        let stale = crate::brain::client::BrainClient::new(stale_read, stale_write);
         hub.request_settings_restart();
         tokio::time::timeout(std::time::Duration::from_secs(2), observer.notified()).await.unwrap();
         let (out, _recv) = mpsc::channel(32);
         hub.enqueue(1, "queued".into(), input(), "control".into(), out, 8).unwrap();
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), received.recv()).await.is_err());
+        watch_tx.send_replace(Some(stale));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), received.recv()).await.is_err(), "stale child released restart gate");
         let (brain, _fake) = tokio::io::duplex(8192);
         let (read, write) = tokio::io::split(brain);
         watch_tx.send_replace(Some(crate::brain::client::BrainClient::new(read, write)));
