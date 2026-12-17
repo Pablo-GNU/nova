@@ -121,7 +121,7 @@ messages! {
     ControlBrainSwitch(ControlBrainSwitch) = "control.brain.switch" ["id"],
     ControlBrainResult(ControlBrainResult) = "control.brain.result" ["result"],
     ControlConversationHistory(ControlConversationHistory) = "control.conversation.history" [],
-    ControlConversationHistoryResult(ControlConversationHistoryResult) = "control.conversation.history.result" ["id", "messages", "last_turn_id"],
+    ControlConversationHistoryResult(ControlConversationHistoryResult) = "control.conversation.history.result" ["id", "messages", "last_turn_id", "running_turn_id"],
     ControlConversationChanged(ControlConversationChanged) = "control.conversation.changed" ["id", "messages", "origin"],
     ControlPresence(ControlPresence) = "control.presence" ["active"],
     ControlChatPush(ControlChatPush) = "control.chat.push" ["chat_id", "kind", "text", "aborted", "code", "message", "origin", "asks"],
@@ -578,6 +578,8 @@ pub struct ControlConversationHistoryResult {
     pub id: String,
     pub messages: Vec<Value>,
     pub last_turn_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_turn_id: Option<u64>,
 }
 
 /// Unsolicited active-conversation change.

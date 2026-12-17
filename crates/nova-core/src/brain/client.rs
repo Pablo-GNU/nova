@@ -362,22 +362,27 @@ impl BrainClient {
         }
     }
 
-    async fn idle_state(&self) -> Result<Value, BrainError> {
+    async fn idle_state(&self, allow_busy: bool) -> Result<Value, BrainError> {
         let state = self.command(json!({"type":"get_state"})).await.map_err(|error| match error {
             BrainError::Command(_) => BrainError::Command("brain state unavailable".into()),
             other => other,
         })?;
-        if state["isStreaming"] != false || state["isCompacting"] != false {
+        let valid = state["isStreaming"].is_boolean() && state["isCompacting"].is_boolean();
+        if !valid || (!allow_busy && (state["isStreaming"] != false || state["isCompacting"] != false)) {
             return Err(BrainError::Command("brain is busy or state is invalid".into()));
         }
         Ok(state)
     }
 
     pub(crate) async fn check_state_and_compaction(&self) -> Result<Value, BrainError> {
-        let mut state = self.idle_state().await?;
+        self.check_state_and_compaction_with_busy(false).await
+    }
+
+    pub(crate) async fn check_state_and_compaction_with_busy(&self, allow_busy: bool) -> Result<Value, BrainError> {
+        let mut state = self.idle_state(allow_busy).await?;
         if state["autoCompactionEnabled"] == false {
             self.mutation(json!({"type":"set_auto_compaction", "enabled":true})).await?;
-            state = self.idle_state().await?;
+            state = self.idle_state(allow_busy).await?;
         }
         match state["autoCompactionEnabled"].as_bool() {
             Some(true) => {},
@@ -388,6 +393,14 @@ impl BrainClient {
     }
 
     pub async fn conversation_new(&self) -> Result<Value, BrainError> {
+        self.conversation_new_inner(false).await
+    }
+
+    pub(crate) async fn conversation_new_queued(&self) -> Result<Value, BrainError> {
+        self.conversation_new_inner(true).await
+    }
+
+    async fn conversation_new_inner(&self, queued: bool) -> Result<Value, BrainError> {
         let guard = tokio::time::timeout(COMMAND_TIMEOUT, self.ask_lock.clone().lock_owned())
             .await.map_err(|_| BrainError::Timeout)?;
         let client = self.clone();
@@ -395,10 +408,10 @@ impl BrainClient {
         tokio::spawn(async move {
             let result = async {
                 let _guard = guard;
-                if *client.run.borrow() != RunState::Idle {
+                if !queued && *client.run.borrow() != RunState::Idle {
                     return Err(BrainError::Command("brain is busy".into()));
                 }
-                client.check_state_and_compaction().await?;
+                client.check_state_and_compaction_with_busy(queued).await?;
                 if tx.is_closed() { return Err(BrainError::Closed); }
                 let result = client.mutation(json!({"type":"new_session"})).await?;
                 match result["cancelled"].as_bool() {

@@ -109,6 +109,8 @@ pub enum ConversationRequest {
     History,
     New,
     Switch(String),
+    QueuedNew,
+    QueuedSwitch(String),
 }
 
 pub async fn conversation(
@@ -121,8 +123,8 @@ pub async fn conversation(
     let (action, is_list) = match &request {
         ConversationRequest::List(_) => ("brain.conversation.list", true),
         ConversationRequest::History => ("brain.conversation.history", false),
-        ConversationRequest::New => ("brain.conversation.new", false),
-        ConversationRequest::Switch(_) => ("brain.conversation.switch", false),
+        ConversationRequest::New | ConversationRequest::QueuedNew => ("brain.conversation.new", false),
+        ConversationRequest::Switch(_) | ConversationRequest::QueuedSwitch(_) => ("brain.conversation.switch", false),
     };
     let err = |code: &str, message: &str| ServiceError { code: code.into(), message: message.into() };
     let result = if let Some(client) = client {
@@ -131,6 +133,8 @@ pub async fn conversation(
             ConversationRequest::History => client.conversation_history().await,
             ConversationRequest::New => client.conversation_new().await,
             ConversationRequest::Switch(id) => client.conversation_switch(id).await,
+            ConversationRequest::QueuedNew => client.conversation_new_queued().await,
+            ConversationRequest::QueuedSwitch(id) => client.conversation_switch_queued(id).await,
         };
         result.map_err(|error| match error {
             BrainError::Timeout => err("timeout", "brain operation timed out"),

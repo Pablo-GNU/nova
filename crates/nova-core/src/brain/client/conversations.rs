@@ -397,6 +397,14 @@ impl BrainClient {
     }
 
     pub async fn conversation_switch(&self, id: String) -> Result<Value, BrainError> {
+        self.conversation_switch_inner(id, false).await
+    }
+
+    pub(crate) async fn conversation_switch_queued(&self, id: String) -> Result<Value, BrainError> {
+        self.conversation_switch_inner(id, true).await
+    }
+
+    async fn conversation_switch_inner(&self, id: String, queued: bool) -> Result<Value, BrainError> {
         if !id_valid(&id) {
             return Err(invalid());
         }
@@ -409,7 +417,7 @@ impl BrainClient {
         tokio::spawn(async move {
             let result = async {
                 let _guard = guard;
-                if *client.run.borrow() != RunState::Idle {
+                if !queued && *client.run.borrow() != RunState::Idle {
                     return Err(BrainError::Command("brain is busy".into()));
                 }
                 let scan_dir = dir.clone();
@@ -424,7 +432,7 @@ impl BrainClient {
                 if tx.is_closed() {
                     return Err(BrainError::Closed);
                 }
-                client.check_state_and_compaction().await?;
+                client.check_state_and_compaction_with_busy(queued).await?;
                 if tx.is_closed() {
                     return Err(BrainError::Closed);
                 }

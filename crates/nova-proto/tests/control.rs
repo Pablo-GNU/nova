@@ -41,6 +41,7 @@ fn conversation_history_and_changed_wire_and_bounds() {
     for (kind, payload) in [
         ("control.conversation.history", json!({})),
         ("control.conversation.history.result", json!({"id":"i","messages":[],"last_turn_id":0})),
+        ("control.conversation.history.result", json!({"id":"i","messages":[],"last_turn_id":2,"running_turn_id":1})),
         ("control.conversation.history.result", json!({"id":"i","messages":vec![json!({"role":"user","text":"é".repeat(1024)});20],"last_turn_id":u64::MAX})),
         ("control.conversation.changed", json!({"id":"i","messages":[]})),
         ("control.conversation.changed", json!({"id":"i","messages":[{"role":"assistant","text":"hello"}],"origin":"control"})),
@@ -55,6 +56,8 @@ fn conversation_history_and_changed_wire_and_bounds() {
     for (kind, payload) in [
         ("control.conversation.history.result", json!({"id":"","messages":[],"last_turn_id":0})),
         ("control.conversation.history.result", json!({"id":"i","messages":vec![json!({"role":"user","text":"x"});21],"last_turn_id":0})),
+        ("control.conversation.history.result", json!({"id":"i","messages":[],"last_turn_id":1,"running_turn_id":0})),
+        ("control.conversation.history.result", json!({"id":"i","messages":[],"last_turn_id":1,"running_turn_id":2})),
         ("control.conversation.history.result", json!({"id":"i","messages":[{"role":"assistant","text":"é".repeat(1025)}],"last_turn_id":0})),
         ("control.conversation.changed", json!({"id":"i","messages":[{"role":"tool","text":"x"}]})),
         ("control.conversation.changed", json!({"id":"i","messages":[{"role":"user","text":"x","private":true}]})),

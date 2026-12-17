@@ -253,8 +253,9 @@ impl TurnHub {
     }
 
     /// Latest allocated turn, or zero when no turn has been queued.
-    pub fn last_turn_id(&self) -> u64 {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).next_id - 1
+    pub fn history_turn_ids(&self) -> (u64, Option<u64>) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.next_id - 1, inner.running.as_ref().map(|turn| turn.turn_id))
     }
 
     pub fn cancelled_turn_flag(&self) -> Arc<std::sync::atomic::AtomicBool> { self.cancelled_turn.clone() }

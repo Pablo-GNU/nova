@@ -63,7 +63,7 @@ async fn fake_core_push_and_presence() {
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::Error(_)) && env.r#ref.as_deref() == Some("invalid-change")));
         session.send(&Envelope::new("change", "core", None, Message::ControlConversationChanged(change.clone()))).await.unwrap();
         assert_eq!(conversations.recv().await.unwrap(), change);
-        let history = nova_proto::ControlConversationHistoryResult { id: "active".into(), messages: change.messages.clone(), last_turn_id: 42 };
+        let history = nova_proto::ControlConversationHistoryResult { id: "active".into(), messages: change.messages.clone(), last_turn_id: 42, running_turn_id: None };
         let (actual, ()) = tokio::join!(client.conversation_history(), async {
             let Event::Message(request) = session.next().await.unwrap() else { panic!("expected history request") };
             assert!(matches!(request.message, Message::ControlConversationHistory(_)));

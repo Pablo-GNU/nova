@@ -537,8 +537,8 @@ async fn start_with_hello_policy_and_announcements(
                             let Some(client) = settle_brain(&brain, &brain_settle, &foreign_run_wait, &cancelled_turn, &restart_observed, shutdown).await else { return };
                             if op.reply.is_closed() { return; }
                             let request = match op.kind {
-                                crate::services::turns::OpKind::New => crate::services::brain::ConversationRequest::New,
-                                crate::services::turns::OpKind::Switch { id } => crate::services::brain::ConversationRequest::Switch(id),
+                                crate::services::turns::OpKind::New => crate::services::brain::ConversationRequest::QueuedNew,
+                                crate::services::turns::OpKind::Switch { id } => crate::services::brain::ConversationRequest::QueuedSwitch(id),
                             };
                             let result = crate::services::brain::conversation(&shared, client, &crate::services::Actor::Control(op.actor_id), request).await;
                             let _ = op.reply.send(result);
@@ -1780,10 +1780,11 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                 match request.message {
                     Message::ControlConversationHistory(_) => {
                         // Capture before the RPCs so later allocated turns are never hidden by the watermark.
-                        let last_turn_id = turns.last_turn_id();
+                        let (last_turn_id, running_turn_id) = turns.history_turn_ids();
                         brain::conversation(shared, client, &Actor::Control(id.into()), brain::ConversationRequest::History).await.and_then(|mut value| {
                             let invalid = || ServiceError { code: "internal".into(), message: "invalid brain history result".into() };
                             value.as_object_mut().ok_or_else(invalid)?.insert("last_turn_id".into(), last_turn_id.into());
+                            if let Some(id) = running_turn_id { value.as_object_mut().ok_or_else(invalid)?.insert("running_turn_id".into(), id.into()); }
                             let result = serde_json::from_value::<nova_proto::ControlConversationHistoryResult>(value).map_err(|_| invalid())?;
                             if nova_proto::valid_conversation_history(&result) { Ok(Message::ControlConversationHistoryResult(result)) }
                             else { Err(invalid()) }

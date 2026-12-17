@@ -59,6 +59,7 @@ fn valid_public_messages(messages: &[Value]) -> bool {
 /// Validate a typed history snapshot without widening brain result shapes.
 pub fn valid_conversation_history(result: &ControlConversationHistoryResult) -> bool {
     valid_brain_token(&result.id) && valid_public_messages(&result.messages)
+        && result.running_turn_id.is_none_or(|id| id > 0 && id <= result.last_turn_id)
 }
 
 /// Validate a typed conversation-change push.

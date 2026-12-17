@@ -1239,6 +1239,7 @@ async fn control_conversation_history_including_during_turn() {
                 assert_eq!(result.id, "active-id");
                 assert_eq!(result.messages, vec![json!({"role":"user","text":"hello"}), json!({"role":"assistant","text":"reply"})]);
                 assert_eq!(result.last_turn_id, last_turn_id);
+                assert_eq!(serde_json::to_value(&result).unwrap().get("running_turn_id").and_then(Value::as_u64), (last_turn_id == 1).then_some(1));
                 break;
             }
         }
@@ -1304,7 +1305,7 @@ async fn control_brain_list_during_foreign_turn() {
 }
 
 #[tokio::test]
-async fn control_brain_refuses_invalid_unavailable_and_busy() {
+async fn control_brain_refuses_invalid_and_unavailable() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -1333,12 +1334,23 @@ async fn control_brain_refuses_invalid_unavailable_and_busy() {
         let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(request["type"], "get_state");
         w.write_all(format!("{}\n", json!({"type":"response","id":request["id"],"success":true,"data":{"isStreaming":true,"isCompacting":false,"autoCompactionEnabled":true}})).as_bytes()).await.unwrap();
-        let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected busy") };
+        let next = tokio::select! {
+            reply = next_reply(&mut control) => panic!("operation must not be refused: {reply:?}"),
+            line = lines.next_line() => line.unwrap().unwrap(),
+        };
+        let request: Value = serde_json::from_str(&next).unwrap();
+        assert_eq!(request["type"], "new_session");
+        w.write_all(format!("{}\n", json!({"type":"response","id":request["id"],"success":true,"data":{"cancelled":false}})).as_bytes()).await.unwrap();
+        let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(request["type"], "get_state");
+        w.write_all(format!("{}\n", json!({"type":"response","id":request["id"],"success":true,"data":{"sessionId":"new-id","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}})).as_bytes()).await.unwrap();
+        let Event::Message(push) = next_reply(&mut control).await else { panic!("expected change") };
+        assert!(matches!(push.message, Message::ControlConversationChanged(_)));
+        let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected result") };
         assert_eq!(reply.r#ref.as_deref(), Some("busy-brain"));
-        assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Busy, .. })));
-        assert!(tokio::time::timeout(Duration::from_millis(100), lines.next_line()).await.is_err());
+        assert!(matches!(reply.message, Message::ControlBrainResult(_)));
         let audit = store.list_audit().unwrap();
-        assert_eq!(audit.iter().filter(|e| e.action == "brain.conversation.new" && e.outcome == "error").count(), 2);
+        assert_eq!(audit.iter().filter(|e| e.action == "brain.conversation.new" && e.outcome == "error").count(), 1);
         control.send(&Envelope::new("attention-preserved", "control", None, Message::ControlAttentionList(ControlAttentionList { all: None }))).await.unwrap();
         let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected attention result") };
         assert_eq!(reply.r#ref.as_deref(), Some("attention-preserved"));
@@ -2043,6 +2055,77 @@ async fn conversation_ops_wait_in_turn_queue_instead_of_using_request_slots() {
         }
     }).await;
     assert!(reply.is_err(), "queued operations must not reply while the turn runs: {reply:?}");
+    w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
+    let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(last["type"], "get_last_assistant_text");
+    w.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"done"}})).as_bytes()).await.unwrap();
+    for i in 0..5 {
+        for (kind, data) in [
+            ("get_state", json!({"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true})),
+            ("new_session", json!({"cancelled":false})),
+            ("get_state", json!({"sessionId":format!("new-{i}"),"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true})),
+        ] {
+            let request: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(3), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+            assert_eq!(request["type"], kind);
+            w.write_all(format!("{}\n", json!({"type":"response","id":request["id"],"success":true,"data":data})).as_bytes()).await.unwrap();
+        }
+    }
+    let mut changes = 0;
+    let mut results = 0;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while changes < 5 || results < 5 {
+            if let Event::Message(envelope) = next_reply(&mut control).await {
+                match envelope.message {
+                    Message::ControlConversationChanged(change) => { assert!(change.messages.is_empty()); changes += 1; },
+                    Message::ControlBrainResult(_) => results += 1,
+                    Message::Error(error) => panic!("queued operation failed: {error:?}"),
+                    _ => {}
+                }
+            }
+        }
+    }).await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn queued_conversation_disconnect_and_capacity() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut a) = chat_fixture().await;
+    let mut b = second_control(&tmp, &store, &server).await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let (r, mut w) = tokio::io::split(fake);
+    let mut lines = BufReader::new(r).lines();
+    send_turn(&mut a, "held", None).await;
+    let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    w.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+    b.send(&Envelope::new("discard", "control-b", None, Message::ControlBrainNew(nova_proto::ControlBrainNew {}))).await.unwrap();
+    b.send(&Envelope::new("barrier", "control-b", None, Message::ControlAttentionList(ControlAttentionList { all: None }))).await.unwrap();
+    loop { if let Event::Message(e) = next_reply(&mut b).await { if e.r#ref.as_deref() == Some("barrier") { break; } } }
+    drop(b);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while store.get_node("control-b").unwrap().status != NodeStatus::Offline { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
+    let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(last["type"], "get_last_assistant_text");
+    w.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"done"}})).as_bytes()).await.unwrap();
+    loop { if let Event::Message(e) = next_reply(&mut a).await { if matches!(e.message, Message::ControlTextReply(nova_proto::ControlTextReply { kind: nova_proto::ControlTextReplyKind::Final, .. })) { break; } } }
+    assert!(tokio::time::timeout(Duration::from_millis(200), lines.next_line()).await.is_err(), "disconnected operation reached the brain");
+    assert!(tokio::time::timeout(Duration::from_millis(200), next_reply(&mut a)).await.is_err(), "disconnected operation broadcast a change");
+    assert!(!store.list_audit().unwrap().iter().any(|e| e.actor == "control:control-b" && e.action == "brain.conversation.new"));
+    send_turn(&mut a, "held-again", None).await;
+    let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    w.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+    for i in 0..33 {
+        a.send(&Envelope::new(format!("cap-{i}"), "control", None, Message::ControlBrainNew(nova_proto::ControlBrainNew {}))).await.unwrap();
+    }
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut a)).await.unwrap() else { panic!("expected busy") };
+    assert_eq!(reply.r#ref.as_deref(), Some("cap-32"));
+    assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Busy, .. })));
+    drop(a);
     server.shutdown().await;
 }
 
