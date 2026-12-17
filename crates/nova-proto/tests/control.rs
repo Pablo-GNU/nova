@@ -7,6 +7,28 @@ fn envelope(kind: &str, payload: Value) -> Envelope {
 }
 
 #[test]
+fn settings_wire_and_persona_validation() {
+    for (kind, payload) in [
+        ("control.settings.get", json!({})),
+        ("control.settings.set", json!({"persona":"neutral"})),
+        ("control.settings.result", json!({"persona":"gentleman"})),
+        ("control.settings.changed", json!({"persona":"neutral"})),
+    ] {
+        let e = envelope(kind, payload.clone());
+        assert!(!matches!(e.message, Message::Unknown(_)), "{kind}");
+        assert_eq!(e.refusal(), None, "{kind}");
+        let encoded = encode_frame(&e).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap()["payload"], payload);
+        assert_eq!(decode_frame(&encoded).unwrap(), e);
+    }
+    for kind in ["control.settings.set", "control.settings.result", "control.settings.changed"] {
+        for persona in ["", "gentle", "Gentleman", " neutral"] {
+            assert_eq!(envelope(kind, json!({"persona":persona})).refusal(), Some(ErrorCode::Invalid), "{kind} {persona}");
+        }
+    }
+}
+
+#[test]
 fn brain_conversations_wire_and_bounds() {
     for (kind, payload) in [
         ("control.brain.list", json!({"cursor":null})),

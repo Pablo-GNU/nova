@@ -116,6 +116,10 @@ messages! {
     SessionClose(SessionClose) = "session.close" ["session"],
     SessionCloseResult(SessionCloseResult) = "session.close.result" ["ok"],
     AttentionEvent(AttentionEvent) = "attention.event" ["session", "kind", "title", "cwd", "since", "detail", "question_id", "options"],
+    ControlSettingsGet(ControlSettingsGet) = "control.settings.get" [],
+    ControlSettingsResult(ControlSettingsResult) = "control.settings.result" ["persona"],
+    ControlSettingsSet(ControlSettingsSet) = "control.settings.set" ["persona"],
+    ControlSettingsChanged(ControlSettingsChanged) = "control.settings.changed" ["persona"],
     ControlBrainList(ControlBrainList) = "control.brain.list" ["cursor"],
     ControlBrainNew(ControlBrainNew) = "control.brain.new" [],
     ControlBrainSwitch(ControlBrainSwitch) = "control.brain.switch" ["id"],
@@ -548,6 +552,22 @@ pub struct SessionClose {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionCloseResult {
     pub ok: bool,
+}
+
+/// Request the core-wide brain settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSettingsGet {}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSettingsResult {
+    pub persona: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSettingsSet {
+    pub persona: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSettingsChanged {
+    pub persona: String,
 }
 
 /// Paginated brain conversations; cursor and IDs are opaque.

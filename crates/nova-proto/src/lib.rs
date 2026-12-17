@@ -213,6 +213,9 @@ impl Envelope {
             return Some(ErrorCode::Unsupported);
         }
         let invalid = match &self.message {
+            Message::ControlSettingsSet(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),
+            Message::ControlSettingsResult(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),
+            Message::ControlSettingsChanged(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),
             Message::ControlBrainList(r) => r.cursor.as_deref().is_some_and(|s| !valid_brain_token(s)),
             Message::ControlBrainSwitch(r) => !valid_brain_token(&r.id),
             Message::ControlBrainResult(r) => !valid_brain_result(&r.result),
