@@ -10,6 +10,8 @@ function pixelLabel(el){const label=el.textContent.trim();if(!label)return;const
 
 glyphs[':']=['00000','00100','00100','00000','00100','00100','00000'];
 glyphs['-']=['00000','00000','00000','11111','00000','00000','00000'];
+const conversationTitle = document.getElementById('conversation-title');
+if (conversationTitle) pixelLabel(conversationTitle);
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const Comic = window.Comic;

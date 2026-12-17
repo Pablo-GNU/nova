@@ -7,11 +7,26 @@ function classify(text) {
   if (/^(?:(?:quiero|quisiera|deseo|puedes|podes|podrias)\s+(?:retomar|ver|mostrar|abrir)|retomar|retoma|mostrar|muestra|ver)\s+(?:otra\s+conversacion|conversaciones|mis\s+conversaciones|(?:la\s+)?lista\s+de\s+conversaciones)$/.test(value)) return 'list';
   return null;
 }
+function errorMessage(error) {
+  const detail = String(error);
+  const match = /core error ["']([^"']+)["']/i.exec(detail);
+  const code = match ? match[1] : detail === 'offline' ? 'offline' : detail === 'request timed out' ? 'timeout' : '';
+  if (code === 'unsupported') return {message: 'El núcleo de Nova necesita actualizarse para gestionar conversaciones.'};
+  if (code === 'offline') return {message: 'Nova no está conectado ahora mismo.'};
+  if (code === 'busy' || code === 'timeout') return {message: 'Nova está ocupado o tardó demasiado. Intentá de nuevo.'};
+  return {message: 'No se pudo completar la operación.', code};
+}
 function create({invoke, canChange, mutate}) {
   const el = id => document.getElementById('conversation-' + id);
   const openButton = el('open'), newButton = el('new'), dialog = el('dialog'), closeButton = el('close');
   const status = el('status'), items = el('items'), prev = el('prev'), next = el('next'), page = el('page');
-  let busy = false, cursors = [null], index = 0, nextCursor = null, returnFocus = null;
+  let busy = false, cursors = [null], index = 0, nextCursor = null, returnFocus = null, currentId = null;
+  function caption(text) { status.textContent = text; status.title = ''; status.dataset.state = text ? 'caption' : ''; }
+  function showError(error) {
+    const result = errorMessage(error);
+    caption(result.message); status.dataset.state = 'error'; status.title = String(error);
+    if (result.code) { const code = document.createElement('small'); code.className = 'conversation-error-code'; code.textContent = `Código: ${result.code}`; status.append(code); }
+  }
   function update() {
     openButton.disabled = busy || !canChange(); newButton.disabled = busy || !canChange();
     prev.disabled = busy || index === 0; next.disabled = busy || nextCursor == null;
@@ -27,7 +42,7 @@ function create({invoke, canChange, mutate}) {
     const focused = document.activeElement;
     busy = true; update();
     if (focused && focused.disabled) closeButton.focus();
-    status.textContent = 'Cargando conversaciones…';
+    caption('Cargando conversaciones…');
     try {
       const result = await invoke('conversation_list', {cursor: cursors[target]});
       index = target; nextCursor = result.next_cursor;
@@ -39,12 +54,13 @@ function create({invoke, canChange, mutate}) {
         const d = new Date(item.updated_at * 1000);
         date.textContent = Number.isFinite(d.getTime()) ? d.toLocaleString('es') : 'Fecha desconocida';
         button.append(title, date);
+        if (item.id === currentId) { const badge = document.createElement('small'); badge.className = 'conversation-current'; badge.textContent = 'Actual'; button.append(badge); button.setAttribute('aria-current', 'true'); }
         button.addEventListener('click', () => change('conversation_switch', {id:item.id}));
         items.append(button);
       }
-      status.textContent = result.items.length ? '' : 'No hay conversaciones en esta página.';
+      caption(result.items.length ? '' : 'No hay conversaciones en esta página.');
       page.textContent = `Página ${index + 1}`;
-    } catch (error) { status.textContent = 'No se pudo cargar la lista: ' + String(error); }
+    } catch (error) { showError(error); }
     finally {
       busy = false; update();
       if (focused && focused !== closeButton && focused.focus) (focused.disabled ? closeButton : focused).focus();
@@ -61,13 +77,14 @@ function create({invoke, canChange, mutate}) {
     if (dialog.hidden) returnFocus = document.activeElement || newButton;
     busy = true; update();
     if (!dialog.hidden) closeButton.focus();
-    status.textContent = name === 'conversation_new' ? 'Creando conversación…' : 'Abriendo conversación…';
+    caption(name === 'conversation_new' ? 'Creando conversación…' : 'Abriendo conversación…');
     try {
       await mutate(name, args);
-      status.textContent = '';
+      currentId = name === 'conversation_switch' ? args.id : null;
+      caption('');
       busy = false; update(); close();
     } catch (error) {
-      status.textContent = 'No se pudo cambiar de conversación: ' + String(error);
+      showError(error);
       if (dialog.hidden) { returnFocus = document.activeElement; dialog.hidden = false; closeButton.focus(); }
     } finally { busy = false; update(); }
   }
@@ -87,5 +104,5 @@ function create({invoke, canChange, mutate}) {
   update();
   return {open, newConversation: () => change('conversation_new'), update};
 }
-window.Conversations = {classify, create};
+window.Conversations = {classify, create, errorMessage};
 })();
