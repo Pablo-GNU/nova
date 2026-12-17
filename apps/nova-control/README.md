@@ -9,3 +9,9 @@ El estado se guarda en `%LOCALAPPDATA%\\nova-control`. Para cambiar la direcció
 Por defecto escucha en todas las interfaces. Usá la IP de la máquina Windows desde core y permití el puerto configurado en redes privadas mientras emparejás; Nova no modifica el firewall. Un archivo JSON o una dirección inválida se informa como error; corregilo y reiniciá la aplicación.
 
 Conversá con Nova en el chat. Si llega un mensaje proactivo mientras la ventana está oculta o minimizada, Nova muestra una notificación; usá «Abrir» en la bandeja para volver al chat. Cerrar la ventana la oculta; «Cerrar app» termina la aplicación.
+
+## Avatar flotante
+
+El avatar aparece sobre las demás ventanas, muestra una insignia de atención y, al hacer clic, abre el globo de conversación. Desde la bandeja podés elegir «Ocultar avatar» o «Mostrar avatar»; la visibilidad se recuerda al reiniciar y, por defecto, está visible.
+
+Limitación conocida: las zonas transparentes vacías de la ventana del avatar pueden interceptar clics destinados al escritorio.

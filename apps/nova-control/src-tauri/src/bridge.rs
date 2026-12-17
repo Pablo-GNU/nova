@@ -129,7 +129,7 @@ fn publish(app: &tauri::AppHandle, event: &str, value: Value) {
     state.snapshot.lock().unwrap()[event] = value.clone();
     let _ = app.emit(event, value);
 }
-fn state_dir() -> Result<PathBuf, String> {
+pub(crate) fn state_dir() -> Result<PathBuf, String> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let xdg = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);

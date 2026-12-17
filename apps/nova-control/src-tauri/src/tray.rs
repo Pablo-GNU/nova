@@ -1,15 +1,32 @@
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Open,
+    ToggleAvatar,
     Quit,
 }
 
 pub fn menu_action(id: &str) -> Option<Action> {
     match id {
         "open" => Some(Action::Open),
+        "avatar" => Some(Action::ToggleAvatar),
         "quit" => Some(Action::Quit),
         _ => None,
     }
+}
+
+pub fn parse_avatar_visibility(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|value| value.get("visible").and_then(|value| value.as_bool()))
+        .unwrap_or(true)
+}
+
+pub fn serialize_avatar_visibility(visible: bool) -> String {
+    serde_json::json!({"visible": visible}).to_string()
+}
+
+pub fn avatar_label(visible: bool) -> &'static str {
+    if visible { "Ocultar avatar" } else { "Mostrar avatar" }
 }
 
 pub fn hide_on_close() -> bool {
@@ -23,9 +40,24 @@ mod tests {
     #[test]
     fn menu_ids_map_to_actions() {
         assert_eq!(menu_action("open"), Some(Action::Open));
+        assert_eq!(menu_action("avatar"), Some(Action::ToggleAvatar));
         assert_eq!(menu_action("pending"), None);
         assert_eq!(menu_action("quit"), Some(Action::Quit));
         assert_eq!(menu_action("unknown"), None);
+    }
+
+    #[test]
+    fn avatar_visibility_setting_and_label() {
+        assert!(parse_avatar_visibility("{}"));
+        assert!(parse_avatar_visibility("invalid"));
+        assert!(parse_avatar_visibility("{\"visible\":null}"));
+        assert!(parse_avatar_visibility("{\"visible\":true}"));
+        assert!(!parse_avatar_visibility("{\"visible\":false}"));
+        for visible in [true, false] {
+            assert_eq!(parse_avatar_visibility(&serialize_avatar_visibility(visible)), visible);
+        }
+        assert_eq!(avatar_label(true), "Ocultar avatar");
+        assert_eq!(avatar_label(false), "Mostrar avatar");
     }
 
     #[test]

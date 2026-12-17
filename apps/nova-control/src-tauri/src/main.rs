@@ -71,6 +71,20 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+fn avatar_visibility() -> bool {
+    bridge::state_dir().ok()
+        .and_then(|dir| std::fs::read_to_string(dir.join("avatar-visibility.json")).ok())
+        .map(|json| tray::parse_avatar_visibility(&json))
+        .unwrap_or(true)
+}
+
+fn save_avatar_visibility(visible: bool) -> Result<(), String> {
+    let dir = bridge::state_dir()?;
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::write(dir.join("avatar-visibility.json"), tray::serialize_avatar_visibility(visible))
+        .map_err(|error| error.to_string())
+}
+
 // T6b can update the tray as attention state changes.
 fn set_attention(app: &tauri::AppHandle, attention: bool) -> tauri::Result<()> {
     let bytes: &[u8] = if attention {
@@ -103,6 +117,7 @@ fn main() {
             show_main(app)
         }))
         .setup(|app| {
+            let visible = avatar_visibility();
             if let Some(window) = app.get_webview_window("avatar") {
                 let placement = (|| -> tauri::Result<()> {
                     if let Some(monitor) = window.primary_monitor()? {
@@ -114,10 +129,14 @@ fn main() {
                     Ok(())
                 })();
                 ignore_placement_error(placement, |error| eprintln!("No se pudo posicionar el avatar: {error}"));
+                if visible {
+                    window.show()?;
+                }
             }
             let open = MenuItem::with_id(app, "open", "Abrir", true, None::<&str>)?;
+            let avatar = MenuItem::with_id(app, "avatar", tray::avatar_label(visible), true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Cerrar app", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let menu = Menu::with_items(app, &[&open, &avatar, &quit])?;
             TrayIconBuilder::with_id("main-tray")
                 .icon(tauri::image::Image::from_bytes(include_bytes!(
                     "../icons/tray.png"
@@ -125,8 +144,27 @@ fn main() {
                 .tooltip("Nova")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match tray::menu_action(event.id().as_ref()) {
+                .on_menu_event(move |app, event| match tray::menu_action(event.id().as_ref()) {
                     Some(tray::Action::Open) => show_main(app),
+                    Some(tray::Action::ToggleAvatar) => {
+                        if let Some(window) = app.get_webview_window("avatar") {
+                            let result = window.is_visible().and_then(|visible| {
+                                if visible { window.hide()?; } else { window.show()?; }
+                                Ok(!visible)
+                            });
+                            match result {
+                                Ok(visible) => {
+                                    if let Err(error) = avatar.set_text(tray::avatar_label(visible)) {
+                                        eprintln!("No se pudo actualizar el menú del avatar: {error}");
+                                    }
+                                    if let Err(error) = save_avatar_visibility(visible) {
+                                        eprintln!("No se pudo guardar la visibilidad del avatar: {error}");
+                                    }
+                                }
+                                Err(error) => eprintln!("No se pudo cambiar la visibilidad del avatar: {error}"),
+                            }
+                        }
+                    }
                     Some(tray::Action::Quit) => app.exit(0),
                     None => {}
                 })
