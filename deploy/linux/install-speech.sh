@@ -51,19 +51,21 @@ install_voice_file() {
     voice=$1 suffix=$2 checksum=$3
     name=${voice##*/}
     dest=$base/piper/$name.$suffix
-    if [ -f "$dest" ]; then
-        candidate=$dest
-    else
-        echo "download $name.$suffix"
-        candidate=$dest.part
-        curl -fL "$voice_base/$voice.$suffix" -o "$candidate"
+    if [ -f "$dest" ] && printf '%s  %s\n' "$checksum" "$dest" | sha256sum -c -; then
+        return
+    fi
+    echo "download $name.$suffix"
+    candidate=$(mktemp "$dest.part.XXXXXX")
+    if ! curl -fL "$voice_base/$voice.$suffix" -o "$candidate"; then
+        rm -f -- "$candidate"
+        exit 1
     fi
     if ! printf '%s  %s\n' "$checksum" "$candidate" | sha256sum -c -; then
         echo "SHA-256 verification failed: $candidate" >&2
         rm -f -- "$candidate"
         exit 1
     fi
-    if [ "$candidate" != "$dest" ]; then mv "$candidate" "$dest"; fi
+    mv "$candidate" "$dest"
 }
 es_voice=es/es_ES/davefx/medium/es_ES-davefx-medium
 en_voice=en/en_US/lessac/medium/en_US-lessac-medium
