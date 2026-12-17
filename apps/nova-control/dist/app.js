@@ -3,6 +3,7 @@ document.addEventListener('dragstart', event => event.preventDefault());
 document.addEventListener('wheel', event => { if (event.ctrlKey) event.preventDefault(); }, { passive: false });
 document.addEventListener('keydown', event => {
   const key = event.key.toLowerCase();
+  if (event.ctrlKey && (event.code === 'Space' || event.key === ' ') && !event.repeat && !event.isComposing && mic) { event.preventDefault(); startVoice('keyboard'); }
   if (key === 'f5' || key === 'f12' || (event.ctrlKey && (['r', 'p', 'f', '+', '-', '=', '0'].includes(key) || (event.shiftKey && ['i', 'j', 'c'].includes(key))))) event.preventDefault();
 });
 const glyphs={A:['01110','10001','10001','11111','10001','10001','10001'],B:['11110','10001','10001','11110','10001','10001','11110'],C:['01111','10000','10000','10000','10000','10000','01111'],D:['11110','10001','10001','10001','10001','10001','11110'],E:['11111','10000','10000','11110','10000','10000','11111'],F:['11111','10000','10000','11110','10000','10000','10000'],G:['01111','10000','10000','10111','10001','10001','01111'],H:['10001','10001','10001','11111','10001','10001','10001'],I:['11111','00100','00100','00100','00100','00100','11111'],J:['00111','00010','00010','00010','10010','10010','01100'],K:['10001','10010','10100','11000','10100','10010','10001'],L:['10000','10000','10000','10000','10000','10000','11111'],M:['10001','11011','10101','10101','10001','10001','10001'],N:['10001','11001','10101','10011','10001','10001','10001'],O:['01110','10001','10001','10001','10001','10001','01110'],P:['11110','10001','10001','11110','10000','10000','10000'],Q:['01110','10001','10001','10001','10101','10010','01101'],R:['11110','10001','10001','11110','10100','10010','10001'],S:['01111','10000','10000','01110','00001','00001','11110'],T:['11111','00100','00100','00100','00100','00100','00100'],U:['10001','10001','10001','10001','10001','10001','01110'],V:['10001','10001','10001','10001','10001','01010','00100'],W:['10001','10001','10001','10101','10101','10101','01010'],X:['10001','10001','01010','00100','01010','10001','10001'],Y:['10001','10001','01010','00100','00100','00100','00100'],Z:['11111','00001','00010','00100','01000','10000','11111'],'0':['01110','10001','10011','10101','11001','10001','01110'],'1':['00100','01100','00100','00100','00100','00100','01110'],'2':['01110','10001','00001','00010','00100','01000','11111'],'3':['11110','00001','00001','01110','00001','00001','11110'],'4':['00010','00110','01010','10010','11111','00010','00010'],'5':['11111','10000','10000','11110','00001','00001','11110'],'6':['01110','10000','10000','11110','10001','10001','01110'],'7':['11111','00001','00010','00100','01000','01000','01000'],'8':['01110','10001','10001','01110','10001','10001','01110'],'9':['01110','10001','10001','01111','00001','00001','01110'],'.':['00000','00000','00000','00000','00000','00100','00100'],'/':['00001','00010','00010','00100','01000','01000','10000'],'·':['00000','00000','00000','00100','00100','00000','00000'],'⚑':['10000','11110','11010','11110','10000','10000','10000'],'▸':['00000','10000','11000','11100','11000','10000','00000']};
@@ -20,6 +21,8 @@ const panel = document.getElementById('pairing');
 const input = document.getElementById('chat-input');
 const send = document.getElementById('chat-send');
 const stop = document.getElementById('chat-stop');
+const mic = document.getElementById('chat-mic');
+const voiceStatus = document.getElementById('voice-status');
 const form = document.getElementById('chat-form');
 const led = document.getElementById('connection');
 let online = false;
@@ -167,6 +170,37 @@ if (settings) {
 function showError(message) {
   turns.set('err' + (++localSeq), {assistant: String(message)});
   renderAll();
+}
+let voiceHeld = null;
+function voiceState(value) {
+  if (!mic || !voiceStatus) return;
+  const state = ['listening', 'transcribing', 'speaking'].includes(value.state) ? value.state : 'idle';
+  mic.classList.remove('voice-idle', 'voice-listening', 'voice-transcribing', 'voice-speaking');
+  mic.classList.add('voice-' + state);
+  voiceStatus.textContent = value.state === 'error' ? (value.message || 'No se pudo usar el micrófono.') : ({listening:'¡Te escucho!', transcribing:'Transcribiendo…', speaking:'Hablando…'}[state] || '');
+  voiceStatus.dataset.state = value.state === 'error' ? 'error' : state;
+}
+function voiceCommand(command) {
+  invoke(command).catch(error => { voiceHeld = null; voiceState({state:'error', message:String(error)}); });
+}
+function startVoice(source, pointerId) {
+  if (voiceHeld) return;
+  voiceHeld = {source, pointerId};
+  voiceCommand('voice_listen_start');
+}
+function endVoice(source, cancel, pointerId) {
+  if (!voiceHeld || voiceHeld.source !== source || (source === 'pointer' && pointerId !== undefined && voiceHeld.pointerId !== pointerId)) return;
+  voiceHeld = null;
+  voiceCommand(cancel ? 'voice_listen_cancel' : 'voice_listen_stop');
+}
+if (mic) {
+  mic.addEventListener('pointerdown', event => { if (event.button !== 0) return; event.preventDefault(); startVoice('pointer', event.pointerId); });
+  mic.addEventListener('pointerup', event => endVoice('pointer', false, event.pointerId));
+  mic.addEventListener('pointercancel', event => endVoice('pointer', true, event.pointerId));
+  mic.addEventListener('pointerleave', event => endVoice('pointer', true, event.pointerId));
+  document.addEventListener('keyup', event => { if (event.code === 'Space' || event.key === ' ' || event.key === 'Control') endVoice('keyboard', false); });
+  window.addEventListener('blur', () => { if (voiceHeld) endVoice(voiceHeld.source, true); });
+  voiceState({state:'idle'});
 }
 form.addEventListener('submit', async event => {
   event.preventDefault();
@@ -343,6 +377,7 @@ async function init() {
     else if (changingConversation) mutationEvents.push([handler, payload]);
     else handler(payload);
   }
+  await listen('voice-state', event => voiceState(event.payload));
   await listen('chat-event', event => receive(chatEvent, event.payload));
   await listen('nova-push', event => receive(pushEvent, event.payload));
   await listen('attention-changed', event => attentionChanged(event.payload));
