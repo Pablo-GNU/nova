@@ -473,7 +473,8 @@ async fn start_with_hello_policy_and_announcements(
     let brain_override = Arc::new(Mutex::new(None));
     let handle_brain_override = brain_override.clone();
     let peer_shared = shared.clone();
-    let turns = crate::services::turns::TurnHub::with_peers(heartbeat_send_timeout, Arc::new(move || peer_shared.lock().unwrap_or_else(|e| e.into_inner()).7.values().map(|e| (e.id.clone(), e.minor, e.sender.clone(), e.replaced.clone())).collect()));
+    let turns = crate::services::turns::TurnHub::with_peers(heartbeat_send_timeout, Arc::new(move || peer_shared.lock().unwrap_or_else(|e| e.into_inner()).7.values().map(|e| (e.id.clone(), e.minor, e.sender.clone(), e.replaced.clone())).collect()))
+        .with_settings(config.state_dir.clone(), brain_restart.clone(), brain_restart_observed.clone());
     let handle_cancelled_turn = turns.cancelled_turn_flag();
     let next_connection = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let announcement_idle = announcements.idle;
@@ -1412,6 +1413,8 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
         kind,
         "control.text.input"
             | "control.text.cancel"
+            | "control.settings.get"
+            | "control.settings.set"
             | "control.brain.list"
             | "control.brain.new"
             | "control.brain.switch"
@@ -1777,6 +1780,31 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                     })
             } else {
                 match request.message {
+                    Message::ControlSettingsGet(_) => {
+                        let settings = turns.settings();
+                        let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        crate::services::settings::get(&settings.state)
+                            .map(|persona| Message::ControlSettingsResult(nova_proto::ControlSettingsResult { persona }))
+                            .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })
+                    }
+                    Message::ControlSettingsSet(request) => {
+                        let settings = turns.settings();
+                        let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let env = crate::brain::BrainEnv::new(&settings.state);
+                        crate::services::settings::set(&settings.state, &env, &request.persona)
+                            .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })
+                            .and_then(|()| {
+                                turns.request_settings_restart();
+                                let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id.into()).as_audit(), action: "settings.persona.set".into(), target_node: None, params_json: serde_json::json!({"persona": request.persona}).to_string(), outcome: "ok".into() };
+                                shared.lock().map_err(|_| ServiceError { code: "internal".into(), message: "audit unavailable".into() })?.0.append_audit(&audit).map_err(ServiceError::from)?;
+                                let event = Envelope::new("settings-changed", "core", None, Message::ControlSettingsChanged(nova_proto::ControlSettingsChanged { persona: request.persona.clone() }));
+                                let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                for control in guard.7.values().filter(|control| control.minor >= crate::services::turns::TURN_EVENTS_MINOR) {
+                                    if let Err(mpsc::error::TrySendError::Full(_)) = control.sender.try_send(event.clone()) { eprintln!("control {}: settings change dropped: outbound queue full", control.id); }
+                                }
+                                Ok(Message::ControlSettingsResult(nova_proto::ControlSettingsResult { persona: request.persona }))
+                            })
+                    }
                     Message::ControlConversationHistory(_) => {
                         // Capture before the RPCs so later allocated turns are never hidden by the watermark.
                         let (last_turn_id, running_turn_id) = turns.history_turn_ids();
@@ -2815,6 +2843,8 @@ mod tests {
     fn control_authorization_allows_v1_requests() {
         for kind in [
             "control.text.input",
+            "control.settings.get",
+            "control.settings.set",
             "control.attention.list",
             "control.attention.resolve",
             "control.session.list",

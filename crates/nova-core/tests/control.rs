@@ -275,6 +275,65 @@ async fn control_resolve_audits_actor() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn settings_get_set_push_and_audit() {
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let mut old = second_control_with_minor(&tmp, &store, &server, 7).await;
+    client.send(&Envelope::new("get", "control", None, Message::ControlSettingsGet(nova_proto::ControlSettingsGet {}))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected result") };
+    assert_eq!(reply.r#ref.as_deref(), Some("get"));
+    assert!(matches!(reply.message, Message::ControlSettingsResult(r) if r.persona == "gentleman"));
+    client.send(&Envelope::new("set", "control", None, Message::ControlSettingsSet(nova_proto::ControlSettingsSet { persona: "neutral".into() }))).await.unwrap();
+    let mut changed = false;
+    let mut result = false;
+    while !changed || !result {
+        let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), client.next()).await.unwrap().unwrap() else { continue };
+        match e.message {
+            Message::ControlSettingsChanged(v) => { assert_eq!(v.persona, "neutral"); assert!(e.r#ref.is_none()); changed = true; },
+            Message::ControlSettingsResult(v) => { assert_eq!(v.persona, "neutral"); assert_eq!(e.r#ref.as_deref(), Some("set")); result = true; },
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(200), old.next()).await.is_err());
+    let state = tmp.path().join("state");
+    assert_eq!(std::fs::read_to_string(state.join("settings.json")).unwrap(), "{\"persona\":\"neutral\"}\n");
+    let env = nova_core::brain::BrainEnv::new(&state);
+    for path in [env.persona_paths().0, env.persona_paths().1] {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{\"mode\":\"neutral\"}\n");
+    }
+    let audit = store.list_audit().unwrap();
+    assert!(audit.iter().any(|entry| entry.actor == "control:control" && entry.action == "settings.persona.set" && entry.outcome == "ok"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn settings_restart_waits_for_running_turn() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (_tmp, _store, server, mut client) = chat_fixture().await;
+    let restart = server.brain_restart_observer_for_test();
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let (r, mut w) = tokio::io::split(fake);
+    let mut lines = BufReader::new(r).lines();
+    send_turn(&mut client, "first", None).await;
+    turn_event(&mut client, nova_proto::ControlTurnEventKind::Started).await;
+    let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+    client.send(&Envelope::new("set-running", "control", None, Message::ControlSettingsSet(nova_proto::ControlSettingsSet { persona: "neutral".into() }))).await.unwrap();
+    loop {
+        let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), client.next()).await.unwrap().unwrap() else { continue };
+        if e.r#ref.as_deref() == Some("set-running") { assert!(matches!(e.message, Message::ControlSettingsResult(_))); break; }
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
+    w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
+    let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":last["id"],"success":true,"data":{"text":"done"}})).as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), restart.notified()).await.expect("restart after turn");
+    drop(w);
+    server.shutdown().await;
+}
+
 async fn chat_fixture() -> (
     tempfile::TempDir,
     Store,

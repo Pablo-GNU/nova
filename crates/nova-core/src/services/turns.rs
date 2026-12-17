@@ -190,6 +190,7 @@ struct Inner {
     running: Option<Running>,
     running_op: Option<(u64, String)>,
     outboxes: Vec<(mpsc::WeakSender<Envelope>, Weak<Outbox>)>,
+    pending_restart: bool,
 }
 
 impl Inner {
@@ -220,6 +221,14 @@ pub(crate) struct TurnHub {
     wake: Arc<Notify>,
     cancelled_turn: Arc<std::sync::atomic::AtomicBool>,
     peers: PeerSnapshot,
+    settings: Option<Arc<SettingsContext>>,
+}
+
+pub(crate) struct SettingsContext {
+    pub state: std::path::PathBuf,
+    pub lock: Mutex<()>,
+    restart: Arc<Notify>,
+    observed: Arc<Notify>,
 }
 
 impl Turn {
@@ -249,7 +258,36 @@ impl TurnHub {
     pub fn with_send_timeout(timeout: std::time::Duration) -> Self { Self::with_peers(timeout, Arc::new(Vec::new)) }
 
     pub fn with_peers(_send_timeout: std::time::Duration, peers: PeerSnapshot) -> Self {
-        Self { inner: Arc::new(Mutex::new(Inner { next_id: 1, queue: VecDeque::new(), running: None, running_op: None, outboxes: Vec::new() })), wake: Arc::new(Notify::new()), cancelled_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)), peers }
+        Self { inner: Arc::new(Mutex::new(Inner { next_id: 1, queue: VecDeque::new(), running: None, running_op: None, outboxes: Vec::new(), pending_restart: false })), wake: Arc::new(Notify::new()), cancelled_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)), peers, settings: None }
+    }
+
+    pub fn with_settings(mut self, state: std::path::PathBuf, restart: Arc<Notify>, observed: Arc<Notify>) -> Self {
+        self.settings = Some(Arc::new(SettingsContext { state, lock: Mutex::new(()), restart, observed }));
+        self
+    }
+
+    pub fn settings(&self) -> &SettingsContext { self.settings.as_deref().expect("settings configured") }
+
+    #[allow(dead_code)] // The restart decision holds the same lock through notification.
+    pub fn is_idle(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.queue.is_empty() && inner.running.is_none() && inner.running_op.is_none()
+    }
+
+    pub fn request_settings_restart(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.pending_restart = true;
+        self.restart_if_idle(&mut inner);
+    }
+
+    fn restart_if_idle(&self, inner: &mut Inner) {
+        if inner.pending_restart && inner.queue.is_empty() && inner.running.is_none() && inner.running_op.is_none() {
+            inner.pending_restart = false;
+            if let Some(settings) = &self.settings {
+                settings.restart.notify_one();
+                settings.observed.notify_one();
+            }
+        }
     }
 
     /// Latest allocated turn, or zero when no turn has been queued.
@@ -358,6 +396,7 @@ impl TurnHub {
             let notified = self.wake.notified();
             let turn = {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                self.restart_if_idle(&mut inner);
                 let turn = inner.queue.pop_front();
                 match &turn {
                     Some(Job::Chat(turn)) => inner.running = Some(Running { turn_id: turn.turn_id, conn: turn.conn, request_id: turn.request_id.clone(), cancel: turn.cancel.clone() }),

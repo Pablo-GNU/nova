@@ -745,8 +745,17 @@ mod tests {
             0o600
         );
         assert!(!d.path().join("brain/tmp").exists());
+        fs::write(d.path().join("settings.json"), "{\"persona\":\"neutral\"}\n").unwrap();
+        let (global, project) = env.persona_paths();
+        for path in [&global, &project] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "{\"mode\":\"gentleman\"}\n").unwrap();
+        }
         write_script(&launcher, "[ \"$1\" = setup ] && exit 0\nexit 1");
         assert!(!setup_with(&env, &programs, &integrity, &nova).unwrap());
+        for path in [&global, &project] {
+            assert_eq!(fs::read_to_string(path).unwrap(), "{\"mode\":\"neutral\"}\n");
+        }
         assert_ne!(fs::read_to_string(&marker).unwrap(), before);
         assert!(!d.path().join("brain/tmp").exists());
     }

@@ -147,6 +147,13 @@ fn route_turn_event(envelope: &Envelope, pending: &mut HashMap<String, Reply>, t
     }
 }
 
+fn route_settings(envelope: &Envelope, tx: &broadcast::Sender<nova_proto::ControlSettingsChanged>) -> bool {
+    if let Message::ControlSettingsChanged(change) = &envelope.message {
+        if envelope.r#ref.is_none() && envelope.refusal().is_none() { let _ = tx.send(change.clone()); }
+        true
+    } else { false }
+}
+
 fn presence_message(minor: u64, active: bool) -> Option<Message> {
     (minor >= 7).then_some(Message::ControlPresence(nova_proto::ControlPresence {
         active,
@@ -175,6 +182,7 @@ pub struct ControlClient {
     chat_push: broadcast::Sender<ChatPush>,
     turns: broadcast::Sender<nova_proto::ControlTurnEvent>,
     conversation: broadcast::Sender<nova_proto::ControlConversationChanged>,
+    settings: broadcast::Sender<nova_proto::ControlSettingsChanged>,
     presence: mpsc::Sender<bool>,
 }
 
@@ -243,6 +251,7 @@ impl ControlClient {
         let (chat_push, _) = broadcast::channel(64);
         let (turns, _) = broadcast::channel(64);
         let (conversation, _) = broadcast::channel(64);
+        let (settings, _) = broadcast::channel(64);
         let (presence, presence_rx) = mpsc::channel(64);
         tokio::spawn(run(
             identity,
@@ -251,7 +260,7 @@ impl ControlClient {
             rx,
             cancel_rx,
             state_tx,
-            (attention.clone(), chat_push.clone(), turns.clone(), conversation.clone(), presence_rx),
+            (attention.clone(), chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), presence_rx),
         ));
         Ok(Self {
             requests,
@@ -261,6 +270,7 @@ impl ControlClient {
             chat_push,
             turns,
             conversation,
+            settings,
             presence,
         })
     }
@@ -375,6 +385,27 @@ impl ControlClient {
             },
         ))
     }
+    /// Read the core-wide brain persona.
+    pub async fn settings_get(&self) -> Result<String, ClientError> {
+        self.settings_request(Message::ControlSettingsGet(nova_proto::ControlSettingsGet {}), None).await
+    }
+
+    /// Set the core-wide brain persona.
+    pub async fn settings_set(&self, persona: &str) -> Result<String, ClientError> {
+        self.settings_request(Message::ControlSettingsSet(nova_proto::ControlSettingsSet { persona: persona.into() }), Some(persona)).await
+    }
+
+    async fn settings_request(&self, message: Message, expected: Option<&str>) -> Result<String, ClientError> {
+        if let Some(code) = Envelope::new("", "", None, message.clone()).refusal() { return Err(refusal_error(code)); }
+        let reply = self.request(message).await?;
+        if Envelope::new("", "", None, reply.clone()).refusal().is_none() {
+            if let Message::ControlSettingsResult(result) = reply {
+                if expected.is_none_or(|value| value == result.persona) { return Ok(result.persona); }
+            }
+        }
+        Err(ClientError::Protocol("unexpected settings reply".into()))
+    }
+
     /// Fetch the active conversation snapshot and its turn watermark.
     pub async fn conversation_history(&self) -> Result<nova_proto::ControlConversationHistoryResult, ClientError> {
         match self.request(Message::ControlConversationHistory(nova_proto::ControlConversationHistory {})).await? {
@@ -599,6 +630,11 @@ impl ControlClient {
         self.conversation.subscribe()
     }
 
+    /// Subscribe to persona changes; lagging receivers miss events.
+    pub fn subscribe_settings(&self) -> broadcast::Receiver<nova_proto::ControlSettingsChanged> {
+        self.settings.subscribe()
+    }
+
     /// Queue cancellation by shared turn ID (minor 8 or later).
     pub async fn cancel_turn(&self, turn_id: u64) -> Result<(), ClientError> {
         if !matches!(*self.state.borrow(), ConnState::Connected) {
@@ -756,10 +792,11 @@ async fn run(
         broadcast::Sender<ChatPush>,
         broadcast::Sender<nova_proto::ControlTurnEvent>,
         broadcast::Sender<nova_proto::ControlConversationChanged>,
+        broadcast::Sender<nova_proto::ControlSettingsChanged>,
         mpsc::Receiver<bool>,
     ),
 ) {
-    let (attention, chat_push, turns, conversation, mut presence_rx) = channels;
+    let (attention, chat_push, turns, conversation, settings, mut presence_rx) = channels;
     let mut attempt = 0u32;
     loop {
         if rx.is_closed() {
@@ -842,6 +879,7 @@ async fn run(
                         },
                         event = session.next() => match event {
                             Ok(Event::Message(env)) => {
+                                if route_settings(&env, &settings) { continue; }
                                 if let Message::ControlConversationChanged(change) = &env.message {
                                     if env.r#ref.is_none() && env.refusal().is_none() { let _ = conversation.send(change.clone()); }
                                     continue;
@@ -917,7 +955,7 @@ mod tests {
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
         let (turns, mut events) = broadcast::channel(4);
-        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, presence };
+        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, presence };
         let mut stream = client.ask_with_turns("hello", None).await;
         let request = rx.recv().await.unwrap();
         let id = request.id.unwrap();
@@ -941,6 +979,7 @@ mod tests {
             chat_push: broadcast::channel(1).0,
             turns: broadcast::channel(1).0,
             conversation: broadcast::channel(1).0,
+            settings: broadcast::channel(1).0,
             presence: mpsc::channel(1).0,
         };
         (client, rx, cancel_rx)
@@ -1019,6 +1058,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_requests_and_push_routing() {
+        let (client, mut requests, _) = chat_test_client();
+        let mut changes = client.subscribe_settings();
+        let push = Envelope::new("push", "core", None, Message::ControlSettingsChanged(nova_proto::ControlSettingsChanged { persona: "neutral".into() }));
+        assert!(route_settings(&push, &client.settings));
+        assert_eq!(changes.recv().await.unwrap().persona, "neutral");
+        let server = async {
+            for expected in [Message::ControlSettingsGet(nova_proto::ControlSettingsGet {}), Message::ControlSettingsSet(nova_proto::ControlSettingsSet { persona: "neutral".into() })] {
+                let request = requests.recv().await.unwrap();
+                assert_eq!(request.message, expected);
+                let Reply::Single(tx) = request.reply else { panic!("expected single reply") };
+                tx.send(Ok(Message::ControlSettingsResult(nova_proto::ControlSettingsResult { persona: "neutral".into() }))).unwrap();
+            }
+        };
+        let calls = async {
+            assert_eq!(client.settings_get().await.unwrap(), "neutral");
+            assert_eq!(client.settings_set("neutral").await.unwrap(), "neutral");
+            assert!(client.settings_set("gentle").await.is_err());
+        };
+        tokio::join!(server, calls);
+    }
+
+    #[tokio::test]
     async fn conversations_use_dedicated_requests_and_return_results() {
         let (requests, mut rx) = mpsc::channel::<Request>(4);
         let (cancellations, _) = mpsc::channel(1);
@@ -1026,7 +1088,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, presence };
+        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, presence };
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
         let new: nova_proto::Value = r#"{"id":"new"}"#.parse().unwrap();
         let old: nova_proto::Value = r#"{"id":"old","messages":[{"role":"user","text":"hi"},{"role":"assistant","text":"hello"}]}"#.parse().unwrap();
@@ -1059,7 +1121,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, presence };
+        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, presence };
         let id: nova_proto::Value = r#"{"id":"i"}"#.parse().unwrap();
         let switch: nova_proto::Value = r#"{"id":"i","messages":[]}"#.parse().unwrap();
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();

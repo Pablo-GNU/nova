@@ -25,12 +25,10 @@ fn read_existing(state: &Path) -> io::Result<Option<Settings>> {
     Ok(Some(settings))
 }
 
-#[allow(dead_code)] // Used by the settings control handler.
 pub(crate) fn get(state: &Path) -> io::Result<String> {
     Ok(read_existing(state)?.map_or_else(|| "gentleman".into(), |settings| settings.persona))
 }
 
-#[allow(dead_code)] // Used by the settings control handler.
 pub(crate) fn set(state: &Path, env: &BrainEnv, persona: &str) -> io::Result<()> {
     if !valid(persona) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid persona"));
