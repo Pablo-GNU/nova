@@ -108,16 +108,33 @@ static WIDGET_ENABLED: AtomicBool = AtomicBool::new(true);
 static WIDGET_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 struct WidgetMenu(MenuItem<tauri::Wry>);
 
+fn apply_widget_then_persist(enabled: bool, apply: impl FnOnce(bool), persist: impl FnOnce(bool) -> Result<(), String>) -> Result<(), String> {
+    apply(enabled);
+    persist(enabled).map_err(|_| "No se pudo guardar la preferencia del widget.".to_string())
+}
+
 fn set_widget(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
     let _guard = WIDGET_LOCK.lock().map_err(|_| "No se pudo guardar la preferencia del widget.".to_string())?;
-    save_avatar_visibility(enabled).map_err(|_| "No se pudo guardar la preferencia del widget.".to_string())?;
+    apply_widget_then_persist(enabled, |enabled| {
     WIDGET_ENABLED.store(enabled, Ordering::SeqCst);
     if let Some(menu) = app.try_state::<WidgetMenu>() {
         if let Err(error) = menu.0.set_text(tray::avatar_label(enabled)) { eprintln!("No se pudo actualizar el menú del widget: {error}"); }
     }
     sync_widget(app);
     if let Err(error) = app.emit_to("main", "widget-changed", enabled) { eprintln!("No se pudo comunicar el cambio del widget: {error}"); }
-    Ok(())
+    }, save_avatar_visibility)
+}
+
+#[cfg(test)]
+#[test]
+fn widget_applies_before_failed_persistence() {
+    let value = std::cell::Cell::new(false);
+    let result = apply_widget_then_persist(true, |v| value.set(v), |v| {
+        assert!(v && value.get());
+        Err("disk".into())
+    });
+    assert!(value.get());
+    assert_eq!(result.unwrap_err(), "No se pudo guardar la preferencia del widget.");
 }
 static PENDING: AtomicBool = AtomicBool::new(false);
 static UNSEEN: AtomicBool = AtomicBool::new(false);

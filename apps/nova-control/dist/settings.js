@@ -3,21 +3,29 @@ function create({invoke}) {
   const el = id => document.getElementById(`settings-${id}`);
   const openButton = el('open'), dialog = el('dialog'), closeButton = el('close');
   const widget = el('widget'), autostart = el('autostart'), status = el('status');
-  let busy = false, returnFocus = null, widgetValue = false, autostartValue = false, ready = false;
-  function update() { widget.disabled = busy || !ready; autostart.disabled = busy || !ready; }
-  function errorMessage(error) {
-    status.textContent = String(error); status.dataset.state = 'error';
-  }
+  const autostartError = document.createElement('span');
+  autostartError.id = 'settings-autostart-error';
+  autostartError.setAttribute('role', 'status');
+  autostart.insertAdjacentElement('afterend', autostartError);
+  let busy = false, returnFocus = null, widgetValue = false, autostartValue = false;
+  let widgetReady = false, autostartReady = false;
+  function update() { widget.disabled = busy || !widgetReady; autostart.disabled = busy || !autostartReady; }
+  function errorMessage(error) { status.textContent = String(error); status.dataset.state = 'error'; }
   function clearError() { status.textContent = ''; status.dataset.state = ''; }
   async function open() {
     if (!dialog.hidden || busy) return;
     returnFocus = document.activeElement || openButton;
-    dialog.hidden = false; closeButton.focus(); ready = false; busy = true; update(); clearError();
+    dialog.hidden = false; closeButton.focus(); widgetReady = autostartReady = false; busy = true; update(); clearError();
+    autostartError.textContent = '';
     try {
       const value = await invoke('settings_get');
-      widget.checked = widgetValue = value.widget;
-      autostart.checked = autostartValue = value.autostart;
-      ready = true;
+      widget.checked = widgetValue = value.widget; widgetReady = true;
+      if (value.autostart.error) autostartError.textContent = value.autostart.error;
+      else {
+        autostart.checked = autostartValue = value.autostart.state === 'enabled';
+        autostartReady = true;
+        if (value.autostart.state === 'mismatch') autostartError.textContent = 'Apunta a otra copia de Nova';
+      }
     } catch (error) { errorMessage(error); }
     finally { busy = false; update(); }
   }
@@ -27,22 +35,23 @@ function create({invoke}) {
     if (returnFocus && returnFocus.focus) returnFocus.focus();
   }
   async function change(control, name) {
-    if (busy || !ready) return;
-    const enabled = control.checked;
+    if (busy || (name === 'widget' ? !widgetReady : !autostartReady)) return;
+    const enabled = control.checked, focused = document.activeElement === control;
     busy = true; update(); clearError();
     try {
       if (name === 'widget') { await invoke('settings_set_widget', {enabled}); widgetValue = enabled; }
-      else { await invoke('settings_set_autostart', {enabled}); autostartValue = enabled; }
+      else { await invoke('settings_set_autostart', {enabled}); autostartValue = enabled; autostartError.textContent = ''; }
     } catch (error) {
       control.checked = name === 'widget' ? widgetValue : autostartValue;
       errorMessage(error);
-    } finally { busy = false; update(); }
+    } finally { busy = false; update(); if (focused && !dialog.hidden) control.focus(); }
   }
   openButton.addEventListener('click', open);
   closeButton.addEventListener('click', close);
   widget.addEventListener('change', () => change(widget, 'widget'));
   autostart.addEventListener('change', () => change(autostart, 'autostart'));
-  dialog.addEventListener('keydown', event => {
+  document.addEventListener('keydown', event => {
+    if (dialog.hidden) return;
     if (event.key === 'Escape') { event.preventDefault(); close(); return; }
     if (event.key !== 'Tab') return;
     const focusable = [closeButton, widget, autostart].filter(item => !item.disabled && !item.hidden);
