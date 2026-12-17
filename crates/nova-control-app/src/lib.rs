@@ -1,3 +1,5 @@
+pub mod audio;
+
 use nova_control_core::{ChatEvent, Status};
 pub use nova_proto::{ControlTurnEvent, ControlTurnEventKind};
 use serde::{Deserialize, Serialize};
