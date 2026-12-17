@@ -594,6 +594,7 @@ async fn start_with_hello_policy_and_announcements(
             let operator_shared = shared.clone();
             let brain_watch = brain_watch.clone();
             let brain_override = brain_override.clone();
+            let speech = speech.clone();
             let mut operator_shutdown = shutdown.clone();
             tasks.spawn(async move {
                 let mut connections = JoinSet::new();
@@ -662,7 +663,7 @@ async fn start_with_hello_policy_and_announcements(
                     }));
                 },
                 result = listener.accept() => match result {
-                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout, (brain_watch.clone(), brain_override.clone(), brain_restart.clone()), turns.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))); },
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout, (brain_watch.clone(), brain_override.clone(), brain_restart.clone()), turns.clone(), speech.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))); },
                     Err(e) => {
                         eprintln!("accept: {e}");
                         tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
@@ -1095,7 +1096,7 @@ async fn connection(
     mut shutdown: watch::Receiver<bool>,
     mut gate: Option<watch::Receiver<bool>>,
     handoff: Option<Arc<tokio::sync::Notify>>,
-    (policy, heartbeat_send_timeout, brain, turns, conn): (HelloPolicy, Duration, BrainSources, crate::services::turns::TurnHub, u64),
+    (policy, heartbeat_send_timeout, brain, turns, speech, conn): (HelloPolicy, Duration, BrainSources, crate::services::turns::TurnHub, Arc<crate::services::speech::SpeechService>, u64),
 ) {
     let setup = async {
         let mut session = acceptor.accept(tcp).await?;
@@ -1106,7 +1107,7 @@ async fn connection(
     let peer = session.peer().expect("TLS peer");
     let id = peer.id.clone();
     if peer.role == nova_proto::Role::Control {
-        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, conn, accepted_minor).await;
+        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, conn, accepted_minor).await;
         return;
     }
     let replaced = Arc::new(Notify::new());
@@ -1459,6 +1460,7 @@ async fn control_connection(
     heartbeat_send_timeout: Duration,
     brain: BrainSources,
     turns: crate::services::turns::TurnHub,
+    _speech: Arc<crate::services::speech::SpeechService>,
     conn: u64,
     minor: u64,
 ) {
