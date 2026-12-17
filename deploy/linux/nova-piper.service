@@ -1,0 +1,19 @@
+[Unit]
+Description=Nova Piper text-to-speech
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/share/nova-speech/venv/bin/python -m wyoming_piper --uri tcp://127.0.0.1:10200 --voice es_ES-davefx-medium --data-dir %h/.local/share/nova-speech/piper --download-dir %h/.local/share/nova-speech/piper
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/nova-speech
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=default.target

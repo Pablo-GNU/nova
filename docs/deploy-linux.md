@@ -25,6 +25,22 @@ The core unit protects the rest of the filesystem, while allowing writes to its 
 
    Alternatively, rerun the installer with `--enable` **after** editing the env file. Without `--enable` the installer never enables or starts a service. Linger starts the user manager at boot without login; arrange it separately with an administrator.
 
+## Speech services (voice)
+
+On the homelab, the optional user services run resident CPU-based faster-whisper speech-to-text and Piper text-to-speech. They listen only on localhost, at TCP ports 10300 and 10200 respectively. Core works without them; voice is unavailable when they are stopped.
+
+As the core user, install the services and models (requires `python3` with `venv` and pip, `curl`, network access, and a running systemd user manager):
+
+```sh
+sh deploy/linux/install-speech.sh
+# To enable and start or restart both services explicitly:
+sh deploy/linux/install-speech.sh --enable
+```
+
+The installer bootstraps uv in `~/.local/share/nova-speech/uv`, uses it to install Python 3.12 and create the speech venv, installs the Wyoming packages, downloads Spanish and English Piper voices, and pre-downloads the Whisper small model. It prints the installed package versions. New installations resolve the latest versions; existing installations retain already-satisfied versions. To pin versions, record the printed versions and install exact versions with `~/.local/share/nova-speech/uv/bin/uv pip install --python ~/.local/share/nova-speech/venv/bin/python 'wyoming-faster-whisper==VERSION' 'wyoming-piper==VERSION'`, replacing each `VERSION` with the desired version. The model downloads and first installation can take time and disk space.
+
+Inspect logs with `journalctl --user -u nova-whisper.service -b` and `journalctl --user -u nova-piper.service -b`. Core only wants these services; their failure does not prevent core from starting.
+
 ## Each Linux client
 
 1. As the target desktop user, install the built `nova-client`:

@@ -1,7 +1,7 @@
 [Unit]
 Description=Nova core
-After=network-online.target
-Wants=network-online.target
+After=network-online.target nova-whisper.service nova-piper.service
+Wants=network-online.target nova-whisper.service nova-piper.service
 
 [Service]
 EnvironmentFile=%h/.config/nova/core.env
