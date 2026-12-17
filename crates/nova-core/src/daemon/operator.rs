@@ -369,10 +369,10 @@ mod server {
     }
 
     fn read_speech_wav(path: &str) -> Result<crate::services::speech::Pcm, crate::services::ServiceError> {
-        use std::io::Read;
-        let invalid = || crate::services::ServiceError { code: "invalid".into(), message: "invalid or oversized WAV (expected PCM16 16 kHz mono, at most 30 seconds)".into() };
-        const LIMIT: u64 = 1_000_000;
-        let file = std::fs::File::open(path).map_err(|_| invalid())?;
+        use std::{io::Read, os::unix::fs::OpenOptionsExt};
+        let invalid = || crate::services::ServiceError { code: "invalid".into(), message: "invalid or oversized WAV (expected PCM16 mono 8–48 kHz, at most 30 seconds)".into() };
+        const LIMIT: u64 = 3_000_000;
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32).open(path).map_err(|_| invalid())?;
         let metadata = file.metadata().map_err(|_| invalid())?;
         if !metadata.is_file() || metadata.len() > LIMIT { return Err(invalid()); }
         let mut bytes = Vec::new();
@@ -381,7 +381,7 @@ mod server {
         let riff_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
         if riff_len.checked_add(8) != Some(bytes.len()) { return Err(invalid()); }
         let mut pos = 12usize;
-        let mut format = false;
+        let mut rate = None;
         let mut data = None;
         while pos < bytes.len() {
             if bytes.len() - pos < 8 { return Err(invalid()); }
@@ -390,19 +390,22 @@ mod server {
             let start = pos + 8;
             let end = start.checked_add(len).filter(|&end| end <= bytes.len()).ok_or_else(invalid)?;
             if kind == b"fmt " {
-                if format || len < 16 { return Err(invalid()); }
+                if rate.is_some() || len < 16 { return Err(invalid()); }
                 let f = &bytes[start..end];
-                if u16::from_le_bytes([f[0], f[1]]) != 1 || u16::from_le_bytes([f[2], f[3]]) != 1 || u32::from_le_bytes(f[4..8].try_into().unwrap()) != 16000 || u16::from_le_bytes([f[12], f[13]]) != 2 || u16::from_le_bytes([f[14], f[15]]) != 16 { return Err(invalid()); }
-                format = true;
+                let r = u32::from_le_bytes(f[4..8].try_into().unwrap());
+                if u16::from_le_bytes([f[0], f[1]]) != 1 || u16::from_le_bytes([f[2], f[3]]) != 1 || !(8000..=48000).contains(&r) || u16::from_le_bytes([f[12], f[13]]) != 2 || u16::from_le_bytes([f[14], f[15]]) != 16 { return Err(invalid()); }
+                rate = Some(r);
             } else if kind == b"data" {
-                if data.is_some() || len % 2 != 0 || len > 16000 * 30 * 2 { return Err(invalid()); }
+                if data.is_some() || len % 2 != 0 { return Err(invalid()); }
                 data = Some(&bytes[start..end]);
             }
             pos = end.checked_add(len % 2).filter(|&end| end <= bytes.len()).ok_or_else(invalid)?;
         }
-        if !format { return Err(invalid()); }
+        let rate = rate.ok_or_else(invalid)?;
         let data = data.ok_or_else(invalid)?;
-        Ok(crate::services::speech::Pcm { rate: 16000, samples: data.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect() })
+        if data.len() > rate as usize * 30 * 2 { return Err(invalid()); }
+        let samples: Vec<i16> = data.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect();
+        Ok(crate::services::speech::Pcm { rate: 16000, samples: crate::services::speech::resample::resample_s16(&samples, rate, 16000) })
     }
 
     async fn speech_request(
@@ -426,14 +429,30 @@ mod server {
                 Some("tts") => {
                     let text = request["text"].as_str().ok_or_else(|| invalid("missing text"))?;
                     let voice = match request.get("voice") { None | Some(Value::Null) => None, Some(Value::String(s)) => Some(s.as_str()), _ => return Err(invalid("invalid voice")) };
-                    let pcm = speech.tts.synthesize(text, language, voice).await?;
-                    let mut events = Vec::new();
-                    for chunk in pcm.samples.chunks(1152) {
-                        let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
-                        events.push(serde_json::json!({"id":id,"event":"audio","rate":pcm.rate,"data":STANDARD.encode(bytes)}));
+                    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+                    let synthesize = speech.tts.synthesize_stream(text, language, voice, tx);
+                    tokio::pin!(synthesize);
+                    let mut result = None;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            chunk = rx.recv() => match chunk {
+                                Some(pcm) => {
+                                    if pcm.samples.is_empty() {
+                                        write_json(writer, &serde_json::json!({"id":id,"event":"audio","rate":pcm.rate,"data":""})).await.map_err(|e| invalid(&e.to_string()))?;
+                                    }
+                                    for chunk in pcm.samples.chunks(1152) {
+                                        let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
+                                        write_json(writer, &serde_json::json!({"id":id,"event":"audio","rate":pcm.rate,"data":STANDARD.encode(bytes)})).await.map_err(|e| invalid(&e.to_string()))?;
+                                    }
+                                }
+                                None => break,
+                            },
+                            done = &mut synthesize, if result.is_none() => { result = Some(done); }
+                        }
                     }
-                    if events.is_empty() { events.push(serde_json::json!({"id":id,"event":"audio","rate":pcm.rate,"data":""})); }
-                    Ok(events)
+                    result.expect("producer must finish before channel closes")?;
+                    Ok(Vec::new())
                 }
                 _ => Err(invalid("invalid speech action")),
             }
