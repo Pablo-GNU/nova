@@ -481,7 +481,7 @@ fn exec_eof_and_termination_fields_roundtrip_and_default() {
             }
         }
     }
-    assert_eq!(PROTOCOL_MINOR, 7);
+    assert_eq!(PROTOCOL_MINOR, 8);
 }
 
 #[test]
@@ -496,17 +496,17 @@ fn chunked_write_wire_fields_and_legacy_default() {
     let value: Value = serde_json::from_str(&encode_frame(&e).unwrap()).unwrap();
     assert_eq!(value["payload"]["last"], false);
     assert_eq!(value["payload"]["transfer"], "A");
-    assert_eq!(PROTOCOL_MINOR, 7);
+    assert_eq!(PROTOCOL_MINOR, 8);
 }
 
 #[test]
 fn higher_minor_is_tolerated() {
-    assert_eq!(PROTOCOL_MINOR, 7);
-    let s = r#"{"v":1,"id":"A","node":"c","type":"hello","ref":null,"payload":{"node_id":"c","client_version":"9","protocol_version":1,"protocol_minor":8,"os":"linux","child_nodes":[],"app":"control","new_thing":true}}"#;
+    assert_eq!(PROTOCOL_MINOR, 8);
+    let s = r#"{"v":1,"id":"A","node":"c","type":"hello","ref":null,"payload":{"node_id":"c","client_version":"9","protocol_version":1,"protocol_minor":9,"os":"linux","child_nodes":[],"app":"control","new_thing":true}}"#;
     let Message::Hello(h) = decode_frame(s).unwrap().message else {
         panic!()
     };
-    assert_eq!(h.protocol_minor, 8);
+    assert_eq!(h.protocol_minor, 9);
     assert_eq!(h.app.as_deref(), Some("control"));
     assert!(h.capabilities.is_none());
     let s = r#"{"v":1,"id":"A","node":"c","type":"hello_ack","ref":"B","payload":{"accepted_version":1,"accepted_minor":3,"heartbeat_interval_secs":15,"server_time_ms":1,"features":["x"],"limits":{"max_listen_secs":30,"new_limit":1}}}"#;

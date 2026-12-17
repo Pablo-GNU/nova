@@ -116,7 +116,7 @@ enum Class {
 /// [`Message::Unknown`] carrying `fs.list` is an `fs.list` as far as the ACL is concerned.
 fn classify(t: &str) -> Class {
     match t {
-        "control.chat.push" => Class::ControlPush,
+        "control.chat.push" | "control.turn.event" => Class::ControlPush,
         "hello" | "hello_ack" | "heartbeat" | "error" => Class::Common,
         "inventory.report"
         | "exec.stream"
@@ -806,7 +806,7 @@ mod tests {
     fn control_v1_types_are_restricted_to_control_roles() {
         for kind in Message::KNOWN_TYPES
             .iter()
-            .filter(|kind| kind.starts_with("control.") && **kind != "control.chat.push")
+            .filter(|kind| kind.starts_with("control.") && !matches!(**kind, "control.chat.push" | "control.turn.event"))
         {
             let class = classify(kind);
             assert!(class == Class::ControlOnly, "{kind}");
@@ -817,6 +817,18 @@ mod tests {
             assert!(!outbound_allowed(Role::Node, &class), "{kind}");
             assert!(outbound_allowed(Role::Control, &class), "{kind}");
         }
+    }
+
+    #[test]
+    fn turn_event_is_core_to_control_only() {
+        let class = classify("control.turn.event");
+        assert!(class == Class::ControlPush);
+        assert!(!inbound_allowed(Role::Control, &class));
+        assert!(!inbound_allowed(Role::Node, &class));
+        assert!(dialer_inbound_allowed(Role::Control, &class));
+        assert!(!dialer_inbound_allowed(Role::Node, &class));
+        assert!(outbound_allowed(Role::Control, &class));
+        assert!(!outbound_allowed(Role::Node, &class));
     }
 
     #[test]

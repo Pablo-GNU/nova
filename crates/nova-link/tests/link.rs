@@ -205,7 +205,7 @@ async fn hello_equal_and_higher_minor() {
     assert_eq!(s.peer().unwrap().id, "n");
     assert!(c.peer().is_none());
     // a peer that speaks a higher minor is tolerated: accepted = min(both)
-    let (_, _, n) = setup(&w, "n", PkiRole::Node, hello("n", 7, None)).await;
+    let (_, _, n) = setup(&w, "n", PkiRole::Node, hello("n", PROTOCOL_MINOR + 1, None)).await;
     assert_eq!(n.accepted_minor, PROTOCOL_MINOR);
 }
 

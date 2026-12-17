@@ -151,7 +151,7 @@ fn cancel_roundtrip_and_validation() {
         envelope("control.text.cancel", json!({"ref":""})).refusal(),
         Some(ErrorCode::Invalid)
     );
-    assert_eq!(PROTOCOL_MINOR, 7);
+    assert_eq!(PROTOCOL_MINOR, 8);
 }
 
 #[test]
@@ -176,6 +176,40 @@ fn proactive_messages_round_trip() {
         assert!(!matches!(e.message, Message::Unknown(_)), "{kind}");
         assert_eq!(e.refusal(), None);
         assert_eq!(decode_frame(&encode_frame(&e).unwrap()).unwrap(), e);
+    }
+}
+
+#[test]
+fn turn_events_and_reply_turn_ids_round_trip() {
+    for (kind, extra) in [
+        ("queued", json!({"position":0})),
+        ("user", json!({"text":"hello"})),
+        ("started", json!({})),
+        ("delta", json!({"text":"part"})),
+        ("tool", json!({"tool":"search"})),
+        ("final", json!({"text":"done","aborted":false})),
+        ("error", json!({"code":"internal","message":"failed"})),
+        ("cancelled", json!({})),
+    ] {
+        let mut payload = json!({"turn_id":42,"origin":"client","kind":kind,"conversation_id":"c"});
+        payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let event = envelope("control.turn.event", payload.clone());
+        assert!(!matches!(event.message, Message::Unknown(_)), "{kind}");
+        assert_eq!(event.refusal(), None);
+        let encoded = encode_frame(&event).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap()["payload"], payload);
+        assert_eq!(decode_frame(&encoded).unwrap(), event);
+    }
+    let minimal = json!({"turn_id":0,"origin":"nova","kind":"started"});
+    let event = envelope("control.turn.event", minimal.clone());
+    assert_eq!(serde_json::from_str::<Value>(&encode_frame(&event).unwrap()).unwrap()["payload"], minimal);
+    let bad = json!({"v":1,"id":"a","node":"n","type":"control.turn.event","payload":{"turn_id":1,"origin":"nova","kind":"future"}}).to_string();
+    assert!(decode_frame(&bad).is_err());
+    for payload in [json!({"ref":"a","kind":"final"}), json!({"ref":"a","kind":"final","turn_id":42})] {
+        let reply = envelope("control.text.reply", payload.clone());
+        let encoded = encode_frame(&reply).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap()["payload"], payload);
+        assert_eq!(decode_frame(&encoded).unwrap(), reply);
     }
 }
 

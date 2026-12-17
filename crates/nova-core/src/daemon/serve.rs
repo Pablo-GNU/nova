@@ -1439,6 +1439,7 @@ async fn control_chat(
             Some(request_id.to_string()),
             Message::ControlTextReply(ControlTextReply {
                 r#ref: request_id.into(),
+                turn_id: None,
                 kind,
                 text,
                 tool,

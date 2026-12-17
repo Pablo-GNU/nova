@@ -122,9 +122,10 @@ messages! {
     ControlBrainResult(ControlBrainResult) = "control.brain.result" ["result"],
     ControlPresence(ControlPresence) = "control.presence" ["active"],
     ControlChatPush(ControlChatPush) = "control.chat.push" ["chat_id", "kind", "text", "aborted", "code", "message", "origin", "asks"],
+    ControlTurnEvent(ControlTurnEvent) = "control.turn.event" ["conversation_id", "turn_id", "origin", "kind", "text", "tool", "aborted", "code", "message", "position"],
     ControlTextInput(ControlTextInput) = "control.text.input" ["text", "timeout_secs"],
     ControlTextCancel(ControlTextCancel) = "control.text.cancel" ["ref"],
-    ControlTextReply(ControlTextReply) = "control.text.reply" ["ref", "kind", "text", "tool", "aborted", "code", "message"],
+    ControlTextReply(ControlTextReply) = "control.text.reply" ["ref", "kind", "text", "tool", "aborted", "code", "message", "turn_id"],
     ControlAttentionList(ControlAttentionList) = "control.attention.list" ["all"],
     ControlAttentionListResult(ControlAttentionListResult) = "control.attention.list.result" ["items", "counts"],
     ControlAttentionResolve(ControlAttentionResolve) = "control.attention.resolve" ["attention_id", "note", "dismiss"],
@@ -627,6 +628,41 @@ pub struct ControlChatPush {
     pub asks: Option<Vec<PushAsk>>,
 }
 
+/// One event in the core-to-control shared turn stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlTurnEventKind {
+    Queued,
+    User,
+    Started,
+    Delta,
+    Tool,
+    Final,
+    Error,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlTurnEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    pub turn_id: u64,
+    pub origin: String,
+    pub kind: ControlTurnEventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aborted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<u32>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlTextReplyKind {
@@ -639,6 +675,8 @@ pub enum ControlTextReplyKind {
 pub struct ControlTextReply {
     #[serde(rename = "ref")]
     pub r#ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
     pub kind: ControlTextReplyKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,

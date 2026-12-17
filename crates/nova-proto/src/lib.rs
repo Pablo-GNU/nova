@@ -30,9 +30,9 @@ pub use serde_json::Value;
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.7).
+/// Highest minor version this crate speaks (wire 1.8).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 7;
+pub const PROTOCOL_MINOR: u64 = 8;
 
 /// Maximum UTF-8 bytes in a brain conversation ID, cursor or title.
 pub const MAX_BRAIN_FIELD_BYTES: usize = 4096;
