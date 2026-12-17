@@ -49,6 +49,19 @@ async function snapshotQueue() {
   handlers['conversation-sync']({payload:{}}); await new Promise(resolve=>setImmediate(resolve));
   assert.equal(elements.form.children[0].textContent,'');
 }
+async function versionGap() {
+  const ids=['stage','avatar','bubble','message','choices','badge','input','feedback','pablo','gentle','tail','tails','attention-icon','bubble-title','form','open-main'];
+  const elements=Object.fromEntries(ids.map(id=>[id,new Element()])); const doc=new Element();
+  doc.getElementById=id=>elements[id]; doc.createElement=()=>new Element();
+  const view=mount(doc,{send:async()=>{}}), handlers={}; let snapshots=0;
+  await connect(view,async(t,cb)=>{handlers[t]=cb;},async()=>({transcript_version:++snapshots===1?0:3,messages:[]}));
+  handlers['chat-event']({payload:{kind:'delta',chat_id:'1',version:1,text:'Hola'}});
+  handlers['chat-event']({payload:{kind:'delta',chat_id:'1',version:2,text:' mundo'}});
+  assert.equal(view.getState().lastMessage,'Hola mundo');
+  handlers['chat-event']({payload:{kind:'delta',chat_id:'1',version:4,text:'!'}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(snapshots,2,'version gap requests snapshot');
+}
 async function clicks() {
   const ids=['stage','avatar','bubble','message','choices','badge','input','feedback','pablo','gentle','tail','tails','attention-icon','bubble-title','form','open-main'];
   const elements=Object.fromEntries(ids.map(id=>[id,new Element()])); const doc=new Element();
@@ -64,4 +77,4 @@ async function clicks() {
   assert.deepEqual(calls,['answer','resolve','resolve']); assert.deepEqual(elements.choices.children,[]);
   assert.equal(view.getState().badgeCount,0); assert.equal(elements['bubble-title'].textContent,'Nova · Reposo');
 }
-(async()=>{for(const test of [retries,reconnect,conversationRefresh,snapshotQueue,clicks]) { try { await test(); console.log(test.name+' passed'); } catch(e) { console.error(test.name, e); process.exitCode=1; } }})();
+(async()=>{for(const test of [retries,reconnect,conversationRefresh,snapshotQueue,versionGap,clicks]) { try { await test(); console.log(test.name+' passed'); } catch(e) { console.error(test.name, e); process.exitCode=1; } }})();

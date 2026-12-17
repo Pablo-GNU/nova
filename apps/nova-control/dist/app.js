@@ -234,6 +234,7 @@ window.addEventListener('resize', () => Comic.relayout());
 function upsert(value) {
   if (Number.isSafeInteger(value.version)) {
     if (value.version <= lastVersion) return null;
+    if (lastVersion >= 0 && value.version > lastVersion + 1 && !Array.isArray(value.messages)) void refreshConversation();
     lastVersion = value.version;
   }
   let changed = false, matched = false;

@@ -74,6 +74,7 @@
       }
       }
     }
+    if (view.setRefresh) view.setRefresh(() => { void refresh(); });
     await refresh();
   }
   return {createTransport, connect};

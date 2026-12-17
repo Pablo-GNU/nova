@@ -78,7 +78,7 @@
     const form=doc.getElementById('form'), caption=doc.createElement('span');
     caption.setAttribute('role','status'); form.append(caption);
     const turns=new Map(), ownIds=new Set();
-    let lastVersion=-1, online=true, pairing=false;
+    let lastVersion=-1, online=true, pairing=false, requestRefresh=()=>{};
     function controls() { input.disabled=!online || pairing; }
     function queueCaption() {
       const queued=[...turns.values()].filter(turn=>ownIds.has(turn.id) && turn.status==='queued').pop();
@@ -87,6 +87,7 @@
     function upsert(value) {
       if (Number.isSafeInteger(value.version)) {
         if (value.version<=lastVersion) return false;
+        if (lastVersion>=0 && value.version>lastVersion+1 && !Array.isArray(value.messages)) requestRefresh();
         lastVersion=value.version;
       }
       let matched=false;
@@ -233,7 +234,7 @@
     if (typeof window !== 'undefined') window.addEventListener('storage',e=>{if(e.key==='nova.avatar')theme();});
     if (typeof ResizeObserver !== 'undefined') { const observer=new ResizeObserver(layout); observer.observe(stage); observer.observe(bubble); }
     theme();render();
-    return {resetSnapshot(){state=reduceAvatar(undefined,{}); turns.clear(); ownIds.clear(); queueCaption(); lastVersion=-1; streaming=false; replyStreams.clear(); updateBadge(); render();},snapshotVersion(version){if(Number.isSafeInteger(version)) lastVersion=version;},snapshotPush(payload){
+    return {setRefresh(callback){requestRefresh=callback;},resetSnapshot(){state=reduceAvatar(undefined,{}); turns.clear(); ownIds.clear(); queueCaption(); lastVersion=-1; streaming=false; replyStreams.clear(); updateBadge(); render();},snapshotVersion(version){if(Number.isSafeInteger(version)) lastVersion=version;},snapshotPush(payload){
       if (payload.kind !== 'final') return;
       if (!Array.isArray(payload.asks) || !payload.asks.length) unread++;
       if (busy()) {

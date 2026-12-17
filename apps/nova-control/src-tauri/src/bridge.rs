@@ -54,6 +54,11 @@ struct Chats {
     gate: super::transcript::Gate,
 }
 impl Chats {
+    fn add_event_messages(&self, value: &mut Value) {
+        if self.version % 64 == 0 || !matches!(value["kind"].as_str(), Some("delta" | "tool" | "queued")) {
+            value["messages"] = self.messages();
+        }
+    }
     fn begin_conversation(&mut self) -> bool {
         if !self.gate.start_mutation() { return false; }
         self.conversation_uncertain = true;
@@ -340,6 +345,10 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     }
     Ok(())
 }
+fn resync_backoff(attempt: usize) -> Option<u64> {
+    // Three attempts: start immediately, then wait 250 ms and 1 s; no 4 s wait.
+    [0, 250, 1000].get(attempt).copied()
+}
 async fn resync_conversation(app: &tauri::AppHandle, client: &ControlClient) {
     let revision = {
         let state = app.state::<Bridge>();
@@ -347,11 +356,30 @@ async fn resync_conversation(app: &tauri::AppHandle, client: &ControlClient) {
         if chats.mutation_in_progress { return; }
         chats.conversation_revision
     };
-    if let Ok(history) = client.conversation_history().await {
+    for attempt in 0..3 {
+        let delay = resync_backoff(attempt).unwrap();
+        if delay > 0 { tokio::time::sleep(std::time::Duration::from_millis(delay)).await; }
+        {
+            let state = app.state::<Bridge>();
+            let chats = state.chats.lock().unwrap();
+            if chats.mutation_in_progress || chats.conversation_revision != revision { return; }
+        }
+        let result = client.conversation_history().await.map(|history| json!(history)).map_err(|error| error.to_string());
         let state = app.state::<Bridge>();
         let mut chats = state.chats.lock().unwrap();
-        if !chats.mutation_in_progress && chats.conversation_revision == revision && chats.apply_history(&json!(history)).is_ok() {
-            let _ = app.emit("conversation-sync", json!({"version":chats.version}));
+        if chats.mutation_in_progress || chats.conversation_revision != revision { return; }
+        let result = result.and_then(|history| chats.apply_history(&history));
+        match result {
+            Ok(()) => {
+                let _ = app.emit("conversation-sync", json!({"version":chats.version}));
+                let _ = app.emit("conversation-uncertain", json!({"uncertain":false}));
+                return;
+            }
+            Err(error) => eprintln!("conversation history resync attempt {} failed: {}", attempt + 1, error),
+        }
+        if attempt == 2 {
+            chats.conversation_uncertain = true;
+            let _ = app.emit("conversation-uncertain", json!({"uncertain":true, "reason":UNCERTAIN_REASON}));
         }
     }
 }
@@ -459,7 +487,8 @@ fn turn_event(app: &tauri::AppHandle, event: nova_control_app::ControlTurnEvent)
     }
     chats.version += 1;
     let kind = match event.kind { Kind::Queued => "queued", Kind::User => "user", Kind::Started => "started", Kind::Delta => "delta", Kind::Tool => "tool", Kind::Final => "final", Kind::Error | Kind::Cancelled => "error" };
-    let mut value = json!({"kind":kind, "chat_id":id, "version":chats.version, "text":event.text, "tool":event.tool, "aborted":event.aborted, "code":event.code, "message":event.message, "position":event.position, "messages":chats.messages()});
+    let mut value = json!({"kind":kind, "chat_id":id, "version":chats.version, "text":event.text, "tool":event.tool, "aborted":event.aborted, "code":event.code, "message":event.message, "position":event.position});
+    chats.add_event_messages(&mut value);
     if event.kind == Kind::Cancelled { value["code"] = json!("cancelled"); value["message"] = json!("cancelled"); }
     let _ = app.emit("chat-event", value);
 }
@@ -487,7 +516,7 @@ fn chat_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) -> bool {
     chats.version += 1;
     value["version"] = json!(chats.version);
     value["chat_id"] = json!(id);
-    value["messages"] = chats.messages();
+    chats.add_event_messages(&mut value);
     let _ = app.emit("chat-event", value);
     done
 }
@@ -516,7 +545,9 @@ fn own_turn_reply(app: &tauri::AppHandle, id: u64, event: ChatEvent) -> bool {
     if done { chats.streams.remove(&id.to_string()); }
     if !seen {
         chats.version += 1;
-        let _ = app.emit("chat-event", json!({"kind":kind,"chat_id":id.to_string(),"version":chats.version,"text":text,"tool":tool,"aborted":aborted,"code":code,"message":message,"messages":chats.messages()}));
+        let mut value = json!({"kind":kind,"chat_id":id.to_string(),"version":chats.version,"text":text,"tool":tool,"aborted":aborted,"code":code,"message":message});
+        chats.add_event_messages(&mut value);
+        let _ = app.emit("chat-event", value);
     }
     done
 }
@@ -734,6 +765,31 @@ pub async fn resolve_ask(app: tauri::AppHandle, attention_id: i64) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_payloads_and_periodic_snapshots() {
+        let mut chats = Chats::default();
+        chats.version = 1;
+        let mut delta = json!({"kind":"delta"});
+        chats.add_event_messages(&mut delta);
+        assert!(delta.get("messages").is_none());
+        let mut final_event = json!({"kind":"final"});
+        chats.add_event_messages(&mut final_event);
+        assert!(final_event["messages"].is_array());
+        for kind in ["queued", "tool"] {
+            let mut value = json!({"kind":kind});
+            chats.add_event_messages(&mut value);
+            assert!(value.get("messages").is_none());
+        }
+        chats.version = 64;
+        chats.add_event_messages(&mut delta);
+        assert!(delta["messages"].is_array());
+    }
+
+    #[test]
+    fn resync_attempt_schedule_is_bounded() {
+        assert_eq!((0..4).map(resync_backoff).collect::<Vec<_>>(), vec![Some(0), Some(250), Some(1000), None]);
+    }
 
     #[test]
     fn lagged_broadcast_requests_resync_and_closed_stops() {
