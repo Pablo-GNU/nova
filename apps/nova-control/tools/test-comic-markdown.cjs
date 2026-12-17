@@ -11,4 +11,7 @@ assert.equal(render('one\ntwo\n- first\n- second\n1. third\n2. fourth'), 'one<br
 assert.equal(render('[link](https://example.com)'), '[link](https://example.com)');
 assert.equal(render('`**literal**`'), '<code>**literal**</code>');
 assert.equal(render('- one\nafter\nnext'), '<ul><li>one</li></ul>after<br>next');
-console.log('markdown: 6 passed');
+assert.equal(render('| Nodo | Estado |\n| :--- | ---: |\n| **uno** | `a|b` |'), '<table><thead><tr><th style="text-align:left"> Nodo </th><th style="text-align:right"> Estado </th></tr></thead><tbody><tr><td style="text-align:left"> <strong>uno</strong> </td><td style="text-align:right"> <code>a|b</code> </td></tr></tbody></table>');
+assert.equal(render('uno | dos'), 'uno | dos');
+assert.match(render('| <img> | x |\n| --- | --- |\n| & | y |'), /&lt;img&gt;.*&amp;/);
+console.log('markdown: 9 passed');

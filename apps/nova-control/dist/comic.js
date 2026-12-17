@@ -7,7 +7,32 @@ function renderMarkdown(text) {
     (_, code, bold, italic) => code !== undefined ? `<code>${code}</code>` :
       bold !== undefined ? `<strong>${bold}</strong>` : `<em>${italic}</em>`);
   let result = '', list = null, previousText = false;
-  for (const line of escaped.split('\n')) {
+  const lines = escaped.split('\n');
+  // Split on pipes outside code spans; escaping has already happened above.
+  const cells = line => {
+    line = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+    const out = []; let cell = '', code = false;
+    for (const ch of line) {
+      if (ch === '`') code = !code;
+      if (ch === '|' && !code) { out.push(cell); cell = ''; } else cell += ch;
+    }
+    out.push(cell); return out;
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i], header = cells(line), separator = i + 1 < lines.length ? cells(lines[i+1]) : [];
+    if (line.includes('|') && header.length === separator.length && separator.every(c => /^\s*:?-{3,}:?\s*$/.test(c))) {
+      if (list) { result += `</${list}>`; list = null; }
+      if (previousText) result += '<br>';
+      const align = separator.map(c => { c = c.trim(); return c.startsWith(':') && c.endsWith(':') ? 'center' : c.startsWith(':') ? 'left' : c.endsWith(':') ? 'right' : ''; });
+      const attr = n => align[n] ? ` style="text-align:${align[n]}"` : '';
+      result += '<table><thead><tr>' + header.map((c,n) => `<th${attr(n)}>${inline(c)}</th>`).join('') + '</tr></thead><tbody>';
+      i++;
+      while (i + 1 < lines.length && lines[i+1].includes('|') && lines[i+1].trim()) {
+        const row = cells(lines[++i]);
+        result += '<tr>' + header.map((_, n) => `<td${attr(n)}>${inline(row[n] || '')}</td>`).join('') + '</tr>';
+      }
+      result += '</tbody></table>'; previousText = false; continue;
+    }
     const match = line.match(/^\s*(?:(-)|\d+\.)\s+(.+)$/);
     const kind = match ? (match[1] ? 'ul' : 'ol') : null;
     if (list && list !== kind) { result += `</${list}>`; list = null; }
@@ -58,8 +83,8 @@ function gentlemanSidePoint(box){return {x:box.x+box.width*.994,y:box.y+box.heig
 const GENTLE_EYES={leftRight:149,rightLeft:174,centerY:69,imageWidth:320,imageHeight:207};
 function mouthPoint(box,gentle){const e=GENTLE_EYES;return {x:box.x+box.width*(gentle?(e.leftRight+e.rightLeft)/(2*e.imageWidth):.814),y:box.y+box.height*(gentle?((e.imageWidth-e.imageHeight)/2+e.centerY)/e.imageWidth:.52)}}
 function placeNova(box,face,point,frameWidth,frameHeight,forceAbove=false){const space=frameWidth-(face.x+face.width)-14;if(!forceAbove&&space>=178){const gap=Math.min(32,space-170),width=Math.min(box.width,space-gap);return {x:face.x+face.width+gap,y:Math.max(8,Math.min(frameHeight-box.height-8,point.y-box.height/2)),width,height:box.height,mode:'side'}}const width=Math.min(box.width,frameWidth-24);return {x:Math.max(12,Math.min(point.x-35,frameWidth-width-12)),y:Math.max(8,face.y-8-box.height),width,height:box.height,mode:'above'}}
-function tailGeometry(w,h,type,tip){if(type==='nova-above'){const x=Math.max(24,Math.min(w-24,tip.x));return {x1:x-12,y1:h-3,x2:x+12,y2:h-3,tip}}const center=Math.max(24,Math.min(h-27,tip.y-35));return {x1:3,y1:center+12,x2:3,y2:center-12,tip}}
-function balloonPath(w,h,type,tip){const r=8,b=h-3,right=w-3,t=tailGeometry(w,h,type,tip);let d=`M ${r} 3 H ${right-r} V 5 H ${right} V ${b-r} H ${right-3} V ${b} `;if(type==='user')d+=`H ${right-25} L ${right-8} ${b+20} L ${right-55} ${b} `;if(type==='nova-above')d+=`H ${t.x2} L ${tip.x} ${tip.y} L ${t.x1} ${b} `;d+=`H ${r} V ${b-3} H 3 `;if(type==='nova')d+=`V ${t.y1} L ${tip.x} ${tip.y} L 3 ${t.y2} `;d+=`V ${r} H ${r} Z`;return d}
+function tailGeometry(w,h,type,tip,halfWidth=12){if(type==='nova-above'){const x=Math.max(halfWidth+12,Math.min(w-halfWidth-12,tip.x));return {x1:x-halfWidth,y1:h-3,x2:x+halfWidth,y2:h-3,tip}}const center=Math.max(24,Math.min(h-27,tip.y-35));return {x1:3,y1:center+12,x2:3,y2:center-12,tip}}
+function balloonPath(w,h,type,tip,halfWidth=12){const r=8,b=h-3,right=w-3,t=tailGeometry(w,h,type,tip,halfWidth);let d=`M ${r} 3 H ${right-r} V 5 H ${right} V ${b-r} H ${right-3} V ${b} `;if(type==='user')d+=`H ${right-25} L ${right-8} ${b+20} L ${right-55} ${b} `;if(type==='nova-above')d+=`H ${t.x2} L ${tip.x} ${tip.y} L ${t.x1} ${b} `;d+=`H ${r} V ${b-3} H 3 `;if(type==='nova')d+=`V ${t.y1} L ${tip.x} ${tip.y} L 3 ${t.y2} `;d+=`V ${r} H ${r} Z`;return d}
 const eyeCache=new WeakMap();
 function eyeOverlap(frame){if(!frame.classList.contains('gentle')||!frame.querySelector('.nova-line'))return 0;const tri=frame._eyeTriangle,img=frame.querySelector('.art img');if(!tri||!img||!img.complete||!img.naturalWidth)return 1;try{let pixels=eyeCache.get(img);if(!pixels){const canvas=document.createElement('canvas');canvas.width=img.naturalWidth;canvas.height=img.naturalHeight;const context=canvas.getContext('2d',{willReadFrequently:true});context.drawImage(img,0,0);pixels=context.getImageData(0,0,canvas.width,canvas.height);eyeCache.set(img,pixels)}const {a,b,c,sprite}=tri,scale=Math.min(sprite.width/pixels.width,sprite.height/pixels.height),left=sprite.x+(sprite.width-pixels.width*scale)/2,top=sprite.y+(sprite.height-pixels.height*scale)/2,cross=(p,u,v)=>(p.x-v.x)*(u.y-v.y)-(u.x-v.x)*(p.y-v.y),distance=(p,u,v)=>{const dx=v.x-u.x,dy=v.y-u.y,t=Math.max(0,Math.min(1,((p.x-u.x)*dx+(p.y-u.y)*dy)/(dx*dx+dy*dy)));return Math.hypot(p.x-u.x-t*dx,p.y-u.y-t*dy)};for(let y=0;y<=GENTLE_EYES.centerY+4;y++)for(let x=0;x<pixels.width;x++){if(pixels.data[(y*pixels.width+x)*4+3]<17)continue;const p={x:left+(x+.5)*scale,y:top+(y+.5)*scale},d=[cross(p,a,b),cross(p,b,c),cross(p,c,a)],inside=!(d.some(v=>v<0)&&d.some(v=>v>0));if(inside||Math.min(distance(p,a,b),distance(p,b,c),distance(p,c,a))<=2.5)return 1}return 0}catch(e){return 1}}
 function visibleRect(el,clip){const r=el.getBoundingClientRect();if(!clip)return r;const c=clip.getBoundingClientRect(),v={left:Math.max(r.left,c.left),right:Math.min(r.right,c.right),top:Math.max(r.top,c.top),bottom:Math.min(r.bottom,c.bottom)};return v.right>v.left&&v.bottom>v.top?v:null}
@@ -332,6 +357,6 @@ function measure() {
     'halfLine', 'doubleScrollbars', 'deadScrollbars', 'currentLines'];
   return Object.fromEntries(keys.map(key => [key, Number(frame.dataset[key] || 0)]));
 }
-window.Comic = {init, addHistory, setCurrent, clearCurrent, resetConversation, setState, setTheme, relayout, measure, shouldFollow, slotFor, balloonRect, renderMarkdown, refreshAsks, navigateQuestions};
+window.Comic = {balloonPath, init, addHistory, setCurrent, clearCurrent, resetConversation, setState, setTheme, relayout, measure, shouldFollow, slotFor, balloonRect, renderMarkdown, refreshAsks, navigateQuestions};
 
 })();

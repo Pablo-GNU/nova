@@ -33,12 +33,17 @@
   }
   function avatarGeometry(width, height, character, balloonHeight = 190) {
     const slot = {x:width-180,y:height-180,width:160,height:160};
-    const badge = {x:slot.x+121,y:slot.y-42,width:39,height:26};
-    const balloonWidth = Math.min(320, Math.max(1, slot.x-32));
-    const balloon = {x:slot.x-12-balloonWidth,y:slot.y-20-balloonHeight,width:balloonWidth,height:balloonHeight};
-    // The 320×207 eye image is contained and vertically centred in the 160px slot.
-    const tip = character === 'gentleman' ? {x:slot.x+80,y:slot.y+68.25} : {x:slot.x+29,y:slot.y+55};
-    return {balloon,slot,badge,tip};
+    const badge = {x:slot.x+132,y:slot.y+8,width:39,height:26};
+    const icon = {x:slot.x+112,y:slot.y+8,width:18,height:34};
+    const balloonWidth = 320;
+    const balloon = {x:slot.x+slot.width-balloonWidth,y:slot.y-32-balloonHeight,width:balloonWidth,height:balloonHeight};
+    // Both faces are centred in the slot; stop above the hood or eye image.
+    const tip = {x:slot.x+80,y:slot.y-6};
+    const tail = {x:tip.x-20,y:balloon.y+balloon.height-3,width:40,height:tip.y-(balloon.y+balloon.height-3)};
+    return {balloon,slot,badge,icon,tip,tail};
+  }
+  function contentSize(open, thinking, balloonHeight, hasBadge = false) {
+    return {width:open ? 340 : 180, height:open ? Math.min(480, Math.ceil(212 + balloonHeight)) : thinking ? 264 : 190};
   }
   function badgeSvg(count) {
     const digits = ['111101101101111','010110010010111','111001111100111','111001111001111','101101111001001','111100111001111','111100111101111','111001001001001','111101111101111','111101111001111'];
@@ -70,7 +75,18 @@
   function mount(doc, transport) {
     const stage=doc.getElementById('stage'), avatar=doc.getElementById('avatar'), bubble=doc.getElementById('bubble'), message=doc.getElementById('message'), choices=doc.getElementById('choices'), badge=doc.getElementById('badge'), input=doc.getElementById('input'), feedback=doc.getElementById('feedback');
     const controller=createController(transport);
-    let state=reduceAvatar(undefined,{}), character='linux-1';
+    let state=reduceAvatar(undefined,{}), character='linux-1', resizeTimer, lastSize='';
+    function requestSize() {
+      if (!transport.resize) return;
+      clearTimeout(resizeTimer);
+      resizeTimer=setTimeout(() => {
+        const size=contentSize(!bubble.hidden,state.state==='thinking',bubble.offsetHeight || 150,!!state.badgeCount);
+        const key=size.width+','+size.height;
+        if (key===lastSize) return;
+        lastSize=key;
+        Promise.resolve(transport.resize(size.width,size.height)).catch(error=>{lastSize='';feedback.textContent=String(error);});
+      }, 30);
+    }
     function theme() {
       try { character=localStorage.getItem('nova.avatar') === 'gentleman' ? 'gentleman' : 'linux-1'; } catch (_) {}
       stage.classList.toggle('gentle', character === 'gentleman');
@@ -82,17 +98,21 @@
       const width=stage.clientWidth,height=stage.clientHeight;
       if (!width || !height) return;
       const g=avatarGeometry(width,height,character,bubble.offsetHeight || 190), path=doc.getElementById('tail');
-      const b=g.balloon, slot=g.slot, badgeRect=g.badge;
-      for (const [el,r] of [[avatar,slot],[badge,badgeRect]]) Object.assign(el.style,{left:r.x+'px',top:r.y+'px',width:r.width+'px',height:r.height+'px'});
-      Object.assign(bubble.style,{left:b.x+'px',width:b.width+'px',bottom:(height-slot.y+20)+'px'});
-      doc.getElementById('attention-icon').style.left=(slot.x+75)+'px';
-      doc.getElementById('attention-icon').style.top=(slot.y-47)+'px';
+      const b=g.balloon, slot=g.slot;
+      for (const [el,r] of [[avatar,slot],[badge,g.badge],[doc.getElementById('attention-icon'),g.icon]]) Object.assign(el.style,{left:r.x+'px',top:r.y+'px',width:r.width+'px',height:r.height+'px'});
+      Object.assign(bubble.style,{left:b.x+'px',width:b.width+'px',bottom:(height-slot.y+32)+'px'});
       doc.getElementById('tails').setAttribute('viewBox',`0 0 ${width} ${height}`);
-      const x=b.x+b.width-30,y=slot.y-22;
-      path.setAttribute('d',character === 'gentleman' ? `M ${x-22} ${y} C ${x+26} ${y} ${slot.x+12} ${slot.y+9} ${slot.x+72} ${slot.y+12} Q ${slot.x+80} ${slot.y+12} ${g.tip.x} ${g.tip.y} Q ${slot.x+76} ${slot.y+20} ${slot.x+69} ${slot.y+20} C ${slot.x+19} ${slot.y+16} ${x+38} ${y+4} ${x+22} ${y} Z` : `M ${x-22} ${y} L ${g.tip.x} ${g.tip.y} L ${x+22} ${y} Z`);
+      const comic=typeof window !== 'undefined' && window.Comic;
+      if (comic) {
+        path.setAttribute('transform',`translate(${b.x} ${b.y})`);
+        path.setAttribute('d',comic.balloonPath(b.width,b.height,'nova-above',{x:g.tip.x-b.x,y:g.tip.y-b.y},20));
+      } else path.setAttribute('d',`M ${g.tip.x-20} ${b.y+b.height} L ${g.tip.x} ${g.tip.y} L ${g.tip.x+20} ${b.y+b.height} Z`);
+      requestSize();
     }
     function render() {
-      stage.dataset.state=state.state; message.textContent=state.lastMessage;
+      stage.dataset.state=state.state;
+      if (typeof window !== 'undefined' && window.Comic) message.innerHTML=window.Comic.renderMarkdown(state.lastMessage);
+      else message.textContent=state.lastMessage;
       doc.getElementById('bubble-title').textContent=stateLabel(state.state);
       badge.hidden=!state.badgeCount; badge.innerHTML=badgeSvg(state.badgeCount); badge.setAttribute('aria-label',state.badgeCount+' pendientes');
       choices.replaceChildren();
@@ -106,17 +126,18 @@
           choices.append(button);
         }
       }
+      layout(); requestSize();
     }
     function showTail(show) { const svg=doc.getElementById('tails'); if(show) svg.removeAttribute('hidden'); else svg.setAttribute('hidden',''); }
-    avatar.addEventListener('click',()=>{bubble.hidden=!bubble.hidden;showTail(!bubble.hidden);avatar.setAttribute('aria-expanded',String(!bubble.hidden));if(!bubble.hidden){layout();input.focus();}});
+    avatar.addEventListener('click',()=>{bubble.hidden=!bubble.hidden;showTail(!bubble.hidden);avatar.setAttribute('aria-expanded',String(!bubble.hidden));layout();requestSize();if(!bubble.hidden)input.focus();});
     doc.getElementById('form').addEventListener('submit',async e=>{e.preventDefault();const text=input.value.trim();if(!text)return;feedback.textContent='';try{await controller.send(text);input.value='';}catch(error){feedback.textContent=String(error);}});
     doc.addEventListener('contextmenu',e=>e.preventDefault()); doc.addEventListener('dragstart',e=>e.preventDefault());
     doc.addEventListener('wheel',e=>{if(e.ctrlKey)e.preventDefault();},{passive:false});
-    doc.addEventListener('keydown',e=>{const key=e.key.toLowerCase();if(key==='escape'&&!bubble.hidden){bubble.hidden=true;showTail(false);avatar.setAttribute('aria-expanded','false');avatar.focus();}if(key==='f5'||key==='f12'||(e.ctrlKey&&(['r','p','f','+','-','=','0'].includes(key)||(e.shiftKey&&['i','j','c'].includes(key)))))e.preventDefault();});
+    doc.addEventListener('keydown',e=>{const key=e.key.toLowerCase();if(key==='escape'&&!bubble.hidden){bubble.hidden=true;showTail(false);avatar.setAttribute('aria-expanded','false');layout();requestSize();avatar.focus();}if(key==='f5'||key==='f12'||(e.ctrlKey&&(['r','p','f','+','-','=','0'].includes(key)||(e.shiftKey&&['i','j','c'].includes(key)))))e.preventDefault();});
     if (typeof window !== 'undefined') window.addEventListener('storage',e=>{if(e.key==='nova.avatar')theme();});
     if (typeof ResizeObserver !== 'undefined') { const observer=new ResizeObserver(layout); observer.observe(stage); observer.observe(bubble); }
     theme();render();
     return {dispatch(event){state=reduceAvatar(state,event);render();},getState(){return state;}};
   }
-  return {reduceAvatar,avatarGeometry,createController,stateLabel,mount};
+  return {reduceAvatar,avatarGeometry,contentSize,createController,stateLabel,mount};
 });
