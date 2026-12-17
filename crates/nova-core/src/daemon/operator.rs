@@ -463,7 +463,10 @@ mod server {
                 for event in events { if write_json(writer, &event).await.is_err() { return; } }
                 let _ = write_json(writer, &serde_json::json!({"id":id,"ok":true,"event":"done"})).await;
             }
-            Err(error) => { let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":error.code,"message":error.message}})).await; }
+            Err(error) => {
+                eprintln!("operator speech id={} action={} code={}", id, request["action"].as_str().unwrap_or("<invalid>"), error.code);
+                let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":error.code,"message":error.message}})).await;
+            }
         }
     }
 

@@ -456,7 +456,7 @@ fn speech(dir: &std::path::Path, command: SpeechCommand) -> Result<i32, Box<dyn 
     let mut rate = None;
     let mut transcript = None;
     loop {
-        let event = operator.read()?;
+        let event = operator.read().map_err(|error| format!("speech {error}"))?;
         match event["event"].as_str() {
             Some("transcript") if output.is_none() && transcript.is_none() => transcript = Some(event["text"].as_str().ok_or("missing transcript")?.to_owned()),
             Some("audio") if output.is_some() => {

@@ -4,6 +4,10 @@ use tokio::io::BufReader;
 use super::{error, wyoming::{connect, read_event, write_event}, Pcm, Transcript};
 use crate::services::ServiceError;
 
+const STT_TIMEOUT_BASE: Duration = Duration::from_secs(10);
+const STT_TIMEOUT_AUDIO_FACTOR: u32 = 1;
+const STT_SAMPLE_RATE: u32 = 16000;
+
 pub enum Stt { Wyoming(WyomingStt) }
 pub struct WyomingStt { pub endpoint: String }
 impl WyomingStt { pub fn new(endpoint: String) -> Self { Self { endpoint } } }
@@ -12,7 +16,9 @@ impl Stt {
     pub async fn transcribe(&self, pcm: &Pcm, lang: Option<&str>) -> Result<Transcript, ServiceError> {
         if pcm.rate != 16000 || pcm.samples.len() > 16000 * 30 { return Err(error("invalid", "STT requires at most 30 seconds of 16 kHz PCM")); }
         let Self::Wyoming(p) = self; let stream = connect(&p.endpoint).await?;
-        tokio::time::timeout(Duration::from_secs(15), async {
+        let audio_duration = Duration::from_secs_f64(pcm.samples.len() as f64 / STT_SAMPLE_RATE as f64);
+        let timeout = STT_TIMEOUT_BASE + audio_duration * STT_TIMEOUT_AUDIO_FACTOR;
+        tokio::time::timeout(timeout, async {
             let (r, mut w) = stream.into_split(); let mut r = BufReader::new(r);
             let data = match lang { Some(l) => json!({"language": l}), None => json!({}) };
             write_event(&mut w, "transcribe", data, &[]).await.map_err(|e| error("internal", e))?;

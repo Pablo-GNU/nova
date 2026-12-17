@@ -92,8 +92,12 @@ fn config_defaults_invalid_and_loopback() {
     std::fs::write(dir.path().join("speech.json"), "not json").unwrap();
     let fallback = SpeechConfig::load(dir.path());
     assert_eq!(serde_json::to_value(fallback).unwrap(), serde_json::to_value(SpeechConfig::default()).unwrap());
-    for endpoint in ["tcp://192.0.2.1:1234", "http://127.0.0.1:1234", "tcp://example.com:1234", "tcp://127.0.0.1:0"] { assert!(!config::valid_endpoint(endpoint)); }
-    for endpoint in ["tcp://127.0.0.1:1234", "tcp://[::1]:1234", "tcp://localhost:1234"] { assert!(config::valid_endpoint(endpoint)); }
+    for endpoint in ["tcp://192.0.2.1:1234", "http://127.0.0.1:1234", "tcp://example.com:1234", "tcp://127.0.0.1:0", "tcp://localhost:1234"] { assert!(!config::valid_endpoint(endpoint)); }
+    for endpoint in ["tcp://127.0.0.1:1234", "tcp://127.12.3.4:1234", "tcp://[::1]:1234"] { assert!(config::valid_endpoint(endpoint)); }
+    std::fs::write(dir.path().join("speech.json"), r#"{"stt":{"endpoint":"tcp://localhost:10301"},"tts":{"endpoint":"tcp://localhost:10201"}}"#).unwrap();
+    let normalized = SpeechConfig::load(dir.path());
+    assert_eq!(normalized.stt.endpoint, "tcp://127.0.0.1:10301");
+    assert_eq!(normalized.tts.endpoint, "tcp://127.0.0.1:10201");
     std::fs::write(dir.path().join("speech.json"), r#"{"stt":{"endpoint":"tcp://192.0.2.1:10300"}}"#).unwrap();
     assert_eq!(SpeechConfig::load(dir.path()).stt.endpoint, "tcp://127.0.0.1:10300");
     assert_eq!(tts::guess_language("¡Hola, cómo estás!"), "es");
@@ -152,7 +156,7 @@ async fn error_bounds_and_refusal() {
     assert_eq!(tts.synthesize("hello", None, None).await.unwrap_err().code, "unavailable");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stt_timeout_without_reply() {
     let (listener, endpoint) = listener().await;
     let server = tokio::spawn(async move {
@@ -164,6 +168,27 @@ async fn stt_timeout_without_reply() {
     let stt = Stt::Wyoming(WyomingStt::new(endpoint));
     assert_eq!(stt.transcribe(&Pcm { rate: 16000, samples: vec![] }, None).await.unwrap_err().code, "timeout");
     server.abort();
+}
+
+#[tokio::test]
+async fn stt_allows_processing_time_proportional_to_audio() {
+    let (listener, endpoint) = listener().await;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+        let mut bytes = 0;
+        loop {
+            let event = read_event(&mut reader).await.unwrap();
+            bytes += event.payload.len();
+            if event.kind == "audio-stop" { break; }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs((bytes / 32000) as u64)).await;
+        write_event(&mut w, "transcript", json!({"text":"delayed"}), &[]).await.unwrap();
+    });
+    let stt = Stt::Wyoming(WyomingStt::new(endpoint));
+    assert_eq!(stt.transcribe(&Pcm { rate: 16000, samples: vec![0; 16 * 16000] }, None).await.unwrap().text, "delayed");
+    server.await.unwrap();
 }
 
 #[tokio::test]
