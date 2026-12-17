@@ -1,0 +1,168 @@
+use super::*;
+use serde_json::json;
+use tokio::{io::BufReader, net::TcpListener};
+use super::wyoming::{read_event, write_event};
+
+async fn listener() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+    (listener, endpoint)
+}
+
+#[tokio::test]
+async fn stt_sequence_and_transcript() {
+    let (listener, endpoint) = listener().await;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut r = BufReader::new(r);
+        let e = read_event(&mut r).await.unwrap();
+        assert_eq!(e.kind, "transcribe"); assert_eq!(e.data, json!({"language":"es"}));
+        let e = read_event(&mut r).await.unwrap();
+        assert_eq!(e.kind, "audio-start"); assert_eq!(e.data, json!({"rate":16000,"width":2,"channels":1}));
+        for _ in 0..2 {
+            let e = read_event(&mut r).await.unwrap();
+            assert_eq!(e.kind, "audio-chunk"); assert_eq!(e.data, json!({"rate":16000,"width":2,"channels":1}));
+            assert_eq!(e.payload.len(), 640); assert_eq!(e.payload, vec![0; 640]);
+        }
+        assert_eq!(read_event(&mut r).await.unwrap().kind, "audio-stop");
+        write_event(&mut w, "future-event", json!({}), &[1, 2]).await.unwrap();
+        write_event(&mut w, "transcript", json!({"text":"hola"}), &[]).await.unwrap();
+    });
+    let stt = Stt::Wyoming(WyomingStt::new(endpoint));
+    assert_eq!(stt.transcribe(&Pcm { rate: 16000, samples: vec![0; 640] }, Some("es")).await.unwrap().text, "hola");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn tts_sequence_and_resampling() {
+    let (listener, endpoint) = listener().await;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut r = BufReader::new(r);
+        let e = read_event(&mut r).await.unwrap();
+        assert_eq!(e.kind, "synthesize"); assert_eq!(e.data, json!({"text":"hola", "voice":{"name":"es_ES-davefx-medium"}}));
+        write_event(&mut w, "audio-start", json!({"rate":22050,"width":2,"channels":1}), &[]).await.unwrap();
+        let chunk: Vec<u8> = (0..11025).flat_map(|_| 1000i16.to_le_bytes()).collect();
+        for _ in 0..2 { write_event(&mut w, "audio-chunk", json!({}), &chunk).await.unwrap(); }
+        write_event(&mut w, "audio-stop", json!({}), &[]).await.unwrap();
+    });
+    let mut config = config::TtsConfig::default(); config.endpoint = endpoint;
+    let pcm = Tts::Wyoming(WyomingTts::new(config)).synthesize("hola", Some("es"), None).await.unwrap();
+    assert_eq!(pcm.rate, 16000); assert_eq!(pcm.samples.len(), 16000); assert!(pcm.samples.iter().all(|&s| s == 1000));
+    server.await.unwrap();
+}
+
+#[test]
+fn config_defaults_invalid_and_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let defaults = SpeechConfig::load(dir.path());
+    assert_eq!(defaults.stt.endpoint, "tcp://127.0.0.1:10300");
+    assert_eq!(defaults.tts.out_rate, 16000);
+    std::fs::write(dir.path().join("speech.json"), "not json").unwrap();
+    let fallback = SpeechConfig::load(dir.path());
+    assert_eq!(serde_json::to_value(fallback).unwrap(), serde_json::to_value(SpeechConfig::default()).unwrap());
+    for endpoint in ["tcp://192.0.2.1:1234", "http://127.0.0.1:1234", "tcp://example.com:1234", "tcp://127.0.0.1:0"] { assert!(!config::valid_endpoint(endpoint)); }
+    for endpoint in ["tcp://127.0.0.1:1234", "tcp://[::1]:1234", "tcp://localhost:1234"] { assert!(config::valid_endpoint(endpoint)); }
+    std::fs::write(dir.path().join("speech.json"), r#"{"stt":{"endpoint":"tcp://192.0.2.1:10300"}}"#).unwrap();
+    assert_eq!(SpeechConfig::load(dir.path()).stt.endpoint, "tcp://127.0.0.1:10300");
+    assert_eq!(tts::guess_language("¡Hola, cómo estás!"), "es");
+    assert_eq!(tts::guess_language("hello there"), "en");
+}
+
+#[test]
+fn invalid_config_logs_warning() {
+    const CHILD: &str = "NOVA_SPEECH_LOG_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("speech.json"), "not json").unwrap();
+        assert_eq!(SpeechConfig::load(dir.path()).tts.out_rate, 16000);
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "services::speech::integration_tests::invalid_config_logs_warning", "--nocapture"])
+        .env(CHILD, "1").output().unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("speech.json"), "{stderr}");
+    assert!(stderr.contains("using defaults"), "{stderr}");
+}
+
+#[tokio::test]
+async fn voice_selection_precedence() {
+    let (listener, endpoint) = listener().await;
+    let server = tokio::spawn(async move {
+        for expected in ["custom", "en_US-lessac-medium", "es_ES-davefx-medium", "en_US-lessac-medium"] {
+            let (stream, _) = listener.accept().await.unwrap(); let (r, mut w) = stream.into_split();
+            let e = read_event(&mut BufReader::new(r)).await.unwrap();
+            assert_eq!(e.data["voice"]["name"], expected);
+            write_event(&mut w, "audio-start", json!({"rate":16000,"width":2,"channels":1}), &[]).await.unwrap();
+            write_event(&mut w, "audio-stop", json!({}), &[]).await.unwrap();
+        }
+    });
+    let mut config = config::TtsConfig::default(); config.endpoint = endpoint;
+    let tts = Tts::Wyoming(WyomingTts::new(config));
+    for (text, lang, voice) in [("hello", Some("en"), Some("custom")), ("hello", Some("en"), None), ("hello", Some("fr"), None), ("hello", None, None)] {
+        let pcm = tts.synthesize(text, lang, voice).await.unwrap(); assert_eq!(pcm.rate, 16000); assert!(pcm.samples.is_empty());
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn error_bounds_and_refusal() {
+    let (listener, endpoint) = listener().await; drop(listener);
+    let stt = Stt::Wyoming(WyomingStt::new(endpoint.clone()));
+    let pcm = Pcm { rate: 16000, samples: vec![] };
+    assert_eq!(stt.transcribe(&pcm, None).await.unwrap_err().code, "unavailable");
+    assert_eq!(stt.transcribe(&Pcm { rate: 8000, samples: vec![] }, None).await.unwrap_err().code, "invalid");
+    assert_eq!(stt.transcribe(&Pcm { rate: 16000, samples: vec![0; 480001] }, None).await.unwrap_err().code, "invalid");
+    let mut config = config::TtsConfig::default(); config.endpoint = endpoint;
+    let tts = Tts::Wyoming(WyomingTts::new(config));
+    assert_eq!(tts.synthesize(&"é".repeat(2001), None, None).await.unwrap_err().code, "invalid");
+    assert_eq!(tts.synthesize("hello", None, None).await.unwrap_err().code, "unavailable");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stt_timeout_without_reply() {
+    let (listener, endpoint) = listener().await;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        loop { if read_event(&mut reader).await.unwrap().kind == "audio-stop" { break; } }
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    });
+    let stt = Stt::Wyoming(WyomingStt::new(endpoint));
+    assert_eq!(stt.transcribe(&Pcm { rate: 16000, samples: vec![] }, None).await.unwrap_err().code, "timeout");
+    server.abort();
+}
+
+#[tokio::test]
+async fn tts_rejects_output_over_sixty_seconds() {
+    let (listener, endpoint) = listener().await;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap(); let (r, mut w) = stream.into_split();
+        let _ = read_event(&mut BufReader::new(r)).await.unwrap();
+        write_event(&mut w, "audio-start", json!({"rate":100,"width":2,"channels":1}), &[]).await.unwrap();
+        write_event(&mut w, "audio-chunk", json!({}), &vec![0; 12002]).await.unwrap();
+    });
+    let mut config = config::TtsConfig::default(); config.endpoint = endpoint;
+    assert_eq!(Tts::Wyoming(WyomingTts::new(config)).synthesize("hello", None, None).await.unwrap_err().code, "internal");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn codec_bounds_merge_and_truncation() {
+    let mut oversized = vec![b' '; 8192]; oversized.push(b'\n');
+    assert_eq!(read_event(&mut BufReader::new(oversized.as_slice())).await.err().unwrap().kind(), std::io::ErrorKind::InvalidData);
+    // No payload follows: InvalidData rather than EOF proves the header was rejected first.
+    let header = b"{\"type\":\"chunk\",\"payload_length\":65537}\n";
+    assert_eq!(read_event(&mut BufReader::new(header.as_slice())).await.err().unwrap().kind(), std::io::ErrorKind::InvalidData);
+    let extra = br#"{"a":2,"b":3}"#;
+    let input = format!("{{\"type\":\"example\",\"data\":{{\"a\":1}},\"data_length\":{}}}\n{}", extra.len(), std::str::from_utf8(extra).unwrap());
+    let event = read_event(&mut BufReader::new(input.as_bytes())).await.unwrap();
+    assert_eq!(event.data, json!({"a":2,"b":3}));
+    for input in [b"{\"type\":\"x\"}".as_slice(), b"{\"type\":\"x\",\"payload_length\":2}\nX".as_slice(), b"{\"type\":\"x\",\"data_length\":5}\n{}".as_slice()] {
+        assert_eq!(read_event(&mut BufReader::new(input)).await.err().unwrap().kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+}

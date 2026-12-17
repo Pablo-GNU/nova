@@ -5,6 +5,7 @@ pub mod brain;
 #[allow(dead_code)] // The announcer will use this state machine.
 pub mod conversation;
 pub mod sessions;
+pub mod speech;
 pub(crate) mod settings;
 pub(crate) mod turns;
 
