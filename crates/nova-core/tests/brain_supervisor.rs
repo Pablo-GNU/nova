@@ -7,6 +7,7 @@ use tokio::sync::watch;
 fn launcher(env: &BrainEnv) {
     let path = env.launcher();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::set_permissions(&env.root, fs::Permissions::from_mode(0o700)).unwrap();
     let tmp = path.with_extension("tmp");
     let mut file = fs::File::create(&tmp).unwrap();
     file.write_all(r##"#!/bin/sh
@@ -15,7 +16,7 @@ printf '%s\n' "$@" > "$HOME/args"
 while IFS= read -r line; do
   case "$line" in
     *crash*) exit 7 ;;
-    *get_state*) id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); printf '{"id":%s,"type":"response","command":"get_state","success":true,"data":{}}\n' "$id" ;;
+    *get_state*) [ ! -f "$HOME/stall" ] || continue; id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); printf '{"id":%s,"type":"response","command":"get_state","success":true,"data":{"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}}\n' "$id" ;;
   esac
 done
 printf 'exit\n' >> "$HOME/exits"
@@ -47,6 +48,24 @@ async fn not_setup_stays_idle() {
 }
 
 #[tokio::test]
+async fn shutdown_interrupts_unanswered_startup() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let dir = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(dir.path());
+        launcher(&env);
+        fs::write(env.root.join("stall"), "").unwrap();
+        let root = env.root.clone();
+        let (shutdown, rx) = watch::channel(false);
+        let supervisor = BrainSupervisor::start(env, rx);
+        while !root.join("count").exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert!(supervisor.client().is_none());
+        shutdown.send(true).unwrap();
+        while !root.join("exits").exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert!(supervisor.client().is_none());
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn starts_restarts_and_shuts_down() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let dir = tempfile::tempdir().unwrap();
@@ -66,7 +85,7 @@ async fn starts_restarts_and_shuts_down() {
         let client = supervisor.client().unwrap();
         assert_eq!(
             client.command(json!({"type":"get_state"})).await.unwrap(),
-            json!({})
+            json!({"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true})
         );
         let _ = client.command(json!({"type":"crash"})).await;
         clients.wait_for(|v| v.is_none()).await.unwrap();
@@ -78,7 +97,7 @@ async fn starts_restarts_and_shuts_down() {
                 .command(json!({"type":"get_state"}))
                 .await
                 .unwrap(),
-            json!({})
+            json!({"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true})
         );
         assert!(
             fs::read_to_string(root.join("count"))

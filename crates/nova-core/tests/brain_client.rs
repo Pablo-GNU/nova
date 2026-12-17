@@ -27,6 +27,92 @@ async fn bounded<F: std::future::Future>(f: F) -> F::Output {
         .unwrap()
 }
 #[tokio::test]
+async fn conversation_operations_without_supervised_directory_fail_closed() {
+    bounded(async {
+        let (client, mut r, _w) = setup();
+        assert!(client.conversation_list(None).await.is_err());
+        assert!(client.conversation_switch("../../other.jsonl".into()).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(50), recv(&mut r)).await.is_err());
+    }).await
+}
+
+#[tokio::test]
+async fn compaction_override_or_invalid_state_keeps_chat_available() {
+    bounded(async {
+        for actual in [json!(false), Value::Null] {
+            let (client, mut r, mut w) = setup();
+            let peer = tokio::spawn(async move {
+                let state = recv(&mut r).await;
+                assert_eq!(state["type"], "get_state");
+                response(&mut w, &state, json!({"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":false})).await;
+                let enable = recv(&mut r).await;
+                assert_eq!(enable["type"], "set_auto_compaction");
+                response(&mut w, &enable, Value::Null).await;
+                let state = recv(&mut r).await;
+                assert_eq!(state["type"], "get_state", "setter success must be verified");
+                response(&mut w, &state, json!({"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":actual})).await;
+                let new = recv(&mut r).await;
+                assert_eq!(new["type"], "new_session");
+                response(&mut w, &new, json!({"cancelled":false})).await;
+                let state = recv(&mut r).await;
+                assert_eq!(state["type"], "get_state");
+                response(&mut w, &state, json!({"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true,"sessionId":"new"})).await;
+                let prompt = recv(&mut r).await;
+                assert_eq!(prompt["message"], "still available");
+                response(&mut w, &prompt, json!({"disposition":"handled"})).await;
+                let last = recv(&mut r).await;
+                assert_eq!(last["type"], "get_last_assistant_text");
+                response(&mut w, &last, json!({"text":"ok"})).await;
+            });
+            assert_eq!(client.conversation_new().await.unwrap(), json!({"id":"new"}));
+            assert_eq!(client.ask("still available", Duration::from_secs(2)).await.unwrap().text, "ok");
+            peer.await.unwrap();
+        }
+    }).await
+}
+
+#[tokio::test]
+async fn conversation_new_enables_compaction_and_rejects_cancellation() {
+    bounded(async {
+        let (client, mut r, mut w) = setup();
+        let peer = tokio::spawn(async move {
+            let state = recv(&mut r).await;
+            response(&mut w, &state, json!({"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":false})).await;
+            let enable = recv(&mut r).await;
+            assert_eq!(enable["type"], "set_auto_compaction"); assert_eq!(enable["enabled"], true);
+            response(&mut w, &enable, Value::Null).await;
+            let verified = recv(&mut r).await; assert_eq!(verified["type"], "get_state");
+            response(&mut w, &verified, json!({"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true})).await;
+            let new = recv(&mut r).await; assert_eq!(new["type"], "new_session");
+            response(&mut w, &new, json!({"cancelled":true})).await;
+            assert!(tokio::time::timeout(Duration::from_millis(50), recv(&mut r)).await.is_err());
+        });
+        assert!(client.conversation_new().await.is_err());
+        peer.await.unwrap();
+    }).await
+}
+
+#[tokio::test]
+async fn conversation_new_uses_native_rpc_and_reports_id() {
+    bounded(async {
+        let (client, mut r, mut w) = setup();
+        let peer = tokio::spawn(async move {
+            let state = recv(&mut r).await;
+            assert_eq!(state["type"], "get_state");
+            response(&mut w, &state, json!({"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true,"sessionId":"old"})).await;
+            let new = recv(&mut r).await;
+            assert_eq!(new["type"], "new_session");
+            response(&mut w, &new, json!({"cancelled":false})).await;
+            let state = recv(&mut r).await;
+            assert_eq!(state["type"], "get_state");
+            response(&mut w, &state, json!({"sessionId":"new","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true})).await;
+        });
+        assert_eq!(client.conversation_new().await.unwrap(), json!({"id":"new"}));
+        peer.await.unwrap();
+    }).await
+}
+
+#[tokio::test]
 async fn command_roundtrip_and_failure() {
     bounded(async {
     let (client, mut r, mut w) = setup();

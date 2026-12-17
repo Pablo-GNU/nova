@@ -43,13 +43,23 @@ impl BrainSupervisor {
 }
 
 async fn run(
-    env: BrainEnv,
+    mut env: BrainEnv,
     mut shutdown: watch::Receiver<bool>,
     tx: watch::Sender<Option<BrainClient>>,
     initial: Duration,
     max: Duration,
     healthy: Duration,
 ) {
+    if !env.root.is_absolute() {
+        match std::env::current_dir() {
+            Ok(cwd) => env.root = cwd.join(&env.root),
+            Err(error) => {
+                eprintln!("brain cannot resolve state directory: {error}");
+                let _ = shutdown.wait_for(|v| *v).await;
+                return;
+            }
+        }
+    }
     if !env.launcher().exists() {
         eprintln!("brain not set up; run nova-core brain setup");
         let _ = shutdown.wait_for(|v| *v).await;
@@ -82,11 +92,27 @@ async fn run(
                         }
                     }
                 });
-                let client = BrainClient::new(stdout, stdin);
-                tx.send_replace(Some(client.clone()));
+                let client = BrainClient::new(stdout, stdin).with_sessions(env.root.join("sessions"));
                 let stopping = tokio::select! {
-                    status = child.wait() => { eprintln!("brain exited: {status:?}"); false }
+                    result = client.check_state_and_compaction() => {
+                        match result {
+                            Ok(_) => { tx.send_replace(Some(client.clone())); },
+                            Err(error) => {
+                                eprintln!("brain initialization failed: {error}");
+                                client.close_stdin();
+                            }
+                        }
+                        false
+                    },
                     _ = shutdown.wait_for(|v| *v) => true,
+                };
+                let stopping = if stopping {
+                    true
+                } else {
+                    tokio::select! {
+                        status = child.wait() => { eprintln!("brain exited: {status:?}"); false }
+                        _ = shutdown.wait_for(|v| *v) => true,
+                    }
                 };
                 tx.send_replace(None);
                 client.close_stdin();
@@ -121,12 +147,11 @@ fn spawn(
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let work = env.root.join("work");
-    let sessions = env.root.join("sessions");
-    for path in [&work, &sessions] {
-        fs::create_dir_all(path)?;
-        #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
+    let sessions = super::client::conversations::prepare_sessions(&env.root)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    fs::create_dir_all(&work)?;
+    #[cfg(unix)]
+    fs::set_permissions(&work, fs::Permissions::from_mode(0o700))?;
     let mut command = rpc_command(env, &sessions, missing_prompt_logged);
     command
         .current_dir(work)

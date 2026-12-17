@@ -1,4 +1,5 @@
 //! Asynchronous JSONL client for a separately managed brain RPC stream.
+pub(crate) mod conversations;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -88,6 +89,7 @@ pub struct BrainClient {
     state: Arc<Mutex<State>>,
     next_id: Arc<AtomicU64>,
     ask_lock: Arc<AsyncMutex<()>>,
+    sessions: Option<Arc<std::path::PathBuf>>,
     closed: watch::Receiver<bool>,
     run: watch::Sender<RunState>,
     stop: watch::Sender<bool>,
@@ -255,12 +257,18 @@ impl BrainClient {
             state,
             next_id: Arc::new(AtomicU64::new(1)),
             ask_lock: Arc::new(AsyncMutex::new(())),
+            sessions: None,
             closed,
             run,
             stop,
             stuck_reset,
             abort_settle_wait,
         }
+    }
+
+    pub(crate) fn with_sessions(mut self, sessions: std::path::PathBuf) -> Self {
+        self.sessions = Some(Arc::new(sessions));
+        self
     }
 
     pub(crate) fn close_stdin(&self) {
@@ -319,6 +327,80 @@ impl BrainClient {
                     .to_owned(),
             ))
         }
+    }
+
+    fn close_uncertain(&self) {
+        // Do not send another operation after an indeterminate mutation.
+        self.state.lock().unwrap().closed = true;
+        self.close_stdin();
+    }
+
+    async fn mutation(&self, command: Value) -> Result<Value, BrainError> {
+        match self.command(command).await {
+            Err(BrainError::Timeout) => { self.close_uncertain(); Err(BrainError::Timeout) },
+            Err(BrainError::Command(_)) => {
+                self.close_uncertain();
+                Err(BrainError::Command("brain operation rejected".into()))
+            },
+            result => result,
+        }
+    }
+
+    async fn idle_state(&self) -> Result<Value, BrainError> {
+        let state = self.command(json!({"type":"get_state"})).await.map_err(|error| match error {
+            BrainError::Command(_) => BrainError::Command("brain state unavailable".into()),
+            other => other,
+        })?;
+        if state["isStreaming"] != false || state["isCompacting"] != false {
+            return Err(BrainError::Command("brain is busy or state is invalid".into()));
+        }
+        Ok(state)
+    }
+
+    pub(crate) async fn check_state_and_compaction(&self) -> Result<Value, BrainError> {
+        let mut state = self.idle_state().await?;
+        if state["autoCompactionEnabled"] == false {
+            self.mutation(json!({"type":"set_auto_compaction", "enabled":true})).await?;
+            state = self.idle_state().await?;
+        }
+        match state["autoCompactionEnabled"].as_bool() {
+            Some(true) => {},
+            Some(false) => eprintln!("brain automatic compaction remains disabled after enabling; chat remains available"),
+            None => eprintln!("brain automatic compaction state is invalid; chat remains available"),
+        }
+        Ok(state)
+    }
+
+    pub async fn conversation_new(&self) -> Result<Value, BrainError> {
+        let guard = tokio::time::timeout(COMMAND_TIMEOUT, self.ask_lock.clone().lock_owned())
+            .await.map_err(|_| BrainError::Timeout)?;
+        let client = self.clone();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let result = async {
+                let _guard = guard;
+                if *client.run.borrow() != RunState::Idle {
+                    return Err(BrainError::Command("brain is busy".into()));
+                }
+                client.check_state_and_compaction().await?;
+                if tx.is_closed() { return Err(BrainError::Closed); }
+                let result = client.mutation(json!({"type":"new_session"})).await?;
+                match result["cancelled"].as_bool() {
+                    Some(false) => {},
+                    Some(true) => return Err(BrainError::Command("new session cancelled".into())),
+                    None => { client.close_uncertain(); return Err(BrainError::Protocol("invalid new session response".into())); },
+                }
+                let state = match client.check_state_and_compaction().await {
+                    Ok(state) => state,
+                    Err(error) => { client.close_uncertain(); return Err(error); },
+                };
+                let id = state["sessionId"].as_str().filter(|s| conversations::id_valid(s))
+                    .ok_or_else(|| { client.close_uncertain(); BrainError::Protocol("invalid session id".into()) })?;
+                Ok(json!({"id":id}))
+            }.await;
+            let _ = tx.send(result);
+        });
+        rx.await.map_err(|_| BrainError::Closed)?
     }
 
     pub async fn ask(&self, message: &str, timeout: Duration) -> Result<AskOutcome, BrainError> {
