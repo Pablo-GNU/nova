@@ -646,6 +646,15 @@ async fn chat_fixture_prepared(
     serve::ServeHandle,
     nova_link::Session,
 ) {
+    chat_fixture_prepared_config(idle, minor, prepare, false).await
+}
+
+async fn chat_fixture_prepared_config(
+    idle: Duration,
+    minor: u64,
+    prepare: impl FnOnce(&std::path::Path),
+    esp: bool,
+) -> (tempfile::TempDir, Store, serve::ServeHandle, nova_link::Session) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -705,11 +714,13 @@ async fn chat_fixture_prepared(
     .await
     .unwrap();
     let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+    let mut link_config = nova_link::Config::new("control");
+    if esp { link_config.limits.max_frame_bytes = 1500; }
     let dial = Dialer::new(
         server.local_addr.to_string(),
         "127.0.0.1",
         Arc::new(tls),
-        nova_link::Config::new("control"),
+        link_config,
     );
     let hello = Hello {
         node_id: "control".into(),
@@ -719,10 +730,12 @@ async fn chat_fixture_prepared(
         child_nodes: vec![],
         protocol_minor: minor,
         app: Some("control".into()),
-        capabilities: Some(Capabilities {
+        capabilities: Some(if esp { Capabilities {
+            audio_in: Some(nova_proto::AudioIn { codecs: vec!["pcm16".into()], sample_rates: vec![16000], channels: 1, frame_ms: vec![20] }),
             audio_out: Some(Default::default()),
+            screen: None,
             ..Default::default()
-        }),
+        } } else { Capabilities { audio_out: Some(Default::default()), ..Default::default() } }),
     };
     let (mut client, _) = dial.connect(&hello, Some(1)).await.unwrap();
     // The state machine starts idle without activity, regardless of the idle duration.
@@ -749,6 +762,177 @@ async fn chat_fixture_prepared(
     };
     assert_eq!(reply.r#ref.as_deref(), Some("fixture-ready"));
     (tmp, store, server, client)
+}
+
+async fn chat_fixture_esp(port: u16, minor: u64) -> (tempfile::TempDir, Store, serve::ServeHandle, nova_link::Session) {
+    chat_fixture_prepared_config(Duration::from_secs(3600), minor, move |dir| {
+        std::fs::write(dir.join("speech.json"), serde_json::to_vec(&serde_json::json!({"stt":{"kind":"wyoming","endpoint":format!("tcp://127.0.0.1:{port}")}})).unwrap()).unwrap();
+    }, true).await
+}
+
+async fn fake_stt() -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap() == 0 { break; }
+                    let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let length = event["payload_length"].as_u64().unwrap_or(0) as usize;
+                    let mut payload = vec![0; length];
+                    reader.read_exact(&mut payload).await.unwrap();
+                    if event["type"] == "audio-stop" {
+                        write.write_all(b"{\"type\":\"transcript\",\"data\":{\"text\":\"hola\"}}\n").await.unwrap();
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (port, task)
+}
+
+async fn listen_start(client: &mut nova_link::Session, id: &str) {
+    client.send(&Envelope::new(id, "control", None, Message::ControlListenStart(nova_proto::ControlListenStart { format: "pcm16".into(), rate: 16000, channels: 1, max_ms: None }))).await.unwrap();
+}
+
+#[tokio::test]
+async fn esp_listen_transcript_and_turn() {
+    let (port, fake) = fake_stt().await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    listen_start(&mut client, "listen").await;
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap() else { panic!("expected accept") };
+    assert_eq!(reply.r#ref.as_deref(), Some("listen"));
+    let Message::ControlListenAccept(accept) = reply.message else { panic!("expected accept: {:?}", reply.message) };
+    assert_eq!((accept.codec.as_str(), accept.sample_rate, accept.frame_ms, accept.max_secs), ("pcm16", 16000, 20, 30));
+    for seq in 0..3 {
+        client.send_frame(&nova_proto::Frame { kind: nova_proto::FrameKind::Audio, stream_id: accept.stream_id, seq, last: seq == 2, payload: vec![0; 640] }).await.unwrap();
+    }
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap() else { panic!("expected transcript") };
+    assert!(matches!(reply.message, Message::ControlTranscript(t) if t.stream_id == accept.stream_id && t.text == "hola" && t.final_));
+    let event = turn_event(&mut client, nova_proto::ControlTurnEventKind::User).await;
+    assert_eq!(event.text.as_deref(), Some("hola"));
+    fake.abort();
+    server.shutdown().await;
+}
+
+async fn accept_listen(client: &mut nova_link::Session, id: &str) -> u32 {
+    listen_start(client, id).await;
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(client)).await.unwrap() else { panic!("expected accept") };
+    assert_eq!(reply.r#ref.as_deref(), Some(id));
+    let Message::ControlListenAccept(accept) = reply.message else { panic!("expected accept: {:?}", reply.message) };
+    accept.stream_id
+}
+
+async fn voice_frame(client: &mut nova_link::Session, stream_id: u32, seq: u32, last: bool, len: usize) {
+    client.send_frame(&nova_proto::Frame { kind: nova_proto::FrameKind::Audio, stream_id, seq, last, payload: vec![0; len] }).await.unwrap();
+}
+
+async fn no_voice_events(client: &mut nova_link::Session) {
+    assert!(tokio::time::timeout(Duration::from_millis(250), async {
+        loop {
+            match client.next().await.unwrap() {
+                Event::Message(e) if matches!(e.message, Message::ControlTranscript(_) | Message::ControlTurnEvent(_)) => panic!("unexpected voice event: {:?}", e.message),
+                _ => {},
+            }
+        }
+    }).await.is_err());
+}
+
+#[tokio::test]
+async fn esp_listen_stt_unavailable() {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    drop(socket);
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    listen_start(&mut client, "unavailable").await;
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap() else { panic!("expected reject") };
+    assert_eq!(reply.r#ref.as_deref(), Some("unavailable"));
+    assert!(matches!(reply.message, Message::ControlListenReject(nova_proto::ControlListenReject { reason: nova_proto::ControlListenRejectReason::SttUnavailable })));
+    no_voice_events(&mut client).await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn esp_listen_busy_and_cancel() {
+    let (port, fake) = fake_stt().await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let stream_id = accept_listen(&mut client, "first").await;
+    voice_frame(&mut client, stream_id, 0, false, 640).await;
+    listen_start(&mut client, "second").await;
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected busy") };
+    assert_eq!(reply.r#ref.as_deref(), Some("second"));
+    assert!(matches!(reply.message, Message::ControlListenReject(nova_proto::ControlListenReject { reason: nova_proto::ControlListenRejectReason::Busy })));
+    client.send(&Envelope::new("cancel", "control", None, Message::ControlListenCancel(nova_proto::ControlListenCancel { stream_id }))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected end") };
+    assert!(matches!(reply.message, Message::ControlListenEnd(end) if end.stream_id == stream_id && end.reason == nova_proto::ControlListenEndReason::Cancelled));
+    no_voice_events(&mut client).await;
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn esp_listen_audio_limit() {
+    let (port, fake) = fake_stt().await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let stream_id = accept_listen(&mut client, "limit").await;
+    for seq in 0..=1500 { voice_frame(&mut client, stream_id, seq, false, 640).await; }
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(10), next_reply(&mut client)).await.unwrap() else { panic!("expected end") };
+    assert!(matches!(reply.message, Message::ControlListenEnd(end) if end.stream_id == stream_id && end.reason == nova_proto::ControlListenEndReason::Limit));
+    no_voice_events(&mut client).await;
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn esp_listen_bad_frames_disconnect() {
+    let (port, fake) = fake_stt().await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let stream_id = accept_listen(&mut client, "bad").await;
+    for _ in 0..100 { voice_frame(&mut client, stream_id + 1, 0, false, 640).await; }
+    let closed = tokio::time::timeout(Duration::from_secs(5), async { loop { match client.next().await { Err(_) | Ok(Event::Offline) => break, _ => {} } } }).await;
+    assert!(closed.is_ok(), "connection remained open");
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn minor_eight_does_not_handle_listen() {
+    let (port, fake) = fake_stt().await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, 8).await;
+    listen_start(&mut client, "old").await;
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected error") };
+    assert_eq!(reply.r#ref.as_deref(), Some("old"));
+    assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unsupported, .. })));
+    no_voice_events(&mut client).await;
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn esp_disconnect_discards_utterance() {
+    let (port, fake) = fake_stt().await;
+    let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let mut observer = second_control(&tmp, &store, &server).await;
+    let stream_id = accept_listen(&mut client, "partial").await;
+    voice_frame(&mut client, stream_id, 0, false, 640).await;
+    drop(client);
+    no_voice_events(&mut observer).await;
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn esp_empty_audio_transcript_without_turn() {
+    let (port, fake) = fake_stt().await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let stream_id = accept_listen(&mut client, "empty").await;
+    voice_frame(&mut client, stream_id, 0, true, 0).await;
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected transcript") };
+    assert!(matches!(reply.message, Message::ControlTranscript(t) if t.stream_id == stream_id && t.text.is_empty() && t.final_));
+    no_voice_events(&mut client).await;
+    fake.abort(); server.shutdown().await;
 }
 
 async fn session_fixture() -> (
