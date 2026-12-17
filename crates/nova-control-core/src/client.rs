@@ -136,6 +136,17 @@ fn route_chat_push(message: &Message, tx: &broadcast::Sender<ChatPush>) -> bool 
     true
 }
 
+fn route_turn_event(envelope: &Envelope, pending: &mut HashMap<String, Reply>, turns: &broadcast::Sender<nova_proto::ControlTurnEvent>) {
+    if let Message::ControlTurnEvent(event) = &envelope.message {
+        if event.kind == nova_proto::ControlTurnEventKind::User {
+            if let Some(Reply::Chat(tx)) = envelope.r#ref.as_ref().and_then(|id| pending.get(id)) {
+                let _ = tx.send(ChatReply { turn_id: Some(event.turn_id), event: ChatEvent::Delta { text: String::new() } });
+            }
+        }
+        let _ = turns.send(event.clone());
+    }
+}
+
 fn presence_message(minor: u64, active: bool) -> Option<Message> {
     (minor >= 7).then_some(Message::ControlPresence(nova_proto::ControlPresence {
         active,
@@ -260,7 +271,9 @@ impl ControlClient {
         timeout_secs: Option<u64>,
     ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = ChatEvent> + Send>> {
         use futures_util::StreamExt;
-        Box::pin(self.ask_with_turns(text, timeout_secs).await.map(|reply| reply.event))
+        Box::pin(self.ask_with_turns(text, timeout_secs).await.filter_map(|reply| async move {
+            if reply.turn_id.is_some() && reply.event == (ChatEvent::Delta { text: String::new() }) { None } else { Some(reply.event) }
+        }))
     }
 
     /// Like `ask`, retaining the optional turn ID on each reply.
@@ -815,7 +828,7 @@ async fn run(
                                     if env.r#ref.is_none() && env.refusal().is_none() { let _ = conversation.send(change.clone()); }
                                     continue;
                                 }
-                                if let Message::ControlTurnEvent(turn) = &env.message { let _ = turns.send(turn.clone()); continue; }
+                                if matches!(&env.message, Message::ControlTurnEvent(_)) { route_turn_event(&env, &mut pending, &turns); continue; }
                                 if route_chat_push(&env.message, &chat_push) { continue; }
                                 if env.r#ref.is_none() && matches!(&env.message, Message::Unknown(_)) { eprintln!("ignoring unknown push: {:?}", env.message); continue; }
                                 if let Some(code) = env.refusal() { if let Some(reply) = env.r#ref.as_ref().and_then(|id| pending.remove(id)) { reply.fail(refusal_error(code)); } continue; }
@@ -875,6 +888,30 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn accepted_turn_reaches_chat_before_reply() {
+        use futures_util::StreamExt;
+        let (requests, mut rx) = mpsc::channel::<Request>(4);
+        let (cancellations, _) = mpsc::channel(1);
+        let (_, state) = watch::channel(ConnState::Connected);
+        let (attention, _) = broadcast::channel(1);
+        let (chat_push, _) = broadcast::channel(1);
+        let (presence, _) = mpsc::channel(1);
+        let (turns, mut events) = broadcast::channel(4);
+        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, presence };
+        let mut stream = client.ask_with_turns("hello", None).await;
+        let request = rx.recv().await.unwrap();
+        let id = request.id.unwrap();
+        let mut pending = HashMap::from([(id.clone(), request.reply)]);
+        let event: nova_proto::ControlTurnEvent = serde_json::from_value(serde_json::json!({"turn_id":42,"origin":"control","kind":"user","text":"hello"})).unwrap();
+        route_turn_event(&Envelope::new("turn-42", "core", Some(id), Message::ControlTurnEvent(event.clone())), &mut pending, &turns);
+        let reply = tokio::time::timeout(Duration::from_secs(1), stream.next()).await.unwrap().unwrap();
+        assert_eq!(reply.turn_id, Some(42));
+        assert_eq!(reply.event, ChatEvent::Delta { text: String::new() });
+        assert_eq!(events.recv().await.unwrap(), event);
+        assert_eq!(pending.len(), 1);
+    }
 
     #[tokio::test]
     async fn conversations_use_dedicated_requests_and_return_results() {

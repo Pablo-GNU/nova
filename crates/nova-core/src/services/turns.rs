@@ -88,6 +88,16 @@ impl TurnSender {
             for peer in &fan.peers { peer.push(event.clone()); }
         }
     }
+    fn publish_accept(&self, mut event: Envelope, request_id: &str) {
+        if let Some(fan) = &self.fan {
+            if fan.origin_events {
+                event.r#ref = Some(request_id.to_owned());
+                self.push(event.clone());
+                event.r#ref = None;
+            }
+            for peer in &fan.peers { peer.push(event.clone()); }
+        }
+    }
     pub fn send(&self, message: Envelope) -> Result<(), ()> {
         let event = if let (Some(fan), Message::ControlTextReply(reply)) = (&self.fan, &message.message) {
             let kind = match reply.kind {
@@ -258,10 +268,10 @@ impl TurnHub {
         let peers = peers.into_iter().filter(|(id, minor, _, _)| id != &actor_id && *minor >= TURN_EVENTS_MINOR).map(|(id, _, sender, disconnect)| TurnSender { outbox: inner.outbox(sender, id, disconnect), fan: None }).collect();
         let fan = Fan { turn_id, origin: actor_id.clone(), origin_events: minor >= TURN_EVENTS_MINOR, peers };
         let turn = Turn { turn_id, conn, request_id, input, sender: TurnSender { outbox: inner.outbox(sender, actor_id.clone(), disconnect), fan: Some(Arc::new(fan)) }, actor_id, cancel };
-        turn.sender.publish(turn.event(ControlTurnEventKind::Queued, Some(position)));
+        turn.sender.publish_accept(turn.event(ControlTurnEventKind::Queued, Some(position)), &turn.request_id);
         let mut user = turn.event(ControlTurnEventKind::User, None);
         if let Message::ControlTurnEvent(event) = &mut user.message { event.text = Some(turn.input.text.clone()); }
-        turn.sender.publish(user);
+        turn.sender.publish_accept(user, &turn.request_id);
         inner.queue.push_back(turn);
         drop(inner);
         self.wake.notify_one();

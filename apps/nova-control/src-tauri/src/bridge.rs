@@ -538,7 +538,11 @@ pub async fn chat_send(app: tauri::AppHandle, text: String) -> Result<String, St
     let task_id = id.clone();
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        let mut next = first.map(|reply| reply.event);
+        // The correlated acceptance is an empty delta; it only supplies the ID.
+        let mut next = first.and_then(|reply| match reply {
+            nova_control_core::ChatReply { turn_id: Some(_), event: ChatEvent::Delta { ref text } } if text.is_empty() => None,
+            reply => Some(reply.event),
+        });
         loop {
             let event = if let Some(event) = next.take() { Some(event) } else {
                 tokio::select! {

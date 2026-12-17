@@ -2003,6 +2003,24 @@ async fn turn_event(client: &mut nova_link::Session, kind: nova_proto::ControlTu
 }
 
 #[tokio::test]
+async fn accepted_user_event_is_correlated_only_for_origin() {
+    let (tmp, store, server, mut origin) = chat_fixture().await;
+    let mut peer = second_control(&tmp, &store, &server).await;
+    send_turn(&mut origin, "request-id", None).await;
+    for (client, expected) in [(&mut origin, Some("request-id")), (&mut peer, None)] {
+        let envelope = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Event::Message(envelope) = client.next().await.unwrap() {
+                    if matches!(&envelope.message, Message::ControlTurnEvent(event) if event.kind == nova_proto::ControlTurnEventKind::User) { break envelope; }
+                }
+            }
+        }).await.unwrap();
+        assert_eq!(envelope.r#ref.as_deref(), expected);
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn other_control_receives_accepted_user_turn() {
     use nova_proto::ControlTurnEventKind::User;
     let (tmp, store, server, mut a) = chat_fixture().await;
