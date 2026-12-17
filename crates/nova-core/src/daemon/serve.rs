@@ -468,6 +468,8 @@ async fn start_with_hello_policy_and_announcements(
         Ok(Err(error)) => eprintln!("startup persona reconciliation failed: {error}"),
         Err(error) => eprintln!("startup persona reconciliation task failed: {error}"),
     }
+    #[cfg(unix)]
+    let speech = Arc::new(crate::services::speech::SpeechService::new(crate::services::speech::SpeechConfig::load(&config.state_dir)));
     let brain_env = crate::brain::BrainEnv::new(&config.state_dir);
     let brain = crate::brain::supervisor::BrainSupervisor::start(brain_env, shutdown.clone());
     let brain_watch = brain.watch();
@@ -601,7 +603,7 @@ async fn start_with_hello_policy_and_announcements(
                     tokio::select! {
                         _ = operator_shutdown.changed() => break,
                         result = operator.accept() => match result {
-                            Ok((stream, _)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_override.clone())); },
+                            Ok((stream, _)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_override.clone(), speech.clone())); },
                             Err(e) => {
                                 if last_log.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(1)) {
                                     eprintln!("operator accept: {e}");

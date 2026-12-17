@@ -20,6 +20,8 @@ pub enum Op {
     Attention,
     #[serde(rename = "brain.ask")]
     BrainAsk,
+    #[serde(rename = "speech")]
+    Speech,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -212,6 +214,7 @@ mod server {
         mut shutdown: watch::Receiver<bool>,
         brain: watch::Receiver<Option<crate::brain::client::BrainClient>>,
         brain_override: Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
+        speech: Arc<crate::services::speech::SpeechService>,
     ) {
         match stream.peer_cred() {
             Ok(cred) if same_uid(cred.uid(), rustix::process::geteuid().as_raw()) => {}
@@ -247,6 +250,10 @@ mod server {
                     let op = value
                         .get("op")
                         .and_then(|op| serde_json::from_value::<Op>(op.clone()).ok());
+                    if op == Some(Op::Speech) {
+                        speech_request(value, &speech, &mut writer, &mut shutdown).await;
+                        break;
+                    }
                     if op == Some(Op::BrainAsk) {
                         let client = brain_override
                             .lock()
@@ -358,6 +365,86 @@ mod server {
             Err(error) => {
                 serde_json::json!({"id":id,"ok":false,"error":{"code":error.code,"message":error.message}})
             }
+        }
+    }
+
+    fn read_speech_wav(path: &str) -> Result<crate::services::speech::Pcm, crate::services::ServiceError> {
+        use std::io::Read;
+        let invalid = || crate::services::ServiceError { code: "invalid".into(), message: "invalid or oversized WAV (expected PCM16 16 kHz mono, at most 30 seconds)".into() };
+        const LIMIT: u64 = 1_000_000;
+        let file = std::fs::File::open(path).map_err(|_| invalid())?;
+        let metadata = file.metadata().map_err(|_| invalid())?;
+        if !metadata.is_file() || metadata.len() > LIMIT { return Err(invalid()); }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|_| invalid())?;
+        if bytes.len() > LIMIT as usize || bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" { return Err(invalid()); }
+        let riff_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        if riff_len.checked_add(8) != Some(bytes.len()) { return Err(invalid()); }
+        let mut pos = 12usize;
+        let mut format = false;
+        let mut data = None;
+        while pos < bytes.len() {
+            if bytes.len() - pos < 8 { return Err(invalid()); }
+            let kind = &bytes[pos..pos+4];
+            let len = u32::from_le_bytes(bytes[pos+4..pos+8].try_into().unwrap()) as usize;
+            let start = pos + 8;
+            let end = start.checked_add(len).filter(|&end| end <= bytes.len()).ok_or_else(invalid)?;
+            if kind == b"fmt " {
+                if format || len < 16 { return Err(invalid()); }
+                let f = &bytes[start..end];
+                if u16::from_le_bytes([f[0], f[1]]) != 1 || u16::from_le_bytes([f[2], f[3]]) != 1 || u32::from_le_bytes(f[4..8].try_into().unwrap()) != 16000 || u16::from_le_bytes([f[12], f[13]]) != 2 || u16::from_le_bytes([f[14], f[15]]) != 16 { return Err(invalid()); }
+                format = true;
+            } else if kind == b"data" {
+                if data.is_some() || len % 2 != 0 || len > 16000 * 30 * 2 { return Err(invalid()); }
+                data = Some(&bytes[start..end]);
+            }
+            pos = end.checked_add(len % 2).filter(|&end| end <= bytes.len()).ok_or_else(invalid)?;
+        }
+        if !format { return Err(invalid()); }
+        let data = data.ok_or_else(invalid)?;
+        Ok(crate::services::speech::Pcm { rate: 16000, samples: data.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect() })
+    }
+
+    async fn speech_request(
+        request: Value,
+        speech: &crate::services::speech::SpeechService,
+        writer: &mut tokio::net::unix::OwnedWriteHalf,
+        shutdown: &mut watch::Receiver<bool>,
+    ) {
+        use crate::services::ServiceError;
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let invalid = |message: &str| ServiceError { code: "invalid".into(), message: message.into() };
+        let operation = async {
+            let language = match request.get("language") { None | Some(Value::Null) => None, Some(Value::String(s)) if s == "es" || s == "en" => Some(s.as_str()), _ => return Err(invalid("invalid language")) };
+            match request["action"].as_str() {
+                Some("stt") => {
+                    let path = request["path"].as_str().ok_or_else(|| invalid("missing path"))?;
+                    let pcm = read_speech_wav(path)?;
+                    let text = speech.stt.transcribe(&pcm, language).await?.text;
+                    Ok(vec![serde_json::json!({"id":id,"event":"transcript","text":text})])
+                }
+                Some("tts") => {
+                    let text = request["text"].as_str().ok_or_else(|| invalid("missing text"))?;
+                    let voice = match request.get("voice") { None | Some(Value::Null) => None, Some(Value::String(s)) => Some(s.as_str()), _ => return Err(invalid("invalid voice")) };
+                    let pcm = speech.tts.synthesize(text, language, voice).await?;
+                    let mut events = Vec::new();
+                    for chunk in pcm.samples.chunks(1152) {
+                        let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
+                        events.push(serde_json::json!({"id":id,"event":"audio","rate":pcm.rate,"data":STANDARD.encode(bytes)}));
+                    }
+                    if events.is_empty() { events.push(serde_json::json!({"id":id,"event":"audio","rate":pcm.rate,"data":""})); }
+                    Ok(events)
+                }
+                _ => Err(invalid("invalid speech action")),
+            }
+        };
+        let result = tokio::select! { _ = shutdown.changed() => return, result = operation => result };
+        match result {
+            Ok(events) => {
+                for event in events { if write_json(writer, &event).await.is_err() { return; } }
+                let _ = write_json(writer, &serde_json::json!({"id":id,"ok":true,"event":"done"})).await;
+            }
+            Err(error) => { let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":error.code,"message":error.message}})).await; }
         }
     }
 
