@@ -343,7 +343,7 @@ Relationships: `nodes 1—N certificates`, `nodes 1—N tasks`, `nodes 1—N nod
 | `nova node remove <id>` | Revoke and delete the node record |
 | `nova inventory [<id>]` | Show inventory for one or all nodes |
 | `nova exec <node> -- <cmd...>` | Run a command on a node and stream its output |
-| `nova speech stt <file.wav> [--language es\|en]` | Transcribe a local PCM16 16 kHz mono WAV of at most 30 seconds via core |
+| `nova speech stt <file.wav> [--language es\|en]` | Transcribe a local PCM16 mono WAV (8–48 kHz, at most 30 seconds); core resamples to 16 kHz and rejects stereo |
 | `nova speech tts <text> -o <out.wav> [--language es\|en] [--voice <name>]` | Synthesize speech via core and write a WAV file |
 | `nova fs ls\|cat\|write\|mkdir <node>:<path>` | Filesystem operations on a node |
 | `nova task list\|show\|cancel` | Inspect tasks, including queued ones |

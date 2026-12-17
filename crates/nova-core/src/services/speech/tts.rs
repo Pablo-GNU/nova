@@ -22,7 +22,7 @@ impl Tts {
         tokio::time::timeout(Duration::from_secs(20), async {
             let (r, mut w) = stream.into_split(); let mut r = BufReader::new(r);
             write_event(&mut w, "synthesize", json!({"text":text,"voice":{"name":name}}), &[]).await.map_err(|e| error("internal", e))?;
-            let mut rate = None; let mut total = 0usize; let mut pending = Vec::new(); let mut emitted = false;
+            let mut rate = None; let mut total = 0usize; let mut resampler = None; let mut emitted = false;
             loop {
                 let event = read_event(&mut r).await.map_err(|e| error("internal", e))?;
                 match event.kind.as_str() {
@@ -30,25 +30,19 @@ impl Tts {
                         let n = event.data.get("rate").and_then(|v| v.as_u64()).filter(|&v| v > 0 && v <= 192000).ok_or_else(|| error("internal", "invalid audio rate"))? as u32;
                         if rate.is_some() || event.data.get("width").and_then(|v| v.as_u64()) != Some(2) || event.data.get("channels").and_then(|v| v.as_u64()) != Some(1) { return Err(error("internal", "invalid audio format")); }
                         rate = Some(n);
+                        resampler = Some(super::resample::StreamingResampler::new(n, p.config.out_rate));
                     }
                     "audio-chunk" => {
                         let input_rate = rate.ok_or_else(|| error("internal", "audio before start"))?;
                         total = total.checked_add(event.payload.len()/2).ok_or_else(|| error("internal", "invalid or oversized audio"))?;
                         if event.payload.len() % 2 != 0 || total > input_rate as usize * 60 { return Err(error("internal", "invalid or oversized audio")); }
-                        pending.extend(event.payload.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
-                        let mut a = input_rate; let mut b = p.config.out_rate;
-                        while b != 0 { let t = a % b; a = b; b = t; }
-                        let block = if input_rate == p.config.out_rate { 1 } else { (input_rate / a) as usize };
-                        let count = pending.len() / block * block;
-                        if count > 0 {
-                            let samples = resample_s16(&pending[..count], input_rate, p.config.out_rate);
-                            pending.drain(..count);
-                            if !samples.is_empty() { tx.send(Pcm { rate: p.config.out_rate, samples }).await.map_err(|_| error("internal", "audio receiver closed"))?; emitted = true; }
-                        }
+                        let input: Vec<i16> = event.payload.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+                        let samples = resampler.as_mut().expect("audio start initializes resampler").push(&input, false);
+                        if !samples.is_empty() { tx.send(Pcm { rate: p.config.out_rate, samples }).await.map_err(|_| error("internal", "audio receiver closed"))?; emitted = true; }
                     }
                     "audio-stop" => {
-                        let input_rate = rate.ok_or_else(|| error("internal", "audio before start"))?;
-                        let samples = resample_s16(&pending, input_rate, p.config.out_rate);
+                        rate.ok_or_else(|| error("internal", "audio before start"))?;
+                        let samples = resampler.as_mut().expect("audio start initializes resampler").push(&[], true);
                         if !samples.is_empty() || !emitted { tx.send(Pcm { rate: p.config.out_rate, samples }).await.map_err(|_| error("internal", "audio receiver closed"))?; }
                         return Ok(());
                     }

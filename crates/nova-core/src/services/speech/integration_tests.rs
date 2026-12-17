@@ -54,6 +54,35 @@ async fn tts_sequence_and_resampling() {
     server.await.unwrap();
 }
 
+#[tokio::test]
+async fn streaming_matches_buffered_across_chunk_boundaries() {
+    let input: Vec<i16> = (0..10000).map(|i| ((i * 1777 % 50000) as i32 - 25000) as i16).collect();
+    let expected = resample::resample_s16(&input, 22050, 16000);
+    for size in [1, 7, 513, 2048] {
+        let (listener, endpoint) = listener().await;
+        let source = input.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap(); let (r, mut w) = stream.into_split();
+            let _ = read_event(&mut BufReader::new(r)).await.unwrap();
+            write_event(&mut w, "audio-start", json!({"rate":22050,"width":2,"channels":1}), &[]).await.unwrap();
+            for chunk in source.chunks(size) {
+                let bytes: Vec<u8> = chunk.iter().flat_map(|x| x.to_le_bytes()).collect();
+                write_event(&mut w, "audio-chunk", json!({}), &bytes).await.unwrap();
+            }
+            write_event(&mut w, "audio-stop", json!({}), &[]).await.unwrap();
+        });
+        let mut config = config::TtsConfig::default(); config.endpoint = endpoint;
+        let tts = Tts::Wyoming(WyomingTts::new(config));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (result, samples) = tokio::join!(tts.synthesize_stream("hello", None, None, tx), async {
+            let mut samples = Vec::new(); while let Some(pcm) = rx.recv().await { assert_eq!(pcm.rate, 16000); samples.extend(pcm.samples); } samples
+        });
+        result.unwrap(); server.await.unwrap();
+        assert_eq!(samples.len(), expected.len(), "chunk size {size}");
+        for (i, (&a, &b)) in samples.iter().zip(&expected).enumerate() { assert!((a as i32 - b as i32).abs() <= 1, "chunk size {size}, sample {i}: {a} != {b}"); }
+    }
+}
+
 #[test]
 fn config_defaults_invalid_and_loopback() {
     let dir = tempfile::tempdir().unwrap();

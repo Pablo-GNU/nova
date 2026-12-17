@@ -98,6 +98,31 @@ async fn stt_resamples_mono_wav() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tts_stream_errors_end_without_done() {
+    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std::fs::write(dir.join("speech.json"), json!({"tts":{"endpoint":format!("tcp://{}", listener.local_addr().unwrap())}}).to_string()).unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let fake = std::thread::spawn(move || {
+        for case in 0..3 {
+            let (mut socket, _) = listener.accept().unwrap(); socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut line = String::new(); BufReader::new(&socket).read_line(&mut line).unwrap();
+            writeln!(socket, "{}", json!({"type":"audio-start","data":{"rate":100,"width":2,"channels":1}})).unwrap();
+            if case == 1 { writeln!(socket, "not-json").unwrap(); }
+            if case == 2 { writeln!(socket, "{}", json!({"type":"audio-chunk","payload_length":12002})).unwrap(); socket.write_all(&vec![0; 12002]).unwrap(); }
+        }
+    });
+    for _ in 0..3 {
+        let events = request(&dir, json!({"id":12,"op":"speech","action":"tts","text":"hello"}));
+        assert_eq!(events.last().unwrap()["id"], 12); assert_eq!(events.last().unwrap()["ok"], false);
+        assert_eq!(events.last().unwrap()["error"]["code"], "internal");
+        assert!(events.iter().all(|e| e["event"] != "done"));
+    }
+    fake.join().unwrap(); server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tts_emits_audio_before_piper_stops() {
     let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
