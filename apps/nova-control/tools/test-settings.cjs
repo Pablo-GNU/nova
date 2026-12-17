@@ -7,7 +7,10 @@ const html = fs.readFileSync(path.join(dist, 'index.html'), 'utf8');
 const css = fs.readFileSync(path.join(dist, 'app.css'), 'utf8');
 assert.match(html, /id="settings-dialog"[^>]*role="dialog"/);
 assert.match(html, /class="settings-panel comic-panel"/);
-assert.match(html, /id="settings-persona"[^>]*hidden/);
+assert.match(html, /Personalidad del cerebro/);
+assert.match(html, /id="settings-persona-gentleman"[^>]*type="radio"/);
+assert.match(html, /id="settings-persona-neutral"[^>]*type="radio"/);
+assert.match(html, /Se aplica al terminar la respuesta en curso\./);
 assert.match(css, /\.settings-switch/);
 const app = fs.readFileSync(path.join(dist, 'app.js'), 'utf8');
 assert.match(app, /listen\('widget-changed',\s*event\s*=>\s*settings\.widgetChanged\(event\.payload\)\)/);
@@ -20,7 +23,7 @@ class Element {
   insertAdjacentElement(_position, element) { nodes[element.id] = element; }
   focus() { document.activeElement = this; }
 }
-const ids = ['settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-status'];
+const ids = ['settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error'];
 const nodes = Object.fromEntries(ids.map(id => [id, new Element()]));
 nodes['settings-dialog'].hidden = true;
 const document = {activeElement: nodes['settings-open'], handlers: {}, getElementById: id => nodes[id], createElement: () => new Element(), addEventListener(name, fn) { this.handlers[name] = fn; }};
@@ -32,6 +35,7 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   const modal = window.Settings.create({invoke: async (name, args) => {
     calls.push([name, args]);
     if (name === 'settings_get') return {widget: savedWidget, autostart: {state: 'disabled'}};
+    if (name === 'persona_get') return 'gentleman';
     if (fail) throw 'No se pudo guardar.';
     if (name === 'settings_set_widget') savedWidget = args.enabled;
   }});
@@ -45,10 +49,10 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   document.handlers.keydown({key:'Escape', preventDefault(){}});
   assert.equal(nodes['settings-dialog'].hidden, true);
   await modal.open();
-  assert.equal(calls[1][0], 'settings_set_widget'); assert.equal(calls[1][1].enabled, false);
+  assert.equal(calls.find(call => call[0] === 'settings_set_widget')[1].enabled, false);
   nodes['settings-autostart'].checked = true;
   await nodes['settings-autostart'].handlers.change();
-  assert.equal(calls[3][0], 'settings_set_autostart'); assert.equal(calls[3][1].enabled, true);
+  assert.equal(calls.find(call => call[0] === 'settings_set_autostart')[1].enabled, true);
   fail = true; nodes['settings-widget'].checked = true;
   await nodes['settings-widget'].handlers.change();
   assert.equal(nodes['settings-widget'].checked, false);
@@ -59,7 +63,7 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   modal.widgetChanged(true);
   assert.equal(nodes['settings-widget'].checked, true);
   let resolveGet;
-  const partial = window.Settings.create({invoke: name => name === 'settings_get' ? new Promise(resolve => { resolveGet = resolve; }) : Promise.resolve()});
+  const partial = window.Settings.create({invoke: name => name === 'settings_get' ? new Promise(resolve => { resolveGet = resolve; }) : Promise.resolve('gentleman')});
   const opening = partial.open();
   nodes['settings-close'].handlers.click();
   document.handlers.keydown({key:'Escape', preventDefault(){}});
@@ -75,6 +79,7 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   const mismatch = window.Settings.create({invoke: async (name, args) => {
     mismatchCalls.push([name, args]);
     if (name === 'settings_get') return {widget: false, autostart: {state: 'mismatch'}};
+    if (name === 'persona_get') return 'gentleman';
   }});
   await mismatch.open();
   assert.equal(nodes['settings-autostart'].checked, false);
@@ -82,13 +87,13 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   assert.equal(nodes['settings-autostart-error'].textContent, 'Apunta a otra copia de Nova');
   nodes['settings-autostart'].checked = true;
   await nodes['settings-autostart'].handlers.change();
-  assert.equal(mismatchCalls[1][1].enabled, true);
+  assert.equal(mismatchCalls.find(call => call[0] === 'settings_set_autostart')[1].enabled, true);
   assert.equal(nodes['settings-autostart-error'].textContent, '');
   nodes['settings-close'].handlers.click();
   let rejectSave;
   const pending = window.Settings.create({invoke: name => name === 'settings_get'
     ? Promise.resolve({widget: false, autostart: {state: 'disabled'}})
-    : new Promise((_, reject) => { rejectSave = reject; })});
+    : name === 'persona_get' ? Promise.resolve('gentleman') : new Promise((_, reject) => { rejectSave = reject; })});
   await pending.open();
   nodes['settings-widget'].focus();
   nodes['settings-widget'].checked = true;
@@ -101,5 +106,34 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   await saving;
   assert.equal(nodes['settings-widget'].checked, true);
   assert.equal(document.activeElement, nodes['settings-widget']);
-  console.log('settings modal structure, toggles, error and focus passed');
+  nodes['settings-close'].handlers.click();
+  let resolvePersona, rejectPersona;
+  const personaCalls = [];
+  const personaModal = window.Settings.create({invoke: (name, args) => {
+    personaCalls.push([name, args]);
+    if (name === 'settings_get') return Promise.resolve({widget: false, autostart: {state: 'disabled'}});
+    if (name === 'persona_get') return new Promise(resolve => { resolvePersona = resolve; });
+    if (name === 'persona_set') return new Promise((_, reject) => { rejectPersona = reject; });
+  }});
+  const personaOpening = personaModal.open();
+  assert.equal(nodes['settings-persona-gentleman'].disabled, true);
+  assert.equal(nodes['settings-persona-neutral'].disabled, true);
+  await Promise.resolve();
+  resolvePersona('gentleman'); await personaOpening;
+  assert.equal(nodes['settings-persona-gentleman'].checked, true);
+  assert.equal(nodes['settings-persona-neutral'].disabled, false);
+  nodes['settings-persona-neutral'].checked = true;
+  const savingPersona = nodes['settings-persona-neutral'].handlers.change();
+  assert.equal(personaCalls.at(-1)[0], 'persona_set');
+  assert.equal(personaCalls.at(-1)[1].persona, 'neutral');
+  rejectPersona('offline'); await savingPersona;
+  assert.equal(nodes['settings-persona-gentleman'].checked, true);
+  assert.equal(nodes['settings-persona-neutral'].checked, false);
+  assert.equal(nodes['settings-persona-error'].textContent, 'No se pudo cambiar la personalidad. Inténtalo de nuevo.');
+  personaModal.personaChanged('neutral');
+  assert.equal(nodes['settings-persona-neutral'].checked, true);
+  nodes['settings-persona-neutral'].focus();
+  document.handlers.keydown({key:'Tab', preventDefault(){}});
+  assert.equal(document.activeElement, nodes['settings-close']);
+  console.log('settings modal structure, toggles, persona, error and focus passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

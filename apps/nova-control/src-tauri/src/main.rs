@@ -309,6 +309,8 @@ fn main() {
             bridge::settings_get,
             bridge::settings_set_widget,
             bridge::settings_set_autostart,
+            bridge::persona_get,
+            bridge::persona_set,
             avatar_resize,
             avatar_open_main
         ])

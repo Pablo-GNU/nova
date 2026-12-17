@@ -3,20 +3,32 @@ function create({invoke}) {
   const el = id => document.getElementById(`settings-${id}`);
   const openButton = el('open'), dialog = el('dialog'), closeButton = el('close');
   const widget = el('widget'), autostart = el('autostart'), status = el('status');
+  const gentleman = el('persona-gentleman'), neutral = el('persona-neutral'), personaError = el('persona-error');
+  const radios = [gentleman, neutral];
+  let personaValue = null, personaReady = false, personaRevision = 0;
+  function selectPersona(mode) { gentleman.checked = mode === 'gentleman'; neutral.checked = mode === 'neutral'; }
+  function personaChanged(mode) {
+    if (mode !== 'gentleman' && mode !== 'neutral') return;
+    personaRevision++; personaValue = mode; personaReady = true; selectPersona(mode); update();
+  }
   const autostartError = document.createElement('span');
   autostartError.id = 'settings-autostart-error';
   autostartError.setAttribute('role', 'status');
   autostart.insertAdjacentElement('afterend', autostartError);
   let busy = false, returnFocus = null, widgetValue = false, autostartValue = false;
   let widgetReady = false, autostartReady = false;
-  function update() { widget.disabled = busy || !widgetReady; autostart.disabled = busy || !autostartReady; }
+  function update() { widget.disabled = busy || !widgetReady; autostart.disabled = busy || !autostartReady; radios.forEach(radio => { radio.disabled = busy || !personaReady; }); }
   function errorMessage(error) { status.textContent = String(error); status.dataset.state = 'error'; }
   function clearError() { status.textContent = ''; status.dataset.state = ''; }
   async function open() {
     if (!dialog.hidden || busy) return;
     returnFocus = document.activeElement || openButton;
     dialog.hidden = false; closeButton.focus(); widgetReady = autostartReady = false; busy = true; update(); clearError();
-    autostartError.textContent = '';
+    autostartError.textContent = ''; personaError.textContent = ''; personaReady = false; update();
+    const revision = personaRevision;
+    const personaLoad = invoke('persona_get').then(mode => {
+      if (revision === personaRevision) personaChanged(mode);
+    }).catch(() => { personaError.textContent = 'No se pudo cargar la personalidad.'; });
     try {
       const value = await invoke('settings_get');
       widget.checked = widgetValue = value.widget; widgetReady = true;
@@ -27,7 +39,7 @@ function create({invoke}) {
         if (value.autostart.state === 'mismatch') autostartError.textContent = 'Apunta a otra copia de Nova';
       }
     } catch (error) { errorMessage(error); }
-    finally { busy = false; update(); }
+    finally { await personaLoad; busy = false; update(); }
   }
   function close() {
     if (busy) return;
@@ -46,20 +58,34 @@ function create({invoke}) {
       errorMessage(error);
     } finally { busy = false; update(); if (focused && !dialog.hidden) control.focus(); }
   }
+  async function changePersona(mode, control) {
+    if (busy || !personaReady) return;
+    const focused = document.activeElement === control, revision = personaRevision;
+    busy = true; update(); personaError.textContent = '';
+    try {
+      const saved = await invoke('persona_set', {persona: mode});
+      if (revision === personaRevision) personaChanged(saved || mode);
+    } catch (_) {
+      selectPersona(personaValue);
+      personaError.textContent = 'No se pudo cambiar la personalidad. Inténtalo de nuevo.';
+    } finally { busy = false; update(); if (focused && !dialog.hidden) control.focus(); }
+  }
   openButton.addEventListener('click', open);
   closeButton.addEventListener('click', close);
   widget.addEventListener('change', () => change(widget, 'widget'));
   autostart.addEventListener('change', () => change(autostart, 'autostart'));
+  gentleman.addEventListener('change', () => changePersona('gentleman', gentleman));
+  neutral.addEventListener('change', () => changePersona('neutral', neutral));
   document.addEventListener('keydown', event => {
     if (dialog.hidden) return;
     if (event.key === 'Escape') { event.preventDefault(); close(); return; }
     if (event.key !== 'Tab') return;
-    const focusable = [closeButton, widget, autostart].filter(item => !item.disabled && !item.hidden);
+    const focusable = [closeButton, widget, autostart, ...radios].filter(item => !item.disabled && !item.hidden);
     const pos = focusable.indexOf(document.activeElement);
     if (event.shiftKey && pos <= 0) { event.preventDefault(); focusable[focusable.length - 1].focus(); }
     else if (!event.shiftKey && (pos < 0 || pos === focusable.length - 1)) { event.preventDefault(); focusable[0].focus(); }
   });
-  return {open, widgetChanged(enabled) { widget.checked = widgetValue = enabled; }};
+  return {open, personaChanged, widgetChanged(enabled) { widget.checked = widgetValue = enabled; }};
 }
 window.Settings = {create};
 })();

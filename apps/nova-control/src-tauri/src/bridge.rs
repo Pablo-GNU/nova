@@ -273,6 +273,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let mut pushes = client.subscribe_chat_push();
     let mut turns = client.subscribe_turns();
     let mut conversations = client.subscribe_conversation();
+    let mut settings = client.subscribe_settings();
     let mut connection = client.connection_state();
     *app.state::<Bridge>().client.lock().unwrap() = Some(client.clone());
     let handle = app.clone();
@@ -315,6 +316,17 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
         }
     });
     let handle = app.clone();
+    let settings_client = client.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match settings.recv().await {
+                Ok(change) => { let _ = handle.emit("persona-changed", json!({"persona": change.persona})); }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => resync_persona(&handle, &settings_client).await,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    let handle = app.clone();
     let connected_client = client.clone();
     tauri::async_runtime::spawn(async move {
         loop {
@@ -328,6 +340,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             publish(&handle, "conn-state", payload);
             if connected {
                 resync_conversation(&handle, &connected_client).await;
+                resync_persona(&handle, &connected_client).await;
                 if let Ok(list) = connected_client.attention_list(false).await {
                     update_tray(&handle, list.counts.attention);
                 }
@@ -357,6 +370,11 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
         }
     }
     Ok(())
+}
+async fn resync_persona(app: &tauri::AppHandle, client: &ControlClient) {
+    if let Ok(persona) = client.settings_get().await {
+        let _ = app.emit("persona-changed", json!({"persona": persona}));
+    }
 }
 fn resync_backoff(attempt: usize) -> Option<u64> {
     // Three attempts: start immediately, then wait 250 ms and 1 s; no 4 s wait.
@@ -410,6 +428,33 @@ fn client(app: &tauri::AppHandle) -> Result<Arc<ControlClient>, String> {
         .unwrap()
         .clone()
         .ok_or_else(|| "Sin conexión".into())
+}
+fn validate_persona(persona: &str) -> Result<(), String> {
+    match persona {
+        "gentleman" | "neutral" => Ok(()),
+        _ => Err("Personalidad inválida. Elegí Gentleman o Neutral.".into()),
+    }
+}
+#[tauri::command]
+pub async fn persona_get(app: tauri::AppHandle) -> Result<String, String> {
+    client(&app)?.settings_get().await.map_err(|error| error.to_string())
+}
+#[tauri::command]
+pub async fn persona_set(app: tauri::AppHandle, persona: String) -> Result<String, String> {
+    validate_persona(&persona)?;
+    client(&app)?.settings_set(&persona).await.map_err(|error| error.to_string())
+}
+#[cfg(test)]
+mod persona_tests {
+    use super::validate_persona;
+    #[test]
+    fn accepts_only_supported_personas() {
+        assert!(validate_persona("gentleman").is_ok());
+        assert!(validate_persona("neutral").is_ok());
+        for invalid in ["gentle", "", "Gentleman", " neutral"] {
+            assert_eq!(validate_persona(invalid).unwrap_err(), "Personalidad inválida. Elegí Gentleman o Neutral.");
+        }
+    }
 }
 #[tauri::command]
 pub async fn conversation_list(

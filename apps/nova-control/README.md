@@ -12,7 +12,7 @@ Conversá con Nova en el chat. Si llega un mensaje proactivo mientras la ventana
 
 ## Ajustes
 
-Abrí «Ajustes» en la ventana principal o en la bandeja para activar o desactivar el widget de escritorio y el inicio automático con Windows. Esta última opción guarda la ruta de Nova en el inicio del usuario actual; para desactivarla elimina esa entrada. Si Windows no permite leer o guardar la configuración, el modal muestra un error.
+Abrí «Ajustes» en la ventana principal o en la bandeja para activar o desactivar el widget de escritorio y el inicio automático con Windows. Esta última opción guarda la ruta de Nova en el inicio del usuario actual; para desactivarla elimina esa entrada. Si Windows no permite leer o guardar la configuración, el modal muestra un error. En «Personalidad del cerebro» elegí Gentleman (por defecto) o Neutral: la preferencia es compartida por todos los clientes y se aplica al terminar la respuesta en curso.
 
 ## Avatar flotante
 

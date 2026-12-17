@@ -162,6 +162,7 @@ const settings = window.Settings ? window.Settings.create({invoke}) : null;
 if (settings) {
   listen('open-settings', () => settings.open());
   listen('widget-changed', event => settings.widgetChanged(event.payload));
+  listen('persona-changed', event => settings.personaChanged(event.payload.persona));
 }
 function showError(message) {
   turns.set('err' + (++localSeq), {assistant: String(message)});
