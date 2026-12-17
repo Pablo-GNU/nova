@@ -12,7 +12,16 @@ use tauri::{
 };
 #[cfg(test)]
 mod avatar_position_tests {
-    use super::avatar_position;
+    use super::{avatar_position, ignore_placement_error};
+
+    #[test]
+    fn placement_failure_is_reported_without_aborting_setup() {
+        let mut errors = Vec::new();
+        ignore_placement_error(Err::<(), _>("monitor failed"), |error| errors.push(error));
+        assert_eq!(errors, ["monitor failed"]);
+        ignore_placement_error(Ok::<_, &str>(()), |error| errors.push(error));
+        assert_eq!(errors, ["monitor failed"]);
+    }
 
     #[test]
     fn positions_at_bottom_right_of_work_area() {
@@ -25,6 +34,10 @@ mod avatar_position_tests {
 fn avatar_position(origin: (i32, i32), area: (u32, u32), window: (u32, u32)) -> (i32, i32) {
     (origin.0.saturating_add(area.0.saturating_sub(window.0).min(i32::MAX as u32) as i32),
      origin.1.saturating_add(area.1.saturating_sub(window.1).min(i32::MAX as u32) as i32))
+}
+
+fn ignore_placement_error<E>(result: Result<(), E>, report: impl FnOnce(E)) {
+    if let Err(error) = result { report(error); }
 }
 
 static PENDING: AtomicBool = AtomicBool::new(false);
@@ -91,12 +104,16 @@ fn main() {
         }))
         .setup(|app| {
             if let Some(window) = app.get_webview_window("avatar") {
-                if let Some(monitor) = window.primary_monitor()? {
-                    let work = monitor.work_area();
-                    let size = window.outer_size()?;
-                    let (x, y) = avatar_position((work.position.x, work.position.y), (work.size.width, work.size.height), (size.width, size.height));
-                    window.set_position(tauri::PhysicalPosition::new(x, y))?;
-                }
+                let placement = (|| -> tauri::Result<()> {
+                    if let Some(monitor) = window.primary_monitor()? {
+                        let work = monitor.work_area();
+                        let size = window.outer_size()?;
+                        let (x, y) = avatar_position((work.position.x, work.position.y), (work.size.width, work.size.height), (size.width, size.height));
+                        window.set_position(tauri::PhysicalPosition::new(x, y))?;
+                    }
+                    Ok(())
+                })();
+                ignore_placement_error(placement, |error| eprintln!("No se pudo posicionar el avatar: {error}"));
             }
             let open = MenuItem::with_id(app, "open", "Abrir", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Cerrar app", true, None::<&str>)?;

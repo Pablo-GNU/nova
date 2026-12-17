@@ -28,6 +28,10 @@ const doc=new Element();doc.getElementById=id=>elements[id];doc.createElement=()
 const view=mount(doc,{send:async()=>{},answer:async()=>{},resolve:async()=>{}});
 view.dispatch({type:'nova-push',payload:{kind:'final',text:'Elige',asks:[ask]}});
 assert.equal(elements['bubble-title'].textContent,'Nova · Atención');assert.match(elements.badge.innerHTML,/<rect/);assert.equal(elements.badge.attributes['aria-label'],'1 pendientes');
+const answered={node:'n',session:'s',question_id:'answered',attention_id:2,options:['yes','no'],answered:true,choice:'yes'};
+view.dispatch({type:'nova-push',payload:{kind:'final',text:'Question',asks:[answered]}});
+assert.deepEqual(elements.choices.children.slice(-2).map(e=>e.textContent),['Respuesta: yes','Reintentar resolución']);
+assert.equal(elements.choices.children.slice(-2)[0].type, undefined);
 elements.avatar.handlers.click();assert.equal(elements.bubble.hidden,false);assert.equal('hidden' in elements.tails.attributes,false);assert.match(elements.tail.attributes.d,/^M /);assert.equal(elements.bubble.style.width,'320px');
 elements.avatar.handlers.click();assert('hidden' in elements.tails.attributes);
 (async()=>{let calls=[];let fail=true;const c=createController({send:async x=>calls.push(['send',x]),answer:async(a,x)=>calls.push(['answer',x]),resolve:async()=>{calls.push(['resolve']);if(fail)throw Error('offline')}});

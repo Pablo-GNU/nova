@@ -55,11 +55,12 @@
         const key = JSON.stringify([ask.node,ask.session,ask.question_id]);
         let entry = answers.get(key);
         if (!entry) { entry = {busy:false,answered:ask.answered === true,resolved:false,choice:ask.choice}; answers.set(key,entry); }
-        if (ask.answered === true) entry.answered = true;
+        if (ask.answered === true) { entry.answered = true; entry.choice = ask.choice; }
+        if (entry.answered && choice !== entry.choice) throw new Error('La respuesta ya fue enviada');
         if (entry.busy || entry.resolved) return;
         entry.busy = true;
         try {
-          if (!entry.answered) { await transport.answer(ask,choice); entry.answered = true; entry.choice = choice; }
+          if (!entry.answered) { await transport.answer(ask,choice); entry.answered = true; entry.choice = choice; ask.answered = true; ask.choice = choice; }
           await transport.resolve(ask); entry.resolved = true;
         } finally { entry.busy = false; }
       }
@@ -94,10 +95,15 @@
       doc.getElementById('bubble-title').textContent=stateLabel(state.state);
       badge.hidden=!state.badgeCount; badge.innerHTML=badgeSvg(state.badgeCount); badge.setAttribute('aria-label',state.badgeCount+' pendientes');
       choices.replaceChildren();
-      for (const ask of state.asks) for (const choice of ask.options) {
-        const button=doc.createElement('button'); button.type='button'; button.textContent=choice;
-        button.addEventListener('click',async()=>{button.disabled=true;feedback.textContent='';try {await controller.answer(ask,choice);} catch(error) {feedback.textContent=String(error);} finally {button.disabled=false;}});
-        choices.append(button);
+      for (const ask of state.asks) {
+        if (ask.answered) {
+          const accepted=doc.createElement('span'); accepted.textContent='Respuesta: '+ask.choice; choices.append(accepted);
+        }
+        for (const choice of ask.answered ? [ask.choice] : ask.options) {
+          const button=doc.createElement('button'); button.type='button'; button.textContent=ask.answered ? 'Reintentar resolución' : choice;
+          button.addEventListener('click',async()=>{button.disabled=true;feedback.textContent='';try {await controller.answer(ask,choice);} catch(error) {feedback.textContent=String(error);} finally {button.disabled=false;render();}});
+          choices.append(button);
+        }
       }
     }
     function showTail(show) { const svg=doc.getElementById('tails'); if(show) svg.removeAttribute('hidden'); else svg.setAttribute('hidden',''); }
