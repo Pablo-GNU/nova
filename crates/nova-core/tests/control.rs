@@ -771,7 +771,7 @@ async fn chat_fixture_esp(port: u16, minor: u64) -> (tempfile::TempDir, Store, s
     }, true).await
 }
 
-// One second of 22.05 kHz mono PCM, forcing the TTS provider to resample.
+// Three seconds of 22.05 kHz mono PCM, forcing the TTS provider to resample.
 async fn fake_tts() -> (u16, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -787,7 +787,7 @@ async fn fake_tts() -> (u16, tokio::task::JoinHandle<()>) {
                 assert_eq!(event["type"], "synthesize");
                 let start = serde_json::json!({"type":"audio-start","data":{"rate":22050,"width":2,"channels":1}});
                 if write.write_all(format!("{start}\n").as_bytes()).await.is_err() { return; }
-                for _ in 0..10 {
+                for _ in 0..30 {
                     let payload = vec![0u8; 4410];
                     let header = serde_json::json!({"type":"audio-chunk","payload_length":payload.len()});
                     if write.write_all(format!("{header}\n").as_bytes()).await.is_err() || write.write_all(&payload).await.is_err() { return; }
@@ -834,8 +834,8 @@ async fn esp_spoken_reply_streams_paced_audio() {
             }
         }
     }).await.expect("spoken reply did not complete");
-    assert_eq!(bytes, 32000);
-    assert!(started.unwrap().elapsed() >= Duration::from_millis(400));
+    assert_eq!(bytes, 96000);
+    assert!(started.unwrap().elapsed() >= Duration::from_millis(1800));
     fake_brain.await.unwrap(); tts.abort(); server.shutdown().await;
 }
 
@@ -906,7 +906,7 @@ async fn esp_speak_cancel_stops_audio() {
     brain.abort(); tts.abort(); server.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn esp_speak_supersedes_active_stream() {
     let (port, tts) = fake_tts().await;
     let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
@@ -942,6 +942,27 @@ async fn esp_tts_failure_falls_back_to_text() {
         _ => {}
     } } }).await.unwrap();
     brain.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn voice_set_requires_audio_capability() {
+    let (_tmp, _store, server, mut client) = chat_fixture().await;
+    voice_set(&mut client, true).await;
+    let event = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap();
+    assert!(matches!(event, Event::Message(e) if e.r#ref.as_deref() == Some("voice-set") && matches!(e.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unsupported, .. }))));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn voice_off_cancels_active_speech() {
+    let (port, tts) = fake_tts().await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let brain = spoken_test_brain(&server);
+    voice_set(&mut client, true).await; send_turn(&mut client, "off-active", None).await;
+    spoken_final(&mut client).await; let sid = spoken_start(&mut client).await;
+    voice_set(&mut client, false).await;
+    tokio::time::timeout(Duration::from_secs(3), async { loop { if let Event::Message(e) = client.next().await.unwrap() { if let Message::ControlSpeakEnd(end) = e.message { assert_eq!(end.stream_id, sid); assert_eq!(end.reason.as_deref(), Some("cancelled")); break; } } } }).await.unwrap();
+    brain.abort(); tts.abort(); server.shutdown().await;
 }
 
 #[tokio::test]

@@ -1456,6 +1456,7 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
     )
 }
 
+const SPEAK_LEAD: Duration = Duration::from_secs(1);
 enum SpeakOut { Msg(u32, Envelope), Frame(nova_proto::Frame), Done(u32) }
 
 fn speak_end(stream_id: u32, reason: Option<&str>) -> Envelope {
@@ -1478,18 +1479,19 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
     let mut pending: Option<Vec<u8>> = None;
     let mut seq = 0u32;
     let mut sent = 0u64;
-    let t0 = tokio::time::Instant::now();
+    let mut t0 = None;
     loop {
         tokio::select! {
             r = &mut synth, if result.is_none() => { result = Some(r); },
             pcm = pcm_rx.recv() => match pcm {
                 Some(pcm) => {
+                    let start = *t0.get_or_insert_with(tokio::time::Instant::now);
                     let samples = if pcm.rate == 16000 { pcm.samples } else { crate::services::speech::resample::resample_s16(&pcm.samples, pcm.rate, 16000) };
                     let bytes: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
                     for chunk in bytes.chunks(payload_limit) {
                         if let Some(payload) = pending.replace(chunk.to_vec()) {
                             sent += payload.len() as u64;
-                            tokio::time::sleep_until(t0 + Duration::from_micros(sent * 1_000_000 / 64_000)).await;
+                            tokio::time::sleep_until(start + Duration::from_micros(sent * 1_000_000 / 32_000).saturating_sub(SPEAK_LEAD)).await;
                             let frame = nova_proto::Frame { kind: nova_proto::FrameKind::Audio, last: false, stream_id, seq, payload };
                             if tx.send(SpeakOut::Frame(frame)).await.is_err() { return; }
                             let Some(next) = seq.checked_add(1) else { return }; seq = next;
@@ -1500,11 +1502,11 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
             }
         }
     }
-    let error = result.is_none_or(|r| r.is_err());
+    let error = match result { Some(result) => result.is_err(), None => synth.await.is_err() };
     if !error {
         let payload = pending.unwrap_or_default();
         sent += payload.len() as u64;
-        tokio::time::sleep_until(t0 + Duration::from_micros(sent * 1_000_000 / 64_000)).await;
+        if let Some(start) = t0 { tokio::time::sleep_until(start + Duration::from_micros(sent * 1_000_000 / 32_000).saturating_sub(SPEAK_LEAD)).await; }
         if tx.send(SpeakOut::Frame(nova_proto::Frame { kind: nova_proto::FrameKind::Audio, last: true, stream_id, seq, payload })).await.is_err() { return; }
     }
     if tx.send(SpeakOut::Msg(stream_id, speak_end(stream_id, error.then_some("error")))).await.is_ok() { let _ = tx.send(SpeakOut::Done(stream_id)).await; }
@@ -1698,9 +1700,14 @@ async fn control_connection(
                     }
                     if minor >= nova_proto::VOICE_MINOR && authorize(&id, envelope.message.type_name()) {
                         if let Message::ControlVoiceSet(set) = &envelope.message {
-                            if envelope.refusal().is_none() {
-                                voice_out = set.speak && voice_caps_ok;
-                                if !voice_out { if let Some((_, task)) = speak_active.take() { task.abort(); } }
+                            let error = if envelope.refusal().is_some() { Some((nova_proto::ErrorCode::Invalid, "invalid voice set envelope")) } else if set.speak && !voice_caps_ok { Some((nova_proto::ErrorCode::Unsupported, "audio_out pcm16 16 kHz required")) } else { None };
+                            if let Some((code, message)) = error {
+                                let request_id = envelope.id.clone();
+                                let reply = Envelope::new(format!("voice-set-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: message.into(), r#ref: Some(request_id) }));
+                                if priority_sender.try_send(reply).is_err() { break "voice set delivery failed"; }
+                            } else {
+                                voice_out = set.speak;
+                                if !voice_out { if let Some((sid, task)) = speak_active.take() { task.abort(); if priority_sender.try_send(speak_end(sid, Some("cancelled"))).is_err() { break "voice set delivery failed"; } } }
                             }
                             continue;
                         }
@@ -1887,7 +1894,7 @@ async fn control_connection(
                     };
                     if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&reply)).await, Ok(Ok(()))) { break "delivery failed"; }
                     if let Some((turn_id, text)) = speak {
-                        if let Some((sid, task)) = speak_active.take() { task.abort(); if priority_sender.try_send(speak_end(sid, Some("superseded"))).is_err() { break "speak supersede delivery failed"; } }
+                        if let Some((sid, task)) = speak_active.take() { task.abort(); if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&speak_end(sid, Some("superseded")))).await, Ok(Ok(()))) { break "speak supersede delivery failed"; } }
                         let sid = speak_next;
                         let Some(next) = speak_next.checked_add(1) else { break "speak stream ids exhausted" }; speak_next = next;
                         speak_active = Some((sid, tokio::spawn(speak_audio(speech.clone(), speak_tx.clone(), sid, turn_id, text, frame_limit))));
