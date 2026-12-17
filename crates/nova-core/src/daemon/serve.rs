@@ -683,9 +683,20 @@ impl crate::services::announcer::Delivery for AnnouncerDelivery {
         self.0.lock().is_ok_and(|g| !g.7.is_empty())
     }
     fn refresh(&self, summaries: &mut HashMap<i64, crate::services::announcer::AttentionItemSummary>) -> bool {
-        if !self.online() { return false; }
-        let Some(rows) = self.0.lock().ok().and_then(|g| g.0.list_attention(true).ok()) else {
-            return false;
+        let guard = match self.0.lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                eprintln!("announce: final attention read failed: lock poisoned: {error}");
+                return false;
+            }
+        };
+        if guard.7.is_empty() { return false; }
+        let rows = match guard.0.list_attention(true) {
+            Ok(rows) => rows,
+            Err(error) => {
+                eprintln!("announce: final attention read failed: {error}");
+                return false;
+            }
         };
         summaries.clear();
         for row in rows {
@@ -2081,6 +2092,111 @@ async fn forward_unwritten(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestEcho(mpsc::UnboundedSender<String>);
+    impl crate::services::announcer::Speaker for TestEcho {
+        fn speak(&self, prompt: String) -> mpsc::Receiver<crate::services::announcer::SpeakEvent> {
+            self.0.send(prompt.clone()).unwrap();
+            let (tx, rx) = mpsc::channel(1);
+            tx.try_send(crate::services::announcer::SpeakEvent::Final { text: prompt, aborted: false }).unwrap();
+            rx
+        }
+    }
+
+    fn announcement_fixture(store: Store) -> (Shared, crate::storage::Attention, mpsc::Receiver<Envelope>) {
+        let (row, _) = store.upsert_attention(&crate::storage::Attention {
+            id: 0, node: "node".into(), session: "session".into(), kind: "needs_you".into(),
+            title: "before".into(), cwd: "/tmp".into(), detail: None,
+            question_id: Some("q1".into()), options: Some(vec!["old".into(), "skip".into()]),
+            since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None,
+        }).unwrap();
+        let (sender, receiver) = mpsc::channel(2);
+        let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(),
+            DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT,
+            HashMap::from([("test".into(), ControlEntry { sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()) })]),
+            tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
+        (shared, row, receiver)
+    }
+
+    async fn discover_once(shared: Shared) -> crate::services::announcer::ItemEvent {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (stop, shutdown) = watch::channel(false);
+        let feed = tokio::spawn(attention_feed(shared, tx, shutdown));
+        let event = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        stop.send(true).unwrap();
+        feed.await.unwrap();
+        event
+    }
+
+    #[tokio::test]
+    async fn announcement_resolved_after_discovery_is_not_announced() {
+        use crate::services::announcer::{self, ItemEvent};
+        let (shared, row, mut pushes) = announcement_fixture(Store::open_in_memory().unwrap());
+        let stale = discover_once(shared.clone()).await;
+        assert!(matches!(&stale, ItemEvent::Open(item) if item.id == row.id));
+        shared.lock().unwrap().0.resolve_attention(row.id, "done", 2).unwrap();
+        let (items, input) = mpsc::channel(1);
+        items.send(stale).await.unwrap();
+        let (prompts, mut spoken) = mpsc::unbounded_channel();
+        let (done, shutdown) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(announcer::run(Duration::ZERO, input, mpsc::channel(1).1,
+            Arc::new(TestEcho(prompts)), Arc::new(AnnouncerDelivery(shared)), shutdown));
+        assert!(tokio::time::timeout(Duration::from_millis(200), pushes.recv()).await.is_err());
+        assert!(spoken.try_recv().is_err());
+        done.send(()).unwrap();
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn announcement_read_error_diagnostic_and_retry() {
+        const CHILD: &str = "NOVA_TEST_ANNOUNCEMENT_READ_ERROR";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "daemon::serve::tests::announcement_read_error_diagnostic_and_retry", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "child failed: {}", String::from_utf8_lossy(&output.stderr));
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains("announce: final attention read failed:"), "missing read diagnostic: {stderr}");
+            assert!(!stderr.contains("controls offline"), "read error mislabeled: {stderr}");
+            return;
+        }
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
+            use crate::services::announcer::{self, ItemEvent};
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("core.db");
+            let (shared, mut row, mut pushes) = announcement_fixture(Store::open(&path).unwrap());
+            let stale = discover_once(shared.clone()).await;
+            assert!(matches!(&stale, ItemEvent::Open(item) if item.id == row.id));
+            row.title = "fresh".into();
+            row.question_id = Some("q2".into());
+            row.options = Some(vec!["yes".into(), "no".into()]);
+            shared.lock().unwrap().0.upsert_attention(&row).unwrap();
+            let lock = rusqlite::Connection::open(path).unwrap();
+            lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+            let (items, input) = mpsc::channel(1);
+            items.send(stale).await.unwrap();
+            let (prompts, mut spoken) = mpsc::unbounded_channel();
+            let (done, shutdown) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(announcer::run(Duration::ZERO, input, mpsc::channel(1).1,
+                Arc::new(TestEcho(prompts)), Arc::new(AnnouncerDelivery(shared)), shutdown));
+            tokio::time::sleep(Duration::from_millis(5300)).await;
+            assert!(pushes.try_recv().is_err());
+            assert!(spoken.try_recv().is_err());
+            lock.execute_batch("ROLLBACK").unwrap();
+            let envelope = tokio::time::timeout(Duration::from_secs(3), pushes.recv()).await.unwrap().unwrap();
+            let Message::ControlChatPush(push) = envelope.message else { panic!("expected push") };
+            let asks = push.asks.unwrap();
+            assert_eq!(asks.len(), 1);
+            assert_eq!(asks[0].attention_id, row.id);
+            assert_eq!(asks[0].options, row.options.unwrap());
+            assert_eq!(asks[0].question_id, "q2");
+            let prompt = spoken.recv().await.unwrap();
+            assert!(prompt.contains("fresh") && prompt.contains("q2"));
+            assert!(!prompt.contains("before") && !prompt.contains("q1"));
+            done.send(()).unwrap();
+            task.await.unwrap();
+        });
+    }
 
     #[tokio::test]
     async fn announcement_refreshes_options_without_a_second_feed_event() {
