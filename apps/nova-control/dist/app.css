@@ -15,7 +15,9 @@ html,body,main{width:100%;height:100%;margin:0;padding:0;max-width:none;overflow
 [hidden]{display:none!important}
 *{cursor:default!important;user-select:none;-webkit-user-select:none}
 img{-webkit-user-drag:none}
-textarea,input{user-select:text;-webkit-user-select:text;cursor:text!important}
+textarea,input:not([type]),input:is([type="text"],[type="search"],[type="email"],[type="url"],[type="tel"],[type="password"]){user-select:text;-webkit-user-select:text;cursor:text!important}
+.settings-switch{cursor:pointer!important}
+button{cursor:pointer!important}
 .composer textarea.input{display:block;width:calc(100% - 77px);resize:none;border:0;background:transparent;color:var(--ink);font-family:inherit}
 .composer textarea.input::placeholder{color:#4a3b50;opacity:1}
 .nova-line>span,.history-item span{white-space:pre-wrap}

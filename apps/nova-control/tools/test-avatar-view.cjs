@@ -34,6 +34,8 @@ class Element {
  view.dispatch({type:'chat-event',payload:{kind:'delta',chat_id:1,text:' fourth'}});
  assert.equal(e.message.scrollTop,180,'return to bottom resumes following');
  const css=fs.readFileSync(path.join(__dirname,'../dist/avatar.css'),'utf8');
+ assert.match(css,/input\{[^}]*border:3px solid var\(--ink\)[^}]*box-shadow:3px 3px 0 var\(--ink\)[^}]*font:700 15px\/20px system-ui/);
+ assert.match(css,/input:focus-visible\{[^}]*outline:3px solid var\(--accent\)/);
  assert.match(css,/#message\{[^}]*overflow-x:hidden/);
  assert.match(css,/#message table\{[^}]*table-layout:auto/);
  assert.match(css,/#message th,#message td\{[^}]*padding:3px 6px/);

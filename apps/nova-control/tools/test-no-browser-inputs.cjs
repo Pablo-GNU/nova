@@ -1,0 +1,44 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const dist = path.join(__dirname, '../dist');
+const files = fs.readdirSync(dist);
+const required = {autocomplete:'off', autocorrect:'off', autocapitalize:'off', spellcheck:'false'};
+function attrs(tag) {
+  return Object.fromEntries([...tag.matchAll(/([\w-]+)(?:\s*=\s*["']([^"']*)["'])?/g)].slice(1).map(m => [m[1].toLowerCase(), m[2] ?? '']));
+}
+let textInputs = 0;
+for (const file of files.filter(f => f.endsWith('.html'))) {
+  const html = fs.readFileSync(path.join(dist, file), 'utf8');
+  for (const [tag] of html.matchAll(/<form\b[^>]*>/gi)) {
+    const a = attrs(tag);
+    assert.equal(a.autocomplete, 'off', `${file}: form autocomplete`);
+    assert.ok('novalidate' in a, `${file}: form novalidate`);
+  }
+  for (const [tag] of html.matchAll(/<(?:input|textarea)\b[^>]*>/gi)) {
+    const a = attrs(tag);
+    if (/^<input/i.test(tag) && a.type && !['text','search','email','url','tel','password'].includes(a.type.toLowerCase())) continue;
+    textInputs++;
+    for (const [name, value] of Object.entries(required)) assert.equal(a[name], value, `${file}: ${tag} ${name}`);
+    assert.ok(!('name' in a), `${file}: text inputs must be nameless`);
+    assert.ok(!('placeholder' in a), `${file}: no visible placeholder`);
+    assert.equal(a['aria-label'], 'Mensaje para Nova');
+  }
+}
+assert.ok(textInputs >= 2, 'both message inputs are scanned');
+// Require text controls to be declared in HTML, so dynamically-created controls cannot bypass this check.
+for (const file of files.filter(f => f.endsWith('.js'))) {
+  const js = fs.readFileSync(path.join(dist, file), 'utf8');
+  for (const match of js.matchAll(/\bcreateElement(?:NS)?\s*\(([^)]*)\)/g)) {
+    const args = match[1];
+    const tag = /(?:^|,)\s*(['"])([\w-]+)\1\s*$/.exec(args);
+    assert.ok(tag, `${file}: dynamic element name requires review: ${args}`);
+    assert.ok(!/^(input|textarea|form)$/i.test(tag[2]), `${file}: declare text controls and forms in HTML`);
+  }
+  assert.doesNotMatch(js, /<(?:input|textarea|form)\b/i, `${file}: embedded form controls require review`);
+}
+const css = fs.readFileSync(path.join(dist, 'app.css'), 'utf8');
+assert.doesNotMatch(css, /(?:^|[},])\s*input\s*\{[^}]*cursor\s*:\s*text\s*!important/m, 'do not give non-text inputs an I-beam cursor');
+assert.doesNotMatch(css, /(?:^|[},])\s*(?:textarea\s*,\s*)?input\s*\{[^}]*cursor\s*:\s*text\s*!important/m, 'do not give switches an I-beam cursor');
+assert.match(css, /\.settings-switch\s*\{[^}]*cursor\s*:\s*pointer\s*!important/, 'switches use a pointer');
+console.log(`no-browser input structure passed (${textInputs} text controls)`);
