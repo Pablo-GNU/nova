@@ -25,8 +25,12 @@ pub fn serialize_avatar_visibility(visible: bool) -> String {
     serde_json::json!({"visible": visible}).to_string()
 }
 
-pub fn avatar_label(visible: bool) -> &'static str {
-    if visible { "Ocultar avatar" } else { "Mostrar avatar" }
+pub fn widget_visible(enabled: bool, main_visible: bool) -> bool {
+    enabled && !main_visible
+}
+
+pub fn avatar_label(enabled: bool) -> &'static str {
+    if enabled { "Desactivar widget" } else { "Activar widget" }
 }
 
 pub fn hide_on_close() -> bool {
@@ -36,6 +40,14 @@ pub fn hide_on_close() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widget_visibility_requires_enabled_and_hidden_main() {
+        assert!(!widget_visible(false, false));
+        assert!(!widget_visible(false, true));
+        assert!(widget_visible(true, false));
+        assert!(!widget_visible(true, true));
+    }
 
     #[test]
     fn menu_ids_map_to_actions() {
@@ -56,8 +68,8 @@ mod tests {
         for visible in [true, false] {
             assert_eq!(parse_avatar_visibility(&serialize_avatar_visibility(visible)), visible);
         }
-        assert_eq!(avatar_label(true), "Ocultar avatar");
-        assert_eq!(avatar_label(false), "Mostrar avatar");
+        assert_eq!(avatar_label(true), "Desactivar widget");
+        assert_eq!(avatar_label(false), "Activar widget");
     }
 
     #[test]

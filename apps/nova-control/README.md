@@ -12,6 +12,6 @@ Conversá con Nova en el chat. Si llega un mensaje proactivo mientras la ventana
 
 ## Avatar flotante
 
-El avatar aparece sobre las demás ventanas, muestra una insignia de atención y, al hacer clic, abre el globo de conversación. Desde la bandeja podés elegir «Ocultar avatar» o «Mostrar avatar»; la visibilidad se recuerda al reiniciar y, por defecto, está visible.
+El widget es el modo reducido de la aplicación: cuando está activado y la ventana principal está oculta, el avatar aparece sobre las demás ventanas, muestra una insignia de atención y, al hacer clic, abre el globo de conversación. Mientras la ventana principal está visible, el widget permanece oculto. Desde la bandeja podés «Activar widget» o «Desactivar widget»; la preferencia se recuerda al reiniciar y está activada por defecto. Al iniciar se muestra la ventana principal, no el widget. Minimizar la ventana no la oculta ni activa el widget; cerrala o usá el clic izquierdo en la bandeja para ocultarla.
 
 La ventana del avatar se ajusta al contenido. Limitación conocida: los píxeles transparentes dentro del recuadro del personaje aún interceptan clics destinados a otras ventanas.

@@ -15,7 +15,7 @@ use tauri::{
 };
 #[cfg(test)]
 mod avatar_position_tests {
-    use super::{avatar_position, clamp_avatar_size, ignore_placement_error, load_avatar_visibility, save_avatar_visibility_in, startup_avatar_visibility};
+    use super::{avatar_position, clamp_avatar_size, ignore_placement_error, load_avatar_visibility, save_avatar_visibility_in};
 
     struct Scratch(std::path::PathBuf);
     impl Scratch {
@@ -43,15 +43,6 @@ mod avatar_position_tests {
         assert!(!load_avatar_visibility(&dir.0));
         save_avatar_visibility_in(&dir.0, true).unwrap();
         assert!(load_avatar_visibility(&dir.0));
-    }
-
-    #[test]
-    fn startup_show_failure_is_nonfatal_and_label_uses_outcome() {
-        let mut errors = Vec::new();
-        assert!(!startup_avatar_visibility(true, || Err("show failed"), |e| errors.push(e)));
-        assert_eq!(errors, ["show failed"]);
-        assert!(startup_avatar_visibility(true, || Ok::<_, &str>(()), |_| panic!()));
-        assert!(!startup_avatar_visibility(false, || -> Result<(), &str> { panic!() }, |_| panic!()));
     }
 
     #[test]
@@ -112,6 +103,7 @@ fn ignore_placement_error<E>(result: Result<(), E>, report: impl FnOnce(E)) {
     if let Err(error) = result { report(error); }
 }
 
+static WIDGET_ENABLED: AtomicBool = AtomicBool::new(true);
 static PENDING: AtomicBool = AtomicBool::new(false);
 static UNSEEN: AtomicBool = AtomicBool::new(false);
 
@@ -134,12 +126,42 @@ fn clear_unseen(app: &tauri::AppHandle) {
     refresh_attention(app);
 }
 
+fn sync_widget(app: &tauri::AppHandle) {
+    let Some(main) = app.get_webview_window("main") else {
+        eprintln!("No se encontró la ventana principal");
+        return;
+    };
+    let Some(avatar) = app.get_webview_window("avatar") else {
+        eprintln!("No se encontró la ventana del avatar");
+        return;
+    };
+    // On a query error, hide the widget rather than overlap a potentially visible main window.
+    let main_visible = main.is_visible().unwrap_or_else(|error| {
+        eprintln!("No se pudo consultar la visibilidad de la ventana principal: {error}");
+        true
+    });
+    let result = if tray::widget_visible(WIDGET_ENABLED.load(Ordering::SeqCst), main_visible) {
+        avatar.show()
+    } else {
+        avatar.hide()
+    };
+    if let Err(error) = result { eprintln!("No se pudo cambiar la visibilidad del widget: {error}"); }
+}
+
 fn show_main(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+        if let Err(error) = window.show() { eprintln!("No se pudo mostrar la ventana principal: {error}"); }
+        if let Err(error) = window.unminimize() { eprintln!("No se pudo restaurar la ventana principal: {error}"); }
+        if let Err(error) = window.set_focus() { eprintln!("No se pudo enfocar la ventana principal: {error}"); }
+        sync_widget(app);
         clear_unseen(app);
+    }
+}
+
+fn hide_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        if let Err(error) = window.hide() { eprintln!("No se pudo ocultar la ventana principal: {error}"); }
+        sync_widget(app);
     }
 }
 
@@ -147,14 +169,6 @@ fn load_avatar_visibility(dir: &Path) -> bool {
     std::fs::read_to_string(dir.join("avatar-visibility.json"))
         .map(|json| tray::parse_avatar_visibility(&json))
         .unwrap_or(true)
-}
-
-fn startup_avatar_visibility<E>(visible: bool, show: impl FnOnce() -> Result<(), E>, report: impl FnOnce(E)) -> bool {
-    if !visible { return false; }
-    match show() {
-        Ok(()) => true,
-        Err(error) => { report(error); false }
-    }
 }
 
 fn save_avatar_visibility_in(dir: &Path, visible: bool) -> std::io::Result<()> {
@@ -217,7 +231,7 @@ fn main() {
         }))
         .setup(|app| {
             let saved_visible = bridge::state_dir().map(|dir| load_avatar_visibility(&dir)).unwrap_or(true);
-            let mut visible = false;
+            WIDGET_ENABLED.store(saved_visible, Ordering::SeqCst);
             if let Some(window) = app.get_webview_window("avatar") {
                 let placement = (|| -> tauri::Result<()> {
                     if let Some(monitor) = window.primary_monitor()? {
@@ -229,14 +243,10 @@ fn main() {
                     Ok(())
                 })();
                 ignore_placement_error(placement, |error| eprintln!("No se pudo posicionar el avatar: {error}"));
-                visible = startup_avatar_visibility(saved_visible, || window.show(), |error| eprintln!("No se pudo mostrar el avatar: {error}"));
-                match window.is_visible() {
-                    Ok(actual) => visible = actual,
-                    Err(error) => eprintln!("No se pudo consultar la visibilidad del avatar: {error}"),
-                }
             }
+            sync_widget(app.handle());
             let open = MenuItem::with_id(app, "open", "Abrir", true, None::<&str>)?;
-            let avatar = MenuItem::with_id(app, "avatar", tray::avatar_label(visible), true, None::<&str>)?;
+            let avatar = MenuItem::with_id(app, "avatar", tray::avatar_label(saved_visible), true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Cerrar app", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &avatar, &quit])?;
             TrayIconBuilder::with_id("main-tray")
@@ -249,28 +259,17 @@ fn main() {
                 .on_menu_event(move |app, event| match tray::menu_action(event.id().as_ref()) {
                     Some(tray::Action::Open) => show_main(app),
                     Some(tray::Action::ToggleAvatar) => {
-                        if let Some(window) = app.get_webview_window("avatar") {
-                            let result = window.is_visible().and_then(|visible| {
-                                if visible { window.hide()?; } else { window.show()?; }
-                                Ok(!visible)
-                            });
-                            match result {
-                                Ok(visible) => {
-                                    if let Err(error) = avatar.set_text(tray::avatar_label(visible)) {
-                                        eprintln!("No se pudo actualizar el menú del avatar: {error}");
-                                    }
-                                    if let Err(error) = save_avatar_visibility(visible) {
-                                        eprintln!("No se pudo guardar la visibilidad del avatar: {error}");
-                                        if let Err(notification_error) = app.notification().builder().title("Nova").body("No se pudo guardar la preferencia de visibilidad del avatar.").show() {
-                                            eprintln!("No se pudo mostrar la notificación: {notification_error}");
-                                        }
-                                    }
-                                }
-                                Err(error) => eprintln!("No se pudo cambiar la visibilidad del avatar: {error}"),
-                            }
-                        } else {
-                            eprintln!("No se encontró la ventana del avatar");
+                        let enabled = !WIDGET_ENABLED.fetch_xor(true, Ordering::SeqCst);
+                        if let Err(error) = avatar.set_text(tray::avatar_label(enabled)) {
+                            eprintln!("No se pudo actualizar el menú del widget: {error}");
                         }
+                        if let Err(error) = save_avatar_visibility(enabled) {
+                            eprintln!("No se pudo guardar la preferencia del widget: {error}");
+                            if let Err(notification_error) = app.notification().builder().title("Nova").body("No se pudo guardar la preferencia de visibilidad del avatar.").show() {
+                                eprintln!("No se pudo mostrar la notificación: {notification_error}");
+                            }
+                        }
+                        sync_widget(app);
                     }
                     Some(tray::Action::Quit) => app.exit(0),
                     None => {}
@@ -285,7 +284,7 @@ fn main() {
                         let app = tray.app_handle();
                         if let Some(window) = app.get_webview_window("main") {
                             if window.is_visible().unwrap_or(false) {
-                                let _ = window.hide();
+                                hide_main(app);
                             } else {
                                 show_main(app);
                             }
@@ -300,11 +299,16 @@ fn main() {
         .on_window_event(|window, event| {
             if let WindowEvent::Focused(true) = event {
                 clear_unseen(window.app_handle());
+                if window.label() == "main" { sync_widget(window.app_handle()); }
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if tray::hide_on_close() {
                     api.prevent_close();
-                    let _ = window.hide();
+                    if window.label() == "main" {
+                        hide_main(window.app_handle());
+                    } else if let Err(error) = window.hide() {
+                        eprintln!("No se pudo ocultar la ventana: {error}");
+                    }
                 }
             }
         })
