@@ -473,7 +473,8 @@ async fn start_with_hello_policy_and_announcements(
     let handle_brain_settle = brain_settle.clone();
     let brain_override = Arc::new(Mutex::new(None));
     let handle_brain_override = brain_override.clone();
-    let turns = crate::services::turns::TurnHub::with_send_timeout(heartbeat_send_timeout);
+    let peer_shared = shared.clone();
+    let turns = crate::services::turns::TurnHub::with_peers(heartbeat_send_timeout, Arc::new(move || peer_shared.lock().unwrap_or_else(|e| e.into_inner()).7.values().filter(|e| e.minor >= crate::services::turns::TURN_EVENTS_MINOR).map(|e| (e.id.clone(), e.sender.clone())).collect()));
     let handle_cancelled_turn = turns.cancelled_turn_flag();
     let next_connection = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let announcement_idle = announcements.idle;
@@ -508,10 +509,8 @@ async fn start_with_hello_policy_and_announcements(
                         let foreign_run_wait = foreign_run_wait.clone();
                         let mut gate_shutdown = gate_shutdown.clone();
                         async move {
-                            if turn.minor >= crate::services::turns::TURN_EVENTS_MINOR {
-                                let event = turn.event(nova_proto::ControlTurnEventKind::Started, None);
-                                let _ = turn.sender.send(event);
-                            }
+                            let event = turn.event(nova_proto::ControlTurnEventKind::Started, None);
+                            turn.sender.publish(event);
                             let mut client = resolve_brain(&brain);
                             let cancelled = cancelled_turn.load(std::sync::atomic::Ordering::SeqCst);
                             if let Some(current) = &client {
@@ -729,6 +728,8 @@ type SharedState = (
 );
 pub(crate) type Shared = Arc<Mutex<SharedState>>;
 pub(crate) struct ControlEntry {
+    id: String,
+    minor: u64,
     sender: mpsc::Sender<Envelope>,
     replaced: Arc<Notify>,
     pub(crate) revoked: Arc<Notify>,
@@ -1428,6 +1429,8 @@ async fn control_connection(
         if let Some(old) = guard.7.insert(
             id.clone(),
             ControlEntry {
+                id: id.clone(),
+                minor,
                 sender: sender.clone(),
                 replaced: replaced.clone(),
                 revoked: revoked.clone(),
@@ -2341,7 +2344,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel(2);
         let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(),
             DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT,
-            HashMap::from([("test".into(), ControlEntry { sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()) })]),
+            HashMap::from([("test".into(), ControlEntry { id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()) })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
         (shared, row, receiver)
     }
@@ -2449,7 +2452,7 @@ mod tests {
             store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT,
             HashMap::new(), INVENTORY_TIMEOUT,
             HashMap::from([("test".into(), ControlEntry {
-                sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()),
+                id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()),
             })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0,
         )));
@@ -2499,6 +2502,7 @@ mod tests {
         controls.insert(
             "slow".into(),
             ControlEntry {
+                id: "slow".into(), minor: 8,
                 sender,
                 replaced: Arc::new(Notify::new()),
                 revoked: Arc::new(Notify::new()),
@@ -2572,6 +2576,7 @@ mod tests {
                 (
                     id.into(),
                     ControlEntry {
+                        id: id.into(), minor: 8,
                         sender,
                         replaced: Arc::new(Notify::new()),
                         revoked: Arc::new(Notify::new()),

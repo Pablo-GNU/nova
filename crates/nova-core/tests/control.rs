@@ -1797,7 +1797,7 @@ async fn control_chat_streams_and_does_not_block_attention() {
             assert_eq!(reply.tool.as_deref(), tool);
         }
         client.send(&Envelope::new("list-chat", "control", None, Message::ControlAttentionList(ControlAttentionList { all: None }))).await.unwrap();
-        let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(2), client.next()).await.unwrap().unwrap() else { panic!("expected list") };
+        let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(2), next_reply(&mut client)).await.unwrap() else { panic!("expected list") };
         assert_eq!(reply.r#ref.as_deref(), Some("list-chat"));
         assert!(matches!(reply.message, Message::ControlAttentionListResult(_)));
         finish_tx.send(()).unwrap();
@@ -1875,6 +1875,19 @@ async fn turn_event(client: &mut nova_link::Session, kind: nova_proto::ControlTu
             }
         }
     }).await.expect("turn event")
+}
+
+#[tokio::test]
+async fn other_control_receives_accepted_user_turn() {
+    use nova_proto::ControlTurnEventKind::User;
+    let (tmp, store, server, mut a) = chat_fixture().await;
+    let mut b = second_control(&tmp, &store, &server).await;
+    send_turn(&mut a, "shared-input", None).await;
+    let event = turn_event(&mut b, User).await;
+    assert_eq!(event.turn_id, 1);
+    assert_eq!(event.origin, "control");
+    assert_eq!(event.text.as_deref(), Some("shared-input"));
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -2074,6 +2087,7 @@ async fn cross_connection_fifo_and_cancellation_identity() {
     });
     send_turn(&mut a, "a-turn", None).await;
     assert_eq!(turn_event(&mut a, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
+    assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
     b.send(&Envelope::new("b-turn", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "b-turn".into(), timeout_secs: None }))).await.unwrap();
     assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Queued).await.turn_id, 2);
     b.send(&Envelope::new("legacy", "control-b", None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: "a-turn".into(), turn_id: None }))).await.unwrap();
@@ -2131,6 +2145,7 @@ async fn cancelled_turn_settles_before_next_prompt_deadline() {
     });
     send_turn(&mut a, "first", None).await;
     assert_eq!(turn_event(&mut a, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
+    assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
     b.send(&Envelope::new("second", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "second".into(), timeout_secs: Some(1) }))).await.unwrap();
     assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Queued).await.turn_id, 2);
     a.send(&Envelope::new("cancel", "control", None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: String::new(), turn_id: Some(1) }))).await.unwrap();
@@ -2171,6 +2186,7 @@ async fn disconnected_control_does_not_hold_other_control_turn() {
     });
     send_turn(&mut a, "a-turn", None).await;
     assert_eq!(turn_event(&mut a, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
+    assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
     b.send(&Envelope::new("b-turn", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "b-turn".into(), timeout_secs: None }))).await.unwrap();
     assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Queued).await.turn_id, 2);
     drop(a);
@@ -2417,7 +2433,7 @@ async fn control_chat_reports_errors() {
         assert_eq!(reply.code.as_deref(), Some("model"));
         assert_eq!(reply.message.as_deref(), Some("model failed"));
         client.send(&Envelope::new("oversized", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "x".repeat(48 * 1024 + 1), timeout_secs: None }))).await.unwrap();
-        let Event::Message(reply) = client.next().await.unwrap() else { panic!("expected invalid") };
+        let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected invalid") };
         assert_eq!(reply.r#ref.as_deref(), Some("oversized"));
         assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Invalid, .. })));
         fake_task.await.unwrap();
