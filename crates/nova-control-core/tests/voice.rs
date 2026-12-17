@@ -54,20 +54,29 @@ async fn voice_roundtrip() {
             }
         });
         sent.unwrap();
+        let (next, ()) = tokio::join!(client.send_audio(7, 42, &[], true), async {
+            let Event::Frame(frame) = session.next().await.unwrap() else { panic!() };
+            assert_eq!(frame, Frame { kind: FrameKind::Audio, stream_id: 7, seq: 42, last: true, payload: vec![] });
+        });
+        assert_eq!(next.unwrap(), 43);
         let (rejected, ()) = tokio::join!(client.listen_start(None), async {
             let Event::Message(request) = session.next().await.unwrap() else { panic!() };
             session.send(&Envelope::new("reject", "core", Some(request.id), Message::ControlListenReject(ControlListenReject { reason: ControlListenRejectReason::Busy }))).await.unwrap();
         });
         assert!(rejected.is_err());
+        session.send(&Envelope::new("partial", "core", None, Message::ControlTranscript(ControlTranscript { stream_id: 7, text: "partial".into(), final_: false, provider: None }))).await.unwrap();
         session.send(&Envelope::new("transcript", "core", None, Message::ControlTranscript(ControlTranscript { stream_id: 7, text: "hello".into(), final_: true, provider: None }))).await.unwrap();
         session.send(&Envelope::new("start", "core", None, Message::ControlSpeakStart(ControlSpeakStart { turn_id: 9, stream_id: 10, codec: "pcm16".into(), sample_rate: 16000, text: "hi".into() }))).await.unwrap();
         session.send_frame(&Frame { kind: FrameKind::Audio, stream_id: 99, seq: 0, last: true, payload: vec![0,0] }).await.unwrap();
         session.send_frame(&Frame { kind: FrameKind::Audio, stream_id: 10, seq: 0, last: true, payload: vec![0xfe,0xff,0x34,0x12] }).await.unwrap();
         session.send(&Envelope::new("end", "core", None, Message::ControlSpeakEnd(ControlSpeakEnd { stream_id: 10, reason: None }))).await.unwrap();
+        session.send_frame(&Frame { kind: FrameKind::Audio, stream_id: 10, seq: 1, last: true, payload: vec![0,0] }).await.unwrap();
+        session.send(&Envelope::new("after-end", "core", None, Message::ControlTranscript(ControlTranscript { stream_id: 7, text: "after".into(), final_: true, provider: None }))).await.unwrap();
         assert_eq!(voice.recv().await.unwrap(), VoiceEvent::Transcript { stream_id: 7, text: "hello".into() });
         assert_eq!(voice.recv().await.unwrap(), VoiceEvent::SpeakStart { turn_id: 9, stream_id: 10, sample_rate: 16000, text: "hi".into() });
         assert_eq!(voice.recv().await.unwrap(), VoiceEvent::SpeakAudio { stream_id: 10, seq: 0, pcm: vec![-2, 0x1234], last: true });
         assert_eq!(voice.recv().await.unwrap(), VoiceEvent::SpeakEnd { stream_id: 10, reason: None });
+        assert_eq!(voice.recv().await.unwrap(), VoiceEvent::Transcript { stream_id: 7, text: "after".into() });
         let (result, ()) = tokio::join!(client.set_voice(true), async {
             let Event::Message(request) = session.next().await.unwrap() else { panic!() };
             assert!(matches!(request.message, Message::ControlVoiceSet(_)));
@@ -75,5 +84,31 @@ async fn voice_roundtrip() {
         });
         result.unwrap();
         assert_eq!(voice.recv().await.unwrap(), VoiceEvent::VoiceRejected { code: "unsupported".into(), message: "no audio".into() });
+        let mut ids = Vec::new();
+        for _ in 0..20 {
+            let (result, id) = tokio::join!(client.set_voice(true), async {
+                let Event::Message(request) = session.next().await.unwrap() else { panic!() };
+                assert!(matches!(request.message, Message::ControlVoiceSet(_)));
+                request.id
+            });
+            result.unwrap();
+            ids.push(id);
+        }
+        for (i, id) in ids.into_iter().enumerate() {
+            session.send(&Envelope::new(format!("err-{i}"), "core", Some(id.clone()), Message::Error(ErrorPayload { code: ErrorCode::Denied, message: i.to_string(), r#ref: Some(id) }))).await.unwrap();
+        }
+        for i in 4..20 {
+            assert_eq!(voice.recv().await.unwrap(), VoiceEvent::VoiceRejected { code: "denied".into(), message: i.to_string() });
+        }
+        session.send(&Envelope::new("marker", "core", None, Message::ControlTranscript(ControlTranscript { stream_id: 7, text: "marker".into(), final_: true, provider: None }))).await.unwrap();
+        assert_eq!(voice.recv().await.unwrap(), VoiceEvent::Transcript { stream_id: 7, text: "marker".into() });
+        drop(session);
+        while !matches!(*state.borrow_and_update(), ConnState::Offline { .. }) { state.changed().await.unwrap(); }
+        assert_eq!(client.listen_start(None).await, Err(nova_control_core::ClientError::Offline));
+        assert_eq!(client.send_audio(7, 0, &[], true).await, Err(nova_control_core::ClientError::Offline));
+        assert_eq!(client.set_voice(true).await, Err(nova_control_core::ClientError::Offline));
+        assert_eq!(client.listen_cancel(7).await, Err(nova_control_core::ClientError::Offline));
+        assert_eq!(client.speak_cancel(7).await, Err(nova_control_core::ClientError::Offline));
+        assert_eq!(client.speak_done(7).await, Err(nova_control_core::ClientError::Offline));
     }).await.unwrap();
 }

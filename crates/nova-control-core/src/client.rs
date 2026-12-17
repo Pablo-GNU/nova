@@ -5,7 +5,7 @@ use nova_proto::{
     Message, PROTOCOL_MINOR, PROTOCOL_VERSION,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, VecDeque},
     path::Path,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -187,9 +187,10 @@ impl VoiceCmd {
     }
 }
 
-fn route_voice(env: &Envelope, tx: &broadcast::Sender<VoiceEvent>, speak: &mut Option<u32>, refs: &mut HashSet<String>) -> bool {
+fn route_voice(env: &Envelope, tx: &broadcast::Sender<VoiceEvent>, speak: &mut Option<u32>, refs: &mut VecDeque<String>) -> bool {
     if let Message::Error(error) = &env.message {
-        if env.r#ref.as_ref().is_some_and(|id| refs.remove(id)) {
+        if let Some(position) = env.r#ref.as_ref().and_then(|id| refs.iter().position(|tracked| tracked == id)) {
+            refs.remove(position);
             let _ = tx.send(VoiceEvent::VoiceRejected { code: wire_code(error.code).into(), message: error.message.clone() });
             return true;
         }
@@ -913,7 +914,7 @@ async fn run(
             let connected_at = tokio::time::Instant::now();
             let mut successful_reply = false;
             let mut pending: HashMap<String, Reply> = HashMap::new();
-            let mut voice_refs = HashSet::new();
+            let mut voice_refs = VecDeque::new();
             let mut speak_stream = None;
             let sync_id = match initial_id(next_id(), &state) {
                 Ok(id) => id,
@@ -959,7 +960,10 @@ async fn run(
                                 VoiceCmd::Msg { message, track, ack } => {
                                     let id = match next_id() { Ok(id) => id, Err(e) => { let _ = ack.send(Err(e)); continue; } };
                                     let env = Envelope::new(&id, &hello.node_id, None, message);
-                                    if track { voice_refs.insert(id); }
+                                    if track {
+                                        if voice_refs.len() == 16 { voice_refs.pop_front(); }
+                                        voice_refs.push_back(id);
+                                    }
                                     let result = session.send(&env).await.map_err(|_| ClientError::Offline);
                                     let failed = result.is_err();
                                     let _ = ack.send(result);
@@ -1033,6 +1037,8 @@ async fn run(
                                             (Reply::Chat(tx), Message::Error(e)) => { let (code, message) = error_parts(ClientError::Core { code: wire_code(e.code).into(), message: e.message }); let _ = tx.send(ChatReply { turn_id: None, event: ChatEvent::Error { code, message } }); }
                                             (Reply::Chat(tx), _) => { let _ = tx.send(ChatReply { turn_id: None, event: ChatEvent::Error { code: "protocol".into(), message: "unexpected chat response".into() } }); }
                                         }
+                                    } else if let Message::Error(error) = &env.message {
+                                        eprintln!("unmatched core error for {id}: {}: {}", wire_code(error.code), error.message);
                                     }
                                 }
                             },
