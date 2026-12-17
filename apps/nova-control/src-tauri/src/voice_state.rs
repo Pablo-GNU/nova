@@ -32,8 +32,9 @@ pub fn playback_diagnostic(id: u32, underruns: u64, dropped: u64) -> Option<Stri
 pub struct OutputAvailability { notice_shown: bool }
 impl OutputAvailability {
     pub fn fail(&mut self) -> bool { let first = !self.notice_shown; self.notice_shown = true; first }
-    pub fn opened(&mut self) { self.notice_shown = false; }
-    pub fn disconnect(&mut self) { self.opened(); }
+    pub fn playback_succeeded(&mut self) { self.clear_notice(); }
+    pub fn disconnect(&mut self) { self.clear_notice(); }
+    fn clear_notice(&mut self) { self.notice_shown = false; }
 }
 
 #[derive(Default)]
@@ -112,11 +113,12 @@ mod tests {
         assert_eq!(playback_diagnostic(8, 1, 3).as_deref(), Some("voice playback 8: underruns 1, dropped 3 samples"));
     }
     #[test]
-    fn output_open_failure_is_noticed_once_until_success_or_reconnect() {
+    fn open_and_midstream_failures_share_notice_until_success_or_reconnect() {
         let mut output = OutputAvailability::default();
-        assert!(output.fail());
-        assert!(!output.fail());
-        output.opened();
+        assert!(output.fail()); // open failure
+        assert!(!output.fail()); // mid-stream failure
+        assert!(!output.fail()); // another mid-stream failure
+        output.playback_succeeded();
         assert!(output.fail());
         output.disconnect();
         assert!(output.fail());

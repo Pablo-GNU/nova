@@ -64,8 +64,24 @@ pub fn voice() -> Result<bool, String> { Ok(load_voice_in(&super::bridge::state_
 pub fn set_voice(enabled: bool) -> Result<(), String> {
     save_voice_in(&super::bridge::state_dir()?, enabled).map_err(|e| e.to_string())
 }
+fn settings_with_voice(widget: bool, voice: Result<bool, String>, autostart: Result<&str, String>) -> Value {
+    let voice = voice.unwrap_or_else(|error| { eprintln!("No se pudo leer el ajuste de voz: {error}"); false });
+    settings_json(widget, voice, autostart)
+}
+pub fn sync_result<E: std::fmt::Display>(result: Result<(), E>) -> Result<(), String> {
+    result.map_err(|error| {
+        eprintln!("No se pudo sincronizar la voz: {error}");
+        "No se pudo aplicar ahora; se aplicará al reconectar.".to_string()
+    })
+}
+pub fn rejection_notice(save: impl FnOnce() -> Result<(), String>) -> String {
+    match save() {
+        Ok(()) => "Tu Nova no puede hablar en este equipo.".to_string(),
+        Err(error) => format!("Tu Nova no puede hablar en este equipo. No se pudo guardar el ajuste: {error}"),
+    }
+}
 pub fn get() -> Result<Value, String> {
-    Ok(settings_json(super::WIDGET_ENABLED.load(std::sync::atomic::Ordering::SeqCst), voice()?, autostart_get()))
+    Ok(settings_with_voice(super::WIDGET_ENABLED.load(std::sync::atomic::Ordering::SeqCst), voice(), autostart_get()))
 }
 pub fn set_autostart(enabled: bool) -> Result<(), String> { autostart_set(enabled) }
 
@@ -103,6 +119,35 @@ mod tests {
         assert!(load_voice_in(&dir));
         save_voice_in(&dir, false).unwrap();
         assert!(!load_voice_in(&dir));
+        std::fs::remove_file(dir.join("voice.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_state_dir_does_not_hide_other_settings() {
+        assert_eq!(settings_with_voice(true, Err("missing state dir".into()), Ok("enabled")), json!({"widget":true,"voice":false,"autostart":{"state":"enabled"}}));
+    }
+
+    #[test]
+    fn rejection_persists_off_and_reports_failures() {
+        let dir = std::env::temp_dir().join(format!("nova-voice-rejection-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        save_voice_in(&dir, true).unwrap();
+        assert_eq!(rejection_notice(|| save_voice_in(&dir, false).map_err(|e| e.to_string())), "Tu Nova no puede hablar en este equipo.");
+        assert!(!load_voice_in(&dir));
+        assert_eq!(rejection_notice(|| Err("fallo".into())), "Tu Nova no puede hablar en este equipo. No se pudo guardar el ajuste: fallo");
+        std::fs::remove_file(dir.join("voice.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn sync_failure_reports_notice_without_changing_persisted_value() {
+        let dir = std::env::temp_dir().join(format!("nova-voice-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        save_voice_in(&dir, true).unwrap();
+        assert_eq!(sync_result(Err("local failure")), Err("No se pudo aplicar ahora; se aplicará al reconectar.".into()));
+        assert!(load_voice_in(&dir));
+        assert_eq!(sync_result::<&str>(Ok(())), Ok(()));
         std::fs::remove_file(dir.join("voice.json")).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }

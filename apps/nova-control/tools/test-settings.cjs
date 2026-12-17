@@ -39,6 +39,7 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
     calls.push([name, args]);
     if (name === 'settings_get') return {widget: savedWidget, voice: false, autostart: {state: 'disabled'}};
     if (name === 'persona_get') return 'gentleman';
+    if (fail === 'sync' && name === 'settings_set_voice') throw 'No se pudo aplicar ahora; se aplicará al reconectar.';
     if (fail) throw 'No se pudo guardar.';
     if (name === 'settings_set_widget') savedWidget = args.enabled;
   }});
@@ -49,6 +50,12 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   nodes['settings-voice'].checked = true;
   await nodes['settings-voice'].handlers.change();
   assert.equal(calls.find(call => call[0] === 'settings_set_voice')[1].enabled, true);
+  nodes['settings-voice'].checked = false;
+  fail = 'sync';
+  await nodes['settings-voice'].handlers.change();
+  assert.equal(nodes['settings-voice'].checked, false, 'persisted value survives local sync failure');
+  assert.equal(nodes['settings-status'].textContent, 'No se pudo aplicar ahora; se aplicará al reconectar.');
+  fail = false;
   modal.voiceRejected('Tu Nova no puede hablar en este equipo.');
   assert.equal(nodes['settings-voice'].checked, false);
   assert.equal(nodes['settings-status'].textContent, 'Tu Nova no puede hablar en este equipo.');

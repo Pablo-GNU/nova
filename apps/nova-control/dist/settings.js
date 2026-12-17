@@ -53,15 +53,20 @@ function create({invoke}) {
   }
   async function change(control, name) {
     if (busy || (name === 'widget' ? !widgetReady : name === 'voice' ? !voiceReady : !autostartReady)) return;
-    const enabled = control.checked, focused = document.activeElement === control, revision = voiceRevision;
+    const enabled = control.checked, focused = document.activeElement === control, voiceRevisionAtStart = voiceRevision;
     busy = true; update(); clearError();
     if (name === 'voice') voiceNotice = '';
     try {
       if (name === 'widget') { await invoke('settings_set_widget', {enabled}); widgetValue = enabled; }
-      else if (name === 'voice') { await invoke('settings_set_voice', {enabled}); if (revision === voiceRevision) voiceValue = enabled; }
+      else if (name === 'voice') { await invoke('settings_set_voice', {enabled}); if (voiceRevisionAtStart === voiceRevision) voiceValue = enabled; }
       else { await invoke('settings_set_autostart', {enabled}); autostartValue = enabled; autostartError.textContent = ''; }
     } catch (error) {
-      control.checked = name === 'widget' ? widgetValue : name === 'voice' ? voiceValue : autostartValue;
+      if (name === 'voice' && String(error) === 'No se pudo aplicar ahora; se aplicará al reconectar.') {
+        if (voiceRevisionAtStart === voiceRevision) voice.checked = voiceValue = enabled;
+        voiceNotice = String(error);
+      } else {
+        control.checked = name === 'widget' ? widgetValue : name === 'voice' ? voiceValue : autostartValue;
+      }
       errorMessage(error);
     } finally { busy = false; update(); if (focused && !dialog.hidden) control.focus(); }
   }

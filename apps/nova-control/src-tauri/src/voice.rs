@@ -7,6 +7,8 @@ use super::voice_state::{capture_core_ended, capture_diagnostic, capture_stop, p
 const MIC_ERROR: &str = "Micrófono no disponible o bloqueado en Privacidad de Windows.";
 const AUDIO_ERROR: &str = "No se pudo procesar el audio. Intentá de nuevo.";
 const CAPTURE_CANCELLED: &str = "Grabación cancelada.";
+// Bound how long a new recording waits for the previous upload to finish.
+const FINISHING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Default)]
 pub struct VoiceState {
@@ -74,11 +76,11 @@ async fn wait_for_finishing(slot: &tokio::sync::Mutex<CaptureSlot>, notify: &tok
 pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
     let state = app.state::<VoiceState>();
     let action = Arc::new(AtomicU8::new(CaptureAction::Running as u8));
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + FINISHING_WAIT;
     let (token, previous) = loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if !wait_for_finishing(&state.capture, &state.capture_finished, remaining).await {
-            return Err("Ya hay una grabación en curso.".into());
+            return Err("La grabación anterior aún se está enviando.".into());
         }
         let mut slot = state.capture.lock().await;
         if slot.finishing.is_some() { continue; }
@@ -313,7 +315,6 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
                 Ok(Ok(value)) => value,
                 _ => { action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); let first = state.output.lock().unwrap().fail(); let _ = client.speak_cancel(stream_id).await; if first { transition(app, Event::Error, Some("Altavoz no disponible.")); } return; }
             };
-            state.output.lock().unwrap().opened();
             let resampler = match StreamingResampler::new(sample_rate, rate) {
                 Ok(value) => value,
                 Err(_) => { action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); let _ = client.speak_cancel(stream_id).await; transition(app, Event::Error, Some(AUDIO_ERROR)); return; }
@@ -334,11 +335,14 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
                     stop_playback(&playback);
                     drop(slot);
                     if status == PlaybackStatus::Drained as u8 {
+                        state.output.lock().unwrap().playback_succeeded();
                         if client.speak_done(stream_id).await.is_ok() { transition(&handle, Event::SpeakEnded(stream_id), None); }
                         else { transition(&handle, Event::Error, Some(AUDIO_ERROR)); }
                     } else if status == PlaybackStatus::Error as u8 {
                         let _ = client.speak_cancel(stream_id).await;
-                        transition(&handle, Event::Error, Some("No se pudo reproducir el audio."));
+                        // Runtime failures share the open-failure notice gate until playback succeeds.
+                        let first = state.output.lock().unwrap().fail();
+                        transition(&handle, Event::Error, first.then_some("No se pudo reproducir el audio."));
                     }
                     return;
                 }
@@ -386,10 +390,7 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
         }
         VoiceEvent::VoiceRejected { command, stream_id, code, message } => {
             if super::voice_state::settings_rejection(command) {
-                let notice = match super::settings::set_voice(false) {
-                    Ok(()) => "Tu Nova no puede hablar en este equipo.".to_string(),
-                    Err(error) => format!("Tu Nova no puede hablar en este equipo. No se pudo guardar el ajuste: {error}"),
-                };
+                let notice = super::settings::rejection_notice(|| super::settings::set_voice(false));
                 let _ = app.emit("settings-voice-rejected", serde_json::json!({"message": notice}));
                 return;
             }

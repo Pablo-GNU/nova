@@ -24,14 +24,15 @@ pub fn settings_set_widget(app: tauri::AppHandle, enabled: bool) -> Result<(), S
 #[tauri::command]
 pub fn settings_set_autostart(enabled: bool) -> Result<(), String> { super::settings::set_autostart(enabled) }
 
+async fn sync_voice(client: &ControlClient, enabled: bool) -> Result<(), String> {
+    super::settings::sync_result(client.set_voice(enabled).await)
+}
 #[tauri::command]
 pub async fn settings_set_voice(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
     super::settings::set_voice(enabled)?;
     if let Ok(client) = client(&app) {
         let connected = matches!(*client.connection_state().borrow(), ConnState::Connected);
-        if connected {
-            if let Err(error) = client.set_voice(enabled).await { eprintln!("No se pudo sincronizar la voz: {error}"); }
-        }
+        if connected { sync_voice(&client, enabled).await?; }
     }
     Ok(())
 }
@@ -365,7 +366,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             publish(&handle, "conn-state", payload);
             if connected {
                 if let Ok(speak) = super::settings::voice() {
-                    if let Err(error) = connected_client.set_voice(speak).await { eprintln!("No se pudo sincronizar la voz: {error}"); }
+                    let _ = sync_voice(&connected_client, speak).await;
                 }
                 resync_conversation(&handle, &connected_client).await;
                 resync_persona(&handle, &connected_client).await;
