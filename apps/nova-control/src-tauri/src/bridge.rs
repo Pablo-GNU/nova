@@ -274,8 +274,20 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let mut turns = client.subscribe_turns();
     let mut conversations = client.subscribe_conversation();
     let mut settings = client.subscribe_settings();
+    let mut voice = client.subscribe_voice();
     let mut connection = client.connection_state();
     *app.state::<Bridge>().client.lock().unwrap() = Some(client.clone());
+    let handle = app.clone();
+    let voice_client = client.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match voice.recv().await {
+                Ok(event) => super::voice::voice_event(&handle, &voice_client, event).await,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => super::voice::voice_desync(&handle, &voice_client).await,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
     let handle = app.clone();
     let push_client = client.clone();
     tauri::async_runtime::spawn(async move {
@@ -332,6 +344,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
         loop {
             let current = connection.borrow().clone();
             let connected = matches!(current, ConnState::Connected);
+            if matches!(current, ConnState::Offline { .. }) { super::voice::offline(&handle).await; }
             let payload = match current {
                 ConnState::Connected => json!({"state":"Conectado"}),
                 ConnState::Connecting => json!({"state":"Conectando"}),

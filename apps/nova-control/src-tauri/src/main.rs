@@ -5,6 +5,7 @@ mod settings;
 mod transcript;
 mod tray;
 mod voice;
+mod voice_state;
 
 use std::io::Write;
 use std::path::Path;
