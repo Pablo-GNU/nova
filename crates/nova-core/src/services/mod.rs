@@ -5,6 +5,8 @@ pub mod brain;
 #[allow(dead_code)] // The announcer will use this state machine.
 pub mod conversation;
 pub mod sessions;
+#[allow(dead_code)] // The control transport will wire the hub in the next step.
+pub(crate) mod turns;
 
 #[derive(Debug)]
 #[allow(dead_code)] // Control is used by the forthcoming control transport.

@@ -262,7 +262,7 @@ async fn real_core_attention_and_restart() {
         for _ in 0..4 { chats.push(client.ask("wait", None).await); }
         started_rx.await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(matches!(client.attention_list(false).await, Err(ClientError::Core { code, .. }) if code == "busy"));
+        assert!(client.attention_list(false).await.is_ok(), "queued chats must not consume request slots");
         drop(chats);
         let list = tokio::time::timeout(Duration::from_secs(2), client.attention_list(false)).await.expect("attention immediately after abandoning chats");
         assert!(list.is_ok(), "abandoned chats must free all slots: {list:?}");

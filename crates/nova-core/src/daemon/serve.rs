@@ -435,9 +435,33 @@ async fn start_with_hello_policy_and_announcements(
     let brain_watch = brain.watch();
     let brain_override = Arc::new(Mutex::new(None));
     let handle_brain_override = brain_override.clone();
+    let turns = crate::services::turns::TurnHub::new();
+    let next_connection = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let announcement_idle = announcements.idle;
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
+        let worker_hub = turns.clone();
+        let worker_shared = shared.clone();
+        let worker_brain = (brain_watch.clone(), brain_override.clone());
+        let worker_shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            worker_hub.worker(worker_shutdown, move |turn, cancel| {
+                let shared = worker_shared.clone();
+                let brain = worker_brain.clone();
+                async move {
+                    if turn.minor >= 8 {
+                        let event = turn.event(nova_proto::ControlTurnEventKind::Started, None);
+                        if turn.sender.send(event).await.is_err() { return; }
+                    }
+                    let client = brain.1.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| brain.0.borrow().clone());
+                    let conv_tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
+                    let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;
+                    let mut guard = AskGuard(Some(conv_tx));
+                    control_chat(&shared, &turn.actor_id, &turn.request_id, &turn.input, client, &turn.sender, turn.turn_id, cancel).await;
+                    guard.finish().await;
+                }
+            }).await;
+        });
         let (item_tx, item_rx) = mpsc::channel(256);
         let speaker = Arc::new(AnnouncerSpeaker {
             shared: shared.clone(),
@@ -532,7 +556,7 @@ async fn start_with_hello_policy_and_announcements(
                     }));
                 },
                 result = listener.accept() => match result {
-                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout, (brain_watch.clone(), brain_override.clone())))); },
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout, (brain_watch.clone(), brain_override.clone()), turns.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))); },
                     Err(e) => {
                         eprintln!("accept: {e}");
                         tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
@@ -894,7 +918,7 @@ async fn connection(
     mut shutdown: watch::Receiver<bool>,
     mut gate: Option<watch::Receiver<bool>>,
     handoff: Option<Arc<tokio::sync::Notify>>,
-    (policy, heartbeat_send_timeout, brain): (HelloPolicy, Duration, BrainSources),
+    (policy, heartbeat_send_timeout, brain, turns, conn): (HelloPolicy, Duration, BrainSources, crate::services::turns::TurnHub, u64),
 ) {
     let setup = async {
         let mut session = acceptor.accept(tcp).await?;
@@ -905,7 +929,7 @@ async fn connection(
     let peer = session.peer().expect("TLS peer");
     let id = peer.id.clone();
     if peer.role == nova_proto::Role::Control {
-        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain).await;
+        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, conn, accepted_minor).await;
         return;
     }
     let replaced = Arc::new(Notify::new());
@@ -1243,6 +1267,9 @@ async fn control_connection(
     id: String,
     heartbeat_send_timeout: Duration,
     brain: BrainSources,
+    turns: crate::services::turns::TurnHub,
+    conn: u64,
+    minor: u64,
 ) {
     let replaced = Arc::new(Notify::new());
     let revoked = Arc::new(Notify::new());
@@ -1273,13 +1300,8 @@ async fn control_connection(
         tick
     });
     let mut requests = JoinSet::new();
-    let (cancel_requests, _) = watch::channel(false);
-    let mut chats: std::collections::HashMap<
-        String,
-        (watch::Sender<bool>, tokio::sync::oneshot::Receiver<()>),
-    > = std::collections::HashMap::new();
     let slots = Arc::new(tokio::sync::Semaphore::new(4));
-    let reason = 'connection: loop {
+    let reason = loop {
         tokio::select! {
             biased;
             _ = shutdown.changed() => break "shutdown",
@@ -1312,29 +1334,19 @@ async fn control_connection(
                     }
                     if let Message::ControlTextCancel(cancel) = &envelope.message {
                         if envelope.refusal().is_none() {
-                            if let Some((signal, mut done)) = chats.remove(&cancel.r#ref) {
-                                let _ = signal.send(true);
-                                loop {
-                                    tokio::select! {
-                                        _ = &mut done => break,
-                                        reply = receiver.recv() => match reply {
-                                            Some(reply) => if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&reply)).await, Ok(Ok(()))) { break 'connection "delivery failed"; },
-                                            None => break 'connection "disconnected",
-                                        },
-                                        _ = shutdown.changed() => break 'connection "shutdown",
-                                        _ = revoked.notified() => break 'connection "revoked",
-                                        _ = replaced.notified() => break 'connection "replaced",
-                                    }
-                                }
-                            }
+                            turns.cancel(conn, (!cancel.r#ref.is_empty()).then_some(cancel.r#ref.as_str()), cancel.turn_id);
                         }
                         continue;
                     }
-                    if chats.contains_key(&envelope.id) {
-                        let request_id = envelope.id;
-                        let error = Envelope::new(format!("duplicate-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Invalid, message: "duplicate in-flight request id".into(), r#ref: Some(request_id) }));
-                        if priority_sender.try_send(error).is_err() { break "duplicate reply delivery failed"; }
-                        continue;
+                    if let Message::ControlTextInput(input) = &envelope.message {
+                        if authorize(&id, envelope.message.type_name()) && envelope.refusal().is_none() {
+                            if let Err(error) = turns.enqueue(conn, envelope.id.clone(), input.clone(), id.clone(), sender.clone(), minor) {
+                                let request_id = envelope.id;
+                                let reply = Envelope::new(format!("busy-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Busy, message: error.message, r#ref: Some(request_id) }));
+                                if priority_sender.try_send(reply).is_err() { break "busy reply delivery failed"; }
+                            }
+                            continue;
+                        }
                     }
                     let Ok(permit) = slots.clone().try_acquire_owned() else {
                         let request_id = envelope.id;
@@ -1346,30 +1358,10 @@ async fn control_connection(
                     let sender = sender.clone();
                     let id = id.clone();
                     let client = brain.1.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| brain.0.borrow().clone());
-                    let cancel = cancel_requests.subscribe();
-                    let request_id = envelope.id.clone();
-                    let (chat_cancel, chat_rx) = watch::channel(false);
-                    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-                    let conv_tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
-                    if matches!(envelope.message, Message::ControlTextInput(_)) {
-                        chats.insert(request_id.clone(), (chat_cancel.clone(), done_rx));
-                    }
                     requests.spawn(async move {
-                        if let Message::ControlTextInput(input) = &envelope.message {
-                            if authorize(&id, envelope.message.type_name()) {
-                                let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;
-                                let mut ask_guard = AskGuard(Some(conv_tx));
-                                control_chat(&shared, &id, &envelope.id, input, client, &sender, (cancel, chat_rx)).await;
-                                ask_guard.finish().await;
-                                drop(permit);
-                                let _ = done_tx.send(());
-                                return Some((request_id, chat_cancel));
-                            }
-                        }
                         let reply = control_request(&shared, &id, envelope, client).await;
                         let _ = sender.send(reply).await;
                         drop(permit);
-                        None
                     });
                 },
                 Ok(Event::Offline) | Err(_) => break "disconnect",
@@ -1379,10 +1371,10 @@ async fn control_connection(
                 Some(reply) => if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&reply)).await, Ok(Ok(()))) { break "delivery failed"; },
                 None => break "disconnected",
             },
-            Some(result) = requests.join_next(), if !requests.is_empty() => { if let Ok(Some((id, signal))) = result { if chats.get(&id).is_some_and(|(current, _)| current.same_channel(&signal)) { chats.remove(&id); } } },
+            Some(_) = requests.join_next(), if !requests.is_empty() => {},
         }
     };
-    let _ = cancel_requests.send(true);
+    turns.disconnect(conn);
     receiver.close();
     while tokio::time::timeout(heartbeat_send_timeout, requests.join_next())
         .await
@@ -1411,7 +1403,8 @@ async fn control_chat(
     input: &nova_proto::ControlTextInput,
     client: Option<crate::brain::client::BrainClient>,
     sender: &mpsc::Sender<Envelope>,
-    (mut cancel, mut chat_cancel): (watch::Receiver<bool>, watch::Receiver<bool>),
+    turn_id: u64,
+    mut cancel: watch::Receiver<bool>,
 ) {
     use crate::services::{
         brain::{self, BrainEvent},
@@ -1439,7 +1432,7 @@ async fn control_chat(
             Some(request_id.to_string()),
             Message::ControlTextReply(ControlTextReply {
                 r#ref: request_id.into(),
-                turn_id: None,
+                turn_id: Some(turn_id),
                 kind,
                 text,
                 tool,
@@ -1449,11 +1442,11 @@ async fn control_chat(
             }),
         )
     };
+    if *cancel.borrow() { let _ = cancel_tx.take().unwrap().send(()); }
     let result = loop {
         tokio::select! {
             biased;
             _ = cancel.changed(), if cancel_tx.is_some() => { let _ = cancel_tx.take().unwrap().send(()); },
-            _ = chat_cancel.changed(), if cancel_tx.is_some() => { let _ = cancel_tx.take().unwrap().send(()); },
             Some(event) = rx.recv(), if cancel_tx.is_some() => {
                 let (kind, text, tool) = match event {
                     BrainEvent::Tool { name } => (ControlTextReplyKind::Tool, None, Some(name)),
@@ -1462,7 +1455,6 @@ async fn control_chat(
                 tokio::select! {
                     result = sender.send(send(kind, text, tool, None, None, None)) => if result.is_err() { if let Some(tx) = cancel_tx.take() { let _ = tx.send(()); } },
                     _ = cancel.changed() => if let Some(tx) = cancel_tx.take() { let _ = tx.send(()); },
-                    _ = chat_cancel.changed() => if let Some(tx) = cancel_tx.take() { let _ = tx.send(()); },
                 }
             },
             result = &mut ask => break result,
