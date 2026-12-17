@@ -135,5 +135,34 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   nodes['settings-persona-neutral'].focus();
   document.handlers.keydown({key:'Tab', preventDefault(){}});
   assert.equal(document.activeElement, nodes['settings-close']);
+  nodes['settings-close'].handlers.click();
+  let finishLoad;
+  const independent = window.Settings.create({invoke: name => name === 'persona_get'
+    ? new Promise(resolve => { finishLoad = resolve; })
+    : Promise.resolve({widget: true, autostart: {state: 'disabled'}})});
+  const independentOpen = independent.open();
+  await independentOpen;
+  assert.equal(nodes['settings-widget'].disabled, false, 'local settings must not wait for persona');
+  assert.equal(nodes['settings-persona-neutral'].disabled, true);
+  document.handlers.keydown({key:'Escape', preventDefault(){}});
+  assert.equal(nodes['settings-dialog'].hidden, true, 'pending persona load must not prevent closing');
+  independent.personaChanged('neutral');
+  finishLoad('gentleman'); await independentOpen; await Promise.resolve();
+  assert.equal(nodes['settings-persona-neutral'].checked, true, 'push wins over stale get');
+  const rejected = window.Settings.create({invoke: name => name === 'persona_get'
+    ? Promise.reject('offline') : Promise.resolve({widget: false, autostart: {state: 'disabled'}})});
+  await rejected.open(); await Promise.resolve();
+  assert.equal(nodes['settings-persona-error'].textContent, 'No se pudo cargar la personalidad.');
+  assert.equal(nodes['settings-persona-neutral'].disabled, true);
+  nodes['settings-close'].handlers.click();
+  let resolveSave;
+  const race = window.Settings.create({invoke: name => name === 'settings_get'
+    ? Promise.resolve({widget: false, autostart: {state: 'disabled'}})
+    : name === 'persona_get' ? Promise.resolve('gentleman') : new Promise(resolve => { resolveSave = resolve; })});
+  await race.open(); await Promise.resolve();
+  nodes['settings-persona-neutral'].checked = true;
+  const raceSave = nodes['settings-persona-neutral'].handlers.change();
+  race.personaChanged('gentleman'); resolveSave('neutral'); await raceSave;
+  assert.equal(nodes['settings-persona-gentleman'].checked, true, 'push wins over stale set');
   console.log('settings modal structure, toggles, persona, error and focus passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

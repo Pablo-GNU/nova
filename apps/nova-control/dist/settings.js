@@ -26,9 +26,11 @@ function create({invoke}) {
     dialog.hidden = false; closeButton.focus(); widgetReady = autostartReady = false; busy = true; update(); clearError();
     autostartError.textContent = ''; personaError.textContent = ''; personaReady = false; update();
     const revision = personaRevision;
-    const personaLoad = invoke('persona_get').then(mode => {
+    invoke('persona_get').then(mode => {
       if (revision === personaRevision) personaChanged(mode);
-    }).catch(() => { personaError.textContent = 'No se pudo cargar la personalidad.'; });
+    }).catch(() => {
+      if (revision === personaRevision) personaError.textContent = 'No se pudo cargar la personalidad.';
+    });
     try {
       const value = await invoke('settings_get');
       widget.checked = widgetValue = value.widget; widgetReady = true;
@@ -39,7 +41,7 @@ function create({invoke}) {
         if (value.autostart.state === 'mismatch') autostartError.textContent = 'Apunta a otra copia de Nova';
       }
     } catch (error) { errorMessage(error); }
-    finally { await personaLoad; busy = false; update(); }
+    finally { busy = false; update(); }
   }
   function close() {
     if (busy) return;
@@ -66,8 +68,10 @@ function create({invoke}) {
       const saved = await invoke('persona_set', {persona: mode});
       if (revision === personaRevision) personaChanged(saved || mode);
     } catch (_) {
-      selectPersona(personaValue);
-      personaError.textContent = 'No se pudo cambiar la personalidad. Inténtalo de nuevo.';
+      if (revision === personaRevision) {
+        selectPersona(personaValue);
+        personaError.textContent = 'No se pudo cambiar la personalidad. Inténtalo de nuevo.';
+      }
     } finally { busy = false; update(); if (focused && !dialog.hidden) control.focus(); }
   }
   openButton.addEventListener('click', open);
