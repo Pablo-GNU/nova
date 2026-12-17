@@ -177,7 +177,12 @@ fn sync_widget(app: &tauri::AppHandle) {
         false
     });
     let result = if tray::widget_visible_with_minimized(WIDGET_ENABLED.load(Ordering::SeqCst), main_visible, minimized) {
-        avatar.show()
+        let was_visible = avatar.is_visible().unwrap_or(false);
+        let result = avatar.show();
+        if result.is_ok() && !was_visible {
+            if let Err(error) = app.emit_to("avatar", "widget-visible", ()) { eprintln!("No se pudo actualizar el widget: {error}"); }
+        }
+        result
     } else {
         if main_visible && !minimized { let _ = app.emit_to("avatar", "main-visible", ()); }
         avatar.hide()
@@ -320,7 +325,9 @@ fn main() {
             }
             sync_widget(app.handle());
             let handle = app.handle().clone();
-            app.notification().on_action(move |action| notification_activation(action.action_id(), || show_main(&handle)))?;
+            if let Err(error) = app.notification().on_action(move |action| notification_activation(action.action_id(), || show_main(&handle))) {
+                eprintln!("No se pudo registrar la acción de notificación: {error}");
+            }
             let open = MenuItem::with_id(app, "open", "Abrir", true, None::<&str>)?;
             let avatar = MenuItem::with_id(app, "avatar", tray::avatar_label(saved_visible), true, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "Ajustes…", true, None::<&str>)?;

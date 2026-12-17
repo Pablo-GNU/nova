@@ -19,7 +19,7 @@
     const sleep = options.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
     const receive = (type, payload) => {
       const connected = type === 'conn-state' && payload && payload.state === 'Conectado';
-      const transition = connected && connectionState !== 'Conectado';
+      const transition = (connected && connectionState !== 'Conectado') || type === 'widget-visible';
       if (type === 'conn-state') connectionState = payload && payload.state;
       if (loading) {
         if (pending.length === maxPending) { pending.shift(); console.warn('Avatar: dropped oldest buffered event'); }
@@ -31,18 +31,19 @@
       }
     };
     async function refresh() {
-      if (loading && registered.size === 6) { refreshRequested = true; return; }
+      if (loading && registered.size === 7) { refreshRequested = true; return; }
       loading = true;
       let attempt = 0;
       for (;;) {
       try {
-        for (const type of ['chat-event', 'nova-push', 'attention-changed', 'pairing', 'conn-state', 'main-visible']) {
+        for (const type of ['chat-event', 'nova-push', 'attention-changed', 'pairing', 'conn-state', 'main-visible', 'widget-visible']) {
           if (!registered.has(type)) {
             await listen(type, event => receive(type, event.payload));
             registered.add(type);
           }
         }
         const snapshot = await invoke('bridge_snapshot');
+        if (view.resetSnapshot) view.resetSnapshot();
         for (const message of snapshot.messages || []) {
           if (message.role !== 'assistant') continue;
           view.dispatch({type:message.origin === 'push' ? 'nova-push' : 'chat-event', snapshot:true, payload:{kind:'final', chat_id:message.chat_id, text:message.text, asks:message.asks}});
@@ -57,7 +58,8 @@
         refreshRequested = false;
         loading = false;
         for (const event of pending.splice(0)) {
-          if (event.type === 'main-visible' || event.type === 'attention-changed' || !Number.isSafeInteger(snapshot.transcript_version) || !Number.isSafeInteger(event.payload.version) || event.payload.version > snapshot.transcript_version) view.dispatch(event);
+          if (event.type === 'main-visible' || event.type === 'widget-visible' || event.type === 'attention-changed' || !Number.isSafeInteger(snapshot.transcript_version) || !Number.isSafeInteger(event.payload.version) || event.payload.version > snapshot.transcript_version) view.dispatch(event);
+          else if (event.type === 'nova-push' && view.snapshotPush) view.snapshotPush(event.payload);
         }
         if (refreshAfter) await refresh();
         return;

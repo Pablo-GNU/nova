@@ -32,11 +32,15 @@ pub fn widget_visible(enabled: bool, main_visible: bool) -> bool {
 }
 
 pub fn proactive_delivery(main_visible: bool, widget_enabled: bool) -> (bool, bool) {
-    (widget_visible(widget_enabled, main_visible), !main_visible)
+    (widget_visible(widget_enabled, main_visible), !main_visible && !widget_enabled)
 }
 
 pub fn widget_visible_with_minimized(enabled: bool, visible: bool, minimized: bool) -> bool {
     widget_visible(enabled, visible && !minimized)
+}
+
+pub fn visibility_or_hidden<E>(visible: Result<bool, E>) -> bool {
+    visible.unwrap_or(false)
 }
 
 pub fn proactive_delivery_with_minimized(visible: bool, minimized: bool, enabled: bool) -> (bool, bool) {
@@ -65,7 +69,7 @@ mod tests {
 
     #[test]
     fn proactive_delivery_respects_visibility_and_preference() {
-        assert_eq!(proactive_delivery(false, true), (true, true));
+        assert_eq!(proactive_delivery(false, true), (true, false));
         assert_eq!(proactive_delivery(false, false), (false, true));
         assert_eq!(proactive_delivery(true, true), (false, false));
         assert_eq!(proactive_delivery(true, false), (false, false));
@@ -78,10 +82,18 @@ mod tests {
                 for enabled in [false, true] {
                     let hidden = !visible || minimized;
                     assert_eq!(widget_visible_with_minimized(enabled, visible, minimized), enabled && hidden);
-                    assert_eq!(proactive_delivery_with_minimized(visible, minimized, enabled), (enabled && hidden, hidden));
+                    assert_eq!(proactive_delivery_with_minimized(visible, minimized, enabled), (enabled && hidden, !enabled && hidden));
                 }
             }
         }
+    }
+
+    #[test]
+    fn visibility_query_error_uses_hidden_delivery_rule() {
+        let visible = visibility_or_hidden(Err::<bool, _>("query failed"));
+        assert_eq!(proactive_delivery_with_minimized(visible, false, true), (true, false));
+        assert_eq!(proactive_delivery_with_minimized(visible, false, false), (false, true));
+        assert!(visibility_or_hidden(Ok::<_, &str>(true)));
     }
 
     #[test]

@@ -463,8 +463,8 @@ fn push_event(app: &tauri::AppHandle, id: &str, event: ChatEvent, asks: Value) {
     value["asks"] = json!(chats.asks.get(id));
     value["messages"] = chats.messages();
     let (main_visible, main_minimized) = app.get_webview_window("main")
-        .map(|window| (window.is_visible().unwrap_or(true), window.is_minimized().unwrap_or(false)))
-        .unwrap_or((true, false));
+        .map(|window| (super::tray::visibility_or_hidden(window.is_visible()), window.is_minimized().unwrap_or(false)))
+        .unwrap_or((false, false));
     let (emit_avatar, notify) = super::tray::proactive_delivery_with_minimized(
         main_visible, main_minimized, super::WIDGET_ENABLED.load(Ordering::SeqCst));
     let _ = app.emit_to("main", "nova-push", value.clone());

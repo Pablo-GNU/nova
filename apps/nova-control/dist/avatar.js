@@ -76,17 +76,29 @@
     const stage=doc.getElementById('stage'), avatar=doc.getElementById('avatar'), bubble=doc.getElementById('bubble'), message=doc.getElementById('message'), choices=doc.getElementById('choices'), badge=doc.getElementById('badge'), input=doc.getElementById('input'), feedback=doc.getElementById('feedback');
     const controller=createController(transport);
     let state=reduceAvatar(undefined,{}), character='linux-1', resizeTimer, lastSize='', desiredSize, inFlight=false, retryDelay=50;
-    let following=true, streaming=false, replyStreaming=false, unread=0, deferred=null;
+    const MAX_DEFERRED_PUSHES=100;
+    let following=true, streaming=false, replyStreaming=false, unread=0, deferred=[];
     const deferredAsks=new Set();
-    function busy() { return doc.activeElement === input || !!(input.value || '').trim() || replyStreaming; }
+    function busy() { return !!(input.value || '').trim() || replyStreaming; }
     function updateBadge() {
       state.badgeCount=state.asks.length+unread;
       if (state.badgeCount && state.state === 'idle') state.state='attention';
       if (!state.badgeCount && state.state === 'attention') state.state='idle';
     }
+    function deferMessage(text, asks) {
+      const ids=Array.isArray(asks) ? asks.filter(Boolean).map(ask=>ask.attention_id) : [];
+      if (deferred.length === MAX_DEFERRED_PUSHES) {
+        const dropped=deferred.shift();
+        for (const id of dropped.asks) if (!deferred.some(item=>item.asks.includes(id))) deferredAsks.delete(id);
+      }
+      deferred.push({text,asks:ids});
+      for (const id of ids) deferredAsks.add(id);
+    }
     function showDeferred() {
-      if (!deferred) return;
-      state.lastMessage=deferred; deferred=null; deferredAsks.clear();
+      if (!deferred.length) return;
+      const next=deferred.shift();
+      state.lastMessage=next.text;
+      for (const id of next.asks) if (!deferred.some(item=>item.asks.includes(id))) deferredAsks.delete(id);
     }
     message.addEventListener('scroll',()=>{
       if (streaming && typeof window !== 'undefined' && window.Comic)
@@ -175,9 +187,18 @@
     if (typeof window !== 'undefined') window.addEventListener('storage',e=>{if(e.key==='nova.avatar')theme();});
     if (typeof ResizeObserver !== 'undefined') { const observer=new ResizeObserver(layout); observer.observe(stage); observer.observe(bubble); }
     theme();render();
-    return {dispatch(event){
+    return {resetSnapshot(){state=reduceAvatar(undefined,{}); streaming=false; replyStreaming=false; updateBadge(); render();},snapshotPush(payload){
+      if (payload.kind !== 'final') return;
+      if (!Array.isArray(payload.asks) || !payload.asks.length) unread++;
+      if (busy()) {
+        deferMessage(payload.text || '',payload.asks);
+      } else if (bubble.hidden) {
+        bubble.hidden=false; showTail(true); avatar.setAttribute('aria-expanded','true');
+      }
+      updateBadge(); render();
+    },dispatch(event){
       const payload=event.payload || {};
-      if (event.type === 'main-visible') { unread=0; deferred=null; deferredAsks.clear(); updateBadge(); render(); return; }
+      if (event.type === 'main-visible') { unread=0; deferred=[]; deferredAsks.clear(); updateBadge(); render(); return; }
       const push=event.type === 'nova-push' && !event.snapshot;
       const deferPush=push && busy();
       if (deferPush && payload.kind !== 'final') return;
@@ -196,8 +217,7 @@
       if (push && payload.kind === 'final') {
         if (!Array.isArray(payload.asks) || !payload.asks.length) unread++;
         if (deferPush) {
-          deferred=state.lastMessage;
-          if (Array.isArray(payload.asks)) for (const ask of payload.asks) if (ask) deferredAsks.add(ask.attention_id);
+          deferMessage(state.lastMessage,payload.asks);
           state.lastMessage=previous.lastMessage;
           state.state=previous.state;
           state.streamId=previous.streamId; state.streamType=previous.streamType;
@@ -205,7 +225,7 @@
           bubble.hidden=false; showTail(true); avatar.setAttribute('aria-expanded','true');
         }
       }
-      if (event.type === 'chat-event' && !busy() && deferred && payload.kind === 'final') showDeferred();
+      if (event.type === 'chat-event' && !busy() && deferred.length && payload.kind === 'final') showDeferred();
       updateBadge();
       render();
       if (scrollToBottom) message.scrollTop=message.scrollHeight;
