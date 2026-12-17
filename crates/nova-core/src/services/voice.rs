@@ -20,9 +20,18 @@ impl Voice {
         let id = self.next_stream;
         self.next_stream = id.checked_add(1).unwrap_or(0);
         self.active = Some(Uplink { stream_id: id, request_id, buf: Vec::new(), next_seq: 0, deadline: now + Duration::from_secs(secs.into()), max_bytes: (secs as usize * 32_000).min(MAX_BYTES) });
+        self.bad = 0;
         Ok((id, secs))
     }
     pub fn frame(&mut self, f: Frame, now: Instant) -> FrameOutcome {
+        // Stream ids are never reused; any allocated id other than the active one has ended.
+        if f.kind == FrameKind::Audio && f.stream_id != 0
+            && (self.next_stream == 0 || f.stream_id < self.next_stream)
+            && !self.active.as_ref().is_some_and(|u| u.stream_id == f.stream_id)
+        {
+            self.dropped = self.dropped.saturating_add(1);
+            return FrameOutcome::Dropped;
+        }
         let valid = self.active.as_ref().is_some_and(|u| f.kind == FrameKind::Audio && f.stream_id == u.stream_id && f.seq == u.next_seq && f.payload.len() % 2 == 0);
         if !valid {
             self.bad = self.bad.saturating_add(1);
@@ -96,6 +105,23 @@ mod tests {
         assert_eq!(v.frame(frame(1, 1, false, &[]), now), FrameOutcome::Buffered);
         assert_eq!(v.frame(frame(2, 0, false, &[]), now), FrameOutcome::Dropped);
         assert_eq!(v.dropped(), 105);
+    }
+    #[test]
+    fn trailing_frames_do_not_exhaust_bad_frame_budget() {
+        let now = Instant::now(); let mut v = Voice::default();
+        v.start("one".into(), &start(), now).unwrap();
+        assert!(v.cancel(1));
+        for seq in 0..150 { assert_eq!(v.frame(frame(1, seq, false, &[]), now), FrameOutcome::Dropped); }
+        assert_eq!(v.dropped(), 150);
+        v.start("two".into(), &start(), now).unwrap();
+        assert_eq!(v.frame(frame(2, 0, true, &[]), now), FrameOutcome::Done { stream_id: 2, request_id: "two".into(), samples: vec![] });
+    }
+    #[test]
+    fn start_resets_bad_frame_budget() {
+        let now = Instant::now(); let mut v = Voice::default();
+        for _ in 0..99 { assert_eq!(v.frame(frame(999, 0, false, &[]), now), FrameOutcome::Dropped); }
+        v.start("one".into(), &start(), now).unwrap();
+        assert_eq!(v.frame(frame(999, 0, false, &[]), now), FrameOutcome::Dropped);
     }
     #[test]
     fn final_samples_and_empty() {
