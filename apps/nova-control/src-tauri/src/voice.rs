@@ -1,11 +1,60 @@
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering}, mpsc};
 use tauri::{Emitter, Manager};
 use nova_control_app::audio::{downmix_f32, downmix_i16, downmix_u16, Chunker, JitterBuffer, StreamingResampler};
-use nova_control_core::{ControlClient, VoiceEvent, VOICE_MAX_SECONDS, VOICE_SAMPLE_RATE};
+use nova_control_core::{ClientError, ControlClient, VoiceEvent, VOICE_MAX_SECONDS, VOICE_SAMPLE_RATE};
 use super::voice_state::{capture_core_ended, capture_diagnostic, capture_stop, playback_diagnostic, CaptureAction, CaptureGate, Event, OutputAvailability, Phase, PlaybackStatus};
 
 const MIC_ERROR: &str = "Micrófono no disponible o bloqueado en Privacidad de Windows.";
-const AUDIO_ERROR: &str = "No se pudo procesar el audio. Intentá de nuevo.";
+const AUDIO_ERROR: &str = "No se pudo procesar el audio. Intenta de nuevo.";
+const FORMAT_ERROR: &str = "Formato de micrófono no compatible.";
+const SEND_ERROR: &str = "Se cortó el envío del audio.";
+
+fn client_error_message(error: &ClientError) -> &'static str {
+    match error {
+        ClientError::Offline => "Sin conexión.",
+        ClientError::Timeout => "El servidor tardó demasiado en responder.",
+        ClientError::Core { code, .. } => match code.as_str() {
+            "busy" => "Nova ya te está escuchando.",
+            "stt_unavailable" => "La transcripción no está disponible en el servidor.",
+            "unsupported" => "El servidor no admite voz.",
+            "rate_limited" => "Demasiadas solicitudes de voz. Intenta más tarde.",
+            "muted" => "El micrófono está silenciado en el servidor.",
+            "unauthorized" => "No tienes permiso para usar la voz.",
+            _ => AUDIO_ERROR,
+        },
+        _ => AUDIO_ERROR,
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct DeviceInfo { name: Option<String>, rate: Option<u32>, channels: Option<u16>, format: Option<String> }
+
+fn append_voice_log(dir: &std::path::Path, line: &str) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    const LIMIT: u64 = 256 * 1024;
+    const KEEP: u64 = 200 * 1024;
+    std::fs::create_dir_all(dir)?;
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(dir.join("voice.log"))?;
+    let len = file.metadata()?.len();
+    if len + line.len() as u64 + 1 > LIMIT {
+        file.seek(SeekFrom::Start(len.saturating_sub(KEEP)))?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail)?;
+        if len > KEEP { if let Some(pos) = tail.iter().position(|b| *b == b'\n') { tail.drain(..=pos); } else { tail.clear(); } }
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&tail)?;
+    } else { file.seek(SeekFrom::End(0))?; }
+    writeln!(file, "{line}")
+}
+
+fn voice_log(step: &str, detail: &dyn std::fmt::Debug, device: &DeviceInfo) {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let Ok(_guard) = LOCK.lock() else { return; };
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+    let line = format!("timestamp_ms={timestamp} step={step:?} detail={detail:?} device={:?} rate={:?} channels={:?} format={:?}", device.name, device.rate, device.channels, device.format);
+    if let Err(error) = super::bridge::state_dir().and_then(|dir| append_voice_log(&dir, &line).map_err(|e| e.to_string())) { eprintln!("voice log: {error}"); }
+}
 const CAPTURE_CANCELLED: &str = "Grabación cancelada.";
 const DEVICE_MISSING: &str = "No se encontró el dispositivo seleccionado; uso el predeterminado.";
 
@@ -105,6 +154,7 @@ async fn abandon_start(state: &VoiceState, token: u64) -> bool {
 
 fn startup_ended(app: &tauri::AppHandle, id: u32, reason: &str) -> Result<(), String> {
     transition(app, Event::Listening(id), None);
+    if reason == "error" { voice_log("listen_ended", &(id, reason), &DeviceInfo::default()); }
     if reason == "limit" { transition(app, Event::ListenLimit(id), None); }
     else { transition(app, Event::ListenEnded(id, reason == "error"), if reason == "error" { Some(AUDIO_ERROR) } else { None }); }
     if reason == "error" { Err(AUDIO_ERROR.into()) } else { Ok(()) }
@@ -144,25 +194,30 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
     };
     if let Some(previous) = previous { let _ = previous.task.await; }
     if action.load(Ordering::SeqCst) != CaptureAction::Running as u8 { return Err(CAPTURE_CANCELLED.into()); }
+    let selected = super::settings::voice_settings().ok().and_then(|settings| settings.input_device);
+    let device = Arc::new(Mutex::new(DeviceInfo { name: selected.clone(), ..DeviceInfo::default() }));
     let client = match super::bridge::client(&app) {
         Ok(c) => c,
-        Err(e) => { if abandon_start(&state, token).await { transition(&app, Event::Error, Some("Sin conexión.")); } return Err(e); }
+        Err(e) => { voice_log("client", &e, &device.lock().unwrap()); if abandon_start(&state, token).await { transition(&app, Event::Error, Some("Sin conexión.")); } return Err(e); }
     };
     let playback = { state.playback.lock().await.take() };
     if let Some(playback) = playback {
         stop_playback(&playback);
-        if client.speak_cancel(playback.id).await.is_err() {
-            if abandon_start(&state, token).await { transition(&app, Event::Error, Some(AUDIO_ERROR)); }
-            return Err(AUDIO_ERROR.into());
+        if let Err(error) = client.speak_cancel(playback.id).await {
+            voice_log("speak_cancel", &error, &device.lock().unwrap());
+            let message = client_error_message(&error);
+            if abandon_start(&state, token).await { transition(&app, Event::Error, Some(message)); }
+            return Err(message.into());
         }
     }
     if action.load(Ordering::SeqCst) != CaptureAction::Running as u8 { return Err(CAPTURE_CANCELLED.into()); }
     let started = std::time::Instant::now();
     let accepted = match client.listen_start(Some(VOICE_MAX_SECONDS * 1000)).await {
         Ok(value) => value,
-        Err(_) => { if abandon_start(&state, token).await { transition(&app, Event::Error, Some(AUDIO_ERROR)); } return Err(AUDIO_ERROR.into()); }
+        Err(error) => { voice_log("listen_start", &error, &device.lock().unwrap()); let message = client_error_message(&error); if abandon_start(&state, token).await { transition(&app, Event::Error, Some(message)); } return Err(message.into()); }
     };
     let id = accepted.stream_id;
+    voice_log("listen_accept", &id, &device.lock().unwrap());
     {
         let mut slot = state.capture.lock().await;
         if !slot.gate.is_starting(token) {
@@ -179,8 +234,8 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
     let (samples_tx, samples_rx) = mpsc::sync_channel::<Vec<i16>>(32);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let capture_action = action.clone();
-    let selected = super::settings::voice_settings().ok().and_then(|settings| settings.input_device);
-    std::thread::spawn(move || input_thread(id, selected, capture_action, samples_tx, ready_tx));
+    let capture_device = device.clone();
+    std::thread::spawn(move || input_thread(id, selected, capture_device, capture_action, samples_tx, ready_tx));
     let ready = ready_rx.await;
     let mut slot = state.capture.lock().await;
     if let Some(reason) = slot.gate.take_end(token, id) {
@@ -190,14 +245,16 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
     }
     let (rate, missing) = match ready {
         Ok(Ok(value)) => value,
-        _ => {
+        error => {
+            voice_log("input_ready", &error, &device.lock().unwrap());
+            let message = if matches!(error, Ok(Err(true))) { FORMAT_ERROR } else { MIC_ERROR };
             action.store(CaptureAction::Cancel as u8, Ordering::SeqCst);
             let owned = slot.gate.is_starting(token);
             if owned { slot.gate.cancel(); slot.starting_action = None; }
             drop(slot);
             let _ = client.listen_cancel(id).await;
-            if owned { transition(&app, Event::Error, Some(MIC_ERROR)); }
-            return Err(MIC_ERROR.into());
+            if owned { transition(&app, Event::Error, Some(message)); }
+            return Err(message.into());
         }
     };
     if !slot.gate.activate(token) {
@@ -212,7 +269,7 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
     let core_ended = Arc::new(AtomicBool::new(false));
     let worker_core_ended = core_ended.clone();
     let worker_app = app.clone();
-    let task = tauri::async_runtime::spawn(async move { capture_worker(worker_app, client, id, rate, samples_rx, worker_action, worker_core_ended, started).await });
+    let task = tauri::async_runtime::spawn(async move { capture_worker(worker_app, client, id, rate, device, samples_rx, worker_action, worker_core_ended, started).await });
     slot.active = Some(Capture { id, action, core_ended, task });
     Ok(())
 }
@@ -244,36 +301,44 @@ pub async fn voice_listen_stop(app: tauri::AppHandle) -> Result<(), String> { fi
 pub async fn voice_listen_cancel(app: tauri::AppHandle) -> Result<(), String> { finish_capture(app, CaptureAction::Cancel).await }
 
 #[cfg(windows)]
-fn input_thread(id: u32, selected: Option<String>, action: Arc<AtomicU8>, tx: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<(u32, bool), ()>>) {
+fn input_thread(id: u32, selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action: Arc<AtomicU8>, tx: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<(u32, bool), bool>>) {
     use cpal::traits::{DeviceTrait, StreamTrait};
     let dropped = Arc::new(AtomicU64::new(0));
+    let mut format_error = false;
     let result = open_with_fallback(selected.as_deref(), |name| -> Result<(cpal::Stream, u32), ()> {
-        let device = selected_device(DeviceKind::Input, name)?;
-        let config = device.default_input_config().map_err(|_| ())?;
+        format_error = false;
+        let device = selected_device(DeviceKind::Input, name).map_err(|error| { voice_log("input_device", &error, &info.lock().unwrap()); })?;
+        let config = device.default_input_config().map_err(|error| { voice_log("input_config", &error, &info.lock().unwrap()); })?;
+        *info.lock().unwrap() = DeviceInfo { name: device.name().ok(), rate: Some(config.sample_rate().0), channels: Some(config.channels()), format: Some(format!("{:?}", config.sample_format())) };
+        voice_log("input_config", &"capture start", &info.lock().unwrap());
         let rate = config.sample_rate().0;
         let channels = config.channels() as usize;
         let dropped_callback = dropped.clone();
         let tx = tx.clone();
         let send = move |data: Vec<i16>| { if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(data) { dropped_callback.fetch_add(1, Ordering::Relaxed); } };
         let error_action = action.clone();
-        let on_error = move |_| { error_action.store(CaptureAction::Error as u8, Ordering::SeqCst); };
+        let error_info = info.clone();
+        let on_error = move |error| { voice_log("input_stream", &error, &error_info.lock().unwrap()); error_action.store(CaptureAction::Error as u8, Ordering::SeqCst); };
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => device.build_input_stream(&config.clone().into(), move |data: &[f32], _| send(downmix_f32(data, channels)), on_error, None),
             cpal::SampleFormat::I16 => device.build_input_stream(&config.clone().into(), move |data: &[i16], _| send(downmix_i16(data, channels)), on_error, None),
             cpal::SampleFormat::U16 => device.build_input_stream(&config.clone().into(), move |data: &[u16], _| send(downmix_u16(data, channels)), on_error, None),
-            _ => return Err(()),
-        }.map_err(|_| ())?;
-        stream.play().map_err(|_| ())?;
+            other => { format_error = true; voice_log("input_format", &other, &info.lock().unwrap()); return Err(()); },
+        }.map_err(|error| { voice_log("input_build", &error, &info.lock().unwrap()); })?;
+        stream.play().map_err(|error| { voice_log("input_play", &error, &info.lock().unwrap()); })?;
         Ok((stream, rate))
     });
-    match result { Ok(((stream, rate), missing)) => { let _ = ready.send(Ok((rate, missing))); while action.load(Ordering::SeqCst) == CaptureAction::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
+    match result { Ok(((stream, rate), missing)) => { let _ = ready.send(Ok((rate, missing))); while action.load(Ordering::SeqCst) == CaptureAction::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(format_error)); } }
     if let Some(message) = capture_diagnostic(id, dropped.load(Ordering::Relaxed)) { eprintln!("{message}"); }
 }
 #[cfg(not(windows))]
-fn input_thread(_: u32, _: Option<String>, _: Arc<AtomicU8>, _: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<(u32, bool), ()>>) { let _ = ready.send(Err(())); }
+fn input_thread(_: u32, _: Option<String>, _: Arc<Mutex<DeviceInfo>>, _: Arc<AtomicU8>, _: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<(u32, bool), bool>>) { let _ = ready.send(Err(false)); }
 
-async fn capture_worker(app: tauri::AppHandle, client: Arc<ControlClient>, id: u32, rate: u32, rx: mpsc::Receiver<Vec<i16>>, action: Arc<AtomicU8>, core_ended: Arc<AtomicBool>, started: std::time::Instant) -> Result<(), String> {
-    let mut resampler = StreamingResampler::new(rate, VOICE_SAMPLE_RATE).map_err(|_| AUDIO_ERROR.to_string())?;
+async fn capture_worker(app: tauri::AppHandle, client: Arc<ControlClient>, id: u32, rate: u32, device: Arc<Mutex<DeviceInfo>>, rx: mpsc::Receiver<Vec<i16>>, action: Arc<AtomicU8>, core_ended: Arc<AtomicBool>, started: std::time::Instant) -> Result<(), String> {
+    let mut resampler = match StreamingResampler::new(rate, VOICE_SAMPLE_RATE) {
+        Ok(value) => value,
+        Err(error) => { voice_log("input_resampler", &error, &device.lock().unwrap()); action.store(CaptureAction::Error as u8, Ordering::SeqCst); let _ = client.listen_cancel(id).await; transition(&app, Event::Error, Some(FORMAT_ERROR)); return Err(FORMAT_ERROR.into()); }
+    };
     let mut chunker = Chunker::new();
     let mut seq = 0;
     let error_app = app.clone();
@@ -288,7 +353,7 @@ async fn capture_worker(app: tauri::AppHandle, client: Arc<ControlClient>, id: u
                 Ok(samples) => for chunk in chunker.push(&resampler.push(&samples)) {
                     // The core silently drops frames already in flight after stream end.
                     if core_ended.load(Ordering::SeqCst) { break; }
-                    seq = client.send_audio(id, seq, &chunk, false).await.map_err(|_| AUDIO_ERROR.to_string())?;
+                    seq = client.send_audio(id, seq, &chunk, false).await.map_err(|error| { voice_log("send_audio", &error, &device.lock().unwrap()); SEND_ERROR.to_string() })?;
                 },
                 Err(mpsc::TryRecvError::Disconnected) => {
                     if action.load(Ordering::SeqCst) == CaptureAction::Running as u8 { return Err(MIC_ERROR.into()); }
@@ -304,10 +369,10 @@ async fn capture_worker(app: tauri::AppHandle, client: Arc<ControlClient>, id: u
             _ => {
                 for chunk in chunker.push(&resampler.flush()) {
                     if core_ended.load(Ordering::SeqCst) { break; }
-                    seq = client.send_audio(id, seq, &chunk, false).await.map_err(|_| AUDIO_ERROR.to_string())?;
+                    seq = client.send_audio(id, seq, &chunk, false).await.map_err(|error| { voice_log("send_audio", &error, &device.lock().unwrap()); SEND_ERROR.to_string() })?;
                 }
                 if !core_ended.load(Ordering::SeqCst) {
-                    client.send_audio(id, seq, &chunker.finish(), true).await.map_err(|_| AUDIO_ERROR.to_string())?;
+                    client.send_audio(id, seq, &chunker.finish(), true).await.map_err(|error| { voice_log("send_audio", &error, &device.lock().unwrap()); SEND_ERROR.to_string() })?;
                     transition(&app, Event::Transcribing(id), None);
                 }
             }
@@ -332,7 +397,8 @@ pub async fn offline(app: &tauri::AppHandle) {
 }
 
 pub async fn voice_desync(app: &tauri::AppHandle, client: &Arc<ControlClient>) {
-    cleanup_error(app, client, "Se perdió audio de voz. Intentá de nuevo.").await;
+    voice_log("voice_desync", &"voice event stream desynchronized", &DeviceInfo::default());
+    cleanup_error(app, client, "Se perdió audio de voz. Intenta de nuevo.").await;
 }
 
 async fn cleanup_error(app: &tauri::AppHandle, client: &Arc<ControlClient>, message: &str) {
@@ -363,14 +429,16 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
             let thread_action = action.clone();
             let selected = super::settings::voice_settings().ok().and_then(|settings| settings.output_device);
-            std::thread::spawn(move || output_thread(selected, thread_action, ready_tx));
+            let device = Arc::new(Mutex::new(DeviceInfo { name: selected.clone(), ..DeviceInfo::default() }));
+            let output_device = device.clone();
+            std::thread::spawn(move || output_thread(selected, output_device, thread_action, ready_tx));
             let (rate, jitter, missing) = match ready_rx.await {
                 Ok(Ok(value)) => value,
-                _ => { action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); let first = state.output.lock().unwrap().fail(); let _ = client.speak_cancel(stream_id).await; if first { transition(app, Event::Error, Some("Altavoz no disponible.")); } return; }
+                error => { match error { Ok(Err(error)) => voice_log("output_ready", &error, &device.lock().unwrap()), Err(error) => voice_log("output_ready", &error, &device.lock().unwrap()), Ok(Ok(_)) => unreachable!() } action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); let first = state.output.lock().unwrap().fail(); let _ = client.speak_cancel(stream_id).await; if first { transition(app, Event::Error, Some("Altavoz no disponible.")); } return; }
             };
             let resampler = match StreamingResampler::new(sample_rate, rate) {
                 Ok(value) => value,
-                Err(_) => { action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); let _ = client.speak_cancel(stream_id).await; transition(app, Event::Error, Some(AUDIO_ERROR)); return; }
+                Err(error) => { voice_log("output_resampler", &error, &device.lock().unwrap()); action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); let _ = client.speak_cancel(stream_id).await; transition(app, Event::Error, Some(AUDIO_ERROR)); return; }
             };
             *slot = Some(Playback { id: stream_id, action: action.clone(), jitter, resampler });
             transition(app, Event::Speaking(stream_id), missing.then_some(DEVICE_MISSING));
@@ -389,8 +457,10 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
                     drop(slot);
                     if status == PlaybackStatus::Drained as u8 {
                         state.output.lock().unwrap().playback_succeeded();
-                        if client.speak_done(stream_id).await.is_ok() { transition(&handle, Event::SpeakEnded(stream_id), None); }
-                        else { transition(&handle, Event::Error, Some(AUDIO_ERROR)); }
+                        match client.speak_done(stream_id).await {
+                            Ok(()) => transition(&handle, Event::SpeakEnded(stream_id), None),
+                            Err(error) => { voice_log("speak_done", &error, &device.lock().unwrap()); transition(&handle, Event::Error, Some(client_error_message(&error))); }
+                        }
                     } else if status == PlaybackStatus::Error as u8 {
                         let _ = client.speak_cancel(stream_id).await;
                         // Runtime failures share the open-failure notice gate until playback succeeds.
@@ -437,11 +507,13 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
                     capture
                 } else { None }
             };
+            if reason == "error" { voice_log("listen_ended", &(stream_id, &reason), &DeviceInfo::default()); }
             if reason == "limit" { transition(app, Event::ListenLimit(stream_id), None); }
             else { transition(app, Event::ListenEnded(stream_id, reason == "error"), if reason == "error" && matches_stream { Some(AUDIO_ERROR) } else { None }); }
             if let Some(active) = capture { let _ = active.task.await; }
         }
         VoiceEvent::VoiceRejected { command, stream_id, code, message } => {
+            voice_log("voice_rejected", &(command, stream_id, &code, &message), &DeviceInfo::default());
             if super::voice_state::settings_rejection(command) {
                 let notice = super::settings::rejection_notice(|| super::settings::set_voice(false));
                 let _ = app.emit("settings-voice-rejected", serde_json::json!({"message": notice}));
@@ -485,31 +557,33 @@ fn fill_output<T: Copy>(output: &mut [T], channels: usize, jitter: &Mutex<Jitter
 }
 
 #[cfg(windows)]
-fn output_thread(selected: Option<String>, action: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) {
+fn output_thread(selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) {
     use cpal::traits::{DeviceTrait, StreamTrait};
     let result = open_with_fallback(selected.as_deref(), |name| -> Result<_, ()> {
-        let device = selected_device(DeviceKind::Output, name)?;
-        let config = device.default_output_config().map_err(|_| ())?;
+        let device = selected_device(DeviceKind::Output, name).map_err(|error| { voice_log("output_device", &error, &info.lock().unwrap()); })?;
+        let config = device.default_output_config().map_err(|error| { voice_log("output_config", &error, &info.lock().unwrap()); })?;
+        *info.lock().unwrap() = DeviceInfo { name: device.name().ok(), rate: Some(config.sample_rate().0), channels: Some(config.channels()), format: Some(format!("{:?}", config.sample_format())) };
         let rate = config.sample_rate().0;
         let channels = config.channels() as usize;
-        let jitter = Arc::new(Mutex::new(JitterBuffer::new(rate).map_err(|_| ())?));
+        let jitter = Arc::new(Mutex::new(JitterBuffer::new(rate).map_err(|error| { voice_log("output_buffer", &error, &info.lock().unwrap()); })?));
         let callback_jitter = jitter.clone();
         let callback_action = action.clone();
         let error_action = action.clone();
-        let on_error = move |_| { let _ = error_action.compare_exchange(PlaybackStatus::Running as u8, PlaybackStatus::Error as u8, Ordering::SeqCst, Ordering::SeqCst); };
+        let error_info = info.clone();
+        let on_error = move |error| { voice_log("output_stream", &error, &error_info.lock().unwrap()); let _ = error_action.compare_exchange(PlaybackStatus::Running as u8, PlaybackStatus::Error as u8, Ordering::SeqCst, Ordering::SeqCst); };
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => device.build_output_stream(&config.clone().into(), move |out: &mut [f32], _| fill_output(out, channels, &callback_jitter, &callback_action, 0.0, to_f32), on_error, None),
             cpal::SampleFormat::I16 => device.build_output_stream(&config.clone().into(), move |out: &mut [i16], _| fill_output(out, channels, &callback_jitter, &callback_action, 0, |v| v), on_error, None),
             cpal::SampleFormat::U16 => device.build_output_stream(&config.clone().into(), move |out: &mut [u16], _| fill_output(out, channels, &callback_jitter, &callback_action, 32768, to_u16), on_error, None),
-            _ => return Err(()),
-        }.map_err(|_| ())?;
-        stream.play().map_err(|_| ())?;
+            other => { voice_log("output_format", &other, &info.lock().unwrap()); return Err(()); },
+        }.map_err(|error| { voice_log("output_build", &error, &info.lock().unwrap()); })?;
+        stream.play().map_err(|error| { voice_log("output_play", &error, &info.lock().unwrap()); })?;
         Ok((stream, rate, jitter))
     });
     match result { Ok(((stream, rate, jitter), missing)) => { let _ = ready.send(Ok((rate, jitter, missing))); while action.load(Ordering::SeqCst) == PlaybackStatus::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
 }
 #[cfg(not(windows))]
-fn output_thread(_: Option<String>, _: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) { let _ = ready.send(Err(())); }
+fn output_thread(_: Option<String>, _: Arc<Mutex<DeviceInfo>>, _: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) { let _ = ready.send(Err(())); }
 
 // PCM16 is signed; unsigned device formats center silence at 32768.
 fn to_u16(sample: i16) -> u16 { (sample as i32 + 32768) as u16 }
@@ -518,6 +592,29 @@ fn to_f32(sample: i16) -> f32 { sample as f32 / 32768.0 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn client_error_messages_are_specific() {
+        use nova_control_core::ClientError;
+        for (code, expected) in [("busy", "Nova ya te está escuchando."), ("stt_unavailable", "La transcripción no está disponible en el servidor."), ("unsupported", "El servidor no admite voz."), ("rate_limited", "Demasiadas solicitudes de voz. Intenta más tarde."), ("muted", "El micrófono está silenciado en el servidor."), ("unauthorized", "No tienes permiso para usar la voz."), ("other", AUDIO_ERROR)] {
+            assert_eq!(client_error_message(&ClientError::Core { code: code.into(), message: "detail".into() }), expected);
+        }
+        assert_eq!(client_error_message(&ClientError::Offline), "Sin conexión.");
+        assert_eq!(client_error_message(&ClientError::Timeout), "El servidor tardó demasiado en responder.");
+        assert_eq!(client_error_message(&ClientError::Protocol("detail".into())), AUDIO_ERROR);
+        assert_eq!(AUDIO_ERROR, "No se pudo procesar el audio. Intenta de nuevo.");
+    }
+    #[test]
+    fn voice_log_is_bounded_and_keeps_recent_complete_lines() {
+        let dir = std::env::temp_dir().join(format!("nova-voice-log-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..4000 { append_voice_log(&dir, &format!("line {i:04} {}", "x".repeat(100))).unwrap(); }
+        let log = std::fs::read_to_string(dir.join("voice.log")).unwrap();
+        assert!(log.len() <= 256 * 1024);
+        assert!(log.starts_with("line "));
+        assert!(log.contains("line 3999 "));
+        assert!(!log.contains("line 0000 "));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     #[tokio::test]
     async fn starting_waits_for_finishing_capture_without_taking_it() {
         let slot = Arc::new(tokio::sync::Mutex::new(CaptureSlot::default()));
