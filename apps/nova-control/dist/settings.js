@@ -4,15 +4,16 @@ function create({invoke}) {
   const openButton = el('open'), dialog = el('dialog'), closeButton = el('close');
   const widget = el('widget'), voice = el('voice'), autostart = el('autostart'), status = el('status');
   const input = el('input'), output = el('output'), refresh = el('refresh-devices');
-  const missingNotice = 'No se encontró el dispositivo seleccionado; uso el predeterminado.';
-  let devicesReady = false, deviceValues = {input: 'default', output: 'default'}, deviceRevision = 0;
+  const DEFAULT_DEVICE = 'default';
+  let devicesReady = false, deviceValues = {input: DEFAULT_DEVICE, output: DEFAULT_DEVICE}, deviceRevision = 0;
   function fillDevices(control, names, selected) {
     control.replaceChildren();
     const add = (value, label) => { const option = document.createElement('option'); option.value = value; option.textContent = label; control.appendChild(option); };
-    add('default', 'Predeterminado del sistema');
-    names.forEach(name => { if (name !== 'default') add(name, name); });
-    const missing = selected && selected !== 'default' && !names.includes(selected);
-    control.value = missing ? 'default' : (selected || 'default');
+    add(DEFAULT_DEVICE, 'Predeterminado del sistema');
+    names.forEach(name => { if (name !== DEFAULT_DEVICE) add(name, name); });
+    const missing = selected && selected !== DEFAULT_DEVICE && !names.includes(selected);
+    if (missing) add(selected, `${selected} (no disponible)`);
+    control.value = selected || DEFAULT_DEVICE;
     return !!missing;
   }
   async function loadDevices() {
@@ -21,11 +22,15 @@ function create({invoke}) {
     try {
       const devices = await invoke('voice_devices');
       if (revision !== deviceRevision) return;
-      if (!devices || !Array.isArray(devices.inputs) || !Array.isArray(devices.outputs)) return;
+      if (!devices || !Array.isArray(devices.inputs) || !devices.inputs.every(name => typeof name === 'string') || !Array.isArray(devices.outputs) || !devices.outputs.every(name => typeof name === 'string') || ![devices.input, devices.output].every(name => name == null || typeof name === 'string') || ![devices.input_error, devices.output_error].every(error => error == null || typeof error === 'string') || typeof devices.missing_notice !== 'string') throw 'No se pudieron cargar los dispositivos de audio.';
       const missingInput = fillDevices(input, devices.inputs, devices.input);
       const missingOutput = fillDevices(output, devices.outputs, devices.output);
       deviceValues = {input: input.value, output: output.value}; devicesReady = true;
-      if (missingInput || missingOutput) errorMessage(missingNotice);
+      const notices = [];
+      if (devices.input_error) notices.push(`Micrófono: ${devices.input_error}`);
+      if (devices.output_error) notices.push(`Altavoz: ${devices.output_error}`);
+      if ((missingInput && !devices.input_error) || (missingOutput && !devices.output_error)) notices.push(devices.missing_notice);
+      if (notices.length) errorMessage(notices.join(' '));
     } catch (error) { if (revision === deviceRevision) errorMessage(error); }
     finally { if (revision === deviceRevision) update(); }
   }
@@ -33,7 +38,7 @@ function create({invoke}) {
     if (busy || !devicesReady) return;
     const name = control.value, focused = document.activeElement === control;
     busy = true; update(); clearError();
-    try { const args = {name: name === 'default' ? null : name}; if (kind === 'input') await invoke('settings_set_voice_input', args); else await invoke('settings_set_voice_output', args); deviceValues[kind] = name; }
+    try { const args = {name: name === DEFAULT_DEVICE ? null : name}; if (kind === 'input') await invoke('settings_set_voice_input', args); else await invoke('settings_set_voice_output', args); deviceValues[kind] = name; }
     catch (error) { control.value = deviceValues[kind]; errorMessage(error); }
     finally { busy = false; update(); if (focused && !dialog.hidden) control.focus(); }
   }

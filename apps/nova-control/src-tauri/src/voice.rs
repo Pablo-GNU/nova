@@ -9,44 +9,54 @@ const AUDIO_ERROR: &str = "No se pudo procesar el audio. Intentá de nuevo.";
 const CAPTURE_CANCELLED: &str = "Grabación cancelada.";
 const DEVICE_MISSING: &str = "No se encontró el dispositivo seleccionado; uso el predeterminado.";
 
+use super::settings::{DeviceKind, DEFAULT_DEVICE};
+
+fn open_with_fallback<T>(selected: Option<&str>, mut open: impl FnMut(Option<&str>) -> Result<T, ()>) -> Result<(T, bool), ()> {
+    let selected = selected.filter(|name| *name != DEFAULT_DEVICE);
+    match open(selected) {
+        Ok(value) => Ok((value, false)),
+        Err(()) if selected.is_some() => open(None).map(|value| (value, true)),
+        Err(()) => Err(()),
+    }
+}
+
 #[cfg(windows)]
-fn devices(input: bool) -> Result<Vec<(String, cpal::Device)>, String> {
+fn devices(kind: DeviceKind) -> Result<Vec<(String, cpal::Device)>, String> {
     use cpal::traits::{DeviceTrait, HostTrait};
     let host = cpal::default_host();
-    let all = if input { host.input_devices() } else { host.output_devices() }
+    let all = match kind { DeviceKind::Input => host.input_devices(), DeviceKind::Output => host.output_devices() }
         .map_err(|e| e.to_string())?;
     let mut result = Vec::new();
     for device in all {
         if let Ok(name) = device.name() {
-            if name != "default" && !result.iter().any(|(existing, _)| existing == &name) { result.push((name, device)); }
+            if name != DEFAULT_DEVICE && !result.iter().any(|(existing, _)| existing == &name) { result.push((name, device)); }
         }
     }
     Ok(result)
 }
 #[cfg(windows)]
-fn selected_device(input: bool, selected: Option<&str>) -> Result<(cpal::Device, bool), ()> {
+fn selected_device(kind: DeviceKind, selected: Option<&str>) -> Result<cpal::Device, ()> {
     use cpal::traits::HostTrait;
-    let default = || if input { cpal::default_host().default_input_device() } else { cpal::default_host().default_output_device() };
-    if selected.is_none() || selected == Some("default") { return Ok((default().ok_or(())?, false)); }
-    let devices = devices(input).map_err(|_| ())?;
-    let names = devices.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
-    let (index, missing) = super::settings::pick_device(&names, selected);
-    let device = if let Some(index) = index { devices.into_iter().nth(index).map(|(_, device)| device) } else { default() };
-    Ok((device.ok_or(())?, missing))
+    match selected {
+        Some(name) => devices(kind).map_err(|_| ())?.into_iter().find(|(candidate, _)| candidate == name).map(|(_, device)| device).ok_or(()),
+        None => match kind { DeviceKind::Input => cpal::default_host().default_input_device(), DeviceKind::Output => cpal::default_host().default_output_device() }.ok_or(()),
+    }
 }
-#[tauri::command]
+#[tauri::command(async)]
 pub fn voice_devices() -> Result<serde_json::Value, String> {
     let settings = super::settings::voice_settings()?;
     #[cfg(windows)]
-    let (inputs, outputs) = (devices(true)?.into_iter().map(|(name, _)| name).collect::<Vec<_>>(), devices(false)?.into_iter().map(|(name, _)| name).collect::<Vec<_>>());
+    let (inputs, outputs) = (devices(DeviceKind::Input).map(|d| d.into_iter().map(|(name, _)| name).collect::<Vec<_>>()), devices(DeviceKind::Output).map(|d| d.into_iter().map(|(name, _)| name).collect::<Vec<_>>()));
     #[cfg(not(windows))]
-    let (inputs, outputs): (Vec<String>, Vec<String>) = (vec![], vec![]);
-    Ok(serde_json::json!({"inputs": inputs, "outputs": outputs, "input": settings.input_device, "output": settings.output_device}))
+    let (inputs, outputs): (Result<Vec<String>, String>, Result<Vec<String>, String>) = (Ok(vec![]), Ok(vec![]));
+    let (inputs, input_error) = match inputs { Ok(names) => (names, None), Err(error) => (vec![], Some(error)) };
+    let (outputs, output_error) = match outputs { Ok(names) => (names, None), Err(error) => (vec![], Some(error)) };
+    Ok(serde_json::json!({"inputs": inputs, "outputs": outputs, "input": settings.input_device, "output": settings.output_device, "input_error": input_error, "output_error": output_error, "missing_notice": DEVICE_MISSING}))
 }
 #[tauri::command]
-pub fn settings_set_voice_input(name: Option<String>) -> Result<(), String> { super::settings::set_voice_device(true, name) }
+pub fn settings_set_voice_input(name: Option<String>) -> Result<(), String> { super::settings::set_voice_device(DeviceKind::Input, name) }
 #[tauri::command]
-pub fn settings_set_voice_output(name: Option<String>) -> Result<(), String> { super::settings::set_voice_device(false, name) }
+pub fn settings_set_voice_output(name: Option<String>) -> Result<(), String> { super::settings::set_voice_device(DeviceKind::Output, name) }
 // Bound how long a new recording waits for the previous upload to finish.
 const FINISHING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -237,12 +247,13 @@ pub async fn voice_listen_cancel(app: tauri::AppHandle) -> Result<(), String> { 
 fn input_thread(id: u32, selected: Option<String>, action: Arc<AtomicU8>, tx: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<(u32, bool), ()>>) {
     use cpal::traits::{DeviceTrait, StreamTrait};
     let dropped = Arc::new(AtomicU64::new(0));
-    let result = (|| -> Result<(cpal::Stream, u32, bool), ()> {
-        let (device, missing) = selected_device(true, selected.as_deref())?;
+    let result = open_with_fallback(selected.as_deref(), |name| -> Result<(cpal::Stream, u32), ()> {
+        let device = selected_device(DeviceKind::Input, name)?;
         let config = device.default_input_config().map_err(|_| ())?;
         let rate = config.sample_rate().0;
         let channels = config.channels() as usize;
         let dropped_callback = dropped.clone();
+        let tx = tx.clone();
         let send = move |data: Vec<i16>| { if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(data) { dropped_callback.fetch_add(1, Ordering::Relaxed); } };
         let error_action = action.clone();
         let on_error = move |_| { error_action.store(CaptureAction::Error as u8, Ordering::SeqCst); };
@@ -253,9 +264,9 @@ fn input_thread(id: u32, selected: Option<String>, action: Arc<AtomicU8>, tx: mp
             _ => return Err(()),
         }.map_err(|_| ())?;
         stream.play().map_err(|_| ())?;
-        Ok((stream, rate, missing))
-    })();
-    match result { Ok((stream, rate, missing)) => { let _ = ready.send(Ok((rate, missing))); while action.load(Ordering::SeqCst) == CaptureAction::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
+        Ok((stream, rate))
+    });
+    match result { Ok(((stream, rate), missing)) => { let _ = ready.send(Ok((rate, missing))); while action.load(Ordering::SeqCst) == CaptureAction::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
     if let Some(message) = capture_diagnostic(id, dropped.load(Ordering::Relaxed)) { eprintln!("{message}"); }
 }
 #[cfg(not(windows))]
@@ -476,8 +487,8 @@ fn fill_output<T: Copy>(output: &mut [T], channels: usize, jitter: &Mutex<Jitter
 #[cfg(windows)]
 fn output_thread(selected: Option<String>, action: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) {
     use cpal::traits::{DeviceTrait, StreamTrait};
-    let result = (|| -> Result<_, ()> {
-        let (device, missing) = selected_device(false, selected.as_deref())?;
+    let result = open_with_fallback(selected.as_deref(), |name| -> Result<_, ()> {
+        let device = selected_device(DeviceKind::Output, name)?;
         let config = device.default_output_config().map_err(|_| ())?;
         let rate = config.sample_rate().0;
         let channels = config.channels() as usize;
@@ -493,9 +504,9 @@ fn output_thread(selected: Option<String>, action: Arc<AtomicU8>, ready: tokio::
             _ => return Err(()),
         }.map_err(|_| ())?;
         stream.play().map_err(|_| ())?;
-        Ok((stream, rate, jitter, missing))
-    })();
-    match result { Ok((stream, rate, jitter, missing)) => { let _ = ready.send(Ok((rate, jitter, missing))); while action.load(Ordering::SeqCst) == PlaybackStatus::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
+        Ok((stream, rate, jitter))
+    });
+    match result { Ok(((stream, rate, jitter), missing)) => { let _ = ready.send(Ok((rate, jitter, missing))); while action.load(Ordering::SeqCst) == PlaybackStatus::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
 }
 #[cfg(not(windows))]
 fn output_thread(_: Option<String>, _: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) { let _ = ready.send(Err(())); }
@@ -540,6 +551,15 @@ mod tests {
         fill_output(&mut output, 2, &jitter, &action, 32768, to_u16);
         assert_eq!(output, [0, 0, 32768, 32768, 65535, 65535]);
         assert_eq!(action.load(Ordering::SeqCst), PlaybackStatus::Drained as u8);
+    }
+    #[test]
+    fn saved_device_failure_tries_default_before_error() {
+        assert_eq!(open_with_fallback(Some("saved"), |_| Ok::<_, ()>(1)), Ok((1, false)));
+        assert_eq!(open_with_fallback(Some("saved"), |name| if name.is_some() { Err(()) } else { Ok(2) }), Ok((2, true)));
+        assert_eq!(open_with_fallback(Some("saved"), |_| Err::<i32, _>(())), Err(()));
+        let mut calls = 0;
+        assert_eq!(open_with_fallback(None, |_| { calls += 1; Ok::<_, ()>(3) }), Ok((3, false)));
+        assert_eq!(calls, 1);
     }
     #[test]
     fn pcm_output_conversions_preserve_silence_and_extremes() {

@@ -62,6 +62,7 @@ class Element {
   mic.fire('pointerdown', {button:0, pointerId:1}); mic.fire('pointerup', {pointerId:1});
   assert.deepEqual(voiceCalls().slice(-2), ['voice_listen_start','voice_listen_stop']);
   events['voice-state']({payload:{state:'error',message:'Micrófono bloqueado'}}); assert.equal(status.textContent,'Micrófono bloqueado'); assert.equal(status.dataset.state,'error'); assert(mic.classList.contains('voice-idle'));
-  events['voice-state']({payload:{state:'idle'}}); assert.equal(status.textContent,''); assert(mic.classList.contains('voice-idle'));
+  events['voice-state']({payload:{state:'idle', message:'stray'}}); assert.equal(status.textContent,''); assert(mic.classList.contains('voice-idle'));
+  events['voice-state']({payload:{state:'transcribing', message:'stray'}}); assert.equal(status.textContent,'Transcribiendo…');
   console.log('voice push-to-talk and state rendering passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

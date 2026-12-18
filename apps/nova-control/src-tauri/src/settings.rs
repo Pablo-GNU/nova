@@ -90,21 +90,24 @@ pub fn set_voice(enabled: bool) -> Result<(), String> {
     save_voice_in(&super::bridge::state_dir()?, enabled).map_err(|e| e.to_string())
 }
 
-fn set_voice_device_in(dir: &std::path::Path, input: bool, name: Option<String>) -> std::io::Result<()> {
+pub const DEFAULT_DEVICE: &str = "default";
+#[derive(Clone, Copy)]
+pub enum DeviceKind { Input, Output }
+fn set_voice_device_in(dir: &std::path::Path, kind: DeviceKind, name: Option<String>) -> std::io::Result<()> {
     let mut settings = load_voice_settings_in(dir);
-    let name = name.filter(|name| name != "default");
-    if input { settings.input_device = name; } else { settings.output_device = name; }
+    let name = name.filter(|name| name != DEFAULT_DEVICE);
+    match kind { DeviceKind::Input => settings.input_device = name, DeviceKind::Output => settings.output_device = name }
     save_voice_settings_in(dir, &settings)
 }
-pub fn set_voice_device(input: bool, name: Option<String>) -> Result<(), String> {
+pub fn set_voice_device(kind: DeviceKind, name: Option<String>) -> Result<(), String> {
     let _guard = VOICE_SETTINGS_LOCK.lock().unwrap();
-    set_voice_device_in(&super::bridge::state_dir()?, input, name).map_err(|e| e.to_string())
+    set_voice_device_in(&super::bridge::state_dir()?, kind, name).map_err(|e| e.to_string())
 }
 
 // Returns the matching index, or None for the system default, and whether it is missing.
 pub fn pick_device(names: &[String], saved: Option<&str>) -> (Option<usize>, bool) {
     match saved {
-        None | Some("default") => (None, false),
+        None | Some(DEFAULT_DEVICE) => (None, false),
         Some(name) => match names.iter().position(|candidate| candidate == name) {
             Some(index) => (Some(index), false),
             None => (None, true),
@@ -195,11 +198,11 @@ mod tests {
         let dir = Scratch(std::env::temp_dir().join(format!("nova-voice-device-setters-{}", std::process::id())));
         std::fs::create_dir(&dir.0).unwrap();
         save_voice_in(&dir.0, true).unwrap();
-        set_voice_device_in(&dir.0, true, Some("mic".into())).unwrap();
-        set_voice_device_in(&dir.0, false, Some("speaker".into())).unwrap();
+        set_voice_device_in(&dir.0, DeviceKind::Input, Some("mic".into())).unwrap();
+        set_voice_device_in(&dir.0, DeviceKind::Output, Some("speaker".into())).unwrap();
         assert_eq!(load_voice_settings_in(&dir.0), VoiceSettings { speak: true, input_device: Some("mic".into()), output_device: Some("speaker".into()) });
-        set_voice_device_in(&dir.0, true, None).unwrap();
-        set_voice_device_in(&dir.0, false, Some("default".into())).unwrap();
+        set_voice_device_in(&dir.0, DeviceKind::Input, None).unwrap();
+        set_voice_device_in(&dir.0, DeviceKind::Output, Some(DEFAULT_DEVICE.into())).unwrap();
         assert_eq!(load_voice_settings_in(&dir.0), VoiceSettings { speak: true, ..Default::default() });
     }
 
