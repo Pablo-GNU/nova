@@ -52,17 +52,53 @@ fn autostart_get() -> Result<&'static str, String> { Err("El inicio automático 
 #[cfg(not(windows))]
 fn autostart_set(_: bool) -> Result<(), String> { Err("El inicio automático solo está disponible en Windows.".into()) }
 
-fn load_voice_in(dir: &std::path::Path) -> bool {
-    std::fs::read_to_string(dir.join("voice.json")).ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("speak").and_then(Value::as_bool)).unwrap_or(false)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VoiceSettings {
+    pub speak: bool,
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+}
+
+fn parse_voice(json: &str) -> VoiceSettings {
+    let value = serde_json::from_str::<Value>(json).unwrap_or(Value::Null);
+    VoiceSettings {
+        speak: value.get("speak").and_then(Value::as_bool).unwrap_or(false),
+        input_device: value.get("input_device").and_then(Value::as_str).map(str::to_owned),
+        output_device: value.get("output_device").and_then(Value::as_str).map(str::to_owned),
+    }
+}
+fn load_voice_settings_in(dir: &std::path::Path) -> VoiceSettings {
+    std::fs::read_to_string(dir.join("voice.json")).map(|s| parse_voice(&s)).unwrap_or_default()
+}
+fn load_voice_in(dir: &std::path::Path) -> bool { load_voice_settings_in(dir).speak }
+fn save_voice_settings_in(dir: &std::path::Path, settings: &VoiceSettings) -> std::io::Result<()> {
+    super::save_json_in(dir, "voice.json", &json!({"speak": settings.speak, "input_device": settings.input_device, "output_device": settings.output_device}).to_string())
 }
 fn save_voice_in(dir: &std::path::Path, enabled: bool) -> std::io::Result<()> {
-    super::save_json_in(dir, "voice.json", &json!({"speak": enabled}).to_string())
+    let mut settings = load_voice_settings_in(dir);
+    settings.speak = enabled;
+    save_voice_settings_in(dir, &settings)
 }
-pub fn voice() -> Result<bool, String> { Ok(load_voice_in(&super::bridge::state_dir()?)) }
+static VOICE_SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub fn voice_settings() -> Result<VoiceSettings, String> {
+    let _guard = VOICE_SETTINGS_LOCK.lock().unwrap();
+    Ok(load_voice_settings_in(&super::bridge::state_dir()?))
+}
+pub fn voice() -> Result<bool, String> { Ok(voice_settings()?.speak) }
 pub fn set_voice(enabled: bool) -> Result<(), String> {
+    let _guard = VOICE_SETTINGS_LOCK.lock().unwrap();
     save_voice_in(&super::bridge::state_dir()?, enabled).map_err(|e| e.to_string())
+}
+
+// Returns the matching index, or None for the system default, and whether it is missing.
+pub fn pick_device(names: &[String], saved: Option<&str>) -> (Option<usize>, bool) {
+    match saved {
+        None | Some("default") => (None, false),
+        Some(name) => match names.iter().position(|candidate| candidate == name) {
+            Some(index) => (Some(index), false),
+            None => (None, true),
+        },
+    }
 }
 fn settings_with_voice(widget: bool, voice: Result<bool, String>, autostart: Result<&str, String>) -> Value {
     let voice = voice.unwrap_or_else(|error| { eprintln!("No se pudo leer el ajuste de voz: {error}"); false });
@@ -121,6 +157,40 @@ mod tests {
         assert!(!load_voice_in(&dir));
         std::fs::remove_file(dir.join("voice.json")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn changing_speak_preserves_saved_devices_and_migrates_legacy_json() {
+        let dir = std::env::temp_dir().join(format!("nova-voice-devices-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("voice.json"), r#"{"speak":true,"input_device":"mic","output_device":"speaker"}"#).unwrap();
+        save_voice_in(&dir, false).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("voice.json")).unwrap()).unwrap();
+        assert_eq!(saved["speak"], false);
+        assert_eq!(saved["input_device"], "mic");
+        assert_eq!(saved["output_device"], "speaker");
+        std::fs::write(dir.join("voice.json"), r#"{"speak":true}"#).unwrap();
+        assert!(load_voice_in(&dir));
+        save_voice_in(&dir, false).unwrap();
+        assert!(!load_voice_in(&dir));
+        std::fs::remove_file(dir.join("voice.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn device_selection_falls_back_only_for_missing_saved_names() {
+        let names = vec!["mic".to_string(), "speaker".to_string()];
+        assert_eq!(pick_device(&names, None), (None, false));
+        assert_eq!(pick_device(&names, Some("default")), (None, false));
+        assert_eq!(pick_device(&names, Some("speaker")), (Some(1), false));
+        assert_eq!(pick_device(&names, Some("missing")), (None, true));
+    }
+
+    #[test]
+    fn legacy_and_extended_voice_json_are_loaded() {
+        assert_eq!(parse_voice(r#"{"speak":true}"#), VoiceSettings { speak: true, ..Default::default() });
+        assert_eq!(parse_voice(r#"{"speak":false,"input_device":"mic","output_device":"speaker"}"#), VoiceSettings { speak: false, input_device: Some("mic".into()), output_device: Some("speaker".into()) });
+        assert_eq!(parse_voice("not json"), VoiceSettings::default());
     }
 
     #[test]
