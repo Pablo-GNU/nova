@@ -90,6 +90,17 @@ pub fn set_voice(enabled: bool) -> Result<(), String> {
     save_voice_in(&super::bridge::state_dir()?, enabled).map_err(|e| e.to_string())
 }
 
+fn set_voice_device_in(dir: &std::path::Path, input: bool, name: Option<String>) -> std::io::Result<()> {
+    let mut settings = load_voice_settings_in(dir);
+    let name = name.filter(|name| name != "default");
+    if input { settings.input_device = name; } else { settings.output_device = name; }
+    save_voice_settings_in(dir, &settings)
+}
+pub fn set_voice_device(input: bool, name: Option<String>) -> Result<(), String> {
+    let _guard = VOICE_SETTINGS_LOCK.lock().unwrap();
+    set_voice_device_in(&super::bridge::state_dir()?, input, name).map_err(|e| e.to_string())
+}
+
 // Returns the matching index, or None for the system default, and whether it is missing.
 pub fn pick_device(names: &[String], saved: Option<&str>) -> (Option<usize>, bool) {
     match saved {
@@ -175,6 +186,21 @@ mod tests {
         assert!(!load_voice_in(&dir));
         std::fs::remove_file(dir.join("voice.json")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn device_setters_preserve_other_settings_and_accept_default() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let dir = Scratch(std::env::temp_dir().join(format!("nova-voice-device-setters-{}", std::process::id())));
+        std::fs::create_dir(&dir.0).unwrap();
+        save_voice_in(&dir.0, true).unwrap();
+        set_voice_device_in(&dir.0, true, Some("mic".into())).unwrap();
+        set_voice_device_in(&dir.0, false, Some("speaker".into())).unwrap();
+        assert_eq!(load_voice_settings_in(&dir.0), VoiceSettings { speak: true, input_device: Some("mic".into()), output_device: Some("speaker".into()) });
+        set_voice_device_in(&dir.0, true, None).unwrap();
+        set_voice_device_in(&dir.0, false, Some("default".into())).unwrap();
+        assert_eq!(load_voice_settings_in(&dir.0), VoiceSettings { speak: true, ..Default::default() });
     }
 
     #[test]

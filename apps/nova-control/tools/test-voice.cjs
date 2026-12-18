@@ -58,6 +58,7 @@ class Element {
   document.fire('keydown', {key:' ', code:'Space', ctrlKey:true}); document.fire('keyup', {key:' ', code:'Space'});
   assert.deepEqual(voiceCalls().slice(8), ['voice_listen_start','voice_listen_stop','voice_listen_start','voice_listen_stop']);
   for (const [state, label] of [['listening','¡Te escucho!'],['transcribing','Transcribiendo…'],['speaking','Hablando…']]) { events['voice-state']({payload:{state}}); assert.equal(status.textContent,label); assert(mic.classList.contains('voice-'+state)); }
+  for (const state of ['listening', 'speaking']) { events['voice-state']({payload:{state, message:'No se encontró el dispositivo seleccionado; uso el predeterminado.'}}); assert.equal(status.textContent, 'No se encontró el dispositivo seleccionado; uso el predeterminado.'); }
   mic.fire('pointerdown', {button:0, pointerId:1}); mic.fire('pointerup', {pointerId:1});
   assert.deepEqual(voiceCalls().slice(-2), ['voice_listen_start','voice_listen_stop']);
   events['voice-state']({payload:{state:'error',message:'Micrófono bloqueado'}}); assert.equal(status.textContent,'Micrófono bloqueado'); assert.equal(status.dataset.state,'error'); assert(mic.classList.contains('voice-idle'));

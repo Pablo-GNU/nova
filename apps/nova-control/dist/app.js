@@ -178,7 +178,7 @@ function voiceState(value) {
   const state = ['listening', 'transcribing', 'speaking'].includes(value.state) ? value.state : 'idle';
   mic.classList.remove('voice-idle', 'voice-listening', 'voice-transcribing', 'voice-speaking');
   mic.classList.add('voice-' + state);
-  voiceStatus.textContent = value.state === 'error' ? (value.message || 'No se pudo usar el micrófono.') : ({listening:'¡Te escucho!', transcribing:'Transcribiendo…', speaking:'Hablando…'}[state] || '');
+  voiceStatus.textContent = value.message || (value.state === 'error' ? 'No se pudo usar el micrófono.' : ({listening:'¡Te escucho!', transcribing:'Transcribiendo…', speaking:'Hablando…'}[state] || ''));
   voiceStatus.dataset.state = value.state === 'error' ? 'error' : state;
 }
 function voiceCommand(command, token) {

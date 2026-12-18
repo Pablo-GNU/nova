@@ -9,6 +9,11 @@ assert.match(html, /id="settings-dialog"[^>]*role="dialog"/);
 assert.match(html, /class="settings-panel comic-panel"/);
 assert.match(html, /Personalidad del cerebro/);
 assert.match(html, /Respuestas habladas/);
+assert.match(html, /Micrófono/);
+assert.match(html, /Altavoz/);
+assert.match(html, /id="settings-input"/);
+assert.match(html, /id="settings-output"/);
+assert.match(html, /Predeterminado del sistema/);
 assert.match(html, /id="settings-voice"[^>]*type="checkbox"/);
 assert.match(html, /id="settings-persona-gentleman"[^>]*type="radio"/);
 assert.match(html, /id="settings-persona-neutral"[^>]*type="radio"/);
@@ -18,7 +23,9 @@ const app = fs.readFileSync(path.join(dist, 'app.js'), 'utf8');
 assert.match(app, /listen\('widget-changed',\s*event\s*=>\s*settings\.widgetChanged\(event\.payload\)\)/);
 assert.match(app, /listen\('settings-voice-rejected',\s*event\s*=>\s*settings\.voiceRejected\(event\.payload\.message\)\)/);
 class Element {
-  constructor() { this.handlers = {}; this.hidden = false; this.disabled = false; this.checked = false; this.textContent = ''; this.dataset = {}; }
+  constructor() { this.handlers = {}; this.hidden = false; this.disabled = false; this.checked = false; this.textContent = ''; this.dataset = {}; this.children = []; this.value = ''; }
+  replaceChildren() { this.children = []; }
+  appendChild(child) { this.children.push(child); }
   set disabled(value) { if (value && typeof document !== 'undefined' && document.activeElement === this) document.activeElement = null; this._disabled = value; }
   get disabled() { return this._disabled; }
   setAttribute() {}
@@ -26,7 +33,7 @@ class Element {
   insertAdjacentElement(_position, element) { nodes[element.id] = element; }
   focus() { document.activeElement = this; }
 }
-const ids = ['settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-voice','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error'];
+const ids = ['settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-voice','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error','settings-input','settings-output','settings-refresh-devices'];
 const nodes = Object.fromEntries(ids.map(id => [id, new Element()]));
 nodes['settings-dialog'].hidden = true;
 const document = {activeElement: nodes['settings-open'], handlers: {}, getElementById: id => nodes[id], createElement: () => new Element(), addEventListener(name, fn) { this.handlers[name] = fn; }};
@@ -38,6 +45,7 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   const modal = window.Settings.create({invoke: async (name, args) => {
     calls.push([name, args]);
     if (name === 'settings_get') return {widget: savedWidget, voice: false, autostart: {state: 'disabled'}};
+    if (name === 'voice_devices') return {inputs: ['Mic A'], outputs: ['Speaker A'], input: 'Mic A', output: 'missing'};
     if (name === 'persona_get') return 'gentleman';
     if (fail === 'sync' && name === 'settings_set_voice') throw 'No se pudo aplicar ahora; se aplicará al reconectar.';
     if (fail) throw 'No se pudo guardar.';
@@ -47,6 +55,16 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   assert.equal(nodes['settings-widget'].checked, true);
   assert.equal(nodes['settings-autostart'].checked, false);
   assert.equal(nodes['settings-voice'].checked, false);
+  assert.deepEqual(nodes['settings-input'].children.map(option => [option.value, option.textContent]), [['default', 'Predeterminado del sistema'], ['Mic A', 'Mic A']]);
+  assert.equal(nodes['settings-input'].value, 'Mic A');
+  assert.equal(nodes['settings-output'].value, 'default');
+  assert.equal(nodes['settings-status'].textContent, 'No se encontró el dispositivo seleccionado; uso el predeterminado.');
+  nodes['settings-input'].value = 'default';
+  await nodes['settings-input'].handlers.change();
+  assert.equal(calls.find(call => call[0] === 'settings_set_voice_input')[1].name, null);
+  nodes['settings-output'].value = 'Speaker A';
+  await nodes['settings-output'].handlers.change();
+  assert.equal(calls.find(call => call[0] === 'settings_set_voice_output')[1].name, 'Speaker A');
   nodes['settings-voice'].checked = true;
   await nodes['settings-voice'].handlers.change();
   assert.equal(calls.find(call => call[0] === 'settings_set_voice')[1].enabled, true);

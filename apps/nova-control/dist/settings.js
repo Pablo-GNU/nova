@@ -3,6 +3,40 @@ function create({invoke}) {
   const el = id => document.getElementById(`settings-${id}`);
   const openButton = el('open'), dialog = el('dialog'), closeButton = el('close');
   const widget = el('widget'), voice = el('voice'), autostart = el('autostart'), status = el('status');
+  const input = el('input'), output = el('output'), refresh = el('refresh-devices');
+  const missingNotice = 'No se encontró el dispositivo seleccionado; uso el predeterminado.';
+  let devicesReady = false, deviceValues = {input: 'default', output: 'default'}, deviceRevision = 0;
+  function fillDevices(control, names, selected) {
+    control.replaceChildren();
+    const add = (value, label) => { const option = document.createElement('option'); option.value = value; option.textContent = label; control.appendChild(option); };
+    add('default', 'Predeterminado del sistema');
+    names.forEach(name => { if (name !== 'default') add(name, name); });
+    const missing = selected && selected !== 'default' && !names.includes(selected);
+    control.value = missing ? 'default' : (selected || 'default');
+    return !!missing;
+  }
+  async function loadDevices() {
+    const revision = ++deviceRevision;
+    devicesReady = false; update();
+    try {
+      const devices = await invoke('voice_devices');
+      if (revision !== deviceRevision) return;
+      if (!devices || !Array.isArray(devices.inputs) || !Array.isArray(devices.outputs)) return;
+      const missingInput = fillDevices(input, devices.inputs, devices.input);
+      const missingOutput = fillDevices(output, devices.outputs, devices.output);
+      deviceValues = {input: input.value, output: output.value}; devicesReady = true;
+      if (missingInput || missingOutput) errorMessage(missingNotice);
+    } catch (error) { if (revision === deviceRevision) errorMessage(error); }
+    finally { if (revision === deviceRevision) update(); }
+  }
+  async function changeDevice(control, kind) {
+    if (busy || !devicesReady) return;
+    const name = control.value, focused = document.activeElement === control;
+    busy = true; update(); clearError();
+    try { const args = {name: name === 'default' ? null : name}; if (kind === 'input') await invoke('settings_set_voice_input', args); else await invoke('settings_set_voice_output', args); deviceValues[kind] = name; }
+    catch (error) { control.value = deviceValues[kind]; errorMessage(error); }
+    finally { busy = false; update(); if (focused && !dialog.hidden) control.focus(); }
+  }
   const gentleman = el('persona-gentleman'), neutral = el('persona-neutral'), personaError = el('persona-error');
   const radios = [gentleman, neutral];
   let personaValue = null, personaReady = false, personaRevision = 0;
@@ -17,7 +51,7 @@ function create({invoke}) {
   autostart.insertAdjacentElement('afterend', autostartError);
   let busy = false, returnFocus = null, widgetValue = false, autostartValue = false;
   let widgetReady = false, autostartReady = false, voiceReady = false, voiceValue = false, voiceRevision = 0, voiceNotice = '';
-  function update() { widget.disabled = busy || !widgetReady; voice.disabled = busy || !voiceReady; autostart.disabled = busy || !autostartReady; radios.forEach(radio => { radio.disabled = busy || !personaReady; }); }
+  function update() { widget.disabled = busy || !widgetReady; voice.disabled = busy || !voiceReady; autostart.disabled = busy || !autostartReady; input.disabled = output.disabled = busy || !devicesReady; refresh.disabled = busy; radios.forEach(radio => { radio.disabled = busy || !personaReady; }); }
   function errorMessage(error) { status.textContent = String(error); status.dataset.state = 'error'; }
   function clearError() { status.textContent = ''; status.dataset.state = ''; }
   async function open() {
@@ -27,6 +61,7 @@ function create({invoke}) {
     if (voiceNotice) errorMessage(voiceNotice);
     autostartError.textContent = ''; personaError.textContent = ''; personaReady = false; update();
     const revision = personaRevision, voiceLoadRevision = voiceRevision;
+    loadDevices();
     invoke('persona_get').then(mode => {
       if (revision === personaRevision) personaChanged(mode);
     }).catch(() => {
@@ -89,13 +124,16 @@ function create({invoke}) {
   widget.addEventListener('change', () => change(widget, 'widget'));
   voice.addEventListener('change', () => change(voice, 'voice'));
   autostart.addEventListener('change', () => change(autostart, 'autostart'));
+  input.addEventListener('change', () => changeDevice(input, 'input'));
+  output.addEventListener('change', () => changeDevice(output, 'output'));
+  refresh.addEventListener('click', loadDevices);
   gentleman.addEventListener('change', () => changePersona('gentleman', gentleman));
   neutral.addEventListener('change', () => changePersona('neutral', neutral));
   document.addEventListener('keydown', event => {
     if (dialog.hidden) return;
     if (event.key === 'Escape') { event.preventDefault(); close(); return; }
     if (event.key !== 'Tab') return;
-    const focusable = [closeButton, widget, voice, autostart, ...radios].filter(item => !item.disabled && !item.hidden);
+    const focusable = [closeButton, widget, voice, input, output, refresh, autostart, ...radios].filter(item => !item.disabled && !item.hidden);
     const pos = focusable.indexOf(document.activeElement);
     if (event.shiftKey && pos <= 0) { event.preventDefault(); focusable[focusable.length - 1].focus(); }
     else if (!event.shiftKey && (pos < 0 || pos === focusable.length - 1)) { event.preventDefault(); focusable[0].focus(); }

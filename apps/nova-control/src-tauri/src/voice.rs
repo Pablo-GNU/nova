@@ -7,6 +7,46 @@ use super::voice_state::{capture_core_ended, capture_diagnostic, capture_stop, p
 const MIC_ERROR: &str = "Micrófono no disponible o bloqueado en Privacidad de Windows.";
 const AUDIO_ERROR: &str = "No se pudo procesar el audio. Intentá de nuevo.";
 const CAPTURE_CANCELLED: &str = "Grabación cancelada.";
+const DEVICE_MISSING: &str = "No se encontró el dispositivo seleccionado; uso el predeterminado.";
+
+#[cfg(windows)]
+fn devices(input: bool) -> Result<Vec<(String, cpal::Device)>, String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let host = cpal::default_host();
+    let all = if input { host.input_devices() } else { host.output_devices() }
+        .map_err(|e| e.to_string())?;
+    let mut result = Vec::new();
+    for device in all {
+        if let Ok(name) = device.name() {
+            if name != "default" && !result.iter().any(|(existing, _)| existing == &name) { result.push((name, device)); }
+        }
+    }
+    Ok(result)
+}
+#[cfg(windows)]
+fn selected_device(input: bool, selected: Option<&str>) -> Result<(cpal::Device, bool), ()> {
+    use cpal::traits::HostTrait;
+    let default = || if input { cpal::default_host().default_input_device() } else { cpal::default_host().default_output_device() };
+    if selected.is_none() || selected == Some("default") { return Ok((default().ok_or(())?, false)); }
+    let devices = devices(input).map_err(|_| ())?;
+    let names = devices.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
+    let (index, missing) = super::settings::pick_device(&names, selected);
+    let device = if let Some(index) = index { devices.into_iter().nth(index).map(|(_, device)| device) } else { default() };
+    Ok((device.ok_or(())?, missing))
+}
+#[tauri::command]
+pub fn voice_devices() -> Result<serde_json::Value, String> {
+    let settings = super::settings::voice_settings()?;
+    #[cfg(windows)]
+    let (inputs, outputs) = (devices(true)?.into_iter().map(|(name, _)| name).collect::<Vec<_>>(), devices(false)?.into_iter().map(|(name, _)| name).collect::<Vec<_>>());
+    #[cfg(not(windows))]
+    let (inputs, outputs): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    Ok(serde_json::json!({"inputs": inputs, "outputs": outputs, "input": settings.input_device, "output": settings.output_device}))
+}
+#[tauri::command]
+pub fn settings_set_voice_input(name: Option<String>) -> Result<(), String> { super::settings::set_voice_device(true, name) }
+#[tauri::command]
+pub fn settings_set_voice_output(name: Option<String>) -> Result<(), String> { super::settings::set_voice_device(false, name) }
 // Bound how long a new recording waits for the previous upload to finish.
 const FINISHING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -129,7 +169,8 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
     let (samples_tx, samples_rx) = mpsc::sync_channel::<Vec<i16>>(32);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let capture_action = action.clone();
-    std::thread::spawn(move || input_thread(id, capture_action, samples_tx, ready_tx));
+    let selected = super::settings::voice_settings().ok().and_then(|settings| settings.input_device);
+    std::thread::spawn(move || input_thread(id, selected, capture_action, samples_tx, ready_tx));
     let ready = ready_rx.await;
     let mut slot = state.capture.lock().await;
     if let Some(reason) = slot.gate.take_end(token, id) {
@@ -137,8 +178,8 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
         slot.gate.cancel(); slot.starting_action = None;
         return startup_ended(&app, id, &reason);
     }
-    let rate = match ready {
-        Ok(Ok(rate)) => rate,
+    let (rate, missing) = match ready {
+        Ok(Ok(value)) => value,
         _ => {
             action.store(CaptureAction::Cancel as u8, Ordering::SeqCst);
             let owned = slot.gate.is_starting(token);
@@ -156,7 +197,7 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
         return Err(CAPTURE_CANCELLED.into());
     }
     slot.starting_action = None;
-    transition(&app, Event::Listening(id), None);
+    transition(&app, Event::Listening(id), missing.then_some(DEVICE_MISSING));
     let worker_action = action.clone();
     let core_ended = Arc::new(AtomicBool::new(false));
     let worker_core_ended = core_ended.clone();
@@ -193,11 +234,11 @@ pub async fn voice_listen_stop(app: tauri::AppHandle) -> Result<(), String> { fi
 pub async fn voice_listen_cancel(app: tauri::AppHandle) -> Result<(), String> { finish_capture(app, CaptureAction::Cancel).await }
 
 #[cfg(windows)]
-fn input_thread(id: u32, action: Arc<AtomicU8>, tx: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<u32, ()>>) {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+fn input_thread(id: u32, selected: Option<String>, action: Arc<AtomicU8>, tx: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<(u32, bool), ()>>) {
+    use cpal::traits::{DeviceTrait, StreamTrait};
     let dropped = Arc::new(AtomicU64::new(0));
-    let result = (|| -> Result<(cpal::Stream, u32), ()> {
-        let device = cpal::default_host().default_input_device().ok_or(())?;
+    let result = (|| -> Result<(cpal::Stream, u32, bool), ()> {
+        let (device, missing) = selected_device(true, selected.as_deref())?;
         let config = device.default_input_config().map_err(|_| ())?;
         let rate = config.sample_rate().0;
         let channels = config.channels() as usize;
@@ -212,13 +253,13 @@ fn input_thread(id: u32, action: Arc<AtomicU8>, tx: mpsc::SyncSender<Vec<i16>>, 
             _ => return Err(()),
         }.map_err(|_| ())?;
         stream.play().map_err(|_| ())?;
-        Ok((stream, rate))
+        Ok((stream, rate, missing))
     })();
-    match result { Ok((stream, rate)) => { let _ = ready.send(Ok(rate)); while action.load(Ordering::SeqCst) == CaptureAction::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
+    match result { Ok((stream, rate, missing)) => { let _ = ready.send(Ok((rate, missing))); while action.load(Ordering::SeqCst) == CaptureAction::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
     if let Some(message) = capture_diagnostic(id, dropped.load(Ordering::Relaxed)) { eprintln!("{message}"); }
 }
 #[cfg(not(windows))]
-fn input_thread(_: u32, _: Arc<AtomicU8>, _: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<u32, ()>>) { let _ = ready.send(Err(())); }
+fn input_thread(_: u32, _: Option<String>, _: Arc<AtomicU8>, _: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<(u32, bool), ()>>) { let _ = ready.send(Err(())); }
 
 async fn capture_worker(app: tauri::AppHandle, client: Arc<ControlClient>, id: u32, rate: u32, rx: mpsc::Receiver<Vec<i16>>, action: Arc<AtomicU8>, core_ended: Arc<AtomicBool>, started: std::time::Instant) -> Result<(), String> {
     let mut resampler = StreamingResampler::new(rate, VOICE_SAMPLE_RATE).map_err(|_| AUDIO_ERROR.to_string())?;
@@ -310,8 +351,9 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
             let action = Arc::new(AtomicU8::new(PlaybackStatus::Running as u8));
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
             let thread_action = action.clone();
-            std::thread::spawn(move || output_thread(thread_action, ready_tx));
-            let (rate, jitter) = match ready_rx.await {
+            let selected = super::settings::voice_settings().ok().and_then(|settings| settings.output_device);
+            std::thread::spawn(move || output_thread(selected, thread_action, ready_tx));
+            let (rate, jitter, missing) = match ready_rx.await {
                 Ok(Ok(value)) => value,
                 _ => { action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); let first = state.output.lock().unwrap().fail(); let _ = client.speak_cancel(stream_id).await; if first { transition(app, Event::Error, Some("Altavoz no disponible.")); } return; }
             };
@@ -320,7 +362,7 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
                 Err(_) => { action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); let _ = client.speak_cancel(stream_id).await; transition(app, Event::Error, Some(AUDIO_ERROR)); return; }
             };
             *slot = Some(Playback { id: stream_id, action: action.clone(), jitter, resampler });
-            transition(app, Event::Speaking(stream_id), None);
+            transition(app, Event::Speaking(stream_id), missing.then_some(DEVICE_MISSING));
             let handle = app.clone();
             let client = client.clone();
             tauri::async_runtime::spawn(async move {
@@ -432,10 +474,10 @@ fn fill_output<T: Copy>(output: &mut [T], channels: usize, jitter: &Mutex<Jitter
 }
 
 #[cfg(windows)]
-fn output_thread(action: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>), ()>>) {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+fn output_thread(selected: Option<String>, action: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) {
+    use cpal::traits::{DeviceTrait, StreamTrait};
     let result = (|| -> Result<_, ()> {
-        let device = cpal::default_host().default_output_device().ok_or(())?;
+        let (device, missing) = selected_device(false, selected.as_deref())?;
         let config = device.default_output_config().map_err(|_| ())?;
         let rate = config.sample_rate().0;
         let channels = config.channels() as usize;
@@ -451,12 +493,12 @@ fn output_thread(action: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Resu
             _ => return Err(()),
         }.map_err(|_| ())?;
         stream.play().map_err(|_| ())?;
-        Ok((stream, rate, jitter))
+        Ok((stream, rate, jitter, missing))
     })();
-    match result { Ok((stream, rate, jitter)) => { let _ = ready.send(Ok((rate, jitter))); while action.load(Ordering::SeqCst) == PlaybackStatus::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
+    match result { Ok((stream, rate, jitter, missing)) => { let _ = ready.send(Ok((rate, jitter, missing))); while action.load(Ordering::SeqCst) == PlaybackStatus::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
 }
 #[cfg(not(windows))]
-fn output_thread(_: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>), ()>>) { let _ = ready.send(Err(())); }
+fn output_thread(_: Option<String>, _: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) { let _ = ready.send(Err(())); }
 
 // PCM16 is signed; unsigned device formats center silence at 32768.
 fn to_u16(sample: i16) -> u16 { (sample as i32 + 32768) as u16 }
