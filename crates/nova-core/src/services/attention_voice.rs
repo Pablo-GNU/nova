@@ -34,6 +34,7 @@ struct Reading { language: Language, items: Vec<ControlAttentionItem>, index: us
 
 impl Session {
     pub fn is_reading(&self) -> bool { self.reading.is_some() }
+    pub fn current_id(&self) -> Option<i64> { self.reading.as_ref().and_then(|reading| reading.items.get(reading.index)).map(|item| item.id) }
     pub fn start(&mut self, text: &str, items: Vec<ControlAttentionItem>) -> Option<String> {
         let language = intent(text)?;
         self.reading = Some(Reading { language, items: items.into_iter().filter(|item| item.resolved_at.is_none()).collect(), index: 0, withdrawn: HashSet::new(), awaiting: false, left_pending: false });
@@ -99,6 +100,10 @@ impl Session {
     }
     /// Called only after the existing attention answer path confirms or rejects the request.
     pub fn answer_outcome(&mut self, confirmed: bool) -> Option<String> {
+        let (outcome, next) = self.answer_outcome_parts(confirmed)?;
+        Some(match next { Some((_, text)) => format!("{outcome} {text}"), None => outcome })
+    }
+    pub fn answer_outcome_parts(&mut self, confirmed: bool) -> Option<(String, Option<(i64, String)>)> {
         let reading = self.reading.as_mut()?;
         if !reading.awaiting { return None; }
         let result = match (reading.language, confirmed) {
@@ -110,7 +115,11 @@ impl Session {
         reading.awaiting = false;
         reading.left_pending |= !confirmed;
         reading.index += 1;
-        Some(format!("{} {}", result, self.current()))
+        let next = self.current();
+        match self.current_id() {
+            Some(id) => Some((result.into(), Some((id, next)))),
+            None => Some((format!("{result} {next}"), None)),
+        }
     }
 }
 fn prompt(language: Language) -> &'static str { match language { Language::Spanish => "No te he entendido; di el número de la opción, siguiente o salir.", Language::English => "I didn't understand; say the option number, next or exit." } }

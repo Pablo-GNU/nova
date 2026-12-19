@@ -70,6 +70,18 @@ fn all_navigation_phrases_and_withdrawn_tail() {
 }
 
 #[test]
+fn answer_outcome_is_separate_from_next_question_for_withdrawal() {
+    let mut session = Session::default();
+    session.start("dime las notificaciones", vec![item(1, None), item(2, None)]).unwrap();
+    assert!(matches!(session.input("respuesta"), Action::Answer { attention_id: 1, .. }));
+    let (outcome, next) = session.answer_outcome_parts(true).unwrap();
+    assert!(outcome.contains("respondida"));
+    let (id, question) = next.unwrap();
+    assert_eq!(id, 2);
+    assert!(question.contains("node2"));
+}
+
+#[test]
 fn unrecognized_option_has_spoken_feedback() {
     let mut session = Session::default();
     session.start("dime las notificaciones", vec![item(1, Some(&["sí", "no"]))]).unwrap();

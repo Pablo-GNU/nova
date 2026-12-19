@@ -1491,6 +1491,10 @@ fn speak_end(stream_id: u32, reason: Option<&str>) -> Envelope {
     Envelope::new(format!("speak-end-{stream_id}"), "core", None, Message::ControlSpeakEnd(nova_proto::ControlSpeakEnd { stream_id, reason: reason.map(str::to_owned) }))
 }
 
+fn remove_withdrawn_speech(queue: &mut std::collections::VecDeque<(u64, String, Option<i64>)>, ids: &[i64]) {
+    queue.retain(|(_, _, item)| item.is_none_or(|id| !ids.contains(&id)));
+}
+
 fn withdrawal_end(sender: &mpsc::Sender<Envelope>, id: &str, sid: u32) {
     if let Err(error) = sender.try_send(speak_end(sid, Some("superseded"))) {
         eprintln!("control {id}: warning: superseded speak end for {sid} dropped: {error}");
@@ -1595,9 +1599,9 @@ async fn control_connection(
     let mut voice_out = false;
     let mut speak_next = 1u32;
     let mut speak_active: Option<(u32, JoinHandle<()>)> = None;
-    let mut speak_active_notification = false;
+    let mut speak_active_item = None;
     let mut speak_chunk = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut speak_queue = std::collections::VecDeque::<(u64, String)>::new();
+    let mut speak_queue = std::collections::VecDeque::<(u64, String, Option<i64>)>::new();
     let (speak_tx, mut speak_rx) = mpsc::channel(8);
     let replaced = Arc::new(Notify::new());
     let revoked = Arc::new(Notify::new());
@@ -1682,11 +1686,11 @@ async fn control_connection(
     }
     let reason = loop {
         if speak_active.is_none() {
-            if let Some((turn_id, text)) = speak_queue.pop_front() {
+            if let Some((turn_id, text, item)) = speak_queue.pop_front() {
+                speak_active_item = item;
                 let sid = speak_next;
                 let Some(next) = speak_next.checked_add(1) else { break "speak stream ids exhausted" }; speak_next = next;
                 speak_chunk = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                speak_active_notification = turn_id == 0;
                 speak_active = Some((sid, tokio::spawn(speak_audio(speech.clone(), speak_tx.clone(), sid, turn_id, text, frame_limit, speak_chunk.clone(), state_dir.clone()))));
             }
         }
@@ -1727,12 +1731,12 @@ async fn control_connection(
             },
             change = changes.recv() => match change {
                 Ok(change) => {
+                    remove_withdrawn_speech(&mut speak_queue, &change.resolved_ids);
                     if let Some(text) = notification_voice.withdraw(&change.resolved_ids) {
-                        speak_queue.retain(|(turn_id, _)| *turn_id != 0);
-                        if speak_active_notification {
+                        if speak_active_item.is_some_and(|item| change.resolved_ids.contains(&item)) {
                             if let Some((sid, task)) = speak_active.take() { task.abort(); withdrawal_end(&priority_sender, &id, sid); }
                         }
-                        speak_queue.push_back((0, text));
+                        speak_queue.push_back((0, text, notification_voice.current_id()));
                     }
                     let envelope = Envelope::new("attention-changed", "core", None, Message::ControlAttentionChanged(change));
                     if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&envelope)).await, Ok(Ok(()))) { break "delivery failed"; }
@@ -1741,12 +1745,15 @@ async fn control_connection(
                     if notification_voice.is_reading() {
                         let list = crate::services::attention::list(&shared, false).and_then(|value| serde_json::from_value::<nova_proto::ControlAttentionListResult>(value).map_err(|error| crate::services::ServiceError { code: "internal".into(), message: error.to_string() }));
                         match list {
-                            Ok(list) => if let Some(text) = notification_voice.reconcile(&list.items) {
-                                speak_queue.retain(|(turn_id, _)| *turn_id != 0);
-                                if speak_active_notification {
-                                    if let Some((sid, task)) = speak_active.take() { task.abort(); withdrawal_end(&priority_sender, &id, sid); }
+                            Ok(list) => {
+                                let missing: Vec<i64> = speak_queue.iter().filter_map(|(_, _, item)| *item).chain(speak_active_item).filter(|id| !list.items.iter().any(|item| item.id == *id)).collect();
+                                remove_withdrawn_speech(&mut speak_queue, &missing);
+                                if let Some(text) = notification_voice.reconcile(&list.items) {
+                                    if speak_active_item.is_some_and(|item| missing.contains(&item)) {
+                                        if let Some((sid, task)) = speak_active.take() { task.abort(); withdrawal_end(&priority_sender, &id, sid); }
+                                    }
+                                    speak_queue.push_back((0, text, notification_voice.current_id()));
                                 }
-                                speak_queue.push_back((0, text));
                             },
                             Err(error) => { eprintln!("control {id}: attention reconcile: {}", error.message); break "attention reconcile failed"; },
                         }
@@ -1756,7 +1763,10 @@ async fn control_connection(
             },
             Some((generation, confirmed)) = answers_rx.recv() => {
                 if generation == notification_generation {
-                    if let Some(text) = notification_voice.answer_outcome(confirmed) { speak_queue.push_back((0, text)); }
+                    if let Some((outcome, next)) = notification_voice.answer_outcome_parts(confirmed) {
+                        speak_queue.push_back((0, outcome, None));
+                        if let Some((id, text)) = next { speak_queue.push_back((0, text, Some(id))); }
+                    }
                 }
             },
             Some((stream_id, request_id, text)) = transcripts_rx.recv() => {
@@ -1770,7 +1780,7 @@ async fn control_connection(
                     match notification_voice.input(&text) {
                         Action::Speak(text) => {
                             if !notification_voice.is_reading() { notification_generation = notification_generation.wrapping_add(1); }
-                            speak_queue.push_back((0, text));
+                            speak_queue.push_back((0, text, notification_voice.current_id()));
                         },
                         Action::Answer { attention_id, value } => {
                             let shared = shared.clone(); let actor = crate::services::Actor::Control(id.clone());
@@ -1785,8 +1795,8 @@ async fn control_connection(
                 } else if intent(&text).is_some() {
                     notification_generation = notification_generation.wrapping_add(1);
                     match crate::services::attention::list(&shared, false).and_then(|value| serde_json::from_value::<nova_proto::ControlAttentionListResult>(value).map_err(|error| crate::services::ServiceError { code: "internal".into(), message: error.to_string() })) {
-                        Ok(list) => if let Some(text) = notification_voice.start(&text, list.items) { speak_queue.push_back((0, text)); },
-                        Err(error) => { eprintln!("control {id}: notification list: {}", error.message); speak_queue.push_back((0, "No se pudieron consultar las notificaciones.".into())); },
+                        Ok(list) => if let Some(text) = notification_voice.start(&text, list.items) { speak_queue.push_back((0, text, notification_voice.current_id())); },
+                        Err(error) => { eprintln!("control {id}: notification list: {}", error.message); speak_queue.push_back((0, "No se pudieron consultar las notificaciones.".into(), None)); },
                     }
                 } else {
                     let sender = sender.clone();
@@ -2037,7 +2047,7 @@ async fn control_connection(
                     if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&reply)).await, Ok(Ok(()))) { break "delivery failed"; }
                     if let Some((turn_id, text)) = speak {
                         if speak_queue.len() == 3 { speak_queue.pop_front(); eprintln!("control {id}: dropping oldest queued speech"); }
-                        speak_queue.push_back((turn_id, text));
+                        speak_queue.push_back((turn_id, text, None));
                     }
                 },
                 None => break "disconnected",
@@ -2853,6 +2863,12 @@ async fn forward_unwritten(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn withdrawn_question_preserves_outcome_and_other_speech() {
+        let mut queue = std::collections::VecDeque::from([(0, "answered".to_string(), None), (0, "withdrawn".to_string(), Some(2)), (4, "conversation".to_string(), None), (0, "other".to_string(), Some(3))]);
+        super::remove_withdrawn_speech(&mut queue, &[2]);
+        assert_eq!(queue.into_iter().map(|(_, text, _)| text).collect::<Vec<_>>(), vec!["answered", "conversation", "other"]);
+    }
     #[test]
     fn withdrawal_end_full_queue_does_not_close_or_disconnect() {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
