@@ -2055,6 +2055,28 @@ async fn notification_voice_control_confirm_and_failure() {
 }
 
 #[tokio::test]
+async fn notification_voice_vale_dismisses_and_broadcasts() {
+    let (port, text, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
+    let mut observer = second_control(&tmp, &store, &server).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    node.send(&Envelope::new("finished", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"done".into(), kind:nova_proto::AttentionKind::Finished, title:"task".into(), cwd:"/tmp".into(), since:1, detail:Some("task terminó".into()), question_id:None, options:None, update_only:false }))).await.unwrap();
+    let _ = client.next().await.unwrap();
+    let _ = observer.next().await.unwrap();
+    let id = store.list_attention(true).unwrap()[0].id;
+    voice_set(&mut client, true).await;
+    notification_say(&mut client, &text, "dime las notificaciones", "entry").await;
+    assert!(notification_spoken(&mut client).await.contains("task terminó"));
+    notification_say(&mut client, &text, "vale", "seen").await;
+    let changed = tokio::time::timeout(Duration::from_secs(5), async { loop { if let Event::Message(e) = observer.next().await.unwrap() { if let Message::ControlAttentionChanged(c) = e.message { break c; } } } }).await.unwrap();
+    assert_eq!(changed.resolved_ids, vec![id]);
+    assert_eq!(changed.counts.attention, 0);
+    assert_eq!(store.get_attention(id).unwrap().resolution.as_deref(), Some("dismissed"));
+    assert!(notification_spoken(&mut client).await.contains("vista"));
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
 async fn notification_voice_skip_exit_preserves_pending() {
     let (port, text, fake) = notification_speech_fixture().await;
     let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
@@ -3625,11 +3647,50 @@ async fn attention_list_excludes_notices_and_counts_finished() {
         control.send(&Envelope::new("filtered", "control", None, Message::ControlAttentionList(ControlAttentionList { all: None }))).await.unwrap();
         let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected list") };
         let Message::ControlAttentionListResult(list) = reply.message else { panic!("expected list result") };
-        assert_eq!(list.items.len(), 2);
-        assert!(list.items.iter().all(|i| i.kind == "needs_you" || i.kind == "finished"));
-        assert_eq!(list.counts.attention, 2);
+        assert_eq!(list.items.len(), 3);
+        assert!(list.items.iter().all(|i| matches!(i.kind.as_str(), "needs_you" | "finished" | "failed")));
+        assert_eq!(list.counts.attention, 3);
         assert_eq!(list.counts.notice, 0);
-        assert_eq!(list.counts.failed, 0);
+        assert_eq!(list.counts.failed, 1);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn finished_summary_enriches_in_place_without_reopening_dismissed() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_tmp, store, server, mut control, mut node) = session_fixture().await;
+        let make = |detail: &str, update_only| {
+            let mut env = Envelope::new("event", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent {
+                session:"done".into(), kind:nova_proto::AttentionKind::Finished, title:"task".into(), cwd:"/tmp".into(), since:42,
+                detail:Some(detail.into()), question_id:None, options:None, update_only,
+            }));
+            if update_only { env.crit = Some(vec!["update_only".into()]); }
+            env
+        };
+        node.send(&make("task terminó", false)).await.unwrap();
+        let _ = control.next().await.unwrap();
+        let item = store.list_attention(true).unwrap().pop().unwrap();
+        node.send(&Envelope::new("removed", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent {
+            session:"done".into(), kind:nova_proto::AttentionKind::Cleared, title:"task".into(), cwd:"/tmp".into(), since:42,
+            detail:None, question_id:None, options:None, update_only:false,
+        }))).await.unwrap();
+        // Clear only withdraws questions: a finished fallback must stay stored.
+        assert!(tokio::time::timeout(Duration::from_millis(100), control.next()).await.is_err());
+        assert_eq!(store.get_attention(item.id).unwrap().detail.as_deref(), Some("task terminó"));
+        assert!(store.get_attention(item.id).unwrap().resolved_at.is_none());
+        node.send(&make("final report", true)).await.unwrap();
+        let Event::Message(push) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { panic!("expected push") };
+        assert!(matches!(push.message, Message::ControlAttentionChanged(_)));
+        control.send(&Envelope::new("list-summary", "control", None, Message::ControlAttentionList(ControlAttentionList { all:None }))).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected list") };
+        assert!(matches!(reply.message, Message::ControlAttentionListResult(list) if list.items.iter().any(|i| i.id == item.id && i.detail.as_deref() == Some("final report"))));
+        control.send(&Envelope::new("dismiss", "control", None, Message::ControlAttentionResolve(nova_proto::ControlAttentionResolve { attention_id:item.id, note:None, dismiss:Some(true) }))).await.unwrap();
+        loop { if let Event::Message(e) = control.next().await.unwrap() { if e.r#ref.as_deref() == Some("dismiss") { break; } } }
+        node.send(&make("late report", true)).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(300), control.next()).await.is_err());
+        assert!(store.list_attention(true).unwrap().is_empty());
+        assert_eq!(store.get_attention(item.id).unwrap().detail.as_deref(), Some("final report"));
         server.shutdown().await;
     }).await.unwrap();
 }

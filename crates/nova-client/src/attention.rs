@@ -155,6 +155,21 @@ async fn watch_socket_inner(
                                 if changed {
                                     generation += 1;
                                     generations.insert(session.id.clone(), generation);
+                                    let previous = latest.get(&session.id).and_then(|old| old.state.as_str());
+                                    let immediate = match session.state.as_str() {
+                                        Some("idle") if previous == Some("working") => Some(AttentionKind::Finished),
+                                        Some("error") => Some(AttentionKind::Failed),
+                                        _ => None,
+                                    };
+                                    if let Some(kind) = immediate {
+                                        // A disconnect during debounce must not erase a terminal notification.
+                                        pending.remove(&session.id);
+                                        let event = make_event(&session, kind);
+                                        send_watched(&handler, event, &minor, generation, &fetched_tx).await;
+                                        committed.insert(session.id.clone(), session.clone());
+                                        next.insert(session.id.clone(), session);
+                                        continue;
+                                    }
                                     let now = Instant::now();
                                     let entry = pending.entry(session.id.clone()).or_insert_with(|| (session.clone(), now, now, false));
                                     entry.0 = session.clone();
@@ -205,21 +220,16 @@ async fn watch_socket_inner(
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
                 Some((mut event, version, result)) = fetched_rx.recv() => {
-                    let expected_state = if event.kind == AttentionKind::Finished { "idle" } else { "waiting" };
+                    let expected_state = match event.kind { AttentionKind::Finished => "idle", AttentionKind::Failed => "error", _ => "waiting" };
                     if generations.get(&event.session) == Some(&version)
                         && latest.get(&event.session).is_some_and(|s| s.state.as_str() == Some(expected_state)) {
                         match result {
                             Ok(fields) => {
                                 (event.detail, event.question_id, event.options) = fields;
-                                event.update_only = event.kind == AttentionKind::NeedsYou;
+                                event.update_only = true;
                                 send_for_minor(&handler, event, &minor).await;
                             }
-                            Err(error) if event.kind == AttentionKind::Finished => {
-                                eprintln!("attention summary retrieval failed for session {}: {error}", event.session);
-                                event.detail = Some(format!("{} terminó", event.title));
-                                send_for_minor(&handler, event, &minor).await;
-                            }
-                            Err(error) => eprintln!("attention question retrieval failed for session {}: {error}", event.session),
+                            Err(error) => eprintln!("attention retrieval failed for session {}: {error}", event.session),
                         }
                     }
                 },
@@ -321,11 +331,20 @@ async fn send(handler: &crate::Handler, mut event: AttentionEvent) {
         }
     }
     let update_only = event.update_only;
+    let terminal_fallback = !update_only && matches!(event.kind, AttentionKind::Finished | AttentionKind::Failed);
     let mut envelope = handler.reply("", nova_proto::Message::AttentionEvent(event));
     envelope.r#ref = None;
     if update_only {
         envelope.crit = Some(vec!["update_only".into()]);
         handler.remember_critical_attention(&envelope.id);
+    }
+    if terminal_fallback {
+        // Unlike optional enrichment, the initial terminal notification must not
+        // be dropped merely because the outbound queue is temporarily full.
+        if handler.outbound.send(envelope).await.is_err() {
+            eprintln!("terminal attention event lost: upstream queue is closed");
+        }
+        return;
     }
     if let Err(error) = handler.outbound.try_send(envelope) {
         let (envelope, full) = match error {
@@ -346,6 +365,12 @@ async fn send(handler: &crate::Handler, mut event: AttentionEvent) {
 type QuestionFields = (Option<String>, Option<String>, Option<Vec<String>>);
 #[cfg(unix)]
 type Fetched = (AttentionEvent, u64, Result<QuestionFields, String>);
+
+#[cfg(unix)]
+fn fallback_text(event: &AttentionEvent) -> String {
+    let verb = if event.kind == AttentionKind::Failed { "falló" } else { "terminó" };
+    format!("{} {verb}", event.title)
+}
 
 #[cfg(unix)]
 fn finished_summary(records: &[nova_proto::SessionRecord]) -> Option<String> {
@@ -375,38 +400,37 @@ fn finished_summary(records: &[nova_proto::SessionRecord]) -> Option<String> {
 #[cfg(unix)]
 async fn send_watched(
     handler: &crate::Handler,
-    event: AttentionEvent,
+    mut event: AttentionEvent,
     minor: &std::sync::atomic::AtomicU16,
     generation: u64,
     fetched: &tokio::sync::mpsc::UnboundedSender<Fetched>,
 ) {
     use std::sync::atomic::Ordering;
     if minor.load(Ordering::Acquire) < 4 { return; }
-    let needs_fetch = event.kind == AttentionKind::Finished
+    let informational = matches!(event.kind, AttentionKind::Finished | AttentionKind::Failed);
+    let needs_fetch = informational
         || (event.kind == AttentionKind::NeedsYou && crate::sessions::question(&event.session).3);
-    if event.kind != AttentionKind::Finished {
-        send(handler, event.clone()).await;
-    }
+    if informational { event.detail = Some(fallback_text(&event)); }
+    send(handler, event.clone()).await;
     if needs_fetch {
         let fetched = fetched.clone();
         tokio::spawn(async move {
             for attempt in 0..3 {
                 if fetched.is_closed() { return; }
+                // The bridge retains at most 500 records; request all of them to find the latest message.
                 let request = nova_proto::Message::SessionRead(nova_proto::SessionRead {
                     session: event.session.clone(), since_seq: None, max: Some(500),
                 });
                 let result = match tokio::time::timeout(std::time::Duration::from_secs(10), crate::sessions::dispatch(request)).await {
-                    Ok(Ok(nova_proto::Message::SessionReadResult(read))) if event.kind == AttentionKind::Finished && read.state == "idle" => {
-                        let detail = finished_summary(&read.records).unwrap_or_else(|| format!("{} terminó", event.title));
+                    Ok(Ok(nova_proto::Message::SessionReadResult(read))) if informational && read.state == if event.kind == AttentionKind::Failed { "error" } else { "idle" } => {
+                        let detail = finished_summary(&read.records).unwrap_or_else(|| fallback_text(&event));
                         Ok((Some(detail), None, None))
                     }
                     Ok(Ok(nova_proto::Message::SessionReadResult(read))) if event.kind == AttentionKind::NeedsYou && read.state == "waiting" => {
                         match read.questions.last() {
                             Some(question) => {
                                 let fields = crate::sessions::question_fields(question);
-                                if fields.0.as_deref().is_some_and(|text| !text.trim().is_empty())
-                                    && fields.1.is_some()
-                                    && (question["method"] != "select" || fields.2.is_some()) { Ok(fields) }
+                                if crate::sessions::question_complete(question, &fields.0, &fields.1, &fields.2) { Ok(fields) }
                                 else { Err((true, "question text, id or options unavailable".into())) }
                             }
                             None => Err((true, "no pending question in session snapshot".into())),
@@ -426,7 +450,6 @@ async fn send_watched(
                             eprintln!("attention summary retrieval failed for session {}: {error}", event.session);
                         }
                         if !transient || attempt == 2 || fetched.is_closed() {
-                            if event.kind == AttentionKind::Finished { let _ = fetched.send((event, generation, Err(error))); }
                             return;
                         }
                         tokio::time::sleep(std::time::Duration::from_secs(1 << attempt)).await;

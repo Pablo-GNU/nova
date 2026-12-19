@@ -265,7 +265,7 @@ impl Envelope {
                     || r.questions.iter().any(|q| !q.is_object())
             }
             Message::AttentionEvent(r) => {
-                (r.update_only && r.kind != AttentionKind::NeedsYou)
+                (r.update_only && !matches!(r.kind, AttentionKind::NeedsYou | AttentionKind::Finished | AttentionKind::Failed))
                     || r.session.is_empty()
                     || r.options
                         .as_ref()

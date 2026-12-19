@@ -26,7 +26,8 @@ pub async fn attention_answer(app: tauri::AppHandle, attention_id: i64, value: S
 
 #[tauri::command]
 pub async fn attention_dismiss(app: tauri::AppHandle, attention_id: i64) -> Result<(), String> {
-    client(&app)?.attention_resolve(attention_id, None, true).await.map_err(|e| e.to_string())
+    let dismiss = true;
+    client(&app)?.attention_resolve(attention_id, None, dismiss).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]

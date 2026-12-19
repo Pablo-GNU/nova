@@ -132,9 +132,13 @@ mod unix {
             return (None, None, None, true);
         };
         let (detail, id, options) = question_fields(question);
-        let sparse = detail.as_deref().is_none_or(|text| text.trim().is_empty())
-            || id.is_none() || (question["method"] == "select" && options.is_none());
+        let sparse = !question_complete(question, &detail, &id, &options);
         (detail, id, options, sparse)
+    }
+
+    pub(crate) fn question_complete(question: &Value, detail: &Option<String>, id: &Option<String>, options: &Option<Vec<String>>) -> bool {
+        detail.as_deref().is_some_and(|text| !text.trim().is_empty())
+            && id.is_some() && (question["method"] != "select" || options.is_some())
     }
 
     pub(crate) fn question_fields(question: &Value) -> (Option<String>, Option<String>, Option<Vec<String>>) {
@@ -673,4 +677,4 @@ mod unix {
     }
 }
 #[cfg(unix)]
-pub(crate) use unix::{dispatch, notices, question, question_fields};
+pub(crate) use unix::{dispatch, notices, question, question_complete, question_fields};

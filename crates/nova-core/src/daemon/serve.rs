@@ -2806,7 +2806,7 @@ fn process_inbound_authorized(
         };
         return store.transaction(|store| {
             let mut changed = false;
-            if matches!(kind, "cleared" | "finished" | "failed") {
+            if !event.update_only && matches!(kind, "cleared" | "finished" | "failed") {
                 for item in store.auto_clear(node, &event.session, at)? {
                     changed = true;
                     audit_attention(store, &item, node, "attention.resolve", None, at)?;
@@ -2833,6 +2833,7 @@ fn process_inbound_authorized(
                 };
                 let existing = store.open_attention(node, &event.session, kind)?;
                 if event.update_only {
+                    if existing.is_none() && kind != "needs_you" { return Ok(false); }
                     if let Some(old) = &existing {
                         if old.since != item.since { return Ok(false); }
                     } else if store.list_attention(false)?.iter().any(|old| {

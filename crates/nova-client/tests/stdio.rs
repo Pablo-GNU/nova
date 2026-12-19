@@ -103,7 +103,7 @@ async fn reconnect_enriches_cached_sparse_waiting_question() {
 #[tokio::test]
 async fn finished_event_contains_last_assistant_report_or_title_fallback() {
     use serde_json::{json, Value};
-    for case in 0..4 {
+    for case in 0..6 {
         tokio::time::timeout(Duration::from_secs(15), async {
             let dir = tempfile::tempdir().unwrap();
             let listener = tokio::net::UnixListener::bind(dir.path().join("server.sock")).unwrap();
@@ -117,7 +117,8 @@ async fn finished_event_contains_last_assistant_report_or_title_fallback() {
                 let list = |state| json!({"type":"sessions","sessions":[{"id":"done","title":"Proyecto","cwd":"/tmp","state":state,"since":1}]}).to_string() + "\n";
                 watcher.write_all(list("working").as_bytes()).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                watcher.write_all(list("idle").as_bytes()).await.unwrap();
+                let terminal = if case >= 4 { "error" } else { "idle" };
+                watcher.write_all(list(terminal).as_bytes()).await.unwrap();
                 let (socket, _) = listener.accept().await.unwrap();
                 let (r, mut bridge) = socket.into_split();
                 let mut lines = BufReader::new(r).lines();
@@ -129,11 +130,13 @@ async fn finished_event_contains_last_assistant_report_or_title_fallback() {
                     0 => vec![json!({"role":"assistant","content":[{"type":"text","text":"Earlier"}]}), json!({"role":"assistant","content":[{"type":"thinking","thinking":"hidden"},{"type":"text","text":"Informe final completado."}]}), json!({"role":"user","content":"ignored"})],
                     1 => vec![],
                     2 => vec![json!({"role":"assistant","content":[{"type":"text","text":"árbol ".repeat(100)}]})],
-                    _ => vec![json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Live final report"}]}})],
+                    3 => vec![json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Live final report"}]}})],
+                    4 => vec![json!({"role":"assistant","content":[{"type":"text","text":"Failure report"}]})],
+                    _ => vec![],
                 };
-                bridge.write_all(format!("{}\n", json!({"type":"snapshot","session":"done","messages":messages,"state":"idle","questions":[]})).as_bytes()).await.unwrap();
+                bridge.write_all(format!("{}\n", json!({"type":"snapshot","session":"done","messages":messages,"state":terminal,"questions":[]})).as_bytes()).await.unwrap();
                 assert_eq!(serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap()["type"], "list");
-                bridge.write_all(list("idle").as_bytes()).await.unwrap();
+                bridge.write_all(list(terminal).as_bytes()).await.unwrap();
                 tokio::time::sleep(Duration::from_secs(1)).await;
             });
             let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
@@ -144,14 +147,21 @@ async fn finished_event_contains_last_assistant_report_or_title_fallback() {
             loop {
                 let env = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
                 if let Message::AttentionEvent(e) = env.message {
-                    if e.kind == nova_proto::AttentionKind::Finished {
-                        assert!(!e.update_only);
+                    if e.kind == if case >= 4 { nova_proto::AttentionKind::Failed } else { nova_proto::AttentionKind::Finished } {
+                        if !e.update_only {
+                            assert_eq!(e.detail.as_deref(), Some(if case >= 4 { "Proyecto falló" } else { "Proyecto terminó" }));
+                            continue;
+                        } else {
+                            assert_eq!(env.crit, Some(vec!["update_only".into()]));
+                        }
                         let detail = e.detail.as_deref().unwrap();
                         match case {
                             0 => assert_eq!(detail, "Informe final completado."),
                             1 => assert_eq!(detail, "Proyecto terminó"),
                             2 => { assert!(detail.chars().count() <= 401); assert!(detail.ends_with("árbol…")); },
-                            _ => assert_eq!(detail, "Live final report"),
+                            3 => assert_eq!(detail, "Live final report"),
+                            4 => assert_eq!(detail, "Failure report"),
+                            _ => assert_eq!(detail, "Proyecto falló"),
                         }
                         break;
                     }
@@ -162,6 +172,46 @@ async fn finished_event_contains_last_assistant_report_or_title_fallback() {
             server.await.unwrap();
         }).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn finished_fallback_survives_watcher_disconnect() {
+    use serde_json::json;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("server.sock")).unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut watcher) = socket.into_split();
+            let mut lines = BufReader::new(r).lines();
+            lines.next_line().await.unwrap().unwrap();
+            watcher.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+            lines.next_line().await.unwrap().unwrap();
+            let list = |state| json!({"type":"sessions","sessions":[{"id":"s","title":"task","cwd":"/tmp","state":state,"since":1}]}).to_string() + "\n";
+            watcher.write_all(list("working").as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            watcher.write_all(list("idle").as_bytes()).await.unwrap();
+            drop(watcher);
+        });
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .args(["run", "--stdio"]).env("GENTLE_SHELL_SERVER_DIR", dir.path())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        loop {
+            let envelope = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
+            if let Message::AttentionEvent(e) = envelope.message {
+                if e.kind == nova_proto::AttentionKind::Finished {
+                    assert!(!e.update_only);
+                    assert_eq!(e.detail.as_deref(), Some("task terminó"));
+                    break;
+                }
+            }
+        }
+        server.await.unwrap();
+        drop(input);
+        assert!(child.wait().await.unwrap().success());
+    }).await.unwrap();
 }
 
 #[tokio::test]
@@ -203,6 +253,8 @@ async fn late_finished_report_is_discarded_after_session_resumes() {
         assert!(matches!(inventory.message, Message::InventoryReport(_)));
         let baseline = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
         assert!(matches!(baseline.message, Message::AttentionEvent(e) if e.kind == nova_proto::AttentionKind::Cleared));
+        let fallback = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(matches!(fallback.message, Message::AttentionEvent(e) if e.kind == nova_proto::AttentionKind::Finished && !e.update_only && e.detail.as_deref() == Some("title terminó")));
         server.await.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(500), output.next_line()).await.is_err(), "late finished event escaped generation guard");
         drop(input);

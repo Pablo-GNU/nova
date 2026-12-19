@@ -30,11 +30,15 @@ fn structured_options_round_trip_and_bounds() {
 }
 
 #[test]
-fn attention_update_only_is_critical_and_limited_to_waiting_items() {
+fn attention_update_only_is_critical_and_limited_to_supported_kinds() {
     let mut envelope = json!({"v":1,"id":"a","node":"node","type":"attention.event","crit":["update_only"],"payload":{"session":"s","kind":"needs_you","title":"t","cwd":"/tmp","since":42,"update_only":true}});
     let decoded = decode_frame(&envelope.to_string()).unwrap();
     assert_eq!(decoded.refusal(), None);
     assert_eq!(serde_json::from_str::<serde_json::Value>(&encode_frame(&decoded).unwrap()).unwrap()["payload"]["update_only"], true);
+    for kind in ["finished", "failed"] {
+        envelope["payload"]["kind"] = json!(kind);
+        assert_eq!(decode_frame(&envelope.to_string()).unwrap().refusal(), None);
+    }
     envelope["payload"]["kind"] = json!("cleared");
     assert_eq!(decode_frame(&envelope.to_string()).unwrap().refusal(), Some(ErrorCode::Invalid));
     envelope["payload"]["kind"] = json!("needs_you");

@@ -25,14 +25,17 @@ fn counts(open: &[storage::Attention]) -> nova_proto::ControlAttentionCounts {
     }
 }
 
-fn visible(item: &storage::Attention) -> bool {
-    matches!(item.kind.as_str(), "needs_you" | "finished")
+pub(crate) fn visible(kind: &str) -> bool {
+    matches!(kind, "needs_you" | "finished" | "failed")
 }
 
 fn control_counts(open: &[storage::Attention]) -> nova_proto::ControlAttentionCounts {
-    let needs_you = open.iter().filter(|item| item.kind == "needs_you").count() as u64;
-    let finished = open.iter().filter(|item| item.kind == "finished").count() as u64;
-    nova_proto::ControlAttentionCounts { needs_you, failed: 0, finished, notice: 0, attention: needs_you + finished }
+    let count = |kind: &str| open.iter().filter(|item| visible(&item.kind) && item.kind == kind).count() as u64;
+    let needs_you = count("needs_you");
+    let finished = count("finished");
+    let failed = count("failed");
+    // Notices remain in the operator queue but are not control notifications.
+    nova_proto::ControlAttentionCounts { needs_you, failed, finished, notice: 0, attention: needs_you + finished + failed }
 }
 
 pub(crate) fn broadcast_change(
@@ -43,7 +46,7 @@ pub(crate) fn broadcast_change(
 ) {
     let result = (|| -> Result<_, Box<dyn std::error::Error>> {
         let open = store.list_attention(true)?;
-        let item = item.filter(|item| visible(item))
+        let item = item.filter(|item| visible(&item.kind))
             .map(|item| serde_json::from_value(serde_json::to_value(item)?))
             .transpose()?;
         Ok(nova_proto::ControlAttentionChanged {
@@ -77,7 +80,7 @@ pub fn control_list(shared: &Shared, all: bool) -> Result<Value, ServiceError> {
     let open = guard.0.list_attention(true)?;
     let counts = control_counts(&open);
     let items: Vec<_> = if all { guard.0.list_attention(false)? } else { open };
-    let items: Vec<_> = items.into_iter().filter(visible).collect();
+    let items: Vec<_> = items.into_iter().filter(|item| visible(&item.kind)).collect();
     Ok(serde_json::json!({"items":items,"counts":counts}))
 }
 

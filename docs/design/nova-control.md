@@ -520,11 +520,10 @@ Revisit the filter if the server begins exposing child sessions or lineage.
 `control.attention.list` returns `control.attention.list.result` with `items` and
 `counts`. Each item may include `detail` (the question text), `question_id`, and
 `options` (an ordered array of strings); these fields can be absent when the
-node has not supplied them. For a `finished` item, `detail` is the latest
-available assistant report, truncated to about 400 characters, or the session
-title followed by `terminó` if no report is available. The client performs a
-bounded session read before emitting the finished event and discards a late
-result if the session has changed state. `control.attention.changed` reports count changes, may include an item, and
+node has not supplied them. For `finished` and `failed` items, the client first
+emits the session title followed by `terminó` or `falló`, respectively. A bounded
+session read can enrich `detail` with the latest assistant report, truncated to
+about 400 characters; a late result is discarded if the session changed state. `control.attention.changed` reports count changes, may include an item, and
 may carry `resolved_ids`, an array identifying items that left the pending set.
 Clients should reconcile with `control.attention.list` after reconnecting or
 losing events. Clients must not assume that a missing question or options
@@ -532,9 +531,10 @@ means the session has no pending question.
 
 A node's enriched `attention.event` uses `update_only: true` and names
 `update_only` in the envelope's `crit` list. Core updates a matching open
-`needs_you` item for the same node, session and `since`. If no item is open,
-enrichment can recover a lost initial event unless a resolved item exists for
-the same node, session and `since`. Older cores that do not understand the
+`needs_you`, `finished` or `failed` item for the same node, session and `since`.
+For `needs_you`, enrichment can recover a lost initial event unless a resolved
+item exists for the same node, session and `since`. Finished and failed
+enrichment only updates an existing open item. Older cores that do not understand the
 critical field refuse enrichment rather than recreating a withdrawn item.
 Ordinary attention events omit the field.
 
@@ -548,7 +548,7 @@ older nodes are refused rather than treated as having confirmed an answer.
 The existing `control.session.answer` and `session.answer` semantics are unchanged.
 
 The Windows main window and desktop widget show pending attention in a separate
-badge and dismissible modal; finished entries are informational and use
+badge and dismissible modal; finished and failed entries are informational and use
 `control.attention.resolve` with dismiss, while answers use `control.attention.answer` and do not
 become conversation turns. The widget badge opens the modal rather than the
 conversation bubble. Both surfaces reconcile after reconnect and event loss and
@@ -557,8 +557,9 @@ push is sent only to controls negotiated below minor 10; unrelated proactive
 chat delivery is unchanged. When only modern controls are online, the legacy
 announcer retires its chat delivery work without resolving the attention item;
 it does not invoke its brain-generated chat speaker. That speaker only creates
-chat text, not audio. Notification voice interaction remains T3 and must use the
-pending attention queue independently of this legacy delivery state.
+chat text, not audio. In the notification voice flow, `siguiente`/`next`
+skips any item without resolving it; `vale`, `visto`, `ok` or `entendido` marks
+an informational finished or failed item as seen.
 
 ### 6.7 Voice rendering of remote output
 

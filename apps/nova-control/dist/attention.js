@@ -4,7 +4,8 @@
   if (root) root.Attention = api;
 })(typeof window === 'undefined' ? null : window, function () {
   'use strict';
-  const visible = item => item.resolved_at == null && (item.kind === 'needs_you' || item.kind === 'finished');
+  const informational = item => item.kind === 'finished' || item.kind === 'failed';
+  const visible = item => item.resolved_at == null && (item.kind === 'needs_you' || informational(item));
   function create(transport, onChange = () => {}) {
     let items = new Map(), open = false, error = '', message = '', busy = new Set(), revision = 0;
     function state() { return {items:[...items.values()], count:items.size, open, error, message, busy:new Set(busy)}; }
@@ -39,7 +40,7 @@
       finally { busy.delete(id); notify(); }
     }
     async function dismiss(id) {
-      if (items.get(id)?.kind !== 'finished' || busy.has(id)) return;
+      if (!items.has(id) || !informational(items.get(id)) || busy.has(id)) return;
       busy.add(id); error = ''; message = ''; notify();
       try {
         await transport.dismiss(id);
@@ -73,7 +74,7 @@
         detail.textContent = item.detail || item.title || 'Pregunta no disponible';
         row.append(heading, detail);
         const choices = Array.isArray(item.options) ? item.options : [];
-        if (item.kind === 'finished') {
+        if (informational(item)) {
           const button = doc.createElement('button'); button.type = 'button'; button.textContent = 'Visto'; button.disabled = state.busy.has(item.id);
           button.addEventListener('click', () => { void view.dismiss(item.id); }); row.append(button);
         } else if (choices.length) {
