@@ -40,6 +40,177 @@ async fn stdio_forwards_unsolicited_attention() {
 }
 
 #[tokio::test]
+async fn reconnect_enriches_cached_sparse_waiting_question() {
+    use serde_json::{json, Value};
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("server.sock")).unwrap();
+        let (baseline_tx, baseline_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut watcher) = socket.into_split();
+            let mut lines = BufReader::new(r).lines();
+            lines.next_line().await.unwrap().unwrap();
+            watcher.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+            lines.next_line().await.unwrap().unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut bridge) = socket.into_split();
+            let mut bridge_lines = BufReader::new(r).lines();
+            bridge_lines.next_line().await.unwrap().unwrap();
+            bridge.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&bridge_lines.next_line().await.unwrap().unwrap()).unwrap()["type"], "attach");
+            bridge.write_all(format!("{}\n", json!({"type":"snapshot","session":"s","messages":[],"state":"waiting","questions":[{"id":"q","method":"select"}]})).as_bytes()).await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&bridge_lines.next_line().await.unwrap().unwrap()).unwrap()["type"], "list");
+            let list = json!({"type":"sessions","sessions":[{"id":"s","title":"Session","cwd":"/tmp","state":"waiting","since":1}]}).to_string() + "\n";
+            bridge.write_all(list.as_bytes()).await.unwrap();
+            baseline_rx.await.unwrap();
+            watcher.write_all(list.as_bytes()).await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&bridge_lines.next_line().await.unwrap().unwrap()).unwrap()["type"], "list");
+            bridge.write_all(format!("{}\n", json!({"type":"event","session":"s","record":{"type":"extension_ui_request","method":"select","id":"q","title":"Choose?","options":["one","two"]}})).as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            bridge.write_all(list.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .args(["run", "--stdio"]).env("GENTLE_SHELL_SERVER_DIR", dir.path())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let request = Envelope::new("read", "core", None, Message::SessionRead(nova_proto::SessionRead { session:"s".into(), since_seq:None, max:None }));
+        input.write_all(encode_line(&request).unwrap().as_bytes()).await.unwrap();
+        loop {
+            let env = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
+            if matches!(env.message, Message::SessionReadResult(_)) { break; }
+        }
+        baseline_tx.send(()).unwrap();
+        loop {
+            let env = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
+            if let Message::AttentionEvent(e) = env.message {
+                if e.update_only {
+                    assert_eq!(e.detail.as_deref(), Some("Choose?"));
+                    assert_eq!(e.question_id.as_deref(), Some("q"));
+                    assert_eq!(e.options, Some(vec!["one".into(), "two".into()]));
+                    break;
+                }
+            }
+        }
+        drop(input);
+        assert!(child.wait().await.unwrap().success());
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn finished_event_contains_last_assistant_report_or_title_fallback() {
+    use serde_json::{json, Value};
+    for case in 0..4 {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = tokio::net::UnixListener::bind(dir.path().join("server.sock")).unwrap();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (r, mut watcher) = socket.into_split();
+                let mut lines = BufReader::new(r).lines();
+                lines.next_line().await.unwrap().unwrap();
+                watcher.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+                lines.next_line().await.unwrap().unwrap();
+                let list = |state| json!({"type":"sessions","sessions":[{"id":"done","title":"Proyecto","cwd":"/tmp","state":state,"since":1}]}).to_string() + "\n";
+                watcher.write_all(list("working").as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                watcher.write_all(list("idle").as_bytes()).await.unwrap();
+                let (socket, _) = listener.accept().await.unwrap();
+                let (r, mut bridge) = socket.into_split();
+                let mut lines = BufReader::new(r).lines();
+                lines.next_line().await.unwrap().unwrap();
+                bridge.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+                let attach: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(attach["type"], "attach");
+                let messages = match case {
+                    0 => vec![json!({"role":"assistant","content":[{"type":"text","text":"Earlier"}]}), json!({"role":"assistant","content":[{"type":"thinking","thinking":"hidden"},{"type":"text","text":"Informe final completado."}]}), json!({"role":"user","content":"ignored"})],
+                    1 => vec![],
+                    2 => vec![json!({"role":"assistant","content":[{"type":"text","text":"árbol ".repeat(100)}]})],
+                    _ => vec![json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Live final report"}]}})],
+                };
+                bridge.write_all(format!("{}\n", json!({"type":"snapshot","session":"done","messages":messages,"state":"idle","questions":[]})).as_bytes()).await.unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap()["type"], "list");
+                bridge.write_all(list("idle").as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            });
+            let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+                .args(["run", "--stdio"]).env("GENTLE_SHELL_SERVER_DIR", dir.path())
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+            let input = child.stdin.take().unwrap();
+            let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+            loop {
+                let env = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
+                if let Message::AttentionEvent(e) = env.message {
+                    if e.kind == nova_proto::AttentionKind::Finished {
+                        assert!(!e.update_only);
+                        let detail = e.detail.as_deref().unwrap();
+                        match case {
+                            0 => assert_eq!(detail, "Informe final completado."),
+                            1 => assert_eq!(detail, "Proyecto terminó"),
+                            2 => { assert!(detail.chars().count() <= 401); assert!(detail.ends_with("árbol…")); },
+                            _ => assert_eq!(detail, "Live final report"),
+                        }
+                        break;
+                    }
+                }
+            }
+            drop(input);
+            assert!(child.wait().await.unwrap().success());
+            server.await.unwrap();
+        }).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn late_finished_report_is_discarded_after_session_resumes() {
+    use serde_json::{json, Value};
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("server.sock")).unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut watcher) = socket.into_split();
+            let mut lines = BufReader::new(r).lines();
+            lines.next_line().await.unwrap().unwrap();
+            watcher.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+            lines.next_line().await.unwrap().unwrap();
+            let list = |state| json!({"type":"sessions","sessions":[{"id":"s","title":"title","cwd":"/tmp","state":state,"since":1}]}).to_string() + "\n";
+            watcher.write_all(list("working").as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            watcher.write_all(list("idle").as_bytes()).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut bridge) = socket.into_split();
+            let mut lines = BufReader::new(r).lines();
+            lines.next_line().await.unwrap().unwrap();
+            bridge.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap()["type"], "attach");
+            watcher.write_all(list("working").as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            bridge.write_all(format!("{}\n", json!({"type":"snapshot","session":"s","messages":[{"role":"assistant","content":"stale"}],"state":"idle","questions":[]})).as_bytes()).await.unwrap();
+            lines.next_line().await.unwrap().unwrap();
+            bridge.write_all(list("idle").as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .args(["run", "--stdio"]).env("GENTLE_SHELL_SERVER_DIR", dir.path())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let inventory = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(matches!(inventory.message, Message::InventoryReport(_)));
+        let baseline = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(matches!(baseline.message, Message::AttentionEvent(e) if e.kind == nova_proto::AttentionKind::Cleared));
+        server.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(500), output.next_line()).await.is_err(), "late finished event escaped generation guard");
+        drop(input);
+        assert!(child.wait().await.unwrap().success());
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn unattached_waiting_question_is_recovered() {
     use serde_json::{json, Value};
     tokio::time::timeout(Duration::from_secs(12), async {

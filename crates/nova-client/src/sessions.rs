@@ -115,23 +115,26 @@ mod unix {
 
     pub(crate) fn question(
         session: &str,
-    ) -> (Option<String>, Option<String>, Option<Vec<String>>) {
+    ) -> (Option<String>, Option<String>, Option<Vec<String>>, bool) {
         let Some(bridge) = BRIDGE.get() else {
-            return (None, None, None);
+            return (None, None, None, true);
         };
         let Ok(bridge) = bridge.try_lock() else {
-            return (None, None, None);
+            return (None, None, None, true);
         };
         let Ok(buffers) = bridge.buffers.try_lock() else {
-            return (None, None, None);
+            return (None, None, None, true);
         };
         let Some(buffer) = buffers.get(session).filter(|b| b.attached) else {
-            return (None, None, None);
+            return (None, None, None, true);
         };
         let Some(question) = buffer.questions.last() else {
-            return (None, None, None);
+            return (None, None, None, true);
         };
-        question_fields(question)
+        let (detail, id, options) = question_fields(question);
+        let sparse = detail.as_deref().is_none_or(|text| text.trim().is_empty())
+            || id.is_none() || (question["method"] == "select" && options.is_none());
+        (detail, id, options, sparse)
     }
 
     pub(crate) fn question_fields(question: &Value) -> (Option<String>, Option<String>, Option<Vec<String>>) {

@@ -520,7 +520,11 @@ Revisit the filter if the server begins exposing child sessions or lineage.
 `control.attention.list` returns `control.attention.list.result` with `items` and
 `counts`. Each item may include `detail` (the question text), `question_id`, and
 `options` (an ordered array of strings); these fields can be absent when the
-node has not supplied them. `control.attention.changed` reports count changes, may include an item, and
+node has not supplied them. For a `finished` item, `detail` is the latest
+available assistant report, truncated to about 400 characters, or the session
+title followed by `terminó` if no report is available. The client performs a
+bounded session read before emitting the finished event and discards a late
+result if the session has changed state. `control.attention.changed` reports count changes, may include an item, and
 may carry `resolved_ids`, an array identifying items that left the pending set.
 Clients should reconcile with `control.attention.list` after reconnecting or
 losing events. Clients must not assume that a missing question or options

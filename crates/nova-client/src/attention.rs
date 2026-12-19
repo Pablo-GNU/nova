@@ -205,12 +205,18 @@ async fn watch_socket_inner(
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
                 Some((mut event, version, result)) = fetched_rx.recv() => {
+                    let expected_state = if event.kind == AttentionKind::Finished { "idle" } else { "waiting" };
                     if generations.get(&event.session) == Some(&version)
-                        && latest.get(&event.session).is_some_and(|s| s.state.as_str() == Some("waiting")) {
+                        && latest.get(&event.session).is_some_and(|s| s.state.as_str() == Some(expected_state)) {
                         match result {
                             Ok(fields) => {
                                 (event.detail, event.question_id, event.options) = fields;
-                                event.update_only = true;
+                                event.update_only = event.kind == AttentionKind::NeedsYou;
+                                send_for_minor(&handler, event, &minor).await;
+                            }
+                            Err(error) if event.kind == AttentionKind::Finished => {
+                                eprintln!("attention summary retrieval failed for session {}: {error}", event.session);
+                                event.detail = Some(format!("{} terminó", event.title));
                                 send_for_minor(&handler, event, &minor).await;
                             }
                             Err(error) => eprintln!("attention question retrieval failed for session {}: {error}", event.session),
@@ -302,8 +308,8 @@ async fn send(handler: &crate::Handler, mut event: AttentionEvent) {
         return;
     }
     if event.kind == AttentionKind::NeedsYou && event.question_id.is_none() {
-        (event.detail, event.question_id, event.options) =
-            crate::sessions::question(&event.session);
+        let (detail, question_id, options, _) = crate::sessions::question(&event.session);
+        (event.detail, event.question_id, event.options) = (detail, question_id, options);
     }
     if let Some(detail) = &mut event.detail {
         if detail.len() > nova_proto::MAX_ATTENTION_DETAIL_BYTES {
@@ -342,6 +348,31 @@ type QuestionFields = (Option<String>, Option<String>, Option<Vec<String>>);
 type Fetched = (AttentionEvent, u64, Result<QuestionFields, String>);
 
 #[cfg(unix)]
+fn finished_summary(records: &[nova_proto::SessionRecord]) -> Option<String> {
+    let text = records.iter().rev().find_map(|record| {
+        let value = &record.record;
+        let message = if value["type"] == "message_end" { &value["message"] } else { value };
+        if message["role"] != "assistant" { return None; }
+        let text = match &message["content"] {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Array(blocks) => blocks.iter().filter(|block| block["type"] == "text")
+                .filter_map(|block| block["text"].as_str()).collect::<Vec<_>>().join("\n"),
+            _ => String::new(),
+        };
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    })?;
+    const LIMIT: usize = 400;
+    if text.chars().count() <= LIMIT { return Some(text); }
+    let boundary = text.char_indices().nth(LIMIT).map(|(index, _)| index).unwrap_or(text.len());
+    let prefix = &text[..boundary];
+    let end = prefix.rfind(char::is_whitespace)
+        .filter(|index| prefix[..*index].chars().count() >= LIMIT / 2)
+        .unwrap_or(boundary);
+    Some(format!("{}…", text[..end].trim_end()))
+}
+
+#[cfg(unix)]
 async fn send_watched(
     handler: &crate::Handler,
     event: AttentionEvent,
@@ -351,29 +382,37 @@ async fn send_watched(
 ) {
     use std::sync::atomic::Ordering;
     if minor.load(Ordering::Acquire) < 4 { return; }
-    let needs_fetch = event.kind == AttentionKind::NeedsYou
-        && crate::sessions::question(&event.session).1.is_none();
-    send(handler, event.clone()).await;
+    let needs_fetch = event.kind == AttentionKind::Finished
+        || (event.kind == AttentionKind::NeedsYou && crate::sessions::question(&event.session).3);
+    if event.kind != AttentionKind::Finished {
+        send(handler, event.clone()).await;
+    }
     if needs_fetch {
         let fetched = fetched.clone();
         tokio::spawn(async move {
             for attempt in 0..3 {
                 if fetched.is_closed() { return; }
                 let request = nova_proto::Message::SessionRead(nova_proto::SessionRead {
-                    session: event.session.clone(), since_seq: None, max: None,
+                    session: event.session.clone(), since_seq: None, max: Some(500),
                 });
                 let result = match tokio::time::timeout(std::time::Duration::from_secs(10), crate::sessions::dispatch(request)).await {
-                    Ok(Ok(nova_proto::Message::SessionReadResult(read))) if read.state == "waiting" => {
+                    Ok(Ok(nova_proto::Message::SessionReadResult(read))) if event.kind == AttentionKind::Finished && read.state == "idle" => {
+                        let detail = finished_summary(&read.records).unwrap_or_else(|| format!("{} terminó", event.title));
+                        Ok((Some(detail), None, None))
+                    }
+                    Ok(Ok(nova_proto::Message::SessionReadResult(read))) if event.kind == AttentionKind::NeedsYou && read.state == "waiting" => {
                         match read.questions.last() {
                             Some(question) => {
                                 let fields = crate::sessions::question_fields(question);
-                                if fields.0.is_some() && fields.1.is_some() { Ok(fields) }
-                                else { Err((true, "question text or id unavailable".into())) }
+                                if fields.0.as_deref().is_some_and(|text| !text.trim().is_empty())
+                                    && fields.1.is_some()
+                                    && (question["method"] != "select" || fields.2.is_some()) { Ok(fields) }
+                                else { Err((true, "question text, id or options unavailable".into())) }
                             }
                             None => Err((true, "no pending question in session snapshot".into())),
                         }
                     }
-                    Ok(Ok(nova_proto::Message::SessionReadResult(_))) => Err((false, "session no longer waiting".into())),
+                    Ok(Ok(nova_proto::Message::SessionReadResult(_))) => Err((false, "session state changed".into())),
                     Ok(Ok(_)) => Err((true, "unexpected session read result".into())),
                     Ok(Err((_, error))) => Err((true, error)),
                     Err(_) => Err((true, "session read timed out".into())),
@@ -381,8 +420,15 @@ async fn send_watched(
                 match result {
                     Ok(fields) => { let _ = fetched.send((event, generation, Ok(fields))); return; }
                     Err((transient, error)) => {
-                        eprintln!("attention question retrieval failed for session {}: {error}", event.session);
-                        if !transient || attempt == 2 || fetched.is_closed() { return; }
+                        if event.kind == AttentionKind::NeedsYou {
+                            eprintln!("attention question retrieval failed for session {}: {error}", event.session);
+                        } else {
+                            eprintln!("attention summary retrieval failed for session {}: {error}", event.session);
+                        }
+                        if !transient || attempt == 2 || fetched.is_closed() {
+                            if event.kind == AttentionKind::Finished { let _ = fetched.send((event, generation, Err(error))); }
+                            return;
+                        }
                         tokio::time::sleep(std::time::Duration::from_secs(1 << attempt)).await;
                     }
                 }
