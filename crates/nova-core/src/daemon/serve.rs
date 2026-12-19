@@ -1463,11 +1463,14 @@ fn speak_end(stream_id: u32, reason: Option<&str>) -> Envelope {
     Envelope::new(format!("speak-end-{stream_id}"), "core", None, Message::ControlSpeakEnd(nova_proto::ControlSpeakEnd { stream_id, reason: reason.map(str::to_owned) }))
 }
 
-async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mpsc::Sender<SpeakOut>, stream_id: u32, turn_id: u64, text: String, frame_limit: usize) {
-    let start = Envelope::new(format!("speak-start-{stream_id}"), "core", None, Message::ControlSpeakStart(nova_proto::ControlSpeakStart { turn_id, stream_id, codec: "pcm16".into(), sample_rate: 16000, text: text.clone() }));
-    if tx.send(SpeakOut::Msg(stream_id, start)).await.is_err() { return; }
+async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mpsc::Sender<SpeakOut>, stream_id: u32, turn_id: u64, text: String, frame_limit: usize, chunk_index: Arc<std::sync::atomic::AtomicUsize>) {
+    let mut end = text.len().min(nova_proto::MAX_CONTROL_TEXT_BYTES);
+    while !text.is_char_boundary(end) { end -= 1; }
+    let start = Envelope::new(format!("speak-start-{stream_id}"), "core", None, Message::ControlSpeakStart(nova_proto::ControlSpeakStart { turn_id, stream_id, codec: "pcm16".into(), sample_rate: 16000, text: text[..end].to_owned() }));
+    if tx.send(SpeakOut::Msg(stream_id, start)).await.is_err() { eprintln!("speak {stream_id}: chunk 0: start delivery channel closed"); return; }
     let payload_limit = frame_limit.saturating_sub(10).min(640) & !1;
     if payload_limit < 2 {
+        eprintln!("speak {stream_id}: chunk 0: frame limit too small ({frame_limit})");
         let _ = tx.send(SpeakOut::Msg(stream_id, speak_end(stream_id, Some("error")))).await;
         let _ = tx.send(SpeakOut::Done(stream_id)).await;
         return;
@@ -1475,8 +1478,12 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
     let (pcm_tx, mut pcm_rx) = mpsc::channel(4);
     let synth = async {
         let language = crate::services::speech::tts::guess_language(&text);
-        for chunk in crate::services::speech::tts::speech_chunks(&text) {
-            speech.tts.synthesize_stream(&chunk, Some(language), None, pcm_tx.clone()).await?;
+        for (index, chunk) in crate::services::speech::tts::speech_chunks(&text).into_iter().enumerate() {
+            chunk_index.store(index, std::sync::atomic::Ordering::Relaxed);
+            if let Err(error) = speech.tts.synthesize_stream(&chunk, Some(language), None, pcm_tx.clone()).await {
+                eprintln!("speak {stream_id}: chunk {index}: synthesis failed: {}: {}", error.code, error.message);
+                return Err(error);
+            }
         }
         drop(pcm_tx);
         Ok::<(), crate::services::ServiceError>(())
@@ -1500,8 +1507,8 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
                             sent += payload.len() as u64;
                             tokio::time::sleep_until(start + Duration::from_micros(sent * 1_000_000 / 32_000).saturating_sub(SPEAK_LEAD)).await;
                             let frame = nova_proto::Frame { kind: nova_proto::FrameKind::Audio, last: false, stream_id, seq, payload };
-                            if tx.send(SpeakOut::Frame(frame)).await.is_err() { return; }
-                            let Some(next) = seq.checked_add(1) else { return }; seq = next;
+                            if tx.send(SpeakOut::Frame(frame)).await.is_err() { eprintln!("speak {stream_id}: chunk {}: audio delivery channel closed", chunk_index.load(std::sync::atomic::Ordering::Relaxed)); return; }
+                            let Some(next) = seq.checked_add(1) else { eprintln!("speak {stream_id}: chunk {}: audio sequence exhausted", chunk_index.load(std::sync::atomic::Ordering::Relaxed)); return }; seq = next;
                         }
                     }
                 },
@@ -1510,15 +1517,15 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
         }
     }
     let result = match result { Some(result) => result, None => synth.await };
-    if let Err(error) = &result { eprintln!("speak {stream_id}: synthesis failed: {}", error.message); }
     let error = result.is_err() && pending.is_none() && seq == 0;
     if !error {
         let payload = pending.unwrap_or_default();
         sent += payload.len() as u64;
         if let Some(start) = t0 { tokio::time::sleep_until(start + Duration::from_micros(sent * 1_000_000 / 32_000).saturating_sub(SPEAK_LEAD)).await; }
-        if tx.send(SpeakOut::Frame(nova_proto::Frame { kind: nova_proto::FrameKind::Audio, last: true, stream_id, seq, payload })).await.is_err() { return; }
+        if tx.send(SpeakOut::Frame(nova_proto::Frame { kind: nova_proto::FrameKind::Audio, last: true, stream_id, seq, payload })).await.is_err() { eprintln!("speak {stream_id}: chunk {}: last frame delivery channel closed", chunk_index.load(std::sync::atomic::Ordering::Relaxed)); return; }
     }
     if tx.send(SpeakOut::Msg(stream_id, speak_end(stream_id, error.then_some("error")))).await.is_ok() { let _ = tx.send(SpeakOut::Done(stream_id)).await; }
+    else { eprintln!("speak {stream_id}: chunk {}: end delivery channel closed", chunk_index.load(std::sync::atomic::Ordering::Relaxed)); }
 }
 
 struct InFlightGuard {
@@ -1551,6 +1558,7 @@ async fn control_connection(
     let mut voice_out = false;
     let mut speak_next = 1u32;
     let mut speak_active: Option<(u32, JoinHandle<()>)> = None;
+    let speak_chunk = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut speak_queue = std::collections::VecDeque::<(u64, String)>::new();
     let (speak_tx, mut speak_rx) = mpsc::channel(8);
     let replaced = Arc::new(Notify::new());
@@ -1646,7 +1654,8 @@ async fn control_connection(
             if let Some((turn_id, text)) = speak_queue.pop_front() {
                 let sid = speak_next;
                 let Some(next) = speak_next.checked_add(1) else { break "speak stream ids exhausted" }; speak_next = next;
-                speak_active = Some((sid, tokio::spawn(speak_audio(speech.clone(), speak_tx.clone(), sid, turn_id, text, frame_limit))));
+                speak_chunk.store(0, std::sync::atomic::Ordering::Relaxed);
+                speak_active = Some((sid, tokio::spawn(speak_audio(speech.clone(), speak_tx.clone(), sid, turn_id, text, frame_limit, speak_chunk.clone()))));
             }
         }
         tokio::select! {
@@ -1725,7 +1734,7 @@ async fn control_connection(
                                 if let Err(error) = priority_sender.try_send(reply) { eprintln!("control {id}: warning: voice set advisory dropped: {error}"); }
                             } else {
                                 voice_out = set.speak;
-                                if !voice_out { speak_queue.clear(); if let Some((sid, task)) = speak_active.take() { task.abort(); if let Err(error) = priority_sender.try_send(speak_end(sid, Some("cancelled"))) { eprintln!("control {id}: warning: cancelled speak end for {sid} dropped: {error}"); } } }
+                                if !voice_out { speak_queue.clear(); if let Some((sid, task)) = speak_active.take() { eprintln!("speak {sid}: chunk {}: voice disabled", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort(); if let Err(error) = priority_sender.try_send(speak_end(sid, Some("cancelled"))) { eprintln!("control {id}: warning: cancelled speak end for {sid} dropped: {error}"); } } }
                             }
                             continue;
                         }
@@ -1736,13 +1745,13 @@ async fn control_connection(
                                 let reply = Envelope::new(format!("speak-cancel-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: "stream not found".into(), r#ref: Some(request_id) }));
                                 if priority_sender.try_send(reply).is_err() { break "speak cancel delivery failed"; }
                             } else {
-                                let (sid, task) = speak_active.take().unwrap(); task.abort();
+                                let (sid, task) = speak_active.take().unwrap(); eprintln!("speak {sid}: chunk {}: client cancelled", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort();
                                 if let Err(error) = priority_sender.try_send(speak_end(sid, Some("cancelled"))) { eprintln!("control {id}: warning: cancelled speak end for {sid} dropped: {error}"); }
                             }
                             continue;
                         }
                         if let Message::ControlSpeakDone(done) = &envelope.message {
-                            if envelope.refusal().is_none() && speak_active.as_ref().is_some_and(|(sid, _)| *sid == done.stream_id) { let (_, task) = speak_active.take().unwrap(); task.abort(); }
+                            if envelope.refusal().is_none() && speak_active.as_ref().is_some_and(|(sid, _)| *sid == done.stream_id) { let (sid, task) = speak_active.take().unwrap(); eprintln!("speak {sid}: chunk {}: client signalled done before stream end", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort(); }
                             continue;
                         }
                         if let Message::ControlListenStart(start) = &envelope.message {
@@ -1761,7 +1770,7 @@ async fn control_connection(
                             match result {
                                 Ok((stream_id, max_secs)) => {
                                     speak_queue.clear();
-                                    if let Some((sid, task)) = speak_active.take() { task.abort(); if let Err(error) = priority_sender.try_send(speak_end(sid, Some("superseded"))) { eprintln!("control {id}: warning: superseded speak end for {sid} dropped: {error}"); } }
+                                    if let Some((sid, task)) = speak_active.take() { eprintln!("speak {sid}: chunk {}: superseded by listen start", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort(); if let Err(error) = priority_sender.try_send(speak_end(sid, Some("superseded"))) { eprintln!("control {id}: warning: superseded speak end for {sid} dropped: {error}"); } }
                                     let speech = speech.clone();
                                     let delay = *stt_probe_delay.lock().unwrap_or_else(|e| e.into_inner());
                                     probe = Some(tokio::spawn(async move {
@@ -1828,7 +1837,7 @@ async fn control_connection(
                                 if priority_sender.try_send(reply).is_err() { break "busy reply delivery failed"; }
                             } else {
                                 speak_queue.clear();
-                                if let Some((sid, task)) = speak_active.take() { task.abort(); if let Err(error) = priority_sender.try_send(speak_end(sid, Some("superseded"))) { eprintln!("control {id}: warning: superseded speak end for {sid} dropped: {error}"); } }
+                                if let Some((sid, task)) = speak_active.take() { eprintln!("speak {sid}: chunk {}: superseded by text input", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort(); if let Err(error) = priority_sender.try_send(speak_end(sid, Some("superseded"))) { eprintln!("control {id}: warning: superseded speak end for {sid} dropped: {error}"); } }
                             }
                             continue;
                         }
@@ -1912,6 +1921,7 @@ async fn control_connection(
             },
             reply = receiver.recv() => match reply {
                 Some(reply) => {
+                    // Announcer pushes are not spoken in phase 6; only text replies enter this queue.
                     let speak = match &reply.message {
                         Message::ControlTextReply(r) if voice_out && r.kind == nova_proto::ControlTextReplyKind::Final && r.aborted != Some(true) => r.turn_id.zip(r.text.as_ref().filter(|t| !t.is_empty()).cloned()),
                         _ => None,
@@ -1927,9 +1937,9 @@ async fn control_connection(
             item = speak_rx.recv() => match item {
                 Some(SpeakOut::Msg(sid, msg)) if speak_active.as_ref().is_some_and(|(active, _)| *active == sid) => {
                     if matches!(msg.message, Message::ControlSpeakEnd(_)) { speak_active = None; }
-                    if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&msg)).await, Ok(Ok(()))) { break "speak delivery failed"; }
+                    if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&msg)).await, Ok(Ok(()))) { eprintln!("speak {sid}: chunk {}: message delivery failed or timed out", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); break "speak delivery failed"; }
                 },
-                Some(SpeakOut::Frame(frame)) if speak_active.as_ref().is_some_and(|(active, _)| *active == frame.stream_id) => if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send_frame(&frame)).await, Ok(Ok(()))) { break "speak frame delivery failed"; },
+                Some(SpeakOut::Frame(frame)) if speak_active.as_ref().is_some_and(|(active, _)| *active == frame.stream_id) => if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send_frame(&frame)).await, Ok(Ok(()))) { eprintln!("speak {}: chunk {}: frame delivery failed or timed out", frame.stream_id, speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); break "speak frame delivery failed"; },
                 Some(SpeakOut::Done(sid)) if speak_active.as_ref().is_some_and(|(active, _)| *active == sid) => { speak_active = None; },
                 _ => {},
             },
@@ -1942,7 +1952,7 @@ async fn control_connection(
     voice.clear();
     if let Some(task) = probe { task.abort(); }
     if let Some(task) = voice_task { task.abort(); let _ = task.await; }
-    if let Some((_, task)) = speak_active { task.abort(); let _ = task.await; }
+    if let Some((sid, task)) = speak_active { eprintln!("speak {sid}: chunk {}: connection ended: {reason}", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort(); let _ = task.await; }
     turns.disconnect(conn);
     receiver.close();
     while tokio::time::timeout(heartbeat_send_timeout, requests.join_next())
@@ -2720,6 +2730,44 @@ async fn forward_unwritten(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn speak_start_clamps_multibyte_text_but_synthesizes_all_of_it() {
+        use crate::services::speech::wyoming::{read_event, write_event};
+        use tokio::io::BufReader;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = crate::services::speech::SpeechConfig::default();
+        config.tts.endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let text = "ñ".repeat(nova_proto::MAX_CONTROL_TEXT_BYTES / 2 + 1);
+        let expected = text.clone();
+        let server = tokio::spawn(async move {
+            let mut observed = String::new();
+            while observed.len() < expected.len() {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let event = read_event(&mut BufReader::new(r)).await.unwrap();
+                observed.push_str(event.data["text"].as_str().unwrap());
+                write_event(&mut w, "audio-start", serde_json::json!({"rate":16000,"width":2,"channels":1}), &[]).await.unwrap();
+                write_event(&mut w, "audio-chunk", serde_json::json!({}), &[0, 0, 0, 0]).await.unwrap();
+                write_event(&mut w, "audio-stop", serde_json::json!({}), &[]).await.unwrap();
+            }
+            assert_eq!(observed, expected);
+        });
+        let (tx, mut rx) = mpsc::channel(8);
+        let task = tokio::spawn(speak_audio(Arc::new(crate::services::speech::SpeechService::new(config)), tx, 1, 1, text.clone(), 4096, Arc::new(std::sync::atomic::AtomicUsize::new(0))));
+        let mut frames = 0;
+        while let Some(item) = rx.recv().await {
+            match item {
+                SpeakOut::Msg(_, envelope) => if let Message::ControlSpeakStart(start) = envelope.message {
+                    assert!(start.text.len() <= nova_proto::MAX_CONTROL_TEXT_BYTES);
+                    assert!(text.starts_with(&start.text));
+                },
+                SpeakOut::Frame(_) => frames += 1,
+                SpeakOut::Done(_) => break,
+            }
+        }
+        assert!(frames > 1); task.await.unwrap(); server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn inflight_guard_releases_id_on_panic() {

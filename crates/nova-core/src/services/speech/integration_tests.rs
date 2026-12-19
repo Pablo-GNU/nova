@@ -126,6 +126,36 @@ async fn streaming_tts_accepts_more_than_sixty_seconds() {
 }
 
 #[test]
+fn long_unbroken_unicode_token_is_split_without_loss() {
+    let input = "ñ".repeat(4101);
+    let chunks = tts::speech_chunks(&input);
+    assert_eq!(chunks.iter().map(|s| s.chars().count()).collect::<Vec<_>>(), vec![2000, 2000, 101]);
+    assert_eq!(chunks.concat(), input);
+}
+
+#[tokio::test]
+async fn streaming_tts_first_audio_deadline_ignores_non_audio_events() {
+    let (listener, endpoint) = listener().await;
+    let mut config = config::TtsConfig::default(); config.endpoint = endpoint;
+    let tts = Tts::Wyoming(WyomingTts::new(config));
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let client = tokio::spawn(async move { tts.synthesize_stream("hello", None, None, tx).await });
+    let (stream, _) = listener.accept().await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let _ = read_event(&mut BufReader::new(r)).await.unwrap();
+    tokio::time::pause();
+    write_event(&mut w, "audio-start", json!({"rate":16000,"width":2,"channels":1}), &[]).await.unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    write_event(&mut w, "future-event", json!({}), &[]).await.unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    tokio::task::yield_now().await;
+    assert!(client.is_finished(), "non-audio events must not extend first-audio deadline");
+    assert_eq!(client.await.unwrap().unwrap_err().code, "timeout");
+}
+
+#[test]
 fn config_defaults_invalid_and_loopback() {
     let dir = tempfile::tempdir().unwrap();
     let defaults = SpeechConfig::load(dir.path());
