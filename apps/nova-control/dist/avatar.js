@@ -202,7 +202,8 @@
         path.setAttribute('transform',`translate(${b.x} ${b.y})`);
         path.setAttribute('d',comic.balloonPath(b.width,b.height,'nova-above',{x:g.tip.x-b.x,y:g.tip.y-b.y},20));
       } else path.setAttribute('d',`M ${g.tip.x-20} ${b.y+b.height} L ${g.tip.x} ${g.tip.y} L ${g.tip.x+20} ${b.y+b.height} Z`);
-      requestSize(contentSize(!bubble.hidden,state.state==='thinking',balloonHeight,balloonWidth));
+      const attentionDialog=doc.getElementById('attention-dialog');
+      if (!attentionDialog || attentionDialog.hidden) requestSize(contentSize(!bubble.hidden,state.state==='thinking',balloonHeight,balloonWidth));
     }
     function render() {
       stage.dataset.state=state.state;
@@ -246,7 +247,13 @@
     doc.addEventListener('contextmenu',e=>e.preventDefault()); doc.addEventListener('dragstart',e=>e.preventDefault());
     doc.addEventListener('wheel',e=>{if(e.ctrlKey)e.preventDefault();},{passive:false});
     doc.addEventListener('keydown',e=>{const key=e.key.toLowerCase();if(key==='escape'&&!bubble.hidden){bubble.hidden=true;showTail(false);avatar.setAttribute('aria-expanded','false');layout();avatar.focus();}if(key==='f5'||key==='f12'||(e.ctrlKey&&(['r','p','f','+','-','=','0'].includes(key)||(e.shiftKey&&['i','j','c'].includes(key)))))e.preventDefault();});
-    if (typeof window !== 'undefined') window.addEventListener('storage',e=>{if(e.key==='nova.avatar')theme();});
+    if (typeof window !== 'undefined') {
+      window.addEventListener('storage',e=>{if(e.key==='nova.avatar')theme();});
+      window.addEventListener('attention-modal',e=>{
+        if(e.detail.open) { bubble.hidden=true; showTail(false); avatar.setAttribute('aria-expanded','false'); requestSize({width:380,height:480}); }
+        else { lastSize=''; layout(); }
+      });
+    }
     if (typeof ResizeObserver !== 'undefined') { const observer=new ResizeObserver(layout); observer.observe(stage); observer.observe(bubble); }
     theme();render();
     return {setRefresh(callback){requestRefresh=callback;},resetSnapshot(){state=reduceAvatar(undefined,{}); turns.clear(); ownIds.clear(); queueCaption(); lastVersion=-1; streaming=false; replyStreams.clear(); updateBadge(); render();},snapshotVersion(version){if(Number.isSafeInteger(version)) lastVersion=version;},snapshotPush(payload){

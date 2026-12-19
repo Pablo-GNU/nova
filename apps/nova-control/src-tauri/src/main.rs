@@ -316,6 +316,8 @@ fn main() {
         .manage(voice::VoiceState::default())
         .invoke_handler(tauri::generate_handler![
             bridge::bridge_snapshot,
+            bridge::attention_list,
+            bridge::attention_answer,
             bridge::conversation_list,
             bridge::conversation_new,
             bridge::conversation_switch,

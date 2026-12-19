@@ -838,7 +838,7 @@ impl crate::services::announcer::Speaker for AnnouncerSpeaker {
 struct AnnouncerDelivery(Shared);
 impl crate::services::announcer::Delivery for AnnouncerDelivery {
     fn online(&self) -> bool {
-        self.0.lock().is_ok_and(|g| !g.7.is_empty())
+        self.0.lock().is_ok_and(|g| g.7.values().any(|entry| entry.minor < 10))
     }
     fn refresh(&self, summaries: &mut HashMap<i64, crate::services::announcer::AttentionItemSummary>) -> bool {
         let guard = match self.0.lock() {
@@ -868,6 +868,7 @@ impl crate::services::announcer::Delivery for AnnouncerDelivery {
             .lock()
             .map(|g| {
                 g.7.iter()
+                    .filter(|(_, entry)| entry.minor < 10)
                     .map(|(id, entry)| (id.clone(), entry.sender.clone()))
                     .collect()
             })
@@ -2932,6 +2933,22 @@ mod tests {
         stop.send(true).unwrap();
         feed.await.unwrap();
         event
+    }
+
+    #[tokio::test]
+    async fn announcement_delivery_excludes_attention_protocol_controls() {
+        use crate::services::announcer::{Delivery, SpeakEvent};
+        let (shared, _, mut legacy) = announcement_fixture(Store::open_in_memory().unwrap());
+        let (sender, mut modern) = mpsc::channel(2);
+        shared.lock().unwrap().7.insert("modern".into(), ControlEntry {
+            id: "modern".into(), minor: 10, sender,
+            replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()),
+        });
+        let mut delivery = Arc::new(AnnouncerDelivery(shared)).start(vec![]);
+        assert_eq!(delivery.count(), 1);
+        assert_eq!(delivery.push("id", &SpeakEvent::Final { text: "legacy".into(), aborted: false }).await, 1);
+        assert!(matches!(legacy.recv().await.unwrap().message, Message::ControlChatPush(_)));
+        assert!(modern.try_recv().is_err());
     }
 
     #[tokio::test]

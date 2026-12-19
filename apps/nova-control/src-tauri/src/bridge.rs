@@ -14,6 +14,17 @@ use tauri::{Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
 #[tauri::command]
+pub async fn attention_list(app: tauri::AppHandle) -> Result<Value, String> {
+    let list = client(&app)?.attention_list(false).await.map_err(|e| e.to_string())?;
+    Ok(json!(list))
+}
+
+#[tauri::command]
+pub async fn attention_answer(app: tauri::AppHandle, attention_id: i64, value: String) -> Result<(), String> {
+    client(&app)?.attention_answer(attention_id, value).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn settings_get() -> Result<Value, String> { super::settings::get() }
 
 #[tauri::command]
@@ -372,6 +383,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
                 resync_persona(&handle, &connected_client).await;
                 if let Ok(list) = connected_client.attention_list(false).await {
                     update_tray(&handle, list.counts.attention);
+                    publish(&handle, "attention-refresh", json!({}));
                 }
             }
             if connection.changed().await.is_err() {
@@ -393,6 +405,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                 if let Ok(list) = client.attention_list(false).await {
                     update_tray(&app, list.counts.attention);
+                    publish(&app, "attention-refresh", json!({}));
                 }
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

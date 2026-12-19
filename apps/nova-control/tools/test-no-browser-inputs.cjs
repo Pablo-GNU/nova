@@ -22,7 +22,7 @@ for (const file of files.filter(f => f.endsWith('.html'))) {
     for (const [name, value] of Object.entries(required)) assert.equal(a[name], value, `${file}: ${tag} ${name}`);
     assert.ok(!('name' in a), `${file}: text inputs must be nameless`);
     assert.ok(!('placeholder' in a), `${file}: no visible placeholder`);
-    assert.equal(a['aria-label'], 'Mensaje para Nova');
+    assert.ok(['Mensaje para Nova', 'Respuesta'].includes(a['aria-label']), `${file}: accessible text input label`);
   }
 }
 assert.ok(textInputs >= 2, 'both message inputs are scanned');

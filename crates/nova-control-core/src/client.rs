@@ -826,6 +826,11 @@ impl ControlClient {
             )),
         }
     }
+    pub async fn attention_answer(&self, id: i64, value: String) -> Result<(), ClientError> {
+        attention_answer_result(self.request(Message::ControlAttentionAnswer(
+            nova_proto::ControlAttentionAnswer { attention_id: id, value },
+        )).await?)
+    }
     pub async fn attention_resolve(
         &self,
         id: i64,
@@ -865,6 +870,16 @@ fn address_host(addr: &str) -> Option<&str> {
             .and_then(|h| h.strip_suffix(']'))
             .unwrap_or(host),
     )
+}
+
+fn attention_answer_result(message: Message) -> Result<(), ClientError> {
+    match message {
+        Message::ControlAttentionAnswerResult(result) if result.ok => Ok(()),
+        Message::ControlAttentionAnswerResult(_) => Err(ClientError::Core {
+            code: "refused".into(), message: "core refused the attention answer".into(),
+        }),
+        _ => Err(ClientError::Protocol("unexpected attention answer reply".into())),
+    }
 }
 
 fn attention_resolve_result(message: Message) -> Result<(), ClientError> {
@@ -1483,6 +1498,27 @@ mod tests {
         assert_eq!(address_host("[::1]:7443"), Some("::1"));
         assert_eq!(address_host("192.0.2.20:7443"), Some("192.0.2.20"));
         assert_eq!(address_host("host:7443"), Some("host"));
+    }
+
+    #[tokio::test]
+    async fn attention_answer_sends_id_and_value_without_resolve() {
+        let (client, mut requests, _) = chat_test_client();
+        let server = async {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.message, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id: 7, value: "yes".into() }));
+            let Reply::Single(tx) = request.reply else { panic!("expected reply") };
+            tx.send(Ok(Message::ControlAttentionAnswerResult(nova_proto::SessionAnswerResult { ok: true }))).unwrap();
+        };
+        let call = async { client.attention_answer(7, "yes".into()).await.unwrap(); };
+        tokio::join!(server, call);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn attention_answer_result_requires_confirmed_success() {
+        assert_eq!(attention_answer_result(Message::ControlAttentionAnswerResult(nova_proto::SessionAnswerResult { ok: true })), Ok(()));
+        assert!(matches!(attention_answer_result(Message::ControlAttentionAnswerResult(nova_proto::SessionAnswerResult { ok: false })), Err(ClientError::Core { .. })));
+        assert!(matches!(attention_answer_result(Message::ControlAttentionResolveResult(nova_proto::SessionCloseResult { ok: true })), Err(ClientError::Protocol(_))));
     }
 
     #[test]

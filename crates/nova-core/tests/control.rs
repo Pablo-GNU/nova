@@ -1977,7 +1977,13 @@ async fn session_fixture_with_idle(
     nova_link::Session,
     nova_link::Session,
 ) {
-    let (tmp, store, server, control) = chat_fixture_with_idle(idle).await;
+    session_fixture_with_minor(idle, nova_proto::PROTOCOL_MINOR).await
+}
+
+async fn session_fixture_with_minor(idle: Duration, minor: u64) -> (
+    tempfile::TempDir, Store, serve::ServeHandle, nova_link::Session, nova_link::Session,
+) {
+    let (tmp, store, server, control) = chat_fixture_with_minor(idle, minor).await;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -3386,7 +3392,7 @@ async fn idle_attention_produces_proactive_stream_and_core_audit() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let (_tmp, store, server, mut control, mut node) =
-        session_fixture_with_idle(Duration::from_secs(1)).await;
+        session_fixture_with_minor(Duration::from_secs(1), 9).await;
     let resolved = nova_proto::decode_frame(&json!({"v":1,"id":"old","node":"node","type":"attention.event","payload":{"session":"old","kind":"needs_you","title":"already handled","cwd":"/tmp","since":42}}).to_string()).unwrap();
     node.send(&resolved).await.unwrap();
     let _ = control.next().await.unwrap();
@@ -3512,7 +3518,7 @@ async fn nine_simultaneous_asks_are_announced_in_ordered_batches() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let (_tmp, store, server, mut control, mut node) =
-        session_fixture_with_idle(Duration::from_secs(2)).await;
+        session_fixture_with_minor(Duration::from_secs(2), 9).await;
     control.send(&Envelope::new("presence", "control", None, Message::ControlPresence(nova_proto::ControlPresence { active: true }))).await.unwrap();
     control.send(&Envelope::new("list", "control", None, Message::ControlAttentionList(nova_proto::ControlAttentionList { all: Some(false) }))).await.unwrap();
     let _ = next_reply(&mut control).await;
@@ -3583,7 +3589,7 @@ async fn updated_question_is_used_when_pending_item_is_announced() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (_tmp, store, server, mut control, mut node) =
-        session_fixture_with_idle(Duration::from_secs(2)).await;
+        session_fixture_with_minor(Duration::from_secs(2), 9).await;
     control.send(&Envelope::new("presence", "control", None, Message::ControlPresence(nova_proto::ControlPresence { active: true }))).await.unwrap();
     control.send(&Envelope::new("list", "control", None, Message::ControlAttentionList(nova_proto::ControlAttentionList { all: Some(false) }))).await.unwrap();
     let _ = next_reply(&mut control).await;
@@ -3642,7 +3648,7 @@ async fn disconnected_ask_does_not_suppress_proactive_push() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (tmp, store, server, mut control, mut node) =
         session_fixture_with_idle(Duration::from_millis(100)).await;
-    let mut other = second_control(&tmp, &store, &server).await;
+    let mut other = second_control_with_minor(&tmp, &store, &server, 9).await;
     let (brain, fake) = tokio::io::duplex(8192);
     let (r, w) = tokio::io::split(brain);
     server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
@@ -3698,7 +3704,7 @@ async fn proactive_attention_waits_for_inflight_chat() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (_tmp, _store, server, mut control, mut node) =
-        session_fixture_with_idle(Duration::from_secs(1)).await;
+        session_fixture_with_minor(Duration::from_secs(1), 9).await;
     let (brain, fake) = tokio::io::duplex(8192);
     let (r, w) = tokio::io::split(brain);
     server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));

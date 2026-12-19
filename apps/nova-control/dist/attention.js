@@ -1,0 +1,84 @@
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  if (root) root.Attention = api;
+})(typeof window === 'undefined' ? null : window, function () {
+  'use strict';
+  function create(transport, onChange = () => {}) {
+    let items = new Map(), open = false, error = '', message = '', busy = new Set(), revision = 0;
+    function state() { return {items:[...items.values()], count:items.size, open, error, message, busy:new Set(busy)}; }
+    function notify() { onChange(state()); }
+    async function refresh() {
+      const start = revision;
+      try {
+        const list = await transport.list();
+        if (start !== revision) return refresh();
+        items = new Map((list.items || []).filter(item => item.resolved_at == null).map(item => [item.id,item]));
+        error = ''; notify();
+      } catch (e) { error = String(e); notify(); }
+    }
+    function changed(value) {
+      revision++;
+      if (value.item) {
+        if (value.item.resolved_at != null) items.delete(value.item.id);
+        else items.set(value.item.id, value.item);
+      }
+      for (const id of value.resolved_ids || []) items.delete(id);
+      notify();
+      if ((!value.item && !(value.resolved_ids || []).length) ||
+          (Number.isSafeInteger(value.counts?.attention) && value.counts.attention !== items.size)) void refresh();
+    }
+    async function answer(id, value) {
+      if (!items.has(id) || busy.has(id)) return;
+      busy.add(id); error = ''; message = ''; notify();
+      try {
+        await transport.answer(id, value);
+        revision++; items.delete(id); message = 'Notificación respondida.';
+      } catch (e) { error = String(e); }
+      finally { busy.delete(id); notify(); }
+    }
+    return {state, refresh, changed, answer, open(){open=true;notify();}, close(){open=false;notify();}};
+  }
+  async function mount(doc, transport, listen, options = {}) {
+    const badge = doc.getElementById('attention-badge'), dialog = doc.getElementById('attention-dialog');
+    const close = doc.getElementById('attention-close'), list = doc.getElementById('attention-items'), status = doc.getElementById('attention-status');
+    let previousOpen = false;
+    function render(state) {
+      badge.hidden = state.count === 0;
+      badge.textContent = '⚑ ' + state.count;
+      badge.setAttribute('aria-label', state.count + ' notificaciones pendientes');
+      dialog.hidden = !state.open;
+      if (state.open !== previousOpen) { previousOpen = state.open; if (options.onOpen) options.onOpen(state.open); }
+      status.textContent = state.error || state.message;
+      list.replaceChildren();
+      for (const item of state.items) {
+        const row = doc.createElement('section'), heading = doc.createElement('strong'), detail = doc.createElement('p');
+        heading.textContent = [item.node, item.session].filter(Boolean).join(' / ');
+        detail.textContent = item.detail || item.title || 'Pregunta no disponible';
+        row.append(heading, detail);
+        const choices = Array.isArray(item.options) ? item.options : [];
+        if (choices.length) {
+          for (const value of choices) {
+            const button = doc.createElement('button'); button.type = 'button'; button.textContent = value; button.disabled = state.busy.has(item.id);
+            button.addEventListener('click', () => { void view.answer(item.id, value); }); row.append(button);
+          }
+        } else {
+          const form = doc.getElementById('attention-free-text').content.firstElementChild.cloneNode(true);
+          const input = form.querySelector('input'), button = form.querySelector('button');
+          button.disabled = state.busy.has(item.id);
+          form.addEventListener('submit', event => { event.preventDefault(); if (input.value.trim()) void view.answer(item.id, input.value.trim()); }); row.append(form);
+        }
+        list.append(row);
+      }
+    }
+    const view = create(transport, render);
+    badge.addEventListener('click', () => view.open());
+    close.addEventListener('click', () => view.close());
+    doc.addEventListener('keydown', event => { if (event.key === 'Escape' && view.state().open) { event.preventDefault(); view.close(); } });
+    await listen('attention-changed', event => view.changed(event.payload || {}));
+    await listen('attention-refresh', () => { void view.refresh(); });
+    await view.refresh();
+    return view;
+  }
+  return {create, mount};
+});

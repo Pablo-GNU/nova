@@ -529,6 +529,14 @@ rejected with `error: invalid`. Core uses the additive node messages
 older nodes are refused rather than treated as having confirmed an answer.
 The existing `control.session.answer` and `session.answer` semantics are unchanged.
 
+The Windows main window and desktop widget show pending attention in a separate
+badge and dismissible modal; answers use `control.attention.answer` and do not
+become conversation turns. The widget badge opens the modal rather than the
+conversation bubble. Both surfaces reconcile after reconnect and event loss and
+remove `resolved_ids` as they arrive. The legacy brain-generated attention chat
+push is sent only to controls negotiated below minor 10; unrelated proactive
+chat delivery is unchanged. Notification voice interaction remains T3.
+
 ### 6.7 Voice rendering of remote output
 
 Remote agent output is long and full of code. Core's voice renderer, before TTS: strips markdown and code blocks, drops tool-call noise, speaks at most N sentences (default 3), and tells the user "el resto está en pantalla / dime 'sigue'" when truncated. The full text always goes in `control.text.reply` for surfaces with a screen. Summaries of long remote output are written by the nova agent with the model (ND27); the stripping and sentence cap above remain as the pre-pass and as the fallback when the brain is unavailable.
