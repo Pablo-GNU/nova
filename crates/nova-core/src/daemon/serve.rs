@@ -1526,9 +1526,21 @@ fn remove_withdrawn_speech(queue: &mut std::collections::VecDeque<(u64, String, 
     queue.retain(|(_, _, item)| item.is_none_or(|id| !ids.contains(&id)));
 }
 
-fn withdrawal_end(sender: &mpsc::Sender<Envelope>, id: &str, sid: u32) {
-    if let Err(error) = sender.try_send(speak_end(sid, Some("superseded"))) {
-        eprintln!("control {id}: warning: superseded speak end for {sid} dropped: {error}");
+fn queue_speak_end(sender: &mpsc::Sender<Envelope>, pending: &mut Option<Envelope>, sid: u32, reason: &str) -> bool {
+    if pending.is_some() { return false; }
+    match sender.try_send(speak_end(sid, Some(reason))) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(end)) => { *pending = Some(end); true }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+fn flush_speak_end(sender: &mpsc::Sender<Envelope>, pending: &mut Option<Envelope>) -> bool {
+    let Some(end) = pending.take() else { return true; };
+    match sender.try_send(end) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(end)) => { *pending = Some(end); true }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
     }
 }
 
@@ -1639,6 +1651,7 @@ async fn control_connection(
     let lag_test = Arc::new(LagTest::default());
     let (sender, mut receiver) = mpsc::channel(64);
     let (priority_sender, mut priority_receiver) = mpsc::channel(8);
+    let mut pending_speak_end = None;
     let mut changes;
     {
         let Ok(mut guard) = shared.lock() else { return };
@@ -1718,7 +1731,8 @@ async fn control_connection(
         }};
     }
     let reason = loop {
-        if speak_active.is_none() {
+        if !flush_speak_end(&priority_sender, &mut pending_speak_end) { break "speak end delivery failed"; }
+        if speak_active.is_none() && pending_speak_end.is_none() {
             if let Some((turn_id, text, item)) = speak_queue.pop_front() {
                 speak_active_item = item;
                 let sid = speak_next;
@@ -1767,7 +1781,7 @@ async fn control_connection(
                     remove_withdrawn_speech(&mut speak_queue, &change.resolved_ids);
                     if let Some(text) = notification_voice.withdraw(&change.resolved_ids) {
                         if speak_active_item.is_some_and(|item| change.resolved_ids.contains(&item)) {
-                            if let Some((sid, task)) = speak_active.take() { task.abort(); withdrawal_end(&priority_sender, &id, sid); }
+                            if let Some((sid, task)) = speak_active.take() { task.abort(); if !queue_speak_end(&priority_sender, &mut pending_speak_end, sid, "superseded") { break "speak end delivery failed"; } }
                         }
                         speak_queue.push_back((0, text, notification_voice.current_id()));
                     }
@@ -1783,7 +1797,7 @@ async fn control_connection(
                                 remove_withdrawn_speech(&mut speak_queue, &missing);
                                 if let Some(text) = notification_voice.reconcile(&list.items) {
                                     if speak_active_item.is_some_and(|item| missing.contains(&item)) {
-                                        if let Some((sid, task)) = speak_active.take() { task.abort(); withdrawal_end(&priority_sender, &id, sid); }
+                                        if let Some((sid, task)) = speak_active.take() { task.abort(); if !queue_speak_end(&priority_sender, &mut pending_speak_end, sid, "superseded") { break "speak end delivery failed"; } }
                                     }
                                     speak_queue.push_back((0, text, notification_voice.current_id()));
                                 }
@@ -1793,7 +1807,7 @@ async fn control_connection(
                                 notification_voice = Default::default();
                                 notification_generation = notification_generation.wrapping_add(1);
                                 speak_queue.retain(|(_, _, item)| item.is_none());
-                                if speak_active_item.is_some() { if let Some((sid, task)) = speak_active.take() { task.abort(); withdrawal_end(&priority_sender, &id, sid); } }
+                                if speak_active_item.is_some() { if let Some((sid, task)) = speak_active.take() { task.abort(); if !queue_speak_end(&priority_sender, &mut pending_speak_end, sid, "superseded") { break "speak end delivery failed"; } } }
                                 speak_queue.push_back((0, "No se pudieron consultar las notificaciones.".into(), None));
                             },
                         }
@@ -1891,7 +1905,7 @@ async fn control_connection(
                                 if let Err(error) = priority_sender.try_send(reply) { eprintln!("control {id}: warning: voice set advisory dropped: {error}"); }
                             } else {
                                 voice_out = set.speak;
-                                if !voice_out { speak_queue.clear(); if let Some((sid, task)) = speak_active.take() { eprintln!("speak {sid}: chunk {}: voice disabled", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort(); if let Err(error) = priority_sender.try_send(speak_end(sid, Some("cancelled"))) { eprintln!("control {id}: warning: cancelled speak end for {sid} dropped: {error}"); } } }
+                                if !voice_out { speak_queue.clear(); if let Some((sid, task)) = speak_active.take() { eprintln!("speak {sid}: chunk {}: voice disabled", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort(); if !queue_speak_end(&priority_sender, &mut pending_speak_end, sid, "cancelled") { break "speak end delivery failed"; } } }
                             }
                             continue;
                         }
@@ -1904,7 +1918,7 @@ async fn control_connection(
                             } else {
                                 speak_queue.clear();
                                 let (sid, task) = speak_active.take().unwrap(); eprintln!("speak {sid}: chunk {}: client cancelled", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort();
-                                if let Err(error) = priority_sender.try_send(speak_end(sid, Some("cancelled"))) { eprintln!("control {id}: warning: cancelled speak end for {sid} dropped: {error}"); }
+                                if !queue_speak_end(&priority_sender, &mut pending_speak_end, sid, "cancelled") { break "speak end delivery failed"; }
                             }
                             continue;
                         }
@@ -1928,7 +1942,7 @@ async fn control_connection(
                             match result {
                                 Ok((stream_id, max_secs)) => {
                                     speak_queue.clear();
-                                    if let Some((sid, task)) = speak_active.take() { eprintln!("speak {sid}: chunk {}: superseded by listen start", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort(); if let Err(error) = priority_sender.try_send(speak_end(sid, Some("superseded"))) { eprintln!("control {id}: warning: superseded speak end for {sid} dropped: {error}"); } }
+                                    if let Some((sid, task)) = speak_active.take() { eprintln!("speak {sid}: chunk {}: superseded by listen start", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort(); if !queue_speak_end(&priority_sender, &mut pending_speak_end, sid, "superseded") { break "speak end delivery failed"; } }
                                     let speech = speech.clone();
                                     let delay = *stt_probe_delay.lock().unwrap_or_else(|e| e.into_inner());
                                     probe = Some(tokio::spawn(async move {
@@ -1995,7 +2009,7 @@ async fn control_connection(
                                 if priority_sender.try_send(reply).is_err() { break "busy reply delivery failed"; }
                             } else {
                                 speak_queue.clear();
-                                if let Some((sid, task)) = speak_active.take() { eprintln!("speak {sid}: chunk {}: superseded by text input", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort(); if let Err(error) = priority_sender.try_send(speak_end(sid, Some("superseded"))) { eprintln!("control {id}: warning: superseded speak end for {sid} dropped: {error}"); } }
+                                if let Some((sid, task)) = speak_active.take() { eprintln!("speak {sid}: chunk {}: superseded by text input", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort(); if !queue_speak_end(&priority_sender, &mut pending_speak_end, sid, "superseded") { break "speak end delivery failed"; } }
                             }
                             continue;
                         }
@@ -2972,10 +2986,12 @@ mod tests {
     fn withdrawal_end_full_queue_does_not_close_or_disconnect() {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         sender.try_send(super::speak_end(1, None)).unwrap();
-        super::withdrawal_end(&sender, "control", 2);
+        let mut pending = None;
+        assert!(super::queue_speak_end(&sender, &mut pending, 2, "superseded"));
         assert_eq!(receiver.try_recv().unwrap().message.type_name(), "control.speak.end");
-        super::withdrawal_end(&sender, "control", 3);
-        assert!(receiver.try_recv().is_ok());
+        assert!(super::flush_speak_end(&sender, &mut pending));
+        let end = receiver.try_recv().expect("full queue must retain superseded speak.end");
+        assert!(matches!(end.message, nova_proto::Message::ControlSpeakEnd(e) if e.stream_id == 2 && e.reason.as_deref() == Some("superseded")));
     }
     use super::*;
 
