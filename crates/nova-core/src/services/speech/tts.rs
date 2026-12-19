@@ -46,12 +46,12 @@ impl Tts {
             let (r, mut w) = stream.into_split(); let mut r = BufReader::new(r);
             tokio::time::timeout(Duration::from_secs(20), write_event(&mut w, "synthesize", json!({"text":text,"voice":{"name":name}}), &[])).await.map_err(|_| error("timeout", "TTS timed out"))?.map_err(|e| error("internal", e))?;
             let mut rate = None; let mut resampler = None; let mut emitted = false;
-            let first_audio_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            let total_deadline = tokio::time::Instant::now() + Duration::from_secs(180);
             let mut got_audio = false;
             loop {
-                let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-                let deadline = if got_audio { idle_deadline } else { idle_deadline.min(first_audio_deadline) };
-                let event = tokio::time::timeout_at(deadline, read_event(&mut r)).await.map_err(|_| error("timeout", if got_audio { "TTS idle timed out" } else { "TTS first audio timed out" }))?.map_err(|e| error("internal", e))?;
+                let deadline = idle_deadline.min(total_deadline);
+                let event = tokio::time::timeout_at(deadline, read_event(&mut r)).await.map_err(|_| error("timeout", if total_deadline <= idle_deadline { "TTS total timed out" } else if got_audio { "TTS idle timed out" } else { "TTS first audio timed out" }))?.map_err(|e| error("internal", e))?;
                 match event.kind.as_str() {
                     "audio-start" => {
                         let n = event.data.get("rate").and_then(|v| v.as_u64()).filter(|&v| v > 0 && v <= 192000).ok_or_else(|| error("internal", "invalid audio rate"))? as u32;
@@ -62,10 +62,15 @@ impl Tts {
                     "audio-chunk" => {
                         rate.ok_or_else(|| error("internal", "audio before start"))?;
                         if event.payload.len() % 2 != 0 { return Err(error("internal", "invalid audio")); }
-                        if !event.payload.is_empty() { got_audio = true; }
+                        if !event.payload.is_empty() { got_audio = true; idle_deadline = tokio::time::Instant::now() + Duration::from_secs(20); }
                         let input: Vec<i16> = event.payload.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
                         let samples = resampler.as_mut().expect("audio start initializes resampler").push(&input, false);
-                        if !samples.is_empty() { tx.send(Pcm { rate: p.config.out_rate, samples }).await.map_err(|_| error("internal", "audio receiver closed"))?; emitted = true; }
+                        if !samples.is_empty() {
+                            let started = tokio::time::Instant::now();
+                            tokio::time::timeout_at(total_deadline, tx.send(Pcm { rate: p.config.out_rate, samples })).await.map_err(|_| error("timeout", "TTS total timed out"))?.map_err(|_| error("internal", "audio receiver closed"))?;
+                            idle_deadline += started.elapsed();
+                            emitted = true;
+                        }
                     }
                     "audio-stop" => {
                         rate.ok_or_else(|| error("internal", "audio before start"))?;

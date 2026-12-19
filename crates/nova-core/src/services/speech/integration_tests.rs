@@ -99,7 +99,8 @@ async fn streaming_tts_backpressure_does_not_consume_idle_timeout() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let producer = tokio::spawn(async move { tts.synthesize_stream("hello", None, None, tx).await });
     let mut samples = rx.recv().await.unwrap().samples.len();
-    tokio::time::sleep(std::time::Duration::from_secs(21)).await;
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(21)).await;
     while let Some(pcm) = rx.recv().await { samples += pcm.samples.len(); }
     producer.await.unwrap().unwrap();
     assert_eq!(samples, 960);
@@ -152,6 +153,50 @@ async fn streaming_tts_first_audio_deadline_ignores_non_audio_events() {
     tokio::time::advance(std::time::Duration::from_secs(11)).await;
     tokio::task::yield_now().await;
     assert!(client.is_finished(), "non-audio events must not extend first-audio deadline");
+    assert_eq!(client.await.unwrap().unwrap_err().code, "timeout");
+}
+
+#[tokio::test]
+async fn streaming_tts_idle_deadline_ignores_non_audio_after_audio() {
+    let (listener, endpoint) = listener().await;
+    let mut config = config::TtsConfig::default(); config.endpoint = endpoint;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let client = tokio::spawn(async move { Tts::Wyoming(WyomingTts::new(config)).synthesize_stream("hello", None, None, tx).await });
+    let (stream, _) = listener.accept().await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let _ = read_event(&mut BufReader::new(r)).await.unwrap();
+    tokio::time::pause();
+    write_event(&mut w, "audio-start", json!({"rate":16000,"width":2,"channels":1}), &[]).await.unwrap();
+    write_event(&mut w, "audio-chunk", json!({}), &[0; 320]).await.unwrap();
+    assert!(rx.recv().await.is_some());
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    write_event(&mut w, "future-event", json!({}), &[]).await.unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    tokio::task::yield_now().await;
+    assert!(client.is_finished(), "non-audio events must not extend idle deadline");
+    assert_eq!(client.await.unwrap().unwrap_err().code, "timeout");
+}
+
+#[tokio::test]
+async fn streaming_tts_total_deadline_bounds_continuous_audio() {
+    let (listener, endpoint) = listener().await;
+    let mut config = config::TtsConfig::default(); config.endpoint = endpoint;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let client = tokio::spawn(async move { Tts::Wyoming(WyomingTts::new(config)).synthesize_stream("hello", None, None, tx).await });
+    let (stream, _) = listener.accept().await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let _ = read_event(&mut BufReader::new(r)).await.unwrap();
+    tokio::time::pause();
+    write_event(&mut w, "audio-start", json!({"rate":16000,"width":2,"channels":1}), &[]).await.unwrap();
+    for _ in 0..18 {
+        write_event(&mut w, "audio-chunk", json!({}), &[0; 320]).await.unwrap();
+        assert!(rx.recv().await.is_some());
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    }
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(client.is_finished(), "continuous audio must not extend total deadline");
     assert_eq!(client.await.unwrap().unwrap_err().code, "timeout");
 }
 
