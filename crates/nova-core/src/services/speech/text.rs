@@ -1,5 +1,18 @@
 fn symbol(c: char) -> bool {
-    matches!(c as u32, 0x00a9 | 0x00ae | 0x203c | 0x2049 | 0x2122 | 0x2139 | 0x2190..=0x21ff | 0x2300..=0x23ff | 0x25a0..=0x27ff | 0x2934..=0x2935 | 0x2b00..=0x2bff | 0x3030 | 0x303d | 0x3297 | 0x3299 | 0x1f000..=0x1faff | 0xfe0e..=0xfe0f | 0x200d | 0x20e3)
+    matches!(c as u32, 0x00a9 | 0x00ae | 0x203c | 0x2049 | 0x2122 | 0x2139 | 0x2190..=0x21ff | 0x2300..=0x23ff | 0x2500..=0x27ff | 0x2934..=0x2935 | 0x2b00..=0x2bff | 0x3030 | 0x303d | 0x3297 | 0x3299 | 0x1f000..=0x1faff | 0xfe0e..=0xfe0f | 0x200d | 0x20e3)
+}
+
+fn email_token(token: &str) -> Option<String> {
+    let trailing = token.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+    let suffix = &token[trailing.len()..];
+    let address = trailing.trim_matches(['*', '_', '~', '`']);
+    let (local, domain) = address.split_once('@')?;
+    if local.is_empty() || local.starts_with('.') || local.ends_with('.') || local.contains("..")
+        || !local.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-')) { return None; }
+    let labels: Vec<_> = domain.split('.').collect();
+    if labels.len() < 2 || labels.last()?.len() < 2 || !labels.last()?.chars().all(|c| c.is_ascii_alphabetic())
+        || labels.iter().any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-') || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) { return None; }
+    Some(format!("{address}{suffix}"))
 }
 
 fn inline(input: &str, lang: &str) -> String {
@@ -28,10 +41,14 @@ fn inline(input: &str, lang: &str) -> String {
         }
         let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let token = &rest[..token_end];
-        if token.contains('@') && token.split_once('@').is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.')) {
-            out.push_str(token);
-            rest = &rest[token_end..];
-            continue;
+        let offset = input.len() - rest.len();
+        let token_start = offset == 0 || input[..offset].chars().next_back().is_some_and(char::is_whitespace);
+        if token_start {
+            if let Some(email) = email_token(token) {
+                out.push_str(&email);
+                rest = &rest[token_end..];
+                continue;
+            }
         }
         let c = rest.chars().next().unwrap();
         rest = &rest[c.len_utf8()..];
@@ -40,7 +57,7 @@ fn inline(input: &str, lang: &str) -> String {
             continue;
         }
         if symbol(c) { continue; }
-        if !c.is_alphanumeric() && !c.is_whitespace() && !matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '¡' | '¿' | '…' | '\'' | '’' | '-') { continue; }
+        if !c.is_alphanumeric() && !c.is_whitespace() && !matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '¡' | '¿' | '…' | '\'' | '’' | '-' | '€' | '$' | '%' | '°') { continue; }
         if c == '.' && rest.starts_with("..") {
             out.push('…');
             rest = rest.trim_start_matches('.');
@@ -50,7 +67,17 @@ fn inline(input: &str, lang: &str) -> String {
             out.push(c);
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut cleaned = String::new();
+    for c in out.split_whitespace().collect::<Vec<_>>().join(" ").chars() {
+        if matches!(c, '.' | ',' | ';' | ':' | '!' | '?') {
+            while cleaned.ends_with(' ') { cleaned.pop(); }
+            if cleaned.is_empty() { continue; }
+            if cleaned.ends_with(c) && c != '.' { continue; }
+            if cleaned.ends_with([',', ';', ':']) { cleaned.pop(); }
+        }
+        cleaned.push(c);
+    }
+    cleaned.trim().to_owned()
 }
 
 fn sentence(s: &mut String) {
@@ -98,6 +125,31 @@ pub fn normalize(text: &str, lang: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::normalize;
+
+    #[test]
+    fn punctuation_around_removed_emoji() {
+        for (input, expected) in [("Listo 🟢!", "Listo!"), ("🟢 ¡Hecho!", "¡Hecho!"), ("Bien ✅, sigue", "Bien, sigue"), ("Bien, 🟢, sigue", "Bien, sigue"), ("🟢, Hecho", "Hecho"), ("Bien, 🟢!", "Bien!")] {
+            assert_eq!(normalize(input, "es"), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn emails_are_strict_and_markdown_is_removed() {
+        for (input, expected) in [
+            ("Escribe **user_name@example.com**.", "Escribe user_name@example.com."),
+            ("`user_name@example.com` 🟢", "user_name@example.com"),
+            ("Escribe user🟢@example.com.", "Escribe userexample.com."),
+            ("Escribe user@example.com🟢.", "Escribe userexample.com."),
+            ("Email user_name@example.com please.", "Email user_name@example.com please."),
+        ] { assert_eq!(normalize(input, "es"), expected, "{input}"); }
+    }
+
+    #[test]
+    fn pictographs_removed_and_common_characters_preserved() {
+        for input in ["🇪🇸", "1️⃣", "👨‍👩‍👧", "👍🏽", "☀", "✿", "⬅", "⯿", "🀄", "🫠", "←", "⇿", "─", "■"] {
+            assert_eq!(normalize(&format!("áÉñ 42 {input} € $ % °"), "es"), "áÉñ 42 € $ % °", "{input}");
+        }
+    }
 
     #[test]
     fn examples_and_markdown() {
