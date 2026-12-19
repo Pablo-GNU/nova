@@ -4,7 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=%h/.local/share/nova-speech/venv/bin/python -m wyoming_faster_whisper --uri tcp://127.0.0.1:10300 --model small --compute-type int8 --language auto --beam-size 1 --cpu-threads 6 --data-dir %h/.local/share/nova-speech/whisper
+ExecStart=%h/.local/share/nova-speech/venv/bin/python -m wyoming_faster_whisper --uri tcp://127.0.0.1:10300 --model small --compute-type int8 --language auto --beam-size 1 --cpu-threads 6 --data-dir %h/.local/share/nova-speech/whisper --initial-prompt "Sesiones de Gentle Shell. Nodos de la red. Nova, Ubuntu, Windows."
 Restart=on-failure
 RestartSec=5s
 NoNewPrivileges=yes
