@@ -909,6 +909,82 @@ fn custom_spoken_brain(server: &serve::ServeHandle, text: String) -> tokio::task
     })
 }
 
+#[cfg(unix)]
+fn install_rewrite_node(state: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let shell = state.join("brain/root/.gentle-shell");
+    let node = shell.join("runtime/node-test/bin/node");
+    std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+    std::fs::write(&node, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cli = shell.join("current/node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    std::fs::write(cli, "").unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn speech_rewrite_public_interface() {
+    let (record, mut recorded) = tokio::sync::mpsc::unbounded_channel();
+    let (port, tts) = fake_tts_recording(Some(record)).await;
+    let (tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    install_rewrite_node(&tmp.path().join("state"), r#"
+for flag in --no-tools --no-mcp --no-extensions --no-session; do
+  case " $* " in *" $flag "*) ;; *) exit 1;; esac
+done
+input=$( /usr/bin/cat )
+[ "$input" = 'Mira https://www.google.es' ] || exit 1
+printf 'Míralo en Google.'
+"#);
+    let brain = custom_spoken_brain(&server, "Mira https://www.google.es".into());
+    voice_set(&mut client, true).await;
+    send_turn(&mut client, "rewrite", None).await;
+    let mut final_seen = false;
+    tokio::time::timeout(Duration::from_secs(5), async { loop { match client.next().await.unwrap() {
+        Event::Message(e) => match e.message {
+            Message::ControlTextReply(r) if r.kind == nova_proto::ControlTextReplyKind::Final => { assert_eq!(r.text.as_deref(), Some("Mira https://www.google.es")); final_seen = true; },
+            Message::ControlSpeakStart(s) => { assert!(final_seen); assert_eq!(s.text, "Mira https://www.google.es"); break; },
+            _ => {}
+        },
+        Event::Frame(_) => panic!("audio before final and start"), _ => {}
+    } } }).await.unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), recorded.recv()).await.unwrap().as_deref(), Some("Míralo en Google."));
+    brain.await.unwrap(); tts.abort(); server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn speech_rewrite_fallback_and_cancellation() {
+    for mode in ["missing", "empty", "timeout", "cancel"] {
+        let (record, mut recorded) = tokio::sync::mpsc::unbounded_channel();
+        let (port, tts) = fake_tts_recording(Some(record)).await;
+        let (tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+        let state = tmp.path().join("state");
+        if mode != "missing" {
+            let script = if mode == "empty" { "printf '   '" } else { "echo $$ > \"$HOME/rewrite.pid\"; exec sleep 30" };
+            install_rewrite_node(&state, script);
+        }
+        let brain = custom_spoken_brain(&server, "Mira https://www.google.es".into());
+        voice_set(&mut client, true).await; send_turn(&mut client, "fallback", None).await;
+        spoken_final(&mut client).await;
+        let sid = spoken_start(&mut client).await;
+        if mode == "cancel" {
+            let pid_path = state.join("brain/root/rewrite.pid");
+            let pid = tokio::time::timeout(Duration::from_secs(3), async { loop {
+                if let Ok(pid) = std::fs::read_to_string(&pid_path) { break pid; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            } }).await.unwrap();
+            client.send(&Envelope::new("cancel-rewrite", "control", None, Message::ControlSpeakCancel(nova_proto::ControlSpeakCancel { stream_id: sid }))).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async { loop { if let Event::Message(e) = client.next().await.unwrap() { if let Message::ControlSpeakEnd(end) = e.message { assert_eq!(end.reason.as_deref(), Some("cancelled")); break; } } } }).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async { while std::path::Path::new(&format!("/proc/{}", pid.trim())).exists() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.expect("rewrite process survived cancellation");
+            assert!(tokio::time::timeout(Duration::from_millis(200), recorded.recv()).await.is_err());
+        } else {
+            assert_eq!(tokio::time::timeout(Duration::from_secs(11), recorded.recv()).await.unwrap().as_deref(), Some("Mira the link"), "fallback mode {mode}");
+        }
+        brain.await.unwrap(); tts.abort(); server.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn esp_chunked_speech_prefetches_across_provider_latency() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

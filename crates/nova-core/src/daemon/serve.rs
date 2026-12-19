@@ -672,7 +672,7 @@ async fn start_with_hello_policy_and_announcements(
                     }));
                 },
                 result = listener.accept() => match result {
-                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout, (brain_watch.clone(), brain_override.clone(), brain_restart.clone()), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))); },
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout, (brain_watch.clone(), brain_override.clone(), brain_restart.clone()), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
                     Err(e) => {
                         eprintln!("accept: {e}");
                         tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
@@ -1106,7 +1106,7 @@ async fn connection(
     mut shutdown: watch::Receiver<bool>,
     mut gate: Option<watch::Receiver<bool>>,
     handoff: Option<Arc<tokio::sync::Notify>>,
-    (policy, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn): (HelloPolicy, Duration, BrainSources, crate::services::turns::TurnHub, Arc<crate::services::speech::SpeechService>, Arc<Mutex<Duration>>, u64),
+    (policy, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, state_dir): (HelloPolicy, Duration, BrainSources, crate::services::turns::TurnHub, Arc<crate::services::speech::SpeechService>, Arc<Mutex<Duration>>, u64, PathBuf),
 ) {
     let setup = async {
         let mut session = acceptor.accept(tcp).await?;
@@ -1117,7 +1117,7 @@ async fn connection(
     let peer = session.peer().expect("TLS peer");
     let id = peer.id.clone();
     if peer.role == nova_proto::Role::Control {
-        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps).await;
+        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps, state_dir).await;
         return;
     }
     let replaced = Arc::new(Notify::new());
@@ -1463,7 +1463,7 @@ fn speak_end(stream_id: u32, reason: Option<&str>) -> Envelope {
     Envelope::new(format!("speak-end-{stream_id}"), "core", None, Message::ControlSpeakEnd(nova_proto::ControlSpeakEnd { stream_id, reason: reason.map(str::to_owned) }))
 }
 
-async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mpsc::Sender<SpeakOut>, stream_id: u32, turn_id: u64, text: String, frame_limit: usize, chunk_index: Arc<std::sync::atomic::AtomicUsize>) {
+async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mpsc::Sender<SpeakOut>, stream_id: u32, turn_id: u64, text: String, frame_limit: usize, chunk_index: Arc<std::sync::atomic::AtomicUsize>, state_dir: PathBuf) {
     let mut end = text.len().min(nova_proto::MAX_CONTROL_TEXT_BYTES);
     while !text.is_char_boundary(end) { end -= 1; }
     let start = Envelope::new(format!("speak-start-{stream_id}"), "core", None, Message::ControlSpeakStart(nova_proto::ControlSpeakStart { turn_id, stream_id, codec: "pcm16".into(), sample_rate: 16000, text: text[..end].to_owned() }));
@@ -1475,6 +1475,7 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
         let _ = tx.send(SpeakOut::Done(stream_id)).await;
         return;
     }
+    let text = crate::services::speech::rewrite::spoken_version(&state_dir, &text).await.unwrap_or(text);
     // The producer runs independently of pacing. Each PCM message holds at most
     // one second, so the queue bounds prefetch to ten seconds of audio.
     let (pcm_tx, mut pcm_rx) = mpsc::channel(10);
@@ -1553,6 +1554,7 @@ async fn control_connection(
     conn: u64,
     minor: u64,
     caps: Option<nova_proto::Capabilities>,
+    state_dir: PathBuf,
 ) {
     let voice_caps_ok = caps.as_ref().and_then(|c| c.audio_out.as_ref()).is_some_and(|a| a.codecs.iter().any(|c| c == "pcm16") && a.sample_rates.contains(&16000));
     let frame_limit = caps.as_ref().and_then(|c| c.limits.as_ref()).and_then(|l| l.max_frame_bytes).unwrap_or(4096).min(4096) as usize;
@@ -1656,7 +1658,7 @@ async fn control_connection(
                 let sid = speak_next;
                 let Some(next) = speak_next.checked_add(1) else { break "speak stream ids exhausted" }; speak_next = next;
                 speak_chunk = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                speak_active = Some((sid, tokio::spawn(speak_audio(speech.clone(), speak_tx.clone(), sid, turn_id, text, frame_limit, speak_chunk.clone()))));
+                speak_active = Some((sid, tokio::spawn(speak_audio(speech.clone(), speak_tx.clone(), sid, turn_id, text, frame_limit, speak_chunk.clone(), state_dir.clone()))));
             }
         }
         tokio::select! {
@@ -2756,7 +2758,7 @@ mod tests {
             assert_eq!(observed, expected);
         });
         let (tx, mut rx) = mpsc::channel(8);
-        let task = tokio::spawn(speak_audio(Arc::new(crate::services::speech::SpeechService::new(config)), tx, 1, 1, text.clone(), 4096, Arc::new(std::sync::atomic::AtomicUsize::new(0))));
+        let task = tokio::spawn(speak_audio(Arc::new(crate::services::speech::SpeechService::new(config)), tx, 1, 1, text.clone(), 4096, Arc::new(std::sync::atomic::AtomicUsize::new(0)), PathBuf::new()));
         let mut frames = 0;
         while let Some(item) = rx.recv().await {
             match item {

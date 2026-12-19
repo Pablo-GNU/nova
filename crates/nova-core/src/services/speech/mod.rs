@@ -1,5 +1,6 @@
 pub mod config;
 pub mod resample;
+pub mod rewrite;
 pub mod stt;
 pub mod tts;
 mod text;
