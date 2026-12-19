@@ -135,6 +135,14 @@ impl ServeHandle {
         dispatch(&self.shared, request, envelope, "core").await
     }
 
+    #[doc(hidden)]
+    pub fn inject_attention_lag_for_test(&self, id: &str, fail: bool) {
+        if let Some(entry) = self.shared.lock().unwrap().7.get(id) {
+            entry.lag_test.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
+            entry.lag_test.notify.notify_one();
+        }
+    }
+
     /// Test hook for shortening the inventory response deadline.
     #[doc(hidden)]
     pub fn set_inventory_timeout(&self, timeout: Duration) {
@@ -740,7 +748,11 @@ pub(crate) struct ControlEntry {
     sender: mpsc::Sender<Envelope>,
     replaced: Arc<Notify>,
     pub(crate) revoked: Arc<Notify>,
+    lag_test: Arc<LagTest>,
 }
+
+#[derive(Default)]
+struct LagTest { notify: Notify, fail: std::sync::atomic::AtomicBool }
 
 struct DispatchGuard {
     shared: Shared,
@@ -1605,6 +1617,7 @@ async fn control_connection(
     let (speak_tx, mut speak_rx) = mpsc::channel(8);
     let replaced = Arc::new(Notify::new());
     let revoked = Arc::new(Notify::new());
+    let lag_test = Arc::new(LagTest::default());
     let (sender, mut receiver) = mpsc::channel(64);
     let (priority_sender, mut priority_receiver) = mpsc::channel(8);
     let mut changes;
@@ -1623,6 +1636,7 @@ async fn control_connection(
                 sender: sender.clone(),
                 replaced: replaced.clone(),
                 revoked: revoked.clone(),
+                lag_test: lag_test.clone(),
             },
         ) {
             old.replaced.notify_one();
@@ -1729,7 +1743,7 @@ async fn control_connection(
                 let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
                 if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send_heartbeat(ts)).await, Ok(Ok(()))) { break "heartbeat send failed"; }
             },
-            change = changes.recv() => match change {
+            change = async { tokio::select! { biased; _ = lag_test.notify.notified() => Err(tokio::sync::broadcast::error::RecvError::Lagged(1)), change = changes.recv() => change } } => match change {
                 Ok(change) => {
                     remove_withdrawn_speech(&mut speak_queue, &change.resolved_ids);
                     if let Some(text) = notification_voice.withdraw(&change.resolved_ids) {
@@ -1743,7 +1757,7 @@ async fn control_connection(
                 },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     if notification_voice.is_reading() {
-                        let list = crate::services::attention::list(&shared, false).and_then(|value| serde_json::from_value::<nova_proto::ControlAttentionListResult>(value).map_err(|error| crate::services::ServiceError { code: "internal".into(), message: error.to_string() }));
+                        let list = if lag_test.fail.swap(false, std::sync::atomic::Ordering::SeqCst) { Err(crate::services::ServiceError { code: "internal".into(), message: "injected list failure".into() }) } else { crate::services::attention::list(&shared, false).and_then(|value| serde_json::from_value::<nova_proto::ControlAttentionListResult>(value).map_err(|error| crate::services::ServiceError { code: "internal".into(), message: error.to_string() })) };
                         match list {
                             Ok(list) => {
                                 let missing: Vec<i64> = speak_queue.iter().filter_map(|(_, _, item)| *item).chain(speak_active_item).filter(|id| !list.items.iter().any(|item| item.id == *id)).collect();
@@ -1755,7 +1769,14 @@ async fn control_connection(
                                     speak_queue.push_back((0, text, notification_voice.current_id()));
                                 }
                             },
-                            Err(error) => { eprintln!("control {id}: attention reconcile: {}", error.message); break "attention reconcile failed"; },
+                            Err(error) => {
+                                eprintln!("control {id}: attention reconcile: {}", error.message);
+                                notification_voice = Default::default();
+                                notification_generation = notification_generation.wrapping_add(1);
+                                speak_queue.retain(|(_, _, item)| item.is_none());
+                                if speak_active_item.is_some() { if let Some((sid, task)) = speak_active.take() { task.abort(); withdrawal_end(&priority_sender, &id, sid); } }
+                                speak_queue.push_back((0, "No se pudieron consultar las notificaciones.".into(), None));
+                            },
                         }
                     }
                 },
@@ -3027,7 +3048,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel(2);
         let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(),
             DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT,
-            HashMap::from([("test".into(), ControlEntry { id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()) })]),
+            HashMap::from([("test".into(), ControlEntry { id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), lag_test: Arc::new(LagTest::default()) })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
         (shared, row, receiver)
     }
@@ -3051,7 +3072,7 @@ mod tests {
         let (sender, mut modern) = mpsc::channel(2);
         shared.lock().unwrap().7.insert("modern".into(), ControlEntry {
             id: "modern".into(), minor: ATTENTION_MODAL_MINOR, sender,
-            replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()),
+            replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), lag_test: Arc::new(LagTest::default()),
         });
         let delivery = Arc::new(AnnouncerDelivery(shared.clone()));
         assert!(delivery.online());
@@ -3161,7 +3182,7 @@ mod tests {
             store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT,
             HashMap::new(), INVENTORY_TIMEOUT,
             HashMap::from([("test".into(), ControlEntry {
-                id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()),
+                id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), lag_test: Arc::new(LagTest::default()),
             })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0,
         )));
@@ -3215,6 +3236,7 @@ mod tests {
                 sender,
                 replaced: Arc::new(Notify::new()),
                 revoked: Arc::new(Notify::new()),
+                lag_test: Arc::new(LagTest::default()),
             },
         );
         let shared = Arc::new(Mutex::new((
@@ -3289,6 +3311,7 @@ mod tests {
                         sender,
                         replaced: Arc::new(Notify::new()),
                         revoked: Arc::new(Notify::new()),
+                        lag_test: Arc::new(LagTest::default()),
                     },
                 )
             })

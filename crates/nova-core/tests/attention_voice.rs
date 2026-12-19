@@ -70,6 +70,16 @@ fn all_navigation_phrases_and_withdrawn_tail() {
 }
 
 #[test]
+fn reconcile_drops_withdrawn_and_ignores_new_items() {
+    let mut session = Session::default();
+    session.start("dime las notificaciones", vec![item(1, None), item(2, None)]).unwrap();
+    let speech = session.reconcile(&[item(2, None), item(3, None)]).unwrap();
+    assert!(speech.contains("node2"));
+    assert!(matches!(session.input("siguiente"), Action::Speak(text) if !text.contains("node3")));
+    assert!(!session.is_reading());
+}
+
+#[test]
 fn answer_outcome_is_separate_from_next_question_for_withdrawal() {
     let mut session = Session::default();
     session.start("dime las notificaciones", vec![item(1, None), item(2, None)]).unwrap();
