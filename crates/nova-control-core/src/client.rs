@@ -39,6 +39,8 @@ pub enum ClientError {
     Core { code: String, message: String },
     #[error("protocol: {0}")]
     Protocol(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
 }
 
 enum Reply {
@@ -70,6 +72,7 @@ fn error_parts(error: ClientError) -> (String, String) {
         ClientError::Timeout => ("timeout".into(), "request timed out".into()),
         ClientError::Core { code, message } => (code, message),
         ClientError::Protocol(message) => ("protocol".into(), message),
+        ClientError::InvalidInput(message) => ("invalid".into(), message),
     }
 }
 fn wire_code(code: ErrorCode) -> &'static str {
@@ -230,6 +233,7 @@ fn voice_unsupported() -> ClientError {
 }
 
 fn gate_voice_command(cmd: VoiceCmd, epoch: u64, minor: u64) -> Option<VoiceCmd> {
+    if cmd.ack.is_closed() { return None; }
     let error = if cmd.epoch != epoch { Some(ClientError::Offline) }
         else if minor < VOICE_MINOR { Some(voice_unsupported()) }
         else { None };
@@ -798,12 +802,13 @@ impl ControlClient {
         let (ack, result) = oneshot::channel();
         tokio::time::timeout(VOICE_ENQUEUE_TIMEOUT, self.voice_cmds.send(VoiceCmd { epoch, kind, ack }))
             .await.map_err(|_| ClientError::Timeout)?.map_err(|_| ClientError::Offline)?;
-        result.await.map_err(|_| ClientError::Offline)?
+        tokio::time::timeout(VOICE_ENQUEUE_TIMEOUT, result).await
+            .map_err(|_| ClientError::Timeout)?.map_err(|_| ClientError::Offline)?
     }
     /// Send at most one second of PCM16, returning the next sequence number.
     pub async fn send_audio(&self, stream_id: u32, seq: u32, pcm: &[i16], last: bool) -> Result<u32, ClientError> {
         if pcm.len() > SAMPLE_RATE as usize {
-            return Err(ClientError::Core { code: "invalid".into(), message: "audio exceeds one second".into() });
+            return Err(ClientError::InvalidInput("audio exceeds one second".into()));
         }
         let (frames, next) = voice_frames(stream_id, seq, pcm, last)?;
         self.voice_cmd(VoiceCmdKind::Frames(frames)).await?;
@@ -1037,6 +1042,7 @@ async fn run(
             let mut pending: HashMap<String, Reply> = HashMap::new();
             let mut voice_refs = VecDeque::new();
             let mut unmatched_errors = 0u64;
+            let mut unmatched_last_log: Option<tokio::time::Instant> = None;
             let mut speak_stream = None;
             let sync_id = match initial_id(next_id(), &state) {
                 Ok(id) => id,
@@ -1160,8 +1166,14 @@ async fn run(
                                             (Reply::Chat(tx), Message::Error(e)) => { let (code, message) = error_parts(ClientError::Core { code: wire_code(e.code).into(), message: e.message }); let _ = tx.send(ChatReply { turn_id: None, event: ChatEvent::Error { code, message } }); }
                                             (Reply::Chat(tx), _) => { let _ = tx.send(ChatReply { turn_id: None, event: ChatEvent::Error { code: "protocol".into(), message: "unexpected chat response".into() } }); }
                                         }
-                                    } else if matches!(&env.message, Message::Error(_)) {
+                                    } else if let Message::Error(error) = &env.message {
                                         unmatched_errors = unmatched_errors.saturating_add(1);
+                                        let now = tokio::time::Instant::now();
+                                        if unmatched_last_log.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(10)) {
+                                            let message: String = error.message.chars().take(200).flat_map(char::escape_default).collect();
+                                            eprintln!("unmatched core error: {}: {} (count={unmatched_errors})", wire_code(error.code), message);
+                                            unmatched_last_log = Some(now);
+                                        }
                                     }
                                 }
                             },
@@ -1199,6 +1211,34 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn voice_enqueue_timeout_when_queue_is_full() {
+        let (mut client, _requests, _cancellations) = chat_test_client();
+        let (tx, mut rx) = mpsc::channel(1);
+        let (_epoch, epoch_rx) = watch::channel(Some(1));
+        client.voice_cmds = tx;
+        client.voice_epoch = epoch_rx;
+        let (ack, _result) = oneshot::channel();
+        assert!(client.voice_cmds.try_send(VoiceCmd { epoch: 1, kind: VoiceCmdKind::Msg(Message::ControlVoiceSet(nova_proto::ControlVoiceSet { speak: false })), ack }).is_ok());
+        assert_eq!(client.set_voice(true).await, Err(ClientError::Timeout));
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn voice_ack_timeout_drops_expired_command() {
+        let (mut client, _requests, _cancellations) = chat_test_client();
+        let (tx, mut rx) = mpsc::channel(1);
+        let (_epoch, epoch_rx) = watch::channel(Some(1));
+        client.voice_cmds = tx;
+        client.voice_epoch = epoch_rx;
+        let task = tokio::spawn(async move { client.set_voice(true).await });
+        let command = rx.recv().await.unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(tokio::time::timeout(Duration::from_millis(10), task).await.expect("ack wait must be bounded").unwrap(), Err(ClientError::Timeout));
+        assert!(gate_voice_command(command, 1, VOICE_MINOR).is_none(), "expired command must not be sent later");
+    }
 
     #[tokio::test]
     async fn voice_queue_rejects_stale_epoch_and_minor_eight() {

@@ -1616,6 +1616,34 @@ async fn esp_tts_failure_falls_back_to_text() {
     brain.abort(); server.shutdown().await; drop_connections.abort();
 }
 
+#[tokio::test]
+async fn connection_refused_tts_finishes_with_error() {
+    let bound = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = bound.local_addr().unwrap().port();
+    drop(bound);
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let brain = spoken_test_brain(&server);
+    voice_set(&mut client, true).await;
+    send_turn(&mut client, "tts-refused", None).await;
+    spoken_final(&mut client).await;
+    let sid = spoken_start(&mut client).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match client.next().await.unwrap() {
+                Event::Frame(_) => panic!("unexpected audio"),
+                Event::Message(e) => if let Message::ControlSpeakEnd(end) = e.message {
+                    assert_eq!(end.stream_id, sid);
+                    assert_eq!(end.reason.as_deref(), Some("error"));
+                    break;
+                },
+                _ => {}
+            }
+        }
+    }).await.unwrap();
+    brain.abort();
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn voice_off_at_short_stream_completion_has_one_end() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

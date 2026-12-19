@@ -8,6 +8,17 @@ use tokio::net::TcpListener;
 
 const MAX_VOICE_REFS: usize = 16;
 
+#[test]
+fn unmatched_core_errors_emit_rate_limited_diagnostic() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "voice_roundtrip", "--nocapture"])
+        .output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "voice fixture failed: {stderr}");
+    assert!(stderr.contains("unmatched core error: denied: 0"), "missing diagnostic: {stderr}");
+    assert_eq!(stderr.matches("unmatched core error:").count(), 1, "diagnostic must be rate-limited: {stderr}");
+}
+
 #[tokio::test]
 async fn voice_roundtrip() {
     assert_eq!(VOICE_MAX_SECONDS, 30);
@@ -93,7 +104,14 @@ async fn voice_roundtrip() {
         });
         result.unwrap();
         assert_eq!(voice.recv().await.unwrap(), VoiceEvent::VoiceRejected { command: VoiceCommandKind::SetVoice, stream_id: None, code: "unsupported".into(), message: "no audio".into() });
-        assert!(matches!(client.send_audio(7, 0, &vec![0; 16001], false).await, Err(nova_control_core::ClientError::Core { code, .. }) if code == "invalid"));
+        // nova-link refusal uses this correlated error shape; it must surface as a voice rejection.
+        let (result, ()) = tokio::join!(client.set_voice(true), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!() };
+            session.send(&Envelope::new("gate-refusal", "core", Some(request.id.clone()), Message::Error(ErrorPayload { code: ErrorCode::Unsupported, message: "unsupported".into(), r#ref: Some(request.id) }))).await.unwrap();
+        });
+        result.unwrap();
+        assert_eq!(voice.recv().await.unwrap(), VoiceEvent::VoiceRejected { command: VoiceCommandKind::SetVoice, stream_id: None, code: "unsupported".into(), message: "unsupported".into() });
+        assert_eq!(client.send_audio(7, 0, &vec![0; 16001], false).await, Err(nova_control_core::ClientError::InvalidInput("audio exceeds one second".into())));
         assert!(client.send_audio(7, u32::MAX, &[0], true).await.is_err());
         for kind in 0..3 {
             let (result, ()) = tokio::join!(async {

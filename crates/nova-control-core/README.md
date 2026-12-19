@@ -4,13 +4,14 @@
 
 Voice requires negotiated protocol minor 9 or later. `listen_start` requests a
 PCM16, 16 kHz mono stream; `send_audio` sends 20 ms frames and returns the next
-sequence number. Each call accepts at most one second (16,000 samples); callers
-should send 20 ms chunks. `listen_cancel`, `speak_cancel`, and `speak_done` control
+sequence number. Each call accepts at most one second (16,000 samples); larger calls return
+`ClientError::InvalidInput` locally. Callers should send 20 ms chunks. `listen_cancel`, `speak_cancel`, and `speak_done` control
 streams. These three commands and `set_voice` are fire-and-forget: they succeed once
 written, and a correlated core error arrives as `VoiceEvent::VoiceRejected`, carrying
 `command` (`VoiceCommandKind`) and `stream_id` (`None` for `SetVoice`). Only the
-16 most recent outstanding command references are tracked; errors for older references
-are silently dropped. `subscribe_voice` receives `VoiceEvent::ListenEnded` with the
+16 most recent outstanding command references are tracked; unmatched core errors are logged
+with a rate limit and are not delivered to voice subscribers. Enqueue and write-ack waits are
+bounded; a write already in progress may still complete after a timeout. `subscribe_voice` receives `VoiceEvent::ListenEnded` with the
 stream ID and wire reason (`limit`, `cancelled`, `error`, or `unknown`), final
 transcripts, and speech start, audio, and end events; lagging subscribers can miss events. The ESP client can mirror
 the same protocol without additional codecs.
@@ -29,7 +30,7 @@ identity is rotated and its binding removed. In either case status is `Pending`.
 `ControlClient::connect` starts a reconnecting control link. Its attention API lists
 and resolves items and broadcasts push notifications; each connection also emits a
 synthetic change with fresh counts. `connection_state` watches link status and
-requests return typed offline, timeout, core, or protocol errors. Core error codes are
+requests return typed offline, timeout, invalid-input, core, or protocol errors. Core error codes are
 wire strings, including the client-side `refused` fallback. `ask` returns a
 stream of tool, text, final, and error events. Dropping an unfinished stream attempts a
 non-blocking cancellation; with pre-minor-6 cores the client disconnects instead. A full
