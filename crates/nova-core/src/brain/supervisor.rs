@@ -103,7 +103,6 @@ async fn run(
     let mut failed_starts = 0u32;
     // A client can become ready briefly and still crash repeatedly before becoming healthy.
     let mut early_exits = 0u32;
-    let mut previous_selection: Option<(String, String)> = None;
     loop {
         if *shutdown.borrow() {
             break;
@@ -133,17 +132,8 @@ async fn run(
         let mut requested_restart = false;
         let started = Instant::now();
         let spawn_sequence = crate::brain::client::next_spawn_sequence();
-        let failed_selection = fallback.borrow().clone();
-        let mut launched_selection = None;
-        match spawn(&env, &mut missing_prompt_logged, failed_selection.as_ref()) {
-            Ok((mut child, selected, stored)) => {
-                if previous_selection != stored {
-                    failed_starts = 0;
-                    early_exits = 0;
-                    previous_selection = stored.clone();
-                    if failed_selection.is_some() && failed_selection != stored { fallback.send_replace(None); }
-                }
-                launched_selection = selected;
+        match spawn(&env, &mut missing_prompt_logged) {
+            Ok(mut child) => {
                 let stdin = child.stdin.take().expect("piped stdin");
                 let stdout = child.stdout.take().expect("piped stdout");
                 let stderr = child.stderr.take().expect("piped stderr");
@@ -164,7 +154,7 @@ async fn run(
                 });
                 let client = BrainClient::new(stdout, stdin).with_spawned_at(started).with_spawn_sequence(spawn_sequence).with_sessions(env.root.join("sessions"));
                 let stopping = tokio::select! {
-                    result = client.check_state_and_compaction() => {
+                    result = initialize(&client, &env, &fallback) => {
                         match result {
                             Ok(_) => {
                                 initialized = true;
@@ -227,13 +217,6 @@ async fn run(
         }
         if failed_starts >= MAX_FAILED_STARTS || early_exits >= MAX_FAILED_STARTS {
             status.send_replace(BrainStatus::Failing);
-            if let Some(selected) = launched_selection {
-                eprintln!("brain persisted model failed repeatedly; falling back to defaults");
-                fallback.send_replace(Some(selected));
-                failed_starts = 0;
-                early_exits = 0;
-                backoff = initial;
-            }
         }
         if launcher_status(&env) == BrainStatus::NotSetUp {
             status.send_if_modified(|current| {
@@ -253,11 +236,42 @@ async fn run(
     }
 }
 
+async fn initialize(client: &BrainClient, env: &BrainEnv, fallback: &watch::Sender<Option<(String, String)>>) -> Result<(), super::client::BrainError> {
+    let default_state = client.check_state_and_compaction().await?;
+    let state = env.root.parent().and_then(std::path::Path::parent);
+    let selection = match state.map(crate::services::settings::get_brain) {
+        Some(Ok(selection)) => selection,
+        Some(Err(error)) => { eprintln!("brain model settings unavailable: {error}"); None },
+        None => None,
+    };
+    if let Some((model, level)) = selection {
+        let result = async {
+            let (provider, id) = model.split_once('/').ok_or_else(|| super::client::BrainError::Protocol("invalid configured model".into()))?;
+            client.command(serde_json::json!({"type":"set_model", "provider":provider, "modelId":id})).await?;
+            if let Err(error) = client.command(serde_json::json!({"type":"set_thinking_level", "level":level})).await {
+                if let (Some(provider), Some(id)) = (default_state["model"]["provider"].as_str(), default_state["model"]["id"].as_str()) {
+                    if let Err(restore) = client.command(serde_json::json!({"type":"set_model", "provider":provider, "modelId":id})).await {
+                        eprintln!("brain: default model restoration failed: {restore}");
+                    } else if let Some(level) = default_state["thinkingLevel"].as_str() {
+                        if let Err(restore) = client.command(serde_json::json!({"type":"set_thinking_level", "level":level})).await { eprintln!("brain: default thinking restoration failed: {restore}"); }
+                    }
+                } else { eprintln!("brain: default model restoration unavailable"); }
+                return Err(error);
+            }
+            Ok::<_, super::client::BrainError>(())
+        }.await;
+        match result {
+            Ok(()) => { fallback.send_replace(None); },
+            Err(error) => { eprintln!("brain: configured model could not be applied: {error}"); fallback.send_replace(Some((model, level))); },
+        }
+    } else { fallback.send_replace(None); }
+    Ok(())
+}
+
 fn spawn(
     env: &BrainEnv,
     missing_prompt_logged: &mut bool,
-    fallback: Option<&(String, String)>,
-) -> std::io::Result<(tokio::process::Child, Option<(String, String)>, Option<(String, String)>)> {
+) -> std::io::Result<tokio::process::Child> {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -267,7 +281,7 @@ fn spawn(
     fs::create_dir_all(&work)?;
     #[cfg(unix)]
     fs::set_permissions(&work, fs::Permissions::from_mode(0o700))?;
-    let (mut command, selected, stored) = rpc_command_with_fallback(env, &sessions, missing_prompt_logged, fallback)?;
+    let mut command = rpc_command(env, &sessions, missing_prompt_logged)?;
     command
         .current_dir(work)
         .stdin(Stdio::piped())
@@ -275,39 +289,16 @@ fn spawn(
         .stderr(Stdio::piped());
     let mut command = tokio::process::Command::from(command);
     command.kill_on_drop(true);
-    retry_busy(|| command.spawn()).map(|child| (child, selected, stored))
+    retry_busy(|| command.spawn())
 }
 
-#[cfg(test)]
 fn rpc_command(
     env: &BrainEnv,
     sessions: &std::path::Path,
     missing_prompt_logged: &mut bool,
 ) -> std::io::Result<std::process::Command> {
-    rpc_command_with_fallback(env, sessions, missing_prompt_logged, None).map(|(command, _, _)| command)
-}
-
-fn rpc_command_with_fallback(
-    env: &BrainEnv,
-    sessions: &std::path::Path,
-    missing_prompt_logged: &mut bool,
-    fallback: Option<&(String, String)>,
-) -> std::io::Result<(std::process::Command, Option<(String, String)>, Option<(String, String)>)> {
-    let state = env.root.parent().and_then(std::path::Path::parent)
-        .ok_or_else(|| std::io::Error::other("brain root has no state directory"))?;
-    let brain = match crate::services::settings::get_brain(state) {
-        Ok(brain) => brain,
-        Err(error) => {
-            eprintln!("brain model settings unavailable; launching with defaults: {error}");
-            None
-        }
-    };
     let mut command = env.command(["--mode", "rpc"]);
     command.arg("--session-dir").arg(sessions).arg("--continue");
-    let selected = brain.clone().filter(|value| Some(value) != fallback);
-    if let Some((model, level)) = &selected {
-        command.arg("--model").arg(model).arg("--thinking").arg(level);
-    }
     let prompt = env
         .root
         .parent()
@@ -322,7 +313,7 @@ fn rpc_command_with_fallback(
         );
         *missing_prompt_logged = true;
     }
-    Ok((command, selected, brain))
+    Ok(command)
 }
 
 #[cfg(test)]
@@ -346,13 +337,13 @@ mod tests {
     }
 
     #[test]
-    fn rpc_arguments_include_persisted_brain_model() {
+    fn rpc_arguments_do_not_include_persisted_brain_model() {
         let temp = tempfile::tempdir().unwrap();
         let env = BrainEnv::new(temp.path());
         crate::services::settings::set_brain(temp.path(), "provider/model", "high").unwrap();
         let cmd = rpc_command(&env, &env.root.join("sessions"), &mut false).unwrap();
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
-        assert!(args.windows(4).any(|w| w == ["--model", "provider/model", "--thinking", "high"]), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "--model" || arg == "--thinking"), "{args:?}");
     }
 
     #[test]

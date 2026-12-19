@@ -18,6 +18,7 @@ if [ -f "$HOME/gate" ]; then
   while [ ! -f "$HOME/release" ]; do sleep 0.01; done
 fi
 while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$HOME/commands"
   case "$line" in
     *crash*) exit 7 ;;
     *get_state*) [ ! -f "$HOME/stall" ] || continue; id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); printf '{"id":%s,"type":"response","command":"get_state","success":true,"data":{"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}}\n' "$id" ;;
@@ -37,17 +38,18 @@ async fn some(rx: &mut watch::Receiver<Option<nova_core::brain::client::BrainCli
 }
 
 #[tokio::test]
-async fn invalid_persisted_model_falls_back_to_default_launch() {
+async fn startup_reapplies_selection_before_ready() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("settings.json"), r#"{"persona":"neutral","brain_model":"p/bad","brain_thinking":"high"}"#).unwrap();
+        std::fs::write(dir.path().join("settings.json"), r#"{"persona":"neutral","brain_model":"p/good","brain_thinking":"high"}"#).unwrap();
         let env = BrainEnv::new(dir.path());
         launcher(&env);
         std::fs::write(env.launcher(), r##"#!/bin/sh
 printf '%s\n' "$*" >> "$HOME/attempts"
-case " $* " in *' --model '*) exit 7 ;; esac
 while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$HOME/commands"
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in *set_thinking_level*) touch "$HOME/waiting"; while [ ! -f "$HOME/release" ]; do sleep 0.01; done ;; esac
   printf '{"id":%s,"type":"response","success":true,"data":{"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}}\n' "$id"
 done
 "##).unwrap();
@@ -55,14 +57,43 @@ done
         let (shutdown, rx) = watch::channel(false);
         let supervisor = BrainSupervisor::start_with_backoff(env, rx, Duration::from_millis(20), Duration::from_millis(40), Duration::from_secs(300));
         let mut clients = supervisor.watch();
+        while !root.join("waiting").exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert!(supervisor.client().is_none());
+        let commands = fs::read_to_string(root.join("commands")).unwrap();
+        let model = commands.lines().find(|line| line.contains("set_model")).unwrap();
+        let model: serde_json::Value = serde_json::from_str(model).unwrap();
+        assert_eq!(model["provider"], "p"); assert_eq!(model["modelId"], "good");
+        let level = commands.lines().find(|line| line.contains("set_thinking_level")).unwrap();
+        let level: serde_json::Value = serde_json::from_str(level).unwrap(); assert_eq!(level["level"], "high");
+        fs::write(root.join("release"), "").unwrap();
         some(&mut clients).await;
         let attempts = std::fs::read_to_string(root.join("attempts")).unwrap();
-        let lines: Vec<_> = attempts.lines().collect();
-        assert_eq!(lines.iter().filter(|s| s.contains("--model p/bad")).count(), 3);
-        assert!(!lines.last().unwrap().contains("--model"));
-        assert!(std::fs::read_to_string(dir.path().join("settings.json")).unwrap().contains("p/bad"));
+        assert!(!attempts.contains("--model")); assert!(!attempts.contains("--thinking"));
+        supervisor.restart();
+        clients.wait_for(|value| value.is_none()).await.unwrap();
+        some(&mut clients).await;
+        let commands = fs::read_to_string(root.join("commands")).unwrap();
+        assert_eq!(commands.lines().filter(|line| line.contains("set_model")).count(), 2);
+        assert_eq!(commands.lines().filter(|line| line.contains("set_thinking_level")).count(), 2);
         shutdown.send(true).unwrap();
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_without_selection_sends_no_model_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = BrainEnv::new(dir.path());
+    launcher(&env);
+    let root = env.root.clone();
+    let (shutdown, rx) = watch::channel(false);
+    let supervisor = BrainSupervisor::start_with_backoff(env, rx, Duration::from_millis(20), Duration::from_millis(40), Duration::from_secs(300));
+    let mut clients = supervisor.watch();
+    tokio::time::timeout(Duration::from_secs(5), some(&mut clients)).await.unwrap();
+    let commands = fs::read_to_string(root.join("commands")).unwrap();
+    assert!(!commands.contains("set_model"));
+    assert!(!commands.contains("set_thinking_level"));
+    assert!(supervisor.fallback_handle().borrow().is_none());
+    shutdown.send(true).unwrap();
 }
 
 #[tokio::test]

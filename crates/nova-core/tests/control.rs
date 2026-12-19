@@ -576,9 +576,9 @@ async fn fallback_selection_retry(selected: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, r##"#!/bin/sh
 printf '%s\n' "$*" >> "$HOME/attempts"
-case " $* " in *' --model '*) [ -f "$HOME/repaired" ] || exit 7 ;; esac
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in *set_model*) if [ ! -f "$HOME/repaired" ]; then printf '{"id":%s,"type":"response","success":false,"error":"missing model"}\n' "$id"; continue; fi ;; esac
   case "$line" in
     *get_available_models*) data='{"models":[{"provider":"p","id":"good","name":"Good","reasoning":true},{"provider":"p","id":"bad","name":"Bad","reasoning":true}]}' ;;
     *get_available_thinking_levels*) data='{"levels":["off","high"]}' ;;
@@ -595,7 +595,7 @@ done
             let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
             if let Message::ControlBrainOptionsResult(options) = reply.message {
                 assert_eq!(options.current.unwrap().model, "good");
-                assert_eq!(options.fallback.as_deref(), Some("the configured model failed to start; running with defaults"));
+                assert_eq!(options.fallback.as_deref(), Some("the configured model could not be applied; running with defaults"));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;

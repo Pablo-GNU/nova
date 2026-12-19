@@ -2328,7 +2328,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
             } else {
                 match request.message {
                     Message::ControlBrainOptionsGet(_) => brain::options(client, status).await.map(|mut options| {
-                        if fallback.borrow().is_some() { options.fallback = Some("the configured model failed to start; running with defaults".into()); }
+                        if fallback.borrow().is_some() { options.fallback = Some("the configured model could not be applied; running with defaults".into()); }
                         Message::ControlBrainOptionsResult(options)
                     }),
                     Message::ControlBrainModelSet(request) => {
