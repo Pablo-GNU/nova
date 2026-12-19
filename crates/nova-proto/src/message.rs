@@ -940,6 +940,7 @@ pub enum ErrorCode {
     Denied,
     Timeout,
     Offline,
+    Unavailable,
     Invalid,
     AlreadyBound,
     Internal,

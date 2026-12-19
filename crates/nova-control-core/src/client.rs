@@ -78,6 +78,7 @@ fn wire_code(code: ErrorCode) -> &'static str {
         ErrorCode::Denied => "denied",
         ErrorCode::Timeout => "timeout",
         ErrorCode::Offline => "offline",
+        ErrorCode::Unavailable => "unavailable",
         ErrorCode::Invalid => "invalid",
         ErrorCode::AlreadyBound => "already_bound",
         ErrorCode::Internal => "internal",
@@ -155,6 +156,13 @@ fn route_turn_event(envelope: &Envelope, pending: &mut HashMap<String, Reply>, t
 
 fn route_settings(envelope: &Envelope, tx: &broadcast::Sender<nova_proto::ControlSettingsChanged>) -> bool {
     if let Message::ControlSettingsChanged(change) = &envelope.message {
+        if envelope.r#ref.is_none() && envelope.refusal().is_none() { let _ = tx.send(change.clone()); }
+        true
+    } else { false }
+}
+
+fn route_brain_model(envelope: &Envelope, tx: &broadcast::Sender<nova_proto::ControlBrainModel>) -> bool {
+    if let Message::ControlBrainModelChanged(change) = &envelope.message {
         if envelope.r#ref.is_none() && envelope.refusal().is_none() { let _ = tx.send(change.clone()); }
         true
     } else { false }
@@ -276,6 +284,7 @@ pub struct ControlClient {
     turns: broadcast::Sender<nova_proto::ControlTurnEvent>,
     conversation: broadcast::Sender<nova_proto::ControlConversationChanged>,
     settings: broadcast::Sender<nova_proto::ControlSettingsChanged>,
+    brain_model: broadcast::Sender<nova_proto::ControlBrainModel>,
     presence: mpsc::Sender<bool>,
     voice: broadcast::Sender<VoiceEvent>,
     voice_cmds: mpsc::Sender<VoiceCmd>,
@@ -350,6 +359,7 @@ impl ControlClient {
         let (turns, _) = broadcast::channel(64);
         let (conversation, _) = broadcast::channel(64);
         let (settings, _) = broadcast::channel(64);
+        let (brain_model, _) = broadcast::channel(64);
         let (presence, presence_rx) = mpsc::channel(64);
         let (voice, _) = broadcast::channel(256);
         let (voice_cmds, voice_rx) = mpsc::channel(64);
@@ -361,7 +371,7 @@ impl ControlClient {
             rx,
             cancel_rx,
             state_tx,
-            (attention.clone(), chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), presence_rx, voice.clone(), voice_rx, voice_epoch_tx),
+            (attention.clone(), chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), brain_model.clone(), presence_rx, voice.clone(), voice_rx, voice_epoch_tx),
         ));
         Ok(Self {
             requests,
@@ -372,6 +382,7 @@ impl ControlClient {
             turns,
             conversation,
             settings,
+            brain_model,
             presence,
             voice,
             voice_cmds,
@@ -489,6 +500,29 @@ impl ControlClient {
             },
         ))
     }
+    /// Fetch brain model choices.
+    pub async fn brain_options_get(&self) -> Result<nova_proto::ControlBrainOptionsResult, ClientError> {
+        let reply = self.request(Message::ControlBrainOptionsGet(nova_proto::ControlBrainOptionsGet {})).await?;
+        if Envelope::new("", "", None, reply.clone()).refusal().is_none() {
+            if let Message::ControlBrainOptionsResult(result) = reply { return Ok(result); }
+        }
+        Err(ClientError::Protocol("unexpected brain options reply".into()))
+    }
+
+    /// Select a brain model and thinking level.
+    pub async fn brain_model_set(&self, provider: &str, model: &str, level: &str) -> Result<nova_proto::ControlBrainModel, ClientError> {
+        let selection = nova_proto::ControlBrainModel { provider: provider.into(), model: model.into(), level: level.into() };
+        let message = Message::ControlBrainModelSet(selection.clone());
+        if let Some(code) = Envelope::new("", "", None, message.clone()).refusal() { return Err(refusal_error(code)); }
+        let reply = self.request(message).await?;
+        if Envelope::new("", "", None, reply.clone()).refusal().is_none() {
+            if let Message::ControlBrainModelResult(result) = reply {
+                if result == selection { return Ok(result); }
+            }
+        }
+        Err(ClientError::Protocol("unexpected brain model reply".into()))
+    }
+
     /// Read the core-wide brain persona.
     pub async fn settings_get(&self) -> Result<String, ClientError> {
         self.settings_request(Message::ControlSettingsGet(nova_proto::ControlSettingsGet {}), None).await
@@ -735,6 +769,11 @@ impl ControlClient {
     }
 
     /// Subscribe to persona changes; lagging receivers miss events.
+    /// Subscribe to unsolicited brain model changes.
+    pub fn subscribe_brain_model(&self) -> broadcast::Receiver<nova_proto::ControlBrainModel> {
+        self.brain_model.subscribe()
+    }
+
     pub fn subscribe_settings(&self) -> broadcast::Receiver<nova_proto::ControlSettingsChanged> {
         self.settings.subscribe()
     }
@@ -964,13 +1003,14 @@ async fn run(
         broadcast::Sender<nova_proto::ControlTurnEvent>,
         broadcast::Sender<nova_proto::ControlConversationChanged>,
         broadcast::Sender<nova_proto::ControlSettingsChanged>,
+        broadcast::Sender<nova_proto::ControlBrainModel>,
         mpsc::Receiver<bool>,
         broadcast::Sender<VoiceEvent>,
         mpsc::Receiver<VoiceCmd>,
         watch::Sender<Option<u64>>,
     ),
 ) {
-    let (attention, chat_push, turns, conversation, settings, mut presence_rx, voice, mut voice_rx, voice_epoch) = channels;
+    let (attention, chat_push, turns, conversation, settings, brain_model, mut presence_rx, voice, mut voice_rx, voice_epoch) = channels;
     let mut epoch = 0u64;
     let mut attempt = 0u32;
     loop {
@@ -1089,6 +1129,7 @@ async fn run(
                             Ok(Event::Message(env)) => {
                                 if route_voice(&env, &voice, &mut speak_stream, &mut voice_refs) { continue; }
                                 if route_settings(&env, &settings) { continue; }
+                                if route_brain_model(&env, &brain_model) { continue; }
                                 if let Message::ControlConversationChanged(change) = &env.message {
                                     if env.r#ref.is_none() && env.refusal().is_none() { let _ = conversation.send(change.clone()); }
                                     continue;
@@ -1193,7 +1234,7 @@ mod tests {
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
         let (turns, mut events) = broadcast::channel(4);
-        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let mut stream = client.ask_with_turns("hello", None).await;
         let request = rx.recv().await.unwrap();
         let id = request.id.unwrap();
@@ -1217,7 +1258,7 @@ mod tests {
             chat_push: broadcast::channel(1).0,
             turns: broadcast::channel(1).0,
             conversation: broadcast::channel(1).0,
-            settings: broadcast::channel(1).0,
+            settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0,
             presence: mpsc::channel(1).0,
             voice: broadcast::channel(1).0,
             voice_cmds: mpsc::channel(1).0,
@@ -1299,6 +1340,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn brain_model_changed_routes_valid_unsolicited_events() {
+        let (tx, mut rx) = broadcast::channel(4);
+        let selection = nova_proto::ControlBrainModel { provider: "p".into(), model: "m".into(), level: "high".into() };
+        let event = Envelope::new("event", "core", None, Message::ControlBrainModelChanged(selection.clone()));
+        assert!(route_brain_model(&event, &tx));
+        assert_eq!(rx.recv().await.unwrap(), selection);
+        let invalid = Envelope::new("event", "core", Some("ref".into()), Message::ControlBrainModelChanged(selection));
+        assert!(route_brain_model(&invalid, &tx));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn brain_model_requests_round_trip() {
+        let (client, mut requests, _) = chat_test_client();
+        let options = nova_proto::ControlBrainOptionsResult { models: vec![], current: None, levels: vec![] };
+        let selection = nova_proto::ControlBrainModel { provider: "p".into(), model: "m".into(), level: "high".into() };
+        let server = async {
+            let request = requests.recv().await.unwrap();
+            assert!(matches!(request.message, Message::ControlBrainOptionsGet(_)));
+            let Reply::Single(tx) = request.reply else { panic!() };
+            tx.send(Ok(Message::ControlBrainOptionsResult(options.clone()))).unwrap();
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.message, Message::ControlBrainModelSet(selection.clone()));
+            let Reply::Single(tx) = request.reply else { panic!() };
+            tx.send(Ok(Message::ControlBrainModelResult(selection.clone()))).unwrap();
+        };
+        let calls = async {
+            assert_eq!(client.brain_options_get().await.unwrap(), options);
+            assert_eq!(client.brain_model_set("p", "m", "high").await.unwrap(), selection);
+            assert!(client.brain_model_set("", "m", "high").await.is_err());
+        };
+        tokio::join!(server, calls);
+    }
+
+    #[tokio::test]
     async fn settings_requests_and_push_routing() {
         let (client, mut requests, _) = chat_test_client();
         let mut changes = client.subscribe_settings();
@@ -1329,7 +1405,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
         let new: nova_proto::Value = r#"{"id":"new"}"#.parse().unwrap();
         let old: nova_proto::Value = r#"{"id":"old","messages":[{"role":"user","text":"hi"},{"role":"assistant","text":"hello"}]}"#.parse().unwrap();
@@ -1362,7 +1438,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { requests, cancellations, state, attention, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let id: nova_proto::Value = r#"{"id":"i"}"#.parse().unwrap();
         let switch: nova_proto::Value = r#"{"id":"i","messages":[]}"#.parse().unwrap();
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();

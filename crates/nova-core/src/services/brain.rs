@@ -9,6 +9,39 @@ fn unavailable_message(status: BrainStatus) -> &'static str {
     }
 }
 
+/// Fetch live model metadata without acquiring the conversation turn gate.
+pub async fn options(client: Option<BrainClient>, status: BrainStatus) -> Result<nova_proto::ControlBrainOptionsResult, ServiceError> {
+    let error = |code: &str, message: &str| ServiceError { code: code.into(), message: message.into() };
+    let client = client.ok_or_else(|| error("unavailable", unavailable_message(status)))?;
+    let rpc_error = |e: crate::brain::client::BrainError| match e {
+        crate::brain::client::BrainError::Closed => error("unavailable", "brain connection closed"),
+        crate::brain::client::BrainError::Timeout => error("timeout", "brain operation timed out"),
+        crate::brain::client::BrainError::Command(message) if message.contains("busy") => error("busy", "brain is busy"),
+        _ => error("internal", "brain options query failed"),
+    };
+    let models = client.command(serde_json::json!({"type":"get_available_models"})).await.map_err(rpc_error)?;
+    let state = client.command(serde_json::json!({"type":"get_state"})).await.map_err(rpc_error)?;
+    let levels = client.command(serde_json::json!({"type":"get_available_thinking_levels"})).await.map_err(rpc_error)?;
+    let invalid = || error("internal", "invalid brain options result");
+    let models = serde_json::from_value(models.get("models").cloned().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let levels = serde_json::from_value(levels.get("levels").cloned().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let current = if state.get("model").is_none_or(serde_json::Value::is_null) {
+        None
+    } else {
+        let model = &state["model"];
+        Some(nova_proto::ControlBrainModel {
+            provider: model["provider"].as_str().ok_or_else(invalid)?.into(),
+            model: model["id"].as_str().ok_or_else(invalid)?.into(),
+            level: state["thinkingLevel"].as_str().ok_or_else(invalid)?.into(),
+        })
+    };
+    let result = nova_proto::ControlBrainOptionsResult { models, current, levels };
+    if nova_proto::Envelope::new("", "", None, nova_proto::Message::ControlBrainOptionsResult(result.clone())).refusal().is_some() {
+        return Err(invalid());
+    }
+    Ok(result)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum BrainEvent {
     Tool { name: String },

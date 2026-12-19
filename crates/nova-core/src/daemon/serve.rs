@@ -1495,6 +1495,8 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
             | "control.speak.done"
             | "control.settings.get"
             | "control.settings.set"
+            | "control.brain.options.get"
+            | "control.brain.model.set"
             | "control.brain.list"
             | "control.brain.new"
             | "control.brain.switch"
@@ -2283,6 +2285,48 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                     })
             } else {
                 match request.message {
+                    Message::ControlBrainOptionsGet(_) => brain::options(client, status).await.map(Message::ControlBrainOptionsResult),
+                    Message::ControlBrainModelSet(request) => {
+                        match brain::options(client, status).await {
+                            Err(error) => Err(error),
+                            Ok(options) => {
+                                let selected = options.models.iter().find(|m| m.provider == request.provider && m.id == request.model);
+                                let level_known = options.current.as_ref().is_some_and(|c| c.provider == request.provider && c.model == request.model);
+                                if selected.is_none() || selected.is_some_and(|m| !m.reasoning && request.level != "off")
+                                    || (level_known && !options.levels.contains(&request.level)) {
+                                    Err(ServiceError { code: "invalid".into(), message: "unknown brain model or unsupported thinking level".into() })
+                                } else {
+                                    let turns = turns.clone();
+                                    let shared = shared.clone();
+                                    let id = id.to_owned();
+                                    tokio::task::spawn_blocking(move || {
+                                        let settings = turns.settings();
+                                        let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
+                                        let model = format!("{}/{}", request.provider, request.model);
+                                        let old = crate::services::settings::get_brain(&settings.state)
+                                            .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })?;
+                                        if old.as_ref() != Some(&(model.clone(), request.level.clone())) {
+                                            crate::services::settings::set_brain(&settings.state, &model, &request.level)
+                                                .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })?;
+                                            let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id).as_audit(), action: "settings.brain_model.set".into(), target_node: None, params_json: serde_json::json!({"provider":request.provider,"model":request.model,"level":request.level}).to_string(), outcome: "ok".into() };
+                                            let audit_result = match shared.lock() {
+                                                Ok(guard) => guard.0.append_audit(&audit).map_err(|e| e.to_string()),
+                                                Err(_) => Err("audit lock poisoned".into()),
+                                            };
+                                            if let Err(error) = audit_result { eprintln!("settings brain model audit failed: actor={}: {error}", audit.actor); }
+                                            turns.request_settings_restart();
+                                            let event = Envelope::new("brain-model-changed", "core", None, Message::ControlBrainModelChanged(request.clone()));
+                                            let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                            for control in guard.7.values().filter(|control| control.minor >= nova_proto::BRAIN_MODEL_MINOR) {
+                                                if let Err(mpsc::error::TrySendError::Full(_)) = control.sender.try_send(event.clone()) { eprintln!("control {}: brain model change dropped: outbound queue full", control.id); }
+                                            }
+                                        }
+                                        Ok(Message::ControlBrainModelResult(request))
+                                    }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result)
+                                }
+                            }
+                        }
+                    },
                     Message::ControlSettingsGet(_) => {
                         let turns = turns.clone();
                         tokio::task::spawn_blocking(move || {

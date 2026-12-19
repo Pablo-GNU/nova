@@ -337,6 +337,120 @@ async fn control_resolve_audits_actor() {
 }
 
 #[tokio::test]
+async fn brain_options_list_live_models() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (_tmp, _store, server, mut client) = chat_fixture().await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let fake = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let command: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let data = match command["type"].as_str().unwrap() {
+                "get_available_models" => serde_json::json!({"models":[{"provider":"p","id":"m","name":"Model","reasoning":true}]}),
+                "get_state" => serde_json::json!({"model":{"provider":"p","id":"m"},"thinkingLevel":"high"}),
+                "get_available_thinking_levels" => serde_json::json!({"levels":["off","high"]}),
+                other => panic!("unexpected RPC {other}"),
+            };
+            w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":command["id"],"success":true,"data":data})).as_bytes()).await.unwrap();
+        }
+    });
+    client.send(&Envelope::new("options", "control", None, Message::ControlBrainOptionsGet(nova_proto::ControlBrainOptionsGet {}))).await.unwrap();
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap() else { panic!("expected reply") };
+    assert_eq!(reply.r#ref.as_deref(), Some("options"));
+    let Message::ControlBrainOptionsResult(options) = reply.message else { panic!("expected options result") };
+    assert_eq!(options.models.len(), 1);
+    assert_eq!(options.models[0].id, "m");
+    assert_eq!(options.current.unwrap().level, "high");
+    assert_eq!(options.levels, ["off", "high"]);
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn brain_model_set_persists_broadcasts_and_validates() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let mut old = second_control_with_minor(&tmp, &store, &server, 10).await;
+    let restart = server.brain_restart_observer_for_test();
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let fake = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let command: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let data = match command["type"].as_str().unwrap() {
+                "get_available_models" => serde_json::json!({"models":[{"provider":"p","id":"m","name":"Model","reasoning":true}]}),
+                "get_state" => serde_json::json!({"model":{"provider":"p","id":"m"},"thinkingLevel":"high"}),
+                "get_available_thinking_levels" => serde_json::json!({"levels":["off","high"]}),
+                other => panic!("unexpected RPC {other}"),
+            };
+            w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":command["id"],"success":true,"data":data})).as_bytes()).await.unwrap();
+        }
+    });
+    let model = nova_proto::ControlBrainModel { provider: "p".into(), model: "m".into(), level: "high".into() };
+    client.send(&Envelope::new("set-model", "control", None, Message::ControlBrainModelSet(model.clone()))).await.unwrap();
+    let mut changed = false;
+    let mut result = false;
+    while !changed || !result {
+        let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap() else { panic!("expected reply") };
+        match reply.message {
+            Message::ControlBrainModelChanged(v) => { assert_eq!(v, model); assert!(reply.r#ref.is_none()); changed = true; }
+            Message::ControlBrainModelResult(v) => { assert_eq!(v, model); assert_eq!(reply.r#ref.as_deref(), Some("set-model")); result = true; }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(200), old.next()).await.is_err());
+    tokio::time::timeout(Duration::from_secs(3), restart.notified()).await.unwrap();
+    let path = tmp.path().join("state/settings.json");
+    let persisted = std::fs::read(&path).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&persisted).unwrap();
+    assert_eq!(data["brain_model"], "p/m");
+    assert_eq!(data["brain_thinking"], "high");
+    assert!(store.list_audit().unwrap().iter().any(|e| e.action == "settings.brain_model.set" && e.outcome == "ok" && e.actor == "control:control"));
+    client.send(&Envelope::new("same", "control", None, Message::ControlBrainModelSet(model.clone()))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+    assert!(matches!(reply.message, Message::ControlBrainModelResult(v) if v == model));
+    assert_eq!(std::fs::read(&path).unwrap(), persisted);
+    assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
+    let bad = nova_proto::ControlBrainModel { model: "missing".into(), ..model };
+    client.send(&Envelope::new("bad", "control", None, Message::ControlBrainModelSet(bad))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+    assert!(matches!(reply.message, Message::Error(e) if e.code == nova_proto::ErrorCode::Invalid));
+    assert_eq!(std::fs::read(&path).unwrap(), persisted);
+    assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
+    let unsupported = nova_proto::ControlBrainModel { provider: "p".into(), model: "m".into(), level: "max".into() };
+    client.send(&Envelope::new("bad-level", "control", None, Message::ControlBrainModelSet(unsupported))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+    assert!(matches!(reply.message, Message::Error(e) if e.code == nova_proto::ErrorCode::Invalid));
+    assert_eq!(std::fs::read(&path).unwrap(), persisted);
+    assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
+    assert_eq!(store.list_audit().unwrap().iter().filter(|e| e.action == "settings.brain_model.set").count(), 1);
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn brain_options_without_brain_reports_unavailable() {
+    let (_tmp, _store, server, mut client) = chat_fixture().await;
+    client.send(&Envelope::new("options", "control", None, Message::ControlBrainOptionsGet(nova_proto::ControlBrainOptionsGet {}))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+    let Message::Error(error) = reply.message else { panic!("expected error") };
+    assert_eq!(serde_json::to_value(error.code).unwrap(), "unavailable");
+    assert_eq!(error.message, "brain is not running (run nova-core brain setup, then restart nova-core)");
+    let model = nova_proto::ControlBrainModel { provider: "p".into(), model: "m".into(), level: "high".into() };
+    client.send(&Envelope::new("set", "control", None, Message::ControlBrainModelSet(model))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+    let Message::Error(error) = reply.message else { panic!("expected error") };
+    assert_eq!(serde_json::to_value(error.code).unwrap(), "unavailable");
+    assert_eq!(error.message, "brain is not running (run nova-core brain setup, then restart nova-core)");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn settings_get_set_push_and_audit() {
     let (tmp, store, server, mut client) = chat_fixture().await;
     let mut old = second_control_with_minor(&tmp, &store, &server, 7).await;
