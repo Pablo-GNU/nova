@@ -14,6 +14,8 @@ Conversá con Nova en el chat. Si llega un mensaje proactivo mientras la ventana
 
 Abrí «Ajustes» en la ventana principal o en la bandeja para activar o desactivar el widget de escritorio y el inicio automático con Windows. Esta última opción guarda la ruta de Nova en el inicio del usuario actual; para desactivarla elimina esa entrada. Si Windows no permite leer o guardar la configuración, el modal muestra un error. En «Personalidad del cerebro» elegí Gentleman (por defecto) o Neutral: la preferencia es compartida por todos los clientes y se aplica al terminar la respuesta en curso.
 
+En «Cerebro» podés elegir el modelo y el esfuerzo del cerebro de Nova. «Por defecto» elimina la selección guardada y usa el modelo predeterminado de Pi; el selector indica entre paréntesis el modelo que Pi usa realmente. La selección guardada y el modelo activo pueden diferir si no se pudo aplicar la configuración; en ese caso se muestra un aviso de alternativa.
+
 ## Avatar flotante
 
 El widget es el modo reducido de la aplicación: cuando está activado y la ventana principal está oculta, el avatar aparece sobre las demás ventanas, muestra una insignia de atención y, al hacer clic, abre el globo de conversación. Mientras la ventana principal está visible, el widget permanece oculto. Desde la bandeja podés «Activar widget» o «Desactivar widget»; la preferencia se recuerda al reiniciar y está activada por defecto. Al iniciar se muestra la ventana principal, no el widget. Al minimizar u ocultar la ventana se activa el widget, si está habilitado.

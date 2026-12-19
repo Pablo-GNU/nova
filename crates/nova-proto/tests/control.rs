@@ -28,6 +28,8 @@ fn brain_model_wire_and_validation() {
         ("control.brain.options.get", json!({})),
         ("control.brain.options.result", json!({"models":[{"provider":"p","id":"m","name":"Model","reasoning":true}],"current":selection,"levels":["off","high"]})),
         ("control.brain.options.result", json!({"models":[],"current":null,"levels":[]})),
+        ("control.brain.options.result", json!({"models":[],"current":null,"selected":null,"levels":[]})),
+        ("control.brain.options.result", json!({"models":[],"current":null,"selected":selection,"levels":[]})),
         ("control.brain.model.set", selection.clone()),
         ("control.brain.model.result", selection.clone()),
         ("control.brain.model.changed", selection.clone()),
@@ -39,6 +41,7 @@ fn brain_model_wire_and_validation() {
         assert_eq!(serde_json::from_str::<Value>(&wire).unwrap()["payload"], payload);
         assert_eq!(decode_frame(&wire).unwrap(), e);
     }
+    assert_eq!(envelope("control.brain.options.result", json!({"models":[],"current":null,"selected":{"provider":"","model":"","level":"off"},"levels":[]})).refusal(), Some(ErrorCode::Invalid));
     for kind in ["control.brain.model.set", "control.brain.model.result", "control.brain.model.changed"] {
         for level in ["off","minimal","low","medium","high","xhigh","max"] {
             assert_eq!(envelope(kind, json!({"provider":"p","model":"m","level":level})).refusal(), None);

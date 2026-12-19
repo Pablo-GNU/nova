@@ -35,7 +35,7 @@ pub async fn options(client: Option<BrainClient>, status: BrainStatus) -> Result
             level: state["thinkingLevel"].as_str().ok_or_else(invalid)?.into(),
         })
     };
-    let result = nova_proto::ControlBrainOptionsResult { models, current, levels, fallback: None };
+    let result = nova_proto::ControlBrainOptionsResult { models, current, selected: None, levels, fallback: None };
     if nova_proto::Envelope::new("", "", None, nova_proto::Message::ControlBrainOptionsResult(result.clone())).refusal().is_some() {
         return Err(invalid());
     }

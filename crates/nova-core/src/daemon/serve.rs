@@ -2327,13 +2327,33 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                     })
             } else {
                 match request.message {
-                    Message::ControlBrainOptionsGet(_) => brain::options(client, status).await.map(|mut options| {
-                        if fallback.borrow().is_some() {
-                            let actual = options.current.as_ref().map(|model| format!("{}/{}", model.provider, model.model)).unwrap_or_else(|| "modelo desconocido".into());
-                            options.fallback = Some(format!("el modelo configurado no se pudo aplicar; usando {actual}"));
+                    Message::ControlBrainOptionsGet(_) => {
+                        match brain::options(client, status).await {
+                            Err(error) => Err(error),
+                            Ok(mut options) => {
+                                let turns = turns.clone();
+                                let selected = tokio::task::spawn_blocking(move || {
+                                    let settings = turns.settings();
+                                    let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
+                                    let saved = crate::services::settings::get_brain(&settings.state)
+                                        .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })?;
+                                    saved.map(|(model, level)| {
+                                        let (provider, model) = model.split_once('/').filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
+                                            .ok_or_else(|| ServiceError { code: "internal".into(), message: "invalid persisted brain model".into() })?;
+                                        Ok(nova_proto::ControlBrainModel { provider: provider.into(), model: model.into(), level })
+                                    }).transpose()
+                                }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result);
+                                selected.map(|selected| {
+                                    options.selected = Some(selected);
+                                    if fallback.borrow().is_some() {
+                                        let actual = options.current.as_ref().map(|model| format!("{}/{}", model.provider, model.model)).unwrap_or_else(|| "modelo desconocido".into());
+                                        options.fallback = Some(format!("el modelo configurado no se pudo aplicar; usando {actual}"));
+                                    }
+                                    Message::ControlBrainOptionsResult(options)
+                                })
+                            }
                         }
-                        Message::ControlBrainOptionsResult(options)
-                    }),
+                    },
                     Message::ControlBrainModelSet(request) => {
                         let clear = request.provider.is_empty() && request.model.is_empty();
                         let guard = if clear && client.is_none() {
@@ -2343,7 +2363,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                         };
                         if let Some(_model_guard) = guard {
                         let options = if clear {
-                            Ok(nova_proto::ControlBrainOptionsResult { models: vec![], current: None, levels: vec![], fallback: None })
+                            Ok(nova_proto::ControlBrainOptionsResult { models: vec![], current: None, selected: None, levels: vec![], fallback: None })
                         } else { brain::options(client.clone(), status).await };
                         match options {
                             Err(error) => Err(error),
@@ -2390,6 +2410,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                             match changed {
                                                 Err(mut error) => { if live { error.message = format!("model applied live but could not be persisted: {}", error.message); } Err(error) },
                                                 Ok(changed) => {
+                                                    let applied = if clear { request.clone() } else { applied };
                                                     let fallback_cleared = fallback.send_replace(None).is_some();
                                                     if changed || live_changed || fallback_cleared {
                                                         let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id.into()).as_audit(), action: "settings.brain_model.set".into(), target_node: None, params_json: serde_json::json!({"provider":applied.provider,"model":applied.model,"level":applied.level}).to_string(), outcome: "ok".into() };

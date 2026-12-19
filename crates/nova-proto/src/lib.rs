@@ -231,6 +231,7 @@ impl Envelope {
             Message::ControlSpeakStart(r) => r.codec != "pcm16" || !(8000..=48000).contains(&r.sample_rate) || r.text.len() > MAX_CONTROL_TEXT_BYTES,
             Message::ControlBrainModelSet(r) | Message::ControlBrainModelResult(r) | Message::ControlBrainModelChanged(r) => !valid_brain_model(r),
             Message::ControlBrainOptionsResult(r) => r.current.as_ref().is_some_and(|c| !valid_brain_model(c))
+                || r.selected.as_ref().and_then(Option::as_ref).is_some_and(|c| c.provider.is_empty() || c.model.is_empty() || !valid_brain_model(c))
                 || r.models.iter().any(|m| m.provider.is_empty() || m.id.is_empty())
                 || r.levels.iter().any(|level| !matches!(level.as_str(), "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")),
             Message::ControlSettingsSet(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),

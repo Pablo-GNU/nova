@@ -26,6 +26,7 @@ const window = {};
 vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {window, document, String});
 (async () => {
   const options = {models: [{provider:'p', id:'r', name:'Reason', reasoning:true}, {provider:'q', id:'n', name:'Plain', reasoning:false}, {provider:'q', id:'r2', name:'Other', reasoning:true}], current:{provider:'p', model:'r', level:'low'}, levels:['off','low','high'], fallback:'Usando valores de Pi'};
+  options.selected = {...options.current};
   const calls = [];
   let failure = '';
   const modal = window.Settings.create({invoke: async (name, args) => {
@@ -34,10 +35,14 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
     if (name === 'voice_devices') return {inputs:[], outputs:[], input:null, output:null, missing_notice:''};
     if (name === 'persona_get') return 'neutral';
     if (name === 'brain_options_get') { if (failure) throw failure; return options; }
-    if (name === 'brain_model_set' && failure) throw failure;
+    if (name === 'brain_model_set') {
+      if (failure) throw failure;
+      options.selected = args.provider ? {...args} : null;
+      return args;
+    }
   }});
   await modal.open(); await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(nodes['brain-model'].children.map(x => x.textContent), ['Por defecto', 'p — Reason', 'q — Plain', 'q — Other']);
+  assert.deepEqual(nodes['brain-model'].children.map(x => x.textContent), ['Por defecto (usando p — r)', 'p — Reason', 'q — Plain', 'q — Other']);
   assert.deepEqual(nodes['brain-level'].children.map(x => x.value), ['off','low','high']);
   assert.match(nodes['brain-status'].textContent, /Usando valores de Pi/);
   nodes['brain-model'].value = JSON.stringify(['q','r2']); nodes['brain-model'].handlers.change();
@@ -48,11 +53,20 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   assert.equal(JSON.stringify(calls.filter(x => x[0] === 'brain_model_set').at(-1)[1]), JSON.stringify({provider:'q', model:'n', level:'off'}));
   nodes['brain-model'].value = ''; nodes['brain-model'].handlers.change(); await nodes['brain-apply'].handlers.click();
   assert.equal(JSON.stringify(calls.filter(x => x[0] === 'brain_model_set').at(-1)[1]), JSON.stringify({provider:'', model:'', level:'off'}));
+  assert.equal(nodes['brain-model'].value, '');
+  assert.equal(nodes['brain-model'].children[0].textContent, 'Por defecto (usando p — r)');
   options.current = {provider:'p', model:'r', level:'high'};
+  options.selected = {...options.current};
   modal.brainModelChanged(options.current);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(nodes['brain-model'].value, JSON.stringify(['p','r']));
   assert.equal(nodes['brain-level'].value, 'high');
+  options.selected = null;
+  modal.brainModelChanged();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(nodes['brain-model'].value, '');
+  assert.equal(nodes['brain-model'].children[0].textContent, 'Por defecto (usando p — r)');
+  assert.equal(nodes['brain-level'].value, 'off');
   failure = 'El cerebro no está disponible'; await nodes['brain-apply'].handlers.click();
   assert.match(nodes['brain-status'].textContent, /El cerebro no está disponible/);
   console.log('brain settings tests passed');

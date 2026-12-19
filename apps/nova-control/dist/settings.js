@@ -47,7 +47,7 @@ function create({invoke}) {
   const brainKey = (provider, id) => provider && id ? JSON.stringify([provider, id]) : '';
   const selectionKey = selection => selection ? brainKey(selection.provider, selection.model) : '';
   function addBrainOption(value, label) { const option = document.createElement('option'); option.value = value; option.textContent = label; brainModel.appendChild(option); }
-  function addBrainDefault() { addBrainOption('', 'Por defecto'); }
+  function addBrainDefault(current = null) { addBrainOption('', current ? `Por defecto (usando ${current.provider} — ${current.model})` : 'Por defecto'); }
   function brainControls() { brainModel.disabled = brainBusy; brainLevel.disabled = brainBusy || !brainModel.value; brainApply.disabled = brainBusy; }
   function brainLevels(selected) {
     const model = brainOptions && brainOptions.models.find(item => brainKey(item.provider, item.id) === brainModel.value);
@@ -59,9 +59,9 @@ function create({invoke}) {
     levels.forEach(level => { const option = document.createElement('option'); option.value = option.textContent = level; brainLevel.appendChild(option); });
     brainLevel.value = levels.includes(selected) ? selected : 'off'; brainControls();
   }
-  function renderBrain(options, selection = options.current, changed = false) {
+  function renderBrain(options, selection = options.selected === undefined ? options.current : options.selected, changed = false) {
     brainOptions = options;
-    brainModel.replaceChildren(); addBrainDefault();
+    brainModel.replaceChildren(); addBrainDefault(options.current);
     options.models.forEach(model => addBrainOption(brainKey(model.provider, model.id), `${model.provider} — ${model.name}`));
     const selected = selectionKey(selection);
     if (selected && !options.models.some(model => brainKey(model.provider, model.id) === selected)) addBrainOption(selected, `${selection.provider} — ${selection.model} (no disponible)`);
@@ -79,7 +79,7 @@ function create({invoke}) {
       const options = await invoke('brain_options_get');
       if (revision !== brainRevision) return;
       if (!options || !Array.isArray(options.models) || !Array.isArray(options.levels)) throw 'No se pudieron cargar los modelos.';
-      const pending = brainDirty ? selectedBrain() : options.current;
+      const pending = brainDirty ? selectedBrain() : (options.selected === undefined ? options.current : options.selected);
       renderBrain(options, pending, brainDirty); brainAppliedPending = false;
     } catch (error) {
       if (revision !== brainRevision) return;

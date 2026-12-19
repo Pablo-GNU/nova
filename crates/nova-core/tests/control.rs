@@ -413,6 +413,12 @@ async fn brain_model_set_persists_broadcasts_and_validates() {
     let data: serde_json::Value = serde_json::from_slice(&persisted).unwrap();
     assert_eq!(data["brain_model"], "p/m");
     assert_eq!(data["brain_thinking"], "high");
+    client.send(&Envelope::new("selected-options", "control", None, Message::ControlBrainOptionsGet(nova_proto::ControlBrainOptionsGet {}))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+    let Message::ControlBrainOptionsResult(options) = reply.message else { panic!("expected options") };
+    let options = serde_json::to_value(options).unwrap();
+    assert_eq!(options["selected"], serde_json::json!({"provider":"p","model":"m","level":"high"}));
+    assert_eq!(options["current"], options["selected"]);
     assert!(store.list_audit().unwrap().iter().any(|e| e.action == "settings.brain_model.set" && e.outcome == "ok" && e.actor == "control:control"));
     client.send(&Envelope::new("same", "control", None, Message::ControlBrainModelSet(model.clone()))).await.unwrap();
     let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
@@ -650,7 +656,7 @@ done
 #[tokio::test]
 async fn brain_model_clear_applies_startup_defaults_live() {
     use std::os::unix::fs::PermissionsExt;
-    let (tmp, _store, server, mut client) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |state| {
+    let (tmp, store, server, mut client) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |state| {
         std::fs::write(state.join("settings.json"), r#"{"persona":"neutral","brain_model":"p/selected","brain_thinking":"high"}"#).unwrap();
         let env = nova_core::brain::BrainEnv::new(state);
         let path = env.launcher(); std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -660,6 +666,8 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
     *get_state*) data='{"model":{"provider":"default","id":"base"},"thinkingLevel":"low","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}' ;;
+    *get_available_models*) data='{"models":[{"provider":"default","id":"base","name":"Base","reasoning":true}]}' ;;
+    *get_available_thinking_levels*) data='{"levels":["off","low"]}' ;;
     *) data='{}' ;;
   esac
   printf '{"id":%s,"type":"response","success":true,"data":%s}\n' "$id" "$data"
@@ -678,14 +686,27 @@ done
     tokio::time::sleep(Duration::from_millis(100)).await;
     let before = std::fs::read_to_string(root.join("commands")).unwrap().lines().count();
     let clear = nova_proto::ControlBrainModel { provider:"".into(), model:"".into(), level:"off".into() };
-    client.send(&Envelope::new("clear-live", "control", None, Message::ControlBrainModelSet(clear))).await.unwrap();
-    loop { let Event::Message(reply) = next_reply(&mut client).await else { panic!() }; if reply.r#ref.as_deref() == Some("clear-live") { assert!(matches!(reply.message, Message::ControlBrainModelResult(v) if v.provider == "default" && v.model == "base" && v.level == "low")); break; } }
+    let mut observer = second_control(&tmp, &store, &server).await;
+    client.send(&Envelope::new("clear-live", "control", None, Message::ControlBrainModelSet(clear.clone()))).await.unwrap();
+    loop { let Event::Message(reply) = next_reply(&mut client).await else { panic!() }; if reply.r#ref.as_deref() == Some("clear-live") { assert!(matches!(reply.message, Message::ControlBrainModelResult(v) if v == clear)); break; } }
+    let Event::Message(push) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut observer)).await.unwrap() else { panic!("expected push") };
+    assert!(matches!(push.message, Message::ControlBrainModelChanged(v) if v == clear));
+    let audit = store.list_audit().unwrap().into_iter().find(|entry| entry.action == "settings.brain_model.set").unwrap();
+    let params: serde_json::Value = serde_json::from_str(&audit.params_json).unwrap();
+    assert_eq!(params["provider"], ""); assert_eq!(params["model"], ""); assert_eq!(params["level"], "off");
     let commands = std::fs::read_to_string(root.join("commands")).unwrap();
     let after: Vec<serde_json::Value> = commands.lines().skip(before).map(|line| serde_json::from_str(line).unwrap()).collect();
     assert!(after.iter().any(|cmd| cmd["type"] == "set_model" && cmd["provider"] == "default" && cmd["modelId"] == "base"));
     assert!(after.iter().any(|cmd| cmd["type"] == "set_thinking_level" && cmd["level"] == "low"));
     let data: serde_json::Value = serde_json::from_slice(&std::fs::read(tmp.path().join("state/settings.json")).unwrap()).unwrap();
     assert!(data.get("brain_model").is_none());
+    client.send(&Envelope::new("after-clear-options", "control", None, Message::ControlBrainOptionsGet(nova_proto::ControlBrainOptionsGet {}))).await.unwrap();
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap() else { panic!() };
+    let Message::ControlBrainOptionsResult(options) = reply.message else { panic!("expected options") };
+    let options = serde_json::to_value(options).unwrap();
+    assert!(options.get("selected").is_some());
+    assert!(options["selected"].is_null());
+    assert_eq!(options["current"], serde_json::json!({"provider":"default","model":"base","level":"low"}));
     server.shutdown().await;
 }
 

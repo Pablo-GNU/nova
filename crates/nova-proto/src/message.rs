@@ -134,7 +134,7 @@ messages! {
     ControlSettingsSet(ControlSettingsSet) = "control.settings.set" ["persona"],
     ControlSettingsChanged(ControlSettingsChanged) = "control.settings.changed" ["persona"],
     ControlBrainOptionsGet(ControlBrainOptionsGet) = "control.brain.options.get" [],
-    ControlBrainOptionsResult(ControlBrainOptionsResult) = "control.brain.options.result" ["models", "current", "levels", "fallback"],
+    ControlBrainOptionsResult(ControlBrainOptionsResult) = "control.brain.options.result" ["models", "current", "selected", "levels", "fallback"],
     ControlBrainModelSet(ControlBrainModel) = "control.brain.model.set" ["provider", "model", "level"],
     ControlBrainModelResult(ControlBrainModel) = "control.brain.model.result" ["provider", "model", "level"],
     ControlBrainModelChanged(ControlBrainModel) = "control.brain.model.changed" ["provider", "model", "level"],
@@ -670,10 +670,17 @@ pub struct ControlBrainModel {
 pub struct ControlBrainOptionsResult {
     pub models: Vec<BrainModelOption>,
     pub current: Option<ControlBrainModel>,
+    /// Missing on older peers; null means Pi's default is selected.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_selected")]
+    pub selected: Option<Option<ControlBrainModel>>,
     pub levels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
 }
+fn deserialize_selected<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Option<ControlBrainModel>>, D::Error> {
+    Option::<ControlBrainModel>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlSettingsResult {
     pub persona: String,
