@@ -4460,6 +4460,74 @@ async fn peer_disconnect_mid_turn_does_not_affect_origin() {
     task.await.unwrap(); server.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn unavailable_conversations_report_brain_status() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    for starting in [false, true] {
+        let (_tmp, _store, server, mut c) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, move |dir| {
+            if starting {
+                let launcher = nova_core::brain::BrainEnv::new(dir).launcher();
+                fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+                fs::write(&launcher, "#!/bin/sh\nwhile IFS= read -r line; do :; done\n").unwrap();
+                fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }).await;
+        let expected = if starting { "brain is starting, try again in a moment" } else { "brain is not running (run nova-core brain setup, then restart nova-core)" };
+        for (id, message) in [
+            ("history", Message::ControlConversationHistory(nova_proto::ControlConversationHistory {})),
+            ("list", Message::ControlBrainList(nova_proto::ControlBrainList { cursor: None })),
+            ("new", Message::ControlBrainNew(nova_proto::ControlBrainNew {})),
+            ("switch", Message::ControlBrainSwitch(nova_proto::ControlBrainSwitch { id: "some-id".into() })),
+        ] {
+            c.send(&Envelope::new(id, "control", None, message)).await.unwrap();
+            let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut c)).await.unwrap() else { panic!("expected error") };
+            assert_eq!(reply.r#ref.as_deref(), Some(id));
+            let Message::Error(error) = reply.message else { panic!("expected error") };
+            assert_eq!(error.code, nova_proto::ErrorCode::Offline);
+            assert_eq!(error.message, expected);
+        }
+        server.shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_respawn_after_settle_timeout_reports_starting() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let (tmp, _store, server, mut c) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |dir| {
+        let env = nova_core::brain::BrainEnv::new(dir);
+        let launcher = env.launcher();
+        fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        fs::write(&launcher, r##"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *get_state*) printf '{"id":%s,"type":"response","success":true,"data":{"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}}\n' "$id" ;;
+    *prompt*) printf '{"id":%s,"type":"response","success":true,"data":{"disposition":"started"}}\n' "$id"; touch "$HOME/prompted" ;;
+  esac
+done
+"##).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    }).await;
+    server.set_brain_settle_timeout_for_test(Duration::from_millis(100));
+    tokio::time::timeout(Duration::from_secs(3), async { while server.brain().is_none() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+    send_turn(&mut c, "first", None).await;
+    assert_eq!(turn_event(&mut c, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
+    tokio::time::timeout(Duration::from_secs(3), async { while !tmp.path().join("state/brain/root/prompted").exists() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+    c.send(&Envelope::new("cancel", "control", None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: String::new(), turn_id: Some(1) }))).await.unwrap();
+    loop { if let Event::Message(e) = next_reply(&mut c).await { if let Message::ControlTextReply(reply) = e.message { if reply.turn_id == Some(1) { break; } } } }
+    let restart = server.brain_restart_observer_for_test();
+    send_turn(&mut c, "second", None).await;
+    tokio::time::timeout(Duration::from_secs(3), restart.notified()).await.unwrap();
+    let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut c)).await.unwrap() else { panic!("expected reply") };
+    let Message::ControlTextReply(reply) = e.message else { panic!("expected text reply") };
+    assert_eq!(reply.turn_id, Some(2));
+    assert_eq!(reply.code.as_deref(), Some("unavailable"));
+    assert_eq!(reply.message.as_deref(), Some("brain is starting, try again in a moment"));
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn cancelled_turn_settle_timeout_requests_restart() {
     use nova_proto::ControlTurnEventKind::{Queued, Started};

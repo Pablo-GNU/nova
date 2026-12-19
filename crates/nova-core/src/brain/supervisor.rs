@@ -7,8 +7,16 @@ use tokio::{
     time::Instant,
 };
 
+/// Reason no client is currently available. A published client takes precedence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrainStatus {
+    NotSetUp,
+    Starting,
+}
+
 pub struct BrainSupervisor {
     clients: watch::Receiver<Option<BrainClient>>,
+    status: watch::Receiver<BrainStatus>,
     restart: Arc<Notify>,
 }
 
@@ -31,9 +39,11 @@ impl BrainSupervisor {
         healthy: Duration,
     ) -> Self {
         let (tx, clients) = watch::channel(None);
+        let initial_status = if env.launcher().exists() { BrainStatus::Starting } else { BrainStatus::NotSetUp };
+        let (status_tx, status) = watch::channel(initial_status);
         let restart = Arc::new(Notify::new());
-        tokio::spawn(run(env, shutdown, tx, restart.clone(), initial, max, healthy));
-        Self { clients, restart }
+        tokio::spawn(run(env, shutdown, tx, status_tx, restart.clone(), initial, max, healthy));
+        Self { clients, status, restart }
     }
 
     pub fn restarter(&self) -> Arc<Notify> {
@@ -48,12 +58,16 @@ impl BrainSupervisor {
     pub fn watch(&self) -> watch::Receiver<Option<BrainClient>> {
         self.clients.clone()
     }
+    pub fn watch_status(&self) -> watch::Receiver<BrainStatus> {
+        self.status.clone()
+    }
 }
 
 async fn run(
     mut env: BrainEnv,
     mut shutdown: watch::Receiver<bool>,
     tx: watch::Sender<Option<BrainClient>>,
+    status: watch::Sender<BrainStatus>,
     restart: Arc<Notify>,
     initial: Duration,
     max: Duration,
@@ -70,10 +84,12 @@ async fn run(
         }
     }
     if !env.launcher().exists() {
+        status.send_replace(BrainStatus::NotSetUp);
         eprintln!("brain not set up; run nova-core brain setup");
         let _ = shutdown.wait_for(|v| *v).await;
         return;
     }
+    status.send_replace(BrainStatus::Starting);
     let mut backoff = initial;
     let mut missing_prompt_logged = false;
     loop {

@@ -488,6 +488,7 @@ async fn start_with_hello_policy_and_announcements(
     let brain_env = crate::brain::BrainEnv::new(&config.state_dir);
     let brain = crate::brain::supervisor::BrainSupervisor::start(brain_env, shutdown.clone());
     let brain_watch = brain.watch();
+    let brain_status = brain.watch_status();
     let brain_restart = brain.restarter();
     let brain_restart_observed = Arc::new(Notify::new());
     let handle_brain_restart_observed = brain_restart_observed.clone();
@@ -509,7 +510,7 @@ async fn start_with_hello_policy_and_announcements(
         let mut tasks = JoinSet::new();
         let worker_hub = turns.clone();
         let worker_shared = shared.clone();
-        let worker_brain = (brain_watch.clone(), brain_override.clone(), brain_restart.clone());
+        let worker_brain = (brain_watch.clone(), brain_override.clone(), brain_restart.clone(), brain_status.clone());
         let mut worker_shutdown = shutdown.clone();
         tasks.spawn(async move {
             let mut delay = Duration::from_millis(50);
@@ -545,11 +546,11 @@ async fn start_with_hello_policy_and_announcements(
                         async move {
                             let event = turn.event(nova_proto::ControlTurnEventKind::Started, None);
                             turn.sender.publish(event);
-                            let Some(client) = settle_brain(&brain, &brain_settle, &foreign_run_wait, &cancelled_turn, &restart_observed, gate_shutdown).await else { return }; 
+                            let Some((client, status)) = settle_brain(&brain, &brain_settle, &foreign_run_wait, &cancelled_turn, &restart_observed, gate_shutdown).await else { return }; 
                             let conv_tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
                             let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;
                             let mut guard = AskGuard(Some(conv_tx));
-                            control_chat(&shared, &turn.actor_id, &turn.request_id, &turn.input, client, &turn.sender, turn.turn_id, cancel).await;
+                            control_chat(&shared, &turn.actor_id, &turn.request_id, &turn.input, client, status, &turn.sender, turn.turn_id, cancel).await;
                             guard.finish().await;
                         }
                     }, move |op| {
@@ -561,13 +562,13 @@ async fn start_with_hello_policy_and_announcements(
                         let restart_observed = op_restart_observed.clone();
                         let shutdown = op_shutdown.clone();
                         async move {
-                            let Some(client) = settle_brain(&brain, &brain_settle, &foreign_run_wait, &cancelled_turn, &restart_observed, shutdown).await else { return };
+                            let Some((client, status)) = settle_brain(&brain, &brain_settle, &foreign_run_wait, &cancelled_turn, &restart_observed, shutdown).await else { return };
                             if op.reply.is_closed() { return; }
                             let request = match op.kind {
                                 crate::services::turns::OpKind::New => crate::services::brain::ConversationRequest::QueuedNew,
                                 crate::services::turns::OpKind::Switch { id } => crate::services::brain::ConversationRequest::QueuedSwitch(id),
                             };
-                            let result = crate::services::brain::conversation(&shared, client, &crate::services::Actor::Control(op.actor_id), request).await;
+                            let result = crate::services::brain::conversation(&shared, client, status, &crate::services::Actor::Control(op.actor_id), request).await;
                             let _ = op.reply.send(result);
                         }
                     }).await;
@@ -586,7 +587,7 @@ async fn start_with_hello_policy_and_announcements(
         let (item_tx, item_rx) = mpsc::channel(256);
         let speaker = Arc::new(AnnouncerSpeaker {
             shared: shared.clone(),
-            brain: (brain_watch.clone(), brain_override.clone(), brain_restart.clone()),
+            brain: (brain_watch.clone(), brain_override.clone(), brain_restart.clone(), brain_status.clone()),
             shutdown: shutdown.clone(),
             brain_wait: ANNOUNCE_BRAIN_WAIT,
         });
@@ -610,6 +611,7 @@ async fn start_with_hello_policy_and_announcements(
         {
             let operator_shared = shared.clone();
             let brain_watch = brain_watch.clone();
+            let brain_status = brain_status.clone();
             let brain_override = brain_override.clone();
             let speech = speech.clone();
             let mut operator_shutdown = shutdown.clone();
@@ -621,7 +623,7 @@ async fn start_with_hello_policy_and_announcements(
                     tokio::select! {
                         _ = operator_shutdown.changed() => break,
                         result = operator.accept() => match result {
-                            Ok((stream, _)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_override.clone(), speech.clone())); },
+                            Ok((stream, _)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_status.clone(), brain_override.clone(), speech.clone())); },
                             Err(e) => {
                                 if last_log.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(1)) {
                                     eprintln!("operator accept: {e}");
@@ -680,7 +682,7 @@ async fn start_with_hello_policy_and_announcements(
                     }));
                 },
                 result = listener.accept() => match result {
-                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout, (brain_watch.clone(), brain_override.clone(), brain_restart.clone()), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout, (brain_watch.clone(), brain_override.clone(), brain_restart.clone(), brain_status.clone()), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
                     Err(e) => {
                         eprintln!("accept: {e}");
                         tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
@@ -816,7 +818,8 @@ impl crate::services::announcer::Speaker for AnnouncerSpeaker {
             let (events, mut incoming) = mpsc::unbounded_channel();
             let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
             let actor = Actor::Core;
-            let ask = brain::ask(&shared, client, &actor, &prompt, None, events, cancel_rx);
+            let status = *brain.3.borrow();
+            let ask = brain::ask(&shared, client, status, &actor, &prompt, None, events, cancel_rx);
             tokio::pin!(ask);
             let result = loop {
                 tokio::select! {
@@ -1063,6 +1066,7 @@ type BrainSources = (
     watch::Receiver<Option<crate::brain::client::BrainClient>>,
     Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
     Arc<Notify>,
+    watch::Receiver<crate::brain::supervisor::BrainStatus>,
 );
 
 fn resolve_brain(brain: &BrainSources) -> Option<crate::brain::client::BrainClient> {
@@ -1076,8 +1080,9 @@ async fn settle_brain(
     cancelled_turn: &std::sync::atomic::AtomicBool,
     restart_observed: &Notify,
     mut shutdown: watch::Receiver<bool>,
-) -> Option<Option<crate::brain::client::BrainClient>> {
+) -> Option<(Option<crate::brain::client::BrainClient>, crate::brain::supervisor::BrainStatus)> {
     let mut client = resolve_brain(brain);
+    let mut status = *brain.3.borrow();
     let cancelled = cancelled_turn.load(std::sync::atomic::Ordering::SeqCst);
     if let Some(current) = &client {
         let timeout = *brain_settle.lock().unwrap_or_else(|e| e.into_inner());
@@ -1104,6 +1109,7 @@ async fn settle_brain(
         if !settled {
             let mut watch = brain.0.clone();
             watch.borrow_and_update();
+            status = crate::brain::supervisor::BrainStatus::Starting;
             brain.2.notify_one();
             restart_observed.notify_one();
             let replaced = tokio::time::timeout(timeout, async {
@@ -1115,7 +1121,7 @@ async fn settle_brain(
         }
     }
     cancelled_turn.store(false, std::sync::atomic::Ordering::SeqCst);
-    Some(client)
+    Some((client, status))
 }
 
 async fn connection(
@@ -2027,12 +2033,13 @@ async fn control_connection(
                     let sender = sender.clone();
                     let id = id.clone();
                     let client = resolve_brain(&brain);
+                    let status = *brain.3.borrow();
                     let turns = turns.clone();
                     let request_id = envelope.id.clone();
                     in_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(request_id.clone());
                     let guard = InFlightGuard { ids: in_flight.clone(), id: request_id };
                     requests.spawn(async move {
-                        let reply = control_request(&shared, &id, envelope, client, &turns).await;
+                        let reply = control_request(&shared, &id, envelope, client, status, &turns).await;
                         drop(guard);
                         let _ = sender.send(reply).await;
                         drop(permit);
@@ -2120,6 +2127,7 @@ async fn control_chat(
     request_id: &str,
     input: &nova_proto::ControlTextInput,
     client: Option<crate::brain::client::BrainClient>,
+    status: crate::brain::supervisor::BrainStatus,
     sender: &crate::services::turns::TurnSender,
     turn_id: u64,
     mut cancel: watch::Receiver<bool>,
@@ -2136,6 +2144,7 @@ async fn control_chat(
     let ask = brain::ask(
         shared,
         client,
+        status,
         &actor,
         &input.text,
         input.timeout_secs,
@@ -2203,7 +2212,7 @@ async fn control_chat(
     let _ = sender.send(reply);
 }
 
-async fn control_request(shared: &Shared, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>, turns: &crate::services::turns::TurnHub) -> Envelope {
+async fn control_request(shared: &Shared, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>, status: crate::brain::supervisor::BrainStatus, turns: &crate::services::turns::TurnHub) -> Envelope {
     use crate::services::{attention, brain, sessions, Actor, ServiceError};
     use nova_proto::{ErrorCode, ErrorPayload, SessionCloseResult};
     let request_id = request.id;
@@ -2311,7 +2320,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                     Message::ControlConversationHistory(_) => {
                         // Capture before the RPCs so later allocated turns are never hidden by the watermark.
                         let (last_turn_id, running_turn_id) = turns.history_turn_ids();
-                        brain::conversation(shared, client, &Actor::Control(id.into()), brain::ConversationRequest::History).await.and_then(|mut value| {
+                        brain::conversation(shared, client, status, &Actor::Control(id.into()), brain::ConversationRequest::History).await.and_then(|mut value| {
                             let invalid = || ServiceError { code: "internal".into(), message: "invalid brain history result".into() };
                             value.as_object_mut().ok_or_else(invalid)?.insert("last_turn_id".into(), last_turn_id.into());
                             if let Some(id) = running_turn_id { value.as_object_mut().ok_or_else(invalid)?.insert("running_turn_id".into(), id.into()); }
@@ -2320,9 +2329,9 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                             else { Err(invalid()) }
                         })
                     }
-                    Message::ControlBrainList(list) => brain::conversation(shared, client, &Actor::Control(id.into()), brain::ConversationRequest::List(list.cursor)).await.map(|result| Message::ControlBrainResult(nova_proto::ControlBrainResult { result })),
-                    Message::ControlBrainNew(_) => brain::conversation(shared, client, &Actor::Control(id.into()), brain::ConversationRequest::New).await.map(|result| Message::ControlBrainResult(nova_proto::ControlBrainResult { result })),
-                    Message::ControlBrainSwitch(switch) => brain::conversation(shared, client, &Actor::Control(id.into()), brain::ConversationRequest::Switch(switch.id)).await.map(|result| Message::ControlBrainResult(nova_proto::ControlBrainResult { result })),
+                    Message::ControlBrainList(list) => brain::conversation(shared, client, status, &Actor::Control(id.into()), brain::ConversationRequest::List(list.cursor)).await.map(|result| Message::ControlBrainResult(nova_proto::ControlBrainResult { result })),
+                    Message::ControlBrainNew(_) => brain::conversation(shared, client, status, &Actor::Control(id.into()), brain::ConversationRequest::New).await.map(|result| Message::ControlBrainResult(nova_proto::ControlBrainResult { result })),
+                    Message::ControlBrainSwitch(switch) => brain::conversation(shared, client, status, &Actor::Control(id.into()), brain::ConversationRequest::Switch(switch.id)).await.map(|result| Message::ControlBrainResult(nova_proto::ControlBrainResult { result })),
                     Message::ControlAttentionList(list) => {
                         attention::list(shared, list.all.unwrap_or(false)).and_then(|value| {
                             serde_json::from_value(value)
@@ -2962,7 +2971,7 @@ mod tests {
         let (shared, _, _) = announcement_fixture(Store::open_in_memory().unwrap());
         let (brain_tx, brain_rx) = watch::channel(None);
         let (stop, shutdown) = watch::channel(false);
-        (AnnouncerSpeaker { shared, brain: (brain_rx, Arc::new(Mutex::new(None)), Arc::new(Notify::new())), shutdown, brain_wait: wait }, brain_tx, stop)
+        (AnnouncerSpeaker { shared, brain: (brain_rx, Arc::new(Mutex::new(None)), Arc::new(Notify::new()), watch::channel(crate::brain::supervisor::BrainStatus::NotSetUp).1), shutdown, brain_wait: wait }, brain_tx, stop)
     }
 
     #[tokio::test]

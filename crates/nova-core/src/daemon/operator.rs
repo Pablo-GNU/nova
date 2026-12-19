@@ -213,6 +213,7 @@ mod server {
         pairing: Arc<PairingState>,
         mut shutdown: watch::Receiver<bool>,
         brain: watch::Receiver<Option<crate::brain::client::BrainClient>>,
+        brain_status: watch::Receiver<crate::brain::supervisor::BrainStatus>,
         brain_override: Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
         speech: Arc<crate::services::speech::SpeechService>,
     ) {
@@ -260,7 +261,8 @@ mod server {
                             .unwrap()
                             .clone()
                             .or_else(|| brain.borrow().clone());
-                        brain_ask(value, &shared, &mut writer, &mut shutdown, client).await;
+                        let status = *brain_status.borrow();
+                        brain_ask(value, &shared, &mut writer, &mut shutdown, client, status).await;
                         break;
                     }
                     if op == Some(Op::Attention) {
@@ -497,6 +499,7 @@ mod server {
         writer: &mut tokio::net::unix::OwnedWriteHalf,
         shutdown: &mut watch::Receiver<bool>,
         client: Option<crate::brain::client::BrainClient>,
+        status: crate::brain::supervisor::BrainStatus,
     ) {
         use crate::services::{
             brain::{self, BrainEvent},
@@ -510,7 +513,7 @@ mod server {
         let actor = Actor::from_operator(request["actor"].as_str());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        let ask = brain::ask(shared, client, &actor, message, timeout, tx, cancel_rx);
+        let ask = brain::ask(shared, client, status, &actor, message, timeout, tx, cancel_rx);
         tokio::pin!(ask);
         let mut cancel = Some(cancel_tx);
         let result = loop {

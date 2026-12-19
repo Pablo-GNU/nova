@@ -28,6 +28,44 @@ async fn request(dir: &std::path::Path, value: Value) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn compacting_brain_reports_starting_then_recovers() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    use nova_core::brain::BrainEnv;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let env = BrainEnv::new(&dir);
+        let launcher = env.launcher();
+        fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        fs::write(&launcher, r##"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *get_state*)
+      if [ ! -f "$HOME/seen" ]; then
+        touch "$HOME/seen"
+        printf '{"id":%s,"type":"response","success":true,"data":{"isStreaming":false,"isCompacting":true,"autoCompactionEnabled":true}}\n' "$id"
+      else
+        printf '{"id":%s,"type":"response","success":true,"data":{"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}}\n' "$id"
+      fi ;;
+    *get_last_assistant_text*) printf '{"id":%s,"type":"response","success":true,"data":{"text":"ok"}}\n' "$id" ;;
+    *prompt*) printf '{"id":%s,"type":"response","success":true,"data":{"disposition":"handled"}}\n' "$id" ;;
+  esac
+done
+"##).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        while !env.root.join("seen").exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        let response = request(&dir, json!({"id":1,"op":"brain.ask","message":"hello"})).await;
+        assert_eq!(response, vec![json!({"id":1,"ok":false,"error":{"code":"unavailable","message":"brain is starting, try again in a moment"}})]);
+        while server.brain().is_none() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert_eq!(request(&dir, json!({"id":2,"op":"brain.ask","message":"hello"})).await, vec![json!({"id":2,"ok":true,"event":"answer","text":"ok","aborted":false})]);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn brain_ask_socket() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let tmp = tempfile::tempdir().unwrap();

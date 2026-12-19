@@ -1,5 +1,12 @@
 use super::{Actor, ServiceError};
-use crate::{brain::client::BrainClient, daemon::serve::Shared};
+use crate::{brain::{client::BrainClient, supervisor::BrainStatus}, daemon::serve::Shared};
+
+fn unavailable_message(status: BrainStatus) -> &'static str {
+    match status {
+        BrainStatus::NotSetUp => "brain is not running (run nova-core brain setup, then restart nova-core)",
+        BrainStatus::Starting => "brain is starting, try again in a moment",
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum BrainEvent {
@@ -14,6 +21,7 @@ pub struct BrainAnswer {
 pub async fn ask(
     shared: &Shared,
     client: Option<BrainClient>,
+    status: BrainStatus,
     actor: &Actor,
     message: &str,
     timeout_secs: Option<u64>,
@@ -75,7 +83,7 @@ pub async fn ask(
     } else {
         Err(error(
             "unavailable",
-            "brain is not running (run nova-core brain setup, then restart nova-core)".into(),
+            unavailable_message(status).into(),
         ))
     };
     let digest = format!("{:x}", Sha256::digest(message.as_bytes()));
@@ -116,6 +124,7 @@ pub enum ConversationRequest {
 pub async fn conversation(
     shared: &Shared,
     client: Option<BrainClient>,
+    status: BrainStatus,
     actor: &Actor,
     request: ConversationRequest,
 ) -> Result<serde_json::Value, ServiceError> {
@@ -152,7 +161,7 @@ pub async fn conversation(
             }
         })
     } else {
-        Err(err("offline", "brain is not running"))
+        Err(err("offline", unavailable_message(status)))
     };
     let audit = NewAuditEntry {
         ts: now(), actor: actor.as_audit(), action: action.into(), target_node: None,
@@ -225,6 +234,7 @@ mod tests {
         let result = ask(
             &shared,
             Some(client),
+            BrainStatus::Starting,
             &Actor::Control("win-desktop-control".into()),
             "secret",
             None,
@@ -263,6 +273,7 @@ mod tests {
         let error = ask(
             &shared,
             None,
+            BrainStatus::NotSetUp,
             &Actor::Operator,
             &"x".repeat(48 * 1024 + 1),
             None,
@@ -330,6 +341,7 @@ mod tests {
             ask(
                 &first_shared,
                 Some(first_client),
+                BrainStatus::Starting,
                 &Actor::Operator,
                 "first",
                 Some(10),
@@ -344,6 +356,7 @@ mod tests {
         let error = ask(
             &shared,
             Some(client),
+            BrainStatus::Starting,
             &Actor::Operator,
             "second",
             Some(1),
