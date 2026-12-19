@@ -29,7 +29,7 @@ fn voice_wire_roundtrip_and_unknown_fields() {
         extra["future"] = json!(true);
         assert_eq!(decode(kind, extra).unwrap(), e, "{kind}");
     }
-    assert_eq!(PROTOCOL_MINOR, 10);
+    assert_eq!(PROTOCOL_MINOR, 11);
 }
 
 #[test]

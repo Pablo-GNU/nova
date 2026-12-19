@@ -30,9 +30,11 @@ pub use serde_json::Value;
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.9).
+/// Highest minor version this crate speaks (wire 1.11).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 10;
+pub const PROTOCOL_MINOR: u64 = 11;
+/// Minimum minor for brain model options and changed pushes.
+pub const BRAIN_MODEL_MINOR: u64 = 11;
 /// Minimum negotiated minor for voice messages.
 pub const VOICE_MINOR: u64 = 9;
 
@@ -44,6 +46,11 @@ pub const MAX_BRAIN_PAGE_ITEMS: usize = 10;
 pub const MAX_BRAIN_SWITCH_MESSAGES: usize = 20;
 /// Maximum UTF-8 bytes in each returned message.
 pub const MAX_BRAIN_MESSAGE_BYTES: usize = 2048;
+
+fn valid_brain_model(value: &ControlBrainModel) -> bool {
+    !value.provider.is_empty() && !value.model.is_empty()
+        && matches!(value.level.as_str(), "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+}
 
 fn valid_brain_token(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_BRAIN_FIELD_BYTES
@@ -221,6 +228,10 @@ impl Envelope {
             Message::ControlListenEnd(r) => r.reason == ControlListenEndReason::Unknown,
             Message::ControlTranscript(r) => r.text.len() > MAX_CONTROL_TEXT_BYTES,
             Message::ControlSpeakStart(r) => r.codec != "pcm16" || !(8000..=48000).contains(&r.sample_rate) || r.text.len() > MAX_CONTROL_TEXT_BYTES,
+            Message::ControlBrainModelSet(r) | Message::ControlBrainModelResult(r) | Message::ControlBrainModelChanged(r) => !valid_brain_model(r),
+            Message::ControlBrainOptionsResult(r) => r.current.as_ref().is_some_and(|c| !valid_brain_model(c))
+                || r.models.iter().any(|m| m.provider.is_empty() || m.id.is_empty())
+                || r.levels.iter().any(|level| !matches!(level.as_str(), "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")),
             Message::ControlSettingsSet(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),
             Message::ControlSettingsResult(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),
             Message::ControlSettingsChanged(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),

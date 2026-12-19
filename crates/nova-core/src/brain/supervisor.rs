@@ -236,7 +236,7 @@ fn spawn(
     fs::create_dir_all(&work)?;
     #[cfg(unix)]
     fs::set_permissions(&work, fs::Permissions::from_mode(0o700))?;
-    let mut command = rpc_command(env, &sessions, missing_prompt_logged);
+    let mut command = rpc_command(env, &sessions, missing_prompt_logged)?;
     command
         .current_dir(work)
         .stdin(Stdio::piped())
@@ -251,9 +251,15 @@ fn rpc_command(
     env: &BrainEnv,
     sessions: &std::path::Path,
     missing_prompt_logged: &mut bool,
-) -> std::process::Command {
+) -> std::io::Result<std::process::Command> {
+    let state = env.root.parent().and_then(std::path::Path::parent)
+        .ok_or_else(|| std::io::Error::other("brain root has no state directory"))?;
+    let brain = crate::services::settings::get_brain(state)?;
     let mut command = env.command(["--mode", "rpc"]);
     command.arg("--session-dir").arg(sessions).arg("--continue");
+    if let Some((model, level)) = brain {
+        command.arg("--model").arg(model).arg("--thinking").arg(level);
+    }
     let prompt = env
         .root
         .parent()
@@ -268,7 +274,7 @@ fn rpc_command(
         );
         *missing_prompt_logged = true;
     }
-    command
+    Ok(command)
 }
 
 #[cfg(test)]
@@ -276,12 +282,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rpc_arguments_include_persisted_brain_model() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(temp.path());
+        crate::services::settings::set_brain(temp.path(), "provider/model", "high").unwrap();
+        let cmd = rpc_command(&env, &env.root.join("sessions"), &mut false).unwrap();
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(4).any(|w| w == ["--model", "provider/model", "--thinking", "high"]), "{args:?}");
+    }
+
+    #[test]
     fn rpc_arguments_use_full_shell_and_prompt_is_optional() {
         let temp = tempfile::tempdir().unwrap();
         let env = BrainEnv::new(temp.path());
         let sessions = env.root.join("sessions");
         let mut logged = false;
-        let cmd = rpc_command(&env, &sessions, &mut logged);
+        let cmd = rpc_command(&env, &sessions, &mut logged).unwrap();
         let args: Vec<_> = cmd.get_args().map(|s| s.to_os_string()).collect();
         assert_eq!(
             args,
@@ -297,7 +313,7 @@ mod tests {
         let prompt = temp.path().join("brain/system.md");
         std::fs::create_dir_all(prompt.parent().unwrap()).unwrap();
         std::fs::write(&prompt, "instructions").unwrap();
-        let cmd = rpc_command(&env, &env.root.join("sessions"), &mut logged);
+        let cmd = rpc_command(&env, &env.root.join("sessions"), &mut logged).unwrap();
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(
             args,

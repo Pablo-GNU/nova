@@ -6,6 +6,10 @@ use std::{fs, io::{self, Write}, path::Path, sync::atomic::{AtomicU64, Ordering}
 #[derive(Serialize, Deserialize)]
 struct Settings {
     persona: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    brain_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    brain_thinking: Option<String>,
 }
 
 fn valid(persona: &str) -> bool {
@@ -32,6 +36,21 @@ pub(crate) fn read_state(state: &Path) -> io::Result<Option<String>> {
 
 pub(crate) fn get(state: &Path) -> io::Result<String> {
     Ok(read_state(state)?.unwrap_or_else(|| "gentleman".into()))
+}
+
+pub(crate) fn get_brain(state: &Path) -> io::Result<Option<(String, String)>> {
+    Ok(read_existing(state)?.and_then(|settings| settings.brain_model.zip(settings.brain_thinking)))
+}
+
+pub(crate) fn set_brain(state: &Path, model: &str, level: &str) -> io::Result<()> {
+    let mut settings = read_existing(state)?.unwrap_or_else(|| Settings {
+        persona: "gentleman".into(), brain_model: None, brain_thinking: None,
+    });
+    settings.brain_model = Some(model.into());
+    settings.brain_thinking = Some(level.into());
+    let mut data = serde_json::to_vec(&settings)?;
+    data.push(b'\n');
+    atomic_write(&state.join("settings.json"), &data)
 }
 
 pub(crate) fn matches_files(state: &Path, env: &BrainEnv, persona: &str) -> bool {
@@ -61,14 +80,26 @@ pub(crate) fn set(state: &Path, env: &BrainEnv, persona: &str) -> io::Result<()>
         }
     }
     let data = format!("{{\"mode\":\"{persona}\"}}\n");
-    let settings = format!("{{\"persona\":\"{persona}\"}}\n");
+    // A persona set has historically repaired malformed settings. Preserve that
+    // behavior while retaining brain fields when the existing file is valid.
+    let existing = match read_existing(state) {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
+        Err(error) => return Err(error),
+    };
+    let mut settings = existing.unwrap_or_else(|| Settings {
+        persona: "gentleman".into(), brain_model: None, brain_thinking: None,
+    });
+    settings.persona = persona.into();
+    let mut settings = serde_json::to_vec(&settings)?;
+    settings.push(b'\n');
     let mut written = 0;
     let result = (|| {
         for path in &paths {
             atomic_write(path, data.as_bytes())?;
             written += 1;
         }
-        atomic_write(&state.join("settings.json"), settings.as_bytes())
+        atomic_write(&state.join("settings.json"), &settings)
     })();
     if let Err(error) = result {
         for index in (0..written).rev() {
@@ -98,6 +129,20 @@ pub(crate) fn reconcile(state: &Path, env: &BrainEnv) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brain_settings_preserve_persona_and_legacy_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let env = BrainEnv::new(state);
+        fs::write(state.join("settings.json"), "{\"persona\":\"neutral\"}\n").unwrap();
+        assert_eq!(get_brain(state).unwrap(), None);
+        set_brain(state, "provider/model", "high").unwrap();
+        assert_eq!(get(state).unwrap(), "neutral");
+        assert_eq!(get_brain(state).unwrap(), Some(("provider/model".into(), "high".into())));
+        set(state, &env, "gentleman").unwrap();
+        assert_eq!(get_brain(state).unwrap(), Some(("provider/model".into(), "high".into())));
+    }
 
     #[test]
     fn settings_round_trip_and_reject_invalid() {

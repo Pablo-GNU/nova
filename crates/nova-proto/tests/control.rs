@@ -7,6 +7,38 @@ fn envelope(kind: &str, payload: Value) -> Envelope {
 }
 
 #[test]
+fn brain_model_wire_and_validation() {
+    let selection = json!({"provider":"p","model":"m","level":"high"});
+    for (kind, payload) in [
+        ("control.brain.options.get", json!({})),
+        ("control.brain.options.result", json!({"models":[{"provider":"p","id":"m","name":"Model","reasoning":true}],"current":selection,"levels":["off","high"]})),
+        ("control.brain.options.result", json!({"models":[],"current":null,"levels":[]})),
+        ("control.brain.model.set", selection.clone()),
+        ("control.brain.model.result", selection.clone()),
+        ("control.brain.model.changed", selection.clone()),
+    ] {
+        let e = envelope(kind, payload.clone());
+        assert!(!matches!(e.message, Message::Unknown(_)), "{kind}");
+        assert_eq!(e.refusal(), None, "{kind}");
+        let wire = encode_frame(&e).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&wire).unwrap()["payload"], payload);
+        assert_eq!(decode_frame(&wire).unwrap(), e);
+    }
+    for kind in ["control.brain.model.set", "control.brain.model.result", "control.brain.model.changed"] {
+        for level in ["off","minimal","low","medium","high","xhigh","max"] {
+            assert_eq!(envelope(kind, json!({"provider":"p","model":"m","level":level})).refusal(), None);
+        }
+        for payload in [
+            json!({"provider":"","model":"m","level":"high"}),
+            json!({"provider":"p","model":"","level":"high"}),
+            json!({"provider":"p","model":"m","level":"extreme"}),
+        ] {
+            assert_eq!(envelope(kind, payload).refusal(), Some(ErrorCode::Invalid), "{kind}");
+        }
+    }
+}
+
+#[test]
 fn settings_wire_and_persona_validation() {
     for (kind, payload) in [
         ("control.settings.get", json!({})),
@@ -91,7 +123,7 @@ fn conversation_history_and_changed_wire_and_bounds() {
         assert!(decode_frame(&json!({"v":1,"id":"a","node":"n","type":"control.conversation.history.result","payload":payload}).to_string()).is_err());
     }
     assert!(!valid_brain_result(&json!({"id":"i","messages":[],"last_turn_id":0})));
-    assert_eq!(PROTOCOL_MINOR, 10);
+    assert_eq!(PROTOCOL_MINOR, 11);
 }
 
 #[test]
@@ -217,7 +249,7 @@ fn cancel_roundtrip_and_validation() {
         assert_eq!(decode_frame(&encoded).unwrap(), cancel);
     }
     assert_eq!(envelope("control.text.cancel", json!({})).refusal(), Some(ErrorCode::Invalid));
-    assert_eq!(PROTOCOL_MINOR, 10);
+    assert_eq!(PROTOCOL_MINOR, 11);
 }
 
 #[test]

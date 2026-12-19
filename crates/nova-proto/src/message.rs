@@ -133,6 +133,11 @@ messages! {
     ControlSettingsResult(ControlSettingsResult) = "control.settings.result" ["persona"],
     ControlSettingsSet(ControlSettingsSet) = "control.settings.set" ["persona"],
     ControlSettingsChanged(ControlSettingsChanged) = "control.settings.changed" ["persona"],
+    ControlBrainOptionsGet(ControlBrainOptionsGet) = "control.brain.options.get" [],
+    ControlBrainOptionsResult(ControlBrainOptionsResult) = "control.brain.options.result" ["models", "current", "levels"],
+    ControlBrainModelSet(ControlBrainModel) = "control.brain.model.set" ["provider", "model", "level"],
+    ControlBrainModelResult(ControlBrainModel) = "control.brain.model.result" ["provider", "model", "level"],
+    ControlBrainModelChanged(ControlBrainModel) = "control.brain.model.changed" ["provider", "model", "level"],
     ControlBrainList(ControlBrainList) = "control.brain.list" ["cursor"],
     ControlBrainNew(ControlBrainNew) = "control.brain.new" [],
     ControlBrainSwitch(ControlBrainSwitch) = "control.brain.switch" ["id"],
@@ -642,6 +647,31 @@ pub struct ControlSpeakEnd {
 /// Request the core-wide brain settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlSettingsGet {}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlBrainOptionsGet {}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrainModelOption {
+    pub provider: String,
+    pub id: String,
+    pub name: String,
+    pub reasoning: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlBrainModel {
+    pub provider: String,
+    pub model: String,
+    pub level: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlBrainOptionsResult {
+    pub models: Vec<BrainModelOption>,
+    pub current: Option<ControlBrainModel>,
+    pub levels: Vec<String>,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlSettingsResult {
     pub persona: String,

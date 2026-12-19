@@ -116,7 +116,7 @@ enum Class {
 /// [`Message::Unknown`] carrying `fs.list` is an `fs.list` as far as the ACL is concerned.
 fn classify(t: &str) -> Class {
     match t {
-        "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed"
+        "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed"
         | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript"
         | "control.speak.start" | "control.speak.end" => Class::ControlPush,
         "hello" | "hello_ack" | "heartbeat" | "error" => Class::Common,
@@ -826,7 +826,7 @@ mod tests {
     fn control_v1_types_are_restricted_to_control_roles() {
         for kind in Message::KNOWN_TYPES
             .iter()
-            .filter(|kind| kind.starts_with("control.") && !matches!(**kind, "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript" | "control.speak.start" | "control.speak.end"))
+            .filter(|kind| kind.starts_with("control.") && !matches!(**kind, "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed" | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript" | "control.speak.start" | "control.speak.end"))
         {
             let class = classify(kind);
             assert!(class == Class::ControlOnly, "{kind}");
@@ -878,6 +878,26 @@ mod tests {
         assert!(!dialer_inbound_allowed(Role::Node, &class));
         assert!(outbound_allowed(Role::Control, &class));
         assert!(!outbound_allowed(Role::Node, &class));
+    }
+
+    #[test]
+    fn brain_model_acl_matches_settings() {
+        for (new, old) in [
+            ("control.brain.options.get", "control.settings.get"),
+            ("control.brain.options.result", "control.settings.result"),
+            ("control.brain.model.set", "control.settings.set"),
+            ("control.brain.model.result", "control.settings.result"),
+            ("control.brain.model.changed", "control.settings.changed"),
+        ] {
+            let actual = classify(new);
+            let expected = classify(old);
+            assert!(actual == expected, "{new}");
+            for role in [Role::Node, Role::Control] {
+                assert_eq!(inbound_allowed(role, &actual), inbound_allowed(role, &expected));
+                assert_eq!(dialer_inbound_allowed(role, &actual), dialer_inbound_allowed(role, &expected));
+                assert_eq!(outbound_allowed(role, &actual), outbound_allowed(role, &expected));
+            }
+        }
     }
 
     #[test]
