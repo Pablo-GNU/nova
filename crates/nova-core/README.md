@@ -32,7 +32,10 @@ The RPC brain runs full Gentle Shell, including its persona, extensions, skills,
 and tools; nova's managed guidance is appended to its system prompt. The managed
 nova MCP server enables session operations with `--allow-sessions` (exec and
 filesystem writes remain disabled). The guidance directs the brain to follow
-sessions with `session_list` and paginated `session_read`, delegate projects with
+sessions with `session_list` and paginated `session_read`. Each explicit session read
+returns at most one current question in `questions[]`, independently of records
+pagination; an error must not be treated as an empty result, and questions are never
+answered automatically. Delegate projects with
 `session_open` using an absolute working directory and full initial context; it returns before agent startup and prompt delivery, so read for `nova_error` records and check `session_list` rather than retrying after errors or timeouts;
 answer only when the user's intent is clear, and never close a session unless
 asked. If no nova tool can create a project directory, the session starts in the
