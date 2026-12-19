@@ -2078,6 +2078,15 @@ async fn notification_voice_skip_exit_preserves_pending() {
 
 #[tokio::test]
 async fn notification_voice_withdrawn_interrupts_reading() {
+    notification_voice_withdrawn_fixture(false).await;
+}
+
+#[tokio::test]
+async fn full_priority_withdrawal_delivers_end_and_next_speech_without_wakeup() {
+    notification_voice_withdrawn_fixture(true).await;
+}
+
+async fn notification_voice_withdrawn_fixture(fill: bool) {
     let (port, text, fake) = notification_speech_fixture().await;
     let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
     let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
@@ -2089,9 +2098,10 @@ async fn notification_voice_withdrawn_interrupts_reading() {
     voice_set(&mut client, true).await;
     notification_say(&mut client, &text, "dime las notificaciones", "entry").await;
     assert!(notification_spoken(&mut client).await.contains(&items[0].session));
+    let pending = fill.then(|| server.fill_priority_on_withdrawal_for_test("control"));
     node.send(&Envelope::new("clear", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:items[0].session.clone(), kind:nova_proto::AttentionKind::Cleared, title:"".into(), cwd:"/tmp".into(), since:3, detail:None, question_id:None, options:None, update_only:false }))).await.unwrap();
     let mut interrupted = false;
-    let next = tokio::time::timeout(Duration::from_secs(5), async {
+    let next = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if let Event::Message(e) = client.next().await.unwrap() {
                 match e.message {
@@ -2106,6 +2116,7 @@ async fn notification_voice_withdrawn_interrupts_reading() {
     }).await.unwrap();
     assert!(interrupted, "withdrawn speech must be interrupted");
     assert!(next.contains(&items[1].session));
+    if let Some(pending) = pending { assert!(pending.load(std::sync::atomic::Ordering::SeqCst), "test must exercise a full priority queue"); }
     fake.abort(); server.shutdown().await;
 }
 

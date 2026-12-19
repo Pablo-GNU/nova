@@ -144,6 +144,14 @@ impl ServeHandle {
         }
     }
 
+    #[doc(hidden)]
+    pub fn fill_priority_on_withdrawal_for_test(&self, id: &str) -> Arc<std::sync::atomic::AtomicBool> {
+        let guard = self.shared.lock().unwrap();
+        let hook = &guard.7.get(id).expect("control connected").lag_test;
+        hook.fill_on_withdrawal.store(true, std::sync::atomic::Ordering::SeqCst);
+        hook.pending_observed.clone()
+    }
+
     /// Test hook for shortening the inventory response deadline.
     #[doc(hidden)]
     pub fn set_inventory_timeout(&self, timeout: Duration) {
@@ -756,7 +764,12 @@ pub(crate) struct ControlEntry {
 }
 
 #[derive(Default)]
-struct LagTest { notify: Notify, fail: std::sync::atomic::AtomicBool }
+struct LagTest {
+    notify: Notify,
+    fail: std::sync::atomic::AtomicBool,
+    fill_on_withdrawal: std::sync::atomic::AtomicBool,
+    pending_observed: Arc<std::sync::atomic::AtomicBool>,
+}
 
 struct DispatchGuard {
     shared: Shared,
@@ -1781,7 +1794,11 @@ async fn control_connection(
                     remove_withdrawn_speech(&mut speak_queue, &change.resolved_ids);
                     if let Some(text) = notification_voice.withdraw(&change.resolved_ids) {
                         if speak_active_item.is_some_and(|item| change.resolved_ids.contains(&item)) {
+                            if lag_test.fill_on_withdrawal.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                while priority_sender.try_send(Envelope::new("test-fill", "core", None, Message::ControlSettingsChanged(nova_proto::ControlSettingsChanged { persona: "neutral".into() }))).is_ok() {}
+                            }
                             if let Some((sid, task)) = speak_active.take() { task.abort(); if !queue_speak_end(&priority_sender, &mut pending_speak_end, sid, "superseded") { break "speak end delivery failed"; } }
+                            if pending_speak_end.is_some() { lag_test.pending_observed.store(true, std::sync::atomic::Ordering::SeqCst); }
                         }
                         speak_queue.push_back((0, text, notification_voice.current_id()));
                     }
