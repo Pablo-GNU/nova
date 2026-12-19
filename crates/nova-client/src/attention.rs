@@ -338,12 +338,19 @@ async fn send(handler: &crate::Handler, mut event: AttentionEvent) {
         handler.remember_critical_attention(&envelope.id);
     }
     if terminal_fallback {
-        // Unlike optional enrichment, the initial terminal notification must not
-        // be dropped merely because the outbound queue is temporarily full.
-        match tokio::time::timeout(std::time::Duration::from_millis(100), handler.outbound.send(envelope)).await {
-            Ok(Ok(())) => {},
-            Ok(Err(_)) => eprintln!("terminal attention event lost: upstream queue is closed"),
-            Err(_) => eprintln!("terminal attention event lost: upstream queue send timed out"),
+        // Retry terminal notifications asynchronously when the queue is full,
+        // so the watcher continues and temporary backpressure cannot drop them.
+        match handler.outbound.try_send(envelope) {
+            Ok(()) => {},
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => eprintln!("terminal attention event lost: upstream queue is closed"),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(envelope)) => {
+                let outbound = handler.outbound.clone();
+                tokio::spawn(async move {
+                    if outbound.send(envelope).await.is_err() {
+                        eprintln!("terminal attention event lost: upstream queue is closed");
+                    }
+                });
+            }
         }
         return;
     }
@@ -751,6 +758,8 @@ mod tests {
             let line = timeout(Duration::from_secs(2), lines.next_line()).await.expect("watcher blocked on a full queue").unwrap().unwrap();
             assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"], "list");
             assert_eq!(rx.recv().await.unwrap().id, "occupy");
+            let delivered = timeout(Duration::from_secs(2), rx.recv()).await.expect("terminal event was lost").unwrap();
+            assert!(matches!(delivered.message, nova_proto::Message::AttentionEvent(e) if e.kind == AttentionKind::Finished && e.detail.as_deref() == Some("task terminó")));
             task.abort();
         }).await.unwrap();
     }
