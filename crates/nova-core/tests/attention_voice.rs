@@ -70,6 +70,14 @@ fn all_navigation_phrases_and_withdrawn_tail() {
 }
 
 #[test]
+fn unrecognized_option_has_spoken_feedback() {
+    let mut session = Session::default();
+    session.start("dime las notificaciones", vec![item(1, Some(&["sí", "no"]))]).unwrap();
+    assert_eq!(session.input("no sé"), Action::Speak("No te he entendido; di el número de la opción, siguiente o salir.".into()));
+    assert!(session.is_reading());
+}
+
+#[test]
 fn english_and_invalid_options() {
     let mut session = Session::default();
     let text = session.start("read my notifications", vec![item(1, Some(&["Yes", "No"])), item(2, None)]).unwrap();

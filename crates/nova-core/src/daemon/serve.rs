@@ -1491,6 +1491,12 @@ fn speak_end(stream_id: u32, reason: Option<&str>) -> Envelope {
     Envelope::new(format!("speak-end-{stream_id}"), "core", None, Message::ControlSpeakEnd(nova_proto::ControlSpeakEnd { stream_id, reason: reason.map(str::to_owned) }))
 }
 
+fn withdrawal_end(sender: &mpsc::Sender<Envelope>, id: &str, sid: u32) {
+    if let Err(error) = sender.try_send(speak_end(sid, Some("superseded"))) {
+        eprintln!("control {id}: warning: superseded speak end for {sid} dropped: {error}");
+    }
+}
+
 async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mpsc::Sender<SpeakOut>, stream_id: u32, turn_id: u64, text: String, frame_limit: usize, chunk_index: Arc<std::sync::atomic::AtomicUsize>, state_dir: PathBuf) {
     let mut end = text.len().min(nova_proto::MAX_CONTROL_TEXT_BYTES);
     while !text.is_char_boundary(end) { end -= 1; }
@@ -1724,7 +1730,7 @@ async fn control_connection(
                     if let Some(text) = notification_voice.withdraw(&change.resolved_ids) {
                         speak_queue.retain(|(turn_id, _)| *turn_id != 0);
                         if speak_active_notification {
-                            if let Some((sid, task)) = speak_active.take() { task.abort(); if priority_sender.try_send(speak_end(sid, Some("superseded"))).is_err() { break "withdrawal delivery failed"; } }
+                            if let Some((sid, task)) = speak_active.take() { task.abort(); withdrawal_end(&priority_sender, &id, sid); }
                         }
                         speak_queue.push_back((0, text));
                     }
@@ -1738,7 +1744,7 @@ async fn control_connection(
                             Ok(list) => if let Some(text) = notification_voice.reconcile(&list.items) {
                                 speak_queue.retain(|(turn_id, _)| *turn_id != 0);
                                 if speak_active_notification {
-                                    if let Some((sid, task)) = speak_active.take() { task.abort(); if priority_sender.try_send(speak_end(sid, Some("superseded"))).is_err() { break "withdrawal delivery failed"; } }
+                                    if let Some((sid, task)) = speak_active.take() { task.abort(); withdrawal_end(&priority_sender, &id, sid); }
                                 }
                                 speak_queue.push_back((0, text));
                             },
@@ -1755,6 +1761,11 @@ async fn control_connection(
             },
             Some((stream_id, request_id, text)) = transcripts_rx.recv() => {
                 use crate::services::attention_voice::{intent, Action};
+                if notification_voice.is_reading() || intent(&text).is_some() {
+                    let ack = Envelope::new(format!("transcript-{stream_id}"), "core", Some(request_id.clone()), Message::ControlTranscript(nova_proto::ControlTranscript { stream_id, text: String::new(), final_: true, provider: None }));
+                    let sender = sender.clone();
+                    requests.spawn(async move { if sender.send(ack).await.is_err() { eprintln!("control: notification completion delivery failed"); } });
+                }
                 if notification_voice.is_reading() {
                     match notification_voice.input(&text) {
                         Action::Speak(text) => {
@@ -2842,6 +2853,15 @@ async fn forward_unwritten(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn withdrawal_end_full_queue_does_not_close_or_disconnect() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(super::speak_end(1, None)).unwrap();
+        super::withdrawal_end(&sender, "control", 2);
+        assert_eq!(receiver.try_recv().unwrap().message.type_name(), "control.speak.end");
+        super::withdrawal_end(&sender, "control", 3);
+        assert!(receiver.try_recv().is_ok());
+    }
     use super::*;
 
     #[tokio::test]

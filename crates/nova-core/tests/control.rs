@@ -1680,6 +1680,7 @@ async fn notification_say(client: &mut nova_link::Session, current: &std::sync::
             if let Event::Message(reply) = client.next().await.unwrap() {
                 match reply.message {
                     Message::ControlListenAccept(accept) if reply.r#ref.as_deref() == Some(id) => break accept.stream_id,
+                    Message::ControlTranscript(ref transcript) if transcript.final_ && transcript.text.is_empty() => {},
                     Message::ControlTranscript(_) | Message::ControlTurnEvent(_) | Message::ControlTextReply(_) => panic!("notification entered conversation: {:?}", reply.message),
                     Message::ControlListenReject(reason) => panic!("listen rejected: {reason:?}"),
                     _ => {}
@@ -1695,6 +1696,7 @@ async fn notification_spoken(client: &mut nova_link::Session) -> String {
         loop {
             if let Event::Message(e) = client.next().await.unwrap() {
                 match e.message {
+                    Message::ControlTranscript(ref transcript) if transcript.final_ && transcript.text.is_empty() => {},
                     Message::ControlTranscript(_) | Message::ControlTurnEvent(_) | Message::ControlTextReply(_) => panic!("notification entered conversation: {:?}", e.message),
                     Message::ControlSpeakStart(s) => return s.text,
                     _ => {}
@@ -1782,6 +1784,7 @@ async fn notification_voice_withdrawn_interrupts_reading() {
                 match e.message {
                     Message::ControlSpeakEnd(end) if end.reason.as_deref() == Some("superseded") => interrupted = true,
                     Message::ControlSpeakStart(s) => break s.text,
+                    Message::ControlTranscript(ref transcript) if transcript.final_ && transcript.text.is_empty() => {},
                     Message::ControlTranscript(_) | Message::ControlTurnEvent(_) | Message::ControlTextReply(_) => panic!("conversation polluted"),
                     _ => {}
                 }
@@ -1818,6 +1821,7 @@ async fn notification_voice_late_answer_after_restart_is_ignored() {
     assert!(tokio::time::timeout(Duration::from_millis(300), async {
         loop { if let Event::Message(e) = client.next().await.unwrap() { match e.message {
             Message::ControlSpeakStart(s) => panic!("late result spoken: {}", s.text),
+            Message::ControlTranscript(ref transcript) if transcript.final_ && transcript.text.is_empty() => {},
             Message::ControlTranscript(_) | Message::ControlTurnEvent(_) | Message::ControlTextReply(_) => panic!("conversation polluted"), _ => {}
         } } }
     }).await.is_err());
@@ -1832,19 +1836,22 @@ async fn notification_voice_empty_is_private() {
     voice_set(&mut client, true).await;
     let stream = accept_listen(&mut client, "notification-listen").await;
     voice_frame(&mut client, stream, 0, true, 640).await;
-    let speech = tokio::time::timeout(Duration::from_secs(5), async {
+    let (speech, acknowledged) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut speech = None;
+        let mut acknowledged = false;
         loop {
-            match client.next().await.unwrap() {
-                Event::Message(e) => match e.message {
-                    Message::ControlTranscript(_) | Message::ControlTurnEvent(_) | Message::ControlTextReply(_) => panic!("notification entered conversation: {:?}", e.message),
-                    Message::ControlSpeakStart(s) => break s.text,
+            if let Event::Message(e) = client.next().await.unwrap() {
+                match e.message {
+                    Message::ControlTranscript(t) => { assert_eq!(e.r#ref.as_deref(), Some("notification-listen")); assert_eq!(t.stream_id, stream); assert!(t.final_ && t.text.is_empty()); acknowledged = true; },
+                    Message::ControlTurnEvent(_) | Message::ControlTextReply(_) => panic!("notification entered conversation: {:?}", e.message),
+                    Message::ControlSpeakStart(s) => speech = Some(s.text),
                     _ => {}
-                },
-                _ => {}
+                }
+                if acknowledged && speech.is_some() { break (speech.unwrap(), acknowledged); }
             }
         }
-    }).await.expect("notification speech");
-    assert!(speech.to_lowercase().contains("no tienes notificaciones pendientes"));
+    }).await.expect("notification completion and speech");
+    assert!(acknowledged && speech.to_lowercase().contains("no tienes notificaciones pendientes"));
     fake.abort(); server.shutdown().await;
 }
 

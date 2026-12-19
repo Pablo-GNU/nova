@@ -113,4 +113,4 @@ impl Session {
         Some(format!("{} {}", result, self.current()))
     }
 }
-fn prompt(language: Language) -> &'static str { match language { Language::Spanish => "Elige una opción, di siguiente o salir.", Language::English => "Choose an option, say next or exit." } }
+fn prompt(language: Language) -> &'static str { match language { Language::Spanish => "No te he entendido; di el número de la opción, siguiente o salir.", Language::English => "I didn't understand; say the option number, next or exit." } }
