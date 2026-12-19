@@ -3434,6 +3434,9 @@ async fn control_brain_refuses_invalid_and_unavailable() {
             line = lines.next_line() => line.unwrap().unwrap(),
         };
         let request: Value = serde_json::from_str(&next).unwrap();
+        assert_eq!(request["type"], "get_state");
+        w.write_all(format!("{}\n", json!({"type":"response","id":request["id"],"success":true,"data":{"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}})).as_bytes()).await.unwrap();
+        let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(request["type"], "new_session");
         w.write_all(format!("{}\n", json!({"type":"response","id":request["id"],"success":true,"data":{"cancelled":false}})).as_bytes()).await.unwrap();
         let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();

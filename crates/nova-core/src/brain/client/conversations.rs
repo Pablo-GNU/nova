@@ -432,7 +432,8 @@ impl BrainClient {
                 if tx.is_closed() {
                     return Err(BrainError::Closed);
                 }
-                client.check_state_and_compaction_with_busy(queued).await?;
+                if queued { client.wait_for_queued_idle().await?; }
+                else { client.check_state_and_compaction().await?; }
                 if tx.is_closed() {
                     return Err(BrainError::Closed);
                 }
@@ -526,7 +527,7 @@ mod tests {
     }
     async fn recv(r: &mut BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>) -> Value {
         let mut line = String::new();
-        r.read_line(&mut line).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), r.read_line(&mut line)).await.expect("timed out waiting for fake Pi command").unwrap();
         serde_json::from_str(&line).unwrap()
     }
     async fn reply(
@@ -866,6 +867,61 @@ mod tests {
             .await
             .is_err());
         peer.await.unwrap();
+    }
+    #[tokio::test]
+    async fn queued_mutations_wait_for_pi_idle() {
+        for (streaming, compacting) in [(true, false), (false, true)] {
+            for switch in [false, true] {
+                let (temp, client, r, mut w) = setup();
+                add(&temp, "session01");
+                let mut r = BufReader::new(r);
+                let task = tokio::spawn(async move {
+                    if switch { client.conversation_switch_queued("session01".into()).await }
+                    else { client.conversation_new_queued().await }
+                });
+                let state = recv(&mut r).await;
+                assert_eq!(state["type"], "get_state");
+                reply(&mut w, &state, json!({"isStreaming":streaming,"isCompacting":compacting,"autoCompactionEnabled":true})).await;
+                let state = recv(&mut r).await;
+                assert_eq!(state["type"], "get_state");
+                reply(&mut w, &state, json!({"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true})).await;
+                let mutation = recv(&mut r).await;
+                assert_eq!(mutation["type"], if switch { "switch_session" } else { "new_session" });
+                reply(&mut w, &mutation, json!({"cancelled":false})).await;
+                let state = recv(&mut r).await;
+                assert_eq!(state["type"], "get_state");
+                reply(&mut w, &state, json!({"sessionId":"session01","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true})).await;
+                if switch {
+                    let messages = recv(&mut r).await;
+                    assert_eq!(messages["type"], "get_messages");
+                    reply(&mut w, &messages, json!({"messages":[]})).await;
+                }
+                assert!(task.await.unwrap().is_ok());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_mutations_timeout_without_mutating_when_pi_stays_busy() {
+        for switch in [false, true] {
+            let (temp, mut client, r, mut w) = setup();
+            client.queued_idle_timeout = Duration::from_millis(350);
+            add(&temp, "session01");
+            let mut r = BufReader::new(r);
+            let mut task = tokio::spawn(async move {
+                if switch { client.conversation_switch_queued("session01".into()).await }
+                else { client.conversation_new_queued().await }
+            });
+            loop {
+                tokio::select! {
+                    result = &mut task => { assert!(matches!(result.unwrap(), Err(BrainError::Timeout))); break; }
+                    state = recv(&mut r) => {
+                        assert_eq!(state["type"], "get_state", "mutation while busy");
+                        reply(&mut w, &state, json!({"isStreaming":true,"isCompacting":false,"autoCompactionEnabled":true})).await;
+                    }
+                }
+            }
+        }
     }
     #[tokio::test]
     async fn dropped_waiter_never_switches_after_ask_gate_opens() {

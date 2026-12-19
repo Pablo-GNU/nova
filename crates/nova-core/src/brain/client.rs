@@ -95,6 +95,7 @@ pub struct BrainClient {
     stop: watch::Sender<bool>,
     stuck_reset: Duration,
     abort_settle_wait: Duration,
+    queued_idle_timeout: Duration,
     spawned_at: tokio::time::Instant,
 }
 
@@ -271,6 +272,7 @@ impl BrainClient {
             stop,
             stuck_reset,
             abort_settle_wait,
+            queued_idle_timeout: COMMAND_TIMEOUT,
             spawned_at: tokio::time::Instant::now(),
         }
     }
@@ -401,6 +403,23 @@ impl BrainClient {
         Ok(state)
     }
 
+    async fn wait_for_queued_idle(&self) -> Result<(), BrainError> {
+        let state = tokio::time::timeout(self.queued_idle_timeout, async {
+            loop {
+                let state = self.idle_state(true).await?;
+                if state["isStreaming"] == false && state["isCompacting"] == false {
+                    return Ok::<_, BrainError>(state);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.map_err(|_| BrainError::Timeout)??;
+        if state["autoCompactionEnabled"] == false {
+            // Do not cancel a mutation when the polling deadline expires.
+            self.check_state_and_compaction().await?;
+        }
+        Ok(())
+    }
+
     pub async fn conversation_new(&self) -> Result<Value, BrainError> {
         self.conversation_new_inner(false).await
     }
@@ -420,7 +439,8 @@ impl BrainClient {
                 if !queued && *client.run.borrow() != RunState::Idle {
                     return Err(BrainError::Command("brain is busy".into()));
                 }
-                client.check_state_and_compaction_with_busy(queued).await?;
+                if queued { client.wait_for_queued_idle().await?; }
+                else { client.check_state_and_compaction().await?; }
                 if tx.is_closed() { return Err(BrainError::Closed); }
                 let result = client.mutation(json!({"type":"new_session"})).await?;
                 match result["cancelled"].as_bool() {
