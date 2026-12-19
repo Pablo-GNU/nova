@@ -4,8 +4,9 @@
   if (root) root.AvatarNative = api;
 })(typeof window === 'undefined' ? null : window, function () {
   'use strict';
-  function createTransport(invoke) {
+  function createTransport(invoke, startDragging) {
     return {
+      startDragging: () => startDragging(),
       openMain: () => invoke('avatar_open_main'),
       resize: (width, height) => invoke('avatar_resize', {width, height}),
       send: text => invoke('chat_send', {text}),
@@ -22,6 +23,11 @@
       const transition = (connected && connectionState !== 'Conectado') || type === 'widget-visible' || type === 'conversation-sync';
       if (type === 'conversation-sync') { if (loading) refreshRequested = true; else void refresh(); return; }
       if (type === 'conn-state') connectionState = payload && payload.state;
+      if (loading && type === 'widget-visible') {
+        view.dispatch({type, payload});
+        refreshRequested = true;
+        return;
+      }
       if (loading) {
         if (pending.length === maxPending) { pending.shift(); console.warn('Avatar: dropped oldest buffered event'); }
         pending.push({type, payload});

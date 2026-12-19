@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod avatar_geometry;
 mod bridge;
 mod settings;
 mod transcript;
@@ -97,14 +98,24 @@ fn avatar_resize(window: tauri::WebviewWindow, width: u32, height: u32) -> Resul
         if window.label() != "avatar" {
             return Err("Solo la ventana avatar puede cambiar su tamaño".into());
         }
-        let monitor = window.primary_monitor().map_err(|error| error.to_string())?
-            .ok_or_else(|| "No se encontró el monitor principal".to_string())?;
+        static GEOMETRY: std::sync::Mutex<avatar_geometry::Geometry> = std::sync::Mutex::new(avatar_geometry::Geometry::new());
+        let mut geometry = GEOMETRY.lock().map_err(|error| error.to_string())?;
+        let position = window.outer_position().map_err(|error| error.to_string())?;
+        let old_size = window.outer_size().map_err(|error| error.to_string())?;
+        let monitor = match window.current_monitor().map_err(|error| error.to_string())? {
+            Some(monitor) => Some(monitor),
+            None => window.primary_monitor().map_err(|error| error.to_string())?,
+        }.ok_or_else(|| "No se encontró el monitor principal".to_string())?;
         let (width, height) = clamp_avatar_size(width, height);
         window.set_size(tauri::LogicalSize::new(width, height)).map_err(|error| error.to_string())?;
         let size = window.outer_size().map_err(|error| error.to_string())?;
         let work = monitor.work_area();
-        let (x, y) = avatar_position((work.position.x, work.position.y), (work.size.width, work.size.height), (size.width, size.height));
+        let mut next = *geometry;
+        let (x, y) = next.place((position.x, position.y), (old_size.width, old_size.height), (size.width, size.height), avatar_geometry::Rect {
+            x: work.position.x, y: work.position.y, width: work.size.width, height: work.size.height,
+        });
         window.set_position(tauri::PhysicalPosition::new(x, y)).map_err(|error| error.to_string())?;
+        *geometry = next;
         Ok(())
     })();
     if let Err(error) = &result { eprintln!("No se pudo cambiar el tamaño del avatar: {error}"); }

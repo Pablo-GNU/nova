@@ -116,7 +116,7 @@
     }
     let state=reduceAvatar(undefined,{}), character='linux-1', resizeTimer, lastSize='', desiredSize, inFlight=false, retryDelay=50;
     const MAX_DEFERRED_PUSHES=100;
-    let following=true, streaming=false, unread=0, deferred=[];
+    let following=true, streaming=false, unread=0, deferred=[], awaitingAvatarClick=false;
     const replyStreams=new Set(), deferredAsks=new Set();
     function busy() { return !!(input.value || '').trim() || replyStreams.size>0; }
     function updateBadge() {
@@ -139,7 +139,7 @@
       state.lastMessage=next.text;
       for (const id of next.asks) if (!deferred.some(item=>item.asks.includes(id))) deferredAsks.delete(id);
     }
-    function openBubble() { bubble.hidden=false; showTail(true); avatar.setAttribute('aria-expanded','true'); }
+    function openBubble() { if (awaitingAvatarClick) return; bubble.hidden=false; showTail(true); avatar.setAttribute('aria-expanded','true'); }
     function flushDeferred() {
       if (busy() || !deferred.length) return;
       showDeferred();
@@ -225,7 +225,22 @@
       layout();
     }
     function showTail(show) { const svg=doc.getElementById('tails'); if(show) svg.removeAttribute('hidden'); else svg.setAttribute('hidden',''); }
-    avatar.addEventListener('click',()=>{bubble.hidden=!bubble.hidden;showTail(!bubble.hidden);avatar.setAttribute('aria-expanded',String(!bubble.hidden));if(!bubble.hidden){showDeferred();unread=0;updateBadge();render();input.focus();}else layout();});
+    let pointer=null, suppressDragClick=false;
+    avatar.addEventListener('pointerdown',e=>{
+      if (e.button!==0 || !e.isPrimary) return;
+      suppressDragClick=false;
+      pointer={id:e.pointerId,x:e.clientX,y:e.clientY,dragged:false};
+    });
+    doc.addEventListener('pointermove',e=>{
+      if (!pointer || pointer.id!==e.pointerId || pointer.dragged || !transport.startDragging) return;
+      if (Math.hypot(e.clientX-pointer.x,e.clientY-pointer.y)<6) return;
+      pointer.dragged=true; suppressDragClick=true;
+      try { Promise.resolve(transport.startDragging()).catch(error=>{feedback.textContent=String(error);}); }
+      catch (error) { feedback.textContent=String(error); }
+    });
+    doc.addEventListener('pointerup',e=>{if(pointer && pointer.id===e.pointerId) pointer=null;});
+    doc.addEventListener('pointercancel',e=>{if(pointer && pointer.id===e.pointerId) {pointer=null; suppressDragClick=false;}});
+    avatar.addEventListener('click',e=>{if(suppressDragClick && e && e.detail!==0){suppressDragClick=false;e.preventDefault();e.stopPropagation();return;}suppressDragClick=false;awaitingAvatarClick=false;bubble.hidden=!bubble.hidden;showTail(!bubble.hidden);avatar.setAttribute('aria-expanded',String(!bubble.hidden));if(!bubble.hidden){showDeferred();unread=0;updateBadge();render();input.focus();}else layout();});
     doc.getElementById('open-main').addEventListener('click',async()=>{feedback.textContent='';try{await transport.openMain();}catch(error){feedback.textContent=String(error);}});
     form.addEventListener('submit',async e=>{e.preventDefault();const text=input.value.trim();if(!text || input.disabled)return;feedback.textContent='';try{const id=await controller.send(text);if(typeof id==='string') ownIds.add(id);queueCaption();if(input.value.trim()===text)input.value='';flushDeferred();}catch(error){feedback.textContent=String(error);}});
     doc.addEventListener('contextmenu',e=>e.preventDefault()); doc.addEventListener('dragstart',e=>e.preventDefault());
@@ -240,11 +255,12 @@
       if (busy()) {
         deferMessage(payload.text || '',payload.asks);
       } else if (bubble.hidden) {
-        bubble.hidden=false; showTail(true); avatar.setAttribute('aria-expanded','true');
+        openBubble();
       }
       updateBadge(); render();
     },dispatch(event){
       const payload=event.payload || {};
+      if (event.type === 'widget-visible') { awaitingAvatarClick=true; bubble.hidden=true; showTail(false); avatar.setAttribute('aria-expanded','false'); layout(); return; }
       if (event.type === 'main-visible') { unread=0; deferred=[]; deferredAsks.clear(); updateBadge(); render(); return; }
       if (event.type === 'conn-state') { online=payload.state==='Conectado'; controls(); }
       if (event.type === 'pairing') { pairing=!!payload.active; controls(); }

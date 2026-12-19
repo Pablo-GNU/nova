@@ -3,5 +3,5 @@
   "identifier": "avatar",
   "description": "Allow the avatar to receive events and use its chat transport.",
   "windows": ["avatar"],
-  "permissions": ["core:event:allow-listen", "avatar-commands"]
+  "permissions": ["core:event:allow-listen", "core:window:allow-start-dragging", "avatar-commands"]
 }
