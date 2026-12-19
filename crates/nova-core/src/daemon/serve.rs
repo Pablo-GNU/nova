@@ -2335,7 +2335,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                         let clear = request.provider.is_empty() && request.model.is_empty();
                         let options = if clear {
                             Ok(nova_proto::ControlBrainOptionsResult { models: vec![], current: None, levels: vec![], fallback: None })
-                        } else { brain::options(client, status).await };
+                        } else { brain::options(client.clone(), status).await };
                         match options {
                             Err(error) => Err(error),
                             Ok(options) => {
@@ -2346,38 +2346,53 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                     Err(ServiceError { code: "invalid".into(), message: "unknown brain model or unsupported thinking level".into() })
                                 } else {
                                     let turns = turns.clone();
-                                    let shared = shared.clone();
-                                    let id = id.to_owned();
-                                    tokio::task::spawn_blocking(move || {
+                                    let saved = request.clone();
+                                    let changed = tokio::task::spawn_blocking(move || {
                                         let settings = turns.settings();
                                         let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
-                                        let model = format!("{}/{}", request.provider, request.model);
+                                        let model = format!("{}/{}", saved.provider, saved.model);
                                         let old = crate::services::settings::get_brain(&settings.state)
                                             .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })?;
-                                        let desired = if clear { None } else { Some((model.clone(), request.level.clone())) };
-                                        if old == desired && desired.is_some() && fallback.send_if_modified(|failed| {
-                                            if *failed == desired { *failed = None; true } else { false }
-                                        }) {
-                                            turns.request_settings_restart();
-                                        } else if old != desired {
+                                        let desired = if clear { None } else { Some((model.clone(), saved.level.clone())) };
+                                        if old != desired {
                                             if clear { crate::services::settings::clear_brain(&settings.state) }
-                                            else { crate::services::settings::set_brain(&settings.state, &model, &request.level) }
+                                            else { crate::services::settings::set_brain(&settings.state, &model, &saved.level) }
                                                 .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })?;
-                                            let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id).as_audit(), action: "settings.brain_model.set".into(), target_node: None, params_json: serde_json::json!({"provider":request.provider,"model":request.model,"level":request.level}).to_string(), outcome: "ok".into() };
-                                            let audit_result = match shared.lock() {
-                                                Ok(guard) => guard.0.append_audit(&audit).map_err(|e| e.to_string()),
-                                                Err(_) => Err("audit lock poisoned".into()),
+                                        }
+                                        Ok::<_, ServiceError>(old != desired)
+                                    }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result);
+                                    match changed {
+                                        Err(error) => Err(error),
+                                        Ok(changed) => {
+                                            let applied = if clear { Ok(request.clone()) } else {
+                                                let state = client.expect("validated with brain").apply_model(&request.provider, &request.model, &request.level).await;
+                                                state.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|state| {
+                                                    let invalid = || ServiceError { code: "internal".into(), message: "invalid brain state".into() };
+                                                    Ok(nova_proto::ControlBrainModel {
+                                                        provider: state["model"]["provider"].as_str().ok_or_else(invalid)?.into(),
+                                                        model: state["model"]["id"].as_str().ok_or_else(invalid)?.into(),
+                                                        level: state["thinkingLevel"].as_str().ok_or_else(invalid)?.into(),
+                                                    })
+                                                })
                                             };
-                                            if let Err(error) = audit_result { eprintln!("settings brain model audit failed: actor={}: {error}", audit.actor); }
-                                            turns.request_settings_restart();
-                                            let event = Envelope::new("brain-model-changed", "core", None, Message::ControlBrainModelChanged(request.clone()));
-                                            let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                                            for control in guard.7.values().filter(|control| control.minor >= nova_proto::BRAIN_MODEL_MINOR) {
-                                                if let Err(mpsc::error::TrySendError::Full(_)) = control.sender.try_send(event.clone()) { eprintln!("control {}: brain model change dropped: outbound queue full", control.id); }
+                                            match applied {
+                                                Err(error) => Err(error),
+                                                Ok(applied) => {
+                                                    fallback.send_replace(None);
+                                                    if changed {
+                                                        let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id.into()).as_audit(), action: "settings.brain_model.set".into(), target_node: None, params_json: serde_json::json!({"provider":request.provider,"model":request.model,"level":request.level}).to_string(), outcome: "ok".into() };
+                                                        let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                                        if let Err(error) = guard.0.append_audit(&audit) { eprintln!("settings brain model audit failed: actor={}: {error}", audit.actor); }
+                                                        let event = Envelope::new("brain-model-changed", "core", None, Message::ControlBrainModelChanged(applied.clone()));
+                                                        for control in guard.7.values().filter(|control| control.minor >= nova_proto::BRAIN_MODEL_MINOR) {
+                                                            if let Err(mpsc::error::TrySendError::Full(_)) = control.sender.try_send(event.clone()) { eprintln!("control {}: brain model change dropped: outbound queue full", control.id); }
+                                                        }
+                                                    }
+                                                    Ok(Message::ControlBrainModelResult(applied))
+                                                }
                                             }
                                         }
-                                        Ok(Message::ControlBrainModelResult(request))
-                                    }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result)
+                                    }
                                 }
                             }
                         }

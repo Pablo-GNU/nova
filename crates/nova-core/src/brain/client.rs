@@ -439,6 +439,26 @@ impl BrainClient {
         Ok(())
     }
 
+    pub async fn apply_model(&self, provider: &str, model: &str, level: &str) -> Result<Value, BrainError> {
+        let guard = tokio::time::timeout(COMMAND_TIMEOUT, self.ask_lock.clone().lock_owned())
+            .await.map_err(|_| BrainError::Timeout)?;
+        let client = self.clone();
+        let (mut tx, rx) = oneshot::channel();
+        let (provider, model, level) = (provider.to_owned(), model.to_owned(), level.to_owned());
+        tokio::spawn(async move {
+            let result = async {
+                let _guard = guard;
+                client.wait_for_queued_idle(&mut tx).await?;
+                if tx.is_closed() { return Err(BrainError::Closed); }
+                client.command(json!({"type":"set_model", "provider":provider, "modelId":model})).await?;
+                client.command(json!({"type":"set_thinking_level", "level":level})).await?;
+                client.command(json!({"type":"get_state"})).await
+            }.await;
+            let _ = tx.send(result);
+        });
+        rx.await.map_err(|_| BrainError::Closed)?
+    }
+
     pub async fn conversation_new(&self) -> Result<Value, BrainError> {
         self.conversation_new_inner(false).await
     }
