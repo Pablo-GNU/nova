@@ -438,7 +438,8 @@ async fn brain_model_set_persists_broadcasts_and_validates() {
 #[tokio::test]
 async fn brain_model_live_waits_for_idle_and_reports_state() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let (_tmp, _store, server, mut client) = chat_fixture().await;
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let mut observer = second_control(&tmp, &store, &server).await;
     let restart = server.brain_restart_observer_for_test();
     let (brain, fake) = tokio::io::duplex(8192);
     let (r, w) = tokio::io::split(brain);
@@ -468,6 +469,11 @@ async fn brain_model_live_waits_for_idle_and_reports_state() {
     let mut states = 0;
     while states < 2 { if commands_rx.recv().await.unwrap() == "get_state" { states += 1; } }
     assert!(tokio::time::timeout(Duration::from_millis(150), next_reply(&mut client)).await.is_err());
+    server.clear_brain_for_test();
+    let clear = nova_proto::ControlBrainModel { provider:"".into(), model:"".into(), level:"off".into() };
+    observer.send(&Envelope::new("clear-offline", "control-b", None, Message::ControlBrainModelSet(clear))).await.unwrap();
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_millis(500), next_reply(&mut observer)).await.expect("offline clear must not wait for the model gate") else { panic!() };
+    assert!(matches!(&reply.message, Message::Error(e) if e.code == nova_proto::ErrorCode::Busy), "unexpected reply: {:?}", reply.message);
     release_tx.send(true).unwrap();
     let mut kinds = Vec::new();
     let reply = loop {
@@ -477,6 +483,12 @@ async fn brain_model_live_waits_for_idle_and_reports_state() {
     while let Ok(kind) = commands_rx.try_recv() { kinds.push(kind); }
     assert!(kinds.windows(3).any(|w| w == ["set_model", "set_thinking_level", "get_state"]), "{kinds:?}");
     assert!(matches!(reply.message, Message::ControlBrainModelResult(v) if v.model == "actual" && v.level == "off"));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(tmp.path().join("state/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved["brain_model"], "p/actual"); assert_eq!(saved["brain_thinking"], "off");
+    let audits = store.list_audit().unwrap();
+    let audit = audits.iter().find(|entry| entry.action == "settings.brain_model.set").unwrap();
+    let params: serde_json::Value = serde_json::from_str(&audit.params_json).unwrap();
+    assert_eq!(params["model"], "actual"); assert_eq!(params["level"], "off");
     assert!(tokio::time::timeout(Duration::from_millis(150), restart.notified()).await.is_err());
     fake.abort(); server.shutdown().await;
 }
@@ -569,7 +581,7 @@ async fn selecting_different_model_after_fallback_clears_note_and_passes_model()
 #[cfg(unix)]
 async fn fallback_selection_retry(selected: &str) {
     use std::os::unix::fs::PermissionsExt;
-    let (tmp, _store, server, mut client) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |state| {
+    let (tmp, store, server, mut client) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |state| {
         std::fs::write(state.join("settings.json"), r#"{"persona":"neutral","brain_model":"p/bad","brain_thinking":"high"}"#).unwrap();
         let env = nova_core::brain::BrainEnv::new(state);
         let path = env.launcher();
@@ -605,6 +617,7 @@ done
         }
     }).await.unwrap();
     let root = tmp.path().join("state/brain/root");
+    let mut observer = second_control(&tmp, &store, &server).await;
     std::fs::write(root.join("repaired"), "").unwrap();
     let restart = server.brain_restart_observer_for_test();
     let model = nova_proto::ControlBrainModel { provider: "p".into(), model: selected.into(), level: "high".into() };
@@ -615,6 +628,12 @@ done
         assert!(matches!(reply.message, Message::ControlBrainModelResult(v) if v.model == "bad" && v.level == "high"));
         break;
     }
+    let Event::Message(push) = tokio::time::timeout(Duration::from_secs(3), observer.next()).await.unwrap().unwrap() else { panic!("expected model changed") };
+    assert!(matches!(push.message, Message::ControlBrainModelChanged(v) if v.model == "bad"));
+    let audits = store.list_audit().unwrap();
+    let audit = audits.iter().find(|entry| entry.action == "settings.brain_model.set").expect("fallback retry is audited even when stored selection is unchanged");
+    let params: serde_json::Value = serde_json::from_str(&audit.params_json).unwrap();
+    assert_eq!(params["model"], "bad"); assert_eq!(params["level"], "high");
     assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {

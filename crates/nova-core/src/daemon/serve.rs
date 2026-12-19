@@ -2335,8 +2335,13 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                         Message::ControlBrainOptionsResult(options)
                     }),
                     Message::ControlBrainModelSet(request) => {
-                        let _model_guard = turns.settings().model_gate.lock().await;
                         let clear = request.provider.is_empty() && request.model.is_empty();
+                        let guard = if clear && client.is_none() {
+                            turns.settings().model_gate.try_lock().ok()
+                        } else {
+                            Some(turns.settings().model_gate.lock().await)
+                        };
+                        if let Some(_model_guard) = guard {
                         let options = if clear {
                             Ok(nova_proto::ControlBrainOptionsResult { models: vec![], current: None, levels: vec![], fallback: None })
                         } else { brain::options(client.clone(), status).await };
@@ -2350,6 +2355,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                     Err(ServiceError { code: "invalid".into(), message: "unknown brain model or unsupported thinking level".into() })
                                 } else {
                                     let target = if clear { client.as_ref().and_then(|client| client.default_model()) } else { Some((request.provider.clone(), request.model.clone(), request.level.clone())) };
+                                    let live = client.is_some() && target.is_some();
                                     let applied = if let (Some(client), Some((provider, model, level))) = (client, target) {
                                                 let state = client.apply_model(&provider, &model, &level).await;
                                                 state.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|state| {
@@ -2364,8 +2370,9 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                     match applied {
                                         Err(error) => Err(error),
                                         Ok(applied) => {
+                                            let live_changed = live && options.current.as_ref() != Some(&applied);
                                             let turns = turns.clone();
-                                            let saved = request.clone();
+                                            let saved = applied.clone();
                                             let changed = tokio::task::spawn_blocking(move || {
                                                 let settings = turns.settings();
                                                 let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2381,11 +2388,11 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                                 Ok::<_, ServiceError>(old != desired)
                                             }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result);
                                             match changed {
-                                                Err(error) => Err(error),
+                                                Err(mut error) => { if live { error.message = format!("model applied live but could not be persisted: {}", error.message); } Err(error) },
                                                 Ok(changed) => {
-                                                    fallback.send_replace(None);
-                                                    if changed {
-                                                        let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id.into()).as_audit(), action: "settings.brain_model.set".into(), target_node: None, params_json: serde_json::json!({"provider":request.provider,"model":request.model,"level":request.level}).to_string(), outcome: "ok".into() };
+                                                    let fallback_cleared = fallback.send_replace(None).is_some();
+                                                    if changed || live_changed || fallback_cleared {
+                                                        let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id.into()).as_audit(), action: "settings.brain_model.set".into(), target_node: None, params_json: serde_json::json!({"provider":applied.provider,"model":applied.model,"level":applied.level}).to_string(), outcome: "ok".into() };
                                                         let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                                                         if let Err(error) = guard.0.append_audit(&audit) { eprintln!("settings brain model audit failed: actor={}: {error}", audit.actor); }
                                                         let event = Envelope::new("brain-model-changed", "core", None, Message::ControlBrainModelChanged(applied.clone()));
@@ -2401,6 +2408,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                 }
                             }
                         }
+                        } else { Err(ServiceError { code: "busy".into(), message: "brain model change in progress; retry clearing".into() }) }
                     },
                     Message::ControlSettingsGet(_) => {
                         let turns = turns.clone();
