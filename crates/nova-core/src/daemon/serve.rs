@@ -2332,6 +2332,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                         Message::ControlBrainOptionsResult(options)
                     }),
                     Message::ControlBrainModelSet(request) => {
+                        let _model_guard = turns.settings().model_gate.lock().await;
                         let clear = request.provider.is_empty() && request.model.is_empty();
                         let options = if clear {
                             Ok(nova_proto::ControlBrainOptionsResult { models: vec![], current: None, levels: vec![], fallback: None })
@@ -2345,26 +2346,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                     || (level_known && !options.levels.contains(&request.level))) {
                                     Err(ServiceError { code: "invalid".into(), message: "unknown brain model or unsupported thinking level".into() })
                                 } else {
-                                    let turns = turns.clone();
-                                    let saved = request.clone();
-                                    let changed = tokio::task::spawn_blocking(move || {
-                                        let settings = turns.settings();
-                                        let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
-                                        let model = format!("{}/{}", saved.provider, saved.model);
-                                        let old = crate::services::settings::get_brain(&settings.state)
-                                            .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })?;
-                                        let desired = if clear { None } else { Some((model.clone(), saved.level.clone())) };
-                                        if old != desired {
-                                            if clear { crate::services::settings::clear_brain(&settings.state) }
-                                            else { crate::services::settings::set_brain(&settings.state, &model, &saved.level) }
-                                                .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })?;
-                                        }
-                                        Ok::<_, ServiceError>(old != desired)
-                                    }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result);
-                                    match changed {
-                                        Err(error) => Err(error),
-                                        Ok(changed) => {
-                                            let applied = if clear { Ok(request.clone()) } else {
+                                    let applied = if clear { Ok(request.clone()) } else {
                                                 let state = client.expect("validated with brain").apply_model(&request.provider, &request.model, &request.level).await;
                                                 state.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|state| {
                                                     let invalid = || ServiceError { code: "internal".into(), message: "invalid brain state".into() };
@@ -2375,9 +2357,28 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                                     })
                                                 })
                                             };
-                                            match applied {
+                                    match applied {
+                                        Err(error) => Err(error),
+                                        Ok(applied) => {
+                                            let turns = turns.clone();
+                                            let saved = request.clone();
+                                            let changed = tokio::task::spawn_blocking(move || {
+                                                let settings = turns.settings();
+                                                let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
+                                                let model = format!("{}/{}", saved.provider, saved.model);
+                                                let old = crate::services::settings::get_brain(&settings.state)
+                                                    .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })?;
+                                                let desired = if clear { None } else { Some((model.clone(), saved.level.clone())) };
+                                                if old != desired {
+                                                    if clear { crate::services::settings::clear_brain(&settings.state) }
+                                                    else { crate::services::settings::set_brain(&settings.state, &model, &saved.level) }
+                                                        .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })?;
+                                                }
+                                                Ok::<_, ServiceError>(old != desired)
+                                            }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result);
+                                            match changed {
                                                 Err(error) => Err(error),
-                                                Ok(applied) => {
+                                                Ok(changed) => {
                                                     fallback.send_replace(None);
                                                     if changed {
                                                         let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id.into()).as_audit(), action: "settings.brain_model.set".into(), target_node: None, params_json: serde_json::json!({"provider":request.provider,"model":request.model,"level":request.level}).to_string(), outcome: "ok".into() };

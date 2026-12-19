@@ -485,6 +485,9 @@ async fn brain_model_live_waits_for_idle_and_reports_state() {
 async fn brain_model_live_rpc_error_is_not_reported_applied() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (tmp, store, server, mut client) = chat_fixture().await;
+    let settings_path = tmp.path().join("state/settings.json");
+    std::fs::write(&settings_path, r#"{"persona":"neutral","brain_model":"old/model","brain_thinking":"low"}"#).unwrap();
+    let before = std::fs::read(&settings_path).unwrap();
     let (brain, fake) = tokio::io::duplex(8192); let (r, w) = tokio::io::split(brain);
     server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
     let fake = tokio::spawn(async move {
@@ -507,8 +510,7 @@ async fn brain_model_live_rpc_error_is_not_reported_applied() {
     let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap() else { panic!() };
     assert_eq!(reply.r#ref.as_deref(), Some("set"));
     assert!(matches!(reply.message, Message::Error(_)));
-    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(tmp.path().join("state/settings.json")).unwrap()).unwrap();
-    assert_eq!(saved["brain_model"], "p/m"); assert_eq!(saved["brain_thinking"], "high");
+    assert_eq!(std::fs::read(&settings_path).unwrap(), before);
     assert!(!store.list_audit().unwrap().iter().any(|e| e.action == "settings.brain_model.set" && e.outcome == "ok"));
     assert!(tokio::time::timeout(Duration::from_millis(150), client.next()).await.is_err());
     fake.abort(); server.shutdown().await;
