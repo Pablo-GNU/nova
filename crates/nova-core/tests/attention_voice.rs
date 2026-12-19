@@ -6,6 +6,20 @@ fn item(id: i64, options: Option<&[&str]>) -> ControlAttentionItem {
 }
 
 #[test]
+fn finished_is_informational_and_notice_is_not_read() {
+    let mut finished = item(2, None);
+    finished.kind = "finished".into();
+    finished.detail = Some("Final report".into());
+    let mut notice = item(1, None);
+    notice.kind = "notice".into();
+    let mut session = Session::default();
+    let text = session.start("dime las notificaciones", vec![notice, finished]).unwrap();
+    assert!(text.contains("Final report") && !text.contains("Question 1"));
+    assert_eq!(session.input("vale"), Action::Dismiss { attention_id: 2 });
+    assert!(session.answer_outcome(true).unwrap().contains("vista"));
+}
+
+#[test]
 fn intent_variants_and_non_matches() {
     for text in ["DIME LAS NOTIFICACIONES", "¿Qué notificaciones tengo?", "LÉEME las notificaciones", "muestra mis notificaciones"] { assert_eq!(intent(text), Some(Language::Spanish), "{text}"); }
     for text in ["read my notifications", "What notifications do I have?", "show me the notifications"] { assert_eq!(intent(text), Some(Language::English), "{text}"); }

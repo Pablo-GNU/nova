@@ -25,7 +25,7 @@ pub fn intent(text: &str) -> Option<Language> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Action { Ignored, Waiting, Speak(String), Answer { attention_id: i64, value: String } }
+pub enum Action { Ignored, Waiting, Speak(String), Answer { attention_id: i64, value: String }, Dismiss { attention_id: i64 } }
 
 /// One instance per control. Answer actions are requests, not confirmation of success.
 #[derive(Default)]
@@ -37,7 +37,7 @@ impl Session {
     pub fn current_id(&self) -> Option<i64> { self.reading.as_ref().and_then(|reading| reading.items.get(reading.index)).map(|item| item.id) }
     pub fn start(&mut self, text: &str, items: Vec<ControlAttentionItem>) -> Option<String> {
         let language = intent(text)?;
-        self.reading = Some(Reading { language, items: items.into_iter().filter(|item| item.resolved_at.is_none()).collect(), index: 0, withdrawn: HashSet::new(), awaiting: false, left_pending: false });
+        self.reading = Some(Reading { language, items: items.into_iter().filter(|item| item.resolved_at.is_none() && matches!(item.kind.as_str(), "needs_you" | "finished")).collect(), index: 0, withdrawn: HashSet::new(), awaiting: false, left_pending: false });
         Some(self.current())
     }
     fn current(&mut self) -> String {
@@ -78,6 +78,13 @@ impl Session {
             return Action::Speak(message.into());
         }
         if reading.awaiting { return Action::Waiting; }
+        if reading.items[reading.index].kind == "finished" {
+            if matches!(normalized.as_str(), "siguiente" | "vale" | "next" | "okay" | "ok") {
+                reading.awaiting = true;
+                return Action::Dismiss { attention_id: reading.items[reading.index].id };
+            }
+            return Action::Speak(match reading.language { Language::Spanish => "Di siguiente o vale para marcar como vista, o salir.", Language::English => "Say next or okay to mark it seen, or exit." }.into());
+        }
         if matches!(normalized.as_str(), "siguiente" | "salta" | "saltar" | "next" | "skip") {
             reading.left_pending = true;
             reading.index += 1;
@@ -106,11 +113,16 @@ impl Session {
     pub fn answer_outcome_parts(&mut self, confirmed: bool) -> Option<(String, Option<(i64, String)>)> {
         let reading = self.reading.as_mut()?;
         if !reading.awaiting { return None; }
-        let result = match (reading.language, confirmed) {
-            (Language::Spanish, true) => "Notificación respondida.",
-            (Language::Spanish, false) => "No se pudo responder; sigue pendiente.",
-            (Language::English, true) => "Notification answered.",
-            (Language::English, false) => "Could not answer; it remains pending.",
+        let finished = reading.items.get(reading.index).is_some_and(|item| item.kind == "finished");
+        let result = match (reading.language, confirmed, finished) {
+            (Language::Spanish, true, true) => "Notificación vista.",
+            (Language::Spanish, false, true) => "No se pudo marcar como vista; sigue pendiente.",
+            (Language::English, true, true) => "Notification marked seen.",
+            (Language::English, false, true) => "Could not mark it seen; it remains pending.",
+            (Language::Spanish, true, false) => "Notificación respondida.",
+            (Language::Spanish, false, false) => "No se pudo responder; sigue pendiente.",
+            (Language::English, true, false) => "Notification answered.",
+            (Language::English, false, false) => "Could not answer; it remains pending.",
         };
         reading.awaiting = false;
         reading.left_pending |= !confirmed;

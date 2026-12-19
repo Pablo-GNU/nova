@@ -1807,7 +1807,7 @@ async fn control_connection(
                 },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     if notification_voice.is_reading() {
-                        let list = if lag_test.fail.swap(false, std::sync::atomic::Ordering::SeqCst) { Err(crate::services::ServiceError { code: "internal".into(), message: "injected list failure".into() }) } else { crate::services::attention::list(&shared, false).and_then(|value| serde_json::from_value::<nova_proto::ControlAttentionListResult>(value).map_err(|error| crate::services::ServiceError { code: "internal".into(), message: error.to_string() })) };
+                        let list = if lag_test.fail.swap(false, std::sync::atomic::Ordering::SeqCst) { Err(crate::services::ServiceError { code: "internal".into(), message: "injected list failure".into() }) } else { crate::services::attention::control_list(&shared, false).and_then(|value| serde_json::from_value::<nova_proto::ControlAttentionListResult>(value).map_err(|error| crate::services::ServiceError { code: "internal".into(), message: error.to_string() })) };
                         match list {
                             Ok(list) => {
                                 let missing: Vec<i64> = speak_queue.iter().filter_map(|(_, _, item)| *item).chain(speak_active_item).filter(|id| !list.items.iter().any(|item| item.id == *id)).collect();
@@ -1861,11 +1861,19 @@ async fn control_connection(
                                 let _ = tx.send((generation, confirmed)).await;
                             });
                         },
+                        Action::Dismiss { attention_id } => {
+                            let shared = shared.clone(); let actor = crate::services::Actor::Control(id.clone());
+                            let tx = answers_tx.clone(); let generation = notification_generation;
+                            requests.spawn(async move {
+                                let confirmed = crate::services::attention::dismiss(&shared, &actor, attention_id, None).is_ok();
+                                let _ = tx.send((generation, confirmed)).await;
+                            });
+                        },
                         Action::Ignored | Action::Waiting => {},
                     }
                 } else if intent(&text).is_some() {
                     notification_generation = notification_generation.wrapping_add(1);
-                    match crate::services::attention::list(&shared, false).and_then(|value| serde_json::from_value::<nova_proto::ControlAttentionListResult>(value).map_err(|error| crate::services::ServiceError { code: "internal".into(), message: error.to_string() })) {
+                    match crate::services::attention::control_list(&shared, false).and_then(|value| serde_json::from_value::<nova_proto::ControlAttentionListResult>(value).map_err(|error| crate::services::ServiceError { code: "internal".into(), message: error.to_string() })) {
                         Ok(list) => if let Some(text) = notification_voice.start(&text, list.items) { speak_queue.push_back((0, text, notification_voice.current_id())); },
                         Err(error) => { eprintln!("control {id}: notification list: {}", error.message); speak_queue.push_back((0, "No se pudieron consultar las notificaciones.".into(), None)); },
                     }
@@ -2433,7 +2441,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                     Message::ControlBrainNew(_) => brain::conversation(shared, client, status, &Actor::Control(id.into()), brain::ConversationRequest::New).await.map(|result| Message::ControlBrainResult(nova_proto::ControlBrainResult { result })),
                     Message::ControlBrainSwitch(switch) => brain::conversation(shared, client, status, &Actor::Control(id.into()), brain::ConversationRequest::Switch(switch.id)).await.map(|result| Message::ControlBrainResult(nova_proto::ControlBrainResult { result })),
                     Message::ControlAttentionList(list) => {
-                        attention::list(shared, list.all.unwrap_or(false)).and_then(|value| {
+                        attention::control_list(shared, list.all.unwrap_or(false)).and_then(|value| {
                             serde_json::from_value(value)
                                 .map(Message::ControlAttentionListResult)
                                 .map_err(|error| ServiceError {

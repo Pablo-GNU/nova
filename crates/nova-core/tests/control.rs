@@ -3611,6 +3611,30 @@ async fn second_control_with_minor(
 }
 
 #[tokio::test]
+async fn attention_list_excludes_notices_and_counts_finished() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, mut control, _node) = session_fixture().await;
+        for (index, kind) in ["needs_you", "finished", "notice", "failed"].into_iter().enumerate() {
+            store.upsert_attention(&nova_core::storage::Attention {
+                id: 0, node: "node".into(), session: format!("s{index}"), kind: kind.into(),
+                title: "title".into(), cwd: "/".into(), detail: Some("detail".into()),
+                question_id: None, options: None, since: 1, created_at: 1, updated_at: 1,
+                resolved_at: None, resolution: None,
+            }).unwrap();
+        }
+        control.send(&Envelope::new("filtered", "control", None, Message::ControlAttentionList(ControlAttentionList { all: None }))).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected list") };
+        let Message::ControlAttentionListResult(list) = reply.message else { panic!("expected list result") };
+        assert_eq!(list.items.len(), 2);
+        assert!(list.items.iter().all(|i| i.kind == "needs_you" || i.kind == "finished"));
+        assert_eq!(list.counts.attention, 2);
+        assert_eq!(list.counts.notice, 0);
+        assert_eq!(list.counts.failed, 0);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn attention_changes_push_to_online_controls() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     tokio::time::timeout(Duration::from_secs(20), async {

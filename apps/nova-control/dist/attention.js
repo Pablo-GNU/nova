@@ -4,6 +4,7 @@
   if (root) root.Attention = api;
 })(typeof window === 'undefined' ? null : window, function () {
   'use strict';
+  const visible = item => item.resolved_at == null && (item.kind === 'needs_you' || item.kind === 'finished');
   function create(transport, onChange = () => {}) {
     let items = new Map(), open = false, error = '', message = '', busy = new Set(), revision = 0;
     function state() { return {items:[...items.values()], count:items.size, open, error, message, busy:new Set(busy)}; }
@@ -13,14 +14,14 @@
       try {
         const list = await transport.list();
         if (start !== revision) return refresh();
-        items = new Map((list.items || []).filter(item => item.resolved_at == null).map(item => [item.id,item]));
+        items = new Map((list.items || []).filter(visible).map(item => [item.id,item]));
         error = ''; notify();
       } catch (e) { error = String(e); notify(); }
     }
     function changed(value) {
       revision++;
       if (value.item) {
-        if (value.item.resolved_at != null) items.delete(value.item.id);
+        if (!visible(value.item)) items.delete(value.item.id);
         else items.set(value.item.id, value.item);
       }
       for (const id of value.resolved_ids || []) items.delete(id);
@@ -29,7 +30,7 @@
           (Number.isSafeInteger(value.counts?.attention) && value.counts.attention !== items.size)) void refresh();
     }
     async function answer(id, value) {
-      if (!items.has(id) || busy.has(id)) return;
+      if (items.get(id)?.kind !== 'needs_you' || busy.has(id)) return;
       busy.add(id); error = ''; message = ''; notify();
       try {
         await transport.answer(id, value);
@@ -37,7 +38,16 @@
       } catch (e) { error = String(e); }
       finally { busy.delete(id); notify(); }
     }
-    return {state, refresh, changed, answer, open(){open=true;notify();}, close(){open=false;notify();}};
+    async function dismiss(id) {
+      if (items.get(id)?.kind !== 'finished' || busy.has(id)) return;
+      busy.add(id); error = ''; message = ''; notify();
+      try {
+        await transport.dismiss(id);
+        revision++; items.delete(id); message = 'Notificación vista.';
+      } catch (e) { error = String(e); }
+      finally { busy.delete(id); notify(); }
+    }
+    return {state, refresh, changed, answer, dismiss, open(){open=true;notify();}, close(){open=false;notify();}};
   }
   async function mount(doc, transport, listen, options = {}) {
     const badge = doc.getElementById('attention-badge'), dialog = doc.getElementById('attention-dialog');
@@ -63,7 +73,10 @@
         detail.textContent = item.detail || item.title || 'Pregunta no disponible';
         row.append(heading, detail);
         const choices = Array.isArray(item.options) ? item.options : [];
-        if (choices.length) {
+        if (item.kind === 'finished') {
+          const button = doc.createElement('button'); button.type = 'button'; button.textContent = 'Visto'; button.disabled = state.busy.has(item.id);
+          button.addEventListener('click', () => { void view.dismiss(item.id); }); row.append(button);
+        } else if (choices.length) {
           for (const value of choices) {
             const button = doc.createElement('button'); button.type = 'button'; button.textContent = value; button.disabled = state.busy.has(item.id);
             button.addEventListener('click', () => { void view.answer(item.id, value); }); row.append(button);

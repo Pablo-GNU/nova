@@ -25,6 +25,16 @@ fn counts(open: &[storage::Attention]) -> nova_proto::ControlAttentionCounts {
     }
 }
 
+fn visible(item: &storage::Attention) -> bool {
+    matches!(item.kind.as_str(), "needs_you" | "finished")
+}
+
+fn control_counts(open: &[storage::Attention]) -> nova_proto::ControlAttentionCounts {
+    let needs_you = open.iter().filter(|item| item.kind == "needs_you").count() as u64;
+    let finished = open.iter().filter(|item| item.kind == "finished").count() as u64;
+    nova_proto::ControlAttentionCounts { needs_you, failed: 0, finished, notice: 0, attention: needs_you + finished }
+}
+
 pub(crate) fn broadcast_change(
     store: &storage::Store,
     sender: &tokio::sync::broadcast::Sender<nova_proto::ControlAttentionChanged>,
@@ -33,11 +43,11 @@ pub(crate) fn broadcast_change(
 ) {
     let result = (|| -> Result<_, Box<dyn std::error::Error>> {
         let open = store.list_attention(true)?;
-        let item = item
+        let item = item.filter(|item| visible(item))
             .map(|item| serde_json::from_value(serde_json::to_value(item)?))
             .transpose()?;
         Ok(nova_proto::ControlAttentionChanged {
-            counts: counts(&open),
+            counts: control_counts(&open),
             item,
             resolved_ids,
         })
@@ -59,6 +69,15 @@ pub fn list(shared: &Shared, all: bool) -> Result<Value, ServiceError> {
     } else {
         open
     };
+    Ok(serde_json::json!({"items":items,"counts":counts}))
+}
+
+pub fn control_list(shared: &Shared, all: bool) -> Result<Value, ServiceError> {
+    let guard = shared.lock().map_err(|_| lock_error())?;
+    let open = guard.0.list_attention(true)?;
+    let counts = control_counts(&open);
+    let items: Vec<_> = if all { guard.0.list_attention(false)? } else { open };
+    let items: Vec<_> = items.into_iter().filter(visible).collect();
     Ok(serde_json::json!({"items":items,"counts":counts}))
 }
 

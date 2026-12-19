@@ -501,6 +501,20 @@ The user's idea: "seguramente lo hara en el ultimo desde el que hable, pero.. si
 
 The built phase-4 attention queue supersedes the earlier proposed `notify.event` notification service for agent-finished / needs-input handling. Its events are `needs_you`, `failed`, `finished`, `notice`, and `cleared`; the operator op is `attention`, with the indicator `⚑ N pendientes`. The brain's focus rule is **never interrupt; attend on request, then return**. See [phase 4](../../odd/tasks/phase-4.md) for the queue and [phase 3](../../odd/tasks/phase-3.md) for the session bridge. Control-facing attention push and the Windows view are still to be built (§17); spoken notices and confirmations remain future proposals.
 
+#### Session-list lineage assumption
+
+The inspected gentle-shell-server source builds its list from `State.sessions`
+(`crates/server/src/host.rs:1057`). Entries are registered by opening or
+restoring a server session, or launching a bot assignment (`host.rs:1199`,
+`:3060`, `:3204`, `:3338`); subagent events update their owning session's
+background task set instead (`host.rs:795`, `:3561`). The wire session entry
+has no parent, role, or origin field (`crates/pi-rpc/src/remote/relay.rs:2570`).
+Nova therefore assumes listed sessions are primary, not Gentle Agents subagents;
+this is an assumption about the inspected server implementation, not a wire
+protocol guarantee. A read-only live list of node `linux-1` returned one
+working primary session; this single snapshot cannot prove all future cases.
+Revisit the filter if the server begins exposing child sessions or lineage.
+
 #### Current attention list fields
 
 `control.attention.list` returns `control.attention.list.result` with `items` and
@@ -530,7 +544,8 @@ older nodes are refused rather than treated as having confirmed an answer.
 The existing `control.session.answer` and `session.answer` semantics are unchanged.
 
 The Windows main window and desktop widget show pending attention in a separate
-badge and dismissible modal; answers use `control.attention.answer` and do not
+badge and dismissible modal; finished entries are informational and use
+`control.attention.resolve` with dismiss, while answers use `control.attention.answer` and do not
 become conversation turns. The widget badge opens the modal rather than the
 conversation bubble. Both surfaces reconcile after reconnect and event loss and
 remove `resolved_ids` as they arrive. The legacy brain-generated attention chat

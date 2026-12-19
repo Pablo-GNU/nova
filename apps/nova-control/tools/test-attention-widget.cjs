@@ -15,7 +15,7 @@ class Element {
   const modalResized=new Promise(resolve=>{resized=resolve;});
   mountAvatar(doc,{resize:async(w,h)=>{sizes.push([w,h]);if(w===380 && h===480) resized();}});
   const events={};
-  await mountAttention(doc,{list:async()=>({items:[{id:1,node:'n',session:'s',detail:'question',options:['yes']}]}),answer:async()=>{}},async(type,cb)=>{events[type]=cb;},{onOpen(open){listeners['attention-modal']({detail:{open}});}});
+  await mountAttention(doc,{list:async()=>({items:[{id:1,kind:'needs_you',node:'n',session:'s',detail:'question',options:['yes']}]}),answer:async()=>{}},async(type,cb)=>{events[type]=cb;},{onOpen(open){listeners['attention-modal']({detail:{open}});}});
   e['attention-badge'].handlers.click();
   assert.equal(e['attention-dialog'].hidden,false);
   assert.equal(e.bubble.hidden,true,'notification badge must not open conversation bubble');

@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const {create} = require('../dist/attention.js');
 (async () => {
-  const item = {id: 7, node: 'n', session: 's', detail: 'Question?', options: ['yes', 'no']};
+  const item = {id: 7, kind:'needs_you', node: 'n', session: 's', detail: 'Question?', options: ['yes', 'no']};
   let reject = true, calls = [];
   const view = create({list: async () => ({items:[item]}), answer: async (id, value) => { calls.push([id,value]); if (reject) throw Error('failed'); }});
   await view.refresh();
@@ -37,10 +37,10 @@ const {create} = require('../dist/attention.js');
   assert.match(elements['attention-status'].textContent,/refused/); assert.equal(mounted.state().count,1);
   fails=false; row=elements['attention-items'].children[0]; row.children[2].handlers.click(); await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(sent,[[7,'yes'],[7,'yes']]); assert.equal(mounted.state().count,0);
-  handlers['attention-changed']({payload:{item:{id:8,node:'n',session:'s',detail:'free'}}});
+  handlers['attention-changed']({payload:{item:{id:8,kind:'needs_you',node:'n',session:'s',detail:'free'}}});
   row=elements['attention-items'].children[0]; let freeForm=row.children[2]; let freeInput=freeForm.querySelector('input');
   freeInput.value='answer'; freeInput.focus(); freeInput.setSelectionRange(1,4,'forward');
-  handlers['attention-changed']({payload:{item:{id:9,node:'n',session:'other',options:['yes']}}});
+  handlers['attention-changed']({payload:{item:{id:9,kind:'needs_you',node:'n',session:'other',options:['yes']}}});
   freeForm=elements['attention-items'].children[0].children[2]; freeInput=freeForm.querySelector('input');
   assert.equal(freeInput.value,'answer'); assert.equal(doc.activeElement,freeInput,'focus survives another notification'); assert.deepEqual([freeInput.selectionStart,freeInput.selectionEnd,freeInput.selectionDirection],[1,4,'forward']);
   fails=true; freeForm.handlers.submit({preventDefault(){}}); await new Promise(resolve=>setImmediate(resolve));

@@ -318,6 +318,7 @@ fn main() {
             bridge::bridge_snapshot,
             bridge::attention_list,
             bridge::attention_answer,
+            bridge::attention_dismiss,
             bridge::conversation_list,
             bridge::conversation_new,
             bridge::conversation_switch,
