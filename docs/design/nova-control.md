@@ -535,7 +535,11 @@ become conversation turns. The widget badge opens the modal rather than the
 conversation bubble. Both surfaces reconcile after reconnect and event loss and
 remove `resolved_ids` as they arrive. The legacy brain-generated attention chat
 push is sent only to controls negotiated below minor 10; unrelated proactive
-chat delivery is unchanged. Notification voice interaction remains T3.
+chat delivery is unchanged. When only modern controls are online, the legacy
+announcer retires its chat delivery work without resolving the attention item;
+it does not invoke its brain-generated chat speaker. That speaker only creates
+chat text, not audio. Notification voice interaction remains T3 and must use the
+pending attention queue independently of this legacy delivery state.
 
 ### 6.7 Voice rendering of remote output
 

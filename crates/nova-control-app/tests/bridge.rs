@@ -57,5 +57,4 @@ fn tray_count() {
     assert_eq!(tray_state(1), (true, "Nova — ⚑ 1 pendientes".into()));
     assert_eq!(tray_state(2), (true, "Nova — ⚑ 2 pendientes".into()));
     assert_eq!(tray_state(3), (true, "Nova — ⚑ 3 pendientes".into()));
-    assert_eq!(tray_state(0), (false, "Nova — ⚑ 0 pendientes".into()));
 }

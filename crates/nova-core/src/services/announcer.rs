@@ -34,6 +34,8 @@ pub(crate) trait Speaker: Send + Sync {
 pub(crate) trait Delivery: Send + Sync {
     fn refresh(&self, summaries: &mut std::collections::HashMap<i64, AttentionItemSummary>) -> bool;
     fn online(&self) -> bool;
+    // True only when at least one modern control and no legacy chat recipient is online.
+    fn modern_only(&self) -> bool { false }
     fn start(self: Arc<Self>, asks: Vec<nova_proto::PushAsk>) -> Box<dyn DeliverySession>;
 }
 pub(crate) trait DeliverySession: Send {
@@ -79,6 +81,7 @@ pub(crate) async fn run(
             event = items.recv(), if items_open => match event {
                 Some(ItemEvent::Open(item)) => {
                     state.item_added(item.id, Instant::now());
+                    if delivery.modern_only() { state.announced(&[item.id]); }
                     summaries.insert(item.id, item);
                 }
                 Some(ItemEvent::Closed(id)) => { state.item_removed(id); summaries.remove(&id); }
@@ -130,6 +133,14 @@ pub(crate) async fn run(
                     }).collect();
                     let mut session = delivery.clone().start(asks);
                     let controls = session.count();
+                    if controls == 0 {
+                        // Modern controls receive the attention feed directly. Do not retain a
+                        // legacy-chat backlog or run the chat-only brain speaker for them.
+                        // The attention queue remains untouched for a future voice flow.
+                        if delivery.online() { state.announced(&ids); retry_at = None; }
+                        else { retry_at = Instant::now().checked_add(retry); }
+                        continue;
+                    }
                     eprintln!("announce: chat_id={chat_id} items={} controls={controls}", batch.len());
                     let mut stream = speaker.speak(build_prompt(&batch));
                     let mut failed = false;

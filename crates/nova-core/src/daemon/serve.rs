@@ -835,10 +835,16 @@ impl crate::services::announcer::Speaker for AnnouncerSpeaker {
         rx
     }
 }
+const ATTENTION_MODAL_MINOR: u64 = 10;
+fn receives_legacy_attention_chat(minor: u64) -> bool { minor < ATTENTION_MODAL_MINOR }
+
 struct AnnouncerDelivery(Shared);
 impl crate::services::announcer::Delivery for AnnouncerDelivery {
     fn online(&self) -> bool {
-        self.0.lock().is_ok_and(|g| g.7.values().any(|entry| entry.minor < 10))
+        self.0.lock().is_ok_and(|g| !g.7.is_empty())
+    }
+    fn modern_only(&self) -> bool {
+        self.0.lock().is_ok_and(|g| !g.7.is_empty() && g.7.values().all(|entry| !receives_legacy_attention_chat(entry.minor)))
     }
     fn refresh(&self, summaries: &mut HashMap<i64, crate::services::announcer::AttentionItemSummary>) -> bool {
         let guard = match self.0.lock() {
@@ -868,7 +874,7 @@ impl crate::services::announcer::Delivery for AnnouncerDelivery {
             .lock()
             .map(|g| {
                 g.7.iter()
-                    .filter(|(_, entry)| entry.minor < 10)
+                    .filter(|(_, entry)| receives_legacy_attention_chat(entry.minor))
                     .map(|(id, entry)| (id.clone(), entry.sender.clone()))
                     .collect()
             })
@@ -2938,17 +2944,27 @@ mod tests {
     #[tokio::test]
     async fn announcement_delivery_excludes_attention_protocol_controls() {
         use crate::services::announcer::{Delivery, SpeakEvent};
+        assert!(receives_legacy_attention_chat(ATTENTION_MODAL_MINOR - 1));
+        assert!(!receives_legacy_attention_chat(ATTENTION_MODAL_MINOR));
         let (shared, _, mut legacy) = announcement_fixture(Store::open_in_memory().unwrap());
         let (sender, mut modern) = mpsc::channel(2);
         shared.lock().unwrap().7.insert("modern".into(), ControlEntry {
-            id: "modern".into(), minor: 10, sender,
+            id: "modern".into(), minor: ATTENTION_MODAL_MINOR, sender,
             replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()),
         });
-        let mut delivery = Arc::new(AnnouncerDelivery(shared)).start(vec![]);
+        let delivery = Arc::new(AnnouncerDelivery(shared.clone()));
+        assert!(delivery.online());
+        assert!(!delivery.modern_only());
+        let mut delivery = delivery.start(vec![]);
         assert_eq!(delivery.count(), 1);
         assert_eq!(delivery.push("id", &SpeakEvent::Final { text: "legacy".into(), aborted: false }).await, 1);
         assert!(matches!(legacy.recv().await.unwrap().message, Message::ControlChatPush(_)));
         assert!(modern.try_recv().is_err());
+        shared.lock().unwrap().7.remove("test");
+        let modern_delivery = AnnouncerDelivery(shared);
+        assert!(modern_delivery.online(), "modern controls are online");
+        assert!(modern_delivery.modern_only());
+        assert_eq!(Arc::new(modern_delivery).start(vec![]).count(), 0);
     }
 
     #[tokio::test]

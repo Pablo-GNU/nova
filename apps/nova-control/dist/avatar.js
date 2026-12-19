@@ -32,6 +32,7 @@
     return 'Nova · ' + ({idle:'Reposo', thinking:'Pensando', speaking:'Respondiendo', attention:'Atención'}[state] || 'Reposo');
   }
   const SIZE = Object.freeze({balloonWidth:320, balloonMaxWidth:560, balloonPadding:32, slot:160, margin:20, gap:32, fallbackHeight:190, openMaxHeight:480, closedHeight:200, thinkingHeight:264});
+  const ATTENTION_MODAL_SIZE = Object.freeze({width:380, height:480});
   function avatarGeometry(width, height, character, balloonHeight = SIZE.fallbackHeight, balloonWidth = SIZE.balloonWidth) {
     const slot = {x:width-SIZE.slot-SIZE.margin,y:height-SIZE.slot-SIZE.margin,width:SIZE.slot,height:SIZE.slot};
     const badge = {x:slot.x+132,y:slot.y+8,width:39,height:26};
@@ -114,7 +115,7 @@
       queueCaption();
       return true;
     }
-    let state=reduceAvatar(undefined,{}), character='linux-1', resizeTimer, lastSize='', desiredSize, inFlight=false, retryDelay=50;
+    let state=reduceAvatar(undefined,{}), character='linux-1', resizeTimer, lastSize='', desiredSize, inFlight=false, retryDelay=50, attentionOpen=false;
     const MAX_DEFERRED_PUSHES=100;
     let following=true, streaming=false, unread=0, deferred=[], awaitingAvatarClick=false;
     const replyStreams=new Set(), deferredAsks=new Set();
@@ -202,8 +203,7 @@
         path.setAttribute('transform',`translate(${b.x} ${b.y})`);
         path.setAttribute('d',comic.balloonPath(b.width,b.height,'nova-above',{x:g.tip.x-b.x,y:g.tip.y-b.y},20));
       } else path.setAttribute('d',`M ${g.tip.x-20} ${b.y+b.height} L ${g.tip.x} ${g.tip.y} L ${g.tip.x+20} ${b.y+b.height} Z`);
-      const attentionDialog=doc.getElementById('attention-dialog');
-      if (!attentionDialog || attentionDialog.hidden) requestSize(contentSize(!bubble.hidden,state.state==='thinking',balloonHeight,balloonWidth));
+      if (!attentionOpen) requestSize(contentSize(!bubble.hidden,state.state==='thinking',balloonHeight,balloonWidth));
     }
     function render() {
       stage.dataset.state=state.state;
@@ -250,7 +250,8 @@
     if (typeof window !== 'undefined') {
       window.addEventListener('storage',e=>{if(e.key==='nova.avatar')theme();});
       window.addEventListener('attention-modal',e=>{
-        if(e.detail.open) { bubble.hidden=true; showTail(false); avatar.setAttribute('aria-expanded','false'); requestSize({width:380,height:480}); }
+        attentionOpen=e.detail.open;
+        if(attentionOpen) { bubble.hidden=true; showTail(false); avatar.setAttribute('aria-expanded','false'); requestSize(ATTENTION_MODAL_SIZE); }
         else { lastSize=''; layout(); }
       });
     }

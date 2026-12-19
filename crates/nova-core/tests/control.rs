@@ -3387,6 +3387,46 @@ async fn attention_clear_races_answer_without_double_broadcast() {
 }
 
 #[tokio::test]
+async fn modern_attention_is_not_replayed_to_later_legacy_control() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut modern, mut node) = session_fixture_with_idle(Duration::from_secs(2)).await;
+    modern.send(&Envelope::new("presence", "control", None, Message::ControlPresence(nova_proto::ControlPresence { active: true }))).await.unwrap();
+    modern.send(&Envelope::new("barrier", "control", None, Message::ControlAttentionList(nova_proto::ControlAttentionList { all: Some(false) }))).await.unwrap();
+    let _ = next_reply(&mut modern).await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let fake_task = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        if let Some(line) = lines.next_line().await.unwrap() {
+            let prompt: Value = serde_json::from_str(&line).unwrap();
+            for event in [json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}), json!({"type":"agent_settled","aborted":false})] {
+                w.write_all(format!("{event}\n").as_bytes()).await.unwrap();
+            }
+            if let Some(line) = lines.next_line().await.unwrap() {
+                let last: Value = serde_json::from_str(&line).unwrap();
+                w.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"stale"}})).as_bytes()).await.unwrap();
+            }
+        }
+    });
+    let event = nova_proto::decode_frame(&json!({"v":1,"id":"attention","node":"node","type":"attention.event","payload":{"session":"s","kind":"needs_you","title":"question","cwd":"/tmp","since":42}}).to_string()).unwrap();
+    node.send(&event).await.unwrap();
+    let Event::Message(change) = tokio::time::timeout(Duration::from_secs(2), modern.next()).await.unwrap().unwrap() else { panic!("expected attention change") };
+    assert!(matches!(change.message, Message::ControlAttentionChanged(_)));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut legacy = second_control_with_minor(&tmp, &store, &server, 9).await;
+    let stale = tokio::time::timeout(Duration::from_secs(3), async {
+        loop { if let Event::Message(env) = legacy.next().await.unwrap() { if matches!(env.message, Message::ControlChatPush(_)) { break; } } }
+    }).await;
+    assert!(stale.is_err(), "modern attention must not become a legacy chat backlog");
+    assert_eq!(store.list_attention(true).unwrap().len(), 1, "pending item remains available via attention list");
+    fake_task.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn idle_attention_produces_proactive_stream_and_core_audit() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

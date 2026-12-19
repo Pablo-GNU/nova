@@ -42,8 +42,14 @@
   async function mount(doc, transport, listen, options = {}) {
     const badge = doc.getElementById('attention-badge'), dialog = doc.getElementById('attention-dialog');
     const close = doc.getElementById('attention-close'), list = doc.getElementById('attention-items'), status = doc.getElementById('attention-status');
-    let previousOpen = false;
+    let previousOpen = false, inputs = new Map();
     function render(state) {
+      const drafts = new Map(); let focused = null;
+      for (const [id, input] of inputs) {
+        drafts.set(id, input.value);
+        if (doc.activeElement === input) focused = {id, start:input.selectionStart, end:input.selectionEnd, direction:input.selectionDirection};
+      }
+      inputs = new Map();
       badge.hidden = state.count === 0;
       badge.textContent = '⚑ ' + state.count;
       badge.setAttribute('aria-label', state.count + ' notificaciones pendientes');
@@ -65,10 +71,16 @@
         } else {
           const form = doc.getElementById('attention-free-text').content.firstElementChild.cloneNode(true);
           const input = form.querySelector('input'), button = form.querySelector('button');
+          input.value = drafts.get(item.id) || '';
+          inputs.set(item.id, input);
           button.disabled = state.busy.has(item.id);
           form.addEventListener('submit', event => { event.preventDefault(); if (input.value.trim()) void view.answer(item.id, input.value.trim()); }); row.append(form);
         }
         list.append(row);
+      }
+      if (state.open && focused && inputs.has(focused.id)) {
+        const input = inputs.get(focused.id); input.focus();
+        if (typeof input.setSelectionRange === 'function' && focused.start != null) input.setSelectionRange(focused.start, focused.end, focused.direction);
       }
     }
     const view = create(transport, render);
