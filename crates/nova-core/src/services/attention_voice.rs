@@ -62,6 +62,12 @@ impl Session {
         reading.withdrawn.extend(ids.iter().copied());
         if !reading.awaiting && reading.items.get(reading.index).is_some_and(|item| reading.withdrawn.contains(&item.id)) { Some(self.current()) } else { None }
     }
+    /// Reconcile the snapshot after lost change events.
+    pub fn reconcile(&mut self, pending: &[ControlAttentionItem]) -> Option<String> {
+        let open: HashSet<i64> = pending.iter().map(|item| item.id).collect();
+        let missing: Vec<i64> = self.reading.as_ref()?.items.iter().filter(|item| !open.contains(&item.id)).map(|item| item.id).collect();
+        self.withdraw(&missing)
+    }
     pub fn input(&mut self, text: &str) -> Action {
         let Some(reading) = self.reading.as_mut() else { return Action::Ignored };
         let normalized = normalize(text);

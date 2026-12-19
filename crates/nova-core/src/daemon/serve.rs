@@ -1589,6 +1589,7 @@ async fn control_connection(
     let mut voice_out = false;
     let mut speak_next = 1u32;
     let mut speak_active: Option<(u32, JoinHandle<()>)> = None;
+    let mut speak_active_notification = false;
     let mut speak_chunk = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut speak_queue = std::collections::VecDeque::<(u64, String)>::new();
     let (speak_tx, mut speak_rx) = mpsc::channel(8);
@@ -1628,6 +1629,10 @@ async fn control_connection(
     let mut probe: Option<tokio::task::JoinHandle<bool>> = None;
     let mut pending_start: Option<(String, u32, u32, Option<String>)> = None;
     let mut voice = crate::services::voice::Voice::default();
+    let mut notification_voice = crate::services::attention_voice::Session::default();
+    let mut notification_generation = 0u64;
+    let (transcripts_tx, mut transcripts_rx) = mpsc::channel::<(u32, String, String)>(1);
+    let (answers_tx, mut answers_rx) = mpsc::channel::<(u64, bool)>(4);
     let in_flight = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
     let slots = Arc::new(tokio::sync::Semaphore::new(4));
     macro_rules! transcribe_voice {
@@ -1639,7 +1644,7 @@ async fn control_connection(
             let dropped = voice.dropped();
             let speech = speech.clone();
             let sender = sender.clone();
-            let turns = turns.clone();
+            let transcripts_tx = transcripts_tx.clone();
             let id = id.clone();
             voice_task = Some(tokio::spawn(async move {
                 let result = if samples.is_empty() { Ok(String::new()) } else {
@@ -1658,18 +1663,7 @@ async fn control_connection(
                             text.truncate(end);
                             eprintln!("control {id}: transcript for stream {stream_id} truncated to {end} bytes");
                         }
-                        let transcript = Envelope::new(format!("transcript-{stream_id}"), "core", Some(request_id), Message::ControlTranscript(nova_proto::ControlTranscript { stream_id, text: text.clone(), final_: true, provider: None }));
-                        if sender.send(transcript).await.is_err() { return; }
-                        if !text.is_empty() {
-                            let request_id = format!("voice-{stream_id}");
-                            let input = nova_proto::ControlTextInput { text, timeout_secs: None };
-                            if let Err(error) = turns.enqueue(conn, request_id.clone(), input, id.clone(), sender.clone(), minor) {
-                                eprintln!("control {id}: voice enqueue failed: {}: {}", error.code, error.message);
-                                let code = serde_json::from_value(serde_json::Value::String(error.code)).unwrap_or(nova_proto::ErrorCode::Internal);
-                                let reply = Envelope::new(format!("error-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: error.message, r#ref: Some(request_id) }));
-                                if sender.send(reply).await.is_err() { eprintln!("control {id}: voice enqueue error delivery failed"); }
-                            }
-                        }
+                        let _ = transcripts_tx.send((stream_id, request_id, text)).await;
                     },
                     Err(error) => {
                         eprintln!("control {id}: stream {stream_id} end error, dropped {dropped}: {}", error.message);
@@ -1686,6 +1680,7 @@ async fn control_connection(
                 let sid = speak_next;
                 let Some(next) = speak_next.checked_add(1) else { break "speak stream ids exhausted" }; speak_next = next;
                 speak_chunk = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                speak_active_notification = turn_id == 0;
                 speak_active = Some((sid, tokio::spawn(speak_audio(speech.clone(), speak_tx.clone(), sid, turn_id, text, frame_limit, speak_chunk.clone(), state_dir.clone()))));
             }
         }
@@ -1726,11 +1721,76 @@ async fn control_connection(
             },
             change = changes.recv() => match change {
                 Ok(change) => {
+                    if let Some(text) = notification_voice.withdraw(&change.resolved_ids) {
+                        speak_queue.retain(|(turn_id, _)| *turn_id != 0);
+                        if speak_active_notification {
+                            if let Some((sid, task)) = speak_active.take() { task.abort(); if priority_sender.try_send(speak_end(sid, Some("superseded"))).is_err() { break "withdrawal delivery failed"; } }
+                        }
+                        speak_queue.push_back((0, text));
+                    }
                     let envelope = Envelope::new("attention-changed", "core", None, Message::ControlAttentionChanged(change));
                     if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&envelope)).await, Ok(Ok(()))) { break "delivery failed"; }
                 },
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if notification_voice.is_reading() {
+                        let list = crate::services::attention::list(&shared, false).and_then(|value| serde_json::from_value::<nova_proto::ControlAttentionListResult>(value).map_err(|error| crate::services::ServiceError { code: "internal".into(), message: error.to_string() }));
+                        match list {
+                            Ok(list) => if let Some(text) = notification_voice.reconcile(&list.items) {
+                                speak_queue.retain(|(turn_id, _)| *turn_id != 0);
+                                if speak_active_notification {
+                                    if let Some((sid, task)) = speak_active.take() { task.abort(); if priority_sender.try_send(speak_end(sid, Some("superseded"))).is_err() { break "withdrawal delivery failed"; } }
+                                }
+                                speak_queue.push_back((0, text));
+                            },
+                            Err(error) => { eprintln!("control {id}: attention reconcile: {}", error.message); break "attention reconcile failed"; },
+                        }
+                    }
+                },
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break "broadcast closed",
+            },
+            Some((generation, confirmed)) = answers_rx.recv() => {
+                if generation == notification_generation {
+                    if let Some(text) = notification_voice.answer_outcome(confirmed) { speak_queue.push_back((0, text)); }
+                }
+            },
+            Some((stream_id, request_id, text)) = transcripts_rx.recv() => {
+                use crate::services::attention_voice::{intent, Action};
+                if notification_voice.is_reading() {
+                    match notification_voice.input(&text) {
+                        Action::Speak(text) => {
+                            if !notification_voice.is_reading() { notification_generation = notification_generation.wrapping_add(1); }
+                            speak_queue.push_back((0, text));
+                        },
+                        Action::Answer { attention_id, value } => {
+                            let shared = shared.clone(); let actor = crate::services::Actor::Control(id.clone());
+                            let tx = answers_tx.clone(); let generation = notification_generation;
+                            requests.spawn(async move {
+                                let confirmed = crate::services::attention::answer(&shared, &actor, attention_id, value).await.is_ok();
+                                let _ = tx.send((generation, confirmed)).await;
+                            });
+                        },
+                        Action::Ignored | Action::Waiting => {},
+                    }
+                } else if intent(&text).is_some() {
+                    notification_generation = notification_generation.wrapping_add(1);
+                    match crate::services::attention::list(&shared, false).and_then(|value| serde_json::from_value::<nova_proto::ControlAttentionListResult>(value).map_err(|error| crate::services::ServiceError { code: "internal".into(), message: error.to_string() })) {
+                        Ok(list) => if let Some(text) = notification_voice.start(&text, list.items) { speak_queue.push_back((0, text)); },
+                        Err(error) => { eprintln!("control {id}: notification list: {}", error.message); speak_queue.push_back((0, "No se pudieron consultar las notificaciones.".into())); },
+                    }
+                } else {
+                    let transcript = Envelope::new(format!("transcript-{stream_id}"), "core", Some(request_id), Message::ControlTranscript(nova_proto::ControlTranscript { stream_id, text: text.clone(), final_: true, provider: None }));
+                    if sender.send(transcript).await.is_err() { break "transcript delivery failed"; }
+                    if !text.is_empty() {
+                        let request_id = format!("voice-{stream_id}");
+                        let input = nova_proto::ControlTextInput { text, timeout_secs: None };
+                        if let Err(error) = turns.enqueue(conn, request_id.clone(), input, id.clone(), sender.clone(), minor) {
+                            eprintln!("control {id}: voice enqueue failed: {}: {}", error.code, error.message);
+                            let code = serde_json::from_value(serde_json::Value::String(error.code)).unwrap_or(nova_proto::ErrorCode::Internal);
+                            let reply = Envelope::new(format!("error-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: error.message, r#ref: Some(request_id) }));
+                            if sender.send(reply).await.is_err() { break "voice enqueue error delivery failed"; }
+                        }
+                    }
+                }
             },
             _ = async { match voice.deadline() { Some(deadline) => tokio::time::sleep_until(deadline.into()).await, None => std::future::pending().await } } => {
                 if let Some(crate::services::voice::FrameOutcome::Limit { stream_id, request_id, samples }) = voice.expire(std::time::Instant::now()) {

@@ -1633,6 +1633,221 @@ async fn esp_transcription_busy_logs_stream_and_elapsed() {
     fake.abort(); server.shutdown().await;
 }
 
+async fn notification_speech_fixture() -> (u16, Arc<std::sync::Mutex<String>>, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let text = Arc::new(std::sync::Mutex::new(String::new()));
+    let current = text.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let current = current.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 { return; }
+                    let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let mut payload = vec![0; event["payload_length"].as_u64().unwrap_or(0) as usize];
+                    if reader.read_exact(&mut payload).await.is_err() { return; }
+                    if event["type"] == "audio-stop" {
+                        let text = current.lock().unwrap().clone();
+                        let data = serde_json::to_vec(&serde_json::json!({"text":text})).unwrap();
+                        let _ = write.write_all(format!("{{\"type\":\"transcript\",\"data_length\":{}}}\n", data.len()).as_bytes()).await;
+                        let _ = write.write_all(&data).await;
+                        return;
+                    }
+                    if event["type"] == "synthesize" {
+                        let _ = write.write_all(b"{\"type\":\"audio-start\",\"data\":{\"rate\":16000,\"width\":2,\"channels\":1}}\n{\"type\":\"audio-chunk\",\"payload_length\":64000}\n").await;
+                        let _ = write.write_all(&vec![0; 64000]).await;
+                        let _ = write.write_all(b"{\"type\":\"audio-stop\"}\n").await;
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, text, task)
+}
+
+async fn notification_say(client: &mut nova_link::Session, current: &std::sync::Mutex<String>, text: &str, id: &str) {
+    *current.lock().unwrap() = text.into();
+    listen_start(client, id).await;
+    let stream = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Event::Message(reply) = client.next().await.unwrap() {
+                match reply.message {
+                    Message::ControlListenAccept(accept) if reply.r#ref.as_deref() == Some(id) => break accept.stream_id,
+                    Message::ControlTranscript(_) | Message::ControlTurnEvent(_) | Message::ControlTextReply(_) => panic!("notification entered conversation: {:?}", reply.message),
+                    Message::ControlListenReject(reason) => panic!("listen rejected: {reason:?}"),
+                    _ => {}
+                }
+            }
+        }
+    }).await.unwrap();
+    voice_frame(client, stream, 0, true, 640).await;
+}
+
+async fn notification_spoken(client: &mut nova_link::Session) -> String {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Message(e) = client.next().await.unwrap() {
+                match e.message {
+                    Message::ControlTranscript(_) | Message::ControlTurnEvent(_) | Message::ControlTextReply(_) => panic!("notification entered conversation: {:?}", e.message),
+                    Message::ControlSpeakStart(s) => return s.text,
+                    _ => {}
+                }
+            }
+        }
+    }).await.expect("notification speech")
+}
+
+#[tokio::test]
+async fn notification_voice_control_confirm_and_failure() {
+    let (port, text, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    for (session, question, since) in [("first", "q1", 1), ("second", "q2", 2)] {
+        node.send(&Envelope::new(format!("ask-{session}"), "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:session.into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since, detail:Some(format!("question {question}")), question_id:Some(question.into()), options:Some(vec!["yes".into(), "no".into()]), update_only:false }))).await.unwrap();
+        let _ = client.next().await.unwrap();
+    }
+    voice_set(&mut client, true).await;
+    notification_say(&mut client, &text, "dime las notificaciones", "entry").await;
+    let spoken = notification_spoken(&mut client).await;
+    let items = store.list_attention(true).unwrap();
+    assert!(spoken.contains(&items[0].session));
+    notification_say(&mut client, &text, "la dos", "first-answer").await;
+    let Event::Message(read) = node.next().await.unwrap() else { panic!("read") };
+    let Message::SessionRead(r) = &read.message else { panic!("read") };
+    let question = items.iter().find(|i| i.session == r.session).unwrap().question_id.clone().unwrap();
+    node.send(&Envelope::new("read", "node", Some(read.id), Message::SessionReadResult(nova_proto::SessionReadResult { state:"waiting".into(), seq:0, records:vec![], questions:vec![serde_json::json!({"id":question})] }))).await.unwrap();
+    let Event::Message(answer) = node.next().await.unwrap() else { panic!("answer") };
+    assert_eq!(serde_json::to_value(&answer.message).unwrap()["payload"]["value"], "no");
+    node.send(&Envelope::new("verified", "node", Some(answer.id), Message::SessionAnswerVerifiedResult(nova_proto::SessionAnswerResult { ok:true }))).await.unwrap();
+    assert!(notification_spoken(&mut client).await.contains("respondida"));
+    assert_eq!(store.list_attention(true).unwrap().len(), 1);
+    notification_say(&mut client, &text, "yes", "second-answer").await;
+    let Event::Message(read) = node.next().await.unwrap() else { panic!("read") };
+    let question = store.list_attention(true).unwrap()[0].question_id.clone().unwrap();
+    node.send(&Envelope::new("read2", "node", Some(read.id), Message::SessionReadResult(nova_proto::SessionReadResult { state:"waiting".into(), seq:0, records:vec![], questions:vec![serde_json::json!({"id":question})] }))).await.unwrap();
+    let Event::Message(answer) = node.next().await.unwrap() else { panic!("answer") };
+    node.send(&Envelope::new("rejected", "node", Some(answer.id), Message::SessionAnswerVerifiedResult(nova_proto::SessionAnswerResult { ok:false }))).await.unwrap();
+    assert!(notification_spoken(&mut client).await.to_lowercase().contains("no se pudo"));
+    assert_eq!(store.list_attention(true).unwrap().len(), 1);
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn notification_voice_skip_exit_preserves_pending() {
+    let (port, text, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    for (session, since) in [("first", 1), ("second", 2)] {
+        node.send(&Envelope::new(format!("ask-{session}"), "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:session.into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since, detail:Some(format!("question {session}")), question_id:Some("q".into()), options:None, update_only:false }))).await.unwrap();
+        let _ = client.next().await.unwrap();
+    }
+    let items = store.list_attention(true).unwrap();
+    voice_set(&mut client, true).await;
+    notification_say(&mut client, &text, "read my notifications", "entry").await;
+    assert!(notification_spoken(&mut client).await.contains(&items[0].session));
+    notification_say(&mut client, &text, "next", "skip").await;
+    assert!(notification_spoken(&mut client).await.contains(&items[1].session));
+    notification_say(&mut client, &text, "exit", "exit").await;
+    assert!(notification_spoken(&mut client).await.contains("Leaving"));
+    assert_eq!(store.list_attention(true).unwrap().len(), 2);
+    assert!(tokio::time::timeout(Duration::from_millis(100), node.next()).await.is_err());
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn notification_voice_withdrawn_interrupts_reading() {
+    let (port, text, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    for (session, since) in [("first", 1), ("second", 2)] {
+        node.send(&Envelope::new(format!("ask-{session}"), "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:session.into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since, detail:Some(format!("question {session}")), question_id:Some("q".into()), options:None, update_only:false }))).await.unwrap();
+        let _ = client.next().await.unwrap();
+    }
+    let items = store.list_attention(true).unwrap();
+    voice_set(&mut client, true).await;
+    notification_say(&mut client, &text, "dime las notificaciones", "entry").await;
+    assert!(notification_spoken(&mut client).await.contains(&items[0].session));
+    node.send(&Envelope::new("clear", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:items[0].session.clone(), kind:nova_proto::AttentionKind::Cleared, title:"".into(), cwd:"/tmp".into(), since:3, detail:None, question_id:None, options:None, update_only:false }))).await.unwrap();
+    let mut interrupted = false;
+    let next = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Message(e) = client.next().await.unwrap() {
+                match e.message {
+                    Message::ControlSpeakEnd(end) if end.reason.as_deref() == Some("superseded") => interrupted = true,
+                    Message::ControlSpeakStart(s) => break s.text,
+                    Message::ControlTranscript(_) | Message::ControlTurnEvent(_) | Message::ControlTextReply(_) => panic!("conversation polluted"),
+                    _ => {}
+                }
+            }
+        }
+    }).await.unwrap();
+    assert!(interrupted, "withdrawn speech must be interrupted");
+    assert!(next.contains(&items[1].session));
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn notification_voice_late_answer_after_restart_is_ignored() {
+    let (port, text, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"first".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into()]), update_only:false }))).await.unwrap();
+    let _ = client.next().await.unwrap();
+    voice_set(&mut client, true).await;
+    notification_say(&mut client, &text, "dime las notificaciones", "entry").await;
+    assert!(notification_spoken(&mut client).await.contains("question"));
+    notification_say(&mut client, &text, "yes", "answer").await;
+    let Event::Message(read) = node.next().await.unwrap() else { panic!("read") };
+    notification_say(&mut client, &text, "salir", "exit").await;
+    assert!(notification_spoken(&mut client).await.contains("Salgo"));
+    notification_say(&mut client, &text, "dime las notificaciones", "restart").await;
+    assert!(notification_spoken(&mut client).await.contains("question"));
+    notification_say(&mut client, &text, "yes", "new-answer").await;
+    node.send(&Envelope::new("read", "node", Some(read.id), Message::SessionReadResult(nova_proto::SessionReadResult { state:"waiting".into(), seq:0, records:vec![], questions:vec![serde_json::json!({"id":"q"})] }))).await.unwrap();
+    let Event::Message(answer) = node.next().await.unwrap() else { panic!("answer") };
+    node.send(&Envelope::new("failed", "node", Some(answer.id), Message::SessionAnswerVerifiedResult(nova_proto::SessionAnswerResult { ok:false }))).await.unwrap();
+    let Event::Message(second_read) = tokio::time::timeout(Duration::from_secs(3), node.next()).await.unwrap().unwrap() else { panic!("second read") };
+    assert!(matches!(second_read.message, Message::SessionRead(_)));
+    assert!(tokio::time::timeout(Duration::from_millis(300), async {
+        loop { if let Event::Message(e) = client.next().await.unwrap() { match e.message {
+            Message::ControlSpeakStart(s) => panic!("late result spoken: {}", s.text),
+            Message::ControlTranscript(_) | Message::ControlTurnEvent(_) | Message::ControlTextReply(_) => panic!("conversation polluted"), _ => {}
+        } } }
+    }).await.is_err());
+    assert_eq!(store.list_attention(true).unwrap().len(), 1);
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn notification_voice_empty_is_private() {
+    let (port, fake) = fake_stt_text("dime las notificaciones".into()).await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
+    voice_set(&mut client, true).await;
+    let stream = accept_listen(&mut client, "notification-listen").await;
+    voice_frame(&mut client, stream, 0, true, 640).await;
+    let speech = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match client.next().await.unwrap() {
+                Event::Message(e) => match e.message {
+                    Message::ControlTranscript(_) | Message::ControlTurnEvent(_) | Message::ControlTextReply(_) => panic!("notification entered conversation: {:?}", e.message),
+                    Message::ControlSpeakStart(s) => break s.text,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }).await.expect("notification speech");
+    assert!(speech.to_lowercase().contains("no tienes notificaciones pendientes"));
+    fake.abort(); server.shutdown().await;
+}
+
 #[tokio::test]
 async fn esp_listen_transcript_and_turn() {
     let (port, fake) = fake_stt().await;
