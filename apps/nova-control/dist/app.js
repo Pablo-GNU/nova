@@ -328,10 +328,13 @@ function upsert(value) {
   }
   return {turn, changed};
 }
+function latestVisibleTurn(all) {
+  return all.filter(t => t.user || t.assistant || (t.asks && t.asks.length)).pop();
+}
 function renderAll() {
   Comic.resetConversation();
   const all = [...turns.values()];
-  const last = all.filter(t => t.assistant || (t.asks && t.asks.length)).pop();
+  const last = latestVisibleTurn(all);
   for (const t of all) {
     if (t.user) Comic.addHistory({who: 'user', text: t.own && t.status === 'queued' ? t.user + '\n⏳ en cola (' + t.position + ')' : t.user});
     if (t.assistant || (t.asks && t.asks.length)) {
@@ -346,7 +349,7 @@ function chatEvent(value) {
   const result = upsert(value);
   if (!result) return;
   const {turn, changed} = result;
-  const last = [...turns.values()].filter(t => t.assistant || (t.asks && t.asks.length)).pop();
+  const last = latestVisibleTurn([...turns.values()]);
   if (value.kind === 'delta' && turn === last && !changed) {
     Comic.setCurrent({text: turn.assistant, streaming: true, ping: turn.origin === 'push', ...(turn.asks && turn.asks.length ? {asks: turn.asks, onAnswer: answerAsk} : {})});
     Comic.setState('speaking');
