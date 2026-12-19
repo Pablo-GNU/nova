@@ -239,6 +239,26 @@ fn attention_tools_forward_and_gate() {
 }
 
 #[test]
+fn explicit_pending_question_lookup_is_read_only() {
+    let item = json!({"id":7,"kind":"needs_you","node":"n","session":"s"});
+    let (alert, request) = run("attention_list", json!({}), Some(json!({"id":1,"items":[item],"counts":{"attention":1}})));
+    assert_eq!(alert["structuredContent"]["items"][0], item);
+    assert_eq!(request.unwrap(), json!({"id":1,"actor":"mcp","op":"attention","action":"list"}));
+    let sessions = json!({"sessions":[{"id":"s","state":"waiting"},{"id":"i","state":"idle"}]});
+    let (listed, request) = run("session_list", json!({"node":"n"}), Some(json!({"id":1,"result":sessions})));
+    assert_eq!(listed["structuredContent"], sessions);
+    assert_eq!(request.unwrap(), json!({"id":1,"actor":"mcp","op":"session","action":"list","node":"n"}));
+    let (failed, _) = run("session_list", json!({"node":"n"}), Some(json!({"id":1,"error":{"code":"unsupported","message":"not supported"}})));
+    assert_eq!(failed["isError"], true);
+    assert_eq!(failed["content"][0]["text"], "unsupported: not supported");
+    let payload = json!({"state":"waiting","seq":4,"records":[],"questions":[{"id":"q1","method":"select","title":"Choose","options":["One","Two","Three"]}]});
+    let (result, request) = run("session_read", json!({"node":"n","session":"s","max":1}), Some(json!({"id":1,"result":payload})));
+    assert_eq!(result["structuredContent"], payload);
+    assert_eq!(serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(), payload);
+    assert_eq!(request.unwrap(), json!({"id":1,"actor":"mcp","op":"session","action":"read","node":"n","session":"s","max":1}));
+}
+
+#[test]
 fn session_read_rejects_invalid_max() {
     for max in [0, 501] {
         let (result, request) = run(
@@ -279,6 +299,13 @@ fn session_tools_listing() {
         let tools = response["result"]["tools"].as_array().unwrap();
         for name in ["session_list", "session_read", "attention_list"] {
             assert!(tools.iter().any(|t| t["name"] == name));
+        }
+        let description = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap()["description"].as_str().unwrap();
+        for rule in ["max 1", "questions[]", "question_id or detail", "Never answer"] {
+            assert!(description("session_read").contains(rule), "missing {rule}");
+        }
+        for rule in ["idle and waiting", "errors or unsupported", "not empty"] {
+            assert!(description("session_list").contains(rule), "missing {rule}");
         }
         for name in [
             "session_open",

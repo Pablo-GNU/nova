@@ -46,6 +46,11 @@ fn configure_refreshes_brain_routing_guidance() {
         "Never use a client session as a fallback for web access",
         "If no suitable web tool is available or it fails, say so honestly",
         "Never launch a new agent for a general question",
+        "For an explicitly requested waiting session or linked pending question, call session_read with max 1",
+        "even if the alert has no question_id or detail",
+        "questions[] rather than records",
+        "include idle and waiting sessions",
+        "do not treat errors or unsupported responses as empty lists",
     ] {
         assert!(guidance.contains(rule), "missing routing guidance: {rule}");
     }
