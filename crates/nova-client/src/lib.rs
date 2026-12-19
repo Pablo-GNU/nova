@@ -16,7 +16,7 @@ use exec::Running;
 use fs::Transfers;
 use nova_proto::{Envelope, ErrorCode, ErrorPayload, Message, NodeLimits};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     sync::{Arc, Mutex},
     time::{Duration, UNIX_EPOCH},
@@ -35,6 +35,7 @@ pub struct Handler {
     transfers: Transfers,
     idle: Duration,
     limits: NodeLimits,
+    critical_attention: Arc<Mutex<VecDeque<String>>>,
 }
 impl Handler {
     pub fn new(node: &str, outbound: mpsc::Sender<Envelope>) -> Self {
@@ -47,6 +48,7 @@ impl Handler {
             running: Arc::new(Mutex::new(HashMap::new())),
             node: node.into(),
             transfers: Arc::new(Mutex::new(HashMap::new())),
+            critical_attention: Arc::new(Mutex::new(VecDeque::new())),
             idle,
             limits: NodeLimits {
                 default_timeout_secs: 60,
@@ -72,7 +74,11 @@ impl Handler {
                 .await;
             return;
         }
-        if matches!(envelope.message, Message::Error(_)) {
+        if let Message::Error(error) = &envelope.message {
+            if envelope.r#ref.as_deref().is_some_and(|id| self.forget_critical_attention(id))
+                && error.code == ErrorCode::Unsupported {
+                eprintln!("core refused critical attention update (unsupported critical field)");
+            }
             return;
         }
         if self.handle_exec(&reference, &envelope).await {
@@ -97,6 +103,20 @@ impl Handler {
                 break;
             }
         }
+    }
+
+    fn remember_critical_attention(&self, id: &str) {
+        let mut ids = self.critical_attention.lock().unwrap_or_else(|e| e.into_inner());
+        if ids.len() == 128 { ids.pop_front(); }
+        ids.push_back(id.to_owned());
+    }
+
+    fn forget_critical_attention(&self, id: &str) -> bool {
+        let mut ids = self.critical_attention.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = ids.iter().position(|candidate| candidate == id) {
+            ids.remove(index);
+            true
+        } else { false }
     }
 
     /// Gather a fresh unsolicited inventory report without blocking the runtime.

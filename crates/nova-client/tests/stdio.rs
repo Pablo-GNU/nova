@@ -71,9 +71,10 @@ async fn unattached_waiting_question_is_recovered() {
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
             .args(["run", "--stdio"]).env("GENTLE_SHELL_SERVER_DIR", dir.path())
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
-        let input = child.stdin.take().unwrap();
+        let mut input = child.stdin.take().unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
-        loop {
+        let mut errors = BufReader::new(child.stderr.take().unwrap()).lines();
+        let event_id = loop {
             let line = output.next_line().await.unwrap().unwrap();
             let env = decode_line(&line).unwrap();
             if let Message::AttentionEvent(e) = env.message {
@@ -83,10 +84,19 @@ async fn unattached_waiting_question_is_recovered() {
                     assert_eq!(e.detail.as_deref(), Some("¿Cuál? 🐈"));
                     assert_eq!(e.question_id.as_deref(), Some("q-1"));
                     assert_eq!(e.options, Some(vec![" rojo ".into(), "azúl 🐈".into()]));
-                    break;
+                    break env.id;
                 }
             }
-        }
+        };
+        let refusal = Envelope::new("refusal", "core", Some(event_id.clone()), Message::Error(nova_proto::ErrorPayload { code:nova_proto::ErrorCode::Unsupported, message:"unsupported".into(), r#ref:Some(event_id) }));
+        input.write_all(encode_line(&refusal).unwrap().as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let line = errors.next_line().await.unwrap().unwrap();
+                if line.contains("core refused critical attention update") { break; }
+            }
+        }).await.expect("missing critical-field diagnostic");
+        assert!(tokio::time::timeout(Duration::from_millis(100), output.next_line()).await.is_err(), "refusal was echoed");
         drop(input);
         assert!(child.wait().await.unwrap().success());
         server.await.unwrap();
@@ -197,6 +207,114 @@ async fn failed_question_read_keeps_attention_and_logs_diagnostic() {
         server.await.unwrap();
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn terminal_question_reads_are_not_retried() {
+    use serde_json::{json, Value};
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for (state, questions) in [("working", json!([])), ("waiting", json!([]))] {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = tokio::net::UnixListener::bind(dir.path().join("server.sock")).unwrap();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (r, mut watcher) = socket.into_split();
+                let mut lines = BufReader::new(r).lines();
+                lines.next_line().await.unwrap().unwrap();
+                watcher.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+                lines.next_line().await.unwrap().unwrap();
+                let list = |state| json!({"type":"sessions","sessions":[{"id":"fresh","title":"session","cwd":"/tmp","state":state,"since":1}]}).to_string() + "\n";
+                watcher.write_all(list("waiting").as_bytes()).await.unwrap();
+                let (socket, _) = listener.accept().await.unwrap();
+                let (r, mut bridge) = socket.into_split();
+                let mut lines = BufReader::new(r).lines();
+                lines.next_line().await.unwrap().unwrap();
+                bridge.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+                let attach: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(attach["type"], "attach");
+                bridge.write_all(format!("{}\n", json!({"type":"snapshot","session":"fresh","messages":[],"state":state,"questions":questions})).as_bytes()).await.unwrap();
+                let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request["type"], "list");
+                bridge.write_all(list(state).as_bytes()).await.unwrap();
+                assert!(tokio::time::timeout(Duration::from_millis(2500), lines.next_line()).await.is_err(), "terminal outcome was retried");
+            });
+            let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+                .args(["run", "--stdio"]).env("GENTLE_SHELL_SERVER_DIR", dir.path())
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+            let input = child.stdin.take().unwrap();
+            let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+            loop {
+                let env = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
+                if let Message::AttentionEvent(e) = env.message {
+                    assert_eq!(e.kind, nova_proto::AttentionKind::NeedsYou);
+                    assert_eq!((e.detail, e.question_id, e.options), (None,None,None));
+                    break;
+                }
+            }
+            server.await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(100), output.next_line()).await.is_err(), "unexpected enrichment");
+            drop(input);
+            assert!(child.wait().await.unwrap().success());
+        }
+    }).await.unwrap();
+}
+
+async fn failed_retrieval_retry_case(close_watcher: bool) {
+    use serde_json::{json, Value};
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("server.sock")).unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut watcher) = socket.into_split();
+            let mut lines = BufReader::new(r).lines();
+            lines.next_line().await.unwrap().unwrap();
+            watcher.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+            lines.next_line().await.unwrap().unwrap();
+            watcher.write_all(format!("{}\n", json!({"type":"sessions","sessions":[{"id":"fresh","title":"session","cwd":"/tmp","state":"waiting","since":1}]})).as_bytes()).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut bridge) = socket.into_split();
+            let mut bridge_lines = BufReader::new(r).lines();
+            bridge_lines.next_line().await.unwrap().unwrap();
+            bridge.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+            let attempts = if close_watcher { 1 } else { 3 };
+            let mut watcher = Some(watcher);
+            let mut lines = Some(lines);
+            for i in 0..attempts {
+                let request: Value = serde_json::from_str(&bridge_lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request["type"], "attach");
+                if close_watcher && i == 0 {
+                    drop(watcher.take());
+                    drop(lines.take());
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                bridge.write_all(b"{\"type\":\"error\",\"session\":\"fresh\",\"message\":\"temporary\"}\n").await.unwrap();
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(2500), bridge_lines.next_line()).await.is_err(), "unexpected extra retry");
+        });
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .args(["run", "--stdio"]).env("GENTLE_SHELL_SERVER_DIR", dir.path())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        loop {
+            let env = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
+            if let Message::AttentionEvent(e) = env.message {
+                assert_eq!(e.kind, nova_proto::AttentionKind::NeedsYou);
+                assert_eq!((e.detail, e.question_id, e.options), (None,None,None));
+                break;
+            }
+        }
+        server.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(100), output.next_line()).await.is_err(), "unexpected enrichment");
+        drop(input);
+        assert!(child.wait().await.unwrap().success());
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn exhausted_retries_leave_sparse_attention() { failed_retrieval_retry_case(false).await; }
+#[tokio::test]
+async fn closed_fetch_channel_stops_retries() { failed_retrieval_retry_case(true).await; }
 
 #[tokio::test]
 async fn transient_question_read_retries_and_enriches() {

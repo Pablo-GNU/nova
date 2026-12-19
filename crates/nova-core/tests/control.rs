@@ -3275,6 +3275,35 @@ async fn old_node_refuses_verified_answer_and_keeps_item_pending() {
 }
 
 #[tokio::test]
+async fn enrichment_heals_missing_sparse_event_without_resurrecting_cleared() {
+    use serde_json::json;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (_tmp, store, server, mut control, mut node) = session_fixture().await;
+        let enrich = nova_proto::decode_frame(&json!({"v":1,"id":"enrich","node":"node","type":"attention.event","crit":["update_only"],"payload":{"session":"s","kind":"needs_you","title":"session","cwd":"/tmp","since":42,"detail":"¿Cuál?","question_id":"q","options":["sí","no"],"update_only":true}}).to_string()).unwrap();
+        node.send(&enrich).await.unwrap();
+        let Event::Message(push) = tokio::time::timeout(Duration::from_secs(2), control.next()).await.expect("missing healed item").unwrap() else { panic!("expected change") };
+        let Message::ControlAttentionChanged(change) = push.message else { panic!("expected changed") };
+        assert_eq!(change.counts.attention, 1);
+        assert!(change.resolved_ids.is_empty());
+        control.send(&Envelope::new("list", "control", None, Message::ControlAttentionList(ControlAttentionList { all:None }))).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected list") };
+        let Message::ControlAttentionListResult(list) = reply.message else { panic!("expected list result") };
+        assert_eq!(list.items.len(), 1);
+        let id = list.items[0].id;
+        assert_eq!(list.items[0].detail.as_deref(), Some("¿Cuál?"));
+        assert_eq!(list.items[0].question_id.as_deref(), Some("q"));
+        assert_eq!(list.items[0].options, Some(vec!["sí".into(), "no".into()]));
+        node.send(&Envelope::new("clear", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"s".into(), kind:nova_proto::AttentionKind::Cleared, title:"session".into(), cwd:"/tmp".into(), since:43, detail:None, question_id:None, options:None, update_only:false }))).await.unwrap();
+        let Event::Message(push) = control.next().await.unwrap() else { panic!("expected clear") };
+        assert!(matches!(push.message, Message::ControlAttentionChanged(change) if change.resolved_ids == vec![id] && change.counts.attention == 0));
+        node.send(&enrich).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(300), control.next()).await.is_err(), "late enrichment resurrected item");
+        assert!(store.list_attention(true).unwrap().is_empty());
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn enriched_attention_keeps_identity_and_counts() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, mut control, mut node) = session_fixture().await;

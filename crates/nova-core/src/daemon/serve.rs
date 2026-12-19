@@ -2601,8 +2601,15 @@ fn process_inbound_authorized(
                     resolution: None,
                 };
                 let existing = store.open_attention(node, &event.session, kind)?;
-                if event.update_only && existing.as_ref().is_none_or(|old| old.since != item.since) {
-                    return Ok(false);
+                if event.update_only {
+                    if let Some(old) = &existing {
+                        if old.since != item.since { return Ok(false); }
+                    } else if store.list_attention(false)?.iter().any(|old| {
+                        old.node == item.node && old.session == item.session && old.kind == item.kind
+                            && old.resolved_at.is_some() && old.since == item.since
+                    }) {
+                        return Ok(false);
+                    }
                 }
                 changed |= existing.as_ref().is_none_or(|old| {
                     old.title != item.title

@@ -244,6 +244,7 @@ async fn watch_socket_inner(
                 }
             }
         }
+        drop(fetched_rx);
         sleep(delay).await;
         delay = (delay * 2).min(Duration::from_secs(60));
     }
@@ -316,13 +317,21 @@ async fn send(handler: &crate::Handler, mut event: AttentionEvent) {
     let update_only = event.update_only;
     let mut envelope = handler.reply("", nova_proto::Message::AttentionEvent(event));
     envelope.r#ref = None;
-    if update_only { envelope.crit = Some(vec!["update_only".into()]); }
-    if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
-        handler.outbound.try_send(envelope)
-    {
-        static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-            eprintln!("attention event dropped: upstream queue is full");
+    if update_only {
+        envelope.crit = Some(vec!["update_only".into()]);
+        handler.remember_critical_attention(&envelope.id);
+    }
+    if let Err(error) = handler.outbound.try_send(envelope) {
+        let (envelope, full) = match error {
+            tokio::sync::mpsc::error::TrySendError::Full(envelope) => (envelope, true),
+            tokio::sync::mpsc::error::TrySendError::Closed(envelope) => (envelope, false),
+        };
+        if update_only { handler.forget_critical_attention(&envelope.id); }
+        if full {
+            static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                eprintln!("attention event dropped: upstream queue is full");
+            }
         }
     }
 }
@@ -349,6 +358,7 @@ async fn send_watched(
         let fetched = fetched.clone();
         tokio::spawn(async move {
             for attempt in 0..3 {
+                if fetched.is_closed() { return; }
                 let request = nova_proto::Message::SessionRead(nova_proto::SessionRead {
                     session: event.session.clone(), since_seq: None, max: None,
                 });
@@ -358,20 +368,20 @@ async fn send_watched(
                             Some(question) => {
                                 let fields = crate::sessions::question_fields(question);
                                 if fields.0.is_some() && fields.1.is_some() { Ok(fields) }
-                                else { Err("question text or id unavailable".into()) }
+                                else { Err((false, "question text or id unavailable".into())) }
                             }
-                            None => Err("no pending question in session snapshot".into()),
+                            None => Err((false, "no pending question in session snapshot".into())),
                         }
                     }
-                    Ok(Ok(_)) => Err("session no longer waiting".into()),
-                    Ok(Err((_, error))) => Err(error),
-                    Err(_) => Err("session read timed out".into()),
+                    Ok(Ok(_)) => Err((false, "session no longer waiting".into())),
+                    Ok(Err((_, error))) => Err((true, error)),
+                    Err(_) => Err((true, "session read timed out".into())),
                 };
                 match result {
                     Ok(fields) => { let _ = fetched.send((event, generation, Ok(fields))); return; }
-                    Err(error) => {
+                    Err((transient, error)) => {
                         eprintln!("attention question retrieval failed for session {}: {error}", event.session);
-                        if attempt == 2 || fetched.is_closed() { return; }
+                        if !transient || attempt == 2 || fetched.is_closed() { return; }
                         tokio::time::sleep(std::time::Duration::from_secs(1 << attempt)).await;
                     }
                 }
