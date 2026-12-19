@@ -472,17 +472,18 @@ async fn brain_model_selection_for_other_models() {
 #[tokio::test]
 async fn brain_options_reports_actual_model_after_fallback() {
     use std::os::unix::fs::PermissionsExt;
-    let (_tmp, _store, server, mut client) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |state| {
+    let (tmp, _store, server, mut client) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |state| {
         std::fs::write(state.join("settings.json"), r#"{"persona":"neutral","brain_model":"p/bad","brain_thinking":"high"}"#).unwrap();
         let env = nova_core::brain::BrainEnv::new(state);
         let path = env.launcher();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, r##"#!/bin/sh
-case " $* " in *' --model '*) exit 7 ;; esac
+printf '%s\n' "$*" >> "$HOME/attempts"
+case " $* " in *' --model '*) [ -f "$HOME/repaired" ] || exit 7 ;; esac
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
-    *get_available_models*) data='{"models":[{"provider":"p","id":"good","name":"Good","reasoning":true}]}' ;;
+    *get_available_models*) data='{"models":[{"provider":"p","id":"good","name":"Good","reasoning":true},{"provider":"p","id":"bad","name":"Bad","reasoning":true}]}' ;;
     *get_available_thinking_levels*) data='{"levels":["off","high"]}' ;;
     *) data='{"model":{"provider":"p","id":"good"},"thinkingLevel":"high","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}' ;;
   esac
@@ -501,6 +502,27 @@ done
                 break;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }).await.unwrap();
+    let root = tmp.path().join("state/brain/root");
+    std::fs::write(root.join("repaired"), "").unwrap();
+    let restart = server.brain_restart_observer_for_test();
+    let model = nova_proto::ControlBrainModel { provider: "p".into(), model: "bad".into(), level: "high".into() };
+    client.send(&Envelope::new("retry", "control", None, Message::ControlBrainModelSet(model.clone()))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+    assert!(matches!(reply.message, Message::ControlBrainModelResult(v) if v == model));
+    tokio::time::timeout(Duration::from_secs(5), restart.notified()).await.expect("retry must request restart");
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let attempts = std::fs::read_to_string(root.join("attempts")).unwrap();
+            if attempts.lines().count() >= 5 { assert!(attempts.lines().last().unwrap().contains("--model p/bad --thinking high")); break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        loop {
+            client.send(&Envelope::new("after-retry", "control", None, Message::ControlBrainOptionsGet(nova_proto::ControlBrainOptionsGet {}))).await.unwrap();
+            let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+            if let Message::ControlBrainOptionsResult(options) = reply.message { assert_eq!(options.fallback, None); break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }).await.unwrap();
     server.shutdown().await;

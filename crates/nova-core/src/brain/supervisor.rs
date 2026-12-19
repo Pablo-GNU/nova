@@ -25,7 +25,7 @@ fn launcher_status(env: &BrainEnv) -> BrainStatus {
 pub struct BrainSupervisor {
     clients: watch::Receiver<Option<BrainClient>>,
     status: watch::Receiver<BrainStatus>,
-    fallback: watch::Receiver<Option<(String, String)>>,
+    fallback: watch::Sender<Option<(String, String)>>,
     restart: Arc<Notify>,
 }
 
@@ -49,9 +49,9 @@ impl BrainSupervisor {
     ) -> Self {
         let (tx, clients) = watch::channel(None);
         let (status_tx, status) = watch::channel(launcher_status(&env));
-        let (fallback_tx, fallback) = watch::channel(None);
+        let (fallback, _) = watch::channel(None);
         let restart = Arc::new(Notify::new());
-        tokio::spawn(run(env, shutdown, tx, status_tx, fallback_tx, restart.clone(), initial, max, healthy));
+        tokio::spawn(run(env, shutdown, tx, status_tx, fallback.clone(), restart.clone(), initial, max, healthy));
         Self { clients, status, fallback, restart }
     }
 
@@ -70,7 +70,7 @@ impl BrainSupervisor {
     pub fn watch_status(&self) -> watch::Receiver<BrainStatus> {
         self.status.clone()
     }
-    pub fn watch_fallback(&self) -> watch::Receiver<Option<(String, String)>> {
+    pub fn fallback_handle(&self) -> watch::Sender<Option<(String, String)>> {
         self.fallback.clone()
     }
 }
@@ -189,6 +189,8 @@ async fn run(
                         _ = restart.notified() => {
                             eprintln!("restarting unsettled brain");
                             requested_restart = true;
+                            failed_starts = 0;
+                            early_exits = 0;
                             backoff = initial;
                             if let Err(error) = child.kill().await { eprintln!("brain restart kill failed: {error}"); }
                             false
