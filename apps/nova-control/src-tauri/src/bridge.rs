@@ -175,6 +175,7 @@ impl Chats {
             let terminal = matches!(turn.state, nova_control_app::TurnState::Done | nova_control_app::TurnState::Cancelled | nova_control_app::TurnState::Error);
             if turn.local && !turn.finished {
                 if same && *id <= watermark && terminal {
+                    self.included_local.remove(id);
                     self.gate.finish_chat();
                     self.streams.remove(&id.to_string());
                 } else if !same {
@@ -190,6 +191,7 @@ impl Chats {
                     turn.position = None;
                     if turn.local && !turn.finished {
                         turn.finished = true;
+                        self.included_local.remove(id);
                         self.gate.finish_chat();
                         self.streams.remove(&id.to_string());
                     }
@@ -997,6 +999,22 @@ mod tests {
         assert!(chats.streams.contains_key("6"));
         assert!(matches!(receiver.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
         assert!(!chats.begin_conversation());
+    }
+
+    #[test]
+    fn partial_reconcile_clears_previously_included_local_before_late_reply() {
+        let mut chats = Chats::default();
+        assert!(chats.start_chat().is_ok());
+        chats.turns.register_local(5, "local");
+        chats.apply_changed(&json!({"id":"b","messages":[]})).unwrap();
+        assert!(chats.included_local.contains(&5));
+        // A delayed local registration can recreate a turn after the change.
+        chats.turns.register_local(5, "local");
+        chats.turns.turns.get_mut(&5).unwrap().state = nova_control_app::TurnState::Done;
+        chats.apply_history(&json!({"id":"b","messages":[],"last_turn_id":5})).unwrap();
+        assert!(!chats.included_local.contains(&5), "late reply must not release the same chat twice");
+        assert!(chats.start_chat().is_ok());
+        assert!(!chats.begin_conversation(), "the newly active chat must keep the gate closed");
     }
 
     #[test]

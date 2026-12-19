@@ -199,6 +199,7 @@ struct Inner {
 struct RestartWait {
     clients: watch::Receiver<Option<crate::brain::client::BrainClient>>,
     requested: tokio::time::Instant,
+    sequence: u64,
     deadline: tokio::time::Instant,
 }
 
@@ -298,7 +299,8 @@ impl TurnHub {
                 let mut clients = settings.clients.clone();
                 clients.borrow_and_update();
                 let requested = tokio::time::Instant::now();
-                inner.restarting = Some(RestartWait { clients, requested, deadline: requested + SETTINGS_RESTART_TIMEOUT });
+                let sequence = crate::brain::client::next_spawn_sequence();
+                inner.restarting = Some(RestartWait { clients, requested, sequence, deadline: requested + SETTINGS_RESTART_TIMEOUT });
                 settings.restart.notify_one();
                 settings.observed.notify_one();
             }
@@ -310,7 +312,7 @@ impl TurnHub {
             loop {
                 restart.clients.changed().await.map_err(|_| ())?;
                 let current = restart.clients.borrow_and_update().clone();
-                if current.as_ref().is_some_and(|client| client.spawned_at() > restart.requested) {
+                if current.as_ref().is_some_and(|client| client.spawned_at() >= restart.requested && client.spawn_sequence() > restart.sequence) {
                     return Ok::<(), ()>(());
                 }
             }
@@ -498,6 +500,26 @@ impl TurnHub {
 mod tests {
     use super::*;
     fn input() -> ControlTextInput { ControlTextInput { text: "hello".into(), timeout_secs: None } }
+
+    #[tokio::test(start_paused = true)]
+    async fn settings_restart_accepts_new_client_at_equal_spawn_instant() {
+        let requested = tokio::time::Instant::now();
+        let (old_brain, _old_peer) = tokio::io::duplex(128);
+        let (read, write) = tokio::io::split(old_brain);
+        let old = crate::brain::client::BrainClient::new(read, write).with_spawned_at(requested);
+        let (tx, mut rx) = watch::channel(Some(old.clone()));
+        rx.borrow_and_update();
+        let sequence = crate::brain::client::next_spawn_sequence();
+        let wait = RestartWait { clients: rx, requested, sequence, deadline: requested + SETTINGS_RESTART_TIMEOUT };
+        let mut task = tokio::spawn(TurnHub::wait_for_restart(wait));
+        tx.send_replace(Some(old));
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished(), "old child must not release the restart gate");
+        let (brain, _peer) = tokio::io::duplex(128);
+        let (read, write) = tokio::io::split(brain);
+        tx.send_replace(Some(crate::brain::client::BrainClient::new(read, write).with_spawned_at(requested)));
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut task).await.expect("new child did not release the restart gate").unwrap();
+    }
 
     #[tokio::test]
     async fn settings_restart_without_client_unblocks_on_first_publication() {

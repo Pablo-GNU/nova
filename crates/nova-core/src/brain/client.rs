@@ -18,6 +18,9 @@ const MAX_LINE: usize = 8 * 1024 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const STUCK_RESET: Duration = Duration::from_secs(120);
 const ABORT_SETTLE_WAIT: Duration = Duration::from_secs(10);
+static SPAWN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn next_spawn_sequence() -> u64 { SPAWN_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum BrainError {
@@ -97,6 +100,7 @@ pub struct BrainClient {
     abort_settle_wait: Duration,
     queued_idle_timeout: Duration,
     spawned_at: tokio::time::Instant,
+    spawn_sequence: u64,
 }
 
 impl BrainClient {
@@ -106,6 +110,13 @@ impl BrainClient {
     }
 
     pub(crate) fn spawned_at(&self) -> tokio::time::Instant { self.spawned_at }
+
+    pub(crate) fn with_spawn_sequence(mut self, sequence: u64) -> Self {
+        self.spawn_sequence = sequence;
+        self
+    }
+
+    pub(crate) fn spawn_sequence(&self) -> u64 { self.spawn_sequence }
 
     pub fn new<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'static>(
         reader: R,
@@ -274,6 +285,7 @@ impl BrainClient {
             abort_settle_wait,
             queued_idle_timeout: COMMAND_TIMEOUT,
             spawned_at: tokio::time::Instant::now(),
+            spawn_sequence: next_spawn_sequence(),
         }
     }
 

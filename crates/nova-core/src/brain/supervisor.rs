@@ -131,6 +131,7 @@ async fn run(
         let mut initialized = false;
         let mut requested_restart = false;
         let started = Instant::now();
+        let spawn_sequence = crate::brain::client::next_spawn_sequence();
         let failed_selection = fallback.borrow().clone();
         let mut launched_selection = None;
         match spawn(&env, &mut missing_prompt_logged, failed_selection.as_ref()) {
@@ -160,7 +161,7 @@ async fn run(
                         }
                     }
                 });
-                let client = BrainClient::new(stdout, stdin).with_spawned_at(started).with_sessions(env.root.join("sessions"));
+                let client = BrainClient::new(stdout, stdin).with_spawned_at(started).with_spawn_sequence(spawn_sequence).with_sessions(env.root.join("sessions"));
                 let stopping = tokio::select! {
                     result = client.check_state_and_compaction() => {
                         match result {
