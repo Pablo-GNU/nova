@@ -29,6 +29,7 @@ pub(crate) fn broadcast_change(
     store: &storage::Store,
     sender: &tokio::sync::broadcast::Sender<nova_proto::ControlAttentionChanged>,
     item: Option<&storage::Attention>,
+    resolved_ids: Vec<i64>,
 ) {
     let result = (|| -> Result<_, Box<dyn std::error::Error>> {
         let open = store.list_attention(true)?;
@@ -38,6 +39,7 @@ pub(crate) fn broadcast_change(
         Ok(nova_proto::ControlAttentionChanged {
             counts: counts(&open),
             item,
+            resolved_ids,
         })
     })();
     match result {
@@ -58,6 +60,30 @@ pub fn list(shared: &Shared, all: bool) -> Result<Value, ServiceError> {
         open
     };
     Ok(serde_json::json!({"items":items,"counts":counts}))
+}
+
+pub async fn answer(shared: &Shared, actor: &Actor, id: i64, value: String) -> Result<(), ServiceError> {
+    static ANSWERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _answer_guard = ANSWERS.lock().await;
+    let item = {
+        let guard = shared.lock().map_err(|_| lock_error())?;
+        let item = guard.0.get_attention(id)?;
+        if item.resolved_at.is_some() || item.kind != "needs_you" {
+            return Err(ServiceError { code: "invalid".into(), message: "attention item is not pending".into() });
+        }
+        item
+    };
+    let question = item.question_id.as_deref().ok_or_else(|| ServiceError { code: "invalid".into(), message: "pending question is unavailable; read the session".into() })?;
+    let read = super::sessions::request(shared, actor, &item.node, "read", &serde_json::json!({"session":item.session})).await?;
+    if read["state"] != "waiting" || !read["questions"].as_array().is_some_and(|questions| questions.iter().any(|q| q["id"] == question)) {
+        return Err(ServiceError { code: "invalid".into(), message: "that question was answered or replaced; read the session".into() });
+    }
+    let result = super::sessions::request(shared, actor, &item.node, "answer_verified", &serde_json::json!({"session":item.session,"question":question,"value":value})).await?;
+    if result["ok"] != true {
+        return Err(ServiceError { code: "invalid".into(), message: "session answer unconfirmed".into() });
+    }
+    update(shared, actor, id, "resolved", None)?;
+    Ok(())
 }
 
 // The operator protocol also needs the atomically returned item and accepts a note on dismiss.
@@ -82,7 +108,7 @@ pub(crate) fn update(
         )?;
         Ok(item)
     })?;
-    broadcast_change(&guard.0, &guard.8, Some(&item));
+    broadcast_change(&guard.0, &guard.8, Some(&item), vec![item.id]);
     Ok(item)
 }
 

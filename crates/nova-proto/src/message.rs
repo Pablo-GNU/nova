@@ -113,6 +113,8 @@ messages! {
     SessionReadResult(SessionReadResult) = "session.read.result" ["state", "seq", "records", "questions"],
     SessionAnswer(SessionAnswer) = "session.answer" ["session", "question", "confirmed", "value", "cancelled"],
     SessionAnswerResult(SessionAnswerResult) = "session.answer.result" ["ok"],
+    SessionAnswerVerified(SessionAnswer) = "session.answer.verified" ["session", "question", "confirmed", "value", "cancelled"],
+    SessionAnswerVerifiedResult(SessionAnswerResult) = "session.answer.verified.result" ["ok"],
     SessionClose(SessionClose) = "session.close" ["session"],
     SessionCloseResult(SessionCloseResult) = "session.close.result" ["ok"],
     AttentionEvent(AttentionEvent) = "attention.event" ["session", "kind", "title", "cwd", "since", "detail", "question_id", "options"],
@@ -147,8 +149,10 @@ messages! {
     ControlAttentionList(ControlAttentionList) = "control.attention.list" ["all"],
     ControlAttentionListResult(ControlAttentionListResult) = "control.attention.list.result" ["items", "counts"],
     ControlAttentionResolve(ControlAttentionResolve) = "control.attention.resolve" ["attention_id", "note", "dismiss"],
+    ControlAttentionAnswer(ControlAttentionAnswer) = "control.attention.answer" ["attention_id", "value"],
+    ControlAttentionAnswerResult(SessionAnswerResult) = "control.attention.answer.result" ["ok"],
     ControlAttentionResolveResult(SessionCloseResult) = "control.attention.resolve.result" ["ok"],
-    ControlAttentionChanged(ControlAttentionChanged) = "control.attention.changed" ["counts", "item"],
+    ControlAttentionChanged(ControlAttentionChanged) = "control.attention.changed" ["counts", "item", "resolved_ids"],
     ControlSessionList(ControlSessionList) = "control.session.list" ["node"],
     ControlSessionListResult(SessionListResult) = "control.session.list.result" ["sessions"],
     ControlSessionOpen(ControlSessionOpen) = "control.session.open" ["node", "cwd", "title", "prompt"],
@@ -833,6 +837,8 @@ pub struct ControlAttentionItem {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
     pub since: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -863,10 +869,17 @@ pub struct ControlAttentionResolve {
     pub dismiss: Option<bool>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlAttentionAnswer {
+    pub attention_id: i64,
+    pub value: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlAttentionChanged {
     pub counts: ControlAttentionCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<ControlAttentionItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_ids: Vec<i64>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlSessionList {

@@ -501,6 +501,26 @@ The user's idea: "seguramente lo hara en el ultimo desde el que hable, pero.. si
 
 The built phase-4 attention queue supersedes the earlier proposed `notify.event` notification service for agent-finished / needs-input handling. Its events are `needs_you`, `failed`, `finished`, `notice`, and `cleared`; the operator op is `attention`, with the indicator `⚑ N pendientes`. The brain's focus rule is **never interrupt; attend on request, then return**. See [phase 4](../../odd/tasks/phase-4.md) for the queue and [phase 3](../../odd/tasks/phase-3.md) for the session bridge. Control-facing attention push and the Windows view are still to be built (§17); spoken notices and confirmations remain future proposals.
 
+#### Current attention list fields
+
+`control.attention.list` returns `control.attention.list.result` with `items` and
+`counts`. Each item may include `detail` (the question text), `question_id`, and
+`options` (an ordered array of strings); these fields can be absent when the
+node has not supplied them. `control.attention.changed` reports count changes, may include an item, and
+may carry `resolved_ids`, an array identifying items that left the pending set.
+Clients should reconcile with `control.attention.list` after reconnecting or
+losing events. Clients must not assume that a missing question or options
+means the session has no pending question.
+
+`control.attention.answer` accepts `attention_id` and `value` (selected option
+or free text). Core re-reads the owning session before routing the answer and
+returns `control.attention.answer.result` with `ok` only on confirmed success.
+An unconfirmed answer is rejected and remains pending. A non-pending item is
+rejected with `error: invalid`. Core uses the additive node messages
+`session.answer.verified` and `session.answer.verified.result` (minor 10);
+older nodes are refused rather than treated as having confirmed an answer.
+The existing `control.session.answer` and `session.answer` semantics are unchanged.
+
 ### 6.7 Voice rendering of remote output
 
 Remote agent output is long and full of code. Core's voice renderer, before TTS: strips markdown and code blocks, drops tool-call noise, speaks at most N sentences (default 3), and tells the user "el resto está en pantalla / dime 'sigue'" when truncated. The full text always goes in `control.text.reply` for surfaces with a screen. Summaries of long remote output are written by the nova agent with the model (ND27); the stripping and sentence cap above remain as the pre-pass and as the fallback when the brain is unavailable.

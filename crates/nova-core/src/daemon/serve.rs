@@ -1276,6 +1276,21 @@ async fn connection(
                 }
             }, if !pending.is_empty() => {
                 let envelope = pending.pop_front().expect("pending envelope");
+                if accepted_minor < 10 && matches!(&envelope.message, Message::SessionAnswerVerified(_)) {
+                    let error = Envelope::new(format!("unsupported-answer-{}", envelope.id), id.clone(), Some(envelope.id.clone()), Message::Error(nova_proto::ErrorPayload {
+                        code: nova_proto::ErrorCode::Unsupported,
+                        message: "verified answers require protocol minor 10".into(),
+                        r#ref: Some(envelope.id.clone()),
+                    }));
+                    let mut guard = shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Err(e) = process_inbound(&guard.0, &id, &error) {
+                        eprintln!("node {id}: unsupported answer: {e}");
+                    }
+                    if let Some(subscriber) = guard.2.remove(&envelope.id) {
+                        let _ = subscriber.try_send(error);
+                    }
+                    continue;
+                }
                 if accepted_minor == 0 && matches!(&envelope.message, Message::FsWrite(write) if super::is_chunked(write)) {
                     let error = Envelope::new(format!("unsupported-write-{}", envelope.id), id.clone(), Some(envelope.id.clone()), Message::Error(nova_proto::ErrorPayload {
                         code: nova_proto::ErrorCode::Unsupported,
@@ -1302,9 +1317,14 @@ async fn connection(
             event = session.next() => match event {
                 Ok(Event::Message(e)) => {
                     if let Ok(mut guard) = shared.lock() {
+                        let before = if matches!(e.message, Message::AttentionEvent(_)) { guard.0.list_attention(true).ok() } else { None };
                         let Some((result, allowed)) = session_inbound(&guard.0, &guard.1, &own, &id, &e) else { continue };
                         if allowed && matches!(result, Ok(true)) && matches!(e.message, Message::AttentionEvent(_)) {
-                            crate::services::attention::broadcast_change(&guard.0, &guard.8, None);
+                            let resolved_ids = match (before, guard.0.list_attention(true)) {
+                                (Some(before), Ok(after)) => before.into_iter().filter(|item| !after.iter().any(|open| open.id == item.id)).map(|item| item.id).collect(),
+                                _ => Vec::new(),
+                            };
+                            crate::services::attention::broadcast_change(&guard.0, &guard.8, None, resolved_ids);
                         }
                         if let Err(error) = &result {
                             eprintln!("node {id}: inbound: {error}");
@@ -1321,7 +1341,7 @@ async fn connection(
                         }
                         if let Some(task_id) = &e.r#ref {
                             if guard.0.get_task(task_id).is_ok_and(|task| task.node_id == e.node && (!matches!(&e.message, Message::InventoryReport(_)) || task.kind == "inventory.request")) {
-                                let terminal = matches!(&e.message, Message::ExecResult(_) | Message::FsStatResult(_) | Message::Error(_) | Message::SessionListResult(_) | Message::SessionOpenResult(_) | Message::SessionSendResult(_) | Message::SessionReadResult(_) | Message::SessionAnswerResult(_) | Message::SessionCloseResult(_))
+                                let terminal = matches!(&e.message, Message::ExecResult(_) | Message::FsStatResult(_) | Message::Error(_) | Message::SessionListResult(_) | Message::SessionOpenResult(_) | Message::SessionSendResult(_) | Message::SessionReadResult(_) | Message::SessionAnswerResult(_) | Message::SessionAnswerVerifiedResult(_) | Message::SessionCloseResult(_))
                                     || matches!(&e.message, Message::FsResult(result) if result.last)
                                     || (matches!(&e.message, Message::InventoryReport(_)) && guard.0.get_task(task_id).is_ok_and(|task| task.kind == "inventory.request"));
                                 if terminal && matches!(result, Ok(false)) {
@@ -1447,6 +1467,7 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
             | "control.conversation.history"
             | "control.attention.list"
             | "control.attention.resolve"
+            | "control.attention.answer"
             | "control.session.list"
             | "control.session.open"
             | "control.session.send"
@@ -2198,6 +2219,10 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                 })
                         })
                     }
+                    Message::ControlAttentionAnswer(answer) => {
+                        attention::answer(shared, &Actor::Control(id.into()), answer.attention_id, answer.value).await
+                            .map(|()| Message::ControlAttentionAnswerResult(nova_proto::SessionAnswerResult { ok: true }))
+                    }
                     Message::ControlAttentionResolve(resolve) => {
                         let actor = Actor::Control(id.into());
                         let result = if resolve.dismiss.unwrap_or(false) {
@@ -2398,6 +2423,7 @@ fn child_allowed(store: &Store, parent: &str, envelope: &Envelope) -> storage::R
             | Message::SessionSendResult(_)
             | Message::SessionReadResult(_)
             | Message::SessionAnswerResult(_)
+            | Message::SessionAnswerVerifiedResult(_)
             | Message::SessionCloseResult(_)
             | Message::Error(_)
     ) {
@@ -2648,6 +2674,7 @@ fn process_inbound_authorized(
         | Message::SessionSendResult(_)
         | Message::SessionReadResult(_)
         | Message::SessionAnswerResult(_)
+        | Message::SessionAnswerVerifiedResult(_)
         | Message::SessionCloseResult(_) => (storage::TaskState::Done, None, serde_json::json!({})),
         Message::Error(error) => (
             storage::TaskState::Failed,

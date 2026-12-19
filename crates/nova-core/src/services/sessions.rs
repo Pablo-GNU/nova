@@ -46,6 +46,9 @@ pub async fn request(
         "answer" => {
             serde_json::from_value::<SessionAnswer>(args.clone()).map(Message::SessionAnswer)
         }
+        "answer_verified" => {
+            serde_json::from_value::<SessionAnswer>(args.clone()).map(Message::SessionAnswerVerified)
+        }
         "close" => serde_json::from_value::<SessionClose>(args.clone()).map(Message::SessionClose),
         _ => return Err(error("invalid", "invalid session action")),
     }
@@ -55,7 +58,7 @@ pub async fn request(
     let task_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
     let kind = message.type_name().to_owned();
     let envelope = Envelope::new(task_id.clone(), node.to_owned(), None, message);
-    if matches!(actor, Actor::Control(_)) && matches!(action, "open" | "send" | "answer" | "close")
+    if matches!(actor, Actor::Control(_)) && matches!(action, "open" | "send" | "answer" | "answer_verified" | "close")
     {
         let mut params =
             serde_json::json!({"node":node,"session":args.get("session"),"action":action});
@@ -139,6 +142,9 @@ pub async fn request(
                                 Message::SessionAnswerResult(v) if action == "answer" => {
                                     serde_json::json!(v)
                                 }
+                                Message::SessionAnswerVerifiedResult(v) if action == "answer_verified" => {
+                                    serde_json::json!(v)
+                                }
                                 Message::SessionCloseResult(v) if action == "close" => {
                                     serde_json::json!(v)
                                 }
@@ -152,7 +158,7 @@ pub async fn request(
             }
         },
     };
-    if matches!(action, "open" | "send" | "answer" | "close") {
+    if matches!(action, "open" | "send" | "answer" | "answer_verified" | "close") {
         let mut params =
             serde_json::json!({"node":node,"session":args.get("session"),"action":action});
         for field in ["cwd", "title", "prompt", "message", "question", "value"] {

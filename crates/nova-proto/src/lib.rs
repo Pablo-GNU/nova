@@ -32,7 +32,7 @@ pub const PROTOCOL_VERSION: u64 = 1;
 
 /// Highest minor version this crate speaks (wire 1.9).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 9;
+pub const PROTOCOL_MINOR: u64 = 10;
 /// Minimum negotiated minor for voice messages.
 pub const VOICE_MINOR: u64 = 9;
 
@@ -270,7 +270,7 @@ impl Envelope {
             Message::SessionSend(r) => r.session.is_empty(),
             Message::SessionRead(r) => r.session.is_empty(),
             Message::SessionClose(r) => r.session.is_empty(),
-            Message::SessionAnswer(r) => {
+            Message::SessionAnswer(r) | Message::SessionAnswerVerified(r) => {
                 r.session.is_empty()
                     || usize::from(r.confirmed.is_some())
                         + usize::from(r.value.is_some())

@@ -8,6 +8,7 @@ pub(crate) fn is_session(m: &Message) -> bool {
             | Message::SessionSend(_)
             | Message::SessionRead(_)
             | Message::SessionAnswer(_)
+            | Message::SessionAnswerVerified(_)
             | Message::SessionClose(_)
     )
 }
@@ -130,6 +131,10 @@ mod unix {
         let Some(question) = buffer.questions.last() else {
             return (None, None, None);
         };
+        question_fields(question)
+    }
+
+    pub(crate) fn question_fields(question: &Value) -> (Option<String>, Option<String>, Option<Vec<String>>) {
         let detail = question["title"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -284,6 +289,7 @@ mod unix {
         }
         async fn run(&mut self, m: Message) -> Result<Message, (ErrorCode, String)> {
             self.connect().await?;
+            let verified_answer = matches!(&m, Message::SessionAnswerVerified(_));
             match m {
                 Message::SessionList(_) => {
                     let sessions = self
@@ -419,7 +425,8 @@ mod unix {
                         questions: b.questions.clone(),
                     }))
                 }
-                Message::SessionAnswer(r) => {
+                Message::SessionAnswer(r) | Message::SessionAnswerVerified(r) => {
+                    let verified = verified_answer;
                     validate(&r.session)?;
                     let answer = match (r.confirmed, r.value, r.cancelled) {
                         (Some(v), None, None) => Answer::Confirmed(v),
@@ -445,9 +452,13 @@ mod unix {
                             b.questions.retain(|q| q["id"] != r.question);
                         }
                     }
-                    Ok(Message::SessionAnswerResult(SessionAnswerResult {
-                        ok: true,
-                    }))
+                    if verified {
+                        Ok(Message::SessionAnswerVerifiedResult(SessionAnswerResult {
+                            ok: outcome == AnswerOutcome::Resolved,
+                        }))
+                    } else {
+                        Ok(Message::SessionAnswerResult(SessionAnswerResult { ok: true }))
+                    }
                 }
                 Message::SessionClose(r) => {
                     validate(&r.session)?;
@@ -659,4 +670,4 @@ mod unix {
     }
 }
 #[cfg(unix)]
-pub(crate) use unix::{dispatch, notices, question};
+pub(crate) use unix::{dispatch, notices, question, question_fields};

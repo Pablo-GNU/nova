@@ -30,6 +30,15 @@ fn structured_options_round_trip_and_bounds() {
 }
 
 #[test]
+fn control_attention_item_round_trips_question_and_options() {
+    let payload = json!({"items":[{"id":1,"node":"n","session":"s","kind":"needs_you","title":"Session","cwd":"/tmp","detail":"¿Cuál? 🐈","question_id":"q","options":[" rojo ","azúl 🐈"],"since":42,"created_at":42,"updated_at":42}],"counts":{"needs_you":1,"failed":0,"finished":0,"notice":0,"attention":1}});
+    let input = json!({"v":1,"id":"a","node":"core","type":"control.attention.list.result","ref":"request","payload":payload});
+    let decoded = decode_frame(&input.to_string()).unwrap();
+    let encoded = encode_frame(&decoded).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&encoded).unwrap()["payload"], payload);
+}
+
+#[test]
 fn attention_round_trip_and_validation() {
     for kind in ["needs_you", "failed", "finished", "notice", "cleared"] {
         let payload = json!({"session":"s","kind":kind,"title":"t","cwd":"/tmp","since":42,"detail":"detail","question_id":"q"});

@@ -1088,7 +1088,7 @@ async fn run(
                                 }
                                 if let Message::ControlAttentionChanged(change) = &env.message { let _ = attention.send(change.clone()); continue; }
                                 if env.r#ref.as_deref() == Some(sync_id.as_str()) {
-                                    if let Message::ControlAttentionListResult(list) = env.message { let _ = attention.send(AttentionChanged { counts: list.counts, item: None }); }
+                                    if let Message::ControlAttentionListResult(list) = env.message { let _ = attention.send(AttentionChanged { counts: list.counts, item: None, resolved_ids: Vec::new() }); }
                                     continue;
                                 }
                                 if let Some(id) = env.r#ref.as_ref() {

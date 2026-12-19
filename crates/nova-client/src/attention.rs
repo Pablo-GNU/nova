@@ -124,9 +124,14 @@ async fn watch_socket_inner(
         let mut committed: HashMap<String, SessionInfo> = HashMap::new();
         let mut latest: HashMap<String, SessionInfo> = HashMap::new();
         let mut pending: HashMap<String, (SessionInfo, Instant, Instant, bool)> = HashMap::new();
+        let mut generations: HashMap<String, u64> = HashMap::new();
+        let mut generation = 0u64;
+        let (fetched_tx, mut fetched_rx) = tokio::sync::mpsc::unbounded_channel();
         for session in initial {
+            generation += 1;
+            generations.insert(session.id.clone(), generation);
             for event in baseline_changes(std::slice::from_ref(&session)) {
-                send_for_minor(&handler, event, &minor).await;
+                send_watched(&handler, event, &minor, generation, &fetched_tx).await;
             }
             latest.insert(session.id.clone(), session.clone());
             committed.insert(session.id.clone(), session);
@@ -147,6 +152,8 @@ async fn watch_socket_inner(
                             for session in sessions {
                                 let changed = latest.get(&session.id).is_none_or(|old| old.state != session.state);
                                 if changed {
+                                    generation += 1;
+                                    generations.insert(session.id.clone(), generation);
                                     let now = Instant::now();
                                     let entry = pending.entry(session.id.clone()).or_insert_with(|| (session.clone(), now, now, false));
                                     entry.0 = session.clone();
@@ -166,6 +173,7 @@ async fn watch_socket_inner(
                             }
                             committed.retain(|id, _| next.contains_key(id));
                             pending.retain(|id, _| next.contains_key(id));
+                            generations.retain(|id, _| next.contains_key(id));
                             latest = next;
                         }
                     }
@@ -181,14 +189,31 @@ async fn watch_socket_inner(
                                 send_for_minor(&handler, make_event(session, AttentionKind::Cleared), &minor).await;
                             }
                         }
-                        for event in baseline_changes(&sessions) {
-                            send_for_minor(&handler, event, &minor).await;
+                        generations.clear();
+                        for session in &sessions {
+                            generation += 1;
+                            generations.insert(session.id.clone(), generation);
+                            for event in baseline_changes(std::slice::from_ref(session)) {
+                                send_watched(&handler, event, &minor, generation, &fetched_tx).await;
+                            }
                         }
                         latest = sessions.into_iter().map(|session| (session.id.clone(), session)).collect();
                         committed = latest.clone();
                         pending.clear();
                     },
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+                Some((mut event, version, result)) = fetched_rx.recv() => {
+                    if generations.get(&event.session) == Some(&version)
+                        && latest.get(&event.session).is_some_and(|s| s.state.as_str() == Some("waiting")) {
+                        match result {
+                            Ok(fields) => {
+                                (event.detail, event.question_id, event.options) = fields;
+                                send_for_minor(&handler, event, &minor).await;
+                            }
+                            Err(error) => eprintln!("attention question retrieval failed for session {}: {error}", event.session),
+                        }
+                    }
                 },
                 notice = notices.recv() => if let Ok((id, message)) = notice {
                     if let Some(session) = latest.get(&id) {
@@ -205,10 +230,10 @@ async fn watch_socket_inner(
                         let before: Vec<_> = committed.get(&id).cloned().into_iter().collect();
                         if saw_nonwaiting && session.state.as_str() == Some("waiting") && before.first().is_some_and(|s| s.state.as_str() == Some("waiting")) {
                             send_for_minor(&handler, make_event(&session, AttentionKind::Cleared), &minor).await;
-                            send_for_minor(&handler, make_event(&session, AttentionKind::NeedsYou), &minor).await;
+                            send_watched(&handler, make_event(&session, AttentionKind::NeedsYou), &minor, generations[&id], &fetched_tx).await;
                         } else {
                             for event in attention_changes(&before, std::slice::from_ref(&session)) {
-                                send_for_minor(&handler, event, &minor).await;
+                                send_watched(&handler, event, &minor, generations[&id], &fetched_tx).await;
                             }
                         }
                         committed.insert(id, session);
@@ -272,7 +297,7 @@ async fn send(handler: &crate::Handler, mut event: AttentionEvent) {
     {
         return;
     }
-    if event.kind == AttentionKind::NeedsYou {
+    if event.kind == AttentionKind::NeedsYou && event.question_id.is_none() {
         (event.detail, event.question_id, event.options) =
             crate::sessions::question(&event.session);
     }
@@ -294,6 +319,50 @@ async fn send(handler: &crate::Handler, mut event: AttentionEvent) {
         if DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
             eprintln!("attention event dropped: upstream queue is full");
         }
+    }
+}
+
+#[cfg(unix)]
+type QuestionFields = (Option<String>, Option<String>, Option<Vec<String>>);
+#[cfg(unix)]
+type Fetched = (AttentionEvent, u64, Result<QuestionFields, String>);
+
+#[cfg(unix)]
+async fn send_watched(
+    handler: &crate::Handler,
+    event: AttentionEvent,
+    minor: &std::sync::atomic::AtomicU16,
+    generation: u64,
+    fetched: &tokio::sync::mpsc::UnboundedSender<Fetched>,
+) {
+    use std::sync::atomic::Ordering;
+    if minor.load(Ordering::Acquire) < 4 { return; }
+    let needs_fetch = event.kind == AttentionKind::NeedsYou
+        && crate::sessions::question(&event.session).1.is_none();
+    send(handler, event.clone()).await;
+    if needs_fetch {
+        let fetched = fetched.clone();
+        tokio::spawn(async move {
+            let request = nova_proto::Message::SessionRead(nova_proto::SessionRead {
+                session: event.session.clone(), since_seq: None, max: None,
+            });
+            let result = match tokio::time::timeout(std::time::Duration::from_secs(10), crate::sessions::dispatch(request)).await {
+                Ok(Ok(nova_proto::Message::SessionReadResult(read))) if read.state == "waiting" => {
+                    match read.questions.last() {
+                        Some(question) => {
+                            let fields = crate::sessions::question_fields(question);
+                            if fields.0.is_some() && fields.1.is_some() { Ok(fields) }
+                            else { Err("question text or id unavailable".into()) }
+                        }
+                        None => Err("no pending question in session snapshot".into()),
+                    }
+                }
+                Ok(Ok(_)) => Err("session no longer waiting".into()),
+                Ok(Err((_, error))) => Err(error),
+                Err(_) => Err("session read timed out".into()),
+            };
+            let _ = fetched.send((event, generation, result));
+        });
     }
 }
 

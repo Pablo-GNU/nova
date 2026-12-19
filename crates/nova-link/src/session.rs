@@ -130,11 +130,12 @@ fn classify(t: &str) -> Class {
         | "session.send.result"
         | "session.read.result"
         | "session.answer.result"
+        | "session.answer.verified.result"
         | "session.close.result"
         | "attention.event" => Class::NodeReport,
         "inventory.request" | "exec.request" | "exec.stdin" | "exec.cancel" | "fs.list"
         | "fs.stat" | "fs.read" | "fs.write" | "fs.mkdir" | "session.list" | "session.open"
-        | "session.send" | "session.read" | "session.answer" | "session.close" => {
+        | "session.send" | "session.read" | "session.answer" | "session.answer.verified" | "session.close" => {
             Class::NodeRequest
         }
         t if ["control.", "notify.", "confirm.", "avatar."]
@@ -802,6 +803,23 @@ mod tests {
             &classify("control.text.cancel")
         ));
         assert!(classify("future.kind") == Class::Other);
+    }
+
+    #[test]
+    fn verified_answer_acl_matches_legacy_answer() {
+        for (verified, legacy, expected) in [
+            ("session.answer.verified", "session.answer", Class::NodeRequest),
+            ("session.answer.verified.result", "session.answer.result", Class::NodeReport),
+        ] {
+            let actual = classify(verified);
+            let old = classify(legacy);
+            assert!(actual == expected && actual == old, "incorrect classification for {verified}");
+            for role in [Role::Node, Role::Control] {
+                assert_eq!(inbound_allowed(role, &actual), inbound_allowed(role, &old));
+                assert_eq!(dialer_inbound_allowed(role, &actual), dialer_inbound_allowed(role, &old));
+                assert_eq!(outbound_allowed(role, &actual), outbound_allowed(role, &old));
+            }
+        }
     }
 
     #[test]
