@@ -910,6 +910,44 @@ fn custom_spoken_brain(server: &serve::ServeHandle, text: String) -> tokio::task
 }
 
 #[tokio::test]
+async fn esp_chunked_speech_prefetches_across_provider_latency() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tts = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                if BufReader::new(r).lines().next_line().await.unwrap().is_none() { return; }
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                if w.write_all(b"{\"type\":\"audio-start\",\"data\":{\"rate\":16000,\"width\":2,\"channels\":1}}\n").await.is_err() { return; }
+                for _ in 0..30 {
+                    if w.write_all(b"{\"type\":\"audio-chunk\",\"payload_length\":3200}\n").await.is_err() || w.write_all(&[0; 3200]).await.is_err() { return; }
+                }
+                let _ = w.write_all(b"{\"type\":\"audio-stop\"}\n").await;
+            });
+        }
+    });
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let brain = custom_spoken_brain(&server, "Sentence. ".repeat(250));
+    voice_set(&mut client, true).await; send_turn(&mut client, "prefetch", None).await;
+    spoken_final(&mut client).await; let sid = spoken_start(&mut client).await;
+    let mut origin = None; let mut bytes = 0u64; let mut seq = 0; let mut last = 0;
+    tokio::time::timeout(Duration::from_secs(12), async { loop { match client.next().await.unwrap() {
+        Event::Frame(frame) => {
+            assert_eq!(frame.stream_id, sid); assert_eq!(frame.seq, seq); seq += 1;
+            let now = tokio::time::Instant::now(); let start = *origin.get_or_insert(now);
+            let expected = start + Duration::from_micros(bytes * 1_000_000 / 32_000);
+            assert!(now <= expected + Duration::from_millis(200), "playback gap: frame {seq}, {:?} late", now.saturating_duration_since(expected));
+            bytes += frame.payload.len() as u64; if frame.last { last += 1; }
+        },
+        Event::Message(e) => if let Message::ControlSpeakEnd(end) = e.message { assert_eq!(end.stream_id, sid); assert_eq!(end.reason, None); break; }, _ => {}
+    } } }).await.unwrap();
+    assert_eq!(bytes, 192_000); assert_eq!(last, 1);
+    brain.await.unwrap(); tts.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
 async fn esp_long_reply_synthesizes_every_chunk_in_one_stream() {
     let (record, mut recorded) = tokio::sync::mpsc::unbounded_channel();
     let (port, tts) = fake_tts_recording(Some(record)).await;
@@ -1016,6 +1054,37 @@ async fn esp_speech_queue_drops_oldest_and_logs() {
 }
 
 #[tokio::test]
+async fn esp_later_chunk_failure_reports_partial_and_finishes_audio() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let tts = tokio::spawn(async move {
+        for i in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap(); let (r, mut w) = stream.into_split();
+            let line = BufReader::new(r).lines().next_line().await.unwrap().unwrap();
+            seen_tx.send(line).unwrap();
+            if i == 0 { w.write_all(b"{\"type\":\"audio-start\",\"data\":{\"rate\":16000,\"width\":2,\"channels\":1}}\n{\"type\":\"audio-chunk\",\"payload_length\":4}\n\0\0\0\0{\"type\":\"audio-stop\"}\n").await.unwrap(); }
+        }
+        // Keep listening to detect an erroneous third synthesis request.
+        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await { panic!("synthesized a chunk after failure"); }
+    });
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let text = "Sentence. ".repeat(450);
+    let brain = custom_spoken_brain(&server, text);
+    voice_set(&mut client, true).await; send_turn(&mut client, "partial-later", None).await;
+    spoken_final(&mut client).await; let sid = spoken_start(&mut client).await;
+    let mut seq = 0; let mut last = 0; let mut bytes = 0;
+    tokio::time::timeout(Duration::from_secs(5), async { loop { match client.next().await.unwrap() {
+        Event::Frame(frame) => { assert_eq!(frame.stream_id, sid); assert_eq!(frame.seq, seq); seq += 1; bytes += frame.payload.len(); if frame.last { last += 1; } },
+        Event::Message(e) => if let Message::ControlSpeakEnd(end) = e.message { assert_eq!(end.stream_id, sid); assert_eq!(end.reason.as_deref(), Some("partial")); break; }, _ => {}
+    } } }).await.unwrap();
+    assert_eq!(bytes, 4); assert_eq!(last, 1);
+    tts.await.unwrap(); assert_eq!(seen_rx.recv().await.is_some(), true); assert_eq!(seen_rx.recv().await.is_some(), true); assert!(seen_rx.recv().await.is_none());
+    brain.await.unwrap(); server.shutdown().await;
+}
+
+#[tokio::test]
 async fn esp_midstream_tts_error_finishes_last_frame() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1051,6 +1120,104 @@ async fn esp_voice_off_has_no_speech() {
         loop { match client.next().await.unwrap() { Event::Frame(_) => panic!("unexpected audio"), Event::Message(e) if matches!(e.message, Message::ControlSpeakStart(_) | Message::ControlSpeakEnd(_)) => panic!("unexpected speech"), _ => {} } }
     }).await;
     assert!(result.is_err()); brain.abort(); tts.abort(); server.shutdown().await;
+}
+
+// Submit both turns before releasing the brain, so the second reply queues behind
+// the first speech stream rather than superseding it as a new interaction.
+async fn queued_speech_fixture(client: &mut nova_link::Session, server: &serve::ServeHandle) -> (u32, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        let mut wait = Some(wait);
+        while let Ok(Some(line)) = lines.next_line().await {
+            let prompt: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if let Some(wait) = wait.take() { let _ = wait.await; }
+            for event in [serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}), serde_json::json!({"type":"agent_settled","aborted":false})] {
+                if w.write_all(format!("{event}\n").as_bytes()).await.is_err() { return; }
+            }
+            let Some(line) = lines.next_line().await.unwrap() else { return };
+            let last: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":last["id"],"success":true,"data":{"text":"hola"}})).as_bytes()).await.is_err() { return; }
+        }
+    });
+    voice_set(client, true).await;
+    send_turn(client, "first-queued-speech", None).await;
+    send_turn(client, "second-queued-speech", None).await;
+    tokio::time::timeout(Duration::from_secs(5), async { loop { if let Event::Message(e) = client.next().await.unwrap() {
+        if matches!(e.message, Message::ControlTurnEvent(nova_proto::ControlTurnEvent { turn_id: 2, kind: nova_proto::ControlTurnEventKind::Queued, .. })) { break; }
+    } } }).await.unwrap();
+    release.send(()).unwrap();
+    let mut sid = None; let mut second_final = false;
+    tokio::time::timeout(Duration::from_secs(5), async { while sid.is_none() || !second_final { match client.next().await.unwrap() {
+        Event::Message(e) => match e.message {
+            Message::ControlSpeakStart(s) => { assert_eq!(s.turn_id, 1); sid = Some(s.stream_id); },
+            Message::ControlTextReply(r) if r.turn_id == Some(2) && r.kind == nova_proto::ControlTextReplyKind::Final => second_final = true,
+            Message::ControlSpeakEnd(_) => panic!("first speech ended before second reply queued"),
+            _ => {}
+        },
+        _ => {}
+    } } }).await.unwrap();
+    (sid.unwrap(), task)
+}
+
+#[tokio::test]
+async fn esp_speak_cancel_clears_queued_speech() {
+    let (port, tts) = fake_tts().await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let (sid, brain) = queued_speech_fixture(&mut client, &server).await;
+    client.send(&Envelope::new("cancel-queued-speech", "control", None, Message::ControlSpeakCancel(nova_proto::ControlSpeakCancel { stream_id: sid }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async { loop { if let Event::Message(e) = client.next().await.unwrap() {
+        if let Message::ControlSpeakEnd(end) = e.message { assert_eq!(end.stream_id, sid); assert_eq!(end.reason.as_deref(), Some("cancelled")); break; }
+    } } }).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(400), async { loop { match client.next().await.unwrap() {
+        Event::Message(e) if matches!(e.message, Message::ControlSpeakStart(_) | Message::ControlSpeakEnd(_)) => panic!("queued speech resumed after cancel"),
+        Event::Frame(_) => panic!("audio after cancel"), _ => {}
+    } } }).await.is_err());
+    brain.abort(); tts.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn esp_listen_start_supersedes_and_clears_queued_speech() {
+    let (port, tts) = fake_tts().await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let (sid, brain) = queued_speech_fixture(&mut client, &server).await;
+    client.send(&Envelope::new("interrupt-listen", "control", None, Message::ControlListenStart(nova_proto::ControlListenStart { format: "pcm16".into(), rate: 16000, channels: 1, max_ms: None }))).await.unwrap();
+    let mut ended = false; let mut accepted = false;
+    tokio::time::timeout(Duration::from_secs(3), async { while !ended || !accepted { match client.next().await.unwrap() {
+        Event::Message(e) => match e.message {
+            Message::ControlSpeakEnd(end) => { assert_eq!(end.stream_id, sid); assert_eq!(end.reason.as_deref(), Some("superseded")); ended = true; },
+            Message::ControlListenAccept(_) => accepted = true,
+            Message::ControlSpeakStart(s) => panic!("queued stream {} started", s.stream_id), _ => {}
+        },
+        Event::Frame(f) if ended => panic!("stale frame {} after supersede", f.stream_id), _ => {}
+    } } }).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(400), async { loop { match client.next().await.unwrap() {
+        Event::Message(e) if matches!(e.message, Message::ControlSpeakStart(_) | Message::ControlSpeakEnd(_)) => panic!("queued speech resumed"),
+        Event::Frame(_) => panic!("audio after supersede"), _ => {}
+    } } }).await.is_err());
+    brain.abort(); tts.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn esp_text_input_supersedes_and_clears_queued_speech() {
+    let (port, tts) = fake_tts().await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let (sid, brain) = queued_speech_fixture(&mut client, &server).await;
+    send_turn(&mut client, "interrupt-text", None).await;
+    let mut ended = false;
+    tokio::time::timeout(Duration::from_secs(5), async { loop { match client.next().await.unwrap() {
+        Event::Message(e) => match e.message {
+            Message::ControlSpeakEnd(end) => { assert_eq!(end.stream_id, sid); assert_eq!(end.reason.as_deref(), Some("superseded")); ended = true; },
+            Message::ControlSpeakStart(start) => { assert!(ended); assert_eq!(start.turn_id, 3, "queued speech was not cleared"); break; }, _ => {}
+        },
+        Event::Frame(f) if ended => panic!("stale frame {} after supersede", f.stream_id), _ => {}
+    } } }).await.unwrap();
+    brain.abort(); tts.abort(); server.shutdown().await;
 }
 
 #[tokio::test]

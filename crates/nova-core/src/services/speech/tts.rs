@@ -41,15 +41,19 @@ impl Tts {
         let text = super::text::normalize(text, language);
         if text.is_empty() { return Ok(()); }
         let name = voice.or_else(|| p.config.voices.get(language).map(String::as_str)).or_else(|| p.config.voices.get(&p.config.default_language).map(String::as_str)).ok_or_else(|| error("invalid", "no configured voice"))?;
-        let stream = connect(&p.config.endpoint).await?;
+        // Two times the expected speech duration at 15 characters per second,
+        // plus one minute. This bound is per synthesis chunk, not per reply.
+        let seconds = 60 + (2 * text.chars().count() as u64).div_ceil(15);
+        let total_deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+        let stream = tokio::time::timeout_at(total_deadline, connect(&p.config.endpoint)).await.map_err(|_| error("timeout", "TTS total timed out"))??;
         {
             let (r, mut w) = stream.into_split(); let mut r = BufReader::new(r);
-            tokio::time::timeout(Duration::from_secs(20), write_event(&mut w, "synthesize", json!({"text":text,"voice":{"name":name}}), &[])).await.map_err(|_| error("timeout", "TTS timed out"))?.map_err(|e| error("internal", e))?;
+            tokio::time::timeout_at(total_deadline.min(tokio::time::Instant::now() + Duration::from_secs(20)), write_event(&mut w, "synthesize", json!({"text":text,"voice":{"name":name}}), &[])).await.map_err(|_| error("timeout", "TTS timed out"))?.map_err(|e| error("internal", e))?;
             let mut rate = None; let mut resampler = None; let mut emitted = false;
             let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-            let total_deadline = tokio::time::Instant::now() + Duration::from_secs(180);
             let mut got_audio = false;
             loop {
+                if tokio::time::Instant::now() >= total_deadline { return Err(error("timeout", "TTS total timed out")); }
                 let deadline = idle_deadline.min(total_deadline);
                 let event = tokio::time::timeout_at(deadline, read_event(&mut r)).await.map_err(|_| error("timeout", if total_deadline <= idle_deadline { "TTS total timed out" } else if got_audio { "TTS idle timed out" } else { "TTS first audio timed out" }))?.map_err(|e| error("internal", e))?;
                 match event.kind.as_str() {
@@ -67,7 +71,9 @@ impl Tts {
                         let samples = resampler.as_mut().expect("audio start initializes resampler").push(&input, false);
                         if !samples.is_empty() {
                             let started = tokio::time::Instant::now();
-                            tokio::time::timeout_at(total_deadline, tx.send(Pcm { rate: p.config.out_rate, samples })).await.map_err(|_| error("timeout", "TTS total timed out"))?.map_err(|_| error("internal", "audio receiver closed"))?;
+                            for part in samples.chunks(p.config.out_rate as usize) {
+                                tokio::time::timeout_at(total_deadline, tx.send(Pcm { rate: p.config.out_rate, samples: part.to_vec() })).await.map_err(|_| error("timeout", "TTS total timed out"))?.map_err(|_| error("internal", "audio receiver closed"))?;
+                            }
                             idle_deadline += started.elapsed();
                             emitted = true;
                         }
@@ -75,7 +81,7 @@ impl Tts {
                     "audio-stop" => {
                         rate.ok_or_else(|| error("internal", "audio before start"))?;
                         let samples = resampler.as_mut().expect("audio start initializes resampler").push(&[], true);
-                        if !samples.is_empty() || !emitted { tx.send(Pcm { rate: p.config.out_rate, samples }).await.map_err(|_| error("internal", "audio receiver closed"))?; }
+                        if !samples.is_empty() || !emitted { tokio::time::timeout_at(total_deadline, tx.send(Pcm { rate: p.config.out_rate, samples })).await.map_err(|_| error("timeout", "TTS total timed out"))?.map_err(|_| error("internal", "audio receiver closed"))?; }
                         return Ok(());
                     }
                     _ => {}

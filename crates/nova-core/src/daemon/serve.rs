@@ -1475,29 +1475,30 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
         let _ = tx.send(SpeakOut::Done(stream_id)).await;
         return;
     }
-    let (pcm_tx, mut pcm_rx) = mpsc::channel(4);
-    let synth = async {
-        let language = crate::services::speech::tts::guess_language(&text);
-        for (index, chunk) in crate::services::speech::tts::speech_chunks(&text).into_iter().enumerate() {
-            chunk_index.store(index, std::sync::atomic::Ordering::Relaxed);
+    // The producer runs independently of pacing. Each PCM message holds at most
+    // one second, so the queue bounds prefetch to ten seconds of audio.
+    let (pcm_tx, mut pcm_rx) = mpsc::channel(10);
+    let language = crate::services::speech::tts::guess_language(&text);
+    let chunks = crate::services::speech::tts::speech_chunks(&text);
+    let synth_chunk = chunk_index.clone();
+    let mut synth = tokio::task::JoinSet::new();
+    synth.spawn(async move {
+        let count = chunks.len();
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            synth_chunk.store(index, std::sync::atomic::Ordering::Relaxed);
             if let Err(error) = speech.tts.synthesize_stream(&chunk, Some(language), None, pcm_tx.clone()).await {
                 eprintln!("speak {stream_id}: chunk {index}: synthesis failed: {}: {}", error.code, error.message);
-                return Err(error);
+                return Err(index + 1 < count);
             }
         }
-        drop(pcm_tx);
-        Ok::<(), crate::services::ServiceError>(())
-    };
-    tokio::pin!(synth);
-    let mut result = None;
+        Ok::<(), bool>(())
+    });
     let mut pending: Option<Vec<u8>> = None;
     let mut seq = 0u32;
     let mut sent = 0u64;
     let mut t0 = None;
     loop {
-        tokio::select! {
-            r = &mut synth, if result.is_none() => { result = Some(r); },
-            pcm = pcm_rx.recv() => match pcm {
+        match pcm_rx.recv().await {
                 Some(pcm) => {
                     let start = *t0.get_or_insert_with(tokio::time::Instant::now);
                     let samples = if pcm.rate == 16000 { pcm.samples } else { crate::services::speech::resample::resample_s16(&pcm.samples, pcm.rate, 16000) };
@@ -1513,10 +1514,9 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
                     }
                 },
                 None => break,
-            }
         }
     }
-    let result = match result { Some(result) => result, None => synth.await };
+    let result = synth.join_next().await.unwrap_or(Ok(Err(true))).unwrap_or(Err(true));
     let error = result.is_err() && pending.is_none() && seq == 0;
     if !error {
         let payload = pending.unwrap_or_default();
@@ -1524,7 +1524,8 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
         if let Some(start) = t0 { tokio::time::sleep_until(start + Duration::from_micros(sent * 1_000_000 / 32_000).saturating_sub(SPEAK_LEAD)).await; }
         if tx.send(SpeakOut::Frame(nova_proto::Frame { kind: nova_proto::FrameKind::Audio, last: true, stream_id, seq, payload })).await.is_err() { eprintln!("speak {stream_id}: chunk {}: last frame delivery channel closed", chunk_index.load(std::sync::atomic::Ordering::Relaxed)); return; }
     }
-    if tx.send(SpeakOut::Msg(stream_id, speak_end(stream_id, error.then_some("error")))).await.is_ok() { let _ = tx.send(SpeakOut::Done(stream_id)).await; }
+    let reason = if error { Some("error") } else if result == Err(true) { Some("partial") } else { None };
+    if tx.send(SpeakOut::Msg(stream_id, speak_end(stream_id, reason))).await.is_ok() { let _ = tx.send(SpeakOut::Done(stream_id)).await; }
     else { eprintln!("speak {stream_id}: chunk {}: end delivery channel closed", chunk_index.load(std::sync::atomic::Ordering::Relaxed)); }
 }
 
@@ -1558,7 +1559,7 @@ async fn control_connection(
     let mut voice_out = false;
     let mut speak_next = 1u32;
     let mut speak_active: Option<(u32, JoinHandle<()>)> = None;
-    let speak_chunk = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut speak_chunk = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut speak_queue = std::collections::VecDeque::<(u64, String)>::new();
     let (speak_tx, mut speak_rx) = mpsc::channel(8);
     let replaced = Arc::new(Notify::new());
@@ -1654,7 +1655,7 @@ async fn control_connection(
             if let Some((turn_id, text)) = speak_queue.pop_front() {
                 let sid = speak_next;
                 let Some(next) = speak_next.checked_add(1) else { break "speak stream ids exhausted" }; speak_next = next;
-                speak_chunk.store(0, std::sync::atomic::Ordering::Relaxed);
+                speak_chunk = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 speak_active = Some((sid, tokio::spawn(speak_audio(speech.clone(), speak_tx.clone(), sid, turn_id, text, frame_limit, speak_chunk.clone()))));
             }
         }
@@ -1745,6 +1746,7 @@ async fn control_connection(
                                 let reply = Envelope::new(format!("speak-cancel-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: "stream not found".into(), r#ref: Some(request_id) }));
                                 if priority_sender.try_send(reply).is_err() { break "speak cancel delivery failed"; }
                             } else {
+                                speak_queue.clear();
                                 let (sid, task) = speak_active.take().unwrap(); eprintln!("speak {sid}: chunk {}: client cancelled", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort();
                                 if let Err(error) = priority_sender.try_send(speak_end(sid, Some("cancelled"))) { eprintln!("control {id}: warning: cancelled speak end for {sid} dropped: {error}"); }
                             }
