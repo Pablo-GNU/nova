@@ -298,6 +298,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let mut turns = client.subscribe_turns();
     let mut conversations = client.subscribe_conversation();
     let mut settings = client.subscribe_settings();
+    let mut brain_models = client.subscribe_brain_model();
     let mut voice = client.subscribe_voice();
     let mut connection = client.connection_state();
     *app.state::<Bridge>().client.lock().unwrap() = Some(client.clone());
@@ -363,6 +364,17 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
         }
     });
     let handle = app.clone();
+    let brain_client = client.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match brain_models.recv().await {
+                Ok(change) => { let _ = handle.emit("brain-model-changed", json!(change)); }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => resync_brain(&handle, &brain_client).await,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    let handle = app.clone();
     let connected_client = client.clone();
     tauri::async_runtime::spawn(async move {
         loop {
@@ -381,6 +393,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
                 }
                 resync_conversation(&handle, &connected_client).await;
                 resync_persona(&handle, &connected_client).await;
+                resync_brain(&handle, &connected_client).await;
                 if let Ok(list) = connected_client.attention_list(false).await {
                     update_tray(&handle, list.counts.attention);
                     publish(&handle, "attention-refresh", json!({}));
@@ -417,6 +430,10 @@ async fn resync_persona(app: &tauri::AppHandle, client: &ControlClient) {
     if let Ok(persona) = client.settings_get().await {
         let _ = app.emit("persona-changed", json!({"persona": persona}));
     }
+}
+async fn resync_brain(app: &tauri::AppHandle, _client: &ControlClient) {
+    // Notify even on failure so the UI can display the current availability error.
+    let _ = app.emit("brain-model-changed", json!({}));
 }
 fn resync_backoff(attempt: usize) -> Option<u64> {
     // Three attempts: start immediately, then wait 250 ms and 1 s; no 4 s wait.
@@ -486,9 +503,38 @@ pub async fn persona_set(app: tauri::AppHandle, persona: String) -> Result<Strin
     validate_persona(&persona)?;
     client(&app)?.settings_set(&persona).await.map_err(|error| error.to_string())
 }
+fn validate_brain_model(provider: &str, model: &str, level: &str) -> Result<(), String> {
+    if (provider.is_empty() && model.is_empty() && level == "off")
+        || (!provider.is_empty() && !model.is_empty() && matches!(level, "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")) {
+        Ok(())
+    } else { Err("Selección de cerebro inválida.".into()) }
+}
+fn brain_error(error: nova_control_core::ClientError) -> String {
+    match error {
+        nova_control_core::ClientError::Core { message, .. } => message,
+        other => other.to_string(),
+    }
+}
+#[tauri::command]
+pub async fn brain_options_get(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    client(&app)?.brain_options_get().await.map(|options| json!(options)).map_err(brain_error)
+}
+#[tauri::command]
+pub async fn brain_model_set(app: tauri::AppHandle, provider: String, model: String, level: String) -> Result<serde_json::Value, String> {
+    validate_brain_model(&provider, &model, &level)?;
+    client(&app)?.brain_model_set(&provider, &model, &level).await.map(|value| json!(value)).map_err(brain_error)
+}
 #[cfg(test)]
 mod persona_tests {
-    use super::validate_persona;
+    use super::{validate_persona, validate_brain_model};
+    #[test]
+    fn validates_brain_selection() {
+        assert!(validate_brain_model("", "", "off").is_ok());
+        assert!(validate_brain_model("p", "m", "high").is_ok());
+        for (p, m, l) in [("", "m", "off"), ("p", "", "off"), ("", "", "high"), ("p", "m", "bad")] {
+            assert!(validate_brain_model(p, m, l).is_err());
+        }
+    }
     #[test]
     fn accepts_only_supported_personas() {
         assert!(validate_persona("gentleman").is_ok());

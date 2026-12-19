@@ -332,6 +332,8 @@ fn main() {
             bridge::settings_set_voice,
             bridge::persona_get,
             bridge::persona_set,
+            bridge::brain_options_get,
+            bridge::brain_model_set,
             voice::voice_devices,
             voice::settings_set_voice_input,
             voice::settings_set_voice_output,

@@ -33,7 +33,7 @@ class Element {
   insertAdjacentElement(_position, element) { nodes[element.id] = element; }
   focus() { document.activeElement = this; }
 }
-const ids = ['settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-voice','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error','settings-input','settings-output','settings-refresh-devices'];
+const ids = ['settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-voice','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error','settings-input','settings-output','settings-refresh-devices','settings-brain-model','settings-brain-level','settings-brain-apply','settings-brain-status'];
 const nodes = Object.fromEntries(ids.map(id => [id, new Element()]));
 nodes['settings-dialog'].hidden = true;
 const document = {activeElement: nodes['settings-open'], handlers: {}, getElementById: id => nodes[id], createElement: () => new Element(), addEventListener(name, fn) { this.handlers[name] = fn; }};
@@ -171,7 +171,7 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   assert.equal(nodes['settings-persona-error'].textContent, 'No se pudo cambiar la personalidad. Inténtalo de nuevo.');
   personaModal.personaChanged('neutral');
   assert.equal(nodes['settings-persona-neutral'].checked, true);
-  nodes['settings-persona-neutral'].focus();
+  nodes['settings-brain-apply'].focus();
   document.handlers.keydown({key:'Tab', preventDefault(){}});
   assert.equal(document.activeElement, nodes['settings-close']);
   nodes['settings-close'].handlers.click();

@@ -167,6 +167,7 @@ if (settings) {
   listen('widget-changed', event => settings.widgetChanged(event.payload));
   listen('settings-voice-rejected', event => settings.voiceRejected(event.payload.message));
   listen('persona-changed', event => settings.personaChanged(event.payload.persona));
+  listen('brain-model-changed', event => settings.brainModelChanged(event.payload));
 }
 function showError(message) {
   turns.set('err' + (++localSeq), {assistant: String(message)});

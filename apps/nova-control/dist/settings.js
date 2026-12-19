@@ -42,6 +42,51 @@ function create({invoke}) {
     catch (error) { control.value = deviceValues[kind]; errorMessage(error); }
     finally { busy = false; update(); if (focused && !dialog.hidden) control.focus(); }
   }
+  const brainModel = el('brain-model'), brainLevel = el('brain-level'), brainApply = el('brain-apply'), brainStatus = el('brain-status');
+  let brainOptions = null, brainRevision = 0, brainBusy = false;
+  const key = model => model && model.provider && model.model ? JSON.stringify([model.provider, model.model]) : '';
+  function brainControls() { brainModel.disabled = brainBusy; brainLevel.disabled = brainBusy || !brainModel.value; brainApply.disabled = brainBusy; }
+  function brainLevels(selected) {
+    const model = brainOptions && brainOptions.models.find(item => JSON.stringify([item.provider, item.id]) === brainModel.value);
+    const current = brainOptions && brainOptions.current;
+    const levels = !model || !model.reasoning ? ['off'] : key(current) === brainModel.value ? brainOptions.levels : ['off', 'minimal', 'low', 'medium', 'high'];
+    brainLevel.replaceChildren();
+    levels.forEach(level => { const option = document.createElement('option'); option.value = option.textContent = level; brainLevel.appendChild(option); });
+    brainLevel.value = levels.includes(selected) ? selected : 'off'; brainControls();
+  }
+  function renderBrain(options) {
+    brainOptions = options;
+    brainModel.replaceChildren();
+    const add = (value, label) => { const option = document.createElement('option'); option.value = value; option.textContent = label; brainModel.appendChild(option); };
+    add('', 'Por defecto'); options.models.forEach(model => add(JSON.stringify([model.provider, model.id]), `${model.provider} — ${model.name}`));
+    brainModel.value = key(options.current); brainLevels(options.current && options.current.level);
+    brainStatus.textContent = options.fallback ? `Alternativa: ${options.fallback}` : '';
+  }
+  async function loadBrain() {
+    const revision = ++brainRevision;
+    try {
+      const options = await invoke('brain_options_get');
+      if (revision !== brainRevision) return;
+      if (!options || !Array.isArray(options.models) || !Array.isArray(options.levels)) throw 'No se pudieron cargar los modelos.';
+      renderBrain(options);
+    } catch (error) {
+      if (revision !== brainRevision) return;
+      brainOptions = null; brainModel.replaceChildren();
+      const option = document.createElement('option'); option.value = ''; option.textContent = 'Por defecto'; brainModel.appendChild(option); brainModel.value = ''; brainLevels('off');
+      brainStatus.textContent = String(error);
+    }
+  }
+  async function applyBrain() {
+    if (brainBusy) return;
+    const pair = brainModel.value ? JSON.parse(brainModel.value) : ['', ''];
+    brainBusy = true; brainControls();
+    try {
+      await invoke('brain_model_set', {provider: pair[0], model: pair[1], level: brainModel.value ? brainLevel.value : 'off'});
+      await loadBrain();
+    } catch (error) { brainStatus.textContent = String(error); }
+    finally { brainBusy = false; brainControls(); }
+  }
+  function brainModelChanged() { void loadBrain(); }
   const gentleman = el('persona-gentleman'), neutral = el('persona-neutral'), personaError = el('persona-error');
   const radios = [gentleman, neutral];
   let personaValue = null, personaReady = false, personaRevision = 0;
@@ -67,6 +112,7 @@ function create({invoke}) {
     autostartError.textContent = ''; personaError.textContent = ''; personaReady = false; update();
     const revision = personaRevision, voiceLoadRevision = voiceRevision;
     loadDevices();
+    loadBrain();
     invoke('persona_get').then(mode => {
       if (revision === personaRevision) personaChanged(mode);
     }).catch(() => {
@@ -132,18 +178,20 @@ function create({invoke}) {
   input.addEventListener('change', () => changeDevice(input, 'input'));
   output.addEventListener('change', () => changeDevice(output, 'output'));
   refresh.addEventListener('click', loadDevices);
+  brainModel.addEventListener('change', () => brainLevels('off'));
+  brainApply.addEventListener('click', applyBrain);
   gentleman.addEventListener('change', () => changePersona('gentleman', gentleman));
   neutral.addEventListener('change', () => changePersona('neutral', neutral));
   document.addEventListener('keydown', event => {
     if (dialog.hidden) return;
     if (event.key === 'Escape') { event.preventDefault(); close(); return; }
     if (event.key !== 'Tab') return;
-    const focusable = [closeButton, widget, voice, input, output, refresh, autostart, ...radios].filter(item => !item.disabled && !item.hidden);
+    const focusable = [closeButton, widget, voice, input, output, refresh, autostart, ...radios, brainModel, brainLevel, brainApply].filter(item => !item.disabled && !item.hidden);
     const pos = focusable.indexOf(document.activeElement);
     if (event.shiftKey && pos <= 0) { event.preventDefault(); focusable[focusable.length - 1].focus(); }
     else if (!event.shiftKey && (pos < 0 || pos === focusable.length - 1)) { event.preventDefault(); focusable[0].focus(); }
   });
-  return {open, personaChanged, widgetChanged(enabled) { widget.checked = widgetValue = enabled; }, voiceRejected(message) { voiceRevision++; voice.checked = voiceValue = false; voiceNotice = message; errorMessage(message); }};
+  return {open, personaChanged, brainModelChanged, widgetChanged(enabled) { widget.checked = widgetValue = enabled; }, voiceRejected(message) { voiceRevision++; voice.checked = voiceValue = false; voiceNotice = message; errorMessage(message); }};
 }
 window.Settings = {create};
 })();
