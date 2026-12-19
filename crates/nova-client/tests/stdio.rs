@@ -215,9 +215,10 @@ async fn finished_fallback_survives_watcher_disconnect() {
 }
 
 #[tokio::test]
-async fn late_finished_report_is_discarded_after_session_resumes() {
-    use serde_json::{json, Value};
-    tokio::time::timeout(Duration::from_secs(12), async {
+async fn brief_terminal_state_before_resumption_emits_no_event() {
+    use serde_json::json;
+    for state in ["idle", "error"] {
+    tokio::time::timeout(Duration::from_secs(8), async {
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::UnixListener::bind(dir.path().join("server.sock")).unwrap();
         let server = tokio::spawn(async move {
@@ -230,19 +231,10 @@ async fn late_finished_report_is_discarded_after_session_resumes() {
             let list = |state| json!({"type":"sessions","sessions":[{"id":"s","title":"title","cwd":"/tmp","state":state,"since":1}]}).to_string() + "\n";
             watcher.write_all(list("working").as_bytes()).await.unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
-            watcher.write_all(list("idle").as_bytes()).await.unwrap();
-            let (socket, _) = listener.accept().await.unwrap();
-            let (r, mut bridge) = socket.into_split();
-            let mut lines = BufReader::new(r).lines();
-            lines.next_line().await.unwrap().unwrap();
-            bridge.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
-            assert_eq!(serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap()["type"], "attach");
-            watcher.write_all(list("working").as_bytes()).await.unwrap();
+            watcher.write_all(list(state).as_bytes()).await.unwrap();
             tokio::time::sleep(Duration::from_millis(200)).await;
-            bridge.write_all(format!("{}\n", json!({"type":"snapshot","session":"s","messages":[{"role":"assistant","content":"stale"}],"state":"idle","questions":[]})).as_bytes()).await.unwrap();
-            lines.next_line().await.unwrap().unwrap();
-            bridge.write_all(list("idle").as_bytes()).await.unwrap();
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            watcher.write_all(list("working").as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
         });
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
             .args(["run", "--stdio"]).env("GENTLE_SHELL_SERVER_DIR", dir.path())
@@ -253,13 +245,12 @@ async fn late_finished_report_is_discarded_after_session_resumes() {
         assert!(matches!(inventory.message, Message::InventoryReport(_)));
         let baseline = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
         assert!(matches!(baseline.message, Message::AttentionEvent(e) if e.kind == nova_proto::AttentionKind::Cleared));
-        let fallback = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
-        assert!(matches!(fallback.message, Message::AttentionEvent(e) if e.kind == nova_proto::AttentionKind::Finished && !e.update_only && e.detail.as_deref() == Some("title terminó")));
-        server.await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(500), output.next_line()).await.is_err(), "late finished event escaped generation guard");
+        assert!(tokio::time::timeout(Duration::from_millis(2700), output.next_line()).await.is_err(), "transient {state} generated attention");
         drop(input);
         assert!(child.wait().await.unwrap().success());
+        server.await.unwrap();
     }).await.unwrap();
+    }
 }
 
 #[tokio::test]

@@ -2806,6 +2806,10 @@ fn process_inbound_authorized(
         };
         return store.transaction(|store| {
             let mut changed = false;
+            if kind == "failed" && !event.update_only && store.list_attention(false)?.iter().any(|old| {
+                old.node == node && old.session == event.session && old.kind == kind
+                    && old.resolved_at.is_some() && u64::try_from(old.since).ok() == Some(event.since)
+            }) { return Ok(false); }
             if !event.update_only && matches!(kind, "cleared" | "finished" | "failed") {
                 for item in store.auto_clear(node, &event.session, at)? {
                     changed = true;

@@ -84,7 +84,7 @@ impl Session {
             return Action::Speak(self.current());
         }
         if matches!(reading.items[reading.index].kind.as_str(), "finished" | "failed") {
-            if matches!(normalized.as_str(), "vale" | "visto" | "ok" | "entendido") {
+            if matches!(normalized.as_str(), "vale" | "visto" | "ok" | "okay" | "entendido" | "de acuerdo") {
                 reading.awaiting = true;
                 return Action::Dismiss { attention_id: reading.items[reading.index].id };
             }

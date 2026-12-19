@@ -521,9 +521,13 @@ Revisit the filter if the server begins exposing child sessions or lineage.
 `counts`. Each item may include `detail` (the question text), `question_id`, and
 `options` (an ordered array of strings); these fields can be absent when the
 node has not supplied them. For `finished` and `failed` items, the client first
-emits the session title followed by `terminó` or `falló`, respectively. A bounded
-session read can enrich `detail` with the latest assistant report, truncated to
-about 400 characters; a late result is discarded if the session changed state. `control.attention.changed` reports count changes, may include an item, and
+debounces the terminal transition, then emits the session title followed by
+`terminó` or `falló`, respectively. A bounded session read can enrich `detail`
+with the latest assistant report, truncated to about 400 characters; a late
+result is discarded if the session changed state. If the watcher disconnects
+while a terminal transition is pending, the last observed state is retained
+until its debounce deadline. Delivery to a full outbound queue is bounded and
+logs a distinct timeout if it cannot be queued. `control.attention.changed` reports count changes, may include an item, and
 may carry `resolved_ids`, an array identifying items that left the pending set.
 Clients should reconcile with `control.attention.list` after reconnecting or
 losing events. Clients must not assume that a missing question or options
@@ -558,8 +562,8 @@ chat delivery is unchanged. When only modern controls are online, the legacy
 announcer retires its chat delivery work without resolving the attention item;
 it does not invoke its brain-generated chat speaker. That speaker only creates
 chat text, not audio. In the notification voice flow, `siguiente`/`next`
-skips any item without resolving it; `vale`, `visto`, `ok` or `entendido` marks
-an informational finished or failed item as seen.
+skips any item without resolving it; `vale`, `visto`, `ok`, `okay`, `entendido`
+or `de acuerdo` marks an informational finished or failed item as seen.
 
 ### 6.7 Voice rendering of remote output
 

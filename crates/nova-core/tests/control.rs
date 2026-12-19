@@ -3657,6 +3657,32 @@ async fn attention_list_excludes_notices_and_counts_finished() {
 }
 
 #[tokio::test]
+async fn dismissed_failure_is_not_recreated_by_same_since() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_tmp, store, server, mut control, mut node) = session_fixture().await;
+        let event = |since| Envelope::new("failure", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent {
+            session:"s".into(), kind:nova_proto::AttentionKind::Failed, title:"task".into(), cwd:"/tmp".into(), since,
+            detail:Some("task falló".into()), question_id:None, options:None, update_only:false,
+        }));
+        node.send(&event(42)).await.unwrap();
+        let _ = control.next().await.unwrap();
+        let item = store.list_attention(true).unwrap().pop().unwrap();
+        control.send(&Envelope::new("dismiss", "control", None, Message::ControlAttentionResolve(nova_proto::ControlAttentionResolve { attention_id:item.id, note:None, dismiss:Some(true) }))).await.unwrap();
+        loop { if let Event::Message(e) = control.next().await.unwrap() { if e.r#ref.as_deref() == Some("dismiss") { break; } } }
+        let audit_count = store.list_audit().unwrap().len();
+        node.send(&event(42)).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(300), control.next()).await.is_err());
+        assert!(store.list_attention(true).unwrap().is_empty());
+        assert_eq!(store.list_audit().unwrap().len(), audit_count);
+        node.send(&event(43)).await.unwrap();
+        let Event::Message(push) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { panic!("expected push") };
+        assert!(matches!(push.message, Message::ControlAttentionChanged(c) if c.counts.failed == 1));
+        assert_eq!(store.list_attention(true).unwrap()[0].since, 43);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn finished_summary_enriches_in_place_without_reopening_dismissed() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let (_tmp, store, server, mut control, mut node) = session_fixture().await;

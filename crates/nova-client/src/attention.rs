@@ -155,21 +155,6 @@ async fn watch_socket_inner(
                                 if changed {
                                     generation += 1;
                                     generations.insert(session.id.clone(), generation);
-                                    let previous = latest.get(&session.id).and_then(|old| old.state.as_str());
-                                    let immediate = match session.state.as_str() {
-                                        Some("idle") if previous == Some("working") => Some(AttentionKind::Finished),
-                                        Some("error") => Some(AttentionKind::Failed),
-                                        _ => None,
-                                    };
-                                    if let Some(kind) = immediate {
-                                        // A disconnect during debounce must not erase a terminal notification.
-                                        pending.remove(&session.id);
-                                        let event = make_event(&session, kind);
-                                        send_watched(&handler, event, &minor, generation, &fetched_tx).await;
-                                        committed.insert(session.id.clone(), session.clone());
-                                        next.insert(session.id.clone(), session);
-                                        continue;
-                                    }
                                     let now = Instant::now();
                                     let entry = pending.entry(session.id.clone()).or_insert_with(|| (session.clone(), now, now, false));
                                     entry.0 = session.clone();
@@ -261,6 +246,20 @@ async fn watch_socket_inner(
             }
         }
         drop(fetched_rx);
+        // If the watcher disconnects during debounce, retain the last observed
+        // terminal state until its deadline rather than losing the notification.
+        let mut terminal: Vec<_> = pending.into_values().filter_map(|(session, deadline, _, _)| {
+            let before: Vec<_> = committed.get(&session.id).cloned().into_iter().collect();
+            let events = attention_changes(&before, std::slice::from_ref(&session));
+            events.into_iter().find(|event| matches!(event.kind, AttentionKind::Finished | AttentionKind::Failed))
+                .map(|event| (deadline, event))
+        }).collect();
+        terminal.sort_by_key(|(deadline, _)| *deadline);
+        for (deadline, mut event) in terminal {
+            sleep_until(deadline).await;
+            event.detail = Some(fallback_text(&event));
+            send_for_minor(&handler, event, &minor).await;
+        }
         sleep(delay).await;
         delay = (delay * 2).min(Duration::from_secs(60));
     }
@@ -341,8 +340,10 @@ async fn send(handler: &crate::Handler, mut event: AttentionEvent) {
     if terminal_fallback {
         // Unlike optional enrichment, the initial terminal notification must not
         // be dropped merely because the outbound queue is temporarily full.
-        if handler.outbound.send(envelope).await.is_err() {
-            eprintln!("terminal attention event lost: upstream queue is closed");
+        match tokio::time::timeout(std::time::Duration::from_millis(100), handler.outbound.send(envelope)).await {
+            Ok(Ok(())) => {},
+            Ok(Err(_)) => eprintln!("terminal attention event lost: upstream queue is closed"),
+            Err(_) => eprintln!("terminal attention event lost: upstream queue send timed out"),
         }
         return;
     }
@@ -724,6 +725,37 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn full_outbound_does_not_stop_watcher_processing() {
+        use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener, time::{timeout, Duration}};
+        timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("server.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let handler = std::sync::Arc::new(crate::Handler::new("node", tx.clone()));
+            let task = tokio::spawn(watch_socket(handler, Some(path)));
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut w) = socket.into_split();
+            let mut lines = BufReader::new(r).lines();
+            lines.next_line().await.unwrap().unwrap();
+            w.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+            lines.next_line().await.unwrap().unwrap();
+            let list = |state| format!("{}\n", json!({"type":"sessions","sessions":[{"id":"s","title":"task","cwd":"/tmp","state":state,"since":1}]}));
+            w.write_all(list("working").as_bytes()).await.unwrap();
+            let _ = rx.recv().await.unwrap();
+            tx.send(nova_proto::Envelope::new("occupy", "node", None, nova_proto::Message::SessionList(nova_proto::SessionList {}))).await.unwrap();
+            w.write_all(list("idle").as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            w.write_all(b"{\"type\":\"x\"}\n".repeat(1024).as_slice()).await.unwrap();
+            let line = timeout(Duration::from_secs(2), lines.next_line()).await.expect("watcher blocked on a full queue").unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"], "list");
+            assert_eq!(rx.recv().await.unwrap().id, "occupy");
+            task.abort();
+        }).await.unwrap();
+    }
+
+    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn stream_reconnect_backoff_grows_caps_and_resets() {
         use tokio::{
@@ -1050,6 +1082,7 @@ mod tests {
             vec![AttentionKind::Cleared]
         );
         assert!(kinds(vec![session("waiting")], vec![session("waiting")]).is_empty());
+        assert!(kinds(vec![session("error")], vec![session("error")]).is_empty());
         assert_eq!(
             kinds(vec![session("idle")], vec![session("waiting")]),
             vec![AttentionKind::NeedsYou]

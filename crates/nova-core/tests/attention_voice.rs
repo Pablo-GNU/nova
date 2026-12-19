@@ -29,11 +29,7 @@ fn informational_notifications_skip_or_mark_seen() {
             assert!(matches!(session.input(phrase), Action::Speak(text) if text.contains("Question 2?")));
             assert_eq!(session.current_id(), Some(2));
         }
-        let mut no_alias = Session::default();
-        no_alias.start("dime las notificaciones", vec![info.clone()]);
-        assert!(matches!(no_alias.input("okay"), Action::Speak(_)));
-        assert_eq!(no_alias.current_id(), Some(1));
-        for phrase in ["vale", "visto", "ok", "entendido"] {
+        for phrase in ["vale", "visto", "ok", "okay", "entendido", "de acuerdo"] {
             let mut session = Session::default();
             assert!(session.start("dime las notificaciones", vec![info.clone()]).unwrap().contains("Final report"));
             assert_eq!(session.input(phrase), Action::Dismiss { attention_id: 1 });
