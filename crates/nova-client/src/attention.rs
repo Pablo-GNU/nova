@@ -368,12 +368,13 @@ async fn send_watched(
                             Some(question) => {
                                 let fields = crate::sessions::question_fields(question);
                                 if fields.0.is_some() && fields.1.is_some() { Ok(fields) }
-                                else { Err((false, "question text or id unavailable".into())) }
+                                else { Err((true, "question text or id unavailable".into())) }
                             }
-                            None => Err((false, "no pending question in session snapshot".into())),
+                            None => Err((true, "no pending question in session snapshot".into())),
                         }
                     }
-                    Ok(Ok(_)) => Err((false, "session no longer waiting".into())),
+                    Ok(Ok(nova_proto::Message::SessionReadResult(_))) => Err((false, "session no longer waiting".into())),
+                    Ok(Ok(_)) => Err((true, "unexpected session read result".into())),
                     Ok(Err((_, error))) => Err((true, error)),
                     Err(_) => Err((true, "session read timed out".into())),
                 };
