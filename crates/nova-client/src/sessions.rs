@@ -192,7 +192,13 @@ mod unix {
             self.client = Some(client);
             let sessions: Vec<String> = self.buffers.lock().unwrap().keys().cloned().collect();
             for session in sessions {
-                self.attach(&session).await?;
+                match self.attach(&session).await {
+                    Ok(()) => {}
+                    Err((ErrorCode::NotFound, _)) => {
+                        self.buffers.lock().unwrap().remove(&session);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             Ok(())
         }
@@ -232,7 +238,11 @@ mod unix {
                     {
                         buffers.remove(session);
                     }
-                    return Err(error(e));
+                    return Err(if e.to_string() == "there is no such session" {
+                        (ErrorCode::NotFound, e.to_string())
+                    } else {
+                        error(e)
+                    });
                 }
             };
             self.buffers

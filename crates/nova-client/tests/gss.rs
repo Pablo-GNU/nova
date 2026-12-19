@@ -1,9 +1,11 @@
 #![cfg(unix)]
-use nova_client::gss::{Answer, AnswerOutcome, GssClient};
+use nova_client::{gss::{Answer, AnswerOutcome, GssClient}, Handler};
+use nova_proto::{Envelope, ErrorCode, Message, SessionList, SessionRead};
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixListener,
+    sync::mpsc,
     time::{timeout, Duration},
 };
 
@@ -302,4 +304,80 @@ async fn line_size_limit_accepts_boundary_and_closes_on_excess() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn stale_reattach_does_not_block_list_or_waiting_session() {
+    timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("server.sock")).unwrap();
+        std::env::set_var("GENTLE_SHELL_SERVER_DIR", dir.path());
+        let (drop_tx, mut drop_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (dropped_tx, mut dropped_rx) = mpsc::channel::<()>(1);
+        let server = tokio::spawn(async move {
+            for generation in 0..3 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (r, mut w) = socket.into_split();
+                let mut lines = BufReader::new(r).lines();
+                let mut stale_attempts = 0;
+                let mut list_attempts = 0;
+                loop {
+                    tokio::select! {
+                        _ = drop_rx.recv(), if generation < 2 => { drop(w); dropped_tx.send(()).await.unwrap(); break; }
+                        line = lines.next_line() => {
+                            let Some(line) = line.unwrap() else { break };
+                            let m: Value = serde_json::from_str(&line).unwrap();
+                            let reply = match m["type"].as_str().unwrap() {
+                                "hello" => json!({"type":"hello","version":1}),
+                                "attach" if generation > 0 && m["session"] == "stale" && (generation == 2 || stale_attempts < 2) => { stale_attempts += 1; json!({"type":"error","session":"stale","message":"there is no such session"}) },
+                                "attach" => { assert!(m["session"] == "valid" || m["session"] == "stale"); json!({"type":"snapshot","session":m["session"],"messages":[],"state":"waiting","questions":[{"type":"extension_ui_request","method":"select","id":"q","title":"Choose","options":["one","two","three"]}]}) },
+                                "list" => { list_attempts += 1; if generation == 2 && list_attempts == 3 { json!({"type":"error","message":"there is no such session"}) } else { json!({"type":"sessions","sessions":[{"id":"valid","title":"t","cwd":"/tmp","state":"waiting","since":1}]}) } },
+                                _ => panic!("unexpected {m}"),
+                            };
+                            w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                        }
+                    }
+                }
+            }
+        });
+        let (tx, mut rx) = mpsc::channel(4);
+        let handler = Handler::new("node", tx);
+        macro_rules! call { ($m:expr) => {{ handler.handle(Envelope::new("id", "node", None, $m)).await; rx.recv().await.unwrap().message }}; }
+        let read = |s: &str| Message::SessionRead(SessionRead { session:s.into(), since_seq:None, max:None });
+        for id in ["stale", "valid"] {
+            assert!(matches!(call!(read(id)), Message::SessionReadResult(_)));
+        }
+        drop_tx.send(()).await.unwrap();
+        dropped_rx.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        match call!(read("valid")) {
+            Message::SessionReadResult(r) => {
+                assert_eq!(r.questions, vec![json!({"type":"extension_ui_request","method":"select","id":"q","title":"Choose","options":["one","two","three"]})]);
+                assert!(r.records.iter().any(|r| r.record["type"] == "nova_reattached"));
+            },
+            m => panic!("{m:?}"),
+        }
+        match call!(read("stale")) {
+            Message::Error(e) => { assert_eq!(e.code, ErrorCode::NotFound); assert_eq!(e.message, "there is no such session"); },
+            m => panic!("{m:?}"),
+        }
+        assert!(matches!(call!(read("stale")), Message::SessionReadResult(_)));
+        drop_tx.send(()).await.unwrap();
+        dropped_rx.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(matches!(call!(Message::SessionList(SessionList {})), Message::SessionListResult(r) if r.sessions.len() == 1 && r.sessions[0].id == "valid"));
+        match call!(read("valid")) {
+            Message::SessionReadResult(r) => {
+                assert_eq!(r.questions, vec![json!({"type":"extension_ui_request","method":"select","id":"q","title":"Choose","options":["one","two","three"]})]);
+                assert_eq!(r.records.iter().filter(|r| r.record["type"] == "nova_reattached").count(), 2);
+            },
+            m => panic!("{m:?}"),
+        }
+        match call!(Message::SessionList(SessionList {})) {
+            Message::Error(e) => { assert_eq!(e.code, ErrorCode::Internal); assert_eq!(e.message, "there is no such session"); },
+            m => panic!("{m:?}"),
+        }
+        server.abort();
+        std::env::remove_var("GENTLE_SHELL_SERVER_DIR");
+    }).await.unwrap();
 }
