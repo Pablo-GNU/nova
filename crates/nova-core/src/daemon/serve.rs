@@ -1778,8 +1778,12 @@ async fn control_connection(
                         Err(error) => { eprintln!("control {id}: notification list: {}", error.message); speak_queue.push_back((0, "No se pudieron consultar las notificaciones.".into())); },
                     }
                 } else {
+                    let sender = sender.clone();
+                    let turns = turns.clone();
+                    let id = id.clone();
+                    requests.spawn(async move {
                     let transcript = Envelope::new(format!("transcript-{stream_id}"), "core", Some(request_id), Message::ControlTranscript(nova_proto::ControlTranscript { stream_id, text: text.clone(), final_: true, provider: None }));
-                    if sender.send(transcript).await.is_err() { break "transcript delivery failed"; }
+                    if sender.send(transcript).await.is_err() { return; }
                     if !text.is_empty() {
                         let request_id = format!("voice-{stream_id}");
                         let input = nova_proto::ControlTextInput { text, timeout_secs: None };
@@ -1787,9 +1791,10 @@ async fn control_connection(
                             eprintln!("control {id}: voice enqueue failed: {}: {}", error.code, error.message);
                             let code = serde_json::from_value(serde_json::Value::String(error.code)).unwrap_or(nova_proto::ErrorCode::Internal);
                             let reply = Envelope::new(format!("error-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: error.message, r#ref: Some(request_id) }));
-                            if sender.send(reply).await.is_err() { break "voice enqueue error delivery failed"; }
+                            if sender.send(reply).await.is_err() { eprintln!("control {id}: voice enqueue error delivery failed"); }
                         }
                     }
+                    });
                 }
             },
             _ = async { match voice.deadline() { Some(deadline) => tokio::time::sleep_until(deadline.into()).await, None => std::future::pending().await } } => {
