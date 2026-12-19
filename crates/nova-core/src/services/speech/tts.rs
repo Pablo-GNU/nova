@@ -17,6 +17,8 @@ impl Tts {
         if text.chars().count() > 2000 { return Err(error("invalid", "text exceeds 2000 characters")); }
         let Self::Wyoming(p) = self;
         let language = lang.unwrap_or_else(|| guess_language(text));
+        let text = super::text::normalize(text, language);
+        if text.is_empty() { return Ok(()); }
         let name = voice.or_else(|| p.config.voices.get(language).map(String::as_str)).or_else(|| p.config.voices.get(&p.config.default_language).map(String::as_str)).ok_or_else(|| error("invalid", "no configured voice"))?;
         let stream = connect(&p.config.endpoint).await?;
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -55,6 +57,8 @@ impl Tts {
         if text.chars().count() > 2000 { return Err(error("invalid", "text exceeds 2000 characters")); }
         let Self::Wyoming(p) = self;
         let language = lang.unwrap_or_else(|| guess_language(text));
+        let text = super::text::normalize(text, language);
+        if text.is_empty() { return Ok(Pcm { rate: p.config.out_rate, samples: Vec::new() }); }
         let name = voice.or_else(|| p.config.voices.get(language).map(String::as_str)).or_else(|| p.config.voices.get(&p.config.default_language).map(String::as_str)).ok_or_else(|| error("invalid", "no configured voice"))?;
         let stream = connect(&p.config.endpoint).await?;
         tokio::time::timeout(Duration::from_secs(20), async {

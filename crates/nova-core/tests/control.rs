@@ -773,18 +773,24 @@ async fn chat_fixture_esp(port: u16, minor: u64) -> (tempfile::TempDir, Store, s
 
 // Three seconds of 22.05 kHz mono PCM, forcing the TTS provider to resample.
 async fn fake_tts() -> (u16, tokio::task::JoinHandle<()>) {
+    fake_tts_recording(None).await
+}
+
+async fn fake_tts_recording(record: Option<tokio::sync::mpsc::UnboundedSender<String>>) -> (u16, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let task = tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
+            let record = record.clone();
             tokio::spawn(async move {
                 let (read, mut write) = stream.into_split();
                 let mut lines = BufReader::new(read).lines();
                 let Some(line) = lines.next_line().await.unwrap() else { return };
                 let event: serde_json::Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(event["type"], "synthesize");
+                if let Some(record) = record { let _ = record.send(event["data"]["text"].as_str().unwrap().to_owned()); }
                 let start = serde_json::json!({"type":"audio-start","data":{"rate":22050,"width":2,"channels":1}});
                 if write.write_all(format!("{start}\n").as_bytes()).await.is_err() { return; }
                 for _ in 0..30 {
@@ -802,7 +808,8 @@ async fn fake_tts() -> (u16, tokio::task::JoinHandle<()>) {
 #[tokio::test]
 async fn esp_spoken_reply_streams_paced_audio() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let (port, tts) = fake_tts().await;
+    let (record, mut recorded) = tokio::sync::mpsc::unbounded_channel();
+    let (port, tts) = fake_tts_recording(Some(record)).await;
     let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
     let (brain, fake) = tokio::io::duplex(8192);
     let (r, w) = tokio::io::split(brain);
@@ -815,7 +822,7 @@ async fn esp_spoken_reply_streams_paced_audio() {
             w.write_all(format!("{event}\n").as_bytes()).await.unwrap();
         }
         let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":last["id"],"success":true,"data":{"text":"hola"}})).as_bytes()).await.unwrap();
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":last["id"],"success":true,"data":{"text":"Todo correcto 🟢 y listo."}})).as_bytes()).await.unwrap();
     });
     client.send(&Envelope::new("voice-on", "control", None, Message::ControlVoiceSet(nova_proto::ControlVoiceSet { speak: true }))).await.unwrap();
     send_turn(&mut client, "spoken", None).await;
@@ -825,8 +832,8 @@ async fn esp_spoken_reply_streams_paced_audio() {
         loop {
             match client.next().await.unwrap() {
                 Event::Message(e) => match e.message {
-                    Message::ControlTextReply(r) if r.kind == nova_proto::ControlTextReplyKind::Final => { assert_eq!(r.text.as_deref(), Some("hola")); assert_eq!(r.turn_id, Some(1)); final_seen = true; },
-                    Message::ControlSpeakStart(s) => { assert!(final_seen); assert_eq!(s.turn_id, 1); assert_eq!(s.codec, "pcm16"); assert_eq!(s.sample_rate, 16000); assert_eq!(s.text, "hola"); stream = Some(s.stream_id); started = Some(tokio::time::Instant::now()); },
+                    Message::ControlTextReply(r) if r.kind == nova_proto::ControlTextReplyKind::Final => { assert_eq!(r.text.as_deref(), Some("Todo correcto 🟢 y listo.")); assert_eq!(r.turn_id, Some(1)); final_seen = true; },
+                    Message::ControlSpeakStart(s) => { assert!(final_seen); assert_eq!(s.turn_id, 1); assert_eq!(s.codec, "pcm16"); assert_eq!(s.sample_rate, 16000); assert_eq!(s.text, "Todo correcto 🟢 y listo."); stream = Some(s.stream_id); started = Some(tokio::time::Instant::now()); },
                     Message::ControlSpeakEnd(e) => { assert_eq!(Some(e.stream_id), stream); assert_eq!(e.reason, None); assert!(last_seen); break; },
                     _ => {}
                 },
@@ -836,6 +843,7 @@ async fn esp_spoken_reply_streams_paced_audio() {
         }
     }).await.expect("spoken reply did not complete");
     assert_eq!(bytes, 96000);
+    assert_eq!(recorded.recv().await.as_deref(), Some("Todo correcto y listo."));
     // Allow four frames for frame granularity and the offset between core's first-PCM clock and the client's clock.
     let early_limit = 32_000 + (early_elapsed.as_micros() * 32_000 / 1_000_000) as usize + 4 * 640;
     assert!(early_bytes <= early_limit, "early burst carried {early_bytes} bytes in {early_elapsed:?}, limit {early_limit}");

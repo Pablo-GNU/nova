@@ -2,6 +2,7 @@ pub mod config;
 pub mod resample;
 pub mod stt;
 pub mod tts;
+mod text;
 pub mod wyoming;
 
 use crate::services::ServiceError;

@@ -143,6 +143,16 @@ async fn voice_selection_precedence() {
 }
 
 #[tokio::test]
+async fn empty_normalized_text_skips_provider() {
+    let mut config = config::TtsConfig::default(); config.endpoint = "tcp://127.0.0.1:1".into();
+    let tts = Tts::Wyoming(WyomingTts::new(config));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    tts.synthesize_stream("🟢 ✅", Some("es"), None, tx).await.unwrap();
+    assert!(rx.recv().await.is_none());
+    assert!(tts.synthesize("🟢", Some("es"), None).await.unwrap().samples.is_empty());
+}
+
+#[tokio::test]
 async fn error_bounds_and_refusal() {
     let (listener, endpoint) = listener().await; drop(listener);
     let stt = Stt::Wyoming(WyomingStt::new(endpoint.clone()));
