@@ -1,0 +1,17 @@
+[Unit]
+Description=Nova Kokoro Wyoming sidecar
+After=nova-piper.service
+
+[Service]
+ExecStart=%h/.local/share/nova-speech/kokoro/env/bin/python %h/.local/share/nova-speech/kokoro/nova-kokoro.py
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=default.target

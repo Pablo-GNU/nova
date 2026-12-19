@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Loopback Wyoming adapter for the locally installed Kokoro model and Piper."""
+import json
+import os
+import re
+import socket
+import struct
+import sys
+import threading
+from pathlib import Path
+
+from kokoro_onnx import Kokoro
+
+HOME = Path.home() / '.local/share/nova-speech/kokoro'
+ADDRESS = ('127.0.0.1', int(os.environ.get('NOVA_KOKORO_PORT', '10210')))
+PIPER = ('127.0.0.1', int(os.environ.get('NOVA_PIPER_PORT', '10200')))
+PIPER_VOICES = {'en_US-lessac-medium', 'es_ES-davefx-medium'}
+FORMAT = {'rate': 24000, 'width': 2, 'channels': 1}
+MAX_TEXT = 2000
+PIECE = 180
+INFERENCE_TIMEOUT = float(os.environ.get('NOVA_KOKORO_INFERENCE_TIMEOUT', '60'))
+QUEUE_TIMEOUT = float(os.environ.get('NOVA_KOKORO_QUEUE_TIMEOUT', '180'))
+READ_TIMEOUT = float(os.environ.get('NOVA_KOKORO_READ_TIMEOUT', '10'))
+SEND_TIMEOUT = 120
+slots = threading.BoundedSemaphore(4)
+model_lock = threading.Lock()
+
+
+def read_event(stream):
+    line = stream.readline(8193)
+    if not line.endswith(b'\n') or len(line) > 8192:
+        raise ValueError('invalid header')
+    header = json.loads(line)
+    if not isinstance(header, dict) or not isinstance(header.get('type'), str):
+        raise ValueError('invalid event')
+    data = header.get('data', {})
+    if not isinstance(data, dict):
+        raise ValueError('invalid data')
+    lengths = []
+    for key in ('data_length', 'payload_length'):
+        value = header.get(key, 0)
+        if type(value) is not int or not 0 <= value <= 65536:
+            raise ValueError('invalid length')
+        lengths.append(value)
+    def exact(n):
+        value = stream.read(n)
+        if len(value) != n:
+            raise EOFError()
+        return value
+    if lengths[0]:
+        extra = json.loads(exact(lengths[0]))
+        if not isinstance(extra, dict):
+            raise ValueError('invalid data')
+        data.update(extra)
+    return header['type'], data, exact(lengths[1])
+
+
+def send_event(sock, kind, data=None, payload=b''):
+    header = {'type': kind, 'data': data or {}, 'payload_length': len(payload)}
+    sock.sendall(json.dumps(header, ensure_ascii=True).encode() + b'\n' + payload)
+
+
+def pieces(text):
+    # Keep sentence terminators and their trailing whitespace together when possible.
+    sentences = re.finditer(r'.*?(?:[.!?…]+(?=\s|$)\s*|\n+|$)', text, re.DOTALL)
+    pending = ''
+    for match in sentences:
+        sentence = match.group()
+        if not sentence:
+            continue
+        if len(pending) + len(sentence) <= PIECE:
+            pending += sentence
+            continue
+        if pending:
+            yield pending
+            pending = ''
+        while len(sentence) > PIECE:
+            prefix = sentence[:PIECE]
+            cut = max((i + 1 for i, c in enumerate(prefix) if c in ',;:—'), default=0)
+            if not cut:
+                cut = max((i + 1 for i, c in enumerate(prefix) if c.isspace() and i > 0), default=0)
+            if not cut:
+                cut = PIECE
+            yield sentence[:cut]
+            sentence = sentence[cut:]
+        pending = sentence
+    if pending:
+        yield pending
+
+
+def proxy(client, data):
+    with socket.create_connection(PIPER, timeout=10) as upstream:
+        upstream.settimeout(10)
+        send_event(upstream, 'synthesize', data)
+        total = 0
+        with upstream.makefile('rb') as stream:
+            while True:
+                kind, event_data, payload = read_event(stream)
+                total += len(payload)
+                if total > 16 * 1024 * 1024 or kind not in ('audio-start', 'audio-chunk', 'audio-stop'):
+                    raise ValueError('invalid upstream response')
+                send_event(client, kind, event_data, payload)
+                if kind == 'audio-stop':
+                    break
+
+
+def infer(model, piece):
+    if not model_lock.acquire(timeout=QUEUE_TIMEOUT):
+        print('kokoro: model queue timeout', file=sys.stderr, flush=True)
+        raise TimeoutError('model queue timeout')
+    done = threading.Event()
+    guard = threading.Lock()
+    finished = False
+    def watchdog():
+        if not done.wait(INFERENCE_TIMEOUT):
+            with guard:
+                if not finished:
+                    print('kokoro: inference timeout; restarting', file=sys.stderr, flush=True)
+                    os._exit(1)
+    threading.Thread(target=watchdog, daemon=True).start()
+    try:
+        return model.create(piece, voice='em_alex', lang='es', speed=1.0, sentence_pause=0.2)
+    except Exception:
+        print('kokoro: model error', file=sys.stderr, flush=True)
+        raise
+    finally:
+        with guard:
+            finished = True
+            done.set()
+        model_lock.release()
+
+
+def synthesize(client, model, text):
+    send_event(client, 'audio-start', FORMAT)
+    for piece in pieces(text):
+        samples, rate = infer(model, piece)
+        if rate != 24000 or len(samples) > 24000 * 60:
+            raise ValueError('invalid model output')
+        for start in range(0, len(samples), 8192):
+            segment = samples[start:start + 8192]
+            pcm = b''.join(struct.pack('<h', max(-32768, min(32767, int(float(sample) * 32767)))) for sample in segment)
+            if pcm:
+                send_event(client, 'audio-chunk', FORMAT, pcm)
+    send_event(client, 'audio-stop')
+
+
+def handle(client, model):
+    try:
+        with client:
+            client.settimeout(READ_TIMEOUT)
+            with client.makefile('rb') as stream:
+                kind, data, payload = read_event(stream)
+            voice = data.get('voice')
+            text = data.get('text')
+            if (kind != 'synthesize' or payload or not isinstance(text, str) or not text
+                    or len(text) > MAX_TEXT or not isinstance(voice, dict)
+                    or not isinstance(voice.get('name'), str)):
+                return
+            # A paced consumer may pause much longer than the request-read timeout.
+            client.settimeout(SEND_TIMEOUT)
+            if voice['name'] == 'em_alex':
+                synthesize(client, model, text)
+            elif voice['name'] in PIPER_VOICES:
+                proxy(client, data)
+    except Exception:
+        # Never include exception text: model and protocol errors can contain input.
+        print('kokoro: request failed', file=sys.stderr, flush=True)
+    finally:
+        slots.release()
+
+
+def main():
+    model = Kokoro(str(HOME / 'kokoro-v1.0.int8.onnx'), str(HOME / 'voices-v1.0.bin'))
+    with socket.socket() as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(ADDRESS)
+        server.listen(4)
+        while True:
+            client, _ = server.accept()
+            if not slots.acquire(blocking=False):
+                client.close()
+                continue
+            threading.Thread(target=handle, args=(client, model), daemon=True).start()
+
+
+if __name__ == '__main__':
+    main()

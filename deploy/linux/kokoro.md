@@ -1,0 +1,14 @@
+# Optional Kokoro Wyoming sidecar
+
+This standalone user service listens only on `127.0.0.1:10210`. It synthesizes `em_alex` locally in Spanish at 24 kHz mono PCM16; `en_US-lessac-medium` and `es_ES-davefx-medium` are forwarded to the existing Piper service on `127.0.0.1:10200`. Other voice names are rejected and never forwarded for download. It does not replace or alter the Piper installer.
+
+Provision `%h/.local/share/nova-speech/kokoro/` with `nova-kokoro.py`, an `env` virtual environment containing `kokoro-onnx==0.6.1`, and these exact model files from the `thewh1teagle/kokoro-onnx` GitHub release `model-files-v1.0`. Verify SHA-256 before use:
+
+| File | SHA-256 |
+| --- | --- |
+| `kokoro-v1.0.int8.onnx` | `6e742170d309016e5891a994e1ce1559c702a2ccd0075e67ef7157974f6406cb` |
+| `voices-v1.0.bin` | `bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d` |
+
+Install `nova-kokoro.service` into the user's systemd unit directory, reload systemd, and start or enable it explicitly. Keep Piper running for English. Configure core's Wyoming TTS endpoint as `tcp://127.0.0.1:10210` and map Spanish to `em_alex` and English to `en_US-lessac-medium` in `speech.json`; retain the existing output rate. Restart core to apply its configuration. To roll back, restore the previous endpoint and voice mapping and stop the optional unit.
+
+Each request is limited to 2,000 characters, grouped into sequential pieces of at most 180 characters at sentence boundaries. Longer sentences split at a clause boundary, then whitespace, or finally within an unbroken token; pieces are concatenated without an additional pause and no text is discarded. At most four workers are connected and one model inference runs at a time. A queued inference waits at most 180 seconds; each actual inference has a separate 60-second watchdog. A watchdog expiry terminates the whole sidecar with failure so systemd can restart it; active requests fail and must be retried by their callers. Sending to a paced client has a separate 120-second socket timeout. Static error diagnostics never include text, audio, or exception contents. Actual first-audio latency, timeouts and model compatibility must be verified on the deployment host.
