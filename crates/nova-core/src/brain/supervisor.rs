@@ -25,6 +25,7 @@ fn launcher_status(env: &BrainEnv) -> BrainStatus {
 pub struct BrainSupervisor {
     clients: watch::Receiver<Option<BrainClient>>,
     status: watch::Receiver<BrainStatus>,
+    fallback: watch::Receiver<Option<(String, String)>>,
     restart: Arc<Notify>,
 }
 
@@ -48,9 +49,10 @@ impl BrainSupervisor {
     ) -> Self {
         let (tx, clients) = watch::channel(None);
         let (status_tx, status) = watch::channel(launcher_status(&env));
+        let (fallback_tx, fallback) = watch::channel(None);
         let restart = Arc::new(Notify::new());
-        tokio::spawn(run(env, shutdown, tx, status_tx, restart.clone(), initial, max, healthy));
-        Self { clients, status, restart }
+        tokio::spawn(run(env, shutdown, tx, status_tx, fallback_tx, restart.clone(), initial, max, healthy));
+        Self { clients, status, fallback, restart }
     }
 
     pub fn restarter(&self) -> Arc<Notify> {
@@ -68,6 +70,9 @@ impl BrainSupervisor {
     pub fn watch_status(&self) -> watch::Receiver<BrainStatus> {
         self.status.clone()
     }
+    pub fn watch_fallback(&self) -> watch::Receiver<Option<(String, String)>> {
+        self.fallback.clone()
+    }
 }
 
 async fn run(
@@ -75,6 +80,7 @@ async fn run(
     mut shutdown: watch::Receiver<bool>,
     tx: watch::Sender<Option<BrainClient>>,
     status: watch::Sender<BrainStatus>,
+    fallback: watch::Sender<Option<(String, String)>>,
     restart: Arc<Notify>,
     initial: Duration,
     max: Duration,
@@ -97,6 +103,7 @@ async fn run(
     let mut failed_starts = 0u32;
     // A client can become ready briefly and still crash repeatedly before becoming healthy.
     let mut early_exits = 0u32;
+    let mut previous_selection: Option<(String, String)> = None;
     loop {
         if *shutdown.borrow() {
             break;
@@ -124,8 +131,17 @@ async fn run(
         let mut initialized = false;
         let mut requested_restart = false;
         let started = Instant::now();
-        match spawn(&env, &mut missing_prompt_logged) {
-            Ok(mut child) => {
+        let failed_selection = fallback.borrow().clone();
+        let mut launched_selection = None;
+        match spawn(&env, &mut missing_prompt_logged, failed_selection.as_ref()) {
+            Ok((mut child, selected, stored)) => {
+                if previous_selection != stored {
+                    failed_starts = 0;
+                    early_exits = 0;
+                    previous_selection = stored.clone();
+                    if failed_selection.is_some() && failed_selection != stored { fallback.send_replace(None); }
+                }
+                launched_selection = selected;
                 let stdin = child.stdin.take().expect("piped stdin");
                 let stdout = child.stdout.take().expect("piped stdout");
                 let stderr = child.stderr.take().expect("piped stderr");
@@ -207,6 +223,13 @@ async fn run(
         }
         if failed_starts >= MAX_FAILED_STARTS || early_exits >= MAX_FAILED_STARTS {
             status.send_replace(BrainStatus::Failing);
+            if let Some(selected) = launched_selection {
+                eprintln!("brain persisted model failed repeatedly; falling back to defaults");
+                fallback.send_replace(Some(selected));
+                failed_starts = 0;
+                early_exits = 0;
+                backoff = initial;
+            }
         }
         if launcher_status(&env) == BrainStatus::NotSetUp {
             status.send_replace(BrainStatus::NotSetUp);
@@ -226,7 +249,8 @@ async fn run(
 fn spawn(
     env: &BrainEnv,
     missing_prompt_logged: &mut bool,
-) -> std::io::Result<tokio::process::Child> {
+    fallback: Option<&(String, String)>,
+) -> std::io::Result<(tokio::process::Child, Option<(String, String)>, Option<(String, String)>)> {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -236,7 +260,7 @@ fn spawn(
     fs::create_dir_all(&work)?;
     #[cfg(unix)]
     fs::set_permissions(&work, fs::Permissions::from_mode(0o700))?;
-    let mut command = rpc_command(env, &sessions, missing_prompt_logged)?;
+    let (mut command, selected, stored) = rpc_command_with_fallback(env, &sessions, missing_prompt_logged, fallback)?;
     command
         .current_dir(work)
         .stdin(Stdio::piped())
@@ -244,20 +268,37 @@ fn spawn(
         .stderr(Stdio::piped());
     let mut command = tokio::process::Command::from(command);
     command.kill_on_drop(true);
-    retry_busy(|| command.spawn())
+    retry_busy(|| command.spawn()).map(|child| (child, selected, stored))
 }
 
+#[cfg(test)]
 fn rpc_command(
     env: &BrainEnv,
     sessions: &std::path::Path,
     missing_prompt_logged: &mut bool,
 ) -> std::io::Result<std::process::Command> {
+    rpc_command_with_fallback(env, sessions, missing_prompt_logged, None).map(|(command, _, _)| command)
+}
+
+fn rpc_command_with_fallback(
+    env: &BrainEnv,
+    sessions: &std::path::Path,
+    missing_prompt_logged: &mut bool,
+    fallback: Option<&(String, String)>,
+) -> std::io::Result<(std::process::Command, Option<(String, String)>, Option<(String, String)>)> {
     let state = env.root.parent().and_then(std::path::Path::parent)
         .ok_or_else(|| std::io::Error::other("brain root has no state directory"))?;
-    let brain = crate::services::settings::get_brain(state)?;
+    let brain = match crate::services::settings::get_brain(state) {
+        Ok(brain) => brain,
+        Err(error) => {
+            eprintln!("brain model settings unavailable; launching with defaults: {error}");
+            None
+        }
+    };
     let mut command = env.command(["--mode", "rpc"]);
     command.arg("--session-dir").arg(sessions).arg("--continue");
-    if let Some((model, level)) = brain {
+    let selected = brain.clone().filter(|value| Some(value) != fallback);
+    if let Some((model, level)) = &selected {
         command.arg("--model").arg(model).arg("--thinking").arg(level);
     }
     let prompt = env
@@ -274,12 +315,28 @@ fn rpc_command(
         );
         *missing_prompt_logged = true;
     }
-    Ok(command)
+    Ok((command, selected, brain))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpc_arguments_fall_back_when_settings_are_invalid_or_unreadable() {
+        for unreadable in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("settings.json");
+            if unreadable { std::fs::create_dir(&path).unwrap(); }
+            else { std::fs::write(&path, "invalid json").unwrap(); }
+            let env = BrainEnv::new(temp.path());
+            let cmd = rpc_command(&env, &env.root.join("sessions"), &mut false).unwrap();
+            let args: Vec<_> = cmd.get_args().collect();
+            assert!(!args.contains(&std::ffi::OsStr::new("--model")));
+            assert!(!args.contains(&std::ffi::OsStr::new("--thinking")));
+            assert!(args.contains(&std::ffi::OsStr::new("--continue")));
+        }
+    }
 
     #[test]
     fn rpc_arguments_include_persisted_brain_model() {

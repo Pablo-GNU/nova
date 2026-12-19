@@ -53,6 +53,15 @@ pub(crate) fn set_brain(state: &Path, model: &str, level: &str) -> io::Result<()
     atomic_write(&state.join("settings.json"), &data)
 }
 
+pub(crate) fn clear_brain(state: &Path) -> io::Result<()> {
+    let Some(mut settings) = read_existing(state)? else { return Ok(()); };
+    settings.brain_model = None;
+    settings.brain_thinking = None;
+    let mut data = serde_json::to_vec(&settings)?;
+    data.push(b'\n');
+    atomic_write(&state.join("settings.json"), &data)
+}
+
 pub(crate) fn matches_files(state: &Path, env: &BrainEnv, persona: &str) -> bool {
     if !matches!(read_state(state), Ok(Some(current)) if current == persona) {
         return false;

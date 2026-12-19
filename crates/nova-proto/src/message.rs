@@ -134,7 +134,7 @@ messages! {
     ControlSettingsSet(ControlSettingsSet) = "control.settings.set" ["persona"],
     ControlSettingsChanged(ControlSettingsChanged) = "control.settings.changed" ["persona"],
     ControlBrainOptionsGet(ControlBrainOptionsGet) = "control.brain.options.get" [],
-    ControlBrainOptionsResult(ControlBrainOptionsResult) = "control.brain.options.result" ["models", "current", "levels"],
+    ControlBrainOptionsResult(ControlBrainOptionsResult) = "control.brain.options.result" ["models", "current", "levels", "fallback"],
     ControlBrainModelSet(ControlBrainModel) = "control.brain.model.set" ["provider", "model", "level"],
     ControlBrainModelResult(ControlBrainModel) = "control.brain.model.result" ["provider", "model", "level"],
     ControlBrainModelChanged(ControlBrainModel) = "control.brain.model.changed" ["provider", "model", "level"],
@@ -671,6 +671,8 @@ pub struct ControlBrainOptionsResult {
     pub models: Vec<BrainModelOption>,
     pub current: Option<ControlBrainModel>,
     pub levels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlSettingsResult {

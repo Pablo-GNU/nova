@@ -48,8 +48,9 @@ pub const MAX_BRAIN_SWITCH_MESSAGES: usize = 20;
 pub const MAX_BRAIN_MESSAGE_BYTES: usize = 2048;
 
 fn valid_brain_model(value: &ControlBrainModel) -> bool {
-    !value.provider.is_empty() && !value.model.is_empty()
-        && matches!(value.level.as_str(), "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+    (value.provider.is_empty() && value.model.is_empty() && value.level == "off")
+        || (!value.provider.is_empty() && !value.model.is_empty()
+            && matches!(value.level.as_str(), "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"))
 }
 
 fn valid_brain_token(value: &str) -> bool {

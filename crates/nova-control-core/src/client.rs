@@ -1354,7 +1354,7 @@ mod tests {
     #[tokio::test]
     async fn brain_model_requests_round_trip() {
         let (client, mut requests, _) = chat_test_client();
-        let options = nova_proto::ControlBrainOptionsResult { models: vec![], current: None, levels: vec![] };
+        let options = nova_proto::ControlBrainOptionsResult { models: vec![], current: None, levels: vec![], fallback: None };
         let selection = nova_proto::ControlBrainModel { provider: "p".into(), model: "m".into(), level: "high".into() };
         let server = async {
             let request = requests.recv().await.unwrap();

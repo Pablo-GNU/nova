@@ -500,7 +500,7 @@ async fn start_with_hello_policy_and_announcements(
     let handle_brain_settle = brain_settle.clone();
     let brain_override = Arc::new(Mutex::new(None));
     let handle_brain_override = brain_override.clone();
-    let brain_sources = BrainSources { clients: brain_watch.clone(), client_override: brain_override.clone(), restart: brain_restart.clone(), status: brain_status.clone() };
+    let brain_sources = BrainSources { clients: brain_watch.clone(), client_override: brain_override.clone(), restart: brain_restart.clone(), status: brain_status.clone(), fallback: brain.watch_fallback() };
     let peer_shared = shared.clone();
     let turns = crate::services::turns::TurnHub::with_peers(heartbeat_send_timeout, Arc::new(move || peer_shared.lock().unwrap_or_else(|e| e.into_inner()).7.values().map(|e| (e.id.clone(), e.minor, e.sender.clone(), e.replaced.clone())).collect()))
         .with_settings(config.state_dir.clone(), brain_restart.clone(), brain_restart_observed.clone(), brain_watch.clone());
@@ -1069,6 +1069,7 @@ struct BrainSources {
     client_override: Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
     restart: Arc<Notify>,
     status: watch::Receiver<crate::brain::supervisor::BrainStatus>,
+    fallback: watch::Receiver<Option<(String, String)>>,
 }
 
 fn resolve_brain(brain: &BrainSources) -> Option<crate::brain::client::BrainClient> {
@@ -2045,12 +2046,13 @@ async fn control_connection(
                     let id = id.clone();
                     let client = resolve_brain(&brain);
                     let status = *brain.status.borrow();
+                    let fallback = brain.fallback.borrow().is_some();
                     let turns = turns.clone();
                     let request_id = envelope.id.clone();
                     in_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(request_id.clone());
                     let guard = InFlightGuard { ids: in_flight.clone(), id: request_id };
                     requests.spawn(async move {
-                        let reply = control_request(&shared, &id, envelope, client, status, &turns).await;
+                        let reply = control_request(&shared, &id, envelope, client, status, fallback, &turns).await;
                         drop(guard);
                         let _ = sender.send(reply).await;
                         drop(permit);
@@ -2223,7 +2225,7 @@ async fn control_chat(
     let _ = sender.send(reply);
 }
 
-async fn control_request(shared: &Shared, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>, status: crate::brain::supervisor::BrainStatus, turns: &crate::services::turns::TurnHub) -> Envelope {
+async fn control_request(shared: &Shared, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>, status: crate::brain::supervisor::BrainStatus, fallback: bool, turns: &crate::services::turns::TurnHub) -> Envelope {
     use crate::services::{attention, brain, sessions, Actor, ServiceError};
     use nova_proto::{ErrorCode, ErrorPayload, SessionCloseResult};
     let request_id = request.id;
@@ -2285,15 +2287,22 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                     })
             } else {
                 match request.message {
-                    Message::ControlBrainOptionsGet(_) => brain::options(client, status).await.map(Message::ControlBrainOptionsResult),
+                    Message::ControlBrainOptionsGet(_) => brain::options(client, status).await.map(|mut options| {
+                        if fallback { options.fallback = Some("persisted model failed; running with defaults".into()); }
+                        Message::ControlBrainOptionsResult(options)
+                    }),
                     Message::ControlBrainModelSet(request) => {
-                        match brain::options(client, status).await {
+                        let clear = request.provider.is_empty() && request.model.is_empty();
+                        let options = if clear {
+                            Ok(nova_proto::ControlBrainOptionsResult { models: vec![], current: None, levels: vec![], fallback: None })
+                        } else { brain::options(client, status).await };
+                        match options {
                             Err(error) => Err(error),
                             Ok(options) => {
                                 let selected = options.models.iter().find(|m| m.provider == request.provider && m.id == request.model);
                                 let level_known = options.current.as_ref().is_some_and(|c| c.provider == request.provider && c.model == request.model);
-                                if selected.is_none() || selected.is_some_and(|m| !m.reasoning && request.level != "off")
-                                    || (level_known && !options.levels.contains(&request.level)) {
+                                if !clear && (selected.is_none() || selected.is_some_and(|m| !m.reasoning && request.level != "off")
+                                    || (level_known && !options.levels.contains(&request.level))) {
                                     Err(ServiceError { code: "invalid".into(), message: "unknown brain model or unsupported thinking level".into() })
                                 } else {
                                     let turns = turns.clone();
@@ -2305,8 +2314,10 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                         let model = format!("{}/{}", request.provider, request.model);
                                         let old = crate::services::settings::get_brain(&settings.state)
                                             .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })?;
-                                        if old.as_ref() != Some(&(model.clone(), request.level.clone())) {
-                                            crate::services::settings::set_brain(&settings.state, &model, &request.level)
+                                        let desired = if clear { None } else { Some((model.clone(), request.level.clone())) };
+                                        if old != desired {
+                                            if clear { crate::services::settings::clear_brain(&settings.state) }
+                                            else { crate::services::settings::set_brain(&settings.state, &model, &request.level) }
                                                 .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })?;
                                             let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id).as_audit(), action: "settings.brain_model.set".into(), target_node: None, params_json: serde_json::json!({"provider":request.provider,"model":request.model,"level":request.level}).to_string(), outcome: "ok".into() };
                                             let audit_result = match shared.lock() {
@@ -3024,7 +3035,7 @@ mod tests {
         let (shared, _, _) = announcement_fixture(Store::open_in_memory().unwrap());
         let (brain_tx, brain_rx) = watch::channel(None);
         let (stop, shutdown) = watch::channel(false);
-        (AnnouncerSpeaker { shared, brain: BrainSources { clients: brain_rx, client_override: Arc::new(Mutex::new(None)), restart: Arc::new(Notify::new()), status: watch::channel(crate::brain::supervisor::BrainStatus::NotSetUp).1 }, shutdown, brain_wait: wait }, brain_tx, stop)
+        (AnnouncerSpeaker { shared, brain: BrainSources { clients: brain_rx, client_override: Arc::new(Mutex::new(None)), restart: Arc::new(Notify::new()), status: watch::channel(crate::brain::supervisor::BrainStatus::NotSetUp).1, fallback: watch::channel(None).1 }, shutdown, brain_wait: wait }, brain_tx, stop)
     }
 
     #[tokio::test]

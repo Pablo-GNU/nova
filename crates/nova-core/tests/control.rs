@@ -434,6 +434,119 @@ async fn brain_model_set_persists_broadcasts_and_validates() {
 }
 
 #[tokio::test]
+async fn brain_model_selection_for_other_models() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, _store, server, mut client) = chat_fixture().await;
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let fake = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake); let mut lines = BufReader::new(r).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let command: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let data = match command["type"].as_str().unwrap() {
+                "get_available_models" => serde_json::json!({"models":[{"provider":"p","id":"current","name":"Current","reasoning":true},{"provider":"p","id":"other","name":"Other","reasoning":true},{"provider":"p","id":"plain","name":"Plain","reasoning":false}]}),
+                "get_state" => serde_json::json!({"model":{"provider":"p","id":"current"},"thinkingLevel":"high"}),
+                "get_available_thinking_levels" => serde_json::json!({"levels":["off","high"]}),
+                other => panic!("unexpected RPC {other}"),
+            };
+            w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":command["id"],"success":true,"data":data})).as_bytes()).await.unwrap();
+        }
+    });
+    for (id, model, level, accepted) in [("other", "other", "max", true), ("reject", "plain", "high", false), ("plain", "plain", "off", true)] {
+        let before = std::fs::read(tmp.path().join("state/settings.json")).ok();
+        let selection = nova_proto::ControlBrainModel { provider: "p".into(), model: model.into(), level: level.into() };
+        client.send(&Envelope::new(id, "control", None, Message::ControlBrainModelSet(selection.clone()))).await.unwrap();
+        loop {
+            let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap() else { panic!() };
+            if reply.r#ref.as_deref() != Some(id) { continue; }
+            if accepted { assert!(matches!(reply.message, Message::ControlBrainModelResult(v) if v == selection)); }
+            else { assert!(matches!(reply.message, Message::Error(e) if e.code == nova_proto::ErrorCode::Invalid)); assert_eq!(std::fs::read(tmp.path().join("state/settings.json")).ok(), before); }
+            break;
+        }
+    }
+    fake.abort(); server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn brain_options_reports_actual_model_after_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, _store, server, mut client) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |state| {
+        std::fs::write(state.join("settings.json"), r#"{"persona":"neutral","brain_model":"p/bad","brain_thinking":"high"}"#).unwrap();
+        let env = nova_core::brain::BrainEnv::new(state);
+        let path = env.launcher();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r##"#!/bin/sh
+case " $* " in *' --model '*) exit 7 ;; esac
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *get_available_models*) data='{"models":[{"provider":"p","id":"good","name":"Good","reasoning":true}]}' ;;
+    *get_available_thinking_levels*) data='{"levels":["off","high"]}' ;;
+    *) data='{"model":{"provider":"p","id":"good"},"thinkingLevel":"high","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}' ;;
+  esac
+  printf '{"id":%s,"type":"response","success":true,"data":%s}\n' "$id" "$data"
+done
+"##).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }).await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            client.send(&Envelope::new("get-options", "control", None, Message::ControlBrainOptionsGet(nova_proto::ControlBrainOptionsGet {}))).await.unwrap();
+            let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+            if let Message::ControlBrainOptionsResult(options) = reply.message {
+                assert_eq!(options.current.unwrap().model, "good");
+                assert_eq!(options.fallback.as_deref(), Some("persisted model failed; running with defaults"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }).await.unwrap();
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn brain_model_clear_works_without_brain() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let path = tmp.path().join("state/settings.json");
+    std::fs::write(&path, r#"{"persona":"neutral","brain_model":"p/bad","brain_thinking":"high"}"#).unwrap();
+    let restart = server.brain_restart_observer_for_test();
+    let clear = nova_proto::ControlBrainModel { provider: "".into(), model: "".into(), level: "off".into() };
+    client.send(&Envelope::new("clear", "control", None, Message::ControlBrainModelSet(clear.clone()))).await.unwrap();
+    let mut changed = false;
+    let mut result = false;
+    while !changed || !result {
+        let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap() else { panic!() };
+        match reply.message {
+            Message::ControlBrainModelChanged(v) => { assert_eq!(v, clear); changed = true; },
+            Message::ControlBrainModelResult(v) => { assert_eq!(v, clear); assert_eq!(reply.r#ref.as_deref(), Some("clear")); result = true; },
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(3), restart.notified()).await.unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(data, serde_json::json!({"persona":"neutral"}));
+    assert!(store.list_audit().unwrap().iter().any(|e| e.action == "settings.brain_model.set" && e.outcome == "ok"));
+    let env = nova_core::brain::BrainEnv::new(&tmp.path().join("state"));
+    let launcher = env.launcher();
+    std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    std::fs::write(&launcher, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/clear-args\"\nwhile IFS= read -r line; do id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p'); printf '{\"id\":%s,\"type\":\"response\",\"success\":true,\"data\":{\"isStreaming\":false,\"isCompacting\":false,\"autoCompactionEnabled\":true}}\\n' \"$id\"; done\n").unwrap();
+    std::fs::set_permissions(launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let args = env.root.join("clear-args");
+        while !args.exists() { tokio::time::sleep(Duration::from_millis(20)).await; }
+        let args = std::fs::read_to_string(args).unwrap();
+        assert!(!args.contains("--model"));
+        assert!(!args.contains("--thinking"));
+        assert!(args.contains("--continue"));
+    }).await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn brain_options_without_brain_reports_unavailable() {
     let (_tmp, _store, server, mut client) = chat_fixture().await;
     client.send(&Envelope::new("options", "control", None, Message::ControlBrainOptionsGet(nova_proto::ControlBrainOptionsGet {}))).await.unwrap();

@@ -7,7 +7,22 @@ fn envelope(kind: &str, payload: Value) -> Envelope {
 }
 
 #[test]
+fn brain_options_fallback_note_round_trips() {
+    let payload = json!({"models":[],"current":null,"levels":[],"fallback":"persisted model failed; running with defaults"});
+    let e = envelope("control.brain.options.result", payload.clone());
+    assert_eq!(e.refusal(), None);
+    assert_eq!(serde_json::from_str::<Value>(&encode_frame(&e).unwrap()).unwrap()["payload"], payload);
+}
+
+#[test]
 fn brain_model_wire_and_validation() {
+    for kind in ["control.brain.model.set", "control.brain.model.result", "control.brain.model.changed"] {
+        let clear = json!({"provider":"","model":"","level":"off"});
+        let e = envelope(kind, clear.clone());
+        assert_eq!(e.refusal(), None);
+        assert_eq!(serde_json::from_str::<Value>(&encode_frame(&e).unwrap()).unwrap()["payload"], clear);
+        assert_eq!(envelope(kind, json!({"provider":"","model":"","level":"high"})).refusal(), Some(ErrorCode::Invalid));
+    }
     let selection = json!({"provider":"p","model":"m","level":"high"});
     for (kind, payload) in [
         ("control.brain.options.get", json!({})),
