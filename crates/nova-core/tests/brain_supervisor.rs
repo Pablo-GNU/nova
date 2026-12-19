@@ -144,6 +144,18 @@ async fn disappeared_launcher_changes_ready_to_not_setup() {
 }
 
 #[tokio::test]
+async fn not_setup_does_not_repeat_status_notifications() {
+    use nova_core::brain::supervisor::BrainStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let (shutdown, rx) = watch::channel(false);
+    let supervisor = BrainSupervisor::start_with_backoff(BrainEnv::new(dir.path()), rx, Duration::from_millis(20), Duration::from_millis(40), Duration::from_secs(300));
+    let mut status = supervisor.watch_status();
+    assert_eq!(*status.borrow_and_update(), BrainStatus::NotSetUp);
+    assert!(tokio::time::timeout(Duration::from_millis(150), status.changed()).await.is_err(), "duplicate NotSetUp notification");
+    shutdown.send(true).unwrap();
+}
+
+#[tokio::test]
 async fn not_setup_stays_idle() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let dir = tempfile::tempdir().unwrap();
@@ -156,6 +168,20 @@ async fn not_setup_stays_idle() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn missing_launcher_is_polled_quickly_even_with_long_backoff() {
+    use nova_core::brain::supervisor::BrainStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let env = BrainEnv::new(dir.path());
+    let (shutdown, rx) = watch::channel(false);
+    let supervisor = BrainSupervisor::start_with_backoff(BrainEnv::new(dir.path()), rx, Duration::from_secs(5), Duration::from_secs(60), Duration::from_secs(300));
+    let mut status = supervisor.watch_status();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    launcher(&env);
+    tokio::time::timeout(Duration::from_secs(3), status.wait_for(|s| *s == BrainStatus::Ready)).await.expect("launcher polling was delayed by restart backoff").unwrap();
+    shutdown.send(true).unwrap();
 }
 
 #[tokio::test]

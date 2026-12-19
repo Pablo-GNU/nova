@@ -124,7 +124,7 @@ async fn brain_ask_socket() {
         let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
         let store = Store::open(dir.join("core.db")).unwrap();
         let response = request(&dir, json!({"id":1,"op":"brain.ask","message":"hello"})).await;
-        assert_eq!(response, vec![json!({"id":1,"ok":false,"error":{"code":"unavailable","message":"brain is not running (run nova-core brain setup, then restart nova-core)"}})]);
+        assert_eq!(response, vec![json!({"id":1,"ok":false,"error":{"code":"unavailable","message":"brain is not running (run nova-core brain setup)"}})]);
         let response = request(&dir, json!({"id":2,"op":"brain.ask","message":""})).await;
         assert_eq!(response[0]["error"]["code"], "invalid");
         let (client, fake) = tokio::io::duplex(8192);

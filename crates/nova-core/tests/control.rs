@@ -498,7 +498,7 @@ done
             let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
             if let Message::ControlBrainOptionsResult(options) = reply.message {
                 assert_eq!(options.current.unwrap().model, "good");
-                assert_eq!(options.fallback.as_deref(), Some("persisted model failed; running with defaults"));
+                assert_eq!(options.fallback.as_deref(), Some("the configured model failed to start; running with defaults"));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -575,13 +575,13 @@ async fn brain_options_without_brain_reports_unavailable() {
     let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
     let Message::Error(error) = reply.message else { panic!("expected error") };
     assert_eq!(serde_json::to_value(error.code).unwrap(), "unavailable");
-    assert_eq!(error.message, "brain is not running (run nova-core brain setup, then restart nova-core)");
+    assert_eq!(error.message, "brain is not running (run nova-core brain setup)");
     let model = nova_proto::ControlBrainModel { provider: "p".into(), model: "m".into(), level: "high".into() };
     client.send(&Envelope::new("set", "control", None, Message::ControlBrainModelSet(model))).await.unwrap();
     let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
     let Message::Error(error) = reply.message else { panic!("expected error") };
     assert_eq!(serde_json::to_value(error.code).unwrap(), "unavailable");
-    assert_eq!(error.message, "brain is not running (run nova-core brain setup, then restart nova-core)");
+    assert_eq!(error.message, "brain is not running (run nova-core brain setup)");
     server.shutdown().await;
 }
 
@@ -4725,7 +4725,7 @@ async fn unavailable_conversations_report_brain_status() {
                 fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
             }
         }).await;
-        let expected = if starting { "brain is starting, try again in a moment" } else { "brain is not running (run nova-core brain setup, then restart nova-core)" };
+        let expected = if starting { "brain is starting, try again in a moment" } else { "brain is not running (run nova-core brain setup)" };
         for (id, message) in [
             ("history", Message::ControlConversationHistory(nova_proto::ControlConversationHistory {})),
             ("list", Message::ControlBrainList(nova_proto::ControlBrainList { cursor: None })),
@@ -4954,7 +4954,7 @@ async fn settle_timeout_reports_supervisor_failure_or_missing_launcher() {
         let Message::ControlTextReply(reply) = reply.message else { panic!("expected text reply") };
         assert_eq!(reply.turn_id, Some(1));
         assert_eq!(reply.code.as_deref(), Some("unavailable"));
-        let expected = if failing { "brain keeps failing to start; check the nova-core journal" } else { "brain is not running (run nova-core brain setup, then restart nova-core)" };
+        let expected = if failing { "brain keeps failing to start; check the nova-core journal" } else { "brain is not running (run nova-core brain setup)" };
         assert_eq!(reply.message.as_deref(), Some(expected));
         drop(w);
         server.shutdown().await;

@@ -3,7 +3,7 @@ use crate::{brain::{client::BrainClient, supervisor::BrainStatus}, daemon::serve
 
 fn unavailable_message(status: BrainStatus) -> &'static str {
     match status {
-        BrainStatus::NotSetUp => "brain is not running (run nova-core brain setup, then restart nova-core)",
+        BrainStatus::NotSetUp => "brain is not running (run nova-core brain setup)",
         BrainStatus::Starting | BrainStatus::Ready => "brain is starting, try again in a moment",
         BrainStatus::Failing => "brain keeps failing to start; check the nova-core journal",
     }
@@ -297,6 +297,11 @@ mod tests {
         assert_eq!(entry.actor, "control:win-desktop-control");
         assert_eq!(entry.outcome, "ok");
         assert!(!entry.params_json.contains("secret"));
+    }
+
+    #[test]
+    fn not_setup_message_does_not_require_manual_restart() {
+        assert_eq!(super::unavailable_message(BrainStatus::NotSetUp), "brain is not running (run nova-core brain setup)");
     }
 
     #[tokio::test]

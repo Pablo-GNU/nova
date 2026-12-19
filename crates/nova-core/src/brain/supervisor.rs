@@ -109,16 +109,17 @@ async fn run(
             break;
         }
         if launcher_status(&env) == BrainStatus::NotSetUp {
-            status.send_replace(BrainStatus::NotSetUp);
+            status.send_if_modified(|current| {
+                if *current == BrainStatus::NotSetUp { false } else { *current = BrainStatus::NotSetUp; true }
+            });
             if !missing_launcher_logged {
                 eprintln!("brain not set up; run nova-core brain setup");
                 missing_launcher_logged = true;
             }
             tokio::select! {
-                _ = tokio::time::sleep(backoff) => {},
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {},
                 _ = shutdown.wait_for(|v| *v) => break,
             }
-            backoff = backoff.saturating_mul(2).min(max);
             continue;
         }
         if missing_launcher_logged || *status.borrow() == BrainStatus::NotSetUp {
@@ -235,11 +236,14 @@ async fn run(
             }
         }
         if launcher_status(&env) == BrainStatus::NotSetUp {
-            status.send_replace(BrainStatus::NotSetUp);
+            status.send_if_modified(|current| {
+                if *current == BrainStatus::NotSetUp { false } else { *current = BrainStatus::NotSetUp; true }
+            });
             if !missing_launcher_logged {
                 eprintln!("brain not set up; run nova-core brain setup");
                 missing_launcher_logged = true;
             }
+            continue;
         }
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {},

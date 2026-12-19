@@ -86,6 +86,12 @@ the original ref. Unknown refs are ignored.
 Attention changes are broadcast to online controls with updated open-item counts. Pushes are
 not replayed on connect; a lagging control skips missed changes and clients re-list on reconnect.
 
+Persona changes are applied and reported as successful even if their audit append fails: the
+setting is already persisted in separate files, so reporting the whole change as failed could
+mislead callers into retrying an applied operation. Core logs `settings persona audit failed`
+with the actor, persona and error for operator investigation; in this case the audit trail is
+incomplete and the caller receives no audit warning. Restart and change notifications still occur.
+
 ## Operator socket
 
 On Unix, `serve` listens at `<state-dir>/operator.sock` with mode `0600` for the core user. A stale socket is removed on startup only if connecting is refused; a live listener or non-socket path is never replaced. The socket may remain after shutdown and is recovered on the next start. Serve refuses a state directory with group or other permission bits; the private directory protects the bind-to-chmod interval. Each peer's UID must match the core's effective UID. Requests are limited to 64 KiB per line; oversized requests receive `invalid: request too large` and the connection closes.

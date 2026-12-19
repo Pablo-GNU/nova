@@ -24,7 +24,8 @@ pub const TURN_CANCEL_GRACE: Duration = Duration::from_secs(5);
 const BRAIN_SETTLE: Duration = Duration::from_secs(10);
 const ANNOUNCE_BRAIN_WAIT: Duration = Duration::from_secs(30);
 // Announcer uses brain::ask's default 300-second timeout; allow 30 seconds for cleanup.
-const MAX_FOREIGN_RUN_WAIT: Duration = Duration::from_secs(330);
+// Operator/MCP brain.ask permits up to 1800 seconds, plus time to settle.
+const MAX_FOREIGN_RUN_WAIT: Duration = Duration::from_secs(1860);
 const DISPATCH_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const SUBSCRIBER_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -2288,7 +2289,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
             } else {
                 match request.message {
                     Message::ControlBrainOptionsGet(_) => brain::options(client, status).await.map(|mut options| {
-                        if fallback.borrow().is_some() { options.fallback = Some("persisted model failed; running with defaults".into()); }
+                        if fallback.borrow().is_some() { options.fallback = Some("the configured model failed to start; running with defaults".into()); }
                         Message::ControlBrainOptionsResult(options)
                     }),
                     Message::ControlBrainModelSet(request) => {
@@ -3016,6 +3017,33 @@ mod tests {
         assert!(frames > 1); task.await.unwrap(); server.await.unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn foreign_run_longer_than_330_seconds_is_not_aborted() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (speaker, brain_tx, stop) = test_announcement_speaker(Duration::from_secs(1));
+        let (stream, peer) = tokio::io::duplex(8192);
+        let (read, write) = tokio::io::split(stream);
+        let client = crate::brain::client::BrainClient::new(read, write);
+        brain_tx.send_replace(Some(client.clone()));
+        let (read, mut write) = tokio::io::split(peer);
+        let mut lines = BufReader::new(read).lines();
+        let prompt = tokio::spawn(async move { client.command(serde_json::json!({"type":"prompt","message":"long"})).await });
+        let request: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        write.write_all(format!("{}\n", serde_json::json!({"type":"response","id":request["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+        prompt.await.unwrap().unwrap();
+        let settle = tokio::spawn(async move {
+            settle_brain(&speaker.brain, &Mutex::new(Duration::from_secs(10)), &Mutex::new(MAX_FOREIGN_RUN_WAIT), &std::sync::atomic::AtomicBool::new(false), &Notify::new(), speaker.shutdown).await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(331)).await;
+        tokio::task::yield_now().await;
+        assert!(!settle.is_finished(), "foreign run was aborted prematurely");
+        assert!(tokio::time::timeout(Duration::from_millis(1), lines.next_line()).await.is_err(), "unexpected abort command");
+        write.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), settle).await.unwrap().unwrap().unwrap().0.is_some());
+        drop(stop);
+    }
+
     #[tokio::test]
     async fn inflight_guard_releases_id_on_panic() {
         let ids = Arc::new(Mutex::new(std::collections::HashSet::from(["same".to_string()])));
@@ -3099,7 +3127,7 @@ mod tests {
         let mut events = speaker.speak("hello".into());
         assert!(tokio::time::timeout(Duration::from_millis(40), events.recv()).await.is_err());
         match tokio::time::timeout(Duration::from_secs(1), events.recv()).await.unwrap().unwrap() {
-            SpeakEvent::Error { code, message } => { assert_eq!(code, "unavailable"); assert_eq!(message, "brain is not running (run nova-core brain setup, then restart nova-core)"); }
+            SpeakEvent::Error { code, message } => { assert_eq!(code, "unavailable"); assert_eq!(message, "brain is not running (run nova-core brain setup)"); }
             _ => panic!("expected unavailable"),
         }
         assert!(events.recv().await.is_none());
