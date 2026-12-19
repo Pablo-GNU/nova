@@ -471,6 +471,17 @@ async fn brain_model_selection_for_other_models() {
 #[cfg(unix)]
 #[tokio::test]
 async fn brain_options_reports_actual_model_after_fallback() {
+    fallback_selection_retry("bad").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn selecting_different_model_after_fallback_clears_note_and_passes_model() {
+    fallback_selection_retry("good").await;
+}
+
+#[cfg(unix)]
+async fn fallback_selection_retry(selected: &str) {
     use std::os::unix::fs::PermissionsExt;
     let (tmp, _store, server, mut client) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |state| {
         std::fs::write(state.join("settings.json"), r#"{"persona":"neutral","brain_model":"p/bad","brain_thinking":"high"}"#).unwrap();
@@ -507,15 +518,19 @@ done
     let root = tmp.path().join("state/brain/root");
     std::fs::write(root.join("repaired"), "").unwrap();
     let restart = server.brain_restart_observer_for_test();
-    let model = nova_proto::ControlBrainModel { provider: "p".into(), model: "bad".into(), level: "high".into() };
+    let model = nova_proto::ControlBrainModel { provider: "p".into(), model: selected.into(), level: "high".into() };
     client.send(&Envelope::new("retry", "control", None, Message::ControlBrainModelSet(model.clone()))).await.unwrap();
-    let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
-    assert!(matches!(reply.message, Message::ControlBrainModelResult(v) if v == model));
+    loop {
+        let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+        if reply.r#ref.as_deref() != Some("retry") { continue; }
+        assert!(matches!(reply.message, Message::ControlBrainModelResult(v) if v == model));
+        break;
+    }
     tokio::time::timeout(Duration::from_secs(5), restart.notified()).await.expect("retry must request restart");
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let attempts = std::fs::read_to_string(root.join("attempts")).unwrap();
-            if attempts.lines().count() >= 5 { assert!(attempts.lines().last().unwrap().contains("--model p/bad --thinking high")); break; }
+            if attempts.lines().count() >= 5 { assert!(attempts.lines().last().unwrap().contains(&format!("--model p/{selected} --thinking high"))); break; }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         loop {
