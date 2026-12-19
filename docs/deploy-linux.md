@@ -87,7 +87,7 @@ For uninstall, stop and disable the relevant user unit with `systemctl --user di
 
 ## Troubleshooting
 
-A brain request can return `unavailable` for chat or `offline` for conversation operations. If the message says `brain is starting, try again in a moment`, retry after startup or a restart; repeated failures can be diagnosed in the core journal. If it says `brain is not running (run nova-core brain setup, then restart nova-core)`, the brain launcher is missing: run setup and restart core.
+A brain request can return `unavailable` for chat or `offline` for conversation operations. If the message says `brain is starting, try again in a moment`, retry after startup or a restart; repeated failures can be diagnosed in the core journal. If it says `brain keeps failing to start; check the nova-core journal`, repeated startup attempts have failed; inspect the core journal. If it says `brain is not running (run nova-core brain setup, then restart nova-core)`, the brain launcher is missing: run setup and restart core.
 
 Use `journalctl --user -u nova-core.service -b` or `journalctl --user -u nova-client.service -b`; check env addresses, certificate names, firewall and `systemctl --user status`. On a client, `nova-client --state-dir "$HOME/.local/state/nova-client" status` reports durable pairing state and fingerprints, not live connectivity. If the listener is unreachable it may already be bound to another core: compare its pinned fingerprint. If recovery is required, review the security consequences before `nova-client reset`; it rotates identity locally and does not revoke the old core certificate. See the client README for recovery. A stopped user manager may need linger or an active login.
 

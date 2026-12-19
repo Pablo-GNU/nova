@@ -33,6 +33,74 @@ async fn some(rx: &mut watch::Receiver<Option<nova_core::brain::client::BrainCli
 }
 
 #[tokio::test]
+async fn repeated_start_failures_stay_failing_until_ready() {
+    use nova_core::brain::supervisor::BrainStatus;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let dir = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(dir.path());
+        launcher(&env);
+        fs::write(env.launcher(), "#!/bin/sh\nexit 1\n").unwrap();
+        let (shutdown, rx) = watch::channel(false);
+        let supervisor = BrainSupervisor::start_with_backoff(env, rx, Duration::from_millis(20), Duration::from_millis(40), Duration::from_secs(300));
+        let mut status = supervisor.watch_status();
+        status.wait_for(|s| *s == BrainStatus::Failing).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(*status.borrow(), BrainStatus::Failing);
+        assert!(supervisor.client().is_none());
+        shutdown.send(true).unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn repeated_early_exits_after_ready_report_failing() {
+    use nova_core::brain::supervisor::BrainStatus;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let dir = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(dir.path());
+        launcher(&env);
+        fs::write(env.launcher(), r##"#!/bin/sh
+printf 'attempt\n' >> "$HOME/attempts"
+count=$(wc -l < "$HOME/attempts")
+if [ "$count" -gt 3 ]; then
+  while [ ! -f "$HOME/release" ]; do sleep 0.05; done
+fi
+IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+printf '{"id":%s,"type":"response","success":true,"data":{"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}}\n' "$id"
+exit 1
+"##).unwrap();
+        let (shutdown, rx) = watch::channel(false);
+        let supervisor = BrainSupervisor::start_with_backoff(env, rx, Duration::from_millis(20), Duration::from_millis(40), Duration::from_secs(300));
+        let mut status = supervisor.watch_status();
+        status.wait_for(|s| *s == BrainStatus::Failing).await.unwrap();
+        assert!(supervisor.client().is_none());
+        shutdown.send(true).unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn disappeared_launcher_changes_ready_to_not_setup() {
+    use nova_core::brain::supervisor::BrainStatus;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let dir = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(dir.path());
+        launcher(&env);
+        let path = env.launcher();
+        let moved = env.root.join("launcher-disabled");
+        let (shutdown, rx) = watch::channel(false);
+        let supervisor = BrainSupervisor::start_with_backoff(env, rx, Duration::from_millis(20), Duration::from_millis(40), Duration::from_secs(300));
+        let mut status = supervisor.watch_status();
+        status.wait_for(|s| *s == BrainStatus::Ready).await.unwrap();
+        let client = supervisor.client().unwrap();
+        fs::rename(path, moved).unwrap();
+        let _ = client.command(json!({"type":"crash"})).await;
+        status.wait_for(|s| *s == BrainStatus::NotSetUp).await.unwrap();
+        assert!(supervisor.client().is_none());
+        shutdown.send(true).unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn not_setup_stays_idle() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let dir = tempfile::tempdir().unwrap();

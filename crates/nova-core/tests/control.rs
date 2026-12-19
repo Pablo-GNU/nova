@@ -4493,6 +4493,33 @@ async fn unavailable_conversations_report_brain_status() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn crashing_brain_conversations_report_failure() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let (tmp, _store, server, mut c) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |dir| {
+        let launcher = nova_core::brain::BrainEnv::new(dir).launcher();
+        fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        fs::write(&launcher, "#!/bin/sh\nprintf 'attempt\\n' >> \"$HOME/crashes\"\nexit 1\n").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    }).await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while fs::read_to_string(tmp.path().join("state/brain/root/crashes")).map(|s| s.lines().count()).unwrap_or(0) < 4 { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    for (id, message) in [
+        ("list-failing", Message::ControlBrainList(nova_proto::ControlBrainList { cursor: None })),
+        ("new-failing", Message::ControlBrainNew(nova_proto::ControlBrainNew {})),
+    ] {
+        c.send(&Envelope::new(id, "control", None, message)).await.unwrap();
+        let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut c)).await.unwrap() else { panic!("expected error") };
+        assert_eq!(reply.r#ref.as_deref(), Some(id));
+        let Message::Error(error) = reply.message else { panic!("expected error") };
+        assert_eq!(error.code, nova_proto::ErrorCode::Offline);
+        assert_eq!(error.message, "brain keeps failing to start; check the nova-core journal");
+    }
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn slow_respawn_after_settle_timeout_reports_starting() {
     use std::{fs, os::unix::fs::PermissionsExt};
     let (tmp, _store, server, mut c) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |dir| {
@@ -4500,6 +4527,12 @@ async fn slow_respawn_after_settle_timeout_reports_starting() {
         let launcher = env.launcher();
         fs::create_dir_all(launcher.parent().unwrap()).unwrap();
         fs::write(&launcher, r##"#!/bin/sh
+if [ -f "$HOME/booted" ]; then
+  touch "$HOME/respawning"
+  while [ ! -f "$HOME/release" ]; do sleep 0.05; done
+else
+  touch "$HOME/booted"
+fi
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
@@ -4525,6 +4558,10 @@ done
     assert_eq!(reply.turn_id, Some(2));
     assert_eq!(reply.code.as_deref(), Some("unavailable"));
     assert_eq!(reply.message.as_deref(), Some("brain is starting, try again in a moment"));
+    tokio::time::timeout(Duration::from_secs(3), async { while !tmp.path().join("state/brain/root/respawning").exists() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+    assert!(server.brain().is_none());
+    fs::write(tmp.path().join("state/brain/root/release"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async { while server.brain().is_none() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
     server.shutdown().await;
 }
 

@@ -47,6 +47,7 @@ while IFS= read -r line; do
         touch "$HOME/seen"
         printf '{"id":%s,"type":"response","success":true,"data":{"isStreaming":false,"isCompacting":true,"autoCompactionEnabled":true}}\n' "$id"
       else
+        while [ ! -f "$HOME/release" ]; do sleep 0.05; done
         printf '{"id":%s,"type":"response","success":true,"data":{"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}}\n' "$id"
       fi ;;
     *get_last_assistant_text*) printf '{"id":%s,"type":"response","success":true,"data":{"text":"ok"}}\n' "$id" ;;
@@ -59,8 +60,49 @@ done
         while !env.root.join("seen").exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
         let response = request(&dir, json!({"id":1,"op":"brain.ask","message":"hello"})).await;
         assert_eq!(response, vec![json!({"id":1,"ok":false,"error":{"code":"unavailable","message":"brain is starting, try again in a moment"}})]);
+        fs::write(env.root.join("release"), "").unwrap();
         while server.brain().is_none() { tokio::time::sleep(Duration::from_millis(10)).await; }
         assert_eq!(request(&dir, json!({"id":2,"op":"brain.ask","message":"hello"})).await, vec![json!({"id":2,"ok":true,"event":"answer","text":"ok","aborted":false})]);
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn crashing_brain_reports_failure_then_recovers() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    use nova_core::brain::BrainEnv;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let env = BrainEnv::new(&dir);
+        let launcher = env.launcher();
+        fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        fs::write(&launcher, r##"#!/bin/sh
+printf 'attempt\n' >> "$HOME/attempts"
+count=$(wc -l < "$HOME/attempts")
+if [ "$count" -le 3 ]; then exit 1; fi
+while [ ! -f "$HOME/recover" ]; do sleep 0.05; done
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *get_state*) printf '{"id":%s,"type":"response","success":true,"data":{"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}}\n' "$id" ;;
+    *get_last_assistant_text*) printf '{"id":%s,"type":"response","success":true,"data":{"text":"ok"}}\n' "$id" ;;
+    *prompt*) printf '{"id":%s,"type":"response","success":true,"data":{"disposition":"handled"}}\n' "$id" ;;
+    *crash*) exit 1 ;;
+  esac
+done
+"##).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        while fs::read_to_string(env.root.join("attempts")).map(|s| s.lines().count()).unwrap_or(0) < 4 { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert_eq!(request(&dir, json!({"id":1,"op":"brain.ask","message":"hello"})).await, vec![json!({"id":1,"ok":false,"error":{"code":"unavailable","message":"brain keeps failing to start; check the nova-core journal"}})]);
+        fs::write(env.root.join("recover"), "").unwrap();
+        while server.brain().is_none() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert_eq!(request(&dir, json!({"id":2,"op":"brain.ask","message":"hello"})).await, vec![json!({"id":2,"ok":true,"event":"answer","text":"ok","aborted":false})]);
+        let _ = server.brain().unwrap().command(json!({"type":"crash"})).await;
+        while server.brain().is_some() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert_eq!(request(&dir, json!({"id":3,"op":"brain.ask","message":"hello"})).await, vec![json!({"id":3,"ok":false,"error":{"code":"unavailable","message":"brain is starting, try again in a moment"}})]);
         server.shutdown().await;
     }).await.unwrap();
 }

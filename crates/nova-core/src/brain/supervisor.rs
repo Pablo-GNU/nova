@@ -7,11 +7,19 @@ use tokio::{
     time::Instant,
 };
 
-/// Reason no client is currently available. A published client takes precedence.
+/// Supervisor state; a published client takes precedence over this status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrainStatus {
     NotSetUp,
     Starting,
+    Ready,
+    Failing,
+}
+
+const MAX_FAILED_STARTS: u32 = 3;
+
+fn launcher_status(env: &BrainEnv) -> BrainStatus {
+    if env.launcher().exists() { BrainStatus::Starting } else { BrainStatus::NotSetUp }
 }
 
 pub struct BrainSupervisor {
@@ -39,8 +47,7 @@ impl BrainSupervisor {
         healthy: Duration,
     ) -> Self {
         let (tx, clients) = watch::channel(None);
-        let initial_status = if env.launcher().exists() { BrainStatus::Starting } else { BrainStatus::NotSetUp };
-        let (status_tx, status) = watch::channel(initial_status);
+        let (status_tx, status) = watch::channel(launcher_status(&env));
         let restart = Arc::new(Notify::new());
         tokio::spawn(run(env, shutdown, tx, status_tx, restart.clone(), initial, max, healthy));
         Self { clients, status, restart }
@@ -78,24 +85,29 @@ async fn run(
             Ok(cwd) => env.root = cwd.join(&env.root),
             Err(error) => {
                 eprintln!("brain cannot resolve state directory: {error}");
+                status.send_replace(BrainStatus::Failing);
                 let _ = shutdown.wait_for(|v| *v).await;
                 return;
             }
         }
     }
-    if !env.launcher().exists() {
-        status.send_replace(BrainStatus::NotSetUp);
-        eprintln!("brain not set up; run nova-core brain setup");
-        let _ = shutdown.wait_for(|v| *v).await;
-        return;
-    }
-    status.send_replace(BrainStatus::Starting);
     let mut backoff = initial;
     let mut missing_prompt_logged = false;
+    let mut failed_starts = 0u32;
+    // A client can become ready briefly and still crash repeatedly before becoming healthy.
+    let mut early_exits = 0u32;
     loop {
         if *shutdown.borrow() {
             break;
         }
+        if launcher_status(&env) == BrainStatus::NotSetUp {
+            status.send_replace(BrainStatus::NotSetUp);
+            eprintln!("brain not set up; run nova-core brain setup");
+            let _ = shutdown.wait_for(|v| *v).await;
+            return;
+        }
+        let mut initialized = false;
+        let mut requested_restart = false;
         let started = Instant::now();
         match spawn(&env, &mut missing_prompt_logged) {
             Ok(mut child) => {
@@ -121,10 +133,16 @@ async fn run(
                 let stopping = tokio::select! {
                     result = client.check_state_and_compaction() => {
                         match result {
-                            Ok(_) => { tx.send_replace(Some(client.clone())); },
+                            Ok(_) => {
+                                initialized = true;
+                                failed_starts = 0;
+                                tx.send_replace(Some(client.clone()));
+                                status.send_replace(BrainStatus::Ready);
+                            },
                             Err(error) => {
                                 eprintln!("brain initialization failed: {error}");
                                 client.close_stdin();
+                                let _ = child.start_kill();
                             }
                         }
                         false
@@ -139,12 +157,14 @@ async fn run(
                         _ = async { let _ = shutdown.wait_for(|v| *v).await; } => true,
                         _ = restart.notified() => {
                             eprintln!("restarting unsettled brain");
+                            requested_restart = true;
                             backoff = initial;
                             if let Err(error) = child.kill().await { eprintln!("brain restart kill failed: {error}"); }
                             false
                         }
                     }
                 };
+                if initialized { status.send_replace(BrainStatus::Starting); }
                 tx.send_replace(None);
                 client.close_stdin();
                 if stopping {
@@ -161,6 +181,23 @@ async fn run(
                 }
             }
             Err(error) => eprintln!("brain spawn failed: {error}"),
+        }
+        if !initialized {
+            failed_starts = failed_starts.saturating_add(1);
+            early_exits = 0;
+        } else if requested_restart || started.elapsed() >= healthy {
+            early_exits = 0;
+        } else {
+            early_exits = early_exits.saturating_add(1);
+        }
+        if failed_starts >= MAX_FAILED_STARTS || early_exits >= MAX_FAILED_STARTS {
+            status.send_replace(BrainStatus::Failing);
+        }
+        if launcher_status(&env) == BrainStatus::NotSetUp {
+            status.send_replace(BrainStatus::NotSetUp);
+            eprintln!("brain not set up; run nova-core brain setup");
+            let _ = shutdown.wait_for(|v| *v).await;
+            return;
         }
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {},
