@@ -93,6 +93,7 @@ async fn run(
     }
     let mut backoff = initial;
     let mut missing_prompt_logged = false;
+    let mut missing_launcher_logged = false;
     let mut failed_starts = 0u32;
     // A client can become ready briefly and still crash repeatedly before becoming healthy.
     let mut early_exits = 0u32;
@@ -102,9 +103,23 @@ async fn run(
         }
         if launcher_status(&env) == BrainStatus::NotSetUp {
             status.send_replace(BrainStatus::NotSetUp);
-            eprintln!("brain not set up; run nova-core brain setup");
-            let _ = shutdown.wait_for(|v| *v).await;
-            return;
+            if !missing_launcher_logged {
+                eprintln!("brain not set up; run nova-core brain setup");
+                missing_launcher_logged = true;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {},
+                _ = shutdown.wait_for(|v| *v) => break,
+            }
+            backoff = backoff.saturating_mul(2).min(max);
+            continue;
+        }
+        if missing_launcher_logged || *status.borrow() == BrainStatus::NotSetUp {
+            missing_launcher_logged = false;
+            failed_starts = 0;
+            early_exits = 0;
+            backoff = initial;
+            status.send_replace(BrainStatus::Starting);
         }
         let mut initialized = false;
         let mut requested_restart = false;
@@ -195,9 +210,10 @@ async fn run(
         }
         if launcher_status(&env) == BrainStatus::NotSetUp {
             status.send_replace(BrainStatus::NotSetUp);
-            eprintln!("brain not set up; run nova-core brain setup");
-            let _ = shutdown.wait_for(|v| *v).await;
-            return;
+            if !missing_launcher_logged {
+                eprintln!("brain not set up; run nova-core brain setup");
+                missing_launcher_logged = true;
+            }
         }
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {},

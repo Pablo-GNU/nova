@@ -82,6 +82,10 @@ async fn crashing_brain_reports_failure_then_recovers() {
 printf 'attempt\n' >> "$HOME/attempts"
 count=$(wc -l < "$HOME/attempts")
 if [ "$count" -le 3 ]; then exit 1; fi
+if [ "$count" -gt 4 ]; then
+  touch "$HOME/respawning"
+  while [ ! -f "$HOME/restart_release" ]; do sleep 0.05; done
+fi
 while [ ! -f "$HOME/recover" ]; do sleep 0.05; done
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
@@ -103,6 +107,10 @@ done
         let _ = server.brain().unwrap().command(json!({"type":"crash"})).await;
         while server.brain().is_some() { tokio::time::sleep(Duration::from_millis(10)).await; }
         assert_eq!(request(&dir, json!({"id":3,"op":"brain.ask","message":"hello"})).await, vec![json!({"id":3,"ok":false,"error":{"code":"unavailable","message":"brain is starting, try again in a moment"}})]);
+        while !env.root.join("respawning").exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert!(server.brain().is_none());
+        fs::write(env.root.join("restart_release"), "").unwrap();
+        while server.brain().is_none() { tokio::time::sleep(Duration::from_millis(10)).await; }
         server.shutdown().await;
     }).await.unwrap();
 }

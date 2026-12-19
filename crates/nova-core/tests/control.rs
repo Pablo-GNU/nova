@@ -4663,6 +4663,52 @@ async fn shutdown_interrupts_foreign_run_wait() {
     drop(w);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn settle_timeout_reports_supervisor_failure_or_missing_launcher() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    for failing in [false, true] {
+        let (tmp, _store, server, mut c) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, move |dir| {
+            if failing {
+                let launcher = nova_core::brain::BrainEnv::new(dir).launcher();
+                fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+                fs::write(&launcher, "#!/bin/sh\nprintf 'attempt\\n' >> \"$HOME/crashes\"\nexit 1\n").unwrap();
+                fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }).await;
+        if failing {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while fs::read_to_string(tmp.path().join("state/brain/root/crashes")).map(|s| s.lines().count()).unwrap_or(0) < 4 { tokio::time::sleep(Duration::from_millis(10)).await; }
+            }).await.unwrap();
+        }
+        server.set_brain_settle_timeout_for_test(Duration::from_millis(100));
+        server.set_foreign_run_wait_for_test(Duration::from_millis(100));
+        let (brain, fake) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(brain);
+        let brain = nova_core::brain::client::BrainClient::new(r, w);
+        server.set_brain_for_test(brain.clone());
+        let run = tokio::spawn(async move { brain.command(serde_json::json!({"type":"prompt","message":"foreign"})).await });
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+        run.await.unwrap().unwrap();
+        send_turn(&mut c, "user", None).await;
+        assert_eq!(turn_event(&mut c, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
+        let abort: serde_json::Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(3), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+        assert_eq!(abort["type"], "abort");
+        let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut c)).await.unwrap() else { panic!("expected reply") };
+        let Message::ControlTextReply(reply) = reply.message else { panic!("expected text reply") };
+        assert_eq!(reply.turn_id, Some(1));
+        assert_eq!(reply.code.as_deref(), Some("unavailable"));
+        let expected = if failing { "brain keeps failing to start; check the nova-core journal" } else { "brain is not running (run nova-core brain setup, then restart nova-core)" };
+        assert_eq!(reply.message.as_deref(), Some(expected));
+        drop(w);
+        server.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn stuck_foreign_run_restarts_and_unblocks_turn() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

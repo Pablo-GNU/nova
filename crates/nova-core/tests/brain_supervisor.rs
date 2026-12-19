@@ -13,6 +13,10 @@ fn launcher(env: &BrainEnv) {
     file.write_all(r##"#!/bin/sh
 printf 'spawn\n' >> "$HOME/count"
 printf '%s\n' "$@" > "$HOME/args"
+if [ -f "$HOME/gate" ]; then
+  touch "$HOME/waiting"
+  while [ ! -f "$HOME/release" ]; do sleep 0.01; done
+fi
 while IFS= read -r line; do
   case "$line" in
     *crash*) exit 7 ;;
@@ -92,10 +96,20 @@ async fn disappeared_launcher_changes_ready_to_not_setup() {
         let mut status = supervisor.watch_status();
         status.wait_for(|s| *s == BrainStatus::Ready).await.unwrap();
         let client = supervisor.client().unwrap();
-        fs::rename(path, moved).unwrap();
+        fs::rename(&path, &moved).unwrap();
         let _ = client.command(json!({"type":"crash"})).await;
         status.wait_for(|s| *s == BrainStatus::NotSetUp).await.unwrap();
         assert!(supervisor.client().is_none());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*status.borrow(), BrainStatus::NotSetUp);
+        fs::write(moved.parent().unwrap().join("gate"), "").unwrap();
+        fs::rename(&moved, &path).unwrap();
+        status.wait_for(|s| *s == BrainStatus::Starting).await.unwrap();
+        while !moved.parent().unwrap().join("waiting").exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert!(supervisor.client().is_none());
+        fs::write(moved.parent().unwrap().join("release"), "").unwrap();
+        status.wait_for(|s| *s == BrainStatus::Ready).await.unwrap();
+        assert!(supervisor.client().unwrap().command(json!({"type":"get_state"})).await.is_ok());
         shutdown.send(true).unwrap();
     }).await.unwrap();
 }
@@ -113,6 +127,23 @@ async fn not_setup_stays_idle() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn initially_missing_launcher_recovers_after_installation() {
+    use nova_core::brain::supervisor::BrainStatus;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let dir = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(dir.path());
+        let (shutdown, rx) = watch::channel(false);
+        let supervisor = BrainSupervisor::start_with_backoff(BrainEnv::new(dir.path()), rx, Duration::from_millis(20), Duration::from_millis(40), Duration::from_secs(300));
+        let mut status = supervisor.watch_status();
+        assert_eq!(*status.borrow(), BrainStatus::NotSetUp);
+        launcher(&env);
+        status.wait_for(|s| *s == BrainStatus::Ready).await.unwrap();
+        assert!(supervisor.client().unwrap().command(json!({"type":"get_state"})).await.is_ok());
+        shutdown.send(true).unwrap();
+    }).await.unwrap();
 }
 
 #[tokio::test]
