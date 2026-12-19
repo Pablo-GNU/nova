@@ -30,6 +30,21 @@ fn structured_options_round_trip_and_bounds() {
 }
 
 #[test]
+fn attention_update_only_is_critical_and_limited_to_waiting_items() {
+    let mut envelope = json!({"v":1,"id":"a","node":"node","type":"attention.event","crit":["update_only"],"payload":{"session":"s","kind":"needs_you","title":"t","cwd":"/tmp","since":42,"update_only":true}});
+    let decoded = decode_frame(&envelope.to_string()).unwrap();
+    assert_eq!(decoded.refusal(), None);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&encode_frame(&decoded).unwrap()).unwrap()["payload"]["update_only"], true);
+    envelope["payload"]["kind"] = json!("cleared");
+    assert_eq!(decode_frame(&envelope.to_string()).unwrap().refusal(), Some(ErrorCode::Invalid));
+    envelope["payload"]["kind"] = json!("needs_you");
+    envelope["payload"].as_object_mut().unwrap().remove("update_only");
+    envelope.as_object_mut().unwrap().remove("crit");
+    let encoded = encode_frame(&decode_frame(&envelope.to_string()).unwrap()).unwrap();
+    assert!(serde_json::from_str::<serde_json::Value>(&encoded).unwrap()["payload"].get("update_only").is_none());
+}
+
+#[test]
 fn control_attention_item_round_trips_question_and_options() {
     let payload = json!({"items":[{"id":1,"node":"n","session":"s","kind":"needs_you","title":"Session","cwd":"/tmp","detail":"¿Cuál? 🐈","question_id":"q","options":[" rojo ","azúl 🐈"],"since":42,"created_at":42,"updated_at":42}],"counts":{"needs_you":1,"failed":0,"finished":0,"notice":0,"attention":1}});
     let input = json!({"v":1,"id":"a","node":"core","type":"control.attention.list.result","ref":"request","payload":payload});

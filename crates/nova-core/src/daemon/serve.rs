@@ -2601,6 +2601,9 @@ fn process_inbound_authorized(
                     resolution: None,
                 };
                 let existing = store.open_attention(node, &event.session, kind)?;
+                if event.update_only && existing.as_ref().is_none_or(|old| old.since != item.since) {
+                    return Ok(false);
+                }
                 changed |= existing.as_ref().is_none_or(|old| {
                     old.title != item.title
                         || old.cwd != item.cwd

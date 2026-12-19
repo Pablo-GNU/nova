@@ -512,6 +512,13 @@ Clients should reconcile with `control.attention.list` after reconnecting or
 losing events. Clients must not assume that a missing question or options
 means the session has no pending question.
 
+A node's enriched `attention.event` uses `update_only: true` and names
+`update_only` in the envelope's `crit` list. Core updates only an open
+`needs_you` item for the same node, session and `since`; a late enrichment
+never creates a new item. Older cores that do not understand the critical field
+refuse the enrichment rather than recreating a withdrawn item. Ordinary
+attention events omit the field.
+
 `control.attention.answer` accepts `attention_id` and `value` (selected option
 or free text). Core re-reads the owning session before routing the answer and
 returns `control.attention.answer.result` with `ok` only on confirmed success.

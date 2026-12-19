@@ -63,8 +63,20 @@ pub fn list(shared: &Shared, all: bool) -> Result<Value, ServiceError> {
 }
 
 pub async fn answer(shared: &Shared, actor: &Actor, id: i64, value: String) -> Result<(), ServiceError> {
-    static ANSWERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _answer_guard = ANSWERS.lock().await;
+    static ANSWERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(usize, i64), std::sync::Weak<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
+    let answer_lock = {
+        let mut locks = ANSWERS.get_or_init(Default::default).lock().map_err(|_| lock_error())?;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let key = (std::sync::Arc::as_ptr(shared) as usize, id);
+        if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+            lock
+        } else {
+            let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+            locks.insert(key, std::sync::Arc::downgrade(&lock));
+            lock
+        }
+    };
+    let _answer_guard = answer_lock.lock().await;
     let item = {
         let guard = shared.lock().map_err(|_| lock_error())?;
         let item = guard.0.get_attention(id)?;
@@ -82,7 +94,11 @@ pub async fn answer(shared: &Shared, actor: &Actor, id: i64, value: String) -> R
     if result["ok"] != true {
         return Err(ServiceError { code: "invalid".into(), message: "session answer unconfirmed".into() });
     }
-    update(shared, actor, id, "resolved", None)?;
+    if let Err(error) = update(shared, actor, id, "resolved", None) {
+        let cleared = error.code == "invalid" && shared.lock().map_err(|_| lock_error())?.0.get_attention(id)
+            .is_ok_and(|item| item.resolved_at.is_some() && item.resolution.as_deref() == Some("cleared"));
+        if !cleared { return Err(error); }
+    }
     Ok(())
 }
 

@@ -117,7 +117,7 @@ messages! {
     SessionAnswerVerifiedResult(SessionAnswerResult) = "session.answer.verified.result" ["ok"],
     SessionClose(SessionClose) = "session.close" ["session"],
     SessionCloseResult(SessionCloseResult) = "session.close.result" ["ok"],
-    AttentionEvent(AttentionEvent) = "attention.event" ["session", "kind", "title", "cwd", "since", "detail", "question_id", "options"],
+    AttentionEvent(AttentionEvent) = "attention.event" ["session", "kind", "title", "cwd", "since", "detail", "question_id", "options", "update_only"],
     ControlListenStart(ControlListenStart) = "control.listen.start" ["format", "rate", "channels", "max_ms"],
     ControlListenCancel(ControlListenCancel) = "control.listen.cancel" ["stream_id"],
     ControlSpeakCancel(ControlSpeakCancel) = "control.speak.cancel" ["stream_id"],
@@ -475,6 +475,8 @@ pub struct AttentionEvent {
     pub question_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub update_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

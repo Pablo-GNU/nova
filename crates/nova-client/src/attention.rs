@@ -41,6 +41,7 @@ pub fn attention_changes(before: &[SessionInfo], after: &[SessionInfo]) -> Vec<A
                 detail: None,
                 question_id: None,
                 options: None,
+                update_only: false,
             });
         }
     }
@@ -209,6 +210,7 @@ async fn watch_socket_inner(
                         match result {
                             Ok(fields) => {
                                 (event.detail, event.question_id, event.options) = fields;
+                                event.update_only = true;
                                 send_for_minor(&handler, event, &minor).await;
                             }
                             Err(error) => eprintln!("attention question retrieval failed for session {}: {error}", event.session),
@@ -227,13 +229,14 @@ async fn watch_socket_inner(
                     let due: Vec<_> = pending.iter().filter(|(_, (_, deadline, _, _))| *deadline <= now).map(|(id, _)| id.clone()).collect();
                     for id in due {
                         let (session, _, _, saw_nonwaiting) = pending.remove(&id).unwrap();
+                        let Some(&version) = generations.get(&id) else { continue };
                         let before: Vec<_> = committed.get(&id).cloned().into_iter().collect();
                         if saw_nonwaiting && session.state.as_str() == Some("waiting") && before.first().is_some_and(|s| s.state.as_str() == Some("waiting")) {
                             send_for_minor(&handler, make_event(&session, AttentionKind::Cleared), &minor).await;
-                            send_watched(&handler, make_event(&session, AttentionKind::NeedsYou), &minor, generations[&id], &fetched_tx).await;
+                            send_watched(&handler, make_event(&session, AttentionKind::NeedsYou), &minor, version, &fetched_tx).await;
                         } else {
                             for event in attention_changes(&before, std::slice::from_ref(&session)) {
-                                send_watched(&handler, event, &minor, generations[&id], &fetched_tx).await;
+                                send_watched(&handler, event, &minor, version, &fetched_tx).await;
                             }
                         }
                         committed.insert(id, session);
@@ -310,8 +313,10 @@ async fn send(handler: &crate::Handler, mut event: AttentionEvent) {
             detail.truncate(end);
         }
     }
+    let update_only = event.update_only;
     let mut envelope = handler.reply("", nova_proto::Message::AttentionEvent(event));
     envelope.r#ref = None;
+    if update_only { envelope.crit = Some(vec!["update_only".into()]); }
     if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
         handler.outbound.try_send(envelope)
     {
@@ -343,25 +348,34 @@ async fn send_watched(
     if needs_fetch {
         let fetched = fetched.clone();
         tokio::spawn(async move {
-            let request = nova_proto::Message::SessionRead(nova_proto::SessionRead {
-                session: event.session.clone(), since_seq: None, max: None,
-            });
-            let result = match tokio::time::timeout(std::time::Duration::from_secs(10), crate::sessions::dispatch(request)).await {
-                Ok(Ok(nova_proto::Message::SessionReadResult(read))) if read.state == "waiting" => {
-                    match read.questions.last() {
-                        Some(question) => {
-                            let fields = crate::sessions::question_fields(question);
-                            if fields.0.is_some() && fields.1.is_some() { Ok(fields) }
-                            else { Err("question text or id unavailable".into()) }
+            for attempt in 0..3 {
+                let request = nova_proto::Message::SessionRead(nova_proto::SessionRead {
+                    session: event.session.clone(), since_seq: None, max: None,
+                });
+                let result = match tokio::time::timeout(std::time::Duration::from_secs(10), crate::sessions::dispatch(request)).await {
+                    Ok(Ok(nova_proto::Message::SessionReadResult(read))) if read.state == "waiting" => {
+                        match read.questions.last() {
+                            Some(question) => {
+                                let fields = crate::sessions::question_fields(question);
+                                if fields.0.is_some() && fields.1.is_some() { Ok(fields) }
+                                else { Err("question text or id unavailable".into()) }
+                            }
+                            None => Err("no pending question in session snapshot".into()),
                         }
-                        None => Err("no pending question in session snapshot".into()),
+                    }
+                    Ok(Ok(_)) => Err("session no longer waiting".into()),
+                    Ok(Err((_, error))) => Err(error),
+                    Err(_) => Err("session read timed out".into()),
+                };
+                match result {
+                    Ok(fields) => { let _ = fetched.send((event, generation, Ok(fields))); return; }
+                    Err(error) => {
+                        eprintln!("attention question retrieval failed for session {}: {error}", event.session);
+                        if attempt == 2 || fetched.is_closed() { return; }
+                        tokio::time::sleep(std::time::Duration::from_secs(1 << attempt)).await;
                     }
                 }
-                Ok(Ok(_)) => Err("session no longer waiting".into()),
-                Ok(Err((_, error))) => Err(error),
-                Err(_) => Err("session read timed out".into()),
-            };
-            let _ = fetched.send((event, generation, result));
+            }
         });
     }
 }
