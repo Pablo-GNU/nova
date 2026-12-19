@@ -1473,7 +1473,14 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
         return;
     }
     let (pcm_tx, mut pcm_rx) = mpsc::channel(4);
-    let synth = speech.tts.synthesize_stream(&text, None, None, pcm_tx);
+    let synth = async {
+        let language = crate::services::speech::tts::guess_language(&text);
+        for chunk in crate::services::speech::tts::speech_chunks(&text) {
+            speech.tts.synthesize_stream(&chunk, Some(language), None, pcm_tx.clone()).await?;
+        }
+        drop(pcm_tx);
+        Ok::<(), crate::services::ServiceError>(())
+    };
     tokio::pin!(synth);
     let mut result = None;
     let mut pending: Option<Vec<u8>> = None;
@@ -1502,7 +1509,9 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
             }
         }
     }
-    let error = match result { Some(result) => result.is_err(), None => synth.await.is_err() };
+    let result = match result { Some(result) => result, None => synth.await };
+    if let Err(error) = &result { eprintln!("speak {stream_id}: synthesis failed: {}", error.message); }
+    let error = result.is_err() && pending.is_none() && seq == 0;
     if !error {
         let payload = pending.unwrap_or_default();
         sent += payload.len() as u64;
@@ -1542,6 +1551,7 @@ async fn control_connection(
     let mut voice_out = false;
     let mut speak_next = 1u32;
     let mut speak_active: Option<(u32, JoinHandle<()>)> = None;
+    let mut speak_queue = std::collections::VecDeque::<(u64, String)>::new();
     let (speak_tx, mut speak_rx) = mpsc::channel(8);
     let replaced = Arc::new(Notify::new());
     let revoked = Arc::new(Notify::new());
@@ -1632,6 +1642,13 @@ async fn control_connection(
         }};
     }
     let reason = loop {
+        if speak_active.is_none() {
+            if let Some((turn_id, text)) = speak_queue.pop_front() {
+                let sid = speak_next;
+                let Some(next) = speak_next.checked_add(1) else { break "speak stream ids exhausted" }; speak_next = next;
+                speak_active = Some((sid, tokio::spawn(speak_audio(speech.clone(), speak_tx.clone(), sid, turn_id, text, frame_limit))));
+            }
+        }
         tokio::select! {
             biased;
             _ = shutdown.changed() => break "shutdown",
@@ -1708,7 +1725,7 @@ async fn control_connection(
                                 if let Err(error) = priority_sender.try_send(reply) { eprintln!("control {id}: warning: voice set advisory dropped: {error}"); }
                             } else {
                                 voice_out = set.speak;
-                                if !voice_out { if let Some((sid, task)) = speak_active.take() { task.abort(); if let Err(error) = priority_sender.try_send(speak_end(sid, Some("cancelled"))) { eprintln!("control {id}: warning: cancelled speak end for {sid} dropped: {error}"); } } }
+                                if !voice_out { speak_queue.clear(); if let Some((sid, task)) = speak_active.take() { task.abort(); if let Err(error) = priority_sender.try_send(speak_end(sid, Some("cancelled"))) { eprintln!("control {id}: warning: cancelled speak end for {sid} dropped: {error}"); } } }
                             }
                             continue;
                         }
@@ -1743,6 +1760,8 @@ async fn control_connection(
                             };
                             match result {
                                 Ok((stream_id, max_secs)) => {
+                                    speak_queue.clear();
+                                    if let Some((sid, task)) = speak_active.take() { task.abort(); if let Err(error) = priority_sender.try_send(speak_end(sid, Some("superseded"))) { eprintln!("control {id}: warning: superseded speak end for {sid} dropped: {error}"); } }
                                     let speech = speech.clone();
                                     let delay = *stt_probe_delay.lock().unwrap_or_else(|e| e.into_inner());
                                     probe = Some(tokio::spawn(async move {
@@ -1807,6 +1826,9 @@ async fn control_connection(
                                 let prefix = if code == nova_proto::ErrorCode::Busy { "busy" } else { "error" };
                                 let reply = Envelope::new(format!("{prefix}-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: error.message, r#ref: Some(request_id) }));
                                 if priority_sender.try_send(reply).is_err() { break "busy reply delivery failed"; }
+                            } else {
+                                speak_queue.clear();
+                                if let Some((sid, task)) = speak_active.take() { task.abort(); if let Err(error) = priority_sender.try_send(speak_end(sid, Some("superseded"))) { eprintln!("control {id}: warning: superseded speak end for {sid} dropped: {error}"); } }
                             }
                             continue;
                         }
@@ -1891,15 +1913,13 @@ async fn control_connection(
             reply = receiver.recv() => match reply {
                 Some(reply) => {
                     let speak = match &reply.message {
-                        Message::ControlTextReply(r) if voice_out && r.kind == nova_proto::ControlTextReplyKind::Final && r.aborted != Some(true) => r.turn_id.zip(r.text.as_ref().filter(|t| !t.is_empty()).map(|t| t.chars().take(2000).collect::<String>())),
+                        Message::ControlTextReply(r) if voice_out && r.kind == nova_proto::ControlTextReplyKind::Final && r.aborted != Some(true) => r.turn_id.zip(r.text.as_ref().filter(|t| !t.is_empty()).cloned()),
                         _ => None,
                     };
                     if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&reply)).await, Ok(Ok(()))) { break "delivery failed"; }
                     if let Some((turn_id, text)) = speak {
-                        if let Some((sid, task)) = speak_active.take() { task.abort(); if let Err(error) = priority_sender.try_send(speak_end(sid, Some("superseded"))) { eprintln!("control {id}: warning: superseded speak end for {sid} dropped: {error}"); } }
-                        let sid = speak_next;
-                        let Some(next) = speak_next.checked_add(1) else { break "speak stream ids exhausted" }; speak_next = next;
-                        speak_active = Some((sid, tokio::spawn(speak_audio(speech.clone(), speak_tx.clone(), sid, turn_id, text, frame_limit))));
+                        if speak_queue.len() == 3 { speak_queue.pop_front(); eprintln!("control {id}: dropping oldest queued speech"); }
+                        speak_queue.push_back((turn_id, text));
                     }
                 },
                 None => break "disconnected",

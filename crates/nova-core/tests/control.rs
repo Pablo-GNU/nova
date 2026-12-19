@@ -892,6 +892,68 @@ async fn spoken_start(client: &mut nova_link::Session) -> u32 {
     }).await.unwrap()
 }
 
+fn custom_spoken_brain(server: &serve::ServeHandle, text: String) -> tokio::task::JoinHandle<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (brain, fake) = tokio::io::duplex(16384);
+    let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake);
+        let mut lines = BufReader::new(r).lines();
+        let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        for event in [serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}), serde_json::json!({"type":"agent_settled","aborted":false})] {
+            w.write_all(format!("{event}\n").as_bytes()).await.unwrap();
+        }
+        let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":last["id"],"success":true,"data":{"text":text}})).as_bytes()).await.unwrap();
+    })
+}
+
+#[tokio::test]
+async fn esp_long_reply_synthesizes_every_chunk_in_one_stream() {
+    let (record, mut recorded) = tokio::sync::mpsc::unbounded_channel();
+    let (port, tts) = fake_tts_recording(Some(record)).await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let text = format!("{}{}", "Hola mundo. ".repeat(140), "Otra frase. ".repeat(140)).trim_end().to_owned();
+    assert!(text.chars().count() > 3000);
+    let brain = custom_spoken_brain(&server, text.clone());
+    voice_set(&mut client, true).await; send_turn(&mut client, "long-reply", None).await;
+    spoken_final(&mut client).await; let sid = spoken_start(&mut client).await;
+    let (mut seq, mut bytes, mut last) = (0, 0, 0);
+    tokio::time::timeout(Duration::from_secs(12), async { loop { match client.next().await.unwrap() {
+        Event::Frame(frame) => { assert_eq!(frame.stream_id, sid); assert_eq!(frame.seq, seq); seq += 1; bytes += frame.payload.len(); if frame.last { last += 1; } },
+        Event::Message(e) => if let Message::ControlSpeakEnd(end) = e.message { assert_eq!(end.stream_id, sid); assert_eq!(end.reason, None); break; },
+        _ => {}
+    } } }).await.unwrap();
+    let mut chunks = Vec::new(); while let Ok(chunk) = recorded.try_recv() { chunks.push(chunk); }
+    assert!(chunks.len() > 1); assert!(chunks.iter().all(|c| c.chars().count() <= 2000));
+    assert_eq!(chunks.join(" "), text); assert_eq!(bytes, chunks.len() * 96000); assert_eq!(last, 1);
+    brain.await.unwrap(); tts.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn esp_midstream_tts_error_finishes_last_frame() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tts = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap(); let (r, mut w) = stream.into_split();
+        let _ = BufReader::new(r).lines().next_line().await;
+        w.write_all(b"{\"type\":\"audio-start\",\"data\":{\"rate\":16000,\"width\":2,\"channels\":1}}\n{\"type\":\"audio-chunk\",\"payload_length\":4}\n\0\0\0\0").await.unwrap();
+    });
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let brain = spoken_test_brain(&server);
+    voice_set(&mut client, true).await; send_turn(&mut client, "partial-tts", None).await;
+    spoken_final(&mut client).await; let sid = spoken_start(&mut client).await;
+    let mut last = false;
+    tokio::time::timeout(Duration::from_secs(5), async { loop { match client.next().await.unwrap() {
+        Event::Frame(frame) => { assert_eq!(frame.stream_id, sid); if frame.last { assert!(!frame.payload.is_empty()); last = true; } },
+        Event::Message(e) => if let Message::ControlSpeakEnd(end) = e.message { assert_eq!(end.stream_id, sid); assert_eq!(end.reason, None); assert!(last); break; },
+        _ => {}
+    } } }).await.unwrap();
+    brain.abort(); tts.await.unwrap(); server.shutdown().await;
+}
+
 #[tokio::test]
 async fn esp_voice_off_has_no_speech() {
     let (port, tts) = fake_tts().await;

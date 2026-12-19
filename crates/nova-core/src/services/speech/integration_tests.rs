@@ -83,6 +83,48 @@ async fn streaming_matches_buffered_across_chunk_boundaries() {
     }
 }
 
+#[tokio::test]
+async fn streaming_tts_backpressure_does_not_consume_idle_timeout() {
+    let (listener, endpoint) = listener().await;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let _ = read_event(&mut BufReader::new(r)).await.unwrap();
+        write_event(&mut w, "audio-start", json!({"rate":16000,"width":2,"channels":1}), &[]).await.unwrap();
+        for _ in 0..6 { write_event(&mut w, "audio-chunk", json!({}), &[0; 320]).await.unwrap(); }
+        write_event(&mut w, "audio-stop", json!({}), &[]).await.unwrap();
+    });
+    let mut config = config::TtsConfig::default(); config.endpoint = endpoint;
+    let tts = Tts::Wyoming(WyomingTts::new(config));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let producer = tokio::spawn(async move { tts.synthesize_stream("hello", None, None, tx).await });
+    let mut samples = rx.recv().await.unwrap().samples.len();
+    tokio::time::sleep(std::time::Duration::from_secs(21)).await;
+    while let Some(pcm) = rx.recv().await { samples += pcm.samples.len(); }
+    producer.await.unwrap().unwrap();
+    assert_eq!(samples, 960);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn streaming_tts_accepts_more_than_sixty_seconds() {
+    let (listener, endpoint) = listener().await;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap(); let (r, mut w) = stream.into_split();
+        let _ = read_event(&mut BufReader::new(r)).await.unwrap();
+        write_event(&mut w, "audio-start", json!({"rate":100,"width":2,"channels":1}), &[]).await.unwrap();
+        write_event(&mut w, "audio-chunk", json!({}), &vec![0; 12200]).await.unwrap();
+        write_event(&mut w, "audio-stop", json!({}), &[]).await.unwrap();
+    });
+    let mut config = config::TtsConfig::default(); config.endpoint = endpoint;
+    let tts = Tts::Wyoming(WyomingTts::new(config));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (result, samples) = tokio::join!(tts.synthesize_stream("hello", None, None, tx), async {
+        let mut n = 0; while let Some(pcm) = rx.recv().await { n += pcm.samples.len(); } n
+    });
+    result.unwrap(); assert_eq!(samples, 61 * 16000); server.await.unwrap();
+}
+
 #[test]
 fn config_defaults_invalid_and_loopback() {
     let dir = tempfile::tempdir().unwrap();

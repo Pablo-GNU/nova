@@ -11,6 +11,27 @@ pub fn guess_language(text: &str) -> &'static str {
     let lower = text.to_lowercase();
     if lower.chars().any(|c| "áéíóúüñ¿¡".contains(c)) || lower.split(|c: char| !c.is_alphabetic()).any(|w| matches!(w, "el" | "la" | "los" | "las" | "que" | "de" | "hola" | "una" | "por" | "gracias")) { "es" } else { "en" }
 }
+pub(crate) fn speech_chunks(text: &str) -> Vec<String> {
+    let language = guess_language(text);
+    let normalized = super::text::normalize(text, language);
+    let mut remaining = normalized.as_str();
+    let mut chunks = Vec::new();
+    while !remaining.is_empty() {
+        let cap = remaining.char_indices().nth(2000).map(|(i, _)| i).unwrap_or(remaining.len());
+        if cap == remaining.len() { chunks.push(remaining.to_owned()); break; }
+        let prefix = &remaining[..cap];
+        let boundary = prefix.char_indices().filter_map(|(i, c)| {
+            let end = i + c.len_utf8();
+            (matches!(c, '.' | '!' | '?' | '…') && remaining[end..].chars().next().is_none_or(char::is_whitespace)).then_some(end)
+        }).last().or_else(|| prefix.char_indices().filter_map(|(i, c)| (c == ',').then_some(i + c.len_utf8())).last())
+          .or_else(|| prefix.char_indices().filter_map(|(i, c)| c.is_whitespace().then_some(i)).last())
+          .filter(|&n| n > 0).unwrap_or(cap);
+        chunks.push(remaining[..boundary].trim().to_owned());
+        remaining = remaining[boundary..].trim_start();
+    }
+    chunks
+}
+
 impl Tts {
     pub async fn health(&self) -> Result<(), ServiceError> { let Self::Wyoming(p) = self; connect(&p.config.endpoint).await.map(|_| ()) }
     pub async fn synthesize_stream(&self, text: &str, lang: Option<&str>, voice: Option<&str>, tx: tokio::sync::mpsc::Sender<Pcm>) -> Result<(), ServiceError> {
@@ -21,12 +42,12 @@ impl Tts {
         if text.is_empty() { return Ok(()); }
         let name = voice.or_else(|| p.config.voices.get(language).map(String::as_str)).or_else(|| p.config.voices.get(&p.config.default_language).map(String::as_str)).ok_or_else(|| error("invalid", "no configured voice"))?;
         let stream = connect(&p.config.endpoint).await?;
-        tokio::time::timeout(Duration::from_secs(20), async {
+        {
             let (r, mut w) = stream.into_split(); let mut r = BufReader::new(r);
-            write_event(&mut w, "synthesize", json!({"text":text,"voice":{"name":name}}), &[]).await.map_err(|e| error("internal", e))?;
-            let mut rate = None; let mut total = 0usize; let mut resampler = None; let mut emitted = false;
+            tokio::time::timeout(Duration::from_secs(20), write_event(&mut w, "synthesize", json!({"text":text,"voice":{"name":name}}), &[])).await.map_err(|_| error("timeout", "TTS timed out"))?.map_err(|e| error("internal", e))?;
+            let mut rate = None; let mut resampler = None; let mut emitted = false;
             loop {
-                let event = read_event(&mut r).await.map_err(|e| error("internal", e))?;
+                let event = tokio::time::timeout(Duration::from_secs(20), read_event(&mut r)).await.map_err(|_| error("timeout", "TTS timed out"))?.map_err(|e| error("internal", e))?;
                 match event.kind.as_str() {
                     "audio-start" => {
                         let n = event.data.get("rate").and_then(|v| v.as_u64()).filter(|&v| v > 0 && v <= 192000).ok_or_else(|| error("internal", "invalid audio rate"))? as u32;
@@ -35,9 +56,8 @@ impl Tts {
                         resampler = Some(super::resample::StreamingResampler::new(n, p.config.out_rate));
                     }
                     "audio-chunk" => {
-                        let input_rate = rate.ok_or_else(|| error("internal", "audio before start"))?;
-                        total = total.checked_add(event.payload.len()/2).ok_or_else(|| error("internal", "invalid or oversized audio"))?;
-                        if event.payload.len() % 2 != 0 || total > input_rate as usize * 60 { return Err(error("internal", "invalid or oversized audio")); }
+                        rate.ok_or_else(|| error("internal", "audio before start"))?;
+                        if event.payload.len() % 2 != 0 { return Err(error("internal", "invalid audio")); }
                         let input: Vec<i16> = event.payload.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
                         let samples = resampler.as_mut().expect("audio start initializes resampler").push(&input, false);
                         if !samples.is_empty() { tx.send(Pcm { rate: p.config.out_rate, samples }).await.map_err(|_| error("internal", "audio receiver closed"))?; emitted = true; }
@@ -51,7 +71,7 @@ impl Tts {
                     _ => {}
                 }
             }
-        }).await.map_err(|_| error("timeout", "TTS timed out"))?
+        }
     }
     pub async fn synthesize(&self, text: &str, lang: Option<&str>, voice: Option<&str>) -> Result<Pcm, ServiceError> {
         if text.chars().count() > 2000 { return Err(error("invalid", "text exceeds 2000 characters")); }
