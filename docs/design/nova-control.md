@@ -973,6 +973,8 @@ Added through versioned migrations; the `nodes`/`certificates`/`pending_nodes` c
 | ND31 | No quiet hours by default; the setting stays configurable. `presence_ttl` keeps its proposed 4 h default, configurable | User answer L11 (quiet hours). Resolves OQC12. |
 | ND32 | Confirmed: other surfaces mirror notifications silently (ND17); wake words are "hola nova", "hey nova", "oye nova" (ND3, §11.4) | User answers L11 (mirror, wake_words). |
 
+Phase 7 S3 update: the control configures Nova's own brain model and effort live once idle. Core persists successful selections and reapplies them before publishing a restarted brain ready. Failed startup application reports the actual current model, not an assumed default; clearing the saved selection remains possible offline.
+
 ### 16.2 Risks
 
 | ID | Risk | Mitigation |

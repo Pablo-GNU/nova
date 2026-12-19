@@ -21,14 +21,14 @@ function setup(options) {
   document = {activeElement:nodes.open, getElementById:id => nodes[id.replace('settings-', '')], createElement:() => new Element(), addEventListener() {}};
   const window = {};
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist/settings.js'), 'utf8'), {window, document, String});
-  const state = {options, calls:[], getError:'', setError:''};
+  const state = {options, calls:[], getError:'', setError:'', setResult:null};
   const modal = window.Settings.create({invoke: async (name, args) => {
     state.calls.push([name, args]);
     if (name === 'settings_get') return {widget:false, voice:false, autostart:{state:'disabled'}};
     if (name === 'voice_devices') return {inputs:[], outputs:[], input:null, output:null, missing_notice:''};
     if (name === 'persona_get') return 'neutral';
     if (name === 'brain_options_get') { if (state.getError) throw state.getError; return state.options; }
-    if (name === 'brain_model_set' && state.setError) throw state.setError;
+    if (name === 'brain_model_set') { if (state.setError) throw state.setError; return state.setResult || args; }
   }});
   return {nodes, state, modal};
 }
@@ -77,11 +77,12 @@ async function reloadFailure() {
   nodes['brain-model'].value = key('p','b'); nodes['brain-model'].handlers.change();
   nodes['brain-level'].value = 'medium'; nodes['brain-level'].handlers.change?.();
   state.getError = 'El cerebro no está disponible';
+  state.setResult = {provider:'p',model:'a',level:'low'};
   await nodes['brain-apply'].handlers.click();
-  assert.equal(nodes['brain-model'].value, key('p','b'));
-  assert.equal(nodes['brain-level'].value, 'medium');
-  assert.match(nodes['brain-status'].textContent, /se aplicará cuando el cerebro reinicie/i);
-  assert.doesNotMatch(nodes['brain-status'].textContent, /no está disponible/i);
+  assert.equal(nodes['brain-model'].value, key('p','a'));
+  assert.equal(nodes['brain-level'].value, 'low');
+  assert.match(nodes['brain-status'].textContent, /p.*a.*low/i);
+  assert.doesNotMatch(nodes['brain-status'].textContent, /reinici/i);
 }
 (async () => {
   let failures = 0;

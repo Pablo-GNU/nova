@@ -87,7 +87,7 @@ For uninstall, stop and disable the relevant user unit with `systemctl --user di
 
 ## Troubleshooting
 
-If the configured brain model fails to start repeatedly, core runs with defaults and reports `the configured model failed to start; running with defaults`. Recovery is explicit: reselect the same model to retry it, or select a different model and thinking level. There is no periodic background retry, which could interrupt live work.
+Brain model and effort changes apply live after the current reply, without restarting the brain. Core reapplies the persisted choice on each brain start. If reapplication fails, options report `el modelo configurado no se pudo aplicar; usando <provider/model>` using Pi's actual current state; inspect the core journal. Reselect the model to retry or choose another. There is no periodic background retry. Clearing the selection is available while the brain is offline; selecting a non-empty model requires the brain to be running.
 
 A brain request can return `unavailable` for chat or `offline` for conversation operations. If the message says `brain is starting, try again in a moment`, retry after startup or a restart; repeated failures can be diagnosed in the core journal. If it says `brain keeps failing to start; check the nova-core journal`, repeated startup attempts have failed; inspect the core journal. If it says `brain is not running (run nova-core brain setup)`, the brain launcher is missing: run setup; core detects the launcher automatically.
 

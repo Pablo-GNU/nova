@@ -22,6 +22,8 @@ existing state before manually recovering it.
 
 ## Brain
 
+Model and thinking settings apply live after the brain becomes idle; successful selections are persisted and reapplied before the brain is published ready on startup. A failed startup application is reported through the options fallback note with the actual current model. Clearing the selection is available offline; selecting a model requires the running brain.
+
 `nova-core brain [--state-dir <dir>] setup` requires system Node.js 22 or newer,
 `curl`, `tar`, and a `nova` executable next to `nova-core`. It downloads and
 verifies the pinned gentle-pi 5.3.0 archive and pinned distribution manifest and

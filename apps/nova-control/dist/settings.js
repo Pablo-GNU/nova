@@ -83,7 +83,7 @@ function create({invoke}) {
       renderBrain(options, pending, brainDirty); brainAppliedPending = false;
     } catch (error) {
       if (revision !== brainRevision) return;
-      if (brainAppliedPending) brainStatus.textContent = 'La selección se aplicará cuando el cerebro reinicie.';
+      if (brainAppliedPending) brainStatus.textContent = 'No se pudieron actualizar las opciones del cerebro.';
       else {
         if (!brainOptions && !brainDirty) { brainModel.replaceChildren(); addBrainDefault(); brainModel.value = ''; brainLevels('off'); }
         brainStatus.textContent = String(error);
@@ -95,9 +95,10 @@ function create({invoke}) {
     const selection = selectedBrain() || {provider: '', model: '', level: 'off'};
     brainBusy = true; ++brainRevision; brainControls();
     try {
-      await invoke('brain_model_set', selection);
-      brainDirty = false; brainAppliedPending = true;
-      await loadBrain();
+      const applied = await invoke('brain_model_set', selection) || selection;
+      brainDirty = false; brainAppliedPending = false;
+      if (brainOptions) renderBrain(brainOptions, applied.provider && applied.model ? applied : null);
+      brainStatus.textContent = applied.provider && applied.model ? `Modelo aplicado: ${applied.provider} — ${applied.model}, ${applied.level}.` : 'Selección por defecto guardada.';
     } catch (error) { brainStatus.textContent = String(error); }
     finally { brainBusy = false; brainControls(); }
   }

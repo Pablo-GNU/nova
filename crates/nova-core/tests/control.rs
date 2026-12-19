@@ -578,11 +578,14 @@ async fn fallback_selection_retry(selected: &str) {
 printf '%s\n' "$*" >> "$HOME/attempts"
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-  case "$line" in *set_model*) if [ ! -f "$HOME/repaired" ]; then printf '{"id":%s,"type":"response","success":false,"error":"missing model"}\n' "$id"; continue; fi ;; esac
+  case "$line" in
+    *set_model*) if [ ! -f "$HOME/repaired" ]; then if [ -f "$HOME/switched" ]; then printf '{"id":%s,"type":"response","success":false,"error":"restore failed"}\n' "$id"; continue; else touch "$HOME/switched"; fi; fi ;;
+    *set_thinking_level*) if [ ! -f "$HOME/repaired" ]; then printf '{"id":%s,"type":"response","success":false,"error":"unsupported effort"}\n' "$id"; continue; fi ;;
+  esac
   case "$line" in
     *get_available_models*) data='{"models":[{"provider":"p","id":"good","name":"Good","reasoning":true},{"provider":"p","id":"bad","name":"Bad","reasoning":true}]}' ;;
     *get_available_thinking_levels*) data='{"levels":["off","high"]}' ;;
-    *) data='{"model":{"provider":"p","id":"good"},"thinkingLevel":"high","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}' ;;
+    *) if [ -f "$HOME/switched" ]; then data='{"model":{"provider":"p","id":"bad"},"thinkingLevel":"high","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}'; else data='{"model":{"provider":"p","id":"good"},"thinkingLevel":"high","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}'; fi ;;
   esac
   printf '{"id":%s,"type":"response","success":true,"data":%s}\n' "$id" "$data"
 done
@@ -594,8 +597,8 @@ done
             client.send(&Envelope::new("get-options", "control", None, Message::ControlBrainOptionsGet(nova_proto::ControlBrainOptionsGet {}))).await.unwrap();
             let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
             if let Message::ControlBrainOptionsResult(options) = reply.message {
-                assert_eq!(options.current.unwrap().model, "good");
-                assert_eq!(options.fallback.as_deref(), Some("the configured model could not be applied; running with defaults"));
+                assert_eq!(options.current.unwrap().model, "bad");
+                assert_eq!(options.fallback.as_deref(), Some("el modelo configurado no se pudo aplicar; usando p/bad"));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -609,7 +612,7 @@ done
     loop {
         let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
         if reply.r#ref.as_deref() != Some("retry") { continue; }
-        assert!(matches!(reply.message, Message::ControlBrainModelResult(v) if v.model == "good" && v.level == "high"));
+        assert!(matches!(reply.message, Message::ControlBrainModelResult(v) if v.model == "bad" && v.level == "high"));
         break;
     }
     assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
