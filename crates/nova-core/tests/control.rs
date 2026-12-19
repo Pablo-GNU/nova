@@ -4076,6 +4076,29 @@ async fn attention_clear_races_answer_without_double_broadcast() {
 }
 
 #[tokio::test]
+async fn resolved_finished_replay_does_not_reopen_or_clear_new_question() {
+    use serde_json::json;
+    let (_tmp, store, server, mut control, mut node) = session_fixture().await;
+    let finished = nova_proto::decode_frame(&json!({"v":1,"id":"finished","node":"node","type":"attention.event","payload":{"session":"s","kind":"finished","title":"done","cwd":"/tmp","since":42}}).to_string()).unwrap();
+    node.send(&finished).await.unwrap();
+    let _ = control.next().await.unwrap();
+    let id = store.list_attention(true).unwrap()[0].id;
+    let resolve = nova_proto::decode_frame(&json!({"v":1,"id":"resolve","node":"control","type":"control.attention.resolve","payload":{"attention_id":id}}).to_string()).unwrap();
+    control.send(&resolve).await.unwrap();
+    let _ = next_reply(&mut control).await;
+    let question = nova_proto::decode_frame(&json!({"v":1,"id":"question","node":"node","type":"attention.event","payload":{"session":"s","kind":"needs_you","title":"question","cwd":"/tmp","since":43}}).to_string()).unwrap();
+    node.send(&question).await.unwrap();
+    let _ = control.next().await.unwrap();
+    node.send(&finished).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let open = store.list_attention(true).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].kind, "needs_you");
+    assert_eq!(store.list_attention(false).unwrap().len(), 2);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn modern_attention_is_not_replayed_to_later_legacy_control() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

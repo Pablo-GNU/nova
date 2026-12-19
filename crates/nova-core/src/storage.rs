@@ -727,6 +727,13 @@ impl Store {
         Ok(self.conn.query_row("SELECT * FROM attention WHERE node=?1 AND session=?2 AND kind=?3 AND resolved_at IS NULL", params![node, session, kind], attention_row).optional()?)
     }
 
+    pub fn resolved_attention_since(&self, node: &str, session: &str, kind: &str, since: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attention WHERE node=?1 AND session=?2 AND kind=?3 AND since=?4 AND resolved_at IS NOT NULL)",
+            params![node, session, kind, since], |row| row.get(0),
+        )?)
+    }
+
     pub fn get_attention(&self, id: i64) -> Result<Attention> {
         self.conn
             .query_row("SELECT * FROM attention WHERE id=?1", [id], attention_row)

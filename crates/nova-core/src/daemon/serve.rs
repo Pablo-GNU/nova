@@ -2806,10 +2806,11 @@ fn process_inbound_authorized(
         };
         return store.transaction(|store| {
             let mut changed = false;
-            if kind == "failed" && !event.update_only && store.list_attention(false)?.iter().any(|old| {
-                old.node == node && old.session == event.session && old.kind == kind
-                    && old.resolved_at.is_some() && u64::try_from(old.since).ok() == Some(event.since)
-            }) { return Ok(false); }
+            if matches!(kind, "failed" | "finished") && !event.update_only {
+                if let Ok(since) = i64::try_from(event.since) {
+                    if store.resolved_attention_since(node, &event.session, kind, since)? { return Ok(false); }
+                }
+            }
             if !event.update_only && matches!(kind, "cleared" | "finished" | "failed") {
                 for item in store.auto_clear(node, &event.session, at)? {
                     changed = true;
@@ -2840,10 +2841,7 @@ fn process_inbound_authorized(
                     if existing.is_none() && kind != "needs_you" { return Ok(false); }
                     if let Some(old) = &existing {
                         if old.since != item.since { return Ok(false); }
-                    } else if store.list_attention(false)?.iter().any(|old| {
-                        old.node == item.node && old.session == item.session && old.kind == item.kind
-                            && old.resolved_at.is_some() && old.since == item.since
-                    }) {
+                    } else if store.resolved_attention_since(&item.node, &item.session, &item.kind, item.since)? {
                         return Ok(false);
                     }
                 }
