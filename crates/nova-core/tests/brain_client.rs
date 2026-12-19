@@ -26,6 +26,27 @@ async fn bounded<F: std::future::Future>(f: F) -> F::Output {
         .await
         .unwrap()
 }
+#[tokio::test]
+async fn model_set_restores_previous_selection_on_level_failure() {
+    bounded(async {
+        let (client, mut r, mut w) = setup();
+        let task = tokio::spawn(async move { client.apply_model("new", "model", "high").await });
+        let idle = recv(&mut r).await; assert_eq!(idle["type"], "get_state");
+        response(&mut w, &idle, json!({"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true,"model":{"provider":"old","id":"model"},"thinkingLevel":"low"})).await;
+        let model = recv(&mut r).await; assert_eq!(model["type"], "set_model");
+        response(&mut w, &model, json!({})).await;
+        let level = recv(&mut r).await; assert_eq!(level["type"], "set_thinking_level");
+        send(&mut w, json!({"type":"response","id":level["id"],"success":false,"error":"unsupported"})).await;
+        let restore = recv(&mut r).await;
+        assert_eq!(restore["type"], "set_model"); assert_eq!(restore["provider"], "old"); assert_eq!(restore["modelId"], "model");
+        response(&mut w, &restore, json!({})).await;
+        let restore_level = recv(&mut r).await;
+        assert_eq!(restore_level["type"], "set_thinking_level"); assert_eq!(restore_level["level"], "low");
+        response(&mut w, &restore_level, json!({})).await;
+        assert!(matches!(task.await.unwrap(), Err(BrainError::Command(_))));
+    }).await
+}
+
 #[tokio::test(start_paused = true)]
 async fn model_set_waits_for_long_running_reply() {
     let (client, mut r, mut w) = setup();

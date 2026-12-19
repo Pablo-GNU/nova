@@ -415,7 +415,7 @@ impl BrainClient {
         Ok(state)
     }
 
-    async fn wait_for_queued_idle(&self, reply: &mut oneshot::Sender<Result<Value, BrainError>>) -> Result<(), BrainError> {
+    async fn wait_for_queued_idle(&self, reply: &mut oneshot::Sender<Result<Value, BrainError>>) -> Result<Value, BrainError> {
         let state = tokio::time::timeout(self.queued_idle_timeout, async {
             loop {
                 let state = tokio::select! {
@@ -436,7 +436,7 @@ impl BrainClient {
             // Do not cancel a mutation when the polling deadline expires.
             self.check_state_and_compaction().await?;
         }
-        Ok(())
+        Ok(state)
     }
 
     pub async fn apply_model(&self, provider: &str, model: &str, level: &str) -> Result<Value, BrainError> {
@@ -448,10 +448,20 @@ impl BrainClient {
         tokio::spawn(async move {
             let result = async {
                 let _guard = guard;
-                client.wait_for_queued_idle(&mut tx).await?;
+                let previous = client.wait_for_queued_idle(&mut tx).await?;
                 if tx.is_closed() { return Err(BrainError::Closed); }
                 client.command(json!({"type":"set_model", "provider":provider, "modelId":model})).await?;
-                client.command(json!({"type":"set_thinking_level", "level":level})).await?;
+                if let Err(error) = client.command(json!({"type":"set_thinking_level", "level":level})).await {
+                    if let (Some(provider), Some(model), Some(level)) = (previous["model"]["provider"].as_str(), previous["model"]["id"].as_str(), previous["thinkingLevel"].as_str()) {
+                        if let Err(restore) = client.command(json!({"type":"set_model", "provider":provider, "modelId":model})).await {
+                            return Err(BrainError::Command(format!("{error}; previous model restoration failed: {restore}")));
+                        }
+                        if let Err(restore) = client.command(json!({"type":"set_thinking_level", "level":level})).await {
+                            return Err(BrainError::Command(format!("{error}; previous level restoration failed: {restore}")));
+                        }
+                    } else { return Err(BrainError::Protocol(format!("{error}; previous model unavailable for restoration"))); }
+                    return Err(error);
+                }
                 client.command(json!({"type":"get_state"})).await
             }.await;
             let _ = tx.send(result);
