@@ -440,7 +440,7 @@ impl BrainClient {
     }
 
     pub async fn apply_model(&self, provider: &str, model: &str, level: &str) -> Result<Value, BrainError> {
-        let guard = tokio::time::timeout(COMMAND_TIMEOUT, self.ask_lock.clone().lock_owned())
+        let guard = tokio::time::timeout(crate::daemon::serve::MAX_FOREIGN_RUN_WAIT, self.ask_lock.clone().lock_owned())
             .await.map_err(|_| BrainError::Timeout)?;
         let client = self.clone();
         let (mut tx, rx) = oneshot::channel();

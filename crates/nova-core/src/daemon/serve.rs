@@ -25,7 +25,7 @@ const BRAIN_SETTLE: Duration = Duration::from_secs(10);
 const ANNOUNCE_BRAIN_WAIT: Duration = Duration::from_secs(30);
 // Announcer uses brain::ask's default 300-second timeout; allow 30 seconds for cleanup.
 // Operator/MCP brain.ask permits up to 1800 seconds, plus time to settle.
-const MAX_FOREIGN_RUN_WAIT: Duration = Duration::from_secs(1860);
+pub(crate) const MAX_FOREIGN_RUN_WAIT: Duration = Duration::from_secs(1860);
 const DISPATCH_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const SUBSCRIBER_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(30);

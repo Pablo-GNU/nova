@@ -73,7 +73,7 @@ function create({invoke}) {
     const [provider, model] = JSON.parse(brainModel.value);
     return {provider, model, level: brainLevel.value};
   }
-  async function loadBrain() {
+  async function loadBrain(preserveApplied = false) {
     const revision = ++brainRevision;
     try {
       const options = await invoke('brain_options_get');
@@ -83,7 +83,8 @@ function create({invoke}) {
       renderBrain(options, pending, brainDirty); brainAppliedPending = false;
     } catch (error) {
       if (revision !== brainRevision) return;
-      if (brainAppliedPending) brainStatus.textContent = 'No se pudieron actualizar las opciones del cerebro.';
+      if (preserveApplied) brainStatus.textContent += ' No se pudieron actualizar las opciones del cerebro.';
+      else if (brainAppliedPending) brainStatus.textContent = 'No se pudieron actualizar las opciones del cerebro.';
       else {
         if (!brainOptions && !brainDirty) { brainModel.replaceChildren(); addBrainDefault(); brainModel.value = ''; brainLevels('off'); }
         brainStatus.textContent = String(error);
@@ -99,6 +100,7 @@ function create({invoke}) {
       brainDirty = false; brainAppliedPending = false;
       if (brainOptions) renderBrain(brainOptions, applied.provider && applied.model ? applied : null);
       brainStatus.textContent = applied.provider && applied.model ? `Modelo aplicado: ${applied.provider} — ${applied.model}, ${applied.level}.` : 'Selección por defecto guardada.';
+      await loadBrain(true);
     } catch (error) { brainStatus.textContent = String(error); }
     finally { brainBusy = false; brainControls(); }
   }

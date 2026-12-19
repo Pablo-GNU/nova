@@ -78,15 +78,28 @@ async function reloadFailure() {
   nodes['brain-level'].value = 'medium'; nodes['brain-level'].handlers.change?.();
   state.getError = 'El cerebro no está disponible';
   state.setResult = {provider:'p',model:'a',level:'low'};
+  const before = state.calls.filter(x => x[0] === 'brain_options_get').length;
   await nodes['brain-apply'].handlers.click();
+  assert.equal(state.calls.filter(x => x[0] === 'brain_options_get').length, before + 1);
   assert.equal(nodes['brain-model'].value, key('p','a'));
   assert.equal(nodes['brain-level'].value, 'low');
   assert.match(nodes['brain-status'].textContent, /p.*a.*low/i);
   assert.doesNotMatch(nodes['brain-status'].textContent, /reinici/i);
 }
+async function reloadLevels() {
+  const {nodes,state,modal} = setup(base()); await modal.open(); await tick();
+  nodes['brain-model'].value = key('p','b'); nodes['brain-model'].handlers.change();
+  state.setResult = {provider:'p',model:'b',level:'xhigh'};
+  state.options = {...base(), current:state.setResult, levels:['off','xhigh']};
+  const before = state.calls.filter(x => x[0] === 'brain_options_get').length;
+  await nodes['brain-apply'].handlers.click();
+  assert.equal(state.calls.filter(x => x[0] === 'brain_options_get').length, before + 1);
+  assert.deepEqual(nodes['brain-level'].children.map(child => child.value), ['off','xhigh']);
+  assert.equal(nodes['brain-level'].value, 'xhigh');
+}
 (async () => {
   let failures = 0;
-  for (const [name, run] of Object.entries({unknownCurrent,pendingEdit,effortAndDefaultEdits,reloadFailure})) {
+  for (const [name, run] of Object.entries({unknownCurrent,pendingEdit,effortAndDefaultEdits,reloadFailure,reloadLevels})) {
     try { await run(); console.log(`${name}: passed`); }
     catch (error) { failures++; console.error(`${name}:`, error.message); }
   }
