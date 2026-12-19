@@ -415,14 +415,21 @@ impl BrainClient {
         Ok(state)
     }
 
-    async fn wait_for_queued_idle(&self) -> Result<(), BrainError> {
+    async fn wait_for_queued_idle(&self, reply: &mut oneshot::Sender<Result<Value, BrainError>>) -> Result<(), BrainError> {
         let state = tokio::time::timeout(self.queued_idle_timeout, async {
             loop {
-                let state = self.idle_state(true).await?;
+                let state = tokio::select! {
+                    biased;
+                    _ = reply.closed() => return Err(BrainError::Closed),
+                    state = self.idle_state(true) => state?,
+                };
                 if state["isStreaming"] == false && state["isCompacting"] == false {
                     return Ok::<_, BrainError>(state);
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::select! {
+                    _ = reply.closed() => return Err(BrainError::Closed),
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {},
+                }
             }
         }).await.map_err(|_| BrainError::Timeout)??;
         if state["autoCompactionEnabled"] == false {
@@ -444,14 +451,14 @@ impl BrainClient {
         let guard = tokio::time::timeout(COMMAND_TIMEOUT, self.ask_lock.clone().lock_owned())
             .await.map_err(|_| BrainError::Timeout)?;
         let client = self.clone();
-        let (tx, rx) = oneshot::channel();
+        let (mut tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             let result = async {
                 let _guard = guard;
                 if !queued && *client.run.borrow() != RunState::Idle {
                     return Err(BrainError::Command("brain is busy".into()));
                 }
-                if queued { client.wait_for_queued_idle().await?; }
+                if queued { client.wait_for_queued_idle(&mut tx).await?; }
                 else { client.check_state_and_compaction().await?; }
                 if tx.is_closed() { return Err(BrainError::Closed); }
                 let result = client.mutation(json!({"type":"new_session"})).await?;

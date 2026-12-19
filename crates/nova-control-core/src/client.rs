@@ -16,7 +16,6 @@ const VOICE_MINOR: u64 = 9;
 use crate::VOICE_SAMPLE_RATE as SAMPLE_RATE;
 const FRAME_SAMPLES: usize = SAMPLE_RATE as usize / 50;
 const MAX_VOICE_REFS: usize = 16;
-const VOICE_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub use nova_proto::{
     ControlAttentionChanged as AttentionChanged, ControlAttentionListResult as AttentionList,
@@ -798,12 +797,17 @@ impl ControlClient {
         }
     }
     async fn voice_cmd(&self, kind: VoiceCmdKind) -> Result<(), ClientError> {
-        let epoch = (*self.voice_epoch.borrow()).ok_or(ClientError::Offline)?;
+        let mut current = self.voice_epoch.clone();
+        let epoch = (*current.borrow_and_update()).ok_or(ClientError::Offline)?;
         let (ack, result) = oneshot::channel();
-        tokio::time::timeout(VOICE_ENQUEUE_TIMEOUT, self.voice_cmds.send(VoiceCmd { epoch, kind, ack }))
-            .await.map_err(|_| ClientError::Timeout)?.map_err(|_| ClientError::Offline)?;
-        tokio::time::timeout(VOICE_ENQUEUE_TIMEOUT, result).await
-            .map_err(|_| ClientError::Timeout)?.map_err(|_| ClientError::Offline)?
+        tokio::select! {
+            sent = self.voice_cmds.send(VoiceCmd { epoch, kind, ack }) => sent.map_err(|_| ClientError::Offline)?,
+            _ = current.wait_for(|value| *value != Some(epoch)) => return Err(ClientError::Offline),
+        }
+        tokio::select! {
+            result = result => result.map_err(|_| ClientError::Offline)?,
+            _ = current.wait_for(|value| *value != Some(epoch)) => Err(ClientError::Offline),
+        }
     }
     /// Send at most one second of PCM16, returning the next sequence number.
     pub async fn send_audio(&self, stream_id: u32, seq: u32, pcm: &[i16], last: bool) -> Result<u32, ClientError> {
@@ -1213,30 +1217,48 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn voice_enqueue_timeout_when_queue_is_full() {
+    async fn voice_enqueue_unblocks_on_disconnect_when_queue_is_full() {
         let (mut client, _requests, _cancellations) = chat_test_client();
         let (tx, mut rx) = mpsc::channel(1);
-        let (_epoch, epoch_rx) = watch::channel(Some(1));
+        let (epoch, epoch_rx) = watch::channel(Some(1));
         client.voice_cmds = tx;
         client.voice_epoch = epoch_rx;
         let (ack, _result) = oneshot::channel();
         assert!(client.voice_cmds.try_send(VoiceCmd { epoch: 1, kind: VoiceCmdKind::Msg(Message::ControlVoiceSet(nova_proto::ControlVoiceSet { speak: false })), ack }).is_ok());
-        assert_eq!(client.set_voice(true).await, Err(ClientError::Timeout));
+        let task = tokio::spawn(async move { client.set_voice(true).await });
+        tokio::task::yield_now().await;
+        epoch.send_replace(None);
+        assert_eq!(task.await.unwrap(), Err(ClientError::Offline));
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn voice_ack_timeout_drops_expired_command() {
+    async fn connected_slow_voice_write_does_not_time_out() {
         let (mut client, _requests, _cancellations) = chat_test_client();
         let (tx, mut rx) = mpsc::channel(1);
         let (_epoch, epoch_rx) = watch::channel(Some(1));
         client.voice_cmds = tx;
         client.voice_epoch = epoch_rx;
-        let task = tokio::spawn(async move { client.set_voice(true).await });
+        let mut task = tokio::spawn(async move { client.set_voice(true).await });
         let command = rx.recv().await.unwrap();
         tokio::time::advance(Duration::from_secs(2)).await;
-        assert_eq!(tokio::time::timeout(Duration::from_millis(10), task).await.expect("ack wait must be bounded").unwrap(), Err(ClientError::Timeout));
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut task).await.is_err(), "healthy write timed out");
+        command.ack.send(Ok(())).unwrap();
+        assert_eq!(task.await.unwrap(), Ok(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn voice_ack_disconnect_drops_expired_command() {
+        let (mut client, _requests, _cancellations) = chat_test_client();
+        let (tx, mut rx) = mpsc::channel(1);
+        let (epoch, epoch_rx) = watch::channel(Some(1));
+        client.voice_cmds = tx;
+        client.voice_epoch = epoch_rx;
+        let task = tokio::spawn(async move { client.set_voice(true).await });
+        let command = rx.recv().await.unwrap();
+        epoch.send_replace(None);
+        assert_eq!(tokio::time::timeout(Duration::from_millis(10), task).await.expect("disconnect must unblock ack wait").unwrap(), Err(ClientError::Offline));
         assert!(gate_voice_command(command, 1, VOICE_MINOR).is_none(), "expired command must not be sent later");
     }
 

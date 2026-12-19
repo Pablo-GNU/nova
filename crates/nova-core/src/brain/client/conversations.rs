@@ -413,7 +413,7 @@ impl BrainClient {
             .await
             .map_err(|_| BrainError::Timeout)?;
         let client = self.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (mut tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let result = async {
                 let _guard = guard;
@@ -432,7 +432,7 @@ impl BrainClient {
                 if tx.is_closed() {
                     return Err(BrainError::Closed);
                 }
-                if queued { client.wait_for_queued_idle().await?; }
+                if queued { client.wait_for_queued_idle(&mut tx).await?; }
                 else { client.check_state_and_compaction().await?; }
                 if tx.is_closed() {
                     return Err(BrainError::Closed);
@@ -923,6 +923,25 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn dropped_queued_waiter_stops_busy_polling() {
+        for switch in [false, true] {
+            let (temp, client, r, mut w) = setup();
+            add(&temp, "session01");
+            let mut r = BufReader::new(r);
+            let task = tokio::spawn(async move {
+                if switch { client.conversation_switch_queued("session01".into()).await }
+                else { client.conversation_new_queued().await }
+            });
+            let state = recv(&mut r).await;
+            assert_eq!(state["type"], "get_state");
+            task.abort();
+            let _ = task.await;
+            reply(&mut w, &state, json!({"isStreaming":true,"isCompacting":false,"autoCompactionEnabled":true})).await;
+            assert!(tokio::time::timeout(Duration::from_millis(300), recv(&mut r)).await.is_err(), "poll continued after caller dropped, switch={switch}");
+        }
+    }
+
     #[tokio::test]
     async fn dropped_waiter_never_switches_after_ask_gate_opens() {
         let (temp, client, r, _w) = setup();

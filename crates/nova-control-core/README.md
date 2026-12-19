@@ -10,8 +10,9 @@ streams. These three commands and `set_voice` are fire-and-forget: they succeed 
 written, and a correlated core error arrives as `VoiceEvent::VoiceRejected`, carrying
 `command` (`VoiceCommandKind`) and `stream_id` (`None` for `SetVoice`). Only the
 16 most recent outstanding command references are tracked; unmatched core errors are logged
-with a rate limit and are not delivered to voice subscribers. Enqueue and write-ack waits are
-bounded; a write already in progress may still complete after a timeout. `subscribe_voice` receives `VoiceEvent::ListenEnded` with the
+with a rate limit and are not delivered to voice subscribers. Enqueue and write-ack waits
+end on disconnect, but remain open for a healthy slow writer; a write already in progress
+may still complete after disconnect. `subscribe_voice` receives `VoiceEvent::ListenEnded` with the
 stream ID and wire reason (`limit`, `cancelled`, `error`, or `unknown`), final
 transcripts, and speech start, audio, and end events; lagging subscribers can miss events. The ESP client can mirror
 the same protocol without additional codecs.
