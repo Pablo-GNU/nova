@@ -364,12 +364,11 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
         }
     });
     let handle = app.clone();
-    let brain_client = client.clone();
     tauri::async_runtime::spawn(async move {
         loop {
             match brain_models.recv().await {
-                Ok(change) => { let _ = handle.emit("brain-model-changed", json!(change)); }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => resync_brain(&handle, &brain_client).await,
+                Ok(_) => notify_brain_refetch(&handle),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => notify_brain_refetch(&handle),
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -393,7 +392,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
                 }
                 resync_conversation(&handle, &connected_client).await;
                 resync_persona(&handle, &connected_client).await;
-                resync_brain(&handle, &connected_client).await;
+                notify_brain_refetch(&handle);
                 if let Ok(list) = connected_client.attention_list(false).await {
                     update_tray(&handle, list.counts.attention);
                     publish(&handle, "attention-refresh", json!({}));
@@ -431,8 +430,8 @@ async fn resync_persona(app: &tauri::AppHandle, client: &ControlClient) {
         let _ = app.emit("persona-changed", json!({"persona": persona}));
     }
 }
-async fn resync_brain(app: &tauri::AppHandle, _client: &ControlClient) {
-    // Notify even on failure so the UI can display the current availability error.
+fn notify_brain_refetch(app: &tauri::AppHandle) {
+    // The UI refetches options and reports availability itself.
     let _ = app.emit("brain-model-changed", json!({}));
 }
 fn resync_backoff(attempt: usize) -> Option<u64> {
