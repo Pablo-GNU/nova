@@ -1,0 +1,83 @@
+use nova_core::attention_voice::{intent, Action, Language, Session};
+use nova_proto::ControlAttentionItem;
+
+fn item(id: i64, options: Option<&[&str]>) -> ControlAttentionItem {
+    ControlAttentionItem { id, node: format!("node{id}"), session: format!("session{id}"), kind: "needs_you".into(), title: "title".into(), cwd: String::new(), detail: Some(format!("Question {id}?")), question_id: Some("q".into()), options: options.map(|v| v.iter().map(|s| (*s).into()).collect()), since: 0, created_at: 0, updated_at: 0, resolved_at: None, resolution: None }
+}
+
+#[test]
+fn intent_variants_and_non_matches() {
+    for text in ["DIME LAS NOTIFICACIONES", "¿Qué notificaciones tengo?", "LÉEME las notificaciones", "muestra mis notificaciones"] { assert_eq!(intent(text), Some(Language::Spanish), "{text}"); }
+    for text in ["read my notifications", "What notifications do I have?", "show me the notifications"] { assert_eq!(intent(text), Some(Language::English), "{text}"); }
+    for text in ["", "notificaciones", "no leas mis notificaciones", "delete my notifications", "what time is it", "dime las notificaciones de ayer"] { assert_eq!(intent(text), None, "{text}"); }
+}
+
+#[test]
+fn ordered_reading_and_option_answers() {
+    for phrase in ["la dos", "opción 2", "2", "AZÚL"] {
+        let mut session = Session::default();
+        let text = session.start("dime las notificaciones", vec![item(1, Some(&["Rojo", "Azul"])), item(2, None)]).unwrap();
+        assert!(text.contains("node1") && text.contains("session1") && text.contains("Question 1?") && text.contains("1. Rojo") && text.contains("2. Azul"));
+        assert_eq!(session.input(phrase), Action::Answer { attention_id: 1, value: "Azul".into() });
+        assert_eq!(session.input("otro"), Action::Waiting);
+        let text = session.answer_outcome(true).unwrap();
+        assert!(text.contains("respondida") && text.contains("node2") && text.contains("Question 2?"));
+        assert_eq!(session.input("texto libre"), Action::Answer { attention_id: 2, value: "texto libre".into() });
+        let text = session.answer_outcome(true).unwrap();
+        assert!(text.contains("respondida") && text.to_lowercase().contains("no tienes notificaciones pendientes"));
+        assert!(!session.is_reading());
+    }
+}
+
+#[test]
+fn skip_exit_withdrawals_failure_and_empty() {
+    let mut session = Session::default();
+    assert_eq!(session.start("dime las notificaciones", vec![]).unwrap(), "No tienes notificaciones pendientes.");
+    assert!(!session.is_reading());
+    session.start("dime las notificaciones", vec![item(1, None), item(2, None), item(3, None)]).unwrap();
+    session.withdraw(&[2]);
+    let Action::Speak(text) = session.input("siguiente") else { panic!("expected speech") };
+    assert!(text.contains("node3") && !text.contains("node2"));
+    assert_eq!(session.input("respuesta"), Action::Answer { attention_id: 3, value: "respuesta".into() });
+    let text = session.answer_outcome(false).unwrap();
+    assert!(text.to_lowercase().contains("no se pudo") && text.contains("pendiente"));
+    assert!(!session.is_reading());
+    session.start("dime las notificaciones", vec![item(1, None), item(2, None)]).unwrap();
+    let text = session.withdraw(&[1]).unwrap();
+    assert!(text.contains("node2"));
+    assert!(matches!(session.input("luego"), Action::Speak(_)));
+    assert!(!session.is_reading());
+    assert_eq!(session.input("hello"), Action::Ignored);
+}
+
+#[test]
+fn all_navigation_phrases_and_withdrawn_tail() {
+    for phrase in ["siguiente", "salta", "next"] {
+        let mut session = Session::default();
+        session.start("dime las notificaciones", vec![item(1, None), item(2, None)]).unwrap();
+        assert!(matches!(session.input(phrase), Action::Speak(text) if text.contains("node2")));
+    }
+    for phrase in ["salir", "basta", "luego", "stop", "exit"] {
+        let mut session = Session::default();
+        session.start("dime las notificaciones", vec![item(1, None)]).unwrap();
+        assert!(matches!(session.input(phrase), Action::Speak(_)));
+        assert!(!session.is_reading());
+    }
+    let mut session = Session::default();
+    session.start("dime las notificaciones", vec![item(1, None)]).unwrap();
+    assert_eq!(session.withdraw(&[1]).as_deref(), Some("No tienes notificaciones pendientes."));
+    assert!(!session.is_reading());
+}
+
+#[test]
+fn english_and_invalid_options() {
+    let mut session = Session::default();
+    let text = session.start("read my notifications", vec![item(1, Some(&["Yes", "No"])), item(2, None)]).unwrap();
+    assert!(text.contains("Question 1?") && text.contains("1. Yes"));
+    assert!(matches!(session.input("unrelated"), Action::Speak(_)));
+    assert_eq!(session.input("option two"), Action::Answer { attention_id: 1, value: "No".into() });
+    assert!(session.answer_outcome(false).unwrap().contains("pending"));
+    assert!(matches!(session.input("exit"), Action::Speak(_)));
+    assert!(!session.is_reading());
+    assert!(session.start("read my notifications", vec![]).unwrap().contains("no pending notifications"));
+}

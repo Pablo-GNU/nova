@@ -72,4 +72,5 @@ pub mod daemon;
 pub mod pairing;
 pub mod runtime;
 mod services;
+pub use services::attention_voice;
 pub mod storage;
