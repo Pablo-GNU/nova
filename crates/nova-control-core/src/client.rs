@@ -519,9 +519,7 @@ impl ControlClient {
         if let Some(code) = Envelope::new("", "", None, message.clone()).refusal() { return Err(refusal_error(code)); }
         let reply = self.request(message).await?;
         if Envelope::new("", "", None, reply.clone()).refusal().is_none() {
-            if let Message::ControlBrainModelResult(result) = reply {
-                if result == selection { return Ok(result); }
-            }
+            if let Message::ControlBrainModelResult(result) = reply { return Ok(result); }
         }
         Err(ClientError::Protocol("unexpected brain model reply".into()))
     }
@@ -1418,6 +1416,7 @@ mod tests {
         let (client, mut requests, _) = chat_test_client();
         let options = nova_proto::ControlBrainOptionsResult { models: vec![], current: None, levels: vec![], fallback: None };
         let selection = nova_proto::ControlBrainModel { provider: "p".into(), model: "m".into(), level: "high".into() };
+        let applied = nova_proto::ControlBrainModel { provider: "p".into(), model: "actual".into(), level: "low".into() };
         let server = async {
             let request = requests.recv().await.unwrap();
             assert!(matches!(request.message, Message::ControlBrainOptionsGet(_)));
@@ -1426,11 +1425,11 @@ mod tests {
             let request = requests.recv().await.unwrap();
             assert_eq!(request.message, Message::ControlBrainModelSet(selection.clone()));
             let Reply::Single(tx) = request.reply else { panic!() };
-            tx.send(Ok(Message::ControlBrainModelResult(selection.clone()))).unwrap();
+            tx.send(Ok(Message::ControlBrainModelResult(applied.clone()))).unwrap();
         };
         let calls = async {
             assert_eq!(client.brain_options_get().await.unwrap(), options);
-            assert_eq!(client.brain_model_set("p", "m", "high").await.unwrap(), selection);
+            assert_eq!(client.brain_model_set("p", "m", "high").await.unwrap(), applied);
             assert!(client.brain_model_set("", "m", "high").await.is_err());
         };
         tokio::join!(server, calls);

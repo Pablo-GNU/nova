@@ -2349,8 +2349,9 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                     || (level_known && !options.levels.contains(&request.level))) {
                                     Err(ServiceError { code: "invalid".into(), message: "unknown brain model or unsupported thinking level".into() })
                                 } else {
-                                    let applied = if clear { Ok(request.clone()) } else {
-                                                let state = client.expect("validated with brain").apply_model(&request.provider, &request.model, &request.level).await;
+                                    let target = if clear { client.as_ref().and_then(|client| client.default_model()) } else { Some((request.provider.clone(), request.model.clone(), request.level.clone())) };
+                                    let applied = if let (Some(client), Some((provider, model, level))) = (client, target) {
+                                                let state = client.apply_model(&provider, &model, &level).await;
                                                 state.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|state| {
                                                     let invalid = || ServiceError { code: "internal".into(), message: "invalid brain state".into() };
                                                     Ok(nova_proto::ControlBrainModel {
@@ -2359,7 +2360,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                                         level: state["thinkingLevel"].as_str().ok_or_else(invalid)?.into(),
                                                     })
                                                 })
-                                            };
+                                            } else { Ok(request.clone()) };
                                     match applied {
                                         Err(error) => Err(error),
                                         Ok(applied) => {

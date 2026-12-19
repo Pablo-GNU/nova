@@ -629,6 +629,49 @@ done
 
 #[cfg(unix)]
 #[tokio::test]
+async fn brain_model_clear_applies_startup_defaults_live() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, _store, server, mut client) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |state| {
+        std::fs::write(state.join("settings.json"), r#"{"persona":"neutral","brain_model":"p/selected","brain_thinking":"high"}"#).unwrap();
+        let env = nova_core::brain::BrainEnv::new(state);
+        let path = env.launcher(); std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r##"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$HOME/commands"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *get_state*) data='{"model":{"provider":"default","id":"base"},"thinkingLevel":"low","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}' ;;
+    *) data='{}' ;;
+  esac
+  printf '{"id":%s,"type":"response","success":true,"data":%s}\n' "$id" "$data"
+done
+"##).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }).await;
+    let root = tmp.path().join("state/brain/root");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let commands = std::fs::read_to_string(root.join("commands")).unwrap_or_default();
+            if commands.contains("set_thinking_level") { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before = std::fs::read_to_string(root.join("commands")).unwrap().lines().count();
+    let clear = nova_proto::ControlBrainModel { provider:"".into(), model:"".into(), level:"off".into() };
+    client.send(&Envelope::new("clear-live", "control", None, Message::ControlBrainModelSet(clear))).await.unwrap();
+    loop { let Event::Message(reply) = next_reply(&mut client).await else { panic!() }; if reply.r#ref.as_deref() == Some("clear-live") { assert!(matches!(reply.message, Message::ControlBrainModelResult(v) if v.provider == "default" && v.model == "base" && v.level == "low")); break; } }
+    let commands = std::fs::read_to_string(root.join("commands")).unwrap();
+    let after: Vec<serde_json::Value> = commands.lines().skip(before).map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(after.iter().any(|cmd| cmd["type"] == "set_model" && cmd["provider"] == "default" && cmd["modelId"] == "base"));
+    assert!(after.iter().any(|cmd| cmd["type"] == "set_thinking_level" && cmd["level"] == "low"));
+    let data: serde_json::Value = serde_json::from_slice(&std::fs::read(tmp.path().join("state/settings.json")).unwrap()).unwrap();
+    assert!(data.get("brain_model").is_none());
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn brain_model_clear_works_without_brain() {
     use std::os::unix::fs::PermissionsExt;
     let (tmp, store, server, mut client) = chat_fixture().await;

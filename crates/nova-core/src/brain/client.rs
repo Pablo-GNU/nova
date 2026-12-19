@@ -92,6 +92,7 @@ pub struct BrainClient {
     state: Arc<Mutex<State>>,
     next_id: Arc<AtomicU64>,
     ask_lock: Arc<AsyncMutex<()>>,
+    default_model: Arc<Mutex<Option<(String, String, String)>>>,
     sessions: Option<Arc<std::path::PathBuf>>,
     closed: watch::Receiver<bool>,
     run: watch::Sender<RunState>,
@@ -277,6 +278,7 @@ impl BrainClient {
             state,
             next_id: Arc::new(AtomicU64::new(1)),
             ask_lock: Arc::new(AsyncMutex::new(())),
+            default_model: Arc::new(Mutex::new(None)),
             sessions: None,
             closed,
             run,
@@ -287,6 +289,16 @@ impl BrainClient {
             spawned_at: tokio::time::Instant::now(),
             spawn_sequence: next_spawn_sequence(),
         }
+    }
+
+    pub(crate) fn capture_default_model(&self, state: &Value) {
+        let selection = state["model"]["provider"].as_str().zip(state["model"]["id"].as_str()).zip(state["thinkingLevel"].as_str())
+            .map(|((provider, model), level)| (provider.to_owned(), model.to_owned(), level.to_owned()));
+        *self.default_model.lock().unwrap() = selection;
+    }
+
+    pub(crate) fn default_model(&self) -> Option<(String, String, String)> {
+        self.default_model.lock().unwrap().clone()
     }
 
     pub(crate) fn with_sessions(mut self, sessions: std::path::PathBuf) -> Self {

@@ -238,6 +238,7 @@ async fn run(
 
 async fn initialize(client: &BrainClient, env: &BrainEnv, fallback: &watch::Sender<Option<(String, String)>>) -> Result<(), super::client::BrainError> {
     let default_state = client.check_state_and_compaction().await?;
+    client.capture_default_model(&default_state);
     let state = env.root.parent().and_then(std::path::Path::parent);
     let selection = match state.map(crate::services::settings::get_brain) {
         Some(Ok(selection)) => selection,
