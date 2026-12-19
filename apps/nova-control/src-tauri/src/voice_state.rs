@@ -12,6 +12,11 @@ pub enum CaptureAction { Running, Finish, Cancel, Error, CoreEnded }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackStatus { Running, Stopped, Error, Drained }
 
+// Keep the device stream alive after the queue empties so WASAPI can play its buffered tail.
+pub const PLAYBACK_TAIL_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+pub fn playback_interrupted(reason: Option<&str>) -> bool { matches!(reason, Some("cancelled" | "superseded")) }
+pub fn playback_tail_elapsed(elapsed: std::time::Duration) -> bool { elapsed >= PLAYBACK_TAIL_GRACE }
+
 pub fn capture_stop(action: &std::sync::atomic::AtomicU8, target: CaptureAction) {
     use std::sync::atomic::Ordering;
     let _ = action.compare_exchange(CaptureAction::Running as u8, target as u8, Ordering::SeqCst, Ordering::SeqCst);
@@ -105,6 +110,16 @@ impl Phase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn playback_end_reasons_and_device_tail() {
+        use std::time::Duration;
+        assert!(!playback_interrupted(None));
+        assert!(!playback_interrupted(Some("error")));
+        assert!(playback_interrupted(Some("cancelled")));
+        assert!(playback_interrupted(Some("superseded")));
+        assert!(!playback_tail_elapsed(Duration::from_millis(299)));
+        assert!(playback_tail_elapsed(Duration::from_millis(300)));
+    }
     #[test]
     fn stream_diagnostics_only_report_nonzero_counts() {
         assert_eq!(capture_diagnostic(7, 0), None);

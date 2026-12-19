@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 use tauri::{Emitter, Manager};
 use nova_control_app::audio::{downmix_f32, downmix_i16, downmix_u16, Chunker, JitterBuffer, StreamingResampler};
 use nova_control_core::{ClientError, ControlClient, VoiceEvent, VOICE_MAX_SECONDS, VOICE_SAMPLE_RATE};
-use super::voice_state::{capture_core_ended, capture_diagnostic, capture_stop, playback_diagnostic, CaptureAction, CaptureGate, Event, OutputAvailability, Phase, PlaybackStatus};
+use super::voice_state::{capture_core_ended, capture_diagnostic, capture_stop, playback_diagnostic, playback_interrupted, playback_tail_elapsed, CaptureAction, CaptureGate, Event, OutputAvailability, Phase, PlaybackStatus};
 
 const MIC_ERROR: &str = "Micrófono no disponible o bloqueado en Privacidad de Windows.";
 const AUDIO_ERROR: &str = "No se pudo procesar el audio. Intenta de nuevo.";
@@ -445,10 +445,15 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
             let handle = app.clone();
             let client = client.clone();
             tauri::async_runtime::spawn(async move {
+                let mut drained_at = None;
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     let status = action.load(Ordering::SeqCst);
                     if status == PlaybackStatus::Running as u8 { continue; }
+                    if status == PlaybackStatus::Drained as u8 {
+                        let since = drained_at.get_or_insert_with(std::time::Instant::now);
+                        if !playback_tail_elapsed(since.elapsed()) { continue; }
+                    }
                     let state = handle.state::<VoiceState>();
                     let mut slot = state.playback.lock().await;
                     if !slot.as_ref().is_some_and(|p| p.id == stream_id && Arc::ptr_eq(&p.action, &action)) { return; }
@@ -482,7 +487,7 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
         VoiceEvent::SpeakEnd { stream_id, reason } => {
             let mut slot = state.playback.lock().await;
             if let Some(playback) = slot.as_mut().filter(|p| p.id == stream_id) {
-                let interrupted = reason.is_some();
+                let interrupted = playback_interrupted(reason.as_deref());
                 if interrupted {
                     stop_playback(&slot.take().unwrap());
                 } else {
@@ -570,7 +575,7 @@ fn output_thread(selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action:
         let callback_action = action.clone();
         let error_action = action.clone();
         let error_info = info.clone();
-        let on_error = move |error| { voice_log("output_stream", &error, &error_info.lock().unwrap()); let _ = error_action.compare_exchange(PlaybackStatus::Running as u8, PlaybackStatus::Error as u8, Ordering::SeqCst, Ordering::SeqCst); };
+        let on_error = move |error| { voice_log("output_stream", &error, &error_info.lock().unwrap()); let _ = error_action.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| (current == PlaybackStatus::Running as u8 || current == PlaybackStatus::Drained as u8).then_some(PlaybackStatus::Error as u8)); };
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => device.build_output_stream(&config.clone().into(), move |out: &mut [f32], _| fill_output(out, channels, &callback_jitter, &callback_action, 0.0, to_f32), on_error, None),
             cpal::SampleFormat::I16 => device.build_output_stream(&config.clone().into(), move |out: &mut [i16], _| fill_output(out, channels, &callback_jitter, &callback_action, 0, |v| v), on_error, None),
@@ -580,7 +585,7 @@ fn output_thread(selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action:
         stream.play().map_err(|error| { voice_log("output_play", &error, &info.lock().unwrap()); })?;
         Ok((stream, rate, jitter))
     });
-    match result { Ok(((stream, rate, jitter), missing)) => { let _ = ready.send(Ok((rate, jitter, missing))); while action.load(Ordering::SeqCst) == PlaybackStatus::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
+    match result { Ok(((stream, rate, jitter), missing)) => { let _ = ready.send(Ok((rate, jitter, missing))); while matches!(action.load(Ordering::SeqCst), value if value == PlaybackStatus::Running as u8 || value == PlaybackStatus::Drained as u8) { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
 }
 #[cfg(not(windows))]
 fn output_thread(_: Option<String>, _: Arc<Mutex<DeviceInfo>>, _: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) { let _ = ready.send(Err(())); }
