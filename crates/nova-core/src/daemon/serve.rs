@@ -663,6 +663,7 @@ async fn start_with_hello_policy_and_announcements(
             stop_rx,
         ));
         tasks.spawn(attention_feed(shared.clone(), item_tx, shutdown.clone()));
+        tasks.spawn(crate::services::ntfy::run(shared.clone(), shutdown.clone()));
         #[cfg(unix)]
         {
             let operator_shared = shared.clone();

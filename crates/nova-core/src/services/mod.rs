@@ -2,6 +2,7 @@
 pub(crate) mod announcer;
 pub mod attention;
 pub mod attention_voice;
+pub(crate) mod ntfy;
 pub mod brain;
 #[allow(dead_code)] // The announcer will use this state machine.
 pub mod conversation;

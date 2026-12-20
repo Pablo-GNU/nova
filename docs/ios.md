@@ -8,6 +8,12 @@ The feasibility spike checks selected Rust packages for iOS and builds the crypt
 
 On mobile, state is stored in Tauri's app data directory and desktop widget/autostart controls are unavailable. `Info.ios.plist` supplies the microphone and local-network usage descriptions; iOS 16 or later is required, as configured in `tauri.conf.json`. The mobile UI includes safe-area and keyboard-aware layout, full-screen settings and notifications, a foreground notification badge, and touch hold-to-talk. iOS compilation and device behavior remain unverified; the iOS voice backend, pairing, and background notification limitations are addressed by later tasks.
 
+## Background notifications
+
+Without a paid Apple Developer account Nova cannot receive APNs pushes directly and iOS suspends it in the background. The optional self-hosted ntfy bridge sends visible pending attention notifications to the official ntfy iOS app instead. See [`deploy/ntfy/README.md`](../deploy/ntfy/README.md) for access control, Tailscale, upstream relay and subscription instructions.
+
+Set all three core environment variables: `NOVA_NTFY_URL` (HTTP only, for example `http://127.0.0.1:2586` if ntfy listens locally, or the host's tailnet address), `NOVA_NTFY_TOPIC`, and `NOVA_NTFY_TOKEN` (a write-only bearer token). Leave all unset to disable publishing. HTTP exposes credentials and content unless protected by a trusted local connection or Tailscale; never log or commit the token. The `nova://notifications` click target is not handled by Nova yet.
+
 ## Connect the repository
 
 1. Sign in to Codemagic and connect GitHub under your team integrations. Authorize the Codemagic GitHub app to access the private `Pablo-GNU/nova` repository; a repository owner may need to grant access.
