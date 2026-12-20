@@ -513,7 +513,13 @@ Nova therefore assumes listed sessions are primary, not Gentle Agents subagents;
 this is an assumption about the inspected server implementation, not a wire
 protocol guarantee. A read-only live list of node `linux-1` returned one
 working primary session; this single snapshot cannot prove all future cases.
-Revisit the filter if the server begins exposing child sessions or lineage.
+The server's `Session` struct has no lineage field (`host.rs:539-597`); its
+`background` set (`:567`) and `note_background` (`:796-820`) track subagents
+under their parent, while `SessionInfo` is built at `:1057-1070` without
+lineage. Nova treats listed sessions as orchestrators when lineage is absent.
+If upstream adds an optional camelCase `parentId` to list entries, the client
+excludes entries with a parent from attention monitoring; absent or null keeps
+the current behavior. A reliable lineage signal remains an upstream dependency.
 
 #### Current attention list fields
 
@@ -525,9 +531,12 @@ debounces the terminal transition, then emits the session title followed by
 `terminó` or `falló`, respectively. A bounded session read can enrich `detail`
 with the latest assistant report, truncated to about 400 characters; a late
 result is discarded if the session changed state. If the watcher disconnects
-while a terminal transition is pending, the last observed state is retained
-until its debounce deadline. Delivery to a full outbound queue is bounded and
-logs a distinct timeout if it cannot be queued. `control.attention.changed` reports count changes, may include an item, and
+while a terminal transition is pending, reconnect backoff starts immediately;
+the last observed terminal state is committed at its debounce deadline during
+backoff, and an unchanged failed baseline is not emitted twice. For deterministic
+testing, `NOVA_ATTENTION_DEBOUNCE_MS` can shorten the two-second debounce (values
+above 2000 are capped at 2000). A full outbound queue retries terminal delivery
+asynchronously; a closed queue logs a delivery failure. `control.attention.changed` reports count changes, may include an item, and
 may carry `resolved_ids`, an array identifying items that left the pending set.
 Clients should reconcile with `control.attention.list` after reconnecting or
 losing events. Clients must not assume that a missing question or options

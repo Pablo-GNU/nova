@@ -13,6 +13,8 @@ pub struct SessionInfo {
     pub cwd: String,
     pub state: Value,
     pub since: Value,
+    #[serde(default, rename = "parentId")]
+    pub parent_id: Option<String>,
 }
 #[derive(Debug, Clone, Deserialize)]
 pub struct Snapshot {

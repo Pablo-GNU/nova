@@ -175,6 +175,95 @@ async fn finished_event_contains_last_assistant_report_or_title_fallback() {
 }
 
 #[tokio::test]
+async fn late_finished_summary_is_discarded_after_resumption() {
+    use serde_json::{json, Value};
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("server.sock")).unwrap();
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut watcher) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            lines.next_line().await.unwrap().unwrap();
+            watcher.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+            lines.next_line().await.unwrap().unwrap();
+            let session = |id, state| json!({"id":id,"title":"task","cwd":"/tmp","state":state,"since":1});
+            let list = |sessions| format!("{}\n", json!({"type":"sessions","sessions":sessions}));
+            watcher.write_all(list(vec![session("s", "working"), session("marker", "working")]).as_bytes()).await.unwrap();
+            start_rx.await.unwrap();
+            watcher.write_all(list(vec![session("s", "idle"), session("marker", "working")]).as_bytes()).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut bridge) = socket.into_split();
+            let mut bridge_lines = BufReader::new(read).lines();
+            bridge_lines.next_line().await.unwrap().unwrap();
+            bridge.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+            let attach: Value = serde_json::from_str(&bridge_lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(attach["type"], "attach");
+            resume_rx.await.unwrap();
+            watcher.write_all(list(vec![session("s", "working")]).as_bytes()).await.unwrap();
+            release_rx.await.unwrap();
+            bridge.write_all(format!("{}\n", json!({"type":"snapshot","session":"s","state":"idle","questions":[],"messages":[{"role":"assistant","content":"stale summary"}]})).as_bytes()).await.unwrap();
+            let request: Value = serde_json::from_str(&bridge_lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["type"], "list");
+            bridge.write_all(list(vec![session("s", "idle")]).as_bytes()).await.unwrap();
+            // A subsequent read is serialized behind the enrichment read, giving
+            // the test a barrier showing the stale response was consumed.
+            let request: Value = serde_json::from_str(&bridge_lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["type"], "list");
+            bridge.write_all(list(vec![session("s", "working")]).as_bytes()).await.unwrap();
+            assert!(bridge_lines.next_line().await.unwrap().is_none());
+        });
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .args(["run", "--stdio"]).env("GENTLE_SHELL_SERVER_DIR", dir.path())
+            .env("NOVA_ATTENTION_DEBOUNCE_MS", "0")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut baseline = std::collections::HashSet::new();
+        while baseline.len() < 2 {
+            let env = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
+            if let Message::AttentionEvent(e) = env.message {
+                assert_eq!(e.kind, nova_proto::AttentionKind::Cleared);
+                baseline.insert(e.session);
+            }
+        }
+        start_tx.send(()).unwrap();
+        loop {
+            let env = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
+            if let Message::AttentionEvent(e) = env.message {
+                assert_eq!(e.kind, nova_proto::AttentionKind::Finished);
+                assert!(!e.update_only);
+                assert_eq!(e.detail.as_deref(), Some("task terminó"));
+                break;
+            }
+        }
+        resume_tx.send(()).unwrap();
+        loop {
+            let env = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
+            if let Message::AttentionEvent(e) = env.message {
+                assert_eq!((e.session.as_str(), e.kind), ("marker", nova_proto::AttentionKind::Cleared));
+                break;
+            }
+        }
+        release_tx.send(()).unwrap();
+        let request = Envelope::new("barrier", "core", None, Message::SessionRead(nova_proto::SessionRead { session:"s".into(), since_seq:None, max:None }));
+        input.write_all(encode_line(&request).unwrap().as_bytes()).await.unwrap();
+        loop {
+            let env = decode_line(&output.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(!matches!(&env.message, Message::AttentionEvent(e) if e.update_only && e.session == "s"), "late summary was emitted");
+            if env.r#ref.as_deref() == Some("barrier") { assert!(matches!(env.message, Message::SessionReadResult(_))); break; }
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(300), output.next_line()).await.is_err(), "late summary was emitted");
+        drop(input);
+        assert!(child.wait().await.unwrap().success());
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn finished_fallback_survives_watcher_disconnect() {
     use serde_json::json;
     tokio::time::timeout(Duration::from_secs(8), async {

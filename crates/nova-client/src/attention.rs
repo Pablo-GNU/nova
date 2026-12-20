@@ -95,7 +95,15 @@ async fn watch_socket_inner(
     use crate::gss::GssClient;
     use std::{collections::HashMap, time::Duration};
     use tokio::time::{sleep, sleep_until, Instant};
+    let debounce = std::env::var("NOVA_ATTENTION_DEBOUNCE_MS").ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(2))
+        .min(Duration::from_secs(2));
     let mut delay = Duration::from_secs(5);
+    // Retain committed states across reconnects to avoid replaying a terminal
+    // baseline that was already delivered before the connection closed.
+    let mut committed: HashMap<String, SessionInfo> = HashMap::new();
     loop {
         let client = match GssClient::connect_with_start(socket.clone(), || async {
             Err(std::io::Error::new(
@@ -115,14 +123,14 @@ async fn watch_socket_inner(
         let mut events = client.subscribe();
         let mut notices = crate::sessions::notices();
         let initial = match client.list().await {
-            Ok(sessions) => sessions,
+            Ok(sessions) => sessions.into_iter().filter(|s| s.parent_id.is_none()).collect::<Vec<_>>(),
             Err(_) => {
                 sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(60));
                 continue;
             }
         };
-        let mut committed: HashMap<String, SessionInfo> = HashMap::new();
+        committed.retain(|id, _| initial.iter().any(|session| &session.id == id));
         let mut latest: HashMap<String, SessionInfo> = HashMap::new();
         let mut pending: HashMap<String, (SessionInfo, Instant, Instant, bool)> = HashMap::new();
         let mut generations: HashMap<String, u64> = HashMap::new();
@@ -132,7 +140,11 @@ async fn watch_socket_inner(
             generation += 1;
             generations.insert(session.id.clone(), generation);
             for event in baseline_changes(std::slice::from_ref(&session)) {
-                send_watched(&handler, event, &minor, generation, &fetched_tx).await;
+                let already_sent = event.kind == AttentionKind::Failed
+                    && committed.get(&session.id).is_some_and(|old| old.state == session.state && old.since == session.since);
+                if !already_sent {
+                    send_watched(&handler, event, &minor, generation, &fetched_tx).await;
+                }
             }
             latest.insert(session.id.clone(), session.clone());
             committed.insert(session.id.clone(), session);
@@ -150,7 +162,7 @@ async fn watch_socket_inner(
                         if let Ok(sessions) = serde_json::from_value::<Vec<SessionInfo>>(value["sessions"].clone()) {
                             delay = Duration::from_secs(5);
                             let mut next = HashMap::new();
-                            for session in sessions {
+                            for session in sessions.into_iter().filter(|s| s.parent_id.is_none()) {
                                 let changed = latest.get(&session.id).is_none_or(|old| old.state != session.state);
                                 if changed {
                                     generation += 1;
@@ -158,7 +170,7 @@ async fn watch_socket_inner(
                                     let now = Instant::now();
                                     let entry = pending.entry(session.id.clone()).or_insert_with(|| (session.clone(), now, now, false));
                                     entry.0 = session.clone();
-                                    entry.1 = (now + Duration::from_secs(2)).min(entry.2 + Duration::from_secs(10));
+                                    entry.1 = (now + debounce).min(entry.2 + Duration::from_secs(10));
                                     entry.3 |= session.state.as_str() != Some("waiting");
                                 } else if let Some((queued, _, _, _)) = pending.get_mut(&session.id) {
                                     *queued = session.clone();
@@ -182,7 +194,7 @@ async fn watch_socket_inner(
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         events = client.subscribe();
                         let sessions = match client.list().await {
-                            Ok(sessions) => sessions,
+                            Ok(sessions) => sessions.into_iter().filter(|s| s.parent_id.is_none()).collect::<Vec<_>>(),
                             Err(_) => break,
                         };
                         for (id, session) in &latest {
@@ -229,40 +241,52 @@ async fn watch_socket_inner(
                     let now = Instant::now();
                     let due: Vec<_> = pending.iter().filter(|(_, (_, deadline, _, _))| *deadline <= now).map(|(id, _)| id.clone()).collect();
                     for id in due {
-                        let (session, _, _, saw_nonwaiting) = pending.remove(&id).unwrap();
-                        let Some(&version) = generations.get(&id) else { continue };
-                        let before: Vec<_> = committed.get(&id).cloned().into_iter().collect();
-                        if saw_nonwaiting && session.state.as_str() == Some("waiting") && before.first().is_some_and(|s| s.state.as_str() == Some("waiting")) {
-                            send_for_minor(&handler, make_event(&session, AttentionKind::Cleared), &minor).await;
-                            send_watched(&handler, make_event(&session, AttentionKind::NeedsYou), &minor, version, &fetched_tx).await;
-                        } else {
-                            for event in attention_changes(&before, std::slice::from_ref(&session)) {
-                                send_watched(&handler, event, &minor, version, &fetched_tx).await;
-                            }
-                        }
-                        committed.insert(id, session);
+                        flush_pending(&handler, &minor, &fetched_tx, &mut committed, &generations, pending.remove(&id).unwrap()).await;
                     }
                 }
             }
         }
-        drop(fetched_rx);
-        // If the watcher disconnects during debounce, retain the last observed
-        // terminal state until its deadline rather than losing the notification.
-        let mut terminal: Vec<_> = pending.into_values().filter_map(|(session, deadline, _, _)| {
-            let before: Vec<_> = committed.get(&session.id).cloned().into_iter().collect();
-            let events = attention_changes(&before, std::slice::from_ref(&session));
-            events.into_iter().find(|event| matches!(event.kind, AttentionKind::Finished | AttentionKind::Failed))
-                .map(|event| (deadline, event))
-        }).collect();
-        terminal.sort_by_key(|(deadline, _)| *deadline);
-        for (deadline, mut event) in terminal {
-            sleep_until(deadline).await;
-            event.detail = Some(fallback_text(&event));
-            send_for_minor(&handler, event, &minor).await;
+        // Start backoff at disconnect, not after flushing. Debounce is bounded
+        // below the minimum reconnect backoff, so every pending terminal can
+        // commit before the next baseline without delaying the reconnect.
+        let reconnect_at = Instant::now() + delay;
+        pending.retain(|id, (session, _, _, _)| {
+            let before: Vec<_> = committed.get(id).cloned().into_iter().collect();
+            attention_changes(&before, std::slice::from_ref(session)).iter()
+                .any(|event| matches!(event.kind, AttentionKind::Finished | AttentionKind::Failed))
+        });
+        let mut terminal: Vec<_> = pending.into_values().collect();
+        terminal.sort_by_key(|(_, deadline, _, _)| *deadline);
+        for entry in terminal {
+            sleep_until(entry.1).await;
+            flush_pending(&handler, &minor, &fetched_tx, &mut committed, &generations, entry).await;
         }
-        sleep(delay).await;
+        drop(fetched_rx);
+        sleep_until(reconnect_at).await;
         delay = (delay * 2).min(Duration::from_secs(60));
     }
+}
+
+#[cfg(unix)]
+async fn flush_pending(
+    handler: &crate::Handler,
+    minor: &std::sync::atomic::AtomicU16,
+    fetched: &tokio::sync::mpsc::UnboundedSender<Fetched>,
+    committed: &mut std::collections::HashMap<String, SessionInfo>,
+    generations: &std::collections::HashMap<String, u64>,
+    (session, _, _, saw_nonwaiting): (SessionInfo, tokio::time::Instant, tokio::time::Instant, bool),
+) {
+    let Some(&version) = generations.get(&session.id) else { return };
+    let before: Vec<_> = committed.get(&session.id).cloned().into_iter().collect();
+    if saw_nonwaiting && session.state.as_str() == Some("waiting") && before.first().is_some_and(|s| s.state.as_str() == Some("waiting")) {
+        send_for_minor(handler, make_event(&session, AttentionKind::Cleared), minor).await;
+        send_watched(handler, make_event(&session, AttentionKind::NeedsYou), minor, version, fetched).await;
+    } else {
+        for event in attention_changes(&before, std::slice::from_ref(&session)) {
+            send_watched(handler, event, minor, version, fetched).await;
+        }
+    }
+    committed.insert(session.id.clone(), session);
 }
 
 fn make_event(session: &SessionInfo, kind: AttentionKind) -> AttentionEvent {
@@ -492,6 +516,7 @@ mod tests {
             cwd: "/tmp/work".into(),
             state: json!(state),
             since: json!(42),
+            parent_id: None,
         }
     }
 
@@ -1059,6 +1084,94 @@ mod tests {
             }
             task.abort();
         }).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_pending_terminal_does_not_delay_backoff() {
+        use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener, time::{advance, timeout, Duration}};
+        for (terminal, kind) in [("idle", AttentionKind::Finished), ("error", AttentionKind::Failed)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(20);
+        let task = tokio::spawn(watch_socket(std::sync::Arc::new(crate::Handler::new("node", tx)), Some(path)));
+        let (socket, _) = listener.accept().await.unwrap();
+        let (read, mut write) = socket.into_split();
+        let mut lines = BufReader::new(read).lines();
+        lines.next_line().await.unwrap().unwrap();
+        write.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+        lines.next_line().await.unwrap().unwrap();
+        let list = |state| format!("{}\n", json!({"type":"sessions","sessions":[{"id":"s","title":"t","cwd":"/tmp","state":state,"since":1}]}));
+        write.write_all(list("working").as_bytes()).await.unwrap();
+        assert!(matches!(rx.recv().await.unwrap().message, nova_proto::Message::AttentionEvent(e) if e.kind == AttentionKind::Cleared));
+        write.write_all(list(terminal).as_bytes()).await.unwrap();
+        for _ in 0..20 { tokio::task::yield_now().await; }
+        drop(write); drop(lines);
+        for _ in 0..20 { tokio::task::yield_now().await; }
+        advance(Duration::from_secs(2)).await;
+        assert!(matches!(rx.recv().await.unwrap().message, nova_proto::Message::AttentionEvent(e) if e.kind == kind && !e.update_only));
+        advance(Duration::from_secs(3)).await;
+        let (socket, _) = timeout(Duration::from_millis(100), listener.accept()).await.expect("reconnect backoff started after flush").unwrap();
+        let (read, mut write) = socket.into_split();
+        let mut lines = BufReader::new(read).lines();
+        lines.next_line().await.unwrap().unwrap();
+        write.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+        lines.next_line().await.unwrap().unwrap();
+        write.write_all(list(terminal).as_bytes()).await.unwrap();
+        for _ in 0..20 { tokio::task::yield_now().await; }
+        while let Ok(envelope) = rx.try_recv() {
+            assert!(!matches!(envelope.message, nova_proto::Message::AttentionEvent(e) if e.kind == kind && !e.update_only));
+        }
+        task.abort();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn child_sessions_do_not_emit_attention() {
+        use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener, time::{advance, Duration}};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(20);
+        let task = tokio::spawn(watch_socket(std::sync::Arc::new(crate::Handler::new("node", tx)), Some(path)));
+        let (socket, _) = listener.accept().await.unwrap();
+        let (read, mut write) = socket.into_split();
+        let mut lines = BufReader::new(read).lines();
+        lines.next_line().await.unwrap().unwrap();
+        write.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+        lines.next_line().await.unwrap().unwrap();
+        let list = |state| format!("{}\n", json!({"type":"sessions","sessions":[
+            {"id":"child","title":"child","cwd":"/tmp","state":state,"since":1,"parentId":"parent"},
+            {"id":"parent","title":"parent","cwd":"/tmp","state":state,"since":1}
+        ]}));
+        write.write_all(list("working").as_bytes()).await.unwrap();
+        assert!(matches!(rx.recv().await.unwrap().message, nova_proto::Message::AttentionEvent(e) if e.session == "parent" && e.kind == AttentionKind::Cleared));
+        write.write_all(list("waiting").as_bytes()).await.unwrap();
+        for _ in 0..20 { tokio::task::yield_now().await; }
+        advance(Duration::from_secs(2)).await;
+        for _ in 0..20 { tokio::task::yield_now().await; }
+        assert!(matches!(rx.try_recv().unwrap().message, nova_proto::Message::AttentionEvent(e) if e.session == "parent" && e.kind == AttentionKind::NeedsYou));
+        assert!(rx.try_recv().is_err());
+        write.write_all(list("working").as_bytes()).await.unwrap();
+        for _ in 0..20 { tokio::task::yield_now().await; }
+        advance(Duration::from_secs(2)).await;
+        for _ in 0..20 { tokio::task::yield_now().await; }
+        assert!(matches!(rx.try_recv().unwrap().message, nova_proto::Message::AttentionEvent(e) if e.session == "parent" && e.kind == AttentionKind::Cleared));
+        write.write_all(list("idle").as_bytes()).await.unwrap();
+        for _ in 0..20 { tokio::task::yield_now().await; }
+        advance(Duration::from_secs(2)).await;
+        for _ in 0..20 { tokio::task::yield_now().await; }
+        assert!(matches!(rx.try_recv().unwrap().message, nova_proto::Message::AttentionEvent(e) if e.session == "parent" && e.kind == AttentionKind::Finished));
+        assert!(rx.try_recv().is_err());
+        write.write_all(list("error").as_bytes()).await.unwrap();
+        for _ in 0..20 { tokio::task::yield_now().await; }
+        advance(Duration::from_secs(2)).await;
+        for _ in 0..20 { tokio::task::yield_now().await; }
+        assert!(matches!(rx.try_recv().unwrap().message, nova_proto::Message::AttentionEvent(e) if e.session == "parent" && e.kind == AttentionKind::Failed));
+        assert!(rx.try_recv().is_err());
+        task.abort();
     }
 
     #[test]
