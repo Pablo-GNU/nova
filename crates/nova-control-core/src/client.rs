@@ -303,13 +303,11 @@ impl ControlClient {
     /// Load the paired identity with an optional locally configured fallback endpoint.
     pub async fn connect_with_alternative(dir: &Path, alternative: Option<&str>) -> Result<Self, ClientError> {
         // Do not create an identity as a side effect of connect.
-        if !matches!(
-            crate::status(dir).map_err(|e| ClientError::Protocol(e.to_string()))?,
-            crate::Status::Paired { .. }
-        ) {
+        let crate::Status::Paired { id, .. } = crate::status(dir)
+            .map_err(|e| ClientError::Protocol(e.to_string()))? else {
             return Err(ClientError::Offline);
-        }
-        let identity = PairingClient::open(dir, App::Control, crate::info(crate::identity()))
+        };
+        let identity = PairingClient::open(dir, App::Control, crate::info(&id))
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
         let creds = identity
             .bound_credentials()

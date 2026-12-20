@@ -118,6 +118,7 @@ async fn control_pairing_round_trip() {
                 core_addr: expected.core_addr
             }
         );
+        assert_eq!(nova_control_core::installation_id(dir.path(), "windows").unwrap(), "control");
         reset(dir.path()).unwrap();
         let Status::Pending { fingerprint: after } = status(dir.path()).unwrap() else {
             panic!("reset must leave an unbound identity");

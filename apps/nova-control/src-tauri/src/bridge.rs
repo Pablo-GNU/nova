@@ -369,7 +369,8 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             pairing_payload(&fingerprint, &settings.listen.to_string()),
         );
         let handle = app.clone();
-        nova_control_core::pair(&dir, settings.listen, nova_control_core::identity(), move |announcement| {
+        let id = nova_control_core::installation_id(&dir, std::env::consts::OS).map_err(|e| e.to_string())?;
+        nova_control_core::pair(&dir, settings.listen, &id, move |announcement| {
             publish(&handle, "pairing", pairing_payload(&announcement.fingerprint, &announcement.endpoint));
         }).await.map_err(|e| e.to_string())?;
     }

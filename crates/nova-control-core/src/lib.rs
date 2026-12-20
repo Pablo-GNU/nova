@@ -81,13 +81,35 @@ pub struct Paired {
     pub core_addr: String,
 }
 
-/// Default control identity for a given operating system.
-pub fn identity_for_os(os: &str) -> &'static str {
-    if os == "ios" { "nova-control-ios" } else { "nova-control" }
+/// Return the verified paired ID or create a durable installation-specific ID.
+pub fn installation_id(dir: &Path, os: &str) -> Result<String, PairError> {
+    if let Status::Paired { id, .. } = status(dir)? { return Ok(id); }
+    if !matches!(os, "ios" | "windows" | "macos" | "linux") {
+        return Err(PairError::State("unsupported platform".into()));
+    }
+    std::fs::create_dir_all(dir)?;
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(dir.join("installation-id.lock"))?;
+    lock.lock()?;
+    let path = dir.join("installation-id.json");
+    match std::fs::read(&path) {
+        Ok(data) => {
+            let id: String = serde_json::from_slice(&data).map_err(|e| PairError::State(e.to_string()))?;
+            let valid = id.strip_prefix(&format!("nova-control-{os}-"))
+                .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+            if !valid { return Err(PairError::State("invalid installation id".into())); }
+            Ok(id)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut random = [0u8; 3];
+            aws_lc_rs::rand::fill(&mut random).map_err(|_| PairError::State("random failure".into()))?;
+            let id = format!("nova-control-{os}-{:02x}{:02x}{:02x}", random[0], random[1], random[2]);
+            save_json_in(dir, "installation-id.json", &serde_json::json!(id).to_string())?;
+            Ok(id)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
-
-/// Default identity for this platform.
-pub fn identity() -> &'static str { identity_for_os(std::env::consts::OS) }
 
 fn info(name: &str) -> ClientInfo {
     ClientInfo {
@@ -137,7 +159,8 @@ pub fn status(dir: &Path) -> Result<Status, PairError> {
 
 /// Create or load the identity under nova-pair's state lock and return its fingerprint.
 pub fn fingerprint(dir: &Path) -> Result<String, PairError> {
-    Ok(PairingClient::open(dir, App::Control, info(identity()))?.fingerprint())
+    let id = installation_id(dir, std::env::consts::OS)?;
+    Ok(PairingClient::open(dir, App::Control, info(&id))?.fingerprint())
 }
 
 /// Reset a binding using nova-pair's locked reset operation.
