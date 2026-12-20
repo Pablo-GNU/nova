@@ -20,6 +20,26 @@ init refuses existing state without overwriting it. If omitted, the state direct
 §9 does not specify a default. After interrupted initialization, inspect and back up any
 existing state before manually recovering it.
 
+### Reissue the server leaf
+
+To add a DNS name or IP without changing the CA, first stop the daemon and ensure no other
+reissue command is running. For the Linux user service, for example:
+
+```sh
+systemctl --user stop nova-core.service
+~/.local/bin/nova-core cert reissue --state-dir "$HOME/.local/state/nova-core" --name 100.64.0.1
+systemctl --user start nova-core.service
+```
+
+The command retains all existing DNS and IP SANs and adds each repeatable `--name`. It verifies
+the existing leaf against the current CA and server key, requires it to be currently valid,
+and refuses unknown SAN types rather than discarding them. It writes the previous leaf to
+`server/server.crt.bak` without overwriting an existing backup, then atomically replaces
+`server/server.crt`; the CA certificate, CA key and server key are unchanged. Archive the backup
+safely before a later reissue; do not overwrite it. If reissue fails, inspect the error and the
+leaf and backup before restarting. The running daemon does not reload certificates: a restart
+is required. Configure additional listeners only after the leaf covers their addresses.
+
 ## Brain
 
 Model and thinking settings apply live after the brain becomes idle; successful selections are persisted and reapplied before the brain is published ready on startup. A failed startup application is reported through the options fallback note with the actual current model. Clearing the selection is available offline; selecting a model requires the running brain.

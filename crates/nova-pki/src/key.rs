@@ -205,6 +205,20 @@ pub(crate) fn write_secret(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Atomically replace a certificate after publishing a non-overwriting, fsynced backup.
+/// The caller must serialize writers and ensure the original is a regular file in a private directory.
+pub fn replace_certificate_with_backup(path: &Path, backup: &Path, old: &[u8], new: &[u8]) -> Result<(), Error> {
+    if path.parent() != backup.parent() || path == backup {
+        return Err(Error::InvalidMaterial("certificate and backup must be distinct files in one directory".into()));
+    }
+    let staged_new = stage(path, new, 0o644)?;
+    stage(backup, old, 0o644)?.link_new(backup)?;
+    sync_dir(backup);
+    staged_new.rename_over(path)?;
+    sync_dir(path);
+    Ok(())
+}
+
 /// Best effort fsync of the directory holding `path`, so the rename is durable.
 pub(crate) fn sync_dir(path: &Path) {
     let d = path.parent().filter(|d| !d.as_os_str().is_empty());

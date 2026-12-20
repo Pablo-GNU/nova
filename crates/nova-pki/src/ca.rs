@@ -225,6 +225,62 @@ impl Ca {
         self.sign(p, &spki, now, SERVER_CERT_DAYS)
     }
 
+    /// Reissue a verified server leaf with all existing DNS/IP SANs and the supplied additions.
+    /// Reject unsupported SAN kinds instead of silently dropping them.
+    pub fn reissue_server(
+        &self,
+        old_der: &[u8],
+        names: &[String],
+        server_key: &PkiKey,
+        now: i64,
+    ) -> Result<(IssuedCert, Vec<String>), Error> {
+        use x509_parser::extensions::GeneralName;
+        let invalid = |message: &str| Error::InvalidMaterial(message.into());
+        let (_, old) = x509_parser::parse_x509_certificate(old_der)
+            .map_err(|_| invalid("server certificate unreadable"))?;
+        if old.public_key().raw != server_key.spki_der() {
+            return Err(invalid("server certificate does not match server key"));
+        }
+        let cert = CertificateDer::from(old_der);
+        let ca_der = CertificateDer::from(self.cert_der.as_slice());
+        let anchor = webpki::anchor_from_trusted_cert(&ca_der)
+            .map_err(|_| invalid("invalid CA certificate"))?;
+        let leaf = webpki::EndEntityCert::try_from(&cert)
+            .map_err(|_| invalid("server certificate unreadable"))?;
+        let secs = u64::try_from(now).map_err(|_| Error::Time)?;
+        leaf.verify_for_usage(
+            &[webpki::aws_lc_rs::ML_DSA_87], &[anchor], &[],
+            rustls_pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(secs)),
+            webpki::KeyUsage::server_auth(), None, None,
+        ).map_err(|_| invalid("server certificate is not currently valid for this CA"))?;
+        let san = old.subject_alternative_name()
+            .map_err(|_| invalid("invalid server subject alternative names"))?
+            .ok_or_else(|| invalid("server certificate has no subject alternative names"))?;
+        let mut all = Vec::new();
+        for name in &san.value.general_names {
+            let name = match name {
+                GeneralName::DNSName(name) => (*name).to_string(),
+                GeneralName::IPAddress(bytes) => match *bytes {
+                    [a, b, c, d] => std::net::Ipv4Addr::new(*a, *b, *c, *d).to_string(),
+                    bytes if bytes.len() == 16 => {
+                        let octets: [u8; 16] = bytes.try_into().map_err(|_| invalid("invalid IP SAN"))?;
+                        std::net::Ipv6Addr::from(octets).to_string()
+                    }
+                    _ => return Err(invalid("invalid IP SAN")),
+                },
+                _ => return Err(invalid("unsupported server subject alternative name")),
+            };
+            if !all.contains(&name) { all.push(name); }
+        }
+        for name in names {
+            rustls_pki_types::ServerName::try_from(name.clone())
+                .map_err(|_| invalid("invalid server DNS name or IP address"))?;
+            if !all.contains(name) { all.push(name.clone()); }
+        }
+        let issued = self.issue_server(&all, server_key, now)?;
+        Ok((issued, all))
+    }
+
     fn sign(
         &self,
         mut p: CertificateParams,

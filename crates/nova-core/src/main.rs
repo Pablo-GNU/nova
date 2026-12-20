@@ -33,6 +33,11 @@ enum Command {
         #[arg(long, required = true)]
         name: Vec<String>,
     },
+    /// Manage the existing core server certificate
+    Cert {
+        #[command(subcommand)]
+        command: CertCommand,
+    },
     /// Accept approved nodes and track presence
     Serve {
         /// Initialized core state directory
@@ -46,6 +51,19 @@ enum Command {
         announcement_idle_secs: u64,
     },
 }
+#[derive(Subcommand)]
+enum CertCommand {
+    /// Reissue the server leaf with additional DNS/IP names using the existing CA (restart required)
+    Reissue {
+        /// State directory (default: $XDG_STATE_HOME/nova-core or ~/.local/state/nova-core)
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Additional server DNS name or IP address (repeatable)
+        #[arg(long, required = true)]
+        name: Vec<String>,
+    },
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("{e}");
@@ -77,6 +95,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .or_else(nova_core::daemon::default_state_dir)
                 .ok_or("cannot determine state directory; pass --state-dir")?;
             std::process::exit(brain::run(&dir, &args)?);
+        }
+        Command::Cert { command: CertCommand::Reissue { state_dir, name } } => {
+            let dir = state_dir.or_else(nova_core::daemon::default_state_dir)
+                .ok_or("cannot determine state directory; pass --state-dir")?;
+            let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+            let report = nova_core::daemon::init::reissue_server(&dir, &name, now)?;
+            println!("CA fingerprint (SHA-384): {}", report.ca_fingerprint);
+            println!("Server names: {}", report.names.join(", "));
+            println!("Previous certificate: {}", dir.join("server/server.crt.bak").display());
+            println!("Restart nova-core to load the reissued certificate.");
+            return Ok(());
         }
         Command::Serve {
             state_dir,

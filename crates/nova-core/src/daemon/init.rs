@@ -21,6 +21,33 @@ pub struct InitReport {
     pub names: Vec<String>,
 }
 
+/// Reissue the server leaf without changing the existing CA or key. Stop the daemon and
+/// serialize invocations before calling this function; an existing backup is never overwritten.
+pub fn reissue_server(state_dir: &Path, names: &[String], now: i64) -> Result<InitReport, Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(state_dir)?.permissions().mode() & 0o077 != 0 {
+            return Err(Error::InsecureDirectory(state_dir.display().to_string()));
+        }
+    }
+    let server = state_dir.join("server");
+    let leaf = server.join("server.crt");
+    if !fs::symlink_metadata(&server)?.file_type().is_dir()
+        || !fs::symlink_metadata(&leaf)?.file_type().is_file()
+    {
+        return Err(nova_pki::Error::InvalidMaterial("server directory and certificate must not be symlinks".into()).into());
+    }
+    let old_pem = fs::read(&leaf)?;
+    let old_der = pem::parse(&old_pem).map_err(|e| nova_pki::Error::InvalidMaterial(format!("server certificate PEM: {e}")))?.into_contents();
+    let ca = Ca::load(&state_dir.join("ca"))?;
+    let key = PkiKey::load(&server.join("server.key"))?;
+    let (issued, all_names) = ca.reissue_server(&old_der, names, &key, now)?;
+    let new_pem = pem::encode(&pem::Pem::new("CERTIFICATE", issued.der));
+    nova_pki::replace_certificate_with_backup(&leaf, &server.join("server.crt.bak"), &old_pem, new_pem.as_bytes())?;
+    Ok(InitReport { ca_fingerprint: nova_pki::sha384_hex(ca.cert_der()), names: all_names })
+}
+
 /// Initialize a new core identity and store. Time is UTC Unix seconds.
 pub fn init(state_dir: &Path, names: &[String], now: i64) -> Result<InitReport, Error> {
     // Refuse existing artifacts before creating or changing any of them.

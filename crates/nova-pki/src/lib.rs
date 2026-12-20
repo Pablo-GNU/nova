@@ -28,7 +28,7 @@ mod verify;
 pub use ca::{csr_fingerprint, Ca, IssuedCert, CA_CERT_FILE, CA_KEY_FILE};
 pub use error::{Error, VerifyError};
 pub use identity::{validate_node_id, Role};
-pub use key::{sha384_hex, PkiKey};
+pub use key::{replace_certificate_with_backup, sha384_hex, PkiKey};
 pub use pairing::{
     cert_spki_fingerprint, cert_validity, pairing_client_config, pairing_server_config,
     verify_ca_signature,
