@@ -347,6 +347,7 @@ pub fn run() {
             bridge::brain_options_get,
             bridge::brain_model_set,
             voice::voice_devices,
+            voice::voice_test_tone,
             voice::settings_set_voice_input,
             voice::settings_set_voice_output,
             voice::voice_listen_start,

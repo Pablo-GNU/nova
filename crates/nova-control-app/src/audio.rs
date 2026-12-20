@@ -1,6 +1,11 @@
 //! Device-independent PCM conversion and bounded playback buffering.
 use std::collections::VecDeque;
 
+/// One second of 440 Hz mono PCM for output diagnostics.
+pub fn test_tone(rate: u32) -> Vec<i16> {
+    (0..rate).map(|i| ((i as f64 * std::f64::consts::TAU * 440.0 / rate as f64).sin() * 16000.0) as i16).collect()
+}
+
 /// Errors in audio stream configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioError { InvalidRate, InvalidCapacity }
@@ -151,6 +156,16 @@ impl JitterBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_tone_is_one_second_at_440_hz() {
+        let tone = test_tone(48000);
+        assert_eq!(tone.len(), 48000);
+        assert_eq!(tone[0], 0);
+        assert!(tone.iter().any(|&v| v > 10000));
+        assert_eq!(tone.windows(2).filter(|w| w[0] <= 0 && w[1] > 0).count(), 440);
+        assert!(test_tone(0).is_empty());
+    }
 
     #[test]
     fn invalid_audio_configuration_is_rejected_without_panics() {

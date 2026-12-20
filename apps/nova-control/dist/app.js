@@ -263,7 +263,7 @@ form.addEventListener('submit', async event => {
     const turn = turns.get(id) || {id, status: 'pending'};
     turn.user = text; turn.own = true;
     turns.set(id, turn);
-    renderAll();
+    renderAll(id);
   } catch (error) {
     showError(error);
   } finally {
@@ -361,12 +361,12 @@ function upsert(value) {
 function latestVisibleTurn(all) {
   return all.filter(t => t.user || t.assistant || (t.asks && t.asks.length)).pop();
 }
-function renderAll() {
+function renderAll(followUserId = null) {
   Comic.resetConversation();
   const all = [...turns.values()];
   const last = latestVisibleTurn(all);
   for (const t of all) {
-    if (t.user) Comic.addHistory({who: 'user', text: t.own && t.status === 'queued' ? t.user + '\n⏳ en cola (' + t.position + ')' : t.user});
+    if (t.user) Comic.addHistory({who: 'user', text: t.own && t.status === 'queued' ? t.user + '\n⏳ en cola (' + t.position + ')' : t.user, ...(t.id === followUserId ? {followAfterLayout: true} : {})});
     if (t.assistant || (t.asks && t.asks.length)) {
       const asks = t.asks && t.asks.length ? {asks: t.asks, onAnswer: answerAsk} : {};
       if (t === last) Comic.setCurrent({text: t.assistant || '', streaming: t.status === 'running', ping: t.origin === 'push', ...asks});

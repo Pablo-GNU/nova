@@ -47,7 +47,7 @@ if (!process.env.NOVA_ADAPTER_TEST_CHILD) {
       {chat_id:'push-1',kind:'delta',text:'Aviso'}, {chat_id:'push-1',kind:'delta',text:' nuevo'},
       {chat_id:'push-1',kind:'final',text:'Aviso nuevo'},
     ]) events['nova-push']({payload: {...payload, messages: []}});
-    assert(calls.some(([name,arg]) => name === 'addHistory' && arg.text === 'Hola'));
+    assert(calls.some(([name,arg]) => name === 'addHistory' && arg.text === 'Hola' && arg.followAfterLayout === true));
     assert(calls.some(([name,arg]) => name === 'setCurrent' && arg.text === 'Hola mundo' && !arg.streaming));
     assert(calls.some(([name,arg]) => name === 'setCurrent' && arg.text === 'Aviso nuevo' && arg.ping && !arg.streaming));
     assert(invocations.some(([name,args]) => name === 'chat_send' && args.text === 'Hola'));

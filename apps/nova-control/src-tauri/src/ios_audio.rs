@@ -64,7 +64,7 @@ pub fn acquire_session() -> Result<super::audio_session_refs::SessionGuard<'stat
     REFS.acquire(configure_session, &deactivate_session)
 }
 
-pub fn prepare_playback_route() {
+pub fn prepare_playback_route() -> Result<String, String> {
     unsafe {
         let session = session();
         let route: *mut AnyObject = msg_send![session, currentRoute];
@@ -78,13 +78,14 @@ pub fn prepare_playback_route() {
                 let mut error: *mut AnyObject = std::ptr::null_mut();
                 // AVAudioSessionPortOverrideSpeaker = 1.
                 let ok: Bool = msg_send![session, overrideOutputAudioPort: 1usize error: &mut error];
-                if !ok.as_bool() { eprintln!("iOS audio speaker override failed: {error:?}"); }
+                if !ok.as_bool() { return Err(format!("iOS audio speaker override failed: {error:?}")); }
             }
         }
         let route: *mut AnyObject = msg_send![session, currentRoute];
         let category: *mut AnyObject = msg_send![session, category];
+        let mode: *mut objc2_foundation::NSString = msg_send![session, mode];
         let route_description: *mut objc2_foundation::NSString = msg_send![route, description];
         let category = &*(category as *const objc2_foundation::NSString);
-        eprintln!("iOS playback category={} route={}", category, &*route_description);
+        Ok(format!("category={} mode={} route={}", category, &*mode, &*route_description))
     }
 }

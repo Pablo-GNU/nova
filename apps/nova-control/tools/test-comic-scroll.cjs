@@ -73,4 +73,20 @@ assert.equal(measuredSpan.scrollTop, 80, 'post-delta state relayout preserves th
 measuredSpan.scrollTop = 30;
 layout.setState('speaking');
 assert.equal(measuredSpan.scrollTop, 30, 'state relayout preserves a manual reading position');
-console.log('comic scroll, balloon font and public API: 4 passed');
+// History follows a newly appended user message after layout, on both platforms.
+for (const platform of ['mobile', 'desktop']) {
+  const queue = [], history = {scrollTop: 0, scrollHeight: 100, append() {}};
+  const node = () => ({dataset: {}, setAttribute() {}, append() {}});
+  const context = {history, document: {createElement: node, createElementNS: node},
+    requireFrame() {}, relayout() {}, resizeHistory() {}, frame: {}, renderMarkdown: x => x,
+    requestAnimationFrame: fn => queue.push(fn)};
+  vm.runInNewContext(source.slice(source.indexOf('function addHistory('), source.indexOf('function setCurrent(')), context);
+  context.addHistory({who: 'user', text: 'older'});
+  assert.equal(queue.length, 0, 're-rendering old messages does not schedule a jump');
+  context.addHistory({who: 'user', text: platform, followAfterLayout: true});
+  history.scrollHeight = 250;
+  assert.equal(queue.length, 1, `${platform}: schedule after layout`);
+  queue.shift()();
+  assert.equal(history.scrollTop, 250, `${platform}: follow new user message`);
+}
+console.log('comic scroll, balloon font and public API: passed');

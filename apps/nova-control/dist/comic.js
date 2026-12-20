@@ -269,7 +269,7 @@ function refreshAsks() {
   chip.textContent = `⚑ ${count}`;
   chip.setAttribute('aria-label', `${count} preguntas pendientes`);
 }
-function addHistory({who, text, asks, onAnswer}) {
+function addHistory({who, text, asks, onAnswer, followAfterLayout = false}) {
   requireFrame();
   const item = document.createElement('div');
   item.className = 'history-item' + (who === 'user' ? ' user-history' : '');
@@ -291,6 +291,10 @@ function addHistory({who, text, asks, onAnswer}) {
   relayout();
   history.scrollTop = history.scrollHeight;
   resizeHistory(frame);
+  if (followAfterLayout && who === 'user') {
+    const target = history;
+    requestAnimationFrame(() => { if (history === target) target.scrollTop = target.scrollHeight; });
+  }
 }
 function setCurrent({text = '', streaming = false, ping = false, options = [], asks = [], onAnswer}) {
   requireFrame();

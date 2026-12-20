@@ -10,6 +10,7 @@ function create({invoke}) {
   if (coreAlternative) coreAlternative.insertAdjacentElement('afterend', alternativeError);
   const dropdown = id => window.ComicDropdown.create(el(id));
   const input = dropdown('input'), output = dropdown('output'), refresh = el('refresh-devices');
+  const toneButton = el('test-tone'), toneDiagnostic = el('tone-diagnostic');
   const DEFAULT_DEVICE = 'default';
   let devicesReady = false, deviceValues = {input: DEFAULT_DEVICE, output: DEFAULT_DEVICE}, deviceRevision = 0;
   let platformSettings = Promise.resolve(null);
@@ -220,6 +221,16 @@ function create({invoke}) {
     } catch (error) { errorMessage(error); }
     finally { busy = false; update(); }
   }
+  if (toneButton) toneButton.addEventListener('click', async () => {
+    if (busy) return;
+    busy = true; toneButton.disabled = true; update();
+    toneDiagnostic.textContent = 'Probando sonido…';
+    try {
+      const d = await invoke('voice_test_tone');
+      toneDiagnostic.textContent = `Plataforma: ${d.platform} · Dispositivo: ${d.output_device ?? '—'} · Frecuencia: ${d.sample_rate ?? '—'} Hz · Canales: ${d.channels ?? '—'} · Formato: ${d.sample_format ?? '—'} · Sesión: ${d.session ?? '—'} · Resultado: ${d.result}`;
+    } catch (error) { toneDiagnostic.textContent = `Error: ${String(error)}`; }
+    finally { busy = false; toneButton.disabled = false; update(); }
+  });
   if (coreAlternativeSave) coreAlternativeSave.addEventListener('click', saveCoreAlternative);
   openButton.addEventListener('click', open);
   closeButton.addEventListener('click', close);
@@ -238,7 +249,7 @@ function create({invoke}) {
     if (dialog.hidden) return;
     if (event.key === 'Escape') { event.preventDefault(); close(); return; }
     if (event.key !== 'Tab') return;
-    const focusable = [closeButton, coreAlternative, coreAlternativeSave, widget, voice, input.trigger, output.trigger, refresh, autostart, ...radios, brainModel.trigger, brainLevel.trigger, brainApply].filter(item => item && !item.disabled && !item.hidden);
+    const focusable = [closeButton, coreAlternative, coreAlternativeSave, widget, voice, input.trigger, output.trigger, refresh, toneButton, autostart, ...radios, brainModel.trigger, brainLevel.trigger, brainApply].filter(item => item && !item.disabled && !item.hidden);
     const pos = focusable.indexOf(document.activeElement);
     if (event.shiftKey && pos <= 0) { event.preventDefault(); focusable[focusable.length - 1].focus(); }
     else if (!event.shiftKey && (pos < 0 || pos === focusable.length - 1)) { event.preventDefault(); focusable[0].focus(); }

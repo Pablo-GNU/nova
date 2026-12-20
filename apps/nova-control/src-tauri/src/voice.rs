@@ -30,7 +30,13 @@ fn client_error_message(error: &ClientError) -> &'static str {
 }
 
 #[derive(Clone, Debug, Default)]
-struct DeviceInfo { name: Option<String>, rate: Option<u32>, channels: Option<u16>, format: Option<String> }
+struct DeviceInfo { name: Option<String>, rate: Option<u32>, channels: Option<u16>, format: Option<String>, session: Option<String>, error: Option<String> }
+
+fn output_error(info: &Mutex<DeviceInfo>, step: &str, error: impl std::fmt::Display) {
+    let mut info = info.lock().unwrap();
+    info.error = Some(format!("{step}: {error}"));
+    voice_log(step, &info.error, &info);
+}
 
 fn append_voice_log(dir: &std::path::Path, line: &str) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -335,7 +341,7 @@ fn input_thread(id: u32, selected: Option<String>, info: Arc<Mutex<DeviceInfo>>,
         format_error = false;
         let device = selected_device(DeviceKind::Input, name).map_err(|error| { voice_log("input_device", &error, &info.lock().unwrap()); })?;
         let config = device.default_input_config().map_err(|error| { voice_log("input_config", &error, &info.lock().unwrap()); })?;
-        *info.lock().unwrap() = DeviceInfo { name: device.name().ok(), rate: Some(config.sample_rate().0), channels: Some(config.channels()), format: Some(format!("{:?}", config.sample_format())) };
+        *info.lock().unwrap() = DeviceInfo { name: device.name().ok(), rate: Some(config.sample_rate().0), channels: Some(config.channels()), format: Some(format!("{:?}", config.sample_format())), ..DeviceInfo::default() };
         voice_log("input_config", &"capture start", &info.lock().unwrap());
         let rate = config.sample_rate().0;
         let channels = config.channels() as usize;
@@ -460,11 +466,11 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
             std::thread::spawn(move || output_thread(selected, output_device, thread_action, ready_tx));
             let (rate, jitter, missing) = match ready_rx.await {
                 Ok(Ok(value)) => value,
-                error => { match error { Ok(Err(error)) => voice_log("output_ready", &error, &device.lock().unwrap()), Err(error) => voice_log("output_ready", &error, &device.lock().unwrap()), Ok(Ok(_)) => unreachable!() } action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); let first = state.output.lock().unwrap().fail(); let _ = client.speak_cancel(stream_id).await; if first { transition(app, Event::Error, Some("Altavoz no disponible.")); } return; }
+                _error => { action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); state.output.lock().unwrap().fail(); let _ = client.speak_cancel(stream_id).await; let detail = device.lock().unwrap().error.clone().unwrap_or_else(|| "Altavoz no disponible.".into()); transition(app, Event::Error, Some(&detail)); return; }
             };
             let resampler = match StreamingResampler::new(sample_rate, rate) {
                 Ok(value) => value,
-                Err(error) => { voice_log("output_resampler", &error, &device.lock().unwrap()); action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); let _ = client.speak_cancel(stream_id).await; transition(app, Event::Error, Some(AUDIO_ERROR)); return; }
+                Err(error) => { voice_log("output_resampler", &error, &device.lock().unwrap()); action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); let _ = client.speak_cancel(stream_id).await; transition(app, Event::Error, Some(&format!("output_resampler: {error}"))); return; }
             };
             *slot = Some(Playback { id: stream_id, action: action.clone(), jitter, resampler });
             transition(app, Event::Speaking(stream_id), missing.then_some(DEVICE_MISSING));
@@ -494,9 +500,9 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
                         }
                     } else if status == PlaybackStatus::Error as u8 {
                         let _ = client.speak_cancel(stream_id).await;
-                        // Runtime failures share the open-failure notice gate until playback succeeds.
-                        let first = state.output.lock().unwrap().fail();
-                        transition(&handle, Event::Error, first.then_some("No se pudo reproducir el audio."));
+                        state.output.lock().unwrap().fail();
+                        let detail = device.lock().unwrap().error.clone().unwrap_or_else(|| "No se pudo reproducir el audio.".into());
+                        transition(&handle, Event::Error, Some(&detail));
                     }
                     return;
                 }
@@ -587,35 +593,79 @@ fn fill_output<T: Copy>(output: &mut [T], channels: usize, jitter: &Mutex<Jitter
     }
 }
 
+#[tauri::command]
+pub async fn voice_test_tone(app: tauri::AppHandle) -> serde_json::Value {
+    let state = app.state::<VoiceState>();
+    let playback = state.playback.lock().await;
+    let info = Arc::new(Mutex::new(DeviceInfo::default()));
+    let action = Arc::new(AtomicU8::new(PlaybackStatus::Running as u8));
+    let result = if playback.is_some() {
+        "Hay una reproducción en curso.".to_string()
+    } else {
+        let selected = super::settings::voice_settings().ok().and_then(|settings| settings.output_device);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let thread_info = info.clone();
+        let thread_action = action.clone();
+        std::thread::spawn(move || output_thread(selected, thread_info, thread_action, tx));
+        match tokio::time::timeout(std::time::Duration::from_secs(5), rx).await {
+            Ok(Ok(Ok((rate, jitter, _)))) => {
+                { let mut buffer = jitter.lock().unwrap(); buffer.push(&nova_control_app::audio::test_tone(rate)); buffer.mark_last(); }
+                let done = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let status = action.load(Ordering::SeqCst);
+                        if status != PlaybackStatus::Running as u8 { break status; }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                }).await;
+                match done {
+                    Ok(status) if status == PlaybackStatus::Drained as u8 => {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        if action.load(Ordering::SeqCst) == PlaybackStatus::Error as u8 { info.lock().unwrap().error.clone().unwrap_or_else(|| "output stream error".into()) } else { "ok".into() }
+                    },
+                    Ok(_) => info.lock().unwrap().error.clone().unwrap_or_else(|| "output stream error".into()),
+                    Err(_) => "Tiempo agotado esperando el audio.".into(),
+                }
+            },
+            _ => info.lock().unwrap().error.clone().unwrap_or_else(|| "No se pudo abrir la salida de audio.".into()),
+        }
+    };
+    action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst);
+    let info = info.lock().unwrap();
+    serde_json::json!({"platform": std::env::consts::OS, "output_device": info.name, "sample_rate": info.rate, "channels": info.channels, "sample_format": info.format, "session": info.session, "result": result})
+}
+
 #[cfg(any(windows, target_os = "ios"))]
 fn output_thread(selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) {
     use cpal::traits::{DeviceTrait, StreamTrait};
     #[cfg(target_os = "ios")]
     let _session = match super::ios_audio::acquire_session() {
         Ok(session) => session,
-        Err(()) => { let _ = ready.send(Err(())); return; }
+        Err(()) => { output_error(&info, "iOS audio session", "activation failed"); let _ = ready.send(Err(())); return; }
     };
     #[cfg(target_os = "ios")]
-    super::ios_audio::prepare_playback_route();
+    match super::ios_audio::prepare_playback_route() {
+        Ok(session) => info.lock().unwrap().session = Some(session),
+        Err(error) => { output_error(&info, "iOS audio route", error); let _ = ready.send(Err(())); return; }
+    }
     let result = open_with_fallback(selected.as_deref(), |name| -> Result<_, ()> {
-        let device = selected_device(DeviceKind::Output, name).map_err(|error| { voice_log("output_device", &error, &info.lock().unwrap()); })?;
-        let config = device.default_output_config().map_err(|error| { voice_log("output_config", &error, &info.lock().unwrap()); })?;
-        *info.lock().unwrap() = DeviceInfo { name: device.name().ok(), rate: Some(config.sample_rate().0), channels: Some(config.channels()), format: Some(format!("{:?}", config.sample_format())) };
+        let device = selected_device(DeviceKind::Output, name).map_err(|_| output_error(&info, "output_device", "device unavailable"))?;
+        let config = device.default_output_config().map_err(|error| output_error(&info, "output_config", error))?;
+        { let mut details = info.lock().unwrap(); details.name = device.name().ok(); details.rate = Some(config.sample_rate().0); details.channels = Some(config.channels()); details.format = Some(format!("{:?}", config.sample_format())); details.error = None; }
         let rate = config.sample_rate().0;
         let channels = config.channels() as usize;
-        let jitter = Arc::new(Mutex::new(JitterBuffer::new(rate).map_err(|error| { voice_log("output_buffer", &error, &info.lock().unwrap()); })?));
+        let jitter = Arc::new(Mutex::new(JitterBuffer::new(rate).map_err(|error| output_error(&info, "output_buffer", error))?));
         let callback_jitter = jitter.clone();
         let callback_action = action.clone();
         let error_action = action.clone();
         let error_info = info.clone();
-        let on_error = move |error| { voice_log("output_stream", &error, &error_info.lock().unwrap()); let _ = error_action.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| (current == PlaybackStatus::Running as u8 || current == PlaybackStatus::Drained as u8).then_some(PlaybackStatus::Error as u8)); };
+        let on_error = move |error| { output_error(&error_info, "output_stream", error); let _ = error_action.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| (current == PlaybackStatus::Running as u8 || current == PlaybackStatus::Drained as u8).then_some(PlaybackStatus::Error as u8)); };
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => device.build_output_stream(&config.clone().into(), move |out: &mut [f32], _| fill_output(out, channels, &callback_jitter, &callback_action, 0.0, to_f32), on_error, None),
             cpal::SampleFormat::I16 => device.build_output_stream(&config.clone().into(), move |out: &mut [i16], _| fill_output(out, channels, &callback_jitter, &callback_action, 0, |v| v), on_error, None),
             cpal::SampleFormat::U16 => device.build_output_stream(&config.clone().into(), move |out: &mut [u16], _| fill_output(out, channels, &callback_jitter, &callback_action, 32768, to_u16), on_error, None),
-            other => { voice_log("output_format", &other, &info.lock().unwrap()); return Err(()); },
-        }.map_err(|error| { voice_log("output_build", &error, &info.lock().unwrap()); })?;
-        stream.play().map_err(|error| { voice_log("output_play", &error, &info.lock().unwrap()); })?;
+            other => { output_error(&info, "output_format", format!("unsupported {other:?}")); return Err(()); },
+        }.map_err(|error| output_error(&info, "output_build", error))?;
+        stream.play().map_err(|error| output_error(&info, "output_play", error))?;
         Ok((stream, rate, jitter))
     });
     match result { Ok(((stream, rate, jitter), missing)) => { let _ = ready.send(Ok((rate, jitter, missing))); while matches!(action.load(Ordering::SeqCst), value if value == PlaybackStatus::Running as u8 || value == PlaybackStatus::Drained as u8) { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }

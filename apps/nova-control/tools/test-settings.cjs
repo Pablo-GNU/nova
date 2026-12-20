@@ -9,6 +9,8 @@ assert.match(html, /id="settings-dialog"[^>]*role="dialog"/);
 assert.match(html, /class="settings-panel comic-panel"/);
 assert.match(html, /Personalidad del cerebro/);
 assert.match(html, /Respuestas habladas/);
+assert.match(html, /id="settings-test-tone"[^>]*>Probar sonido<\/button>/);
+assert.match(html, /id="settings-tone-diagnostic"/);
 assert.match(html, /Micrófono/);
 assert.match(html, /Altavoz/);
 assert.match(html, /id="settings-input"/);
@@ -33,7 +35,7 @@ class Element {
   insertAdjacentElement(_position, element) { nodes[element.id] = element; }
   focus() { document.activeElement = this; }
 }
-const ids = ['settings-core-alternative','settings-core-alternative-save','settings-widget-row','settings-autostart-row','settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-voice','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error','settings-input','settings-output','settings-refresh-devices','settings-brain-model','settings-brain-level','settings-brain-apply','settings-brain-status'];
+const ids = ['settings-core-alternative','settings-core-alternative-save','settings-widget-row','settings-autostart-row','settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-voice','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error','settings-input','settings-output','settings-refresh-devices','settings-test-tone','settings-tone-diagnostic','settings-brain-model','settings-brain-level','settings-brain-apply','settings-brain-status'];
 const nodes = Object.fromEntries(ids.map(id => [id, new Element()]));
 nodes['settings-dialog'].hidden = true;
 const document = {activeElement: nodes['settings-open'], handlers: {}, getElementById: id => nodes[id], createElement: () => new Element(), addEventListener(name, fn) { this.handlers[name] = fn; }};
@@ -41,7 +43,7 @@ const window = {ComicDropdown:{create(node) { node.trigger = node; node.close = 
 vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {window, document, String});
 (async () => {
   const calls = [];
-  let fail = false, savedWidget = true, savedAddress = '';
+  let fail = false, savedWidget = true, savedAddress = '', toneError = false;
   const modal = window.Settings.create({invoke: async (name, args) => {
     calls.push([name, args]);
     if (name === 'settings_get') return {widget: savedWidget, voice: false, core_alternative: savedAddress, alternative_error: 'No se pudo leer la dirección.', autostart: {state: 'disabled'}};
@@ -49,6 +51,7 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
       if (args.address && !/^\d+\.\d+\.\d+\.\d+:\d+$/.test(args.address)) throw 'Dirección inválida. Usa host:puerto.';
       savedAddress = args.address; return;
     }
+    if (name === 'voice_test_tone') return {platform:'ios', output_device:'Speaker', sample_rate:48000, channels:2, sample_format:'F32', session:'category mode route', result:toneError ? 'output_play: failed' : 'ok'};
     if (name === 'voice_devices') return {inputs: ['Mic A'], outputs: ['Speaker A'], input: 'Mic A', output: 'missing', input_error: null, output_error: null, missing_notice: 'fallback notice'};
     if (name === 'persona_get') return 'gentleman';
     if (fail === 'sync' && name === 'settings_set_voice') throw 'No se pudo aplicar ahora; se aplicará al reconectar.';
@@ -62,6 +65,11 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   assert.equal(nodes['settings-autostart-row'].hidden, false);
   assert.equal(nodes['settings-autostart'].checked, false);
   assert.equal(nodes['settings-voice'].checked, false);
+  await nodes['settings-test-tone'].handlers.click();
+  for (const value of ['ios', 'Speaker', '48000', '2', 'F32', 'category mode route', 'ok']) assert(nodes['settings-tone-diagnostic'].textContent.includes(value));
+  toneError = true; await nodes['settings-test-tone'].handlers.click();
+  assert(nodes['settings-tone-diagnostic'].textContent.includes('output_play: failed'));
+  toneError = false;
   assert.deepEqual(nodes['settings-input'].children.map(option => [option.value, option.textContent]), [['default', 'Predeterminado del sistema'], ['Mic A', 'Mic A']]);
   assert.equal(nodes['settings-input'].value, 'Mic A');
   assert.equal(nodes['settings-output'].value, 'missing');
