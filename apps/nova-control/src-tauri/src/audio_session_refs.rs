@@ -12,7 +12,7 @@ impl SessionRefs {
         start()
     }
 
-    pub fn acquire<'a, E>(&'a self, start: impl FnOnce() -> Result<(), E>, stop: &'a dyn Fn()) -> Result<SessionGuard<'a>, E> {
+    pub fn acquire<'a, E>(&'a self, start: impl FnOnce() -> Result<(), E>, stop: &'a (dyn Fn() + Sync)) -> Result<SessionGuard<'a>, E> {
         let mut count = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if *count == 0 { start()?; }
         *count += 1;
@@ -20,7 +20,7 @@ impl SessionRefs {
     }
 }
 
-pub struct SessionGuard<'a> { refs: &'a SessionRefs, stop: &'a dyn Fn() }
+pub struct SessionGuard<'a> { refs: &'a SessionRefs, stop: &'a (dyn Fn() + Sync) }
 impl Drop for SessionGuard<'_> {
     fn drop(&mut self) {
         let mut count = self.refs.0.lock().unwrap_or_else(|e| e.into_inner());

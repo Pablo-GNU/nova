@@ -6,6 +6,20 @@ pub fn peak_level(samples: &[i16]) -> f32 {
     samples.iter().map(|&sample| (sample as i32).abs()).max().unwrap_or(0) as f32 / 32768.0
 }
 
+/// Time from playback start to the first callback containing non-silent PCM.
+pub struct PlaybackTiming { start: std::time::Instant, first_ms: Option<u128> }
+impl PlaybackTiming {
+    pub fn new(start: std::time::Instant) -> Self { Self { start, first_ms: None } }
+    pub fn observe(&mut self, samples: &[i16], now: std::time::Instant) -> Option<u128> {
+        if self.first_ms.is_none() && samples.iter().any(|&sample| sample != 0) {
+            let ms = now.saturating_duration_since(self.start).as_millis();
+            self.first_ms = Some(ms);
+            Some(ms)
+        } else { None }
+    }
+    pub fn first_output_ms(&self) -> Option<u128> { self.first_ms }
+}
+
 /// One second of 440 Hz mono PCM for output diagnostics.
 pub fn test_tone(rate: u32) -> Vec<i16> {
     (0..rate).map(|i| ((i as f64 * std::f64::consts::TAU * 440.0 / rate as f64).sin() * 16000.0) as i16).collect()
@@ -161,6 +175,16 @@ impl JitterBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_non_silent_callback_records_once() {
+        let start = std::time::Instant::now();
+        let mut timing = PlaybackTiming::new(start);
+        assert_eq!(timing.observe(&[0, 0], start + std::time::Duration::from_millis(10)), None);
+        assert_eq!(timing.observe(&[0, -1], start + std::time::Duration::from_millis(25)), Some(25));
+        assert_eq!(timing.observe(&[1], start + std::time::Duration::from_millis(30)), None);
+        assert_eq!(timing.first_output_ms(), Some(25));
+    }
 
     #[test]
     fn peak_level_handles_silence_and_signed_extremes() {

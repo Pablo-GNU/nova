@@ -73,6 +73,8 @@ async fn sync_voice(client: &ControlClient, enabled: bool) -> Result<(), String>
 #[tauri::command]
 pub async fn settings_set_voice(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
     super::settings::set_voice(enabled)?;
+    #[cfg(target_os = "ios")]
+    super::ios_audio::set_voice_enabled(enabled)?;
     if let Ok(client) = client(&app) {
         let connected = matches!(*client.connection_state().borrow(), ConnState::Connected);
         if connected { sync_voice(&client, enabled).await?; }

@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering}, mpsc};
 use tauri::{Emitter, Manager};
-use nova_control_app::audio::{downmix_f32, downmix_i16, downmix_u16, Chunker, JitterBuffer, StreamingResampler};
+use nova_control_app::audio::{downmix_f32, downmix_i16, downmix_u16, Chunker, JitterBuffer, PlaybackTiming, StreamingResampler};
 use nova_control_core::{ClientError, ControlClient, VoiceEvent, VOICE_MAX_SECONDS, VOICE_SAMPLE_RATE};
 use super::voice_state::{capture_core_ended, capture_diagnostic, capture_stop, playback_diagnostic, playback_interrupted, playback_tail_elapsed, CaptureAction, CaptureGate, Event, OutputAvailability, Phase, PlaybackStatus};
 
@@ -481,6 +481,7 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
     let state = app.state::<VoiceState>();
     match event {
         VoiceEvent::SpeakStart { stream_id, sample_rate, .. } => {
+            let timing = Arc::new(Mutex::new(PlaybackTiming::new(std::time::Instant::now())));
             let mut slot = state.playback.lock().await;
             if let Some(old) = slot.take() { stop_playback(&old); }
             let action = Arc::new(AtomicU8::new(PlaybackStatus::Running as u8));
@@ -489,7 +490,7 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
             let selected = super::settings::voice_settings().ok().and_then(|settings| settings.output_device);
             let device = Arc::new(Mutex::new(DeviceInfo { name: selected.clone(), ..DeviceInfo::default() }));
             let output_device = device.clone();
-            std::thread::spawn(move || output_thread(selected, output_device, thread_action, ready_tx));
+            std::thread::spawn(move || output_thread(selected, output_device, thread_action, timing, Some(stream_id), ready_tx));
             let (rate, jitter, missing) = match ready_rx.await {
                 Ok(Ok(value)) => value,
                 _error => { action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst); state.output.lock().unwrap().fail(); let _ = client.speak_cancel(stream_id).await; let detail = device.lock().unwrap().error.clone().unwrap_or_else(|| "Altavoz no disponible.".into()); transition(app, Event::Error, Some(&detail)); return; }
@@ -579,6 +580,8 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
             voice_log("voice_rejected", &(command, stream_id, &code, &message), &DeviceInfo::default());
             if super::voice_state::settings_rejection(command) {
                 let notice = super::settings::rejection_notice(|| super::settings::set_voice(false));
+                #[cfg(target_os = "ios")]
+                if let Err(error) = super::ios_audio::set_voice_enabled(false) { eprintln!("iOS audio session: {error}"); }
                 let _ = app.emit("settings-voice-rejected", serde_json::json!({"message": notice}));
                 return;
             }
@@ -608,12 +611,13 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
     }
 }
 
-fn fill_output<T: Copy>(output: &mut [T], channels: usize, jitter: &Mutex<JitterBuffer>, action: &AtomicU8, silence: T, convert: impl Fn(i16) -> T) {
+fn fill_output<T: Copy>(output: &mut [T], channels: usize, jitter: &Mutex<JitterBuffer>, action: &AtomicU8, timing: &Mutex<PlaybackTiming>, silence: T, convert: impl Fn(i16) -> T) {
     output.fill(silence);
     if channels == 0 { return; }
     if let Ok(mut buffer) = jitter.try_lock() {
         let mut mono = vec![0; output.len() / channels];
         buffer.fill(&mut mono);
+        if let Ok(mut timing) = timing.try_lock() { timing.observe(&mono, std::time::Instant::now()); }
         for (frame, sample) in output.chunks_exact_mut(channels).zip(mono) { frame.fill(convert(sample)); }
         if buffer.is_drained() { let _ = action.compare_exchange(PlaybackStatus::Running as u8, PlaybackStatus::Drained as u8, Ordering::SeqCst, Ordering::SeqCst); }
     }
@@ -663,6 +667,7 @@ pub async fn voice_test_tone(app: tauri::AppHandle) -> serde_json::Value {
     let playback = state.playback.lock().await;
     let info = Arc::new(Mutex::new(DeviceInfo::default()));
     let action = Arc::new(AtomicU8::new(PlaybackStatus::Running as u8));
+    let timing = Arc::new(Mutex::new(PlaybackTiming::new(std::time::Instant::now())));
     let result = if playback.is_some() {
         "Hay una reproducción en curso.".to_string()
     } else {
@@ -670,7 +675,8 @@ pub async fn voice_test_tone(app: tauri::AppHandle) -> serde_json::Value {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let thread_info = info.clone();
         let thread_action = action.clone();
-        std::thread::spawn(move || output_thread(selected, thread_info, thread_action, tx));
+        let thread_timing = timing.clone();
+        std::thread::spawn(move || output_thread(selected, thread_info, thread_action, thread_timing, None, tx));
         match tokio::time::timeout(std::time::Duration::from_secs(5), rx).await {
             Ok(Ok(Ok((rate, jitter, _)))) => {
                 { let mut buffer = jitter.lock().unwrap(); buffer.push(&nova_control_app::audio::test_tone(rate)); buffer.mark_last(); }
@@ -695,11 +701,12 @@ pub async fn voice_test_tone(app: tauri::AppHandle) -> serde_json::Value {
     };
     action.store(PlaybackStatus::Stopped as u8, Ordering::SeqCst);
     let info = info.lock().unwrap();
-    serde_json::json!({"platform": std::env::consts::OS, "output_device": info.name, "sample_rate": info.rate, "channels": info.channels, "sample_format": info.format, "session": info.session, "result": result})
+    let first_output_ms = timing.lock().unwrap().first_output_ms();
+    serde_json::json!({"platform": std::env::consts::OS, "output_device": info.name, "sample_rate": info.rate, "channels": info.channels, "sample_format": info.format, "session": info.session, "first_output_ms": first_output_ms, "prefill_ms": 100, "result": result})
 }
 
 #[cfg(any(windows, target_os = "ios"))]
-fn output_thread(selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) {
+fn output_thread(selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action: Arc<AtomicU8>, timing: Arc<Mutex<PlaybackTiming>>, utterance: Option<u32>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) {
     use cpal::traits::{DeviceTrait, StreamTrait};
     #[cfg(target_os = "ios")]
     let _session = match super::ios_audio::acquire_session() {
@@ -720,22 +727,23 @@ fn output_thread(selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action:
         let jitter = Arc::new(Mutex::new(JitterBuffer::new(rate).map_err(|error| output_error(&info, "output_buffer", error))?));
         let callback_jitter = jitter.clone();
         let callback_action = action.clone();
+        let callback_timing = timing.clone();
         let error_action = action.clone();
         let error_info = info.clone();
         let on_error = move |error| { output_error(&error_info, "output_stream", error); let _ = error_action.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| (current == PlaybackStatus::Running as u8 || current == PlaybackStatus::Drained as u8).then_some(PlaybackStatus::Error as u8)); };
         let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => device.build_output_stream(&config.clone().into(), move |out: &mut [f32], _| fill_output(out, channels, &callback_jitter, &callback_action, 0.0, to_f32), on_error, None),
-            cpal::SampleFormat::I16 => device.build_output_stream(&config.clone().into(), move |out: &mut [i16], _| fill_output(out, channels, &callback_jitter, &callback_action, 0, |v| v), on_error, None),
-            cpal::SampleFormat::U16 => device.build_output_stream(&config.clone().into(), move |out: &mut [u16], _| fill_output(out, channels, &callback_jitter, &callback_action, 32768, to_u16), on_error, None),
+            cpal::SampleFormat::F32 => device.build_output_stream(&config.clone().into(), move |out: &mut [f32], _| fill_output(out, channels, &callback_jitter, &callback_action, &callback_timing, 0.0, to_f32), on_error, None),
+            cpal::SampleFormat::I16 => device.build_output_stream(&config.clone().into(), move |out: &mut [i16], _| fill_output(out, channels, &callback_jitter, &callback_action, &callback_timing, 0, |v| v), on_error, None),
+            cpal::SampleFormat::U16 => device.build_output_stream(&config.clone().into(), move |out: &mut [u16], _| fill_output(out, channels, &callback_jitter, &callback_action, &callback_timing, 32768, to_u16), on_error, None),
             other => { output_error(&info, "output_format", format!("unsupported {other:?}")); return Err(()); },
         }.map_err(|error| output_error(&info, "output_build", error))?;
         stream.play().map_err(|error| output_error(&info, "output_play", error))?;
         Ok((stream, rate, jitter))
     });
-    match result { Ok(((stream, rate, jitter), missing)) => { let _ = ready.send(Ok((rate, jitter, missing))); while matches!(action.load(Ordering::SeqCst), value if value == PlaybackStatus::Running as u8 || value == PlaybackStatus::Drained as u8) { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
+    match result { Ok(((stream, rate, jitter), missing)) => { let _ = ready.send(Ok((rate, jitter, missing))); while matches!(action.load(Ordering::SeqCst), value if value == PlaybackStatus::Running as u8 || value == PlaybackStatus::Drained as u8) { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); if let Some(id) = utterance { eprintln!("voice playback stream_id={id} first_output_ms={:?} prefill_ms=100", timing.lock().unwrap().first_output_ms()); } }, Err(()) => { if let Some(id) = utterance { eprintln!("voice playback stream_id={id} first_output_ms=None prefill_ms=100"); } let _ = ready.send(Err(())); } }
 }
 #[cfg(not(any(windows, target_os = "ios")))]
-fn output_thread(_: Option<String>, _: Arc<Mutex<DeviceInfo>>, _: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) { let _ = ready.send(Err(())); }
+fn output_thread(_: Option<String>, _: Arc<Mutex<DeviceInfo>>, _: Arc<AtomicU8>, _: Arc<Mutex<PlaybackTiming>>, _: Option<u32>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) { let _ = ready.send(Err(())); }
 
 // PCM16 is signed; unsigned device formats center silence at 32768.
 fn to_u16(sample: i16) -> u16 { (sample as i32 + 32768) as u16 }
@@ -791,13 +799,14 @@ mod tests {
         jitter.lock().unwrap().push(&[i16::MIN, 0, i16::MAX]);
         jitter.lock().unwrap().mark_last();
         let action = AtomicU8::new(PlaybackStatus::Running as u8);
+        let timing = Mutex::new(PlaybackTiming::new(std::time::Instant::now()));
         let held = jitter.lock().unwrap();
         let mut output = [0_u16; 6];
-        fill_output(&mut output, 2, &jitter, &action, 32768, to_u16);
+        fill_output(&mut output, 2, &jitter, &action, &timing, 32768, to_u16);
         assert_eq!(output, [32768; 6]);
         assert_eq!(action.load(Ordering::SeqCst), PlaybackStatus::Running as u8);
         drop(held);
-        fill_output(&mut output, 2, &jitter, &action, 32768, to_u16);
+        fill_output(&mut output, 2, &jitter, &action, &timing, 32768, to_u16);
         assert_eq!(output, [0, 0, 32768, 32768, 65535, 65535]);
         assert_eq!(action.load(Ordering::SeqCst), PlaybackStatus::Drained as u8);
     }

@@ -75,6 +75,15 @@ pub fn acquire_session() -> Result<super::audio_session_refs::SessionGuard<'stat
     REFS.acquire(configure_session, &deactivate_session)
 }
 
+static VOICE_SESSION: std::sync::Mutex<Option<super::audio_session_refs::SessionGuard<'static>>> = std::sync::Mutex::new(None);
+
+pub fn set_voice_enabled(enabled: bool) -> Result<(), String> {
+    let mut guard = VOICE_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    if enabled && guard.is_none() { *guard = Some(acquire_session()?); }
+    if !enabled { *guard = None; }
+    Ok(())
+}
+
 pub fn restart_session() -> Result<(), String> {
     REFS.restart(deactivate_session, configure_session)
 }

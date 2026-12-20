@@ -363,6 +363,10 @@ pub fn run() {
     let builder = builder.setup(|app| {
             #[cfg(mobile)]
             bridge::init_state_dir(app.handle())?;
+            #[cfg(target_os = "ios")]
+            if settings::voice().unwrap_or(false) {
+                if let Err(error) = ios_audio::set_voice_enabled(true) { eprintln!("iOS audio session: {error}"); }
+            }
             #[cfg(desktop)]
             {
             let saved_visible = bridge::state_dir().map(|dir| load_avatar_visibility(&dir)).unwrap_or(true);

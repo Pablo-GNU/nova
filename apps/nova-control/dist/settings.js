@@ -238,7 +238,7 @@ function create({invoke}) {
     toneDiagnostic.textContent = 'Probando sonido…';
     try {
       const d = await invoke('voice_test_tone');
-      toneDiagnostic.textContent = `Plataforma: ${d.platform} · Dispositivo: ${d.output_device ?? '—'} · Frecuencia: ${d.sample_rate ?? '—'} Hz · Canales: ${d.channels ?? '—'} · Formato: ${d.sample_format ?? '—'} · Sesión: ${d.session ?? '—'} · Resultado: ${d.result}`;
+      toneDiagnostic.textContent = `Plataforma: ${d.platform} · Dispositivo: ${d.output_device ?? '—'} · Frecuencia: ${d.sample_rate ?? '—'} Hz · Canales: ${d.channels ?? '—'} · Formato: ${d.sample_format ?? '—'} · Sesión: ${d.session ?? '—'} · Primer sonido: ${d.first_output_ms ?? '—'} ms · Prefill: ${d.prefill_ms ?? '—'} ms · Resultado: ${d.result}`;
     } catch (error) { toneDiagnostic.textContent = `Error: ${String(error)}`; }
     finally { busy = false; toneButton.disabled = false; update(); }
   });
