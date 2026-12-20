@@ -154,6 +154,26 @@ mod tests {
     }
 
     #[test]
+    fn explicit_persona_repairs_invalid_settings_even_when_files_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let env = BrainEnv::new(state);
+        for persona in ["gentleman", "neutral"] {
+            for invalid in ["{not json", "{\"persona\":\"bogus\"}"] {
+                for path in [env.persona_paths().0, env.persona_paths().1] {
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, format!("{{\"mode\":\"{persona}\"}}")).unwrap();
+                }
+                fs::write(state.join("settings.json"), invalid).unwrap();
+                assert!(!matches_files(state, &env, persona));
+                set(state, &env, persona).unwrap();
+                assert_eq!(get(state).unwrap(), persona);
+                assert_eq!(fs::read_to_string(state.join("settings.json")).unwrap(), format!("{{\"persona\":\"{persona}\"}}\n"));
+            }
+        }
+    }
+
+    #[test]
     fn settings_round_trip_and_reject_invalid() {
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path();
