@@ -1,6 +1,6 @@
 //! Optional, isolated HTTP publisher for control attention items.
 use crate::{daemon::serve::Shared, storage::Attention};
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, sync::watch, task::JoinSet};
 
 struct Config { host: String, topic: String, token: String }
@@ -17,42 +17,79 @@ impl Config {
     }
 }
 
+fn event_key(item: &Attention) -> String {
+    let identity = item.question_id.as_ref().filter(|_| item.kind == "needs_you").map(|q| format!("q{}", q.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>())).unwrap_or_else(|| format!("s{}", item.since));
+    format!("ntfy.sent.{}.{}.{}", item.id, item.kind, identity)
+}
+
+fn current(shared: &Shared, id: i64, key: &str) -> Option<Attention> {
+    let guard = match shared.lock() { Ok(g) => g, Err(e) => { eprintln!("ntfy lock: {e}"); return None; } };
+    match guard.0.get_attention(id) {
+        Ok(item) if item.resolved_at.is_none() && super::attention::visible(&item.kind) && event_key(&item) == key => Some(item),
+        Ok(_) => None,
+        Err(e) => { eprintln!("ntfy attention {id}: {e}"); None }
+    }
+}
+
 pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
     let config = match Config::load() { Ok(Some(config)) => std::sync::Arc::new(config), Ok(None) => return, Err(error) => { eprintln!("ntfy config: {error}"); return; } };
-    let mut changes = shared.lock().unwrap_or_else(|e| e.into_inner()).8.subscribe();
+    let mut changes = match shared.lock() { Ok(g) => g.8.subscribe(), Err(e) => { eprintln!("ntfy lock: {e}"); return; } };
     let mut jobs = JoinSet::new();
     let mut started = HashSet::new();
+    let mut initial = true;
+    let mut rescan = tokio::time::interval(Duration::from_secs(60));
+    rescan.tick().await;
     loop {
-        let items = shared.lock().ok().and_then(|g| g.0.list_attention(true).ok()).unwrap_or_default();
-        for item in items {
-            if !super::attention::visible(&item.kind) || started.contains(&item.id) { continue; }
-            let sent = shared.lock().ok().and_then(|g| g.0.get_setting(&format!("ntfy.sent.{}", item.id)).ok()).flatten().is_some();
-            if sent { continue; }
-            started.insert(item.id);
-            let shared = shared.clone(); let config = config.clone(); let stop = shutdown.clone();
-            jobs.spawn(async move { publish(shared, config, item.id, stop).await; });
+        let items = match shared.lock() { Ok(g) => match g.0.list_attention(true) { Ok(items) => Some(items), Err(e) => { eprintln!("ntfy list attention: {e}"); None } }, Err(e) => { eprintln!("ntfy lock: {e}"); None } };
+        if let Some(items) = items {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+            for item in items {
+                if !super::attention::visible(&item.kind) { continue; }
+                let key = event_key(&item);
+                if started.contains(&key) { continue; }
+                let sent = match shared.lock() { Ok(g) => match g.0.get_setting(&key) { Ok(value) => value.is_some(), Err(e) => { eprintln!("ntfy read marker: {e}"); continue; } }, Err(e) => { eprintln!("ntfy lock: {e}"); continue; } };
+                if sent { continue; }
+                if initial && item.created_at < now - 600 {
+                    match shared.lock() { Ok(g) => if let Err(e) = g.0.set_setting(&key, "1") { eprintln!("ntfy save old marker: {e}"); }, Err(e) => eprintln!("ntfy lock: {e}") }
+                    continue;
+                }
+                // Only one HTTP publisher is active at once; leave remaining items for the next scan.
+                if !jobs.is_empty() { continue; }
+                started.insert(key.clone());
+                let shared = shared.clone(); let config = config.clone(); let stop = shutdown.clone();
+                jobs.spawn(async move { publish(shared, config, item.id, &key, stop).await; key });
+            }
+            initial = false;
         }
         tokio::select! {
             _ = shutdown.changed() => break,
-            result = changes.recv() => if matches!(result, Err(tokio::sync::broadcast::error::RecvError::Closed)) { break },
-            Some(result) = jobs.join_next(), if !jobs.is_empty() => if let Err(error) = result { eprintln!("ntfy worker: {error}"); },
+            _ = rescan.tick() => {},
+            result = changes.recv() => match result { Err(tokio::sync::broadcast::error::RecvError::Closed) => { eprintln!("ntfy change stream closed"); break; }, Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => eprintln!("ntfy change stream lagged by {n}"), Ok(_) => {} },
+            Some(result) = jobs.join_next(), if !jobs.is_empty() => match result { Ok(key) => { started.remove(&key); }, Err(error) => { eprintln!("ntfy worker: {error}"); started.clear(); } },
         }
     }
     jobs.shutdown().await;
 }
 
-async fn publish(shared: Shared, config: std::sync::Arc<Config>, id: i64, mut stop: watch::Receiver<bool>) {
-    for attempt in 0..3 {
-        let item = shared.lock().ok().and_then(|g| g.0.get_attention(id).ok()).filter(|item| item.resolved_at.is_none() && super::attention::visible(&item.kind));
-        let Some(item) = item else { return };
+async fn publish(shared: Shared, config: std::sync::Arc<Config>, id: i64, key: &str, mut stop: watch::Receiver<bool>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(if current(&shared, id, key).is_some_and(|i| i.kind == "needs_you") { 5 } else { 8 });
+    loop {
+        let Some(item) = current(&shared, id, key) else { return };
+        let detail = item.detail.as_deref().filter(|s| !s.trim().is_empty());
+        let ready = if item.kind == "needs_you" { detail.is_some() } else { detail.is_some_and(|s| s != format!("{} terminó", item.title) && s != format!("{} falló", item.title)) };
+        if ready || tokio::time::Instant::now() >= deadline { break; }
+        tokio::select! { _ = stop.changed() => return, _ = tokio::time::sleep(Duration::from_millis(100)) => {} }
+    }
+    let delays = [1, 2, 5, 15, 30, 60];
+    for attempt in 0..=delays.len() {
+        let Some(item) = current(&shared, id, key) else { return };
         let result = tokio::select! { _ = stop.changed() => return, result = tokio::time::timeout(Duration::from_secs(5), send(&config, &item)) => result };
         if matches!(result, Ok(Ok(()))) {
-            let saved = shared.lock().ok().map(|g| g.0.set_setting(&format!("ntfy.sent.{id}"), "1"));
-            if !matches!(saved, Some(Ok(()))) { eprintln!("ntfy publish: could not persist delivery for attention {id}"); }
+            match shared.lock() { Ok(g) => if let Err(e) = g.0.set_setting(key, "1") { eprintln!("ntfy persist attention {id}: {e}"); }, Err(e) => eprintln!("ntfy lock: {e}") }
             return;
         }
-        if attempt == 2 { eprintln!("ntfy publish: attention {id} failed after 3 attempts"); return; }
-        tokio::select! { _ = stop.changed() => return, _ = tokio::time::sleep(Duration::from_millis(200 << attempt)) => {} }
+        if attempt == delays.len() { eprintln!("ntfy publish: attention {id} failed after {} attempts", delays.len() + 1); return; }
+        tokio::select! { _ = stop.changed() => return, _ = tokio::time::sleep(Duration::from_secs(delays[attempt])) => {} }
     }
 }
 
