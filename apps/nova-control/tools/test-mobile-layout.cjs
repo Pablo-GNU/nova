@@ -18,7 +18,7 @@ async function run(platform) {
   const root = {classList:{toggle(name, on) { on ? classes.add(name) : classes.delete(name); }}, style:{setProperty(name, value) { styles[name] = value; }}};
   const visualViewport = {height:844, offsetTop:0, addEventListener(name, fn) { handlers[name] = fn; }};
   const window = {visualViewport, __TAURI__:{core:{invoke: async name => {calls.push(name); return {platform};}}}};
-  vm.runInNewContext(fs.readFileSync(path.join(dist, 'mobile-layout.js'), 'utf8'), {window, document:{documentElement:root}, console});
+  vm.runInNewContext(fs.readFileSync(path.join(dist, 'mobile-layout.js'), 'utf8'), {window, document:{documentElement:root, querySelector() { return null; }}, console});
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls, ['settings_get']);
   assert.equal(classes.has('platform-mobile'), platform === 'mobile');
