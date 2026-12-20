@@ -22,7 +22,7 @@ const ids = ['open','dialog','close','widget','autostart','voice','status','pers
 const nodes = Object.fromEntries(ids.map(id => [id, new Element()]));
 nodes.dialog.hidden = true;
 const document = {activeElement: nodes.open, getElementById: id => nodes[id.replace('settings-', '')], createElement: () => new Element(), addEventListener() {}};
-const window = {};
+const window = {ComicDropdown:{create(node) { node.trigger = node; node.close = () => {}; return node; }}};
 vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {window, document, String});
 (async () => {
   const options = {models: [{provider:'p', id:'r', name:'Reason', reasoning:true}, {provider:'q', id:'n', name:'Plain', reasoning:false}, {provider:'q', id:'r2', name:'Other', reasoning:true}], current:{provider:'p', model:'r', level:'low'}, levels:['off','low','high'], fallback:'Usando valores de Pi'};

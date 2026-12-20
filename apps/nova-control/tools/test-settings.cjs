@@ -13,7 +13,7 @@ assert.match(html, /Micrófono/);
 assert.match(html, /Altavoz/);
 assert.match(html, /id="settings-input"/);
 assert.match(html, /id="settings-output"/);
-assert.match(html, /Predeterminado del sistema/);
+assert.match(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), /Predeterminado del sistema/);
 assert.match(html, /id="settings-voice"[^>]*type="checkbox"/);
 assert.match(html, /id="settings-persona-gentleman"[^>]*type="radio"/);
 assert.match(html, /id="settings-persona-neutral"[^>]*type="radio"/);
@@ -37,7 +37,7 @@ const ids = ['settings-open','settings-dialog','settings-close','settings-widget
 const nodes = Object.fromEntries(ids.map(id => [id, new Element()]));
 nodes['settings-dialog'].hidden = true;
 const document = {activeElement: nodes['settings-open'], handlers: {}, getElementById: id => nodes[id], createElement: () => new Element(), addEventListener(name, fn) { this.handlers[name] = fn; }};
-const window = {};
+const window = {ComicDropdown:{create(node) { node.trigger = node; node.close = () => {}; return node; }}};
 vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {window, document, String});
 (async () => {
   const calls = [];

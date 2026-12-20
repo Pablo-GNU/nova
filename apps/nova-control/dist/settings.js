@@ -3,7 +3,8 @@ function create({invoke}) {
   const el = id => document.getElementById(`settings-${id}`);
   const openButton = el('open'), dialog = el('dialog'), closeButton = el('close');
   const widget = el('widget'), voice = el('voice'), autostart = el('autostart'), status = el('status');
-  const input = el('input'), output = el('output'), refresh = el('refresh-devices');
+  const dropdown = id => window.ComicDropdown.create(el(id));
+  const input = dropdown('input'), output = dropdown('output'), refresh = el('refresh-devices');
   const DEFAULT_DEVICE = 'default';
   let devicesReady = false, deviceValues = {input: DEFAULT_DEVICE, output: DEFAULT_DEVICE}, deviceRevision = 0;
   function fillDevices(control, names, selected) {
@@ -36,17 +37,17 @@ function create({invoke}) {
   }
   async function changeDevice(control, kind) {
     if (busy || !devicesReady) return;
-    const name = control.value, focused = document.activeElement === control;
+    const name = control.value, focused = document.activeElement === control.trigger;
     busy = true; update(); clearError();
     try { const args = {name: name === DEFAULT_DEVICE ? null : name}; if (kind === 'input') await invoke('settings_set_voice_input', args); else await invoke('settings_set_voice_output', args); deviceValues[kind] = name; }
     catch (error) { control.value = deviceValues[kind]; errorMessage(error); }
     finally { busy = false; update(); if (focused && !dialog.hidden) control.focus(); }
   }
-  const brainModel = el('brain-model'), brainLevel = el('brain-level'), brainApply = el('brain-apply'), brainStatus = el('brain-status');
+  const brainModel = dropdown('brain-model'), brainLevel = dropdown('brain-level'), brainApply = el('brain-apply'), brainStatus = el('brain-status');
   let brainOptions = null, brainRevision = 0, brainBusy = false, brainDirty = false, brainAppliedPending = false;
   const brainKey = (provider, id) => provider && id ? JSON.stringify([provider, id]) : '';
   const selectionKey = selection => selection ? brainKey(selection.provider, selection.model) : '';
-  function addBrainOption(value, label) { const option = document.createElement('option'); option.value = value; option.textContent = label; brainModel.appendChild(option); }
+  function addBrainOption(value, label, group) { const option = document.createElement('option'); option.value = value; option.textContent = label; option.group = group; brainModel.appendChild(option); }
   function addBrainDefault(current = null) { addBrainOption('', current ? `Por defecto (usando ${current.provider} — ${current.model})` : 'Por defecto'); }
   function brainControls() { brainModel.disabled = brainBusy; brainLevel.disabled = brainBusy || !brainModel.value; brainApply.disabled = brainBusy; }
   function brainLevels(selected) {
@@ -62,7 +63,9 @@ function create({invoke}) {
   function renderBrain(options, selection = options.selected === undefined ? options.current : options.selected, changed = false) {
     brainOptions = options;
     brainModel.replaceChildren(); addBrainDefault(options.current);
-    options.models.forEach(model => addBrainOption(brainKey(model.provider, model.id), `${model.provider} — ${model.name}`));
+    [...new Set(options.models.map(model => model.provider))].forEach(provider => {
+      options.models.filter(model => model.provider === provider).forEach(model => addBrainOption(brainKey(model.provider, model.id), `${model.provider} — ${model.name}`, provider));
+    });
     const selected = selectionKey(selection);
     if (selected && !options.models.some(model => brainKey(model.provider, model.id) === selected)) addBrainOption(selected, `${selection.provider} — ${selection.model} (no disponible)`);
     brainModel.value = selected; brainLevels(selection && selection.level);
@@ -155,6 +158,7 @@ function create({invoke}) {
   }
   function close() {
     if (busy) return;
+    [input, output, brainModel, brainLevel].forEach(control => control.close());
     dialog.hidden = true;
     if (returnFocus && returnFocus.focus) returnFocus.focus();
   }
@@ -208,7 +212,7 @@ function create({invoke}) {
     if (dialog.hidden) return;
     if (event.key === 'Escape') { event.preventDefault(); close(); return; }
     if (event.key !== 'Tab') return;
-    const focusable = [closeButton, widget, voice, input, output, refresh, autostart, ...radios, brainModel, brainLevel, brainApply].filter(item => !item.disabled && !item.hidden);
+    const focusable = [closeButton, widget, voice, input.trigger, output.trigger, refresh, autostart, ...radios, brainModel.trigger, brainLevel.trigger, brainApply].filter(item => !item.disabled && !item.hidden);
     const pos = focusable.indexOf(document.activeElement);
     if (event.shiftKey && pos <= 0) { event.preventDefault(); focusable[focusable.length - 1].focus(); }
     else if (!event.shiftKey && (pos < 0 || pos === focusable.length - 1)) { event.preventDefault(); focusable[0].focus(); }

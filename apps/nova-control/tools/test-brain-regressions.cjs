@@ -19,7 +19,7 @@ function setup(options) {
   const nodes = Object.fromEntries(ids.map(id => [id, new Element(['brain-model','brain-level','input','output'].includes(id))]));
   nodes.dialog.hidden = true;
   document = {activeElement:nodes.open, getElementById:id => nodes[id.replace('settings-', '')], createElement:() => new Element(), addEventListener() {}};
-  const window = {};
+  const window = {ComicDropdown:{create(node) { node.trigger = node; node.close = () => {}; return node; }}};
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist/settings.js'), 'utf8'), {window, document, String});
   const state = {options, calls:[], getError:'', setError:'', setResult:null};
   const modal = window.Settings.create({invoke: async (name, args) => {
