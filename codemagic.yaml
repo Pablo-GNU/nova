@@ -68,6 +68,8 @@ workflows:
             if [ ! -d src-tauri/gen/apple ]; then
               npx --yes --package '@tauri-apps/cli@^2.11' tauri ios init --ci
             fi
+            # Also update a pre-existing generated project, which may retain an older target.
+            ruby -e 'path = ARGV.fetch(0); project = File.read(path); count = project.gsub!(/IPHONEOS_DEPLOYMENT_TARGET\s*=\s*[^;]+;/, "IPHONEOS_DEPLOYMENT_TARGET = 16.0;"); abort "No iOS deployment target found in #{path}" unless count; File.write(path, project)' src-tauri/gen/apple/Nova.xcodeproj/project.pbxproj
             if npx --yes --package '@tauri-apps/cli@^2.11' tauri ios build --help | grep -q -- '--no-sign'; then
               npx --yes --package '@tauri-apps/cli@^2.11' tauri ios build --ci --no-sign
             else

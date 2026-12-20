@@ -6,7 +6,7 @@ The feasibility spike checks selected Rust packages for iOS and builds the crypt
 
 `apps/nova-control/src-tauri` builds the shared `nova_control_lib` from `src/lib.rs`; the desktop binary in `src/main.rs` calls its `run` entry point, which is also the Tauri mobile entry point. Desktop-only tray, avatar window, single-instance plugin and monitor handling are gated out on mobile. The shared configuration contains only the main window; `tauri.windows.conf.json`, `tauri.linux.conf.json` and `tauri.macos.conf.json` add the desktop avatar window, whose capability is limited to desktop platforms.
 
-On mobile, state is stored in Tauri's app data directory and desktop widget/autostart controls are unavailable. `Info.ios.plist` supplies the microphone and local-network usage descriptions; the minimum iOS version is set in `tauri.conf.json`. The mobile UI includes safe-area and keyboard-aware layout, full-screen settings and notifications, a foreground notification badge, and touch hold-to-talk. iOS compilation and device behavior remain unverified; the iOS voice backend, pairing, and background notification limitations are addressed by later tasks.
+On mobile, state is stored in Tauri's app data directory and desktop widget/autostart controls are unavailable. `Info.ios.plist` supplies the microphone and local-network usage descriptions; iOS 16 or later is required, as configured in `tauri.conf.json`. The mobile UI includes safe-area and keyboard-aware layout, full-screen settings and notifications, a foreground notification badge, and touch hold-to-talk. iOS compilation and device behavior remain unverified; the iOS voice backend, pairing, and background notification limitations are addressed by later tasks.
 
 ## Connect the repository
 
@@ -28,5 +28,7 @@ A successful build means both the iOS cargo check and the release build of `nova
 3. On Windows, install iTunes and Apple Mobile Device support, then install Sideloadly. Connect the iPhone by USB and accept **Trust This Computer** on the phone. On iOS 16 or later, enable **Developer Mode** in Settings › Privacy & Security, following the restart prompt.
 4. Open Sideloadly, select the connected iPhone, drag `Nova.ipa` into the IPA field, and sign in with your Apple ID when prompted. Start the installation and complete any authentication prompts.
 5. On the iPhone, trust the developer profile in Settings › General › VPN & Device Management before opening Nova.
+
+Codemagic may warn that no code signing certificates were found or show an empty signing identity override; these are expected for the unsigned build. Sideloadly signs the IPA during installation.
 
 A free Apple ID signature expires after 7 days, so re-sign and reinstall the IPA as needed. Free accounts are also limited to 3 active sideloaded apps. No paid Apple Developer membership is required. The IPA and installation flow have not yet been verified on a device.
