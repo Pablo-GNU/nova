@@ -18,36 +18,39 @@ assert.match(rule('.platform-mobile .voice-status:not(\[data-state="error"\])'),
 assert.match(rule('.platform-mobile .voice-status\[data-state="error"\]'), /white-space:normal/);
 assert.match(rule('.platform-mobile .frame .composer'), /grid-row:4/);
 async function run(platform) {
-  const events = {}, historyEvents = {}, observers = [], timers = [], classes = new Set();
+  const observers = [], timers = [], frames = [], classes = new Set();
+  function node(extra = {}) { const events = {}; return Object.assign({events, addEventListener(name, fn) { (events[name] ||= []).push(fn); }, emit(name, event = {}) { for (const fn of events[name] || []) fn(event); }}, extra); }
   const root = {classList:{toggle(name, on) { on ? classes.add(name) : classes.delete(name); }}, style:{setProperty() {}}};
-  const history = {scrollTop:400, scrollHeight:1000, clientHeight:600, addEventListener(name, fn) {historyEvents[name] = fn;}};
-  const bubble = {};
-  const statusEvents = {};
-  const status = {textContent:'', dataset:{}, addEventListener(name, fn) {statusEvents[name] = fn;}};
-  let currentBubble = null;
-  const stage = {querySelector() {return currentBubble;}, appendChild(node) {assert.equal(node, status); this.moved = true;}};
-  const nodes = {'.history-scroll':history, '.nova-line':bubble, '.stage':stage, '#voice-status':status};
-  class ResizeObserver { constructor(fn) {this.fn = fn; this.nodes = []; observers.push(this);} observe(node) {this.nodes.push(node);} }
-  class MutationObserver { constructor(fn) {this.fn = fn; observers.push(this);} observe(node) {this.target = node;} }
+  const history = node({scrollTop:400, scrollHeight:1000, clientHeight:600});
+  const bubble = node();
+  const status = node({textContent:'', dataset:{}}), toast = node();
+  const stage = node({querySelector() {return bubble;}, appendChild(n) {assert.equal(n, status); this.moved = true;}});
+  const nodes = {'.history-scroll':history, '.stage':stage, '#voice-status':status, '#toast':toast};
+  class ResizeObserver { constructor(fn) {this.fn = fn; this.nodes = []; observers.push(this);} observe(n) {this.nodes.push(n);} unobserve() {} }
+  class MutationObserver { constructor(fn) {this.fn = fn; this.targets = []; observers.push(this);} observe(n, options) {this.targets.push({node:n, options});} disconnect() {} }
   const window = {ResizeObserver, visualViewport:{height:800, offsetTop:0, addEventListener() {}}, __TAURI__:{core:{invoke:async () => ({platform})}}};
-  vm.runInNewContext(fs.readFileSync(path.join(dist, 'mobile-layout.js'), 'utf8'), {window, document:{documentElement:root, querySelector:s => nodes[s]}, ResizeObserver, MutationObserver, setTimeout:fn => {timers.push(fn); return timers.length;}, clearTimeout() {}, console});
+  const later = (fn, delay) => {const t = {fn, delay, cancelled:false}; timers.push(t); return t;};
+  const flushFrames = () => {while (frames.length) frames.shift()();};
+  const flushTimers = delay => {for (const t of timers.splice(0)) if (!t.cancelled && t.delay === delay) t.fn();};
+  vm.runInNewContext(fs.readFileSync(path.join(dist, 'mobile-layout.js'), 'utf8'), {window, document:{documentElement:root, querySelector:s => nodes[s]}, ResizeObserver, MutationObserver, requestAnimationFrame:fn => frames.push(fn), setTimeout:later, clearTimeout:t => {if (t) t.cancelled = true;}, console});
   await new Promise(resolve => setImmediate(resolve));
   if (platform !== 'mobile') {assert.equal(observers.length, 0); assert.equal(stage.moved, undefined); return;}
   assert.equal(stage.moved, true);
   const resize = observers.find(o => o.nodes?.includes(history));
   assert.ok(resize);
-  assert.ok(resize.nodes.includes(stage), 'status container is observed');
-  assert.ok(resize.nodes.includes(status), 'voice status is observed');
-  currentBubble = bubble; observers.find(o => o.target === stage).fn();
-  assert.ok(resize.nodes.includes(bubble));
-  history.clientHeight = 500; resize.fn(); assert.equal(history.scrollTop, 1000);
-  history.scrollTop = 470; historyEvents.scroll(); history.clientHeight = 450; resize.fn(); assert.equal(history.scrollTop, 470);
-  history.scrollTop = 530; historyEvents.scroll(); history.clientHeight = 400; resize.fn(); assert.equal(history.scrollTop, 1000);
-  history.scrollTop = 600; historyEvents.scroll(); resize.fn(); assert.equal(history.scrollTop, 1000);
-  history.scrollTop = 300; historyEvents.scroll(); resize.fn(); assert.equal(history.scrollTop, 300);
-  const mutation = observers.find(o => o.target === status);
-  status.dataset.state = 'error'; status.textContent = 'Error'; mutation.fn(); assert.equal(timers.length, 1);
-  statusEvents.click(); assert.equal(status.textContent, '');
-  status.textContent = 'Error'; mutation.fn(); timers.at(-1)(); assert.equal(status.textContent, '');
+  for (const n of [stage, bubble, status, toast]) assert.ok(resize.nodes.includes(n));
+  const mutations = n => observers.filter(o => o.targets?.some(t => t.node === n && t.options.subtree && t.options.characterData && t.options.childList));
+  assert.ok(mutations(history).length); assert.ok(mutations(bubble).length);
+  history.clientHeight = 500; history.emit('scroll'); resize.fn(); flushFrames(); assert.equal(history.scrollTop, 1000, 'shrink does not erase sticky intent');
+  history.scrollTop = 500; flushTimers(120); assert.equal(history.scrollTop, 1000, 'delayed pin retries');
+  history.emit('touchstart'); history.scrollTop = 300; history.emit('scroll'); resize.fn(); flushFrames(); flushTimers(120); assert.equal(history.scrollTop, 300, 'user scroll up disables pin');
+  history.emit('scroll'); mutations(bubble)[0].fn([]); flushFrames(); assert.equal(history.scrollTop, 300, 'non-user scroll does not change intent');
+  window.__novaFollowOwnMessage(); flushFrames(); assert.equal(history.scrollTop, 1000, 'own message restores pin');
+  history.scrollTop = 450; history.emit('scroll'); resize.fn(); flushFrames(); assert.equal(history.scrollTop, 1000, 'programmatic scroll cannot disable pin');
+  history.emit('touchstart'); history.scrollTop = 480; history.emit('scroll'); history.scrollTop = 495; history.emit('scroll'); resize.fn(); flushFrames(); assert.equal(history.scrollTop, 1000, 'user return within 24px enables pin');
+  const statusMutation = observers.find(o => o.targets?.some(t => t.node === status && t.options.attributes));
+  status.dataset.state = 'error'; status.textContent = 'Error'; statusMutation.fn();
+  status.emit('click'); assert.equal(status.textContent, '');
+  status.textContent = 'Error'; statusMutation.fn(); flushTimers(5000); assert.equal(status.textContent, '');
 }
 (async () => {await run('mobile'); await run('desktop'); console.log('mobile resize, reply and status passed');})().catch(error => {console.error(error); process.exitCode = 1;});

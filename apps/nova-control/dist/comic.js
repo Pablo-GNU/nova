@@ -289,9 +289,11 @@ function addHistory({who, text, asks, onAnswer, followAfterLayout = false}) {
   history.append(item);
   if (asks && asks.length) attachAsks(item, asks, onAnswer);
   relayout();
-  history.scrollTop = history.scrollHeight;
+  const mobileFollow = typeof window !== 'undefined' && window.__novaFollowOwnMessage;
+  if (!mobileFollow) history.scrollTop = history.scrollHeight;
   resizeHistory(frame);
-  if (followAfterLayout && who === 'user') {
+  if (followAfterLayout && who === 'user' && mobileFollow) mobileFollow();
+  if (followAfterLayout && who === 'user' && !mobileFollow) {
     const target = history;
     requestAnimationFrame(() => { if (history === target) target.scrollTop = target.scrollHeight; });
   }

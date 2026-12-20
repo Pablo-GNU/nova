@@ -8,17 +8,44 @@
     const history = document.querySelector('.history-scroll');
     const stage = document.querySelector('.stage');
     if (history && stage && window.ResizeObserver) {
-      let atBottom = history.scrollHeight - history.clientHeight - history.scrollTop <= 24;
+      let stick = true, userActive = false, previousTop = history.scrollTop, programmaticTop = null;
+      let retry;
+      const writeBottom = () => {
+        history.scrollTop = history.scrollHeight;
+        previousTop = history.scrollTop;
+        programmaticTop = previousTop;
+      };
+      const pin = () => {
+        if (!stick) return;
+        requestAnimationFrame(() => { if (stick) writeBottom(); });
+        clearTimeout(retry);
+        retry = setTimeout(() => { if (stick) writeBottom(); }, 120);
+      };
+      const userInput = () => { userActive = true; programmaticTop = null; previousTop = history.scrollTop; };
+      for (const event of ['touchstart', 'wheel', 'pointerdown', 'keydown']) history.addEventListener(event, userInput, {passive:true});
       history.addEventListener('scroll', () => {
-        atBottom = history.scrollHeight - history.clientHeight - history.scrollTop <= 24;
+        const top = history.scrollTop;
+        if (programmaticTop !== null && top === programmaticTop) {
+          programmaticTop = null;
+          previousTop = top;
+          return;
+        }
+        if (userActive) {
+          if (history.scrollHeight - history.clientHeight - top <= 24) stick = true;
+          else if (top < previousTop) stick = false;
+        }
+        previousTop = top;
       });
-      const observer = new ResizeObserver(() => {
-        if (atBottom) history.scrollTop = history.scrollHeight;
-      });
+      window.__novaFollowOwnMessage = () => { stick = true; userActive = false; pin(); };
+      const observer = new ResizeObserver(pin);
       observer.observe(history);
       observer.observe(stage);
-      const voiceStatus = document.querySelector('#voice-status');
-      if (voiceStatus) observer.observe(voiceStatus);
+      for (const selector of ['#voice-status', '#toast']) {
+        const node = document.querySelector(selector);
+        if (node) observer.observe(node);
+      }
+      const contentObserver = new MutationObserver(pin);
+      contentObserver.observe(history, {childList:true, characterData:true, subtree:true});
       let observedBubble;
       const observeBubble = () => {
         const bubble = stage.querySelector('.nova-line');
@@ -26,7 +53,9 @@
           if (observedBubble) observer.unobserve(observedBubble);
           observedBubble = bubble;
           observer.observe(bubble);
+          contentObserver.observe(bubble, {childList:true, characterData:true, subtree:true});
         }
+        pin();
       };
       new MutationObserver(observeBubble).observe(stage, {childList:true});
       observeBubble();

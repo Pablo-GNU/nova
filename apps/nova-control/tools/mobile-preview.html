@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nova mobile preview</title>
+<base href="../dist/">
+<link rel="stylesheet" href="app.css"><link rel="stylesheet" href="attention.css">
+<style>
+html{--mobile-viewport-height:844px!important;--mobile-viewport-top:0px!important}
+body{background:#444}.platform-mobile main{width:390px;height:844px!important;max-width:none;overflow:hidden}
+.preview-controls{position:fixed;left:410px;top:20px;color:white;font:14px system-ui;max-width:380px}.preview-controls button{margin:4px;padding:8px}.preview-controls pre{white-space:pre-wrap;user-select:text;-webkit-user-select:text}
+@media(max-width:409px){.preview-controls{position:static;margin-top:854px}}
+</style>
+<script src="../tools/mobile-preview-mock.js"></script>
+<script defer src="comic.js"></script><script defer src="mobile-layout.js"></script><script defer src="../tools/mobile-preview-run.js"></script>
+</head><body><main><section class="frame" id="workspace" aria-label="Conversación">
+<header class="mobile-header"><nav class="conversation-actions"><button>Nueva</button><button>Retomar</button><button>⚙ Ajustes</button></nav><button class="toggle" aria-label="Cambiar a Gentleman">◧</button></header>
+<div class="history-scroll" tabindex="0" role="region" aria-label="Mensajes anteriores"></div>
+<div class="stage"><svg class="gentle-tail" hidden><path class="shape"/></svg><div class="floor"></div>
+<div class="balloon nova-line" data-tail="nova"><svg class="balloon-bg"><path class="shape"/></svg><span></span></div>
+<svg class="thought" hidden><path/><circle/><circle/><circle/></svg>
+<div class="art" role="img" aria-label="PabloGNU"><img class="layer" src="assets/avatar-base.png" alt=""><img class="layer interior" src="assets/avatar-mouth-open.png" alt=""><img class="layer jaw" src="assets/avatar-jaw.png" alt=""></div>
+<span class="led" id="connection">Conectado</span><form class="composer" data-tail="user"><svg class="balloon-bg"><path class="shape"/></svg><textarea class="input" aria-label="Mensaje"></textarea><button class="send" type="button">VA</button><button id="chat-mic" type="button">🎙</button><span id="voice-status" class="conversation-caption voice-status" role="status"></span></form>
+</div></section></main><aside class="preview-controls"><strong>390 × 844 preview</strong><p><button type="button" data-preview="idle">Reposo</button><button type="button" data-preview="speaking">Hablando…</button><button type="button" data-preview="error">Error</button></p><pre id="preview-boxes"></pre></aside></body></html>
