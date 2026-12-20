@@ -405,6 +405,13 @@ pub enum ScreenState {
     Pairing,
     Main,
 }
+/// Choose a usable IPv4 address for manual pairing, preferring LAN over CGNAT and loopback.
+pub fn pairing_ipv4(addresses: &[std::net::Ipv4Addr]) -> Option<std::net::Ipv4Addr> {
+    addresses.iter().copied().filter(|ip| !ip.is_unspecified()).min_by_key(|ip| {
+        let octets = ip.octets();
+        if ip.is_loopback() { 2 } else if octets[0] == 100 && (64..=127).contains(&octets[1]) { 1 } else { 0 }
+    })
+}
 pub fn screen_state(status: &Status) -> ScreenState {
     match status {
         Status::Paired { .. } => ScreenState::Main,
