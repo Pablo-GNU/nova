@@ -4,6 +4,10 @@ function create({invoke}) {
   const openButton = el('open'), dialog = el('dialog'), closeButton = el('close');
   const widget = el('widget'), voice = el('voice'), autostart = el('autostart'), status = el('status');
   const coreAlternative = el('core-alternative'), coreAlternativeSave = el('core-alternative-save');
+  const alternativeError = document.createElement('span');
+  alternativeError.id = 'settings-core-alternative-error';
+  alternativeError.setAttribute('role', 'status');
+  if (coreAlternative) coreAlternative.insertAdjacentElement('afterend', alternativeError);
   const dropdown = id => window.ComicDropdown.create(el(id));
   const input = dropdown('input'), output = dropdown('output'), refresh = el('refresh-devices');
   const DEFAULT_DEVICE = 'default';
@@ -148,6 +152,7 @@ function create({invoke}) {
     try {
       const value = await invoke('settings_get');
       if (coreAlternative) coreAlternative.value = value.core_alternative || '';
+      alternativeError.textContent = value.alternative_error || '';
       const desktop = value.platform !== 'mobile';
       desktopRows.forEach(row => { row.hidden = !desktop; });
       widget.checked = widgetValue = value.widget; widgetReady = desktop;
@@ -206,6 +211,7 @@ function create({invoke}) {
     busy = true; update(); clearError();
     try {
       await invoke('settings_set_core_alternative', {address: coreAlternative.value.trim()});
+      alternativeError.textContent = '';
       status.textContent = 'Dirección guardada. Reinicia la aplicación para aplicarla.';
     } catch (error) { errorMessage(error); }
     finally { busy = false; update(); }

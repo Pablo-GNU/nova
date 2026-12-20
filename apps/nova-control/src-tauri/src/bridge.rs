@@ -38,8 +38,20 @@ pub async fn attention_dismiss(app: tauri::AppHandle, attention_id: i64) -> Resu
 #[tauri::command]
 pub fn settings_get() -> Result<Value, String> {
     let mut value = super::settings::get()?;
-    value["core_alternative"] = json!(super::settings::core_alternative()?);
+    let (alternative, error) = alternative_or_warning();
+    value["core_alternative"] = json!(alternative);
+    value["alternative_error"] = json!(error);
     Ok(value)
+}
+
+fn alternative_or_warning() -> (Option<String>, Option<String>) {
+    match super::settings::core_alternative() {
+        Ok(value) => (value, None),
+        Err(error) => {
+            eprintln!("No se pudo leer la dirección alternativa del core: {error}");
+            (None, Some("No se pudo leer la dirección alternativa; guárdala de nuevo.".into()))
+        }
+    }
 }
 
 #[tauri::command]
@@ -355,8 +367,9 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
         }).await.map_err(|e| e.to_string())?;
     }
     publish(&app, "pairing", json!({"active":false}));
+    let (alternative, _) = alternative_or_warning();
     let client = Arc::new(
-        ControlClient::connect_with_alternative(&dir, super::settings::core_alternative()?.as_deref())
+        ControlClient::connect_with_alternative(&dir, alternative.as_deref())
             .await
             .map_err(|e| e.to_string())?,
     );

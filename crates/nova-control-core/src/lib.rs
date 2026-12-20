@@ -20,6 +20,52 @@ use std::{
     time::Duration,
 };
 
+/// Atomically replace a JSON settings file using a same-directory temporary file.
+pub fn save_json_in(dir: &Path, name: &str, json: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(dir)?;
+    let (path, mut file) = loop {
+        let path = dir.join(format!(".{name}-{}-{}.tmp", std::process::id(), NEXT_TEMP.fetch_add(1, Ordering::Relaxed)));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => break (path, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let result = (|| {
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&path, dir.join(name))
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&path); }
+    result
+}
+
+/// Load the optional endpoint, rejecting malformed or invalid saved data.
+pub fn load_core_alternative(dir: &Path) -> Result<Option<String>, String> {
+    let bytes = match std::fs::read(dir.join("core-alternative.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let value: Option<String> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    ordered_core_addresses(&[], value.as_deref()).map_err(|e| e.to_string())?;
+    Ok(value.filter(|v| !v.is_empty()))
+}
+
+/// Validate, normalize and atomically persist the optional endpoint.
+pub fn save_core_alternative(dir: &Path, address: &str) -> Result<(), String> {
+    let address = address.trim();
+    ordered_core_addresses(&[], Some(address))
+        .map_err(|_| "Dirección inválida. Usa host:puerto.".to_string())?;
+    let value = if address.is_empty() { None } else { Some(address) };
+    save_json_in(dir, "core-alternative.json", &serde_json::json!(value).to_string())
+        .map_err(|e| e.to_string())
+}
+
 /// Durable pairing status, independent of whether the listener is running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {

@@ -44,7 +44,7 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   let fail = false, savedWidget = true, savedAddress = '';
   const modal = window.Settings.create({invoke: async (name, args) => {
     calls.push([name, args]);
-    if (name === 'settings_get') return {widget: savedWidget, voice: false, core_alternative: savedAddress, autostart: {state: 'disabled'}};
+    if (name === 'settings_get') return {widget: savedWidget, voice: false, core_alternative: savedAddress, alternative_error: 'No se pudo leer la dirección.', autostart: {state: 'disabled'}};
     if (name === 'settings_set_core_alternative') {
       if (args.address && !/^\d+\.\d+\.\d+\.\d+:\d+$/.test(args.address)) throw 'Dirección inválida. Usa host:puerto.';
       savedAddress = args.address; return;
@@ -56,6 +56,7 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
     if (name === 'settings_set_widget') savedWidget = args.enabled;
   }});
   await modal.open();
+  assert.equal(nodes['settings-core-alternative-error'].textContent, 'No se pudo leer la dirección.');
   assert.equal(nodes['settings-widget'].checked, true);
   assert.equal(nodes['settings-widget-row'].hidden, false);
   assert.equal(nodes['settings-autostart-row'].hidden, false);
@@ -73,6 +74,7 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   nodes['settings-core-alternative'].value = '100.64.0.1:7443';
   await nodes['settings-core-alternative-save'].handlers.click();
   assert.equal(savedAddress, '100.64.0.1:7443');
+  assert.equal(nodes['settings-core-alternative-error'].textContent, '');
   assert.equal(calls.filter(call => call[0] === 'settings_set_core_alternative').at(-1)[1].address, savedAddress);
   nodes['settings-output'].value = 'default';
   await nodes['settings-output'].handlers.change();

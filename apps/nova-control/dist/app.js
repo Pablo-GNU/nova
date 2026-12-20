@@ -101,7 +101,7 @@ function pairing(value) {
         const address = value.phone_endpoint || '<ip>:<puerto>';
         document.getElementById('phone-endpoint').textContent = address;
         document.getElementById('pairing-add').textContent = `nova node add ${address}`;
-        document.getElementById('pairing-approve').textContent = `nova node approve <id> --fingerprint ${value.fingerprint || '<fp>'}`;
+        document.getElementById('pairing-approve').textContent = `nova node approve <id> --fingerprint ${value.fingerprint || '<fp>'} --role control`;
       }
     }
   } else {

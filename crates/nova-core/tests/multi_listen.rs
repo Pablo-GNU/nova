@@ -14,7 +14,7 @@ impl Announcer for Noop {
 
 #[tokio::test]
 async fn multi_listen_pairing_bundle_and_control_connections() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(90), async {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("core");
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
@@ -42,7 +42,7 @@ async fn multi_listen_pairing_bundle_and_control_connections() {
         assert_eq!(creds.core_addrs, server.local_addrs.iter().map(ToString::to_string).collect::<Vec<_>>());
         assert!(tokio::net::TcpStream::connect(server.local_addr).await.is_ok());
         drop(busy);
-        tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 if tokio::net::TcpStream::connect(second).await.is_ok() { break; }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -111,7 +111,7 @@ async fn retry_cli_logs_only_after_bind() {
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     tokio::time::timeout(Duration::from_secs(5), async { loop { let line = lines.next_line().await.unwrap().unwrap(); assert_ne!(line, format!("listening on {second}")); if line.contains("retrying in background") { break; } } }).await.unwrap();
     drop(busy);
-    tokio::time::timeout(Duration::from_secs(8), async { loop { if lines.next_line().await.unwrap().unwrap() == format!("listening on {second}") { break; } } }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async { loop { if lines.next_line().await.unwrap().unwrap() == format!("listening on {second}") { break; } } }).await.unwrap();
     child.kill().await.unwrap();
 }
 

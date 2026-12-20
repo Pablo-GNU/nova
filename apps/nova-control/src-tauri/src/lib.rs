@@ -8,9 +8,9 @@ mod tray;
 mod voice;
 mod voice_state;
 
-use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use nova_control_core::save_json_in;
 use tauri_plugin_notification::NotificationExt;
 #[cfg(desktop)]
 use tauri::{menu::{Menu, MenuItem}, tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}, WindowEvent};
@@ -281,27 +281,6 @@ fn load_avatar_visibility(dir: &Path) -> bool {
 #[cfg(desktop)]
 fn save_avatar_visibility_in(dir: &Path, visible: bool) -> std::io::Result<()> {
     save_json_in(dir, "avatar-visibility.json", &tray::serialize_avatar_visibility(visible))
-}
-
-fn save_json_in(dir: &Path, name: &str, json: &str) -> std::io::Result<()> {
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    std::fs::create_dir_all(dir)?;
-    let (path, mut file) = loop {
-        let path = dir.join(format!(".{name}-{}-{}.tmp", std::process::id(), NEXT_TEMP.fetch_add(1, Ordering::Relaxed)));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => break (path, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    let result = (|| {
-        file.write_all(json.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&path, dir.join(name))
-    })();
-    if result.is_err() { let _ = std::fs::remove_file(&path); }
-    result
 }
 
 #[cfg(desktop)]

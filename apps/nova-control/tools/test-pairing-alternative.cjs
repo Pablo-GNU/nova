@@ -24,7 +24,7 @@ const render = vm.runInNewContext(`(${app.slice(start, end)})`, {document, panel
 render({active:true, ios:true, phone_endpoint:'192.0.2.23:7447', fingerprint:'abcdef'});
 assert.equal(nodes['phone-endpoint'].textContent, '192.0.2.23:7447');
 assert.equal(nodes['pairing-add'].textContent, 'nova node add 192.0.2.23:7447');
-assert.equal(nodes['pairing-approve'].textContent, 'nova node approve <id> --fingerprint abcdef');
+assert.equal(nodes['pairing-approve'].textContent, 'nova node approve <id> --fingerprint abcdef --role control');
 assert.equal(nodes['pairing-desktop'].hidden, true);
 render({active:true, endpoint:'127.0.0.1:7447', fingerprint:'abcdef'});
 assert.equal(nodes['endpoint'].textContent, '127.0.0.1:7447');
