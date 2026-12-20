@@ -65,6 +65,27 @@ button{cursor:pointer!important}
 .balloon th,.balloon td{border:1px solid var(--ink);padding:3px 6px;overflow-wrap:break-word;word-break:normal}
 .balloon th{text-align:center}
 .balloon span :is(h1,h2,h3,h4,h5,h6){font:inherit;font-weight:800;text-transform:none;line-height:1.28;margin:0.35em 0}
-@media (max-width:600px) and (pointer:coarse){main{padding-top:env(safe-area-inset-top);padding-right:env(safe-area-inset-right);padding-bottom:env(safe-area-inset-bottom);padding-left:env(safe-area-inset-left)}}
+/* Mobile viewport follows the visible area when the software keyboard opens. */
+.platform-mobile main{position:fixed;top:var(--mobile-viewport-top,0px);height:var(--mobile-viewport-height,100%);padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+.platform-mobile .desktop-only{display:none!important}
+.platform-mobile .conversation-actions{top:4px;left:4px;right:52px;gap:4px;flex-wrap:wrap}
+.platform-mobile .conversation-actions button,.platform-mobile .conversation-panel button,.platform-mobile .settings-panel button,.platform-mobile .comic-attention-panel button,.platform-mobile .choice{min-height:44px;min-width:44px}
+.platform-mobile .toggle{top:4px;right:4px;width:44px;height:44px}
+.platform-mobile .history-scroll{padding-top:58px;padding-right:12px}
+.platform-mobile .stage{flex-basis:min(370px,55%)}
+.platform-mobile .frame .composer{left:12px!important;right:12px!important;top:auto!important;bottom:8px!important;width:auto!important;min-height:70px}
+.platform-mobile .composer textarea.input{font-size:16px;min-height:44px;margin:12px 112px 12px 12px;width:calc(100% - 124px)}
+.platform-mobile #chat-mic,.platform-mobile .send{width:44px;height:44px;top:12px}
+.platform-mobile #chat-mic{right:62px}
+.platform-mobile .send{right:10px}
+.platform-mobile .led{bottom:88px;left:12px}
+.platform-mobile .mobile-sheet{position:fixed;inset:auto 0 auto;top:var(--mobile-viewport-top,0px);height:var(--mobile-viewport-height,100%);padding:0;display:flex}
+.platform-mobile .mobile-sheet>div{width:100%;height:100%;max-height:none;box-shadow:none;padding:calc(16px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));overflow:auto}
+.platform-mobile .mobile-slide-over{position:fixed;inset:auto 0 auto;top:var(--mobile-viewport-top,0px);height:var(--mobile-viewport-height,100%);padding:0;justify-content:flex-start}
+.platform-mobile .mobile-slide-over>.conversation-panel{width:min(90%,400px);height:100%;max-height:none;padding:calc(16px + env(safe-area-inset-top)) 16px calc(16px + env(safe-area-inset-bottom));box-shadow:5px 0 0 var(--hot)}
+.platform-mobile .comic-dropdown-option{min-height:44px;display:flex;align-items:center}
+.platform-mobile .settings-persona label{min-height:44px}
+.platform-mobile .settings-switch{min-height:44px;width:60px}
+.platform-mobile #pairing{padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
 .comic-dropdown{position:relative;min-width:0;width:min(60%,260px)}.settings-panel .comic-dropdown>button{width:100%;text-align:left;overflow-wrap:anywhere;background:var(--paper)}.settings-panel .comic-dropdown>button:after{content:' ▾';float:right}.settings-panel .comic-dropdown>button:disabled{opacity:.55}.comic-dropdown-list{position:absolute;z-index:10;right:0;top:calc(100% + 4px);width:100%;max-height:220px;overflow:auto;background:var(--paper);border:3px solid var(--ink);box-shadow:4px 4px 0 var(--ink);scrollbar-width:thin;scrollbar-color:var(--accent) var(--ink)}.comic-dropdown-option{padding:7px;overflow-wrap:anywhere;cursor:pointer!important;font-weight:800}.comic-dropdown-option.active,.comic-dropdown-option:hover{background:var(--accent)}.comic-dropdown-option[aria-selected=true]{text-decoration:underline}.comic-dropdown-group{padding:5px 7px;background:var(--ink);color:var(--paper);font:900 12px system-ui}
 

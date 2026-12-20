@@ -130,11 +130,13 @@ pub fn rejection_notice(save: impl FnOnce() -> Result<(), String>) -> String {
         Err(error) => format!("Tu Nova no puede hablar en este equipo. No se pudo guardar el ajuste: {error}"),
     }
 }
+fn settings_for_platform(widget: bool, voice: Result<bool, String>, autostart: Result<&str, String>, mobile: bool) -> Value {
+    let mut value = settings_with_voice(widget && !mobile, voice, autostart);
+    if mobile { value["platform"] = json!("mobile"); }
+    value
+}
 pub fn get() -> Result<Value, String> {
-    let mut value = settings_with_voice(super::WIDGET_ENABLED.load(std::sync::atomic::Ordering::SeqCst), voice(), autostart_get());
-    #[cfg(mobile)]
-    { value["platform"] = json!("mobile"); }
-    Ok(value)
+    Ok(settings_for_platform(super::WIDGET_ENABLED.load(std::sync::atomic::Ordering::SeqCst), voice(), autostart_get(), cfg!(mobile)))
 }
 pub fn set_autostart(enabled: bool) -> Result<(), String> { autostart_set(enabled) }
 
@@ -252,6 +254,14 @@ mod tests {
         assert_eq!(sync_result::<&str>(Ok(())), Ok(()));
         std::fs::remove_file(dir.join("voice.json")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn platform_settings_hides_widget_only_on_mobile() {
+        let desktop = settings_for_platform(true, Ok(true), Ok("enabled"), false);
+        assert_eq!(desktop, json!({"widget": true, "voice": true, "autostart": {"state": "enabled"}}));
+        let mobile = settings_for_platform(true, Ok(true), Ok("enabled"), true);
+        assert_eq!(mobile, json!({"widget": false, "voice": true, "autostart": {"state": "enabled"}, "platform": "mobile"}));
     }
 
     #[test]

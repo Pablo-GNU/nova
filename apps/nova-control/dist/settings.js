@@ -132,6 +132,8 @@ function create({invoke}) {
     if (!dialog.hidden || busy) return;
     returnFocus = document.activeElement || openButton;
     dialog.hidden = false; closeButton.focus(); widgetReady = autostartReady = voiceReady = false; busy = true; update(); clearError();
+    const desktopRows = ['widget-row', 'autostart-row'].map(el).filter(Boolean);
+    desktopRows.forEach(row => { row.hidden = true; });
     if (voiceNotice) errorMessage(voiceNotice);
     autostartError.textContent = ''; personaError.textContent = ''; personaReady = false; update();
     const revision = personaRevision, voiceLoadRevision = voiceRevision;
@@ -145,6 +147,7 @@ function create({invoke}) {
     try {
       const value = await invoke('settings_get');
       const desktop = value.platform !== 'mobile';
+      desktopRows.forEach(row => { row.hidden = !desktop; });
       widget.checked = widgetValue = value.widget; widgetReady = desktop;
       if (voiceLoadRevision === voiceRevision) voice.checked = voiceValue = !!value.voice;
       voiceReady = true;

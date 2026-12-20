@@ -1,0 +1,34 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const dist = path.join(__dirname, '../dist');
+const html = fs.readFileSync(path.join(dist, 'index.html'), 'utf8');
+const css = fs.readFileSync(path.join(dist, 'app.css'), 'utf8');
+assert.match(html, /<script src="mobile-layout\.js" defer><\/script>/);
+assert.match(html, /class="settings-overlay mobile-sheet"/);
+assert.match(html, /class="attention-overlay mobile-sheet"/);
+assert.match(html, /class="conversation-overlay mobile-slide-over"/);
+assert.match(css, /\.platform-mobile[^\n]*\.mobile-sheet/);
+assert.match(css, /\.platform-mobile[^\n]*\.mobile-slide-over/);
+assert.match(css, /\.platform-mobile[^\n]*min-height:\s*44px/);
+assert.match(css, /var\(--mobile-viewport-height/);
+async function run(platform) {
+  const classes = new Set(), styles = {}, handlers = {}, calls = [];
+  const root = {classList:{toggle(name, on) { on ? classes.add(name) : classes.delete(name); }}, style:{setProperty(name, value) { styles[name] = value; }}};
+  const visualViewport = {height:844, offsetTop:0, addEventListener(name, fn) { handlers[name] = fn; }};
+  const window = {visualViewport, __TAURI__:{core:{invoke: async name => {calls.push(name); return {platform};}}}};
+  vm.runInNewContext(fs.readFileSync(path.join(dist, 'mobile-layout.js'), 'utf8'), {window, document:{documentElement:root}, console});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['settings_get']);
+  assert.equal(classes.has('platform-mobile'), platform === 'mobile');
+  if (platform === 'mobile') {
+    assert.equal(styles['--mobile-viewport-height'], '844px');
+    visualViewport.height = 500; visualViewport.offsetTop = 20; handlers.resize();
+    assert.equal(styles['--mobile-viewport-height'], '500px');
+    assert.equal(styles['--mobile-viewport-top'], '20px');
+    visualViewport.offsetTop = 7; handlers.scroll();
+    assert.equal(styles['--mobile-viewport-top'], '7px');
+  } else assert.deepEqual(Object.keys(styles), []);
+}
+(async () => { await run('mobile'); await run('desktop'); console.log('mobile layout, platform and visual viewport passed'); })().catch(error => { console.error(error); process.exitCode = 1; });

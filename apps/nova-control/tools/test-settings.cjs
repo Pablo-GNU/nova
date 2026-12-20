@@ -33,7 +33,7 @@ class Element {
   insertAdjacentElement(_position, element) { nodes[element.id] = element; }
   focus() { document.activeElement = this; }
 }
-const ids = ['settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-voice','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error','settings-input','settings-output','settings-refresh-devices','settings-brain-model','settings-brain-level','settings-brain-apply','settings-brain-status'];
+const ids = ['settings-widget-row','settings-autostart-row','settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-voice','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error','settings-input','settings-output','settings-refresh-devices','settings-brain-model','settings-brain-level','settings-brain-apply','settings-brain-status'];
 const nodes = Object.fromEntries(ids.map(id => [id, new Element()]));
 nodes['settings-dialog'].hidden = true;
 const document = {activeElement: nodes['settings-open'], handlers: {}, getElementById: id => nodes[id], createElement: () => new Element(), addEventListener(name, fn) { this.handlers[name] = fn; }};
@@ -53,6 +53,8 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   }});
   await modal.open();
   assert.equal(nodes['settings-widget'].checked, true);
+  assert.equal(nodes['settings-widget-row'].hidden, false);
+  assert.equal(nodes['settings-autostart-row'].hidden, false);
   assert.equal(nodes['settings-autostart'].checked, false);
   assert.equal(nodes['settings-voice'].checked, false);
   assert.deepEqual(nodes['settings-input'].children.map(option => [option.value, option.textContent]), [['default', 'Predeterminado del sistema'], ['Mic A', 'Mic A']]);
@@ -261,6 +263,8 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   await mobile.open();
   assert.equal(nodes['settings-widget'].disabled, true);
   assert.equal(nodes['settings-autostart'].disabled, true);
+  assert.equal(nodes['settings-widget-row'].hidden, true);
+  assert.equal(nodes['settings-autostart-row'].hidden, true);
   await nodes['settings-widget'].handlers.change();
   await nodes['settings-autostart'].handlers.change();
   assert(!mobileCalls.some(([name]) => name === 'settings_set_widget' || name === 'settings_set_autostart'));
