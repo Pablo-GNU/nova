@@ -38,9 +38,9 @@ enum Command {
         /// Initialized core state directory
         #[arg(long)]
         state_dir: PathBuf,
-        /// TCP address to listen on (LAN/Tailscale only)
-        #[arg(long)]
-        listen: std::net::SocketAddr,
+        /// TCP addresses to listen on, in advertised order (repeat or comma-separate; LAN/Tailscale only)
+        #[arg(long, required = true, value_delimiter = ',')]
+        listen: Vec<std::net::SocketAddr>,
         /// Seconds of inactivity before proactive announcements
         #[arg(long, default_value_t = 120)]
         announcement_idle_secs: u64,
@@ -52,6 +52,23 @@ fn main() {
         std::process::exit(1);
     }
 }
+#[cfg(test)]
+mod listen_tests {
+    use super::*;
+
+    #[test]
+    fn serve_accepts_single_and_ordered_multiple_addresses() {
+        let parse = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Serve { listen, .. } => listen.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            _ => panic!("expected serve"),
+        };
+        assert_eq!(parse(&["nova-core", "serve", "--state-dir", "state", "--listen", "127.0.0.1:7443"]), ["127.0.0.1:7443"]);
+        assert_eq!(parse(&["nova-core", "serve", "--state-dir", "state", "--listen", "127.0.0.1:7443,127.0.0.2:7443"]), ["127.0.0.1:7443", "127.0.0.2:7443"]);
+        assert_eq!(parse(&["nova-core", "serve", "--state-dir", "state", "--listen", "127.0.0.1:7443", "--listen", "127.0.0.2:7443"]), ["127.0.0.1:7443", "127.0.0.2:7443"]);
+        assert!(Cli::try_parse_from(["nova-core", "serve", "--state-dir", "state", "--listen", "127.0.0.1:7443,"]).is_err());
+    }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (state_dir, name) = match Cli::parse().command {
         Command::Init { state_dir, name } => (state_dir, name),
@@ -67,8 +84,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             announcement_idle_secs,
         } => {
             tokio::runtime::Runtime::new()?.block_on(async {
-                let mut server = nova_core::daemon::serve::start_with_announcement_config(nova_core::daemon::serve::Config { state_dir, listen }, nova_core::daemon::serve::AnnouncementConfig { idle: std::time::Duration::from_secs(announcement_idle_secs) }).await.map_err(|e| e.to_string())?;
-                eprintln!("listening on {}", server.local_addr);
+                let mut server = nova_core::daemon::serve::start_multi_with_announcement_config(nova_core::daemon::serve::Config { state_dir, listen: listen[0] }, listen, nova_core::daemon::serve::AnnouncementConfig { idle: std::time::Duration::from_secs(announcement_idle_secs) }).await.map_err(|e| e.to_string())?;
+                for addr in &server.local_addrs { eprintln!("listening on {addr}"); }
                 #[cfg(unix)]
                 {
                     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;

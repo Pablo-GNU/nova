@@ -51,19 +51,36 @@ pub async fn start_with_announcement_config(
     config: Config,
     announcements: AnnouncementConfig,
 ) -> Result<ServeHandle, Error> {
+    let listens = vec![config.listen];
+    start_multi_with_announcement_config(config, listens, announcements).await
+}
+
+/// Start one shared core service on the given ordered addresses.
+pub async fn start_multi(config: Config, listens: Vec<SocketAddr>) -> Result<ServeHandle, Error> {
+    start_multi_with_announcement_config(config, listens, AnnouncementConfig::default()).await
+}
+
+/// Start one shared core service with explicit listener and announcement configuration.
+pub async fn start_multi_with_announcement_config(
+    config: Config,
+    listens: Vec<SocketAddr>,
+    announcements: AnnouncementConfig,
+) -> Result<ServeHandle, Error> {
     start_with_hello_policy_and_announcements(
         config,
+        listens,
         None,
         None,
         SUBSCRIBER_CLEANUP_INTERVAL,
         DISPATCH_SEND_TIMEOUT,
         HelloPolicy::default(),
         announcements,
-    )
-    .await
+    ).await
 }
 pub struct ServeHandle {
     pub local_addr: SocketAddr,
+    /// Bound listener addresses, in configuration order.
+    pub local_addrs: Vec<SocketAddr>,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
     shared: Shared,
@@ -383,8 +400,10 @@ pub async fn start_with_hello_policy(
     send_timeout: Duration,
     policy: HelloPolicy,
 ) -> Result<ServeHandle, Error> {
+    let listens = vec![config.listen];
     start_with_hello_policy_and_announcements(
         config,
+        listens,
         gate,
         handoff,
         cleanup_interval,
@@ -397,6 +416,7 @@ pub async fn start_with_hello_policy(
 
 async fn start_with_hello_policy_and_announcements(
     config: Config,
+    listens: Vec<SocketAddr>,
     gate: Option<watch::Receiver<bool>>,
     handoff: Option<Arc<tokio::sync::Notify>>,
     cleanup_interval: Duration,
@@ -424,16 +444,23 @@ async fn start_with_hello_policy_and_announcements(
     for warning in store.warnings() {
         eprintln!("store: {warning}");
     }
-    let listener = TcpListener::bind(config.listen).await?;
+    if listens.first() != Some(&config.listen) {
+        return Err("listener list must start with the configured listen address".into());
+    }
+    let mut listeners = Vec::with_capacity(listens.len());
+    for addr in listens {
+        listeners.push(TcpListener::bind(addr).await?);
+    }
+    let local_addrs = listeners.iter().map(TcpListener::local_addr).collect::<std::io::Result<Vec<_>>>()?;
+    let local_addr = local_addrs[0];
     #[cfg(unix)]
     let operator = super::operator::bind(&config.state_dir.join("operator.sock")).await?;
     Runtime::new(&store).reset_all_offline(now())?;
-    let local_addr = listener.local_addr()?;
     #[cfg(unix)]
     let pairing = Arc::new(super::operator::PairingState {
         store: Mutex::new(Store::open(config.state_dir.join("core.db"))?),
         ca: nova_pki::Ca::load(&config.state_dir.join("ca"))?,
-        config: crate::pairing::PairingConfig::new(vec![local_addr.to_string()]),
+        config: crate::pairing::PairingConfig::new(local_addrs.iter().map(ToString::to_string).collect()),
     });
     let (conv_tx, conv_rx) = mpsc::channel(256);
     let shared: Shared = Arc::new(Mutex::new((
@@ -658,6 +685,7 @@ async fn start_with_hello_policy_and_announcements(
             });
         }
         let mut delay = Duration::from_millis(50);
+        let mut next_listener = 0;
         let mut cleanup = tokio::time::interval_at(
             tokio::time::Instant::now() + cleanup_interval,
             cleanup_interval,
@@ -699,7 +727,16 @@ async fn start_with_hello_policy_and_announcements(
                         }
                     }));
                 },
-                result = listener.accept() => match result {
+                result = std::future::poll_fn(|cx| {
+                    for offset in 0..listeners.len() {
+                        let index = (next_listener + offset) % listeners.len();
+                        if let std::task::Poll::Ready(result) = listeners[index].poll_accept(cx) {
+                            next_listener = (index + 1) % listeners.len();
+                            return std::task::Poll::Ready(result);
+                        }
+                    }
+                    std::task::Poll::Pending
+                }) => match result {
                     Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout, brain_sources.clone(), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
                     Err(e) => {
                         eprintln!("accept: {e}");
@@ -722,6 +759,7 @@ async fn start_with_hello_policy_and_announcements(
     });
     Ok(ServeHandle {
         local_addr,
+        local_addrs,
         stop,
         task,
         shared: handle_shared,

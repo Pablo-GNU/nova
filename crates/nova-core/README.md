@@ -60,8 +60,13 @@ These commands inherit stdio and return the launcher's exit code.
 
 ## Daemon: serve
 
-`nova-core serve --state-dir <dir> --listen <addr> [--announcement-idle-secs <seconds>]` loads the initialized identity and
-store, resets stale online presence, and accepts approved nodes over CNSA mTLS. Bind only
+`nova-core serve --state-dir <dir> --listen <addr>[,<addr>...] [--announcement-idle-secs <seconds>]` loads the initialized identity and
+store, resets stale online presence, and accepts approved nodes over CNSA mTLS. `--listen` can also be repeated.
+All listeners are bound before serving; failure to bind any address fails startup. Their actual addresses are
+included in the signed pairing bundle in configuration order, so put the LAN address first. Use explicit,
+reachable addresses rather than wildcard addresses for pairing. The Linux service passes `NOVA_LISTEN` to
+`--listen`; a comma-separated value needs no service-file change. The server certificate must already contain
+every dialed address as a SAN: this option does not change or reissue the certificate. Bind only
 LAN/Tailscale addresses; the listener does not enforce a network range. Hello and disconnect
 transitions are audited; SIGINT/SIGTERM stop the listener and active sessions. Queued work
 is delivered on reconnect. Inventory reports update `nodes.inventory_json` and are audited;
