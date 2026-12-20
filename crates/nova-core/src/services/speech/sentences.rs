@@ -6,8 +6,12 @@ impl SentenceSplitter {
         let mut result = Vec::new();
         loop {
             let mut boundary = None;
+            let mut fence = false;
             for (i, ch) in self.buffer.char_indices() {
-                if !matches!(ch, '.' | '!' | '?' | '…' | '\n') { continue; }
+                if (i == 0 || self.buffer.as_bytes()[i - 1] == b'\n') && (self.buffer[i..].trim_start_matches([' ', '\t']).starts_with("```") || self.buffer[i..].trim_start_matches([' ', '\t']).starts_with("~~~")) {
+                    fence = !fence;
+                }
+                if fence || !matches!(ch, '.' | '!' | '?' | '…' | '\n') { continue; }
                 let end = i + ch.len_utf8();
                 let rest = &self.buffer[end..];
                 if ch != '\n' && !rest.chars().next().is_some_and(char::is_whitespace) { continue; }

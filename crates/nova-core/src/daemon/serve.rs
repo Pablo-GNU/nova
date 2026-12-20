@@ -1613,12 +1613,16 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
 
 const SPEAK_LEAD: Duration = Duration::from_secs(1);
 enum SpeakOut { Msg(u32, Envelope), Frame(nova_proto::Frame), Done(u32) }
+enum SpeechPart { Text(String), Notice }
+enum SpeechSource { Full(String), Live(mpsc::UnboundedReceiver<SpeechPart>) }
+impl From<String> for SpeechSource { fn from(text: String) -> Self { Self::Full(text) } }
+impl From<&str> for SpeechSource { fn from(text: &str) -> Self { Self::Full(text.into()) } }
 
 fn speak_end(stream_id: u32, reason: Option<&str>) -> Envelope {
     Envelope::new(format!("speak-end-{stream_id}"), "core", None, Message::ControlSpeakEnd(nova_proto::ControlSpeakEnd { stream_id, reason: reason.map(str::to_owned) }))
 }
 
-fn remove_withdrawn_speech(queue: &mut std::collections::VecDeque<(u64, String, Option<i64>)>, ids: &[i64]) {
+fn remove_withdrawn_speech(queue: &mut std::collections::VecDeque<(u64, SpeechSource, Option<i64>)>, ids: &[i64]) {
     queue.retain(|(_, _, item)| item.is_none_or(|id| !ids.contains(&id)));
 }
 
@@ -1640,7 +1644,12 @@ fn flush_speak_end(sender: &mpsc::Sender<Envelope>, pending: &mut Option<Envelop
     }
 }
 
-async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mpsc::Sender<SpeakOut>, stream_id: u32, turn_id: u64, text: String, frame_limit: usize, chunk_index: Arc<std::sync::atomic::AtomicUsize>, state_dir: PathBuf) {
+async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mpsc::Sender<SpeakOut>, stream_id: u32, turn_id: u64, source: SpeechSource, frame_limit: usize, chunk_index: Arc<std::sync::atomic::AtomicUsize>) {
+    let started = std::time::Instant::now();
+    let full = matches!(&source, SpeechSource::Full(_));
+    let mut source = match source { SpeechSource::Full(text) => { let (tx, rx) = mpsc::unbounded_channel(); let _ = tx.send(SpeechPart::Text(text)); rx }, SpeechSource::Live(rx) => rx };
+    let first = source.recv().await;
+    let text = match &first { Some(SpeechPart::Text(text)) => text.as_str(), _ => "" };
     let mut end = text.len().min(nova_proto::MAX_CONTROL_TEXT_BYTES);
     while !text.is_char_boundary(end) { end -= 1; }
     let start = Envelope::new(format!("speak-start-{stream_id}"), "core", None, Message::ControlSpeakStart(nova_proto::ControlSpeakStart { turn_id, stream_id, codec: "pcm16".into(), sample_rate: 16000, text: text[..end].to_owned() }));
@@ -1657,45 +1666,37 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
     let synth_chunk = chunk_index.clone();
     let mut synth = tokio::task::JoinSet::new();
     synth.spawn(async move {
-        let (sentence_tx, mut sentence_rx) = mpsc::channel(8);
-        let rewrite_dir = state_dir.clone();
-        let rewrite_text = text.clone();
-        let mut rewrite = tokio::task::JoinSet::new();
-        rewrite.spawn(async move { crate::services::speech::rewrite::stream_sentences(&rewrite_dir, &rewrite_text, sentence_tx).await });
+        let mut splitter = crate::services::speech::sentences::SentenceSplitter::default();
         let mut index = 0;
-        let mut delivered = false;
-        while let Some(sentence) = sentence_rx.recv().await {
-            delivered = true;
-            let language = crate::services::speech::tts::guess_language(&sentence);
-            for chunk in crate::services::speech::tts::speech_chunks(&sentence) {
-                synth_chunk.store(index, std::sync::atomic::Ordering::Relaxed);
-                if let Err(error) = speech.tts.synthesize_stream(&chunk, Some(language), None, pcm_tx.clone()).await {
-                    eprintln!("speak {stream_id}: chunk {index}: synthesis failed: {}: {}", error.code, error.message);
-                    return Err(true);
-                }
-                index += 1;
-            }
-        }
-        let outcome = rewrite.join_next().await;
-        if !delivered {
-            let rewritten = if matches!(outcome, Some(Ok(Some(false)))) {
-                crate::services::speech::rewrite::spoken_version(&state_dir, &text).await.unwrap_or(text)
-            } else {
-                if !matches!(outcome, Some(Ok(Some(true)))) { eprintln!("speak {stream_id}: speech rewrite unavailable or timed out; using original text"); }
-                text
+        let mut next = first;
+        let mut notice = false;
+        loop {
+            let part = match next.take() { Some(part) => Some(part), None => source.recv().await };
+            let done = part.is_none();
+            let sentences = match part {
+                Some(SpeechPart::Text(text)) if full => vec![text],
+                Some(SpeechPart::Text(text)) => splitter.push(&text),
+                Some(SpeechPart::Notice) => { notice = true; Vec::new() },
+                None => splitter.finish().into_iter().collect(),
             };
-            let language = crate::services::speech::tts::guess_language(&rewritten);
-            let chunks = crate::services::speech::tts::speech_chunks(&rewritten);
-            let count = chunks.len();
-            for (index, chunk) in chunks.into_iter().enumerate() {
-                synth_chunk.store(index, std::sync::atomic::Ordering::Relaxed);
-                if let Err(error) = speech.tts.synthesize_stream(&chunk, Some(language), None, pcm_tx.clone()).await {
-                    eprintln!("speak {stream_id}: chunk {index}: synthesis failed: {}: {}", error.code, error.message);
-                    return Err(index + 1 < count);
+            for sentence in sentences {
+                if index == 0 { eprintln!("speak {stream_id}: first sentence ready {:?}", started.elapsed()); }
+                let language = crate::services::speech::tts::guess_language(&sentence);
+                let normalized = crate::services::speech::text::normalize(&sentence, language);
+                let chunks = crate::services::speech::tts::speech_chunks(&normalized);
+                let count = chunks.len();
+                for (offset, chunk) in chunks.into_iter().enumerate() {
+                    synth_chunk.store(index, std::sync::atomic::Ordering::Relaxed);
+                    if let Err(error) = speech.tts.synthesize_stream(&chunk, Some(language), None, pcm_tx.clone()).await {
+                        eprintln!("speak {stream_id}: chunk {index}: synthesis failed: {}: {}", error.code, error.message);
+                        return Err(!full || offset + 1 < count);
+                    }
+                    index += 1;
                 }
             }
-        } else if !matches!(outcome, Some(Ok(Some(true)))) {
-            eprintln!("speak {stream_id}: speech rewrite stopped midstream; announcing remaining text is in chat");
+            if done { break; }
+        }
+        if notice {
             if let Err(error) = speech.tts.synthesize_stream("(el resto, en el texto)", Some("es"), None, pcm_tx.clone()).await {
                 eprintln!("speak {stream_id}: continuation notice failed: {}: {}", error.code, error.message);
             }
@@ -1703,7 +1704,7 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
         }
         Ok::<(), bool>(())
     });
-    let mut pending: Option<Vec<u8>> = None;
+    let mut pending = None;
     let mut seq = 0u32;
     let mut sent = 0u64;
     let mut t0 = None;
@@ -1714,26 +1715,28 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
                     let samples = if pcm.rate == 16000 { pcm.samples } else { crate::services::speech::resample::resample_s16(&pcm.samples, pcm.rate, 16000) };
                     let bytes: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
                     for chunk in bytes.chunks(payload_limit) {
-                        if let Some(payload) = pending.replace(chunk.to_vec()) {
-                            sent += payload.len() as u64;
-                            tokio::time::sleep_until(start + Duration::from_micros(sent * 1_000_000 / 32_000).saturating_sub(SPEAK_LEAD)).await;
-                            let frame = nova_proto::Frame { kind: nova_proto::FrameKind::Audio, last: false, stream_id, seq, payload };
-                            if tx.send(SpeakOut::Frame(frame)).await.is_err() { eprintln!("speak {stream_id}: chunk {}: audio delivery channel closed", chunk_index.load(std::sync::atomic::Ordering::Relaxed)); return; }
-                            let Some(next) = seq.checked_add(1) else { eprintln!("speak {stream_id}: chunk {}: audio sequence exhausted", chunk_index.load(std::sync::atomic::Ordering::Relaxed)); return }; seq = next;
-                        }
+                        let payload = if full { match pending.replace(chunk.to_vec()) { Some(payload) => payload, None => continue } } else { chunk.to_vec() };
+                        sent += payload.len() as u64;
+                        tokio::time::sleep_until(start + Duration::from_micros(sent * 1_000_000 / 32_000).saturating_sub(SPEAK_LEAD)).await;
+                        let frame = nova_proto::Frame { kind: nova_proto::FrameKind::Audio, last: false, stream_id, seq, payload };
+                        if tx.send(SpeakOut::Frame(frame)).await.is_err() { eprintln!("speak {stream_id}: chunk {}: audio delivery channel closed", chunk_index.load(std::sync::atomic::Ordering::Relaxed)); return; }
+                        if seq == 0 { eprintln!("speak {stream_id}: first PCM sent {:?}", started.elapsed()); }
+                        let Some(next) = seq.checked_add(1) else { eprintln!("speak {stream_id}: chunk {}: audio sequence exhausted", chunk_index.load(std::sync::atomic::Ordering::Relaxed)); return }; seq = next;
                     }
                 },
                 None => break,
         }
     }
     let result = synth.join_next().await.unwrap_or(Ok(Err(true))).unwrap_or(Err(true));
-    let error = result.is_err() && pending.is_none() && seq == 0;
+    let error = result.is_err() && seq == 0 && pending.is_none();
     if !error {
         let payload = pending.unwrap_or_default();
         sent += payload.len() as u64;
         if let Some(start) = t0 { tokio::time::sleep_until(start + Duration::from_micros(sent * 1_000_000 / 32_000).saturating_sub(SPEAK_LEAD)).await; }
         if tx.send(SpeakOut::Frame(nova_proto::Frame { kind: nova_proto::FrameKind::Audio, last: true, stream_id, seq, payload })).await.is_err() { eprintln!("speak {stream_id}: chunk {}: last frame delivery channel closed", chunk_index.load(std::sync::atomic::Ordering::Relaxed)); return; }
+        if seq == 0 { eprintln!("speak {stream_id}: first PCM sent {:?}", started.elapsed()); }
     }
+    eprintln!("speak {stream_id}: total {:?}", started.elapsed());
     let reason = if error { Some("error") } else if result == Err(true) { Some("partial") } else { None };
     if tx.send(SpeakOut::Msg(stream_id, speak_end(stream_id, reason))).await.is_ok() { let _ = tx.send(SpeakOut::Done(stream_id)).await; }
     else { eprintln!("speak {stream_id}: chunk {}: end delivery channel closed", chunk_index.load(std::sync::atomic::Ordering::Relaxed)); }
@@ -1763,7 +1766,7 @@ async fn control_connection(
     conn: u64,
     minor: u64,
     caps: Option<nova_proto::Capabilities>,
-    state_dir: PathBuf,
+    _state_dir: PathBuf,
 ) {
     let voice_caps_ok = caps.as_ref().and_then(|c| c.audio_out.as_ref()).is_some_and(|a| a.codecs.iter().any(|c| c == "pcm16") && a.sample_rates.contains(&16000));
     let frame_limit = caps.as_ref().and_then(|c| c.limits.as_ref()).and_then(|l| l.max_frame_bytes).unwrap_or(4096).min(4096) as usize;
@@ -1772,7 +1775,8 @@ async fn control_connection(
     let mut speak_active: Option<(u32, JoinHandle<()>)> = None;
     let mut speak_active_item = None;
     let mut speak_chunk = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut speak_queue = std::collections::VecDeque::<(u64, String, Option<i64>)>::new();
+    let mut speak_queue = std::collections::VecDeque::<(u64, SpeechSource, Option<i64>)>::new();
+    let mut live_speech = HashMap::<u64, (mpsc::UnboundedSender<SpeechPart>, String)>::new();
     let (speak_tx, mut speak_rx) = mpsc::channel(8);
     let replaced = Arc::new(Notify::new());
     let revoked = Arc::new(Notify::new());
@@ -1867,7 +1871,7 @@ async fn control_connection(
                 let sid = speak_next;
                 let Some(next) = speak_next.checked_add(1) else { break "speak stream ids exhausted" }; speak_next = next;
                 speak_chunk = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                speak_active = Some((sid, tokio::spawn(speak_audio(speech.clone(), speak_tx.clone(), sid, turn_id, text, frame_limit, speak_chunk.clone(), state_dir.clone()))));
+                speak_active = Some((sid, tokio::spawn(speak_audio(speech.clone(), speak_tx.clone(), sid, turn_id, text, frame_limit, speak_chunk.clone()))));
             }
         }
         tokio::select! {
@@ -1916,7 +1920,7 @@ async fn control_connection(
                             if let Some((sid, task)) = speak_active.take() { task.abort(); if !queue_speak_end(&priority_sender, &mut pending_speak_end, sid, "superseded") { break "speak end delivery failed"; } }
                             if pending_speak_end.is_some() { lag_test.pending_observed.store(true, std::sync::atomic::Ordering::SeqCst); }
                         }
-                        speak_queue.push_back((0, text, notification_voice.current_id()));
+                        speak_queue.push_back((0, text.into(), notification_voice.current_id()));
                     }
                     let envelope = Envelope::new("attention-changed", "core", None, Message::ControlAttentionChanged(change));
                     if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&envelope)).await, Ok(Ok(()))) { break "delivery failed"; }
@@ -1932,7 +1936,7 @@ async fn control_connection(
                                     if speak_active_item.is_some_and(|item| missing.contains(&item)) {
                                         if let Some((sid, task)) = speak_active.take() { task.abort(); if !queue_speak_end(&priority_sender, &mut pending_speak_end, sid, "superseded") { break "speak end delivery failed"; } }
                                     }
-                                    speak_queue.push_back((0, text, notification_voice.current_id()));
+                                    speak_queue.push_back((0, text.into(), notification_voice.current_id()));
                                 }
                             },
                             Err(error) => {
@@ -1951,8 +1955,8 @@ async fn control_connection(
             Some((generation, confirmed)) = answers_rx.recv() => {
                 if generation == notification_generation {
                     if let Some((outcome, next)) = notification_voice.answer_outcome_parts(confirmed) {
-                        speak_queue.push_back((0, outcome, None));
-                        if let Some((id, text)) = next { speak_queue.push_back((0, text, Some(id))); }
+                        speak_queue.push_back((0, outcome.into(), None));
+                        if let Some((id, text)) = next { speak_queue.push_back((0, text.into(), Some(id))); }
                     }
                 }
             },
@@ -1967,7 +1971,7 @@ async fn control_connection(
                     match notification_voice.input(&text) {
                         Action::Speak(text) => {
                             if !notification_voice.is_reading() { notification_generation = notification_generation.wrapping_add(1); }
-                            speak_queue.push_back((0, text, notification_voice.current_id()));
+                            speak_queue.push_back((0, text.into(), notification_voice.current_id()));
                         },
                         Action::Answer { attention_id, value } => {
                             let shared = shared.clone(); let actor = crate::services::Actor::Control(id.clone());
@@ -1990,7 +1994,7 @@ async fn control_connection(
                 } else if intent(&text).is_some() {
                     notification_generation = notification_generation.wrapping_add(1);
                     match crate::services::attention::control_list(&shared, false).and_then(|value| serde_json::from_value::<nova_proto::ControlAttentionListResult>(value).map_err(|error| crate::services::ServiceError { code: "internal".into(), message: error.to_string() })) {
-                        Ok(list) => if let Some(text) = notification_voice.start(&text, list.items) { speak_queue.push_back((0, text, notification_voice.current_id())); },
+                        Ok(list) => if let Some(text) = notification_voice.start(&text, list.items) { speak_queue.push_back((0, text.into(), notification_voice.current_id())); },
                         Err(error) => { eprintln!("control {id}: notification list: {}", error.message); speak_queue.push_back((0, "No se pudieron consultar las notificaciones.".into(), None)); },
                     }
                 } else {
@@ -2277,16 +2281,44 @@ async fn control_connection(
             },
             reply = receiver.recv() => match reply {
                 Some(reply) => {
-                    // Announcer pushes are not spoken in phase 6; only text replies enter this queue.
-                    let speak = match &reply.message {
-                        Message::ControlTextReply(r) if voice_out && r.kind == nova_proto::ControlTextReplyKind::Final && r.aborted != Some(true) => r.turn_id.zip(r.text.as_ref().filter(|t| !t.is_empty()).cloned()),
-                        _ => None,
-                    };
-                    if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&reply)).await, Ok(Ok(()))) { break "delivery failed"; }
-                    if let Some((turn_id, text)) = speak {
-                        if speak_queue.len() == 3 { speak_queue.pop_front(); eprintln!("control {id}: dropping oldest queued speech"); }
-                        speak_queue.push_back((turn_id, text, None));
+                    if let Message::ControlTextReply(r) = &reply.message {
+                        if let Some(turn_id) = r.turn_id {
+                            use nova_proto::ControlTextReplyKind as Kind;
+                            match r.kind {
+                                Kind::Delta if voice_out => if let Some(text) = r.text.as_ref().filter(|t| !t.is_empty()) {
+                                    let entry = live_speech.entry(turn_id).or_insert_with(|| {
+                                        eprintln!("control {id}: turn {turn_id}: first delta");
+                                        let (tx, rx) = mpsc::unbounded_channel();
+                                        if speak_queue.len() == 3 { speak_queue.pop_front(); eprintln!("control {id}: dropping oldest queued speech"); }
+                                        speak_queue.push_back((turn_id, SpeechSource::Live(rx), None));
+                                        (tx, String::new())
+                                    });
+                                    entry.1.push_str(text);
+                                    let _ = entry.0.send(SpeechPart::Text(text.clone()));
+                                },
+                                Kind::Final => {
+                                    if let Some((tx, accumulated)) = live_speech.remove(&turn_id) {
+                                        if r.aborted != Some(true) {
+                                            if let Some(suffix) = r.text.as_deref().unwrap_or("").strip_prefix(&accumulated) {
+                                                if !suffix.is_empty() { let _ = tx.send(SpeechPart::Text(suffix.into())); }
+                                            } else {
+                                                eprintln!("control {id}: turn {turn_id}: dropped speech delta; announcing remaining text is in chat");
+                                                let _ = tx.send(SpeechPart::Notice);
+                                            }
+                                        }
+                                    } else if voice_out && r.aborted != Some(true) {
+                                        if let Some(text) = r.text.as_ref().filter(|t| !t.is_empty()) {
+                                            if speak_queue.len() == 3 { speak_queue.pop_front(); eprintln!("control {id}: dropping oldest queued speech"); }
+                                            speak_queue.push_back((turn_id, text.clone().into(), None));
+                                        }
+                                    }
+                                },
+                                Kind::Error => { live_speech.remove(&turn_id); },
+                                _ => {},
+                            }
+                        }
                     }
+                    if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&reply)).await, Ok(Ok(()))) { break "delivery failed"; }
                 },
                 None => break "disconnected",
             },
@@ -3273,9 +3305,9 @@ async fn forward_unwritten(
 mod tests {
     #[test]
     fn withdrawn_question_preserves_outcome_and_other_speech() {
-        let mut queue = std::collections::VecDeque::from([(0, "answered".to_string(), None), (0, "withdrawn".to_string(), Some(2)), (4, "conversation".to_string(), None), (0, "other".to_string(), Some(3))]);
+        let mut queue = std::collections::VecDeque::from([(0, "answered".into(), None), (0, "withdrawn".into(), Some(2)), (4, "conversation".into(), None), (0, "other".into(), Some(3))]);
         super::remove_withdrawn_speech(&mut queue, &[2]);
-        assert_eq!(queue.into_iter().map(|(_, text, _)| text).collect::<Vec<_>>(), vec!["answered", "conversation", "other"]);
+        assert_eq!(queue.into_iter().map(|(_, text, _)| match text { super::SpeechSource::Full(text) => text, _ => unreachable!() }).collect::<Vec<_>>(), vec!["answered", "conversation", "other"]);
     }
     #[test]
     fn withdrawal_end_full_queue_does_not_close_or_disconnect() {
@@ -3313,7 +3345,7 @@ mod tests {
             assert_eq!(observed, expected);
         });
         let (tx, mut rx) = mpsc::channel(8);
-        let task = tokio::spawn(speak_audio(Arc::new(crate::services::speech::SpeechService::new(config)), tx, 1, 1, text.clone(), 4096, Arc::new(std::sync::atomic::AtomicUsize::new(0)), PathBuf::new()));
+        let task = tokio::spawn(speak_audio(Arc::new(crate::services::speech::SpeechService::new(config)), tx, 1, 1, text.clone().into(), 4096, Arc::new(std::sync::atomic::AtomicUsize::new(0))));
         let mut frames = 0;
         while let Some(item) = rx.recv().await {
             match item {

@@ -1,10 +1,9 @@
 pub mod config;
 pub mod resample;
-pub mod rewrite;
-mod sentences;
+pub(crate) mod sentences;
 pub mod stt;
 pub mod tts;
-mod text;
+pub(crate) mod text;
 pub mod wyoming;
 
 use crate::services::ServiceError;
