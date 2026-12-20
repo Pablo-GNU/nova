@@ -1,0 +1,11 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const source = fs.readFileSync(path.join(__dirname, '../src-tauri/src/ios_audio.rs'), 'utf8');
+assert.match(source, /AVAudioSessionModeDefault/);
+assert.doesNotMatch(source, /AVAudioSessionModeVoiceChat/);
+assert.match(source, /AVAudioSessionRouteChangeNotification/);
+assert.match(source, /setActive: Bool::YES[\s\S]*?prepare_playback_route\(\)/);
+assert.match(source, /let callback = RcBlock::new[\s\S]*?prepare_playback_route\(\)[\s\S]*?addObserverForName:/);
+assert.match(source, /Salida: /);
+console.log('iOS audio route structure passed');

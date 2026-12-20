@@ -43,7 +43,19 @@ fn session_error(step: &str, error: *mut AnyObject) -> String {
     }
 }
 
+fn observe_route_changes() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+        let callback = RcBlock::new(move |_notification: *mut AnyObject| {
+            if let Err(error) = prepare_playback_route() { eprintln!("iOS audio route change: {error}"); }
+        });
+        let _: *mut AnyObject = msg_send![center, addObserverForName: ns_string!("AVAudioSessionRouteChangeNotification") object: session() queue: std::ptr::null_mut::<AnyObject>() usingBlock: &*callback];
+    });
+}
+
 fn configure_session() -> Result<(), String> {
+    observe_route_changes();
     // AVAudioSessionCategoryOptionAllowBluetooth = 1 << 2;
     // AVAudioSessionCategoryOptionDefaultToSpeaker = 1 << 3;
     // AVAudioSessionCategoryOptionAllowBluetoothA2DP = 1 << 5.
@@ -52,11 +64,12 @@ fn configure_session() -> Result<(), String> {
     unsafe {
         let ok: Bool = msg_send![session, setCategory: ns_string!("AVAudioSessionCategoryPlayAndRecord") withOptions: 44usize error: &mut error];
         if !ok.as_bool() { return Err(session_error("setCategory", error)); }
-        let ok: Bool = msg_send![session, setMode: ns_string!("AVAudioSessionModeVoiceChat") error: &mut error];
+        let ok: Bool = msg_send![session, setMode: ns_string!("AVAudioSessionModeDefault") error: &mut error];
         if !ok.as_bool() { return Err(session_error("setMode", error)); }
         let ok: Bool = msg_send![session, setActive: Bool::YES error: &mut error];
         if !ok.as_bool() { return Err(session_error("setActive", error)); }
     }
+    prepare_playback_route()?;
     Ok(())
 }
 
@@ -110,6 +123,23 @@ pub fn prepare_playback_route() -> Result<String, String> {
         let mode: *mut objc2_foundation::NSString = msg_send![session, mode];
         let route_description: *mut objc2_foundation::NSString = msg_send![route, description];
         let category = &*(category as *const objc2_foundation::NSString);
-        Ok(format!("category={} mode={} route={}", category, &*mode, &*route_description))
+        eprintln!("iOS audio category={} mode={} route={}", category, &*mode, &*route_description);
+        let outputs: *mut AnyObject = msg_send![route, outputs];
+        let count: usize = msg_send![outputs, count];
+        let mut names = Vec::new();
+        for index in 0..count {
+            let port: *mut AnyObject = msg_send![outputs, objectAtIndex: index];
+            let kind: *mut objc2_foundation::NSString = msg_send![port, portType];
+            let kind = (&*kind).to_string();
+            let name = match kind.as_str() {
+                "Speaker" => "Speaker",
+                "Receiver" => "Receiver",
+                "Headphones" | "Headset" => "Headphones",
+                "BluetoothA2DPOutput" | "BluetoothHFP" | "BluetoothLE" => "Bluetooth",
+                _ => kind.as_str(),
+            };
+            names.push(name.to_owned());
+        }
+        Ok(format!("Salida: {}", if names.is_empty() { "desconocida".to_owned() } else { names.join("/") }))
     }
 }
