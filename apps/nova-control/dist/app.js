@@ -289,7 +289,12 @@ document.addEventListener('visibilitychange', () => {
     clearTimeout(typingTimer);
     typingTimer = null;
     reportPresence(false);
-  } else if (document.activeElement === input) reportPresence(true);
+  } else {
+    if (document.activeElement === input) reportPresence(true);
+    if (document.documentElement?.classList.contains('platform-mobile')) {
+      void refreshConversation();
+    }
+  }
 });
 window.addEventListener('resize', () => Comic.relayout());
 function upsert(value) {

@@ -30,11 +30,16 @@ assert.match(css, /\.platform-mobile[^\n]*#attention-badge[^\n]*min-width:\s*44p
     replaceChildren(...children) { this.children=children; }
   }
   const elements=Object.fromEntries(['attention-badge','attention-dialog','attention-close','attention-items','attention-status'].map(id=>[id,new Element()]));
-  const doc={getElementById:id=>elements[id],createElement:()=>new Element(),addEventListener(){},activeElement:null};
+  const docHandlers={};
+  const doc={getElementById:id=>elements[id],createElement:()=>new Element(),addEventListener(type, cb){docHandlers[type]=cb;},activeElement:null,hidden:false,documentElement:{classList:{contains:name=>name==='platform-mobile'}}};
   const makeForm=()=>{ const form=new Element(), input=new Element(), button=new Element(); input.focus=()=>{doc.activeElement=input;}; input.setSelectionRange=(start,end,direction)=>{input.selectionStart=start;input.selectionEnd=end;input.selectionDirection=direction;}; form.querySelector=selector=>selector==='input'?input:button; return form; };
   elements['attention-free-text']={content:{firstElementChild:{cloneNode:makeForm}}};
-  const handlers={}, sent=[]; let fails=true;
-  const mounted=await require('../dist/attention.js').mount(doc, {list: async()=>({items:[item]}), answer: async(id,value)=>{sent.push([id,value]);if(fails)throw Error('refused');}}, async(type,cb)=>{handlers[type]=cb;});
+  const handlers={}, sent=[]; let fails=true, listed=[item], listCalls=0;
+  const mounted=await require('../dist/attention.js').mount(doc, {list: async()=>{listCalls++;return {items:listed};}, answer: async(id,value)=>{sent.push([id,value]);if(fails)throw Error('refused');}}, async(type,cb)=>{handlers[type]=cb;});
+  listed=[]; doc.hidden=true; docHandlers.visibilitychange(); await new Promise(resolve=>setImmediate(resolve)); assert.equal(listCalls,1);
+  doc.hidden=false; docHandlers.visibilitychange(); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(listCalls,2); assert.equal(elements['attention-badge'].hidden,true); assert.equal(elements['attention-badge'].textContent,'⚑ 0');
+  listed=[item]; docHandlers.visibilitychange(); await new Promise(resolve=>setImmediate(resolve));
   assert.equal(elements['attention-badge'].hidden,false);
   assert.equal(elements['attention-badge'].textContent,'⚑ 1');
   elements['attention-badge'].handlers.click(); assert.equal(elements['attention-dialog'].hidden,false);

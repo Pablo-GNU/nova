@@ -18,6 +18,18 @@ class Element {
   vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../dist/app.js'),'utf8'), {window,document,localStorage:{getItem(){}},setTimeout,clearTimeout,console});
   await new Promise(resolve => setImmediate(resolve));
   const send = async text => { nodes['chat-input'].value = text; await nodes['chat-form'].handlers.submit({preventDefault(){}}); };
+  document.documentElement = {classList:{contains: name => name === 'platform-mobile'}};
+  document.hidden = true;
+  const beforeResume = calls.length;
+  document.handlers.visibilitychange();
+  assert.equal(calls.slice(beforeResume).filter(([name]) => name === 'bridge_snapshot').length, 0);
+  snapshot = {transcript_version:0,messages:[{role:'assistant',origin:'history',text:'resumed'}]};
+  document.hidden = false;
+  document.handlers.visibilitychange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.slice(beforeResume).filter(([name]) => name === 'bridge_snapshot').length, 1);
+  assert(renders.some(([name,arg]) => name === 'setCurrent' && arg.text === 'resumed'));
+  snapshot = {transcript_version:0,messages:[]};
   await send('uno');
   events['chat-event']({payload:{kind:'started',chat_id:'1',version:1,messages:[{role:'user',chat_id:'1',text:'uno'}]}});
   events['chat-event']({payload:{kind:'delta',chat_id:'1',version:2,text:'hola',messages:[{role:'user',chat_id:'1',text:'uno'},{role:'assistant',chat_id:'1',text:'hola'}]}});

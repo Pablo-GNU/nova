@@ -15,7 +15,12 @@ use tauri_plugin_notification::NotificationExt;
 
 #[tauri::command]
 pub async fn attention_list(app: tauri::AppHandle) -> Result<Value, String> {
-    let list = client(&app)?.attention_list(false).await.map_err(|e| e.to_string())?;
+    let client = client(&app)?;
+    #[cfg(mobile)]
+    resync_conversation(&app, &client).await;
+    let list = client.attention_list(false).await.map_err(|e| e.to_string())?;
+    #[cfg(mobile)]
+    update_tray(&app, list.counts.attention);
     Ok(json!(list))
 }
 
@@ -427,12 +432,24 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     loop {
         match changes.recv().await {
             Ok(change) => {
+                #[cfg(mobile)]
+                let previous_count = MOBILE_PENDING.load(Ordering::SeqCst);
                 if let Some(item) = &change.item {
                     if item.resolved_at.is_some() {
                         app.state::<Bridge>().chats.lock().unwrap().resolve(item.id);
                     }
                 }
                 update_tray(&app, change.counts.attention);
+                #[cfg(mobile)]
+                if change.counts.attention > previous_count {
+                    if let Some(item) = &change.item {
+                        if item.resolved_at.is_none() && !mobile_focused(&app) {
+                            if let Err(error) = app.notification().builder().title("Nova").body(&item.title).show() {
+                                eprintln!("No se pudo mostrar la notificación: {error}");
+                            }
+                        }
+                    }
+                }
                 publish(&app, "attention-changed", json!(change));
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -493,7 +510,23 @@ async fn resync_conversation(app: &tauri::AppHandle, client: &ControlClient) {
         }
     }
 }
+#[cfg(mobile)]
+static MOBILE_PENDING: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(mobile)]
+fn mobile_focused(app: &tauri::AppHandle) -> bool {
+    app.get_webview_window("main").and_then(|window| window.is_focused().ok()).unwrap_or(true)
+}
+
 fn update_tray(app: &tauri::AppHandle, count: u64) {
+    #[cfg(mobile)]
+    MOBILE_PENDING.store(count, Ordering::SeqCst);
+    #[cfg(target_os = "ios")]
+    if let Some(window) = app.get_webview_window("main") {
+        if let Err(error) = window.set_badge_count(Some(count.min(i64::MAX as u64) as i64)) {
+            eprintln!("No se pudo actualizar la insignia del icono: {error}");
+        }
+    }
     let (attention, tooltip) = nova_control_app::tray_state(count);
     super::set_pending_attention(app, attention);
     #[cfg(desktop)]
@@ -834,6 +867,8 @@ fn push_event(app: &tauri::AppHandle, id: &str, event: ChatEvent, asks: Value) {
     let _ = app.emit_to("main", "nova-push", value.clone());
     if emit_avatar { let _ = app.emit_to("avatar", "nova-push", value); }
     drop(chats);
+    #[cfg(mobile)]
+    if final_text.is_some() { super::set_unseen(app); }
     if notify {
         if let Some(text) = final_text {
             super::set_unseen(app);

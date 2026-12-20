@@ -106,6 +106,9 @@
     badge.addEventListener('click', () => view.open());
     close.addEventListener('click', () => view.close());
     doc.addEventListener('keydown', event => { if (event.key === 'Escape' && view.state().open) { event.preventDefault(); view.close(); } });
+    doc.addEventListener('visibilitychange', () => {
+      if (!doc.hidden && doc.documentElement?.classList.contains('platform-mobile')) void view.refresh();
+    });
     await listen('attention-changed', event => view.changed(event.payload || {}));
     await listen('attention-refresh', () => { void view.refresh(); });
     await view.refresh();
