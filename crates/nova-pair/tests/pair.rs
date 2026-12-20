@@ -707,10 +707,10 @@ fn directory_or_unreadable_pin_is_an_error_not_unpaired() {
 fn cgnat_peers_need_a_cgnat_local_address() {
     let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
     assert!(is_lan_via(ip("100.64.0.5"), Some(ip("100.100.1.1"))));
-    assert!(!is_lan_via(ip("100.64.0.5"), Some(ip("192.0.2.2"))));
+    assert!(!is_lan_via(ip("100.64.0.5"), Some(ip("192.168.0.2"))));
     assert!(!is_lan_via(ip("100.64.0.5"), Some(ip("0.0.0.0"))));
     assert!(!is_lan_via(ip("100.64.0.5"), None));
-    assert!(is_lan_via(ip("192.0.2.9"), Some(ip("192.0.2.2"))));
+    assert!(is_lan_via(ip("192.168.0.9"), Some(ip("192.168.0.2"))));
     assert!(is_lan_via(ip("10.0.0.9"), None));
     assert!(!is_lan_via(ip("8.8.8.8"), Some(ip("100.100.1.1"))));
 }
@@ -724,7 +724,7 @@ async fn cgnat_peer_on_a_lan_interface_is_refused_before_any_exchange() {
             remote: remote.parse().unwrap(),
             local: local.map(|l| l.parse().unwrap()),
         };
-        for local in [Some("192.0.2.2"), None] {
+        for local in [Some("192.168.0.2"), None] {
             let (a, _b) = tokio::io::duplex(64);
             let r = c
                 .serve_connection_from(a, Some(peer("100.64.0.5", local)))
