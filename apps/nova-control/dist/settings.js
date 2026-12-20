@@ -12,9 +12,11 @@ function create({invoke}) {
   const input = dropdown('input'), output = dropdown('output'), refresh = el('refresh-devices');
   const DEFAULT_DEVICE = 'default';
   let devicesReady = false, deviceValues = {input: DEFAULT_DEVICE, output: DEFAULT_DEVICE}, deviceRevision = 0;
-  function fillDevices(control, names, selected) {
+  let platformSettings = Promise.resolve(null);
+  function fillDevices(control, names, selected, mobile) {
     control.replaceChildren();
     const add = (value, label) => { const option = document.createElement('option'); option.value = value; option.textContent = label; control.appendChild(option); };
+    if (mobile) { add(DEFAULT_DEVICE, 'Predeterminado'); control.value = DEFAULT_DEVICE; return false; }
     add(DEFAULT_DEVICE, 'Predeterminado del sistema');
     names.forEach(name => { if (name !== DEFAULT_DEVICE) add(name, name); });
     const missing = selected && selected !== DEFAULT_DEVICE && !names.includes(selected);
@@ -26,11 +28,12 @@ function create({invoke}) {
     const revision = ++deviceRevision;
     devicesReady = false; update();
     try {
-      const devices = await invoke('voice_devices');
+      const [devices, settings] = await Promise.all([invoke('voice_devices'), platformSettings.catch(() => null)]);
       if (revision !== deviceRevision) return;
       if (!devices || !Array.isArray(devices.inputs) || !devices.inputs.every(name => typeof name === 'string') || !Array.isArray(devices.outputs) || !devices.outputs.every(name => typeof name === 'string') || ![devices.input, devices.output].every(name => name == null || typeof name === 'string') || ![devices.input_error, devices.output_error].every(error => error == null || typeof error === 'string') || typeof devices.missing_notice !== 'string') throw 'No se pudieron cargar los dispositivos de audio.';
-      const missingInput = fillDevices(input, devices.inputs, devices.input);
-      const missingOutput = fillDevices(output, devices.outputs, devices.output);
+      const mobile = settings?.platform === 'mobile';
+      const missingInput = fillDevices(input, devices.inputs, devices.input, mobile);
+      const missingOutput = fillDevices(output, devices.outputs, devices.output, mobile);
       deviceValues = {input: input.value, output: output.value}; devicesReady = true;
       const notices = [];
       if (devices.input_error) notices.push(`Micrófono: ${devices.input_error}`);
@@ -142,6 +145,7 @@ function create({invoke}) {
     if (voiceNotice) errorMessage(voiceNotice);
     autostartError.textContent = ''; personaError.textContent = ''; personaReady = false; update();
     const revision = personaRevision, voiceLoadRevision = voiceRevision;
+    platformSettings = invoke('settings_get');
     loadDevices();
     loadBrain();
     invoke('persona_get').then(mode => {
@@ -150,7 +154,7 @@ function create({invoke}) {
       if (revision === personaRevision) personaError.textContent = 'No se pudo cargar la personalidad.';
     });
     try {
-      const value = await invoke('settings_get');
+      const value = await platformSettings;
       if (coreAlternative) coreAlternative.value = value.core_alternative || '';
       alternativeError.textContent = value.alternative_error || '';
       const desktop = value.platform !== 'mobile';

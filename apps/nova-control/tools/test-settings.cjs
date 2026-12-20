@@ -268,13 +268,25 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   assert.equal(nodes['settings-input'].disabled, true);
   nodes['settings-close'].handlers.click();
   const mobileCalls = [];
+  let mobileDevices = {inputs: ['Predeterminado'], outputs: ['Predeterminado'], input: null, output: 'old device', input_error: null, output_error: null, missing_notice: 'fallback notice'};
   const mobile = window.Settings.create({invoke: async (name, args) => {
     mobileCalls.push([name, args]);
     if (name === 'settings_get') return {platform: 'mobile', widget: false, voice: false, autostart: {error: 'not available'}};
     if (name === 'persona_get') return 'gentleman';
-    if (name === 'voice_devices') return {inputs: [], outputs: [], input: null, output: null, input_error: null, output_error: null, missing_notice: ''};
+    if (name === 'voice_devices') return mobileDevices;
   }});
   await mobile.open();
+  await Promise.resolve();
+  for (const kind of ['input', 'output']) {
+    assert.deepEqual(nodes[`settings-${kind}`].children.map(option => [option.value, option.textContent]), [['default', 'Predeterminado']]);
+    assert.equal(nodes[`settings-${kind}`].value, 'default');
+    await nodes[`settings-${kind}`].handlers.change();
+    assert.equal(mobileCalls.find(([name]) => name === `settings_set_voice_${kind}`)[1].name, null);
+  }
+  assert.equal(nodes['settings-status'].textContent, '');
+  mobileDevices = {inputs: [], outputs: [], input: null, output: null, input_error: null, output_error: null, missing_notice: ''};
+  await nodes['settings-refresh-devices'].handlers.click();
+  for (const kind of ['input', 'output']) assert.deepEqual(nodes[`settings-${kind}`].children.map(option => [option.value, option.textContent]), [['default', 'Predeterminado']]);
   assert.equal(nodes['settings-widget'].disabled, true);
   assert.equal(nodes['settings-autostart'].disabled, true);
   assert.equal(nodes['settings-widget-row'].hidden, true);
