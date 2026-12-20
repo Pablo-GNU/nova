@@ -9,7 +9,13 @@ assert.equal(base.bundle.iOS.minimumSystemVersion, '13.0');
 for (const platform of ['windows', 'linux', 'macos']) {
   const config = JSON.parse(read(`tauri.${platform}.conf.json`));
   assert.deepEqual(config.app.windows.map(window => window.label), ['main', 'avatar']);
+  assert.deepEqual(config.app.windows[0], base.app.windows[0], `${platform} main window must match shared config`);
 }
+const html = fs.readFileSync(path.join(__dirname, '../dist/index.html'), 'utf8');
+assert.match(html, /name="viewport"[^>]*viewport-fit=cover/);
+const css = fs.readFileSync(path.join(__dirname, '../dist/app.css'), 'utf8');
+assert.match(css, /env\(safe-area-inset-bottom\)/);
+assert.match(css, /env\(safe-area-inset-top\)/);
 const avatar = JSON.parse(read('capabilities/avatar.json'));
 assert.deepEqual(avatar.platforms, ['windows', 'linux', 'macOS']);
 const plist = read('Info.ios.plist');
