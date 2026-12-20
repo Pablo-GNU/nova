@@ -12,7 +12,10 @@ function rule(selector) {
 }
 assert.match(rule('.platform-mobile .frame .stage .nova-line'), /max-height:calc\(var\(--mobile-viewport-height,\s*100vh\)\s*\*\s*\.4\)/);
 assert.match(rule('.platform-mobile .nova-line>span'), /overflow-y:auto/);
-assert.match(rule('.platform-mobile .voice-status:not(:empty)'), /position:static.*grid-row:3/);
+assert.match(rule('.platform-mobile .stage'), /grid-template-rows:auto auto minmax\(24px,auto\) auto/);
+assert.match(rule('.platform-mobile .voice-status'), /position:static.*grid-row:3.*white-space:nowrap/);
+assert.match(rule('.platform-mobile .voice-status:not(\[data-state="error"\])'), /padding:0;border:0.*overflow:hidden/);
+assert.match(rule('.platform-mobile .voice-status\[data-state="error"\]'), /white-space:normal/);
 assert.match(rule('.platform-mobile .frame .composer'), /grid-row:4/);
 async function run(platform) {
   const events = {}, historyEvents = {}, observers = [], timers = [], classes = new Set();
@@ -33,11 +36,15 @@ async function run(platform) {
   assert.equal(stage.moved, true);
   const resize = observers.find(o => o.nodes?.includes(history));
   assert.ok(resize);
+  assert.ok(resize.nodes.includes(stage), 'status container is observed');
+  assert.ok(resize.nodes.includes(status), 'voice status is observed');
   currentBubble = bubble; observers.find(o => o.target === stage).fn();
   assert.ok(resize.nodes.includes(bubble));
   history.clientHeight = 500; resize.fn(); assert.equal(history.scrollTop, 1000);
   history.scrollTop = 470; historyEvents.scroll(); history.clientHeight = 450; resize.fn(); assert.equal(history.scrollTop, 470);
   history.scrollTop = 530; historyEvents.scroll(); history.clientHeight = 400; resize.fn(); assert.equal(history.scrollTop, 1000);
+  history.scrollTop = 600; historyEvents.scroll(); resize.fn(); assert.equal(history.scrollTop, 1000);
+  history.scrollTop = 300; historyEvents.scroll(); resize.fn(); assert.equal(history.scrollTop, 300);
   const mutation = observers.find(o => o.target === status);
   status.dataset.state = 'error'; status.textContent = 'Error'; mutation.fn(); assert.equal(timers.length, 1);
   statusEvents.click(); assert.equal(status.textContent, '');

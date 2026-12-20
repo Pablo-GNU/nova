@@ -76,12 +76,14 @@ button{cursor:pointer!important}
 .platform-mobile .toggle{position:static;flex:none;width:44px;height:44px}
 .platform-mobile .frame{display:flex;flex-direction:column;min-height:0}
 .platform-mobile .history-scroll{position:relative;flex:1 1 0%;min-height:0;padding:8px 12px;mask-image:none;overflow-y:auto}
-.platform-mobile .stage{position:relative;display:grid;flex:0 0 auto;min-height:0;overflow:hidden;grid-template-columns:80px minmax(0,1fr);grid-template-rows:auto auto auto auto;gap:4px 10px;padding:4px 12px 8px;align-items:end}
+.platform-mobile .stage{position:relative;display:grid;flex:0 0 auto;min-height:0;overflow:hidden;grid-template-columns:80px minmax(0,1fr);grid-template-rows:auto auto minmax(24px,auto) auto;gap:4px 10px;padding:4px 12px 8px;align-items:end}
 .platform-mobile .frame .stage .art{position:relative;grid-column:1;grid-row:1;width:80px;height:80px;left:auto;top:auto;bottom:auto}
 .platform-mobile .frame .stage .nova-line{position:relative;grid-column:2;grid-row:1;left:auto;right:auto;top:auto;bottom:auto;width:auto;max-height:calc(var(--mobile-viewport-height, 100vh) * .4);min-width:0;padding:12px;overflow:visible}
 .platform-mobile .nova-line>span{flex:0 1 auto;min-height:0;height:auto;overflow-y:auto;overflow-x:auto;overscroll-behavior:contain}
 .platform-mobile .nova-line table{width:max-content;max-width:none}
-.platform-mobile .voice-status:not(:empty){position:static;grid-column:1 / -1;grid-row:3;max-height:calc(var(--mobile-viewport-height, 100vh) * .2);overflow-y:auto;margin:0}
+.platform-mobile .voice-status{position:static;grid-column:1 / -1;grid-row:3;max-height:calc(var(--mobile-viewport-height, 100vh) * .2);overflow-y:auto;margin:0;white-space:nowrap}
+.platform-mobile .voice-status:not([data-state="error"]){padding:0;border:0;background:transparent;box-shadow:none;overflow:hidden}
+.platform-mobile .voice-status[data-state="error"]{white-space:normal}
 .platform-mobile .frame .composer{position:relative;grid-column:1 / -1;grid-row:4;left:auto!important;right:auto!important;top:auto!important;bottom:auto!important;width:auto!important;min-height:70px}
 .platform-mobile .stage .thought{left:0!important;top:0!important;width:60px;height:45px;pointer-events:none}
 .platform-mobile .composer textarea.input{font-size:16px;min-height:44px;margin:12px 112px 12px 12px;width:calc(100% - 124px)}

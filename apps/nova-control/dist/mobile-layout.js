@@ -16,6 +16,9 @@
         if (atBottom) history.scrollTop = history.scrollHeight;
       });
       observer.observe(history);
+      observer.observe(stage);
+      const voiceStatus = document.querySelector('#voice-status');
+      if (voiceStatus) observer.observe(voiceStatus);
       let observedBubble;
       const observeBubble = () => {
         const bubble = stage.querySelector('.nova-line');
