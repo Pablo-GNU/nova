@@ -63,10 +63,11 @@ workflows:
           set -eo pipefail
           . "$HOME/.cargo/env"
           cd "$CM_BUILD_DIR/apps/nova-control"
+          npm ci
           mkdir -p "$CM_BUILD_DIR/artifacts"
           {
             if [ ! -d src-tauri/gen/apple ]; then
-              npx --yes --package '@tauri-apps/cli@^2.11' tauri ios init --ci
+              npm run tauri -- ios init --ci
             fi
             # Also update a pre-existing generated project, which may retain an older target.
             project=$(ruby -rjson -e '
@@ -80,8 +81,8 @@ workflows:
               File.write(path, contents)
               puts projects.first
             ')
-            if npx --yes --package '@tauri-apps/cli@^2.11' tauri ios build --help | grep -q -- '--no-sign'; then
-              npx --yes --package '@tauri-apps/cli@^2.11' tauri ios build --ci --no-sign
+            if npm run tauri -- ios build --help | grep -q -- '--no-sign'; then
+              npm run tauri -- ios build --ci --no-sign
             else
               scheme=$(xcodebuild -list -json -project "$project" | ruby -rjson -e '
                 schemes = JSON.parse(STDIN.read).fetch("project").fetch("schemes")
