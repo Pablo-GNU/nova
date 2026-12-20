@@ -75,20 +75,25 @@
         row.append(heading, detail);
         const choices = Array.isArray(item.options) ? item.options : [];
         if (informational(item)) {
-          const button = doc.createElement('button'); button.type = 'button'; button.textContent = 'Visto'; button.disabled = state.busy.has(item.id);
+          const button = doc.createElement('button'); button.type = 'button'; button.className = 'comic-button'; button.textContent = 'Visto'; button.disabled = state.busy.has(item.id);
           button.addEventListener('click', () => { void view.dismiss(item.id); }); row.append(button);
-        } else if (choices.length) {
-          for (const value of choices) {
-            const button = doc.createElement('button'); button.type = 'button'; button.textContent = value; button.disabled = state.busy.has(item.id);
+        } else {
+          const placeholder = value => typeof value === 'string' && value.trim().toLowerCase() === 'type your answer';
+          const custom = option => typeof option === 'string' ? placeholder(option) : option && (placeholder(option.value) || placeholder(option.label));
+          for (const option of choices.filter(option => !custom(option))) {
+            const value = typeof option === 'string' ? option : option.value;
+            const button = doc.createElement('button'); button.type = 'button'; button.className = 'comic-button'; button.textContent = typeof option === 'string' ? option : option.label || value; button.disabled = state.busy.has(item.id);
             button.addEventListener('click', () => { void view.answer(item.id, value); }); row.append(button);
           }
-        } else {
-          const form = doc.getElementById('attention-free-text').content.firstElementChild.cloneNode(true);
-          const input = form.querySelector('input'), button = form.querySelector('button');
-          input.value = drafts.get(item.id) || '';
-          inputs.set(item.id, input);
-          button.disabled = state.busy.has(item.id);
-          form.addEventListener('submit', event => { event.preventDefault(); if (input.value.trim()) void view.answer(item.id, input.value.trim()); }); row.append(form);
+          if (!choices.length || choices.some(custom)) {
+            const form = doc.getElementById('attention-free-text').content.firstElementChild.cloneNode(true);
+            const input = form.querySelector('input'), button = form.querySelector('button');
+            input.placeholder = 'Escribe tu respuesta'; button.className = 'comic-button';
+            input.value = drafts.get(item.id) || '';
+            inputs.set(item.id, input);
+            button.disabled = state.busy.has(item.id);
+            form.addEventListener('submit', event => { event.preventDefault(); if (input.value.trim()) void view.answer(item.id, input.value.trim()); }); row.append(form);
+          }
         }
         list.append(row);
       }
