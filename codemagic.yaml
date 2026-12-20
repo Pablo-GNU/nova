@@ -69,6 +69,9 @@ workflows:
             if [ ! -d src-tauri/gen/apple ]; then
               npm run tauri -- ios init --ci
             fi
+            # Generate mobile assets only in this ephemeral build checkout after ios init.
+            npm run tauri -- icon src-tauri/icons/ios-source.png --ios-color '#26183d'
+            test -s src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png
             # Also update a pre-existing generated project, which may retain an older target.
             project=$(ruby -rjson -e '
               projects = Dir.glob("src-tauri/gen/apple/*.xcodeproj").select { |path| File.directory?(path) }

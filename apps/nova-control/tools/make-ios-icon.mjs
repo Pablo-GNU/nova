@@ -78,7 +78,12 @@ const left = Math.floor((size - width) / 2), top = Math.floor((size - height) / 
 const pixels = Buffer.alloc(size * size * 4);
 for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
   const i = (y * size + x) * 4;
-  pixels[i] = 0x17; pixels[i + 1] = 0x15; pixels[i + 2] = 0x1e; pixels[i + 3] = 255;
+  // Match .frame's 12px radial dot grid and panel colors in app.css.
+  const distance = Math.hypot((x % 12) - 6, (y % 12) - 6);
+  const dot = Math.max(0, Math.min(1, (1.5 - distance) / 0.5));
+  const panel = [0x26, 0x18, 0x3d], dotColor = [0x58, 0x3b, 0x77];
+  for (let c = 0; c < 3; c++) pixels[i + c] = Math.round(panel[c] * (1 - dot) + dotColor[c] * dot);
+  pixels[i + 3] = 255;
   if (x >= left && x < left + width && y >= top && y < top + height) {
     const sx = minX + Math.floor((x - left) * sw / width);
     const sy = minY + Math.floor((y - top) * sh / height);
