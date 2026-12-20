@@ -3,14 +3,36 @@
   "productName": "Nova",
   "version": "0.1.0",
   "identifier": "dev.linux-1.nova-control",
-  "build": { "frontendDist": "../dist" },
+  "build": {
+    "frontendDist": "../dist"
+  },
   "app": {
     "withGlobalTauri": true,
     "windows": [
-      { "label": "main", "title": "Nova", "width": 900, "height": 650, "zoomHotkeysEnabled": false, "devtools": false },
-      { "label": "avatar", "url": "avatar.html", "title": "Nova", "width": 180, "height": 200, "transparent": true, "decorations": false, "shadow": false, "alwaysOnTop": true, "skipTaskbar": true, "resizable": false, "focus": false, "visible": false, "zoomHotkeysEnabled": false, "devtools": false }
+      {
+        "label": "main",
+        "title": "Nova",
+        "width": 900,
+        "height": 650,
+        "zoomHotkeysEnabled": false,
+        "devtools": false
+      }
     ],
-    "security": { "csp": "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' asset: http://asset.localhost; connect-src ipc: http://ipc.localhost" }
+    "security": {
+      "csp": "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' asset: http://asset.localhost; connect-src ipc: http://ipc.localhost"
+    }
   },
-  "bundle": { "active": false, "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.png", "icons/icon.ico"] }
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
+    "iOS": {
+      "minimumSystemVersion": "13.0"
+    }
+  }
 }

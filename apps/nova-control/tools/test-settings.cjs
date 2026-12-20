@@ -250,5 +250,19 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   const malformed = nodes['settings-refresh-devices'].handlers.click(); loads[4]({inputs: 'bad'}); await malformed;
   assert.equal(nodes['settings-status'].textContent, 'No se pudieron cargar los dispositivos de audio.');
   assert.equal(nodes['settings-input'].disabled, true);
+  nodes['settings-close'].handlers.click();
+  const mobileCalls = [];
+  const mobile = window.Settings.create({invoke: async (name, args) => {
+    mobileCalls.push([name, args]);
+    if (name === 'settings_get') return {platform: 'mobile', widget: false, voice: false, autostart: {error: 'not available'}};
+    if (name === 'persona_get') return 'gentleman';
+    if (name === 'voice_devices') return {inputs: [], outputs: [], input: null, output: null, input_error: null, output_error: null, missing_notice: ''};
+  }});
+  await mobile.open();
+  assert.equal(nodes['settings-widget'].disabled, true);
+  assert.equal(nodes['settings-autostart'].disabled, true);
+  await nodes['settings-widget'].handlers.change();
+  await nodes['settings-autostart'].handlers.change();
+  assert(!mobileCalls.some(([name]) => name === 'settings_set_widget' || name === 'settings_set_autostart'));
   console.log('settings modal structure, toggles, persona, error and focus passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

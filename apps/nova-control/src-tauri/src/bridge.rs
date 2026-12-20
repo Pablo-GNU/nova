@@ -240,6 +240,19 @@ fn publish(app: &tauri::AppHandle, event: &str, value: Value) {
     state.snapshot.lock().unwrap()[event] = value.clone();
     let _ = app.emit(event, value);
 }
+#[cfg(mobile)]
+static MOBILE_STATE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+#[cfg(mobile)]
+pub(crate) fn init_state_dir(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let path = app.path().app_data_dir()?;
+    let _ = MOBILE_STATE_DIR.set(path);
+    Ok(())
+}
+#[cfg(mobile)]
+pub(crate) fn state_dir() -> Result<PathBuf, String> {
+    MOBILE_STATE_DIR.get().cloned().ok_or_else(|| "No se encuentra el directorio de estado".into())
+}
+#[cfg(desktop)]
 pub(crate) fn state_dir() -> Result<PathBuf, String> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let xdg = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
@@ -483,6 +496,7 @@ async fn resync_conversation(app: &tauri::AppHandle, client: &ControlClient) {
 fn update_tray(app: &tauri::AppHandle, count: u64) {
     let (attention, tooltip) = nova_control_app::tray_state(count);
     super::set_pending_attention(app, attention);
+    #[cfg(desktop)]
     if let Some(tray) = app.tray_by_id("main-tray") {
         let _ = tray.set_tooltip(Some(tooltip));
     }
@@ -808,11 +822,15 @@ fn push_event(app: &tauri::AppHandle, id: &str, event: ChatEvent, asks: Value) {
     value["chat_id"] = json!(id);
     value["asks"] = json!(chats.asks.get(id));
     value["messages"] = chats.messages();
+    #[cfg(desktop)]
     let (main_visible, main_minimized) = app.get_webview_window("main")
         .map(|window| (window.is_visible().ok(), window.is_minimized().unwrap_or(false)))
         .unwrap_or((None, false));
+    #[cfg(desktop)]
     let (emit_avatar, notify) = super::tray::proactive_delivery(
         main_visible, main_minimized, super::WIDGET_ENABLED.load(Ordering::SeqCst));
+    #[cfg(mobile)]
+    let (emit_avatar, notify) = (false, false);
     let _ = app.emit_to("main", "nova-push", value.clone());
     if emit_avatar { let _ = app.emit_to("avatar", "nova-push", value); }
     drop(chats);

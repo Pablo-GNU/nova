@@ -144,13 +144,14 @@ function create({invoke}) {
     });
     try {
       const value = await invoke('settings_get');
-      widget.checked = widgetValue = value.widget; widgetReady = true;
+      const desktop = value.platform !== 'mobile';
+      widget.checked = widgetValue = value.widget; widgetReady = desktop;
       if (voiceLoadRevision === voiceRevision) voice.checked = voiceValue = !!value.voice;
       voiceReady = true;
       if (value.autostart.error) autostartError.textContent = value.autostart.error;
       else {
         autostart.checked = autostartValue = value.autostart.state === 'enabled';
-        autostartReady = true;
+        autostartReady = desktop;
         if (value.autostart.state === 'mismatch') autostartError.textContent = 'Apunta a otra copia de Nova';
       }
     } catch (error) { errorMessage(error); }

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[lib]
+name = "nova_control_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
 [workspace]
 
 [build-dependencies]
@@ -15,9 +19,12 @@ nova-control-app = { path = "../../../crates/nova-control-app" }
 serde_json = "1"
 tokio = { version = "1", features = ["sync", "macros"] }
 futures-util = "0.3"
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
-tauri-plugin-single-instance = "2"
+tauri = { version = "2", features = ["image-png"] }
 tauri-plugin-notification = "2"
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

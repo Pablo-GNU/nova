@@ -131,7 +131,10 @@ pub fn rejection_notice(save: impl FnOnce() -> Result<(), String>) -> String {
     }
 }
 pub fn get() -> Result<Value, String> {
-    Ok(settings_with_voice(super::WIDGET_ENABLED.load(std::sync::atomic::Ordering::SeqCst), voice(), autostart_get()))
+    let mut value = settings_with_voice(super::WIDGET_ENABLED.load(std::sync::atomic::Ordering::SeqCst), voice(), autostart_get());
+    #[cfg(mobile)]
+    { value["platform"] = json!("mobile"); }
+    Ok(value)
 }
 pub fn set_autostart(enabled: bool) -> Result<(), String> { autostart_set(enabled) }
 

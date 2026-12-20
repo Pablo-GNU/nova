@@ -17,7 +17,7 @@ assert.deepEqual(commands('main-commands').sort(), ['attention_list','attention_
 assert.deepEqual(commands('avatar-commands').sort(), ['attention_list','attention_answer','attention_dismiss','bridge_snapshot','chat_send','answer_ask','resolve_ask','avatar_resize','avatar_open_main'].sort());
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const names = (source, pattern) => [...new Set([...source.matchAll(pattern)].map(m => m[1]))].sort();
-const handlers = read('src/main.rs').split('generate_handler![')[1].split(']')[0];
+const handlers = read('src/lib.rs').split('generate_handler![')[1].split(']')[0];
 assert.deepEqual(commands('main-commands').sort(), names(handlers, /(?:bridge|voice)::(\w+)/g));
 for (const [page, cap, label] of [['index', main, 'main'], ['avatar', avatar, 'avatar']]) {
   const scripts = names(read(`../dist/${page}.html`), /script [^>]*src="([^"]+)"/g);
