@@ -36,3 +36,59 @@ workflows:
           cargo build --locked --release --target aarch64-apple-ios -p nova-pki -p nova-pair
     artifacts:
       - spike.log
+
+  ios-ipa:
+    name: iOS unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: latest
+      node: 22
+    cache:
+      cache_paths:
+        - ~/.cargo/registry
+        - ~/.cargo/git
+        - ~/.npm
+    scripts:
+      - name: Install Rust and iOS target
+        script: |
+          set -eu
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          fi
+          . "$HOME/.cargo/env"
+          rustup target add aarch64-apple-ios
+      - name: Build unsigned IPA
+        script: |
+          set -eo pipefail
+          . "$HOME/.cargo/env"
+          cd "$CM_BUILD_DIR/apps/nova-control"
+          mkdir -p "$CM_BUILD_DIR/artifacts"
+          {
+            if [ ! -d src-tauri/gen/apple ]; then
+              npx --yes --package '@tauri-apps/cli@^2.11' tauri ios init --ci
+            fi
+            if npx --yes --package '@tauri-apps/cli@^2.11' tauri ios build --help | grep -q -- '--no-sign'; then
+              npx --yes --package '@tauri-apps/cli@^2.11' tauri ios build --ci --no-sign
+            else
+              cd src-tauri/gen/apple
+              xcodebuild archive -project Nova.xcodeproj -scheme Nova -configuration release -sdk iphoneos -archivePath "$CM_BUILD_DIR/Nova.xcarchive" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+              mkdir -p "$CM_BUILD_DIR/ipa-package/Payload"
+              cp -R "$CM_BUILD_DIR/Nova.xcarchive/Products/Applications/Nova.app" "$CM_BUILD_DIR/ipa-package/Payload/"
+              cd "$CM_BUILD_DIR/ipa-package"
+              zip -r Nova.ipa Payload
+            fi
+          } 2>&1 | tee "$CM_BUILD_DIR/artifacts/ios-build.log"
+      - name: Collect IPA
+        script: |
+          set -eu
+          ipa=$(find "$CM_BUILD_DIR/apps/nova-control/src-tauri/gen/apple" "$CM_BUILD_DIR/ipa-package" -name '*.ipa' -type f -print 2>/dev/null | head -n 1 || true)
+          if [ -z "$ipa" ]; then
+            echo 'No IPA produced' >&2
+            exit 1
+          fi
+          mkdir -p "$CM_BUILD_DIR/artifacts"
+          cp "$ipa" "$CM_BUILD_DIR/artifacts/Nova.ipa"
+    artifacts:
+      - artifacts/*.ipa
+      - artifacts/*.log
