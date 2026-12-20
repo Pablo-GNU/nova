@@ -69,14 +69,36 @@ workflows:
               npx --yes --package '@tauri-apps/cli@^2.11' tauri ios init --ci
             fi
             # Also update a pre-existing generated project, which may retain an older target.
-            ruby -e 'path = ARGV.fetch(0); project = File.read(path); count = project.gsub!(/IPHONEOS_DEPLOYMENT_TARGET\s*=\s*[^;]+;/, "IPHONEOS_DEPLOYMENT_TARGET = 16.0;"); abort "No iOS deployment target found in #{path}" unless count; File.write(path, project)' src-tauri/gen/apple/Nova.xcodeproj/project.pbxproj
+            project=$(ruby -rjson -e '
+              projects = Dir.glob("src-tauri/gen/apple/*.xcodeproj").select { |path| File.directory?(path) }
+              abort "Expected exactly one generated Xcode project in src-tauri/gen/apple; found #{projects.length}" unless projects.length == 1
+              version = JSON.parse(File.read("src-tauri/tauri.conf.json")).dig("bundle", "iOS", "minimumSystemVersion")
+              abort "Missing or invalid bundle.iOS.minimumSystemVersion in src-tauri/tauri.conf.json" unless version.is_a?(String) && version.match?(/\A\d+(?:\.\d+)*\z/)
+              path = File.join(projects.first, "project.pbxproj")
+              contents = File.read(path)
+              abort "No iOS deployment target found in #{path}" unless contents.gsub!(/IPHONEOS_DEPLOYMENT_TARGET\s*=\s*[^;]+;/, "IPHONEOS_DEPLOYMENT_TARGET = #{version};")
+              File.write(path, contents)
+              puts projects.first
+            ')
             if npx --yes --package '@tauri-apps/cli@^2.11' tauri ios build --help | grep -q -- '--no-sign'; then
               npx --yes --package '@tauri-apps/cli@^2.11' tauri ios build --ci --no-sign
             else
+              scheme=$(xcodebuild -list -json -project "$project" | ruby -rjson -e '
+                schemes = JSON.parse(STDIN.read).fetch("project").fetch("schemes")
+                ios_schemes = schemes.select { |name| name.end_with?("_iOS") }
+                candidates = ios_schemes.empty? ? schemes : ios_schemes
+                abort "Expected exactly one iOS scheme; found #{candidates.length}" unless candidates.length == 1
+                puts candidates.first
+              ')
               cd src-tauri/gen/apple
-              xcodebuild archive -project Nova.xcodeproj -scheme Nova -configuration release -sdk iphoneos -archivePath "$CM_BUILD_DIR/Nova.xcarchive" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+              xcodebuild archive -project "$(basename "$project")" -scheme "$scheme" -configuration release -sdk iphoneos -archivePath "$CM_BUILD_DIR/Nova.xcarchive" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+              app=$(ruby -e '
+                apps = Dir.glob(File.join(ARGV.fetch(0), "Products/Applications/*.app")).select { |path| File.directory?(path) }
+                abort "Expected exactly one archived app; found #{apps.length}" unless apps.length == 1
+                puts apps.first
+              ' "$CM_BUILD_DIR/Nova.xcarchive")
               mkdir -p "$CM_BUILD_DIR/ipa-package/Payload"
-              cp -R "$CM_BUILD_DIR/Nova.xcarchive/Products/Applications/Nova.app" "$CM_BUILD_DIR/ipa-package/Payload/"
+              cp -R "$app" "$CM_BUILD_DIR/ipa-package/Payload/"
               cd "$CM_BUILD_DIR/ipa-package"
               zip -r Nova.ipa Payload
             fi
