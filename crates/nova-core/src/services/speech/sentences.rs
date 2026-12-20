@@ -15,7 +15,8 @@ impl SentenceSplitter {
                 let token = before.split_whitespace().last().unwrap_or("").trim_start_matches(|c: char| !c.is_alphanumeric());
                 if ch == '.' {
                     let lower = token.to_lowercase();
-                    if matches!(lower.as_str(), "sr." | "sra." | "srta." | "dr." | "dra." | "mr." | "mrs." | "ms." | "prof." | "etc." | "ej." | "e.g." | "i.e.") || (lower.chars().count() == 2 && lower.starts_with(|c: char| c.is_alphabetic())) { continue; }
+                    if matches!(lower.as_str(), "sr." | "sra." | "srta." | "dr." | "dra." | "mr." | "mrs." | "ms." | "prof." | "etc." | "ej." | "e.g." | "i.e.") { continue; }
+                    if lower.chars().count() == 2 && lower.starts_with(|c: char| c.is_alphabetic()) && !rest.trim_start().chars().next().is_some_and(char::is_uppercase) { continue; }
                     if (lower.contains("://") || lower.starts_with("www.")) && rest.trim().is_empty() { continue; }
                 }
                 if before.trim().chars().count() >= 30 { boundary = Some(end); break; }
@@ -33,6 +34,14 @@ impl SentenceSplitter {
 #[cfg(test)]
 mod tests {
     use super::SentenceSplitter;
+
+    #[test]
+    fn single_letter_endings_and_abbreviations() {
+        let mut s = SentenceSplitter::default();
+        assert!(s.push("Consideramos cuidadosamente el plan B. ").is_empty());
+        assert_eq!(s.push("Después tomamos vitamina C. "), vec!["Consideramos cuidadosamente el plan B."]);
+        assert_eq!(s.push("Además, esto funciona p. ej. en casa. "), vec!["Después tomamos vitamina C. Además, esto funciona p. ej. en casa."]);
+    }
 
     #[test]
     fn incremental_spanish_abbreviations_decimals_and_url() {

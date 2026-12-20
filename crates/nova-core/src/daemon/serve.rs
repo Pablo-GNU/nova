@@ -1693,7 +1693,13 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
                     return Err(index + 1 < count);
                 }
             }
-        } else if !matches!(outcome, Some(Ok(Some(true)))) { return Err(true); }
+        } else if !matches!(outcome, Some(Ok(Some(true)))) {
+            eprintln!("speak {stream_id}: speech rewrite stopped midstream; announcing remaining text is in chat");
+            if let Err(error) = speech.tts.synthesize_stream("(el resto, en el texto)", Some("es"), None, pcm_tx.clone()).await {
+                eprintln!("speak {stream_id}: continuation notice failed: {}: {}", error.code, error.message);
+            }
+            return Err(true);
+        }
         Ok::<(), bool>(())
     });
     let mut pending: Option<Vec<u8>> = None;

@@ -32,13 +32,23 @@ async fn unsupported_mode(child: &mut tokio::process::Child, deadline: tokio::ti
     (message.contains("unknown") || message.contains("unrecognized") || message.contains("unsupported")) && (message.contains("--mode") || message.contains("json"))
 }
 
-/// Stream completed sentences from Pi's JSONL event stream. A timeout is
-/// distinct from startup or protocol failure, allowing the caller to fall back.
+/// Forward a bounded amount of generated speech without keeping a process permit
+/// while the consumer is backpressured.
 pub(crate) async fn stream_sentences(state_dir: &Path, text: &str, tx: tokio::sync::mpsc::Sender<String>) -> Option<bool> {
+    let (generated_tx, mut generated_rx) = tokio::sync::mpsc::unbounded_channel();
+    let state_dir = state_dir.to_owned(); let text = text.to_owned();
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move { generate_sentences(&state_dir, &text, generated_tx).await });
+    while let Some(sentence) = generated_rx.recv().await { if tx.send(sentence).await.is_err() { return None; } }
+    tasks.join_next().await?.ok()?
+}
+
+async fn generate_sentences(state_dir: &Path, text: &str, tx: tokio::sync::mpsc::UnboundedSender<String>) -> Option<bool> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     use super::sentences::SentenceSplitter;
     if text.len() > MAX_INPUT { return None; }
-    let _permit = LIMIT.get_or_init(|| Semaphore::new(2)).acquire().await.ok()?;
+    let _permit = tokio::time::timeout(Duration::from_secs(2), LIMIT.get_or_init(|| Semaphore::new(2)).acquire()).await.ok()?.ok()?;
+    let mut splitter = SentenceSplitter::default();
     let mut timed_out = false;
     let mut unsupported = false;
     let run = async {
@@ -62,25 +72,36 @@ pub(crate) async fn stream_sentences(state_dir: &Path, text: &str, tx: tokio::sy
             None => { timed_out = true; return None; }
         }
         drop(stdin);
-        let mut lines = BufReader::new(stdout.take(MAX_OUTPUT * 8 + 1)).lines();
-        let mut splitter = SentenceSplitter::default();
+        let mut reader = BufReader::new(stdout);
         let mut got_delta = false;
+        let mut text_bytes = 0u64;
+        let mut warned = false;
         loop {
-            let line = match tokio::time::timeout_at(deadline, lines.next_line()).await {
+            let line = match tokio::time::timeout_at(deadline, async {
+                let mut line = Vec::new(); let mut oversized = false;
+                loop {
+                    let buf = reader.fill_buf().await?;
+                    if buf.is_empty() { return Ok::<_, std::io::Error>(if line.is_empty() && !oversized { None } else { Some(if oversized { Vec::new() } else { line }) }); }
+                    let n = buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |i| i + 1);
+                    if line.len() + n <= 256 * 1024 && !oversized { line.extend_from_slice(&buf[..n]); } else { oversized = true; line.clear(); }
+                    let done = buf[n - 1] == b'\n'; reader.consume(n);
+                    if done { return Ok(Some(if oversized { Vec::new() } else { line })); }
+                }
+            }).await {
                 Ok(result) => result.ok()?,
                 Err(_) => { timed_out = true; return None; }
             };
             let Some(line) = line else { break; };
-            let event: serde_json::Value = match serde_json::from_str(&line) {
+            let event: serde_json::Value = match serde_json::from_slice(&line) {
                 Ok(event) => event,
-                Err(_) => { unsupported = unsupported_mode(&mut child, deadline).await; return None; }
+                Err(_) => { if !warned { eprintln!("speech rewrite: ignoring invalid or oversized stdout record"); warned = true; } continue; }
             };
             if event["type"] == "message_update" && event["assistantMessageEvent"]["type"] == "text_delta" {
                 let delta = event["assistantMessageEvent"]["delta"].as_str()?;
+                text_bytes = text_bytes.checked_add(delta.len() as u64)?;
+                if text_bytes > MAX_OUTPUT { return None; }
                 if !delta.is_empty() { got_delta = true; deadline = tokio::time::Instant::now() + REWRITE_IDLE_TIMEOUT; }
-                let started = tokio::time::Instant::now();
-                for sentence in splitter.push(delta) { tx.send(sentence).await.ok()?; }
-                deadline += started.elapsed();
+                for sentence in splitter.push(delta) { tx.send(sentence).ok()?; }
             }
         }
         let status = match tokio::time::timeout_at(deadline, child.wait()).await {
@@ -99,9 +120,9 @@ pub(crate) async fn stream_sentences(state_dir: &Path, text: &str, tx: tokio::sy
             }
             return None;
         }
-        if let Some(tail) = splitter.finish() { tx.send(tail).await.ok()?; }
         Some(())
     }.await;
+    if let Some(tail) = splitter.finish() { let _ = tx.send(tail); }
     if run.is_some() { Some(true) } else if unsupported && !timed_out { Some(false) } else { None }
 }
 
@@ -164,6 +185,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn noisy_jsonl_does_not_consume_text_budget() {
+        let dir = fixture("/usr/bin/cat >/dev/null; printf 'diagnostic not json\\n'; printf '{\"type\":\"message_update\",\"usage\":\"'; /usr/bin/head -c 600000 /dev/zero | /usr/bin/tr '\\000' x; printf '\"}\\n'; printf '%s\\n' '{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"This is a sufficiently long spoken sentence. \"}}'");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        assert_eq!(super::stream_sentences(dir.path(), "hello", tx).await, Some(true));
+        assert_eq!(rx.recv().await.as_deref(), Some("This is a sufficiently long spoken sentence."));
+    }
+
+    #[tokio::test]
     async fn blocked_stdin_write_times_out_and_kills_process() {
         let mut child = tokio::process::Command::new("/bin/sh").args(["-c", "exec sleep 30"])
             .stdin(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
@@ -173,7 +202,27 @@ mod tests {
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), super::write_input(&mut stdin, &input, tokio::time::Instant::now() + super::REWRITE_IDLE_TIMEOUT)).await.expect("blocked stdin write exceeded deadline");
         assert!(outcome.is_none(), "expected write timeout");
         drop(stdin); drop(child);
+        #[cfg(target_os = "linux")]
         tokio::time::timeout(std::time::Duration::from_secs(3), async { while std::path::Path::new(&format!("/proc/{pid}")).exists() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; } }).await.expect("child survived timeout");
+    }
+
+    #[tokio::test]
+    async fn completed_rewrites_release_permits_despite_blocked_consumers() {
+        let dir = fixture("read -r name; for n in 1 2 3 4; do printf '%s\\n' '{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"A sufficiently long sentence for testing. \"}}'; done; echo done > \"$HOME/$name.done\"");
+        let root = dir.path().join("brain/root");
+        let mut handles = Vec::new();
+        for name in ["one", "two"] {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let p = dir.path().to_owned();
+            handles.push((tokio::spawn(async move { super::stream_sentences(&p, &format!("{name}\n"), tx).await }), rx));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), async { while !root.join("one.done").exists() || !root.join("two.done").exists() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; } }).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let p = dir.path().to_owned();
+        let third = tokio::spawn(async move { super::stream_sentences(&p, "three\n", tx).await });
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await.unwrap().as_deref(), Some("A sufficiently long sentence for testing."));
+        assert_eq!(third.await.unwrap(), Some(true));
+        for (task, _rx) in handles { task.abort(); let _ = task.await; }
     }
 
     #[tokio::test]
