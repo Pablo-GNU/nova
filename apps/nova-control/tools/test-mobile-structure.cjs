@@ -7,6 +7,9 @@ const base = JSON.parse(read('tauri.conf.json'));
 assert.deepEqual(base.app.windows.map(window => window.label), ['main']);
 assert.match(base.bundle.iOS.minimumSystemVersion, /^\d+\.\d+(?:\.\d+)?$/);
 assert.ok(Number(base.bundle.iOS.minimumSystemVersion.split('.')[0]) >= 15, 'iOS minimum system version must be at least 15');
+for (const framework of ['AudioToolbox', 'CoreAudio', 'AVFoundation', 'AVFAudio']) {
+  assert.ok(base.bundle.iOS.frameworks?.includes(framework), `iOS must link ${framework}`);
+}
 for (const platform of ['windows', 'linux', 'macos']) {
   const config = JSON.parse(read(`tauri.${platform}.conf.json`));
   assert.deepEqual(config.app.windows.map(window => window.label), ['main', 'avatar']);
