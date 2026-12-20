@@ -9,6 +9,8 @@ mod voice;
 mod voice_state;
 #[cfg(target_os = "ios")]
 mod ios_audio;
+#[cfg(any(target_os = "ios", test))]
+mod audio_session_refs;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};

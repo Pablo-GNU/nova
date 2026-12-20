@@ -324,8 +324,10 @@ fn input_thread(id: u32, selected: Option<String>, info: Arc<Mutex<DeviceInfo>>,
             return;
         }
         if action.load(Ordering::SeqCst) != CaptureAction::Running as u8 { let _ = ready.send(Err(InputError::Unavailable)); return; }
-        if ios_audio::configure_session().is_err() { let _ = ready.send(Err(InputError::Unavailable)); return; }
-        ios_audio::ActiveSession
+        match ios_audio::acquire_session() {
+            Ok(session) => session,
+            Err(()) => { let _ = ready.send(Err(InputError::Unavailable)); return; }
+        }
     };
     let dropped = Arc::new(AtomicU64::new(0));
     let mut format_error = false;
@@ -588,6 +590,13 @@ fn fill_output<T: Copy>(output: &mut [T], channels: usize, jitter: &Mutex<Jitter
 #[cfg(any(windows, target_os = "ios"))]
 fn output_thread(selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) {
     use cpal::traits::{DeviceTrait, StreamTrait};
+    #[cfg(target_os = "ios")]
+    let _session = match super::ios_audio::acquire_session() {
+        Ok(session) => session,
+        Err(()) => { let _ = ready.send(Err(())); return; }
+    };
+    #[cfg(target_os = "ios")]
+    super::ios_audio::prepare_playback_route();
     let result = open_with_fallback(selected.as_deref(), |name| -> Result<_, ()> {
         let device = selected_device(DeviceKind::Output, name).map_err(|error| { voice_log("output_device", &error, &info.lock().unwrap()); })?;
         let config = device.default_output_config().map_err(|error| { voice_log("output_config", &error, &info.lock().unwrap()); })?;

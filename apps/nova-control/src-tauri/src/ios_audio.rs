@@ -1,4 +1,4 @@
-//! iOS audio session operations. Called on the dedicated capture thread, never the UI thread.
+//! Shared iOS audio session operations, called on the audio threads.
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -32,13 +32,14 @@ pub fn request_record_permission() -> Result<(), PermissionError> {
     }
 }
 
-pub fn configure_session() -> Result<(), ()> {
+fn configure_session() -> Result<(), ()> {
     // AVAudioSessionCategoryOptionAllowBluetooth = 1 << 2;
-    // AVAudioSessionCategoryOptionDefaultToSpeaker = 1 << 3.
+    // AVAudioSessionCategoryOptionDefaultToSpeaker = 1 << 3;
+    // AVAudioSessionCategoryOptionAllowBluetoothA2DP = 1 << 5.
     let session = session();
     let mut error: *mut AnyObject = std::ptr::null_mut();
     unsafe {
-        let ok: Bool = msg_send![session, setCategory: ns_string!("AVAudioSessionCategoryPlayAndRecord") withOptions: 12usize error: &mut error];
+        let ok: Bool = msg_send![session, setCategory: ns_string!("AVAudioSessionCategoryPlayAndRecord") withOptions: 44usize error: &mut error];
         if !ok.as_bool() { return Err(()); }
         let ok: Bool = msg_send![session, setMode: ns_string!("AVAudioSessionModeVoiceChat") error: &mut error];
         if !ok.as_bool() { return Err(()); }
@@ -48,12 +49,42 @@ pub fn configure_session() -> Result<(), ()> {
     Ok(())
 }
 
-pub fn deactivate_session() {
+fn deactivate_session() {
     let mut error: *mut AnyObject = std::ptr::null_mut();
-    unsafe { let _: Bool = msg_send![session(), setActive: Bool::NO error: &mut error]; }
+    // AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation = 1.
+    unsafe {
+        let ok: Bool = msg_send![session(), setActive: Bool::NO withOptions: 1usize error: &mut error];
+        if !ok.as_bool() { eprintln!("iOS audio session deactivation failed: {error:?}"); }
+    }
 }
 
-pub struct ActiveSession;
-impl Drop for ActiveSession {
-    fn drop(&mut self) { deactivate_session(); }
+static REFS: super::audio_session_refs::SessionRefs = super::audio_session_refs::SessionRefs::new();
+
+pub fn acquire_session() -> Result<super::audio_session_refs::SessionGuard<'static>, ()> {
+    REFS.acquire(configure_session, &deactivate_session)
+}
+
+pub fn prepare_playback_route() {
+    unsafe {
+        let session = session();
+        let route: *mut AnyObject = msg_send![session, currentRoute];
+        let outputs: *mut AnyObject = msg_send![route, outputs];
+        let count: usize = msg_send![outputs, count];
+        if count == 1 {
+            let port: *mut AnyObject = msg_send![outputs, objectAtIndex: 0usize];
+            let kind: *mut AnyObject = msg_send![port, portType];
+            let receiver: Bool = msg_send![kind, isEqualToString: ns_string!("Receiver")];
+            if receiver.as_bool() {
+                let mut error: *mut AnyObject = std::ptr::null_mut();
+                // AVAudioSessionPortOverrideSpeaker = 1.
+                let ok: Bool = msg_send![session, overrideOutputAudioPort: 1usize error: &mut error];
+                if !ok.as_bool() { eprintln!("iOS audio speaker override failed: {error:?}"); }
+            }
+        }
+        let route: *mut AnyObject = msg_send![session, currentRoute];
+        let category: *mut AnyObject = msg_send![session, category];
+        let route_description: *mut objc2_foundation::NSString = msg_send![route, description];
+        let category = &*(category as *const objc2_foundation::NSString);
+        eprintln!("iOS playback category={} route={}", category, &*route_description);
+    }
 }
