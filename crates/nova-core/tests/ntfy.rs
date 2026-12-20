@@ -17,6 +17,41 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
     }
 }
 
+// The daemon can have spawn_blocking work in flight, which prevents Tokio's
+// paused clock from auto-advancing. Register the timeout before advancing it.
+async fn assert_no_request(listener: &tokio::net::TcpListener, duration: Duration, message: &str) {
+    let check = tokio::time::timeout(duration, listener.accept());
+    tokio::pin!(check);
+    tokio::select! {
+        result = &mut check => panic!("{message}: {result:?}"),
+        _ = tokio::task::yield_now() => {},
+    }
+    tokio::time::advance(duration + Duration::from_millis(1)).await;
+    for _ in 0..100 { tokio::task::yield_now().await; }
+    assert!(check.await.is_err(), "{message}");
+}
+
+// The publisher closes its connection once it has consumed the status line.
+// This synchronizes clock advancement with processing the response instead of
+// assuming a fixed number of scheduler yields is enough for socket I/O.
+async fn respond(socket: &mut tokio::net::TcpStream, response: &[u8]) {
+    socket.write_all(response).await.unwrap();
+    let mut byte = [0; 1];
+    match socket.read(&mut byte).await {
+        Ok(0) => {},
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {},
+        result => panic!("expected publisher to close after response: {result:?}"),
+    }
+}
+
+async fn wait_for_marker(store: &Store, key: &str) {
+    for _ in 0..10_000 {
+        if store.get_setting(key).unwrap().is_some() { return; }
+        tokio::task::yield_now().await;
+    }
+    panic!("marker not persisted: {key}");
+}
+
 fn item(kind: &str, session: &str, detail: &str) -> Attention {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     Attention { id: 0, node: "homelab".into(), session: session.into(), kind: kind.into(), title: "Session".into(), cwd: "/".into(), detail: Some(detail.into()), question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None }
@@ -72,7 +107,7 @@ async fn legacy_sent_marker_prevents_republication() {
     let (row, _) = store.upsert_attention(&question).unwrap();
     store.set_setting(&format!("ntfy.sent.{}", row.id), "1").unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
-    assert!(tokio::time::timeout(Duration::from_millis(500), listener.accept()).await.is_err(), "legacy sent item was published again");
+    assert_no_request(&listener, Duration::from_millis(500), "legacy sent item was published again").await;
     question.question_id = Some("new-question".into()); question.detail = Some("new question".into());
     store.upsert_attention(&question).unwrap();
     tokio::time::advance(Duration::from_secs(60)).await;
@@ -125,22 +160,22 @@ async fn final_failure_defers_retry_and_publishes_other_items() {
             let mut other = item("finished", "other", "other summary"); other.created_at -= 1;
             store.upsert_attention(&other).unwrap();
         }
-        socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n").await.unwrap();
-        for _ in 0..20 { tokio::task::yield_now().await; }
+        respond(&mut socket, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n").await;
         if attempt < 6 { tokio::time::advance(Duration::from_secs([1, 2, 5, 15, 30, 60][attempt])).await; }
     }
     assert!(store.get_setting(&format!("ntfy.sent.{}.failed.s{}", row.id, row.since)).unwrap().is_none());
     let (mut socket, _) = listener.accept().await.unwrap();
     assert!(read_request(&mut socket).await.contains("other summary"), "failed item restarted before other pending item");
-    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
-    for _ in 0..20 { tokio::task::yield_now().await; }
+    respond(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+    let other = store.list_attention(true).unwrap().into_iter().find(|item| item.session == "other").unwrap();
+    wait_for_marker(&store, &format!("ntfy.sent.{}.finished.s{}", other.id, other.since)).await;
     tokio::time::advance(Duration::from_secs(120)).await;
-    assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "retry occurred before deferral expired");
+    assert_no_request(&listener, Duration::from_millis(100), "retry occurred before deferral expired").await;
     tokio::time::advance(Duration::from_secs(120)).await;
     let (mut socket, _) = listener.accept().await.unwrap();
     assert!(read_request(&mut socket).await.contains("first failure"));
-    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
-    for _ in 0..100 { tokio::task::yield_now().await; }
+    respond(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+    wait_for_marker(&store, &format!("ntfy.sent.{}.failed.s{}", row.id, row.since)).await;
     assert!(store.get_setting(&format!("ntfy.sent.{}.failed.s{}", row.id, row.since)).unwrap().is_some());
     server.shutdown().await;
 }
@@ -190,10 +225,9 @@ async fn resolved_item_is_not_retried() {
     let request = read_request(&mut socket).await;
     assert!(request.contains("priority: default") && request.contains("summary"));
     store.resolve_attention(row.id, "resolved", 2).unwrap();
-    socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n").await.unwrap();
-    for _ in 0..20 { tokio::task::yield_now().await; }
+    respond(&mut socket, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n").await;
     tokio::time::advance(Duration::from_secs(2)).await;
-    assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    assert_no_request(&listener, Duration::from_millis(100), "resolved item was retried").await;
     assert!(store.get_setting(&format!("ntfy.sent.{}.finished.s{}", row.id, row.since)).unwrap().is_none());
     server.shutdown().await;
 }
@@ -215,14 +249,14 @@ async fn events_publish_once_in_sequence() {
     store.resolve_attention(question.id, "answered", question.since + 1).unwrap();
     let (terminal, _) = store.upsert_attention(&item("finished", "session", "terminal summary")).unwrap();
     tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "parallel request before first response");
-    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    assert_no_request(&listener, Duration::from_millis(100), "parallel request before first response").await;
+    respond(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
     let (mut socket, _) = listener.accept().await.unwrap(); assert!(read_request(&mut socket).await.contains("terminal summary"));
-    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
-    for _ in 0..20 { tokio::task::yield_now().await; }
+    respond(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+    wait_for_marker(&store, &format!("ntfy.sent.{}.finished.s{}", terminal.id, terminal.since)).await;
     assert!(store.get_setting(&format!("ntfy.sent.{}.finished.s{}", terminal.id, terminal.since)).unwrap().is_some());
     tokio::time::advance(Duration::from_secs(60)).await;
-    assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "duplicate event");
+    assert_no_request(&listener, Duration::from_millis(100), "duplicate event").await;
     server.shutdown().await;
 }
 
