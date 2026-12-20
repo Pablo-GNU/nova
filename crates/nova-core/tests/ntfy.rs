@@ -56,6 +56,32 @@ async fn publishes_visible_pending_once_across_restart() {
     server.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn legacy_sent_marker_prevents_republication() {
+    if std::env::var_os("NOVA_TEST_NTFY_LEGACY_CHILD").is_none() {
+        let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "legacy_sent_marker_prevents_republication", "--nocapture"]).env("NOVA_TEST_NTFY_LEGACY_CHILD", "1").output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)); return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
+    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private"); std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
+    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let mut question = item("needs_you", "legacy", "already sent");
+    let (row, _) = store.upsert_attention(&question).unwrap();
+    store.set_setting(&format!("ntfy.sent.{}", row.id), "1").unwrap();
+    let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(500), listener.accept()).await.is_err(), "legacy sent item was published again");
+    question.question_id = Some("new-question".into()); question.detail = Some("new question".into());
+    store.upsert_attention(&question).unwrap();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    assert!(read_request(&mut socket).await.contains("new question"));
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn old_pending_is_not_published() {
     if std::env::var_os("NOVA_TEST_NTFY_OLD_CHILD").is_none() {
@@ -72,6 +98,50 @@ async fn old_pending_is_not_published() {
     store.upsert_attention(&old).unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
     assert!(tokio::time::timeout(Duration::from_millis(500), listener.accept()).await.is_err(), "old item was published");
+    server.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_failure_defers_retry_and_publishes_other_items() {
+    if std::env::var_os("NOVA_TEST_NTFY_DEFER_CHILD").is_none() {
+        let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "final_failure_defers_retry_and_publishes_other_items", "--nocapture"]).env("NOVA_TEST_NTFY_DEFER_CHILD", "1").output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{}\n{stderr}", String::from_utf8_lossy(&output.stdout));
+        assert!(stderr.contains("ntfy publish: attention 1 failed after 7 attempts"), "missing final failure log: {stderr}");
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
+    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private"); std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
+    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let (row, _) = store.upsert_attention(&item("failed", "first", "first failure")).unwrap();
+    let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    for attempt in 0..7 {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert!(read_request(&mut socket).await.contains("first failure"));
+        if attempt == 0 {
+            let mut other = item("finished", "other", "other summary"); other.created_at -= 1;
+            store.upsert_attention(&other).unwrap();
+        }
+        socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        for _ in 0..20 { tokio::task::yield_now().await; }
+        if attempt < 6 { tokio::time::advance(Duration::from_secs([1, 2, 5, 15, 30, 60][attempt])).await; }
+    }
+    assert!(store.get_setting(&format!("ntfy.sent.{}.failed.s{}", row.id, row.since)).unwrap().is_none());
+    let (mut socket, _) = listener.accept().await.unwrap();
+    assert!(read_request(&mut socket).await.contains("other summary"), "failed item restarted before other pending item");
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    for _ in 0..20 { tokio::task::yield_now().await; }
+    tokio::time::advance(Duration::from_secs(120)).await;
+    assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "retry occurred before deferral expired");
+    tokio::time::advance(Duration::from_secs(120)).await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    assert!(read_request(&mut socket).await.contains("first failure"));
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    for _ in 0..100 { tokio::task::yield_now().await; }
+    assert!(store.get_setting(&format!("ntfy.sent.{}.failed.s{}", row.id, row.since)).unwrap().is_some());
     server.shutdown().await;
 }
 
@@ -104,7 +174,7 @@ async fn failed_publish_retries_without_blocking_and_logs() {
     server.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resolved_item_is_not_retried() {
     if std::env::var_os("NOVA_TEST_NTFY_RESOLVED_CHILD").is_none() {
         let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "resolved_item_is_not_retried", "--nocapture"]).env("NOVA_TEST_NTFY_RESOLVED_CHILD", "1").output().unwrap();
@@ -121,7 +191,68 @@ async fn resolved_item_is_not_retried() {
     assert!(request.contains("priority: default") && request.contains("summary"));
     store.resolve_attention(row.id, "resolved", 2).unwrap();
     socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n").await.unwrap();
-    assert!(tokio::time::timeout(Duration::from_millis(700), listener.accept()).await.is_err()); server.shutdown().await;
+    for _ in 0..20 { tokio::task::yield_now().await; }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    assert!(store.get_setting(&format!("ntfy.sent.{}.finished.s{}", row.id, row.since)).unwrap().is_none());
+    server.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn events_publish_once_in_sequence() {
+    if std::env::var_os("NOVA_TEST_NTFY_EVENTS_CHILD").is_none() {
+        let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "events_publish_once_in_sequence", "--nocapture"]).env("NOVA_TEST_NTFY_EVENTS_CHILD", "1").output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)); return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
+    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private"); std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
+    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state"); init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let (question, _) = store.upsert_attention(&item("needs_you", "session", "first question")).unwrap();
+    let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let (mut socket, _) = listener.accept().await.unwrap(); assert!(read_request(&mut socket).await.contains("first question"));
+    store.resolve_attention(question.id, "answered", question.since + 1).unwrap();
+    let (terminal, _) = store.upsert_attention(&item("finished", "session", "terminal summary")).unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "parallel request before first response");
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    let (mut socket, _) = listener.accept().await.unwrap(); assert!(read_request(&mut socket).await.contains("terminal summary"));
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    for _ in 0..20 { tokio::task::yield_now().await; }
+    assert!(store.get_setting(&format!("ntfy.sent.{}.finished.s{}", terminal.id, terminal.since)).unwrap().is_some());
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "duplicate event");
+    server.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn enrichment_waits_then_uses_summary_or_fallback() {
+    if std::env::var_os("NOVA_TEST_NTFY_ENRICH_CHILD").is_none() {
+        let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "enrichment_waits_then_uses_summary_or_fallback", "--nocapture"]).env("NOVA_TEST_NTFY_ENRICH_CHILD", "1").output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)); return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
+    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private"); std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
+    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state"); init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let mut pending = item("finished", "one", "Session terminó"); store.upsert_attention(&pending).unwrap();
+    let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    for _ in 0..20 { tokio::task::yield_now().await; }
+    tokio::time::advance(Duration::from_secs(7)).await;
+    pending.detail = Some("enriched summary".into()); store.upsert_attention(&pending).unwrap();
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let (mut socket, _) = listener.accept().await.unwrap(); assert!(read_request(&mut socket).await.contains("enriched summary"));
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    let fallback = item("failed", "two", "Session falló"); store.upsert_attention(&fallback).unwrap();
+    for _ in 0..20 { tokio::task::yield_now().await; }
+    tokio::time::advance(Duration::from_secs(60)).await;
+    for _ in 0..20 { tokio::task::yield_now().await; }
+    tokio::time::advance(Duration::from_secs(9)).await;
+    let (mut socket, _) = listener.accept().await.unwrap(); assert!(read_request(&mut socket).await.contains("session falló"));
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    server.shutdown().await;
 }
 
 #[tokio::test]
