@@ -4,7 +4,10 @@ use nova_control_app::audio::{downmix_f32, downmix_i16, downmix_u16, Chunker, Ji
 use nova_control_core::{ClientError, ControlClient, VoiceEvent, VOICE_MAX_SECONDS, VOICE_SAMPLE_RATE};
 use super::voice_state::{capture_core_ended, capture_diagnostic, capture_stop, playback_diagnostic, playback_interrupted, playback_tail_elapsed, CaptureAction, CaptureGate, Event, OutputAvailability, Phase, PlaybackStatus};
 
+#[cfg(not(target_os = "ios"))]
 const MIC_ERROR: &str = "Micrófono no disponible o bloqueado en Privacidad de Windows.";
+#[cfg(target_os = "ios")]
+const MIC_ERROR: &str = "No se pudo acceder al micrófono. Intenta de nuevo.";
 const AUDIO_ERROR: &str = "No se pudo procesar el audio. Intenta de nuevo.";
 const FORMAT_ERROR: &str = "Formato de micrófono no compatible.";
 const SEND_ERROR: &str = "Se cortó el envío del audio.";
@@ -83,6 +86,11 @@ fn devices(kind: DeviceKind) -> Result<Vec<(String, cpal::Device)>, String> {
     }
     Ok(result)
 }
+#[cfg(target_os = "ios")]
+fn selected_device(kind: DeviceKind, _: Option<&str>) -> Result<cpal::Device, ()> {
+    use cpal::traits::HostTrait;
+    match kind { DeviceKind::Input => cpal::default_host().default_input_device(), DeviceKind::Output => cpal::default_host().default_output_device() }.ok_or(())
+}
 #[cfg(windows)]
 fn selected_device(kind: DeviceKind, selected: Option<&str>) -> Result<cpal::Device, ()> {
     use cpal::traits::HostTrait;
@@ -96,7 +104,9 @@ pub fn voice_devices() -> Result<serde_json::Value, String> {
     let settings = super::settings::voice_settings()?;
     #[cfg(windows)]
     let (inputs, outputs) = (devices(DeviceKind::Input).map(|d| d.into_iter().map(|(name, _)| name).collect::<Vec<_>>()), devices(DeviceKind::Output).map(|d| d.into_iter().map(|(name, _)| name).collect::<Vec<_>>()));
-    #[cfg(not(windows))]
+    #[cfg(target_os = "ios")]
+    let (inputs, outputs): (Result<Vec<String>, String>, Result<Vec<String>, String>) = (Ok(vec!["Predeterminado".into()]), Ok(vec!["Predeterminado".into()]));
+    #[cfg(not(any(windows, target_os = "ios")))]
     let (inputs, outputs): (Result<Vec<String>, String>, Result<Vec<String>, String>) = (Ok(vec![]), Ok(vec![]));
     let (inputs, input_error) = match inputs { Ok(names) => (names, None), Err(error) => (vec![], Some(error)) };
     let (outputs, output_error) = match outputs { Ok(names) => (names, None), Err(error) => (vec![], Some(error)) };
@@ -247,7 +257,7 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
         Ok(Ok(value)) => value,
         error => {
             voice_log("input_ready", &error, &device.lock().unwrap());
-            let message = if matches!(error, Ok(Err(true))) { FORMAT_ERROR } else { MIC_ERROR };
+            let message = match error { Ok(Err(InputError::Format)) => FORMAT_ERROR, Ok(Err(InputError::PermissionDenied)) => "Nova no tiene permiso para usar el micrófono. Actívalo en Ajustes › Privacidad › Micrófono.", _ => MIC_ERROR };
             action.store(CaptureAction::Cancel as u8, Ordering::SeqCst);
             let owned = slot.gate.is_starting(token);
             if owned { slot.gate.cancel(); slot.starting_action = None; }
@@ -300,9 +310,23 @@ pub async fn voice_listen_stop(app: tauri::AppHandle) -> Result<(), String> { fi
 #[tauri::command]
 pub async fn voice_listen_cancel(app: tauri::AppHandle) -> Result<(), String> { finish_capture(app, CaptureAction::Cancel).await }
 
-#[cfg(windows)]
-fn input_thread(id: u32, selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action: Arc<AtomicU8>, tx: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<(u32, bool), bool>>) {
+#[derive(Debug)]
+enum InputError { Format, PermissionDenied, Unavailable }
+
+#[cfg(any(windows, target_os = "ios"))]
+fn input_thread(id: u32, selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action: Arc<AtomicU8>, tx: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<(u32, bool), InputError>>) {
     use cpal::traits::{DeviceTrait, StreamTrait};
+    #[cfg(target_os = "ios")]
+    let _session = {
+        use super::ios_audio::{self, PermissionError};
+        if let Err(error) = ios_audio::request_record_permission() {
+            let _ = ready.send(Err(match error { PermissionError::Denied => InputError::PermissionDenied, PermissionError::Unavailable => InputError::Unavailable }));
+            return;
+        }
+        if action.load(Ordering::SeqCst) != CaptureAction::Running as u8 { let _ = ready.send(Err(InputError::Unavailable)); return; }
+        if ios_audio::configure_session().is_err() { let _ = ready.send(Err(InputError::Unavailable)); return; }
+        ios_audio::ActiveSession
+    };
     let dropped = Arc::new(AtomicU64::new(0));
     let mut format_error = false;
     let result = open_with_fallback(selected.as_deref(), |name| -> Result<(cpal::Stream, u32), ()> {
@@ -328,11 +352,11 @@ fn input_thread(id: u32, selected: Option<String>, info: Arc<Mutex<DeviceInfo>>,
         stream.play().map_err(|error| { voice_log("input_play", &error, &info.lock().unwrap()); })?;
         Ok((stream, rate))
     });
-    match result { Ok(((stream, rate), missing)) => { let _ = ready.send(Ok((rate, missing))); while action.load(Ordering::SeqCst) == CaptureAction::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(format_error)); } }
+    match result { Ok(((stream, rate), missing)) => { let _ = ready.send(Ok((rate, missing))); while action.load(Ordering::SeqCst) == CaptureAction::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(if format_error { InputError::Format } else { InputError::Unavailable })); } }
     if let Some(message) = capture_diagnostic(id, dropped.load(Ordering::Relaxed)) { eprintln!("{message}"); }
 }
-#[cfg(not(windows))]
-fn input_thread(_: u32, _: Option<String>, _: Arc<Mutex<DeviceInfo>>, _: Arc<AtomicU8>, _: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<(u32, bool), bool>>) { let _ = ready.send(Err(false)); }
+#[cfg(not(any(windows, target_os = "ios")))]
+fn input_thread(_: u32, _: Option<String>, _: Arc<Mutex<DeviceInfo>>, _: Arc<AtomicU8>, _: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<(u32, bool), InputError>>) { let _ = ready.send(Err(InputError::Unavailable)); }
 
 async fn capture_worker(app: tauri::AppHandle, client: Arc<ControlClient>, id: u32, rate: u32, device: Arc<Mutex<DeviceInfo>>, rx: mpsc::Receiver<Vec<i16>>, action: Arc<AtomicU8>, core_ended: Arc<AtomicBool>, started: std::time::Instant) -> Result<(), String> {
     let mut resampler = match StreamingResampler::new(rate, VOICE_SAMPLE_RATE) {
@@ -561,7 +585,7 @@ fn fill_output<T: Copy>(output: &mut [T], channels: usize, jitter: &Mutex<Jitter
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "ios"))]
 fn output_thread(selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) {
     use cpal::traits::{DeviceTrait, StreamTrait};
     let result = open_with_fallback(selected.as_deref(), |name| -> Result<_, ()> {
@@ -587,7 +611,7 @@ fn output_thread(selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action:
     });
     match result { Ok(((stream, rate, jitter), missing)) => { let _ = ready.send(Ok((rate, jitter, missing))); while matches!(action.load(Ordering::SeqCst), value if value == PlaybackStatus::Running as u8 || value == PlaybackStatus::Drained as u8) { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(())); } }
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "ios")))]
 fn output_thread(_: Option<String>, _: Arc<Mutex<DeviceInfo>>, _: Arc<AtomicU8>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) { let _ = ready.send(Err(())); }
 
 // PCM16 is signed; unsigned device formats center silence at 32768.

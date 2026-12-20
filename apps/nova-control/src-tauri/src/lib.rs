@@ -7,6 +7,8 @@ mod transcript;
 mod tray;
 mod voice;
 mod voice_state;
+#[cfg(target_os = "ios")]
+mod ios_audio;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
