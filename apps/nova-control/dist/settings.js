@@ -101,7 +101,10 @@ function create({invoke}) {
       if (brainOptions) renderBrain(brainOptions, applied.provider && applied.model ? applied : null);
       brainStatus.textContent = applied.provider && applied.model ? `Modelo aplicado: ${applied.provider} — ${applied.model}, ${applied.level}.` : 'Selección por defecto guardada.';
       await loadBrain(true);
-    } catch (error) { brainStatus.textContent = String(error); }
+    } catch (error) {
+      const message = String(error);
+      brainStatus.textContent = /brain (is busy|model change in progress|options did not respond)/i.test(message) ? 'El cerebro está ocupado. Intentá de nuevo en un momento.' : message;
+    }
     finally { brainBusy = false; brainControls(); }
   }
   function brainModelChanged() { if (!brainBusy) void loadBrain(); }

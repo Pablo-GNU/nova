@@ -1693,6 +1693,7 @@ async fn control_connection(
         tick
     });
     let mut requests = JoinSet::new();
+    let (connection_closed, _) = watch::channel(false);
     let mut voice_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut transcription: Option<(u32, std::time::Instant)> = None;
     let mut probe: Option<tokio::task::JoinHandle<bool>> = None;
@@ -2091,8 +2092,9 @@ async fn control_connection(
                     let request_id = envelope.id.clone();
                     in_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(request_id.clone());
                     let guard = InFlightGuard { ids: in_flight.clone(), id: request_id };
+                    let cancelled = connection_closed.subscribe();
                     requests.spawn(async move {
-                        let reply = control_request(&shared, &id, envelope, client, status, fallback, &turns).await;
+                        let reply = control_request(&shared, &id, envelope, client, status, fallback, &turns, cancelled).await;
                         drop(guard);
                         let _ = sender.send(reply).await;
                         drop(permit);
@@ -2153,6 +2155,7 @@ async fn control_connection(
     if let Some(task) = voice_task { task.abort(); let _ = task.await; }
     if let Some((sid, task)) = speak_active { eprintln!("speak {sid}: chunk {}: connection ended: {reason}", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort(); let _ = task.await; }
     turns.disconnect(conn);
+    connection_closed.send_replace(true);
     receiver.close();
     while tokio::time::timeout(heartbeat_send_timeout, requests.join_next())
         .await
@@ -2265,7 +2268,7 @@ async fn control_chat(
     let _ = sender.send(reply);
 }
 
-async fn control_request(shared: &Shared, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>, status: crate::brain::supervisor::BrainStatus, fallback: watch::Sender<Option<(String, String)>>, turns: &crate::services::turns::TurnHub) -> Envelope {
+async fn control_request(shared: &Shared, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>, status: crate::brain::supervisor::BrainStatus, fallback: watch::Sender<Option<(String, String)>>, turns: &crate::services::turns::TurnHub, mut cancelled: watch::Receiver<bool>) -> Envelope {
     use crate::services::{attention, brain, sessions, Actor, ServiceError};
     use nova_proto::{ErrorCode, ErrorPayload, SessionCloseResult};
     let request_id = request.id;
@@ -2356,15 +2359,15 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                     },
                     Message::ControlBrainModelSet(request) => {
                         let clear = request.provider.is_empty() && request.model.is_empty();
-                        let guard = if clear && client.is_none() {
-                            turns.settings().model_gate.try_lock().ok()
-                        } else {
-                            Some(turns.settings().model_gate.lock().await)
-                        };
+                        let guard = turns.settings().model_gate.try_lock().ok();
                         if let Some(_model_guard) = guard {
                         let options = if clear {
                             Ok(nova_proto::ControlBrainOptionsResult { models: vec![], current: None, selected: None, levels: vec![], fallback: None })
-                        } else { brain::options(client.clone(), status).await };
+                        } else { tokio::select! {
+                            biased;
+                            _ = cancelled.wait_for(|closed| *closed) => Err(ServiceError { code: "unavailable".into(), message: "request disconnected".into() }),
+                            result = tokio::time::timeout(Duration::from_secs(5), brain::options(client.clone(), status)) => result.unwrap_or_else(|_| Err(ServiceError { code: "busy".into(), message: "brain options did not respond; retry shortly".into() })),
+                        } };
                         match options {
                             Err(error) => Err(error),
                             Ok(options) => {
@@ -2376,20 +2379,21 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                 } else {
                                     let target = if clear { client.as_ref().and_then(|client| client.default_model()) } else { Some((request.provider.clone(), request.model.clone(), request.level.clone())) };
                                     let live = client.is_some() && target.is_some();
-                                    let applied = if let (Some(client), Some((provider, model, level))) = (client, target) {
-                                                let state = client.apply_model(&provider, &model, &level).await;
-                                                state.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|state| {
+                                    let applied = if let (Some(client), Some((provider, model, level))) = (client.as_ref(), target) {
+                                                let state = client.apply_model_with_previous(&provider, &model, &level, Some(cancelled.clone())).await;
+                                                state.map_err(|error| ServiceError { code: if matches!(&error, crate::brain::client::BrainError::Command(message) if message.contains("busy")) { "busy" } else { "internal" }.into(), message: error.to_string() }).and_then(|(state, previous)| {
                                                     let invalid = || ServiceError { code: "internal".into(), message: "invalid brain state".into() };
-                                                    Ok(nova_proto::ControlBrainModel {
-                                                        provider: state["model"]["provider"].as_str().ok_or_else(invalid)?.into(),
-                                                        model: state["model"]["id"].as_str().ok_or_else(invalid)?.into(),
-                                                        level: state["thinkingLevel"].as_str().ok_or_else(invalid)?.into(),
-                                                    })
+                                                    let parse = |state: &serde_json::Value| -> Option<nova_proto::ControlBrainModel> { Some(nova_proto::ControlBrainModel {
+                                                        provider: state["model"]["provider"].as_str()?.into(),
+                                                        model: state["model"]["id"].as_str()?.into(),
+                                                        level: state["thinkingLevel"].as_str()?.into(),
+                                                    }) };
+                                                    Ok((parse(&state).ok_or_else(invalid)?, parse(&previous)))
                                                 })
-                                            } else { Ok(request.clone()) };
+                                            } else { Ok((request.clone(), None)) };
                                     match applied {
                                         Err(error) => Err(error),
-                                        Ok(applied) => {
+                                        Ok((applied, previous)) => {
                                             let live_changed = live && options.current.as_ref() != Some(&applied);
                                             let turns = turns.clone();
                                             let saved = applied.clone();
@@ -2408,7 +2412,33 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                                 Ok::<_, ServiceError>(old != desired)
                                             }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result);
                                             match changed {
-                                                Err(mut error) => { if live { error.message = format!("model applied live but could not be persisted: {}", error.message); } Err(error) },
+                                                Err(mut error) => {
+                                                    if live {
+                                                        let client = client.as_ref().unwrap();
+                                                        let restored = if let Some(previous) = previous.as_ref() {
+                                                            client.apply_model(&previous.provider, &previous.model, &previous.level).await.and_then(|state| {
+                                                                if state["model"]["provider"] == previous.provider && state["model"]["id"] == previous.model && state["thinkingLevel"] == previous.level { Ok(()) }
+                                                                else { Err(crate::brain::client::BrainError::Protocol("restored state does not match previous model".into())) }
+                                                            })
+                                                        } else { Err(crate::brain::client::BrainError::Protocol("previous model unavailable".into())) };
+                                                        match restored {
+                                                            Ok(()) => error.message = format!("model could not be persisted; previous model restored: {}", error.message),
+                                                            Err(restore_error) => {
+                                                                let state = client.command(serde_json::json!({"type":"get_state"})).await;
+                                                                let actual = state.ok().and_then(|state| Some(nova_proto::ControlBrainModel { provider: state["model"]["provider"].as_str()?.into(), model: state["model"]["id"].as_str()?.into(), level: state["thinkingLevel"].as_str()?.into() }));
+                                                                if let Some(actual) = actual {
+                                                                    let event = Envelope::new("brain-model-changed", "core", None, Message::ControlBrainModelChanged(actual.clone()));
+                                                                    let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                                                    for control in guard.7.values().filter(|control| control.minor >= nova_proto::BRAIN_MODEL_MINOR) {
+                                                                        if let Err(mpsc::error::TrySendError::Full(_)) = control.sender.try_send(event.clone()) { eprintln!("control {}: brain model change dropped: outbound queue full", control.id); }
+                                                                    }
+                                                                    error.message = format!("model could not be persisted; restoration failed ({restore_error}); actual model {}/{} level {}: {}", actual.provider, actual.model, actual.level, error.message);
+                                                                } else { error.message = format!("model could not be persisted; restoration failed ({restore_error}); actual model unavailable: {}", error.message); }
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(error)
+                                                },
                                                 Ok(changed) => {
                                                     let applied = if clear { request.clone() } else { applied };
                                                     let fallback_cleared = fallback.send_replace(None).is_some();
@@ -2429,7 +2459,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                 }
                             }
                         }
-                        } else { Err(ServiceError { code: "busy".into(), message: "brain model change in progress; retry clearing".into() }) }
+                        } else { Err(ServiceError { code: "busy".into(), message: "brain model change in progress; retry shortly".into() }) }
                     },
                     Message::ControlSettingsGet(_) => {
                         let turns = turns.clone();
