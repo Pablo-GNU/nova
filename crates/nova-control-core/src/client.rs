@@ -297,6 +297,11 @@ pub struct ControlClient {
 impl ControlClient {
     /// Load the paired identity and start dialing in the background.
     pub async fn connect(dir: &Path) -> Result<Self, ClientError> {
+        Self::connect_with_alternative(dir, None).await
+    }
+
+    /// Load the paired identity with an optional locally configured fallback endpoint.
+    pub async fn connect_with_alternative(dir: &Path, alternative: Option<&str>) -> Result<Self, ClientError> {
         // Do not create an identity as a side effect of connect.
         if !matches!(
             crate::status(dir).map_err(|e| ClientError::Protocol(e.to_string()))?,
@@ -321,8 +326,8 @@ impl ControlClient {
         )
         .map_err(|e| ClientError::Protocol(e.to_string()))?;
         let tls = Arc::new(tls);
-        let dialers: Vec<_> = creds
-            .core_addrs
+        let addresses = ordered_core_addresses(&creds.core_addrs, alternative)?;
+        let dialers: Vec<_> = addresses
             .iter()
             .filter_map(|addr| {
                 let host = address_host(addr)?;
@@ -904,6 +909,26 @@ fn voice_frames(stream_id: u32, seq: u32, pcm: &[i16], last: bool) -> Result<(Ve
     }).collect();
     if pcm.is_empty() && last { frames.push(nova_proto::Frame { kind: nova_proto::FrameKind::Audio, stream_id, seq, last: true, payload: vec![] }); }
     Ok((frames, next))
+}
+
+/// Append a validated optional endpoint after the addresses from the signed bundle.
+pub fn ordered_core_addresses(paired: &[String], alternative: Option<&str>) -> Result<Vec<String>, ClientError> {
+    let mut addresses = paired.to_vec();
+    if let Some(addr) = alternative.filter(|s| !s.is_empty()) {
+        let (host, port) = addr.rsplit_once(':').ok_or_else(|| ClientError::InvalidInput("invalid core address".into()))?;
+        let host_valid = if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            ip.parse::<std::net::Ipv6Addr>().is_ok()
+        } else if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            host.parse::<std::net::Ipv4Addr>().is_ok()
+        } else {
+            !host.is_empty() && host.len() <= 253 && host.split('.').all(|label| !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-') && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        };
+        if !host_valid || port.parse::<u16>().ok().filter(|p| *p != 0).is_none() {
+            return Err(ClientError::InvalidInput("invalid core address".into()));
+        }
+        if !addresses.iter().any(|existing| existing == addr) { addresses.push(addr.to_owned()); }
+    }
+    Ok(addresses)
 }
 
 fn address_host(addr: &str) -> Option<&str> {

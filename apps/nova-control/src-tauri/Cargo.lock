@@ -2325,6 +2325,7 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "futures-util",
+ "libc",
  "nova-control-app",
  "nova-control-core",
  "serde_json",

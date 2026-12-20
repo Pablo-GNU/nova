@@ -28,7 +28,7 @@ identity and bound-state storage.
 
 `reset` matches nova-client: an unbound identity is retained unchanged, while a bound
 identity is rotated and its binding removed. In either case status is `Pending`.
-`ControlClient::connect` starts a reconnecting control link. Its attention API lists
+`ControlClient::connect` starts a reconnecting control link. `connect_with_alternative` accepts an optional validated `host:port` appended after the signed bundle's ordered addresses; it uses the same pinned CA and normal TLS host-name verification. Its attention API lists
 and resolves items and broadcasts push notifications; each connection also emits a
 synthetic change with fresh counts. `connection_state` watches link status and
 requests return typed offline, timeout, invalid-input, core, or protocol errors. Core error codes are

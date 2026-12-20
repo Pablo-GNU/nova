@@ -140,6 +140,29 @@ pub fn get() -> Result<Value, String> {
 }
 pub fn set_autostart(enabled: bool) -> Result<(), String> { autostart_set(enabled) }
 
+static CORE_ALTERNATIVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub fn core_alternative() -> Result<Option<String>, String> {
+    let _guard = CORE_ALTERNATIVE_LOCK.lock().map_err(|e| e.to_string())?;
+    let path = super::bridge::state_dir()?.join("core-alternative.json");
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let value: Option<String> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    nova_control_core::ordered_core_addresses(&[], value.as_deref()).map_err(|e| e.to_string())?;
+    Ok(value.filter(|v| !v.is_empty()))
+}
+pub fn set_core_alternative(address: String) -> Result<(), String> {
+    let address = address.trim();
+    nova_control_core::ordered_core_addresses(&[], Some(address))
+        .map_err(|_| "Dirección inválida. Usa host:puerto.".to_string())?;
+    let _guard = CORE_ALTERNATIVE_LOCK.lock().map_err(|e| e.to_string())?;
+    let value = if address.is_empty() { None } else { Some(address) };
+    super::save_json_in(&super::bridge::state_dir()?, "core-alternative.json", &json!(value).to_string())
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

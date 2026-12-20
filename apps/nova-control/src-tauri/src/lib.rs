@@ -355,6 +355,7 @@ pub fn run() {
             bridge::resolve_ask,
             bridge::presence,
             bridge::settings_get,
+            bridge::settings_set_core_alternative,
             bridge::settings_set_widget,
             bridge::settings_set_autostart,
             bridge::settings_set_voice,

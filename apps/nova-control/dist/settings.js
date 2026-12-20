@@ -3,6 +3,7 @@ function create({invoke}) {
   const el = id => document.getElementById(`settings-${id}`);
   const openButton = el('open'), dialog = el('dialog'), closeButton = el('close');
   const widget = el('widget'), voice = el('voice'), autostart = el('autostart'), status = el('status');
+  const coreAlternative = el('core-alternative'), coreAlternativeSave = el('core-alternative-save');
   const dropdown = id => window.ComicDropdown.create(el(id));
   const input = dropdown('input'), output = dropdown('output'), refresh = el('refresh-devices');
   const DEFAULT_DEVICE = 'default';
@@ -125,7 +126,7 @@ function create({invoke}) {
   autostart.insertAdjacentElement('afterend', autostartError);
   let busy = false, returnFocus = null, widgetValue = false, autostartValue = false;
   let widgetReady = false, autostartReady = false, voiceReady = false, voiceValue = false, voiceRevision = 0, voiceNotice = '';
-  function update() { widget.disabled = busy || !widgetReady; voice.disabled = busy || !voiceReady; autostart.disabled = busy || !autostartReady; input.disabled = output.disabled = busy || !devicesReady; refresh.disabled = busy; radios.forEach(radio => { radio.disabled = busy || !personaReady; }); }
+  function update() { widget.disabled = busy || !widgetReady; voice.disabled = busy || !voiceReady; autostart.disabled = busy || !autostartReady; input.disabled = output.disabled = busy || !devicesReady; refresh.disabled = busy; if (coreAlternative) coreAlternative.disabled = busy; if (coreAlternativeSave) coreAlternativeSave.disabled = busy; radios.forEach(radio => { radio.disabled = busy || !personaReady; }); }
   function errorMessage(error) { status.textContent = String(error); status.dataset.state = 'error'; }
   function clearError() { status.textContent = ''; status.dataset.state = ''; }
   async function open() {
@@ -146,6 +147,7 @@ function create({invoke}) {
     });
     try {
       const value = await invoke('settings_get');
+      if (coreAlternative) coreAlternative.value = value.core_alternative || '';
       const desktop = value.platform !== 'mobile';
       desktopRows.forEach(row => { row.hidden = !desktop; });
       widget.checked = widgetValue = value.widget; widgetReady = desktop;
@@ -199,6 +201,16 @@ function create({invoke}) {
       }
     } finally { busy = false; update(); if (focused && !dialog.hidden) control.focus(); }
   }
+  async function saveCoreAlternative() {
+    if (busy || !coreAlternative) return;
+    busy = true; update(); clearError();
+    try {
+      await invoke('settings_set_core_alternative', {address: coreAlternative.value.trim()});
+      status.textContent = 'Dirección guardada. Reinicia la aplicación para aplicarla.';
+    } catch (error) { errorMessage(error); }
+    finally { busy = false; update(); }
+  }
+  if (coreAlternativeSave) coreAlternativeSave.addEventListener('click', saveCoreAlternative);
   openButton.addEventListener('click', open);
   closeButton.addEventListener('click', close);
   widget.addEventListener('change', () => change(widget, 'widget'));
@@ -216,7 +228,7 @@ function create({invoke}) {
     if (dialog.hidden) return;
     if (event.key === 'Escape') { event.preventDefault(); close(); return; }
     if (event.key !== 'Tab') return;
-    const focusable = [closeButton, widget, voice, input.trigger, output.trigger, refresh, autostart, ...radios, brainModel.trigger, brainLevel.trigger, brainApply].filter(item => !item.disabled && !item.hidden);
+    const focusable = [closeButton, coreAlternative, coreAlternativeSave, widget, voice, input.trigger, output.trigger, refresh, autostart, ...radios, brainModel.trigger, brainLevel.trigger, brainApply].filter(item => item && !item.disabled && !item.hidden);
     const pos = focusable.indexOf(document.activeElement);
     if (event.shiftKey && pos <= 0) { event.preventDefault(); focusable[focusable.length - 1].focus(); }
     else if (!event.shiftKey && (pos < 0 || pos === focusable.length - 1)) { event.preventDefault(); focusable[0].focus(); }

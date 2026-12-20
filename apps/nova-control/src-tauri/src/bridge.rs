@@ -36,7 +36,16 @@ pub async fn attention_dismiss(app: tauri::AppHandle, attention_id: i64) -> Resu
 }
 
 #[tauri::command]
-pub fn settings_get() -> Result<Value, String> { super::settings::get() }
+pub fn settings_get() -> Result<Value, String> {
+    let mut value = super::settings::get()?;
+    value["core_alternative"] = json!(super::settings::core_alternative()?);
+    Ok(value)
+}
+
+#[tauri::command]
+pub fn settings_set_core_alternative(address: String) -> Result<(), String> {
+    super::settings::set_core_alternative(address)
+}
 
 #[tauri::command]
 pub fn settings_set_widget(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
@@ -289,6 +298,38 @@ where F: FnOnce() -> Fut, Fut: std::future::Future<Output = ()> {
     }
 }
 
+#[cfg(target_os = "ios")]
+fn pairing_address(endpoint: &str) -> Option<String> {
+    use std::net::{Ipv4Addr, SocketAddr};
+    let port = endpoint.parse::<SocketAddr>().ok()?.port();
+    let mut list = std::ptr::null_mut();
+    // getifaddrs owns the linked list until freeifaddrs; every pointer is checked before use.
+    let result = unsafe { libc::getifaddrs(&mut list) };
+    if result != 0 { return None; }
+    let mut addresses = Vec::new();
+    let mut current = list;
+    unsafe {
+        while !current.is_null() {
+            let item = &*current;
+            if item.ifa_flags & libc::IFF_UP as u32 != 0 && !item.ifa_addr.is_null()
+                && (*item.ifa_addr).sa_family as i32 == libc::AF_INET {
+                let addr = &*(item.ifa_addr as *const libc::sockaddr_in);
+                addresses.push(Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()));
+            }
+            current = item.ifa_next;
+        }
+        if !list.is_null() { libc::freeifaddrs(list); }
+    }
+    nova_control_app::pairing_ipv4(&addresses).map(|ip| format!("{ip}:{port}"))
+}
+
+fn pairing_payload(fingerprint: &str, endpoint: &str) -> Value {
+    #[cfg(target_os = "ios")]
+    { json!({"active":true,"fingerprint":fingerprint,"endpoint":endpoint,"ios":true,"phone_endpoint":pairing_address(endpoint)}) }
+    #[cfg(not(target_os = "ios"))]
+    { json!({"active":true,"fingerprint":fingerprint,"endpoint":endpoint}) }
+}
+
 pub async fn start(app: tauri::AppHandle) {
     if let Err(e) = run(app.clone()).await {
         fail(&app, e);
@@ -306,16 +347,16 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
         publish(
             &app,
             "pairing",
-            json!({"active":true,"fingerprint":fingerprint,"endpoint":settings.listen.to_string()}),
+            pairing_payload(&fingerprint, &settings.listen.to_string()),
         );
         let handle = app.clone();
         nova_control_core::pair(&dir, settings.listen, "nova-control", move |announcement| {
-            publish(&handle, "pairing", json!({"active":true,"fingerprint":announcement.fingerprint,"endpoint":announcement.endpoint}));
+            publish(&handle, "pairing", pairing_payload(&announcement.fingerprint, &announcement.endpoint));
         }).await.map_err(|e| e.to_string())?;
     }
     publish(&app, "pairing", json!({"active":false}));
     let client = Arc::new(
-        ControlClient::connect(&dir)
+        ControlClient::connect_with_alternative(&dir, super::settings::core_alternative()?.as_deref())
             .await
             .map_err(|e| e.to_string())?,
     );

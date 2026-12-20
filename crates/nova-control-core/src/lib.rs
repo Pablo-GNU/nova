@@ -9,7 +9,7 @@ pub const VOICE_MAX_SECONDS: u32 = 30;
 mod client;
 pub use client::{
     Answer, AttentionChanged, AttentionList, ChatEvent, ChatPush, ChatReply, ClientError, ConnState,
-    ControlClient, VoiceCommandKind, VoiceEvent,
+    ControlClient, VoiceCommandKind, VoiceEvent, ordered_core_addresses,
 };
 
 use nova_pair::{Announcement, Announcer, App, ClientInfo, PairError, PairingClient, State};

@@ -33,7 +33,7 @@ class Element {
   insertAdjacentElement(_position, element) { nodes[element.id] = element; }
   focus() { document.activeElement = this; }
 }
-const ids = ['settings-widget-row','settings-autostart-row','settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-voice','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error','settings-input','settings-output','settings-refresh-devices','settings-brain-model','settings-brain-level','settings-brain-apply','settings-brain-status'];
+const ids = ['settings-core-alternative','settings-core-alternative-save','settings-widget-row','settings-autostart-row','settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-voice','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error','settings-input','settings-output','settings-refresh-devices','settings-brain-model','settings-brain-level','settings-brain-apply','settings-brain-status'];
 const nodes = Object.fromEntries(ids.map(id => [id, new Element()]));
 nodes['settings-dialog'].hidden = true;
 const document = {activeElement: nodes['settings-open'], handlers: {}, getElementById: id => nodes[id], createElement: () => new Element(), addEventListener(name, fn) { this.handlers[name] = fn; }};
@@ -41,10 +41,14 @@ const window = {ComicDropdown:{create(node) { node.trigger = node; node.close = 
 vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {window, document, String});
 (async () => {
   const calls = [];
-  let fail = false, savedWidget = true;
+  let fail = false, savedWidget = true, savedAddress = '';
   const modal = window.Settings.create({invoke: async (name, args) => {
     calls.push([name, args]);
-    if (name === 'settings_get') return {widget: savedWidget, voice: false, autostart: {state: 'disabled'}};
+    if (name === 'settings_get') return {widget: savedWidget, voice: false, core_alternative: savedAddress, autostart: {state: 'disabled'}};
+    if (name === 'settings_set_core_alternative') {
+      if (args.address && !/^\d+\.\d+\.\d+\.\d+:\d+$/.test(args.address)) throw 'Dirección inválida. Usa host:puerto.';
+      savedAddress = args.address; return;
+    }
     if (name === 'voice_devices') return {inputs: ['Mic A'], outputs: ['Speaker A'], input: 'Mic A', output: 'missing', input_error: null, output_error: null, missing_notice: 'fallback notice'};
     if (name === 'persona_get') return 'gentleman';
     if (fail === 'sync' && name === 'settings_set_voice') throw 'No se pudo aplicar ahora; se aplicará al reconectar.';
@@ -62,6 +66,14 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   assert.equal(nodes['settings-output'].value, 'missing');
   assert.deepEqual(nodes['settings-output'].children.map(option => [option.value, option.textContent]), [['default', 'Predeterminado del sistema'], ['Speaker A', 'Speaker A'], ['missing', 'missing (no disponible)']]);
   assert.equal(nodes['settings-status'].textContent, 'fallback notice');
+  nodes['settings-core-alternative'].value = 'bad';
+  await nodes['settings-core-alternative-save'].handlers.click();
+  assert.equal(savedAddress, '');
+  assert.equal(nodes['settings-status'].textContent, 'Dirección inválida. Usa host:puerto.');
+  nodes['settings-core-alternative'].value = '100.64.0.1:7443';
+  await nodes['settings-core-alternative-save'].handlers.click();
+  assert.equal(savedAddress, '100.64.0.1:7443');
+  assert.equal(calls.filter(call => call[0] === 'settings_set_core_alternative').at(-1)[1].address, savedAddress);
   nodes['settings-output'].value = 'default';
   await nodes['settings-output'].handlers.change();
   assert.equal(calls.find(call => call[0] === 'settings_set_voice_output')[1].name, null);
@@ -265,6 +277,10 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   assert.equal(nodes['settings-autostart'].disabled, true);
   assert.equal(nodes['settings-widget-row'].hidden, true);
   assert.equal(nodes['settings-autostart-row'].hidden, true);
+  assert.equal(nodes['settings-core-alternative'].disabled, false);
+  nodes['settings-core-alternative'].value = '100.64.0.1:7443';
+  await nodes['settings-core-alternative-save'].handlers.click();
+  assert.equal(mobileCalls.find(([name]) => name === 'settings_set_core_alternative')[1].address, '100.64.0.1:7443');
   await nodes['settings-widget'].handlers.change();
   await nodes['settings-autostart'].handlers.change();
   assert(!mobileCalls.some(([name]) => name === 'settings_set_widget' || name === 'settings_set_autostart'));
