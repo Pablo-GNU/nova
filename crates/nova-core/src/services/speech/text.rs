@@ -39,11 +39,11 @@ fn inline(input: &str, lang: &str) -> String {
             rest = &rest[end..];
             continue;
         }
-        let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let token = &rest[..token_end];
         let offset = input.len() - rest.len();
         let token_start = offset == 0 || input[..offset].chars().next_back().is_some_and(char::is_whitespace);
         if token_start {
+            let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let token = &rest[..token_end];
             if let Some(email) = email_token(token) {
                 out.push_str(&email);
                 rest = &rest[token_end..];

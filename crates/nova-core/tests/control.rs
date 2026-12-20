@@ -1686,6 +1686,9 @@ fn custom_spoken_brain(server: &serve::ServeHandle, text: String) -> tokio::task
 }
 
 #[cfg(unix)]
+static REWRITE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(unix)]
 fn install_rewrite_node(state: &std::path::Path, script: &str) {
     use std::os::unix::fs::PermissionsExt;
     let shell = state.join("brain/root/.gentle-shell");
@@ -1700,7 +1703,163 @@ fn install_rewrite_node(state: &std::path::Path, script: &str) {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn speech_rewrite_process_failure_is_not_retried() {
+    let _guard = REWRITE_TEST_LOCK.lock().await;
+    let (record, mut recorded) = tokio::sync::mpsc::unbounded_channel();
+    let (port, tts) = fake_tts_recording(Some(record)).await;
+    let (tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let state = tmp.path().join("state");
+    install_rewrite_node(&state, "echo $$ >> \"$HOME/attempts\"; exit 1");
+    let brain = custom_spoken_brain(&server, "Original answer".into());
+    voice_set(&mut client, true).await; send_turn(&mut client, "rewrite-failure", None).await;
+    spoken_final(&mut client).await; let _sid = spoken_start(&mut client).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(3), recorded.recv()).await.unwrap().as_deref(), Some("Original answer"));
+    assert_eq!(std::fs::read_to_string(state.join("brain/root/attempts")).unwrap().lines().count(), 1);
+    brain.await.unwrap(); tts.abort(); server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn speech_rewrite_blocked_stdin_times_out_and_falls_back() {
+    let _guard = REWRITE_TEST_LOCK.lock().await;
+    let (record, mut recorded) = tokio::sync::mpsc::unbounded_channel();
+    let (port, tts) = fake_tts_recording(Some(record)).await;
+    let (tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let state = tmp.path().join("state");
+    install_rewrite_node(&state, r#"
+echo $$ >> "$HOME/blocked-rewrite.pid"
+exec sleep 30
+"#);
+    // MAX_INPUT is 32 KiB; the fake never reads the pipe.
+    let brain = custom_spoken_brain(&server, "a".repeat(32 * 1024));
+    voice_set(&mut client, true).await; send_turn(&mut client, "blocked-input", None).await;
+    spoken_final(&mut client).await; let _sid = spoken_start(&mut client).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(10), recorded.recv()).await.expect("blocked write did not fall back").as_deref(), Some("a".repeat(2000).as_str()));
+    let pid = std::fs::read_to_string(state.join("brain/root/blocked-rewrite.pid")).unwrap();
+    assert_eq!(pid.lines().count(), 1, "timeout must not retry rewrite");
+    tokio::time::timeout(Duration::from_secs(3), async { while std::path::Path::new(&format!("/proc/{}", pid.trim())).exists() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.expect("blocked rewrite process survived timeout");
+    brain.await.unwrap(); tts.abort(); server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn speech_rewrite_slow_tts_does_not_time_out_backpressure() {
+    let _guard = REWRITE_TEST_LOCK.lock().await;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let tts = tokio::spawn(async move {
+        let mut first = true;
+        while let Ok((stream, _)) = listener.accept().await {
+            let tx = tx.clone(); let delay = first; first = false;
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let line = BufReader::new(r).lines().next_line().await.unwrap().unwrap();
+                let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+                tx.send(event["data"]["text"].as_str().unwrap().to_owned()).unwrap();
+                if delay { tokio::time::sleep(Duration::from_secs(9)).await; }
+                w.write_all(b"{\"type\":\"audio-start\",\"data\":{\"rate\":16000,\"width\":2,\"channels\":1}}\n{\"type\":\"audio-chunk\",\"payload_length\":640}\n").await.unwrap();
+                w.write_all(&[0; 640]).await.unwrap();
+                w.write_all(b"{\"type\":\"audio-stop\"}\n").await.unwrap();
+            });
+        }
+    });
+    let (tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    install_rewrite_node(&tmp.path().join("state"), r#"
+/usr/bin/cat >/dev/null
+for n in 01 02 03 04 05 06 07 08 09 10 11 12; do
+  printf '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Sentence number %s is sufficiently long to speak. "}}\n' "$n"
+done
+"#);
+    let brain = custom_spoken_brain(&server, "Original answer".into());
+    voice_set(&mut client, true).await; send_turn(&mut client, "slow-stream", None).await;
+    spoken_final(&mut client).await; let sid = spoken_start(&mut client).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for n in 1..=12 { assert_eq!(rx.recv().await.unwrap(), format!("Sentence number {n:02} is sufficiently long to speak.")); }
+        loop { if let Event::Message(e) = client.next().await.unwrap() { if let Message::ControlSpeakEnd(end) = e.message { assert_eq!(end.stream_id, sid); assert_eq!(end.reason, None); break; } } }
+    }).await.unwrap();
+    brain.await.unwrap(); tts.abort(); server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn speech_rewrite_superseded_process_is_killed() {
+    let _guard = REWRITE_TEST_LOCK.lock().await;
+    let (record, mut recorded) = tokio::sync::mpsc::unbounded_channel();
+    let (port, tts) = fake_tts_recording(Some(record)).await;
+    let (tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+    let state = tmp.path().join("state");
+    install_rewrite_node(&state, r#"
+/usr/bin/cat >/dev/null
+if [ -e "$HOME/rewrite-first.pid" ]; then
+  printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"The replacement sentence is ready to speak. "}}'
+else
+  echo $$ > "$HOME/rewrite-first.pid"
+  printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"The original sentence is ready to speak. "}}'
+  exec sleep 30
+fi
+"#);
+    let brain = spoken_test_brain(&server);
+    voice_set(&mut client, true).await; send_turn(&mut client, "first-stream", None).await;
+    spoken_final(&mut client).await; let old = spoken_start(&mut client).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(3), recorded.recv()).await.unwrap().as_deref(), Some("The original sentence is ready to speak."));
+    let pid = std::fs::read_to_string(state.join("brain/root/rewrite-first.pid")).unwrap();
+    send_turn(&mut client, "replacement-stream", None).await;
+    let mut end = false; let mut new_id = None;
+    tokio::time::timeout(Duration::from_secs(5), async { loop { match client.next().await.unwrap() {
+        Event::Message(e) => match e.message {
+            Message::ControlSpeakEnd(s) if s.stream_id == old => { assert_eq!(s.reason.as_deref(), Some("superseded")); end = true; },
+            Message::ControlSpeakStart(s) if s.stream_id != old => { new_id = Some(s.stream_id); break; }, _ => {}
+        },
+        Event::Frame(f) if end && f.stream_id == old => panic!("old audio after supersede"), _ => {}
+    } } }).await.unwrap();
+    assert!(end && new_id.is_some());
+    tokio::time::timeout(Duration::from_secs(3), async { while std::path::Path::new(&format!("/proc/{}", pid.trim())).exists() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.expect("superseded rewrite survived");
+    assert_eq!(tokio::time::timeout(Duration::from_secs(3), recorded.recv()).await.unwrap().as_deref(), Some("The replacement sentence is ready to speak."));
+    assert!(tokio::time::timeout(Duration::from_millis(300), recorded.recv()).await.is_err());
+    brain.abort(); tts.abort(); server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn speech_rewrite_streams_before_exit_and_cancels() {
+    let _guard = REWRITE_TEST_LOCK.lock().await;
+    for cancel in [false, true] {
+        let (record, mut recorded) = tokio::sync::mpsc::unbounded_channel();
+        let (port, tts) = fake_tts_recording(Some(record)).await;
+        let (tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
+        let state = tmp.path().join("state");
+        install_rewrite_node(&state, r#"
+/usr/bin/cat >/dev/null
+echo $$ > "$HOME/rewrite.pid"
+printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"The first sentence is long enough to speak. "}}'
+sleep 2
+printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"The second sentence is also long enough. "}}'
+printf '%s\n' '{"type":"agent_settled","aborted":false}'
+"#);
+        let brain = custom_spoken_brain(&server, "Original answer".into());
+        voice_set(&mut client, true).await; send_turn(&mut client, "stream", None).await;
+        spoken_final(&mut client).await; let sid = spoken_start(&mut client).await;
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), recorded.recv()).await.unwrap().as_deref(), Some("The first sentence is long enough to speak."));
+        tokio::time::timeout(Duration::from_secs(1), async { loop { if let Event::Frame(f) = client.next().await.unwrap() { assert_eq!(f.stream_id, sid); break; } } }).await.expect("first audio before rewrite exits");
+        if cancel {
+            let pid = std::fs::read_to_string(state.join("brain/root/rewrite.pid")).unwrap();
+            client.send(&Envelope::new("cancel-rewrite-stream", "control", None, Message::ControlSpeakCancel(nova_proto::ControlSpeakCancel { stream_id: sid }))).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async { loop { if let Event::Message(e) = client.next().await.unwrap() { if let Message::ControlSpeakEnd(end) = e.message { assert_eq!(end.reason.as_deref(), Some("cancelled")); break; } } } }).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async { while std::path::Path::new(&format!("/proc/{}", pid.trim())).exists() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.expect("rewrite process survived cancellation");
+            assert!(tokio::time::timeout(Duration::from_secs(3), recorded.recv()).await.is_err());
+        } else {
+            assert_eq!(tokio::time::timeout(Duration::from_secs(4), recorded.recv()).await.unwrap().as_deref(), Some("The second sentence is also long enough."));
+        }
+        brain.await.unwrap(); tts.abort(); server.shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn speech_rewrite_public_interface() {
+    let _guard = REWRITE_TEST_LOCK.lock().await;
     let (record, mut recorded) = tokio::sync::mpsc::unbounded_channel();
     let (port, tts) = fake_tts_recording(Some(record)).await;
     let (tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
@@ -1708,6 +1867,7 @@ async fn speech_rewrite_public_interface() {
 for flag in --no-tools --no-mcp --no-extensions --no-session; do
   case " $* " in *" $flag "*) ;; *) exit 1;; esac
 done
+case " $* " in *" --mode json "*) echo 'unknown option --mode json' >&2; exit 2;; esac
 input=$( /usr/bin/cat )
 [ "$input" = 'Mira https://www.google.es' ] || exit 1
 printf 'Míralo en Google.'
@@ -1731,6 +1891,7 @@ printf 'Míralo en Google.'
 #[cfg(unix)]
 #[tokio::test]
 async fn speech_rewrite_fallback_and_cancellation() {
+    let _guard = REWRITE_TEST_LOCK.lock().await;
     for mode in ["missing", "empty", "timeout", "cancel"] {
         let (record, mut recorded) = tokio::sync::mpsc::unbounded_channel();
         let (port, tts) = fake_tts_recording(Some(record)).await;
@@ -1756,6 +1917,10 @@ async fn speech_rewrite_fallback_and_cancellation() {
             assert!(tokio::time::timeout(Duration::from_millis(200), recorded.recv()).await.is_err());
         } else {
             assert_eq!(tokio::time::timeout(Duration::from_secs(11), recorded.recv()).await.unwrap().as_deref(), Some("Mira the link"), "fallback mode {mode}");
+            if mode == "timeout" {
+                let pid = std::fs::read_to_string(state.join("brain/root/rewrite.pid")).unwrap();
+                tokio::time::timeout(Duration::from_secs(3), async { while std::path::Path::new(&format!("/proc/{}", pid.trim())).exists() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.expect("idle rewrite process survived timeout");
+            }
         }
         brain.await.unwrap(); tts.abort(); server.shutdown().await;
     }

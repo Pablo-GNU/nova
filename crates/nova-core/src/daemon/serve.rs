@@ -1651,23 +1651,49 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
         let _ = tx.send(SpeakOut::Done(stream_id)).await;
         return;
     }
-    let text = crate::services::speech::rewrite::spoken_version(&state_dir, &text).await.unwrap_or(text);
-    // The producer runs independently of pacing. Each PCM message holds at most
-    // one second, so the queue bounds prefetch to ten seconds of audio.
+    // Bounded PCM prefetch lets synthesis overlap the paced network sender.
     let (pcm_tx, mut pcm_rx) = mpsc::channel(10);
-    let language = crate::services::speech::tts::guess_language(&text);
-    let chunks = crate::services::speech::tts::speech_chunks(&text);
     let synth_chunk = chunk_index.clone();
     let mut synth = tokio::task::JoinSet::new();
     synth.spawn(async move {
-        let count = chunks.len();
-        for (index, chunk) in chunks.into_iter().enumerate() {
-            synth_chunk.store(index, std::sync::atomic::Ordering::Relaxed);
-            if let Err(error) = speech.tts.synthesize_stream(&chunk, Some(language), None, pcm_tx.clone()).await {
-                eprintln!("speak {stream_id}: chunk {index}: synthesis failed: {}: {}", error.code, error.message);
-                return Err(index + 1 < count);
+        let (sentence_tx, mut sentence_rx) = mpsc::channel(8);
+        let rewrite_dir = state_dir.clone();
+        let rewrite_text = text.clone();
+        let mut rewrite = tokio::task::JoinSet::new();
+        rewrite.spawn(async move { crate::services::speech::rewrite::stream_sentences(&rewrite_dir, &rewrite_text, sentence_tx).await });
+        let mut index = 0;
+        let mut delivered = false;
+        while let Some(sentence) = sentence_rx.recv().await {
+            delivered = true;
+            let language = crate::services::speech::tts::guess_language(&sentence);
+            for chunk in crate::services::speech::tts::speech_chunks(&sentence) {
+                synth_chunk.store(index, std::sync::atomic::Ordering::Relaxed);
+                if let Err(error) = speech.tts.synthesize_stream(&chunk, Some(language), None, pcm_tx.clone()).await {
+                    eprintln!("speak {stream_id}: chunk {index}: synthesis failed: {}: {}", error.code, error.message);
+                    return Err(true);
+                }
+                index += 1;
             }
         }
+        let outcome = rewrite.join_next().await;
+        if !delivered {
+            let rewritten = if matches!(outcome, Some(Ok(Some(false)))) {
+                crate::services::speech::rewrite::spoken_version(&state_dir, &text).await.unwrap_or(text)
+            } else {
+                if !matches!(outcome, Some(Ok(Some(true)))) { eprintln!("speak {stream_id}: speech rewrite unavailable or timed out; using original text"); }
+                text
+            };
+            let language = crate::services::speech::tts::guess_language(&rewritten);
+            let chunks = crate::services::speech::tts::speech_chunks(&rewritten);
+            let count = chunks.len();
+            for (index, chunk) in chunks.into_iter().enumerate() {
+                synth_chunk.store(index, std::sync::atomic::Ordering::Relaxed);
+                if let Err(error) = speech.tts.synthesize_stream(&chunk, Some(language), None, pcm_tx.clone()).await {
+                    eprintln!("speak {stream_id}: chunk {index}: synthesis failed: {}: {}", error.code, error.message);
+                    return Err(index + 1 < count);
+                }
+            }
+        } else if !matches!(outcome, Some(Ok(Some(true)))) { return Err(true); }
         Ok::<(), bool>(())
     });
     let mut pending: Option<Vec<u8>> = None;

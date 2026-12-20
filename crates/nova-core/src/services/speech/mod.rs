@@ -1,6 +1,7 @@
 pub mod config;
 pub mod resample;
 pub mod rewrite;
+mod sentences;
 pub mod stt;
 pub mod tts;
 mod text;
