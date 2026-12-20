@@ -16,6 +16,7 @@ pub async fn options(client: Option<BrainClient>, status: BrainStatus) -> Result
     let rpc_error = |e: crate::brain::client::BrainError| match e {
         crate::brain::client::BrainError::Closed => error("unavailable", "brain connection closed"),
         crate::brain::client::BrainError::Timeout => error("timeout", "brain operation timed out"),
+        crate::brain::client::BrainError::Busy => error("busy", "brain is busy"),
         crate::brain::client::BrainError::Command(message) if message.contains("busy") => error("busy", "brain is busy"),
         _ => error("internal", "brain options query failed"),
     };
@@ -181,6 +182,7 @@ pub async fn conversation(
         };
         result.map_err(|error| match error {
             BrainError::Timeout => err("timeout", "brain operation timed out"),
+            BrainError::Busy => err("busy", "brain is busy"),
             BrainError::Closed => err("offline", "brain is not running"),
             BrainError::Command(message) if message.contains("busy") => err("busy", "brain is busy"),
             BrainError::Protocol(_) => err("invalid", "invalid brain conversation operation"),

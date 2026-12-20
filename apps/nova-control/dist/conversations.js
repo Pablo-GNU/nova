@@ -13,7 +13,7 @@ function errorMessage(error) {
   const code = match ? match[1] : detail === 'offline' ? 'offline' : detail === 'request timed out' ? 'timeout' : '';
   if (code === 'unsupported') return {message: 'El núcleo de Nova necesita actualizarse para gestionar conversaciones.'};
   if (code === 'offline') return {message: 'Nova no está conectado ahora mismo.'};
-  if (code === 'busy' || code === 'timeout') return {message: 'Nova está ocupado o tardó demasiado. Intentá de nuevo.'};
+  if (code === 'busy' || code === 'timeout') return {message: 'Nova está ocupado o tardó demasiado. Inténtalo de nuevo.'};
   return {message: 'No se pudo completar la operación.', code};
 }
 function create({invoke, canChange, mutate}) {

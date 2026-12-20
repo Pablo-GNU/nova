@@ -69,20 +69,26 @@ async fn model_set_restores_previous_selection_on_post_apply_state_failure() {
 }
 
 #[tokio::test]
-async fn model_set_busy_during_reply_and_never_applied_later() {
+async fn model_set_non_control_waits_for_briefly_held_lock() {
     bounded(async {
         let (client, mut r, mut w) = setup();
         let ask_client = client.clone();
         let ask = tokio::spawn(async move { ask_client.ask("hello", Duration::from_secs(120)).await });
         let prompt = recv(&mut r).await;
         response(&mut w, &prompt, json!({"disposition":"started"})).await;
-        let result = tokio::time::timeout(Duration::from_millis(500), client.apply_model("p", "m", "high")).await.expect("busy must be prompt");
-        assert!(matches!(result, Err(BrainError::Command(message)) if message.contains("busy")));
+        let task = tokio::spawn(async move { client.apply_model("p", "m", "high").await });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!task.is_finished(), "non-control model set must wait for the lock");
         send(&mut w, json!({"type":"agent_settled","aborted":false})).await;
         let last = recv(&mut r).await; assert_eq!(last["type"], "get_last_assistant_text");
         response(&mut w, &last, json!({"text":"done"})).await;
         assert_eq!(ask.await.unwrap().unwrap().text, "done");
-        assert!(tokio::time::timeout(Duration::from_millis(150), recv(&mut r)).await.is_err(), "busy request must never be applied later");
+        for (kind, data) in [
+            ("get_state", json!({"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true,"model":{"provider":"old","id":"m"},"thinkingLevel":"low"})),
+            ("set_model", json!({})), ("set_thinking_level", json!({})),
+            ("get_state", json!({"model":{"provider":"p","id":"m"},"thinkingLevel":"high"})),
+        ] { let command = recv(&mut r).await; assert_eq!(command["type"], kind); response(&mut w, &command, data).await; }
+        assert_eq!(task.await.unwrap().unwrap()["model"]["provider"], "p");
     }).await
 }
 

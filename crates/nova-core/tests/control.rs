@@ -481,6 +481,55 @@ async fn brain_model_second_set_is_promptly_busy() {
 }
 
 #[tokio::test]
+async fn brain_model_provider_busy_text_in_options_is_internal() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let (brain, fake) = tokio::io::duplex(8192); let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let fake = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake); let mut lines = BufReader::new(r).lines();
+        let cmd: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(cmd["type"], "get_available_models");
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":cmd["id"],"success":false,"error":"provider busy quota"})).as_bytes()).await.unwrap();
+    });
+    let selection = nova_proto::ControlBrainModel { provider:"p".into(), model:"m".into(), level:"high".into() };
+    client.send(&Envelope::new("busy-text", "control", None, Message::ControlBrainModelSet(selection))).await.unwrap();
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap() else { panic!() };
+    assert!(matches!(reply.message, Message::Error(error) if error.code == nova_proto::ErrorCode::Internal));
+    assert!(std::fs::read(tmp.path().join("state/settings.json")).is_err());
+    assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "settings.brain_model.set"));
+    fake.await.unwrap(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn brain_model_idle_check_timeout_reports_busy() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let (brain, fake) = tokio::io::duplex(8192); let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let fake = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake); let mut lines = BufReader::new(r).lines(); let mut states = 0;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let command: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let data = match command["type"].as_str().unwrap() {
+                "get_available_models" => serde_json::json!({"models":[{"provider":"p","id":"m","name":"M","reasoning":true}]}),
+                "get_available_thinking_levels" => serde_json::json!({"levels":["off","high"]}),
+                "get_state" => { states += 1; if states == 2 { tokio::time::sleep(Duration::from_secs(8)).await; } serde_json::json!({"model":{"provider":"p","id":"m"},"thinkingLevel":"high","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}) },
+                other => panic!("unexpected mutation {other}"),
+            };
+            w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":command["id"],"success":true,"data":data})).as_bytes()).await.unwrap();
+        }
+    });
+    let selection = nova_proto::ControlBrainModel { provider:"p".into(), model:"m".into(), level:"high".into() };
+    client.send(&Envelope::new("timeout", "control", None, Message::ControlBrainModelSet(selection))).await.unwrap();
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(7), next_reply(&mut client)).await.unwrap() else { panic!() };
+    assert!(matches!(reply.message, Message::Error(error) if error.code == nova_proto::ErrorCode::Busy && error.message.contains("busy")));
+    assert!(std::fs::read(tmp.path().join("state/settings.json")).is_err());
+    assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "settings.brain_model.set"));
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
 async fn disconnected_model_set_does_not_apply() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (tmp, store, server, mut client) = chat_fixture().await;
@@ -503,6 +552,71 @@ async fn disconnected_model_set_does_not_apply() {
 #[tokio::test]
 async fn model_transaction_survives_disconnect_after_mutation_starts() {
     model_transaction_after_disconnect(false).await;
+}
+
+#[tokio::test]
+async fn model_transaction_panic_replies_and_pushes_actual_state() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let mut observer = second_control(&tmp, &store, &server).await;
+    let (brain, fake) = tokio::io::duplex(8192); let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    server.panic_next_model_transaction_for_test();
+    let fake = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(fake); let mut lines = BufReader::new(r).lines();
+        let line = lines.next_line().await.unwrap().unwrap();
+        let cmd: serde_json::Value = serde_json::from_str(&line).unwrap(); assert_eq!(cmd["type"], "get_state");
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":cmd["id"],"success":true,"data":{"model":{"provider":"old","id":"model"},"thinkingLevel":"low"}})).as_bytes()).await.unwrap();
+    });
+    let selection = nova_proto::ControlBrainModel { provider:"new".into(), model:"model".into(), level:"high".into() };
+    client.send(&Envelope::new("panic-model", "control", None, Message::ControlBrainModelSet(selection))).await.unwrap();
+    let mut got_result = false;
+    while !got_result {
+        let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap() else { panic!() };
+        if reply.r#ref.as_deref() == Some("panic-model") { assert!(matches!(reply.message, Message::Error(error) if error.code == nova_proto::ErrorCode::Internal && error.message == "brain model transaction interrupted")); got_result = true; }
+    }
+    let Event::Message(push) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut observer)).await.unwrap() else { panic!() };
+    assert!(matches!(push.message, Message::ControlBrainModelChanged(v) if v.provider == "old" && v.model == "model" && v.level == "low"));
+    assert!(std::fs::read(tmp.path().join("state/settings.json")).is_err());
+    assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "settings.brain_model.set"));
+    fake.await.unwrap(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_detached_model_transaction() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, _store, server, mut client) = chat_fixture().await;
+    let (brain, fake) = tokio::io::duplex(8192); let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let (r, mut w) = tokio::io::split(fake); let mut lines = BufReader::new(r).lines();
+    let selection = nova_proto::ControlBrainModel { provider:"new".into(), model:"model".into(), level:"high".into() };
+    client.send(&Envelope::new("shutdown-set", "control", None, Message::ControlBrainModelSet(selection))).await.unwrap();
+    loop {
+        let cmd: serde_json::Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(3), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+        let kind = cmd["type"].as_str().unwrap();
+        if kind == "set_model" {
+            let shutdown = tokio::spawn(server.shutdown());
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            assert!(!shutdown.is_finished(), "shutdown must await the detached model transaction");
+            w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":cmd["id"],"success":true,"data":{}})).as_bytes()).await.unwrap();
+            for (kind, data) in [("set_thinking_level", serde_json::json!({})), ("get_state", serde_json::json!({"model":{"provider":"new","id":"model"},"thinkingLevel":"high"}))] {
+                let cmd: serde_json::Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(3), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+                assert_eq!(cmd["type"], kind);
+                w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":cmd["id"],"success":true,"data":data})).as_bytes()).await.unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(3), shutdown).await.unwrap().unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(tmp.path().join("state/settings.json")).unwrap()).unwrap();
+            assert_eq!(saved["brain_model"], "new/model"); assert_eq!(saved["brain_thinking"], "high");
+            break;
+        }
+        let data = match kind {
+            "get_available_models" => serde_json::json!({"models":[{"provider":"new","id":"model","name":"M","reasoning":true}]}),
+            "get_available_thinking_levels" => serde_json::json!({"levels":["off","low","high"]}),
+            "get_state" => serde_json::json!({"model":{"provider":"old","id":"model"},"thinkingLevel":"low","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}),
+            _ => panic!("unexpected RPC {kind}"),
+        };
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":cmd["id"],"success":true,"data":data})).as_bytes()).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -691,14 +805,14 @@ async fn brain_model_live_rpc_error_is_not_reported_applied() {
                 "set_model" => serde_json::json!({}),
                 _ => panic!("unexpected RPC {kind}"),
             };
-            w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":command["id"],"success":kind != "set_model","error":"model unavailable","data":data})).as_bytes()).await.unwrap();
+            w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":command["id"],"success":kind != "set_model","error":"provider busy quota","data":data})).as_bytes()).await.unwrap();
         }
     });
     let selection = nova_proto::ControlBrainModel { provider:"p".into(), model:"m".into(), level:"high".into() };
     client.send(&Envelope::new("set", "control", None, Message::ControlBrainModelSet(selection))).await.unwrap();
     let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client)).await.unwrap() else { panic!() };
     assert_eq!(reply.r#ref.as_deref(), Some("set"));
-    assert!(matches!(reply.message, Message::Error(_)));
+    assert!(matches!(reply.message, Message::Error(error) if error.code == nova_proto::ErrorCode::Internal && error.message.contains("provider busy quota")));
     assert_eq!(std::fs::read(&settings_path).unwrap(), before);
     assert!(!store.list_audit().unwrap().iter().any(|e| e.action == "settings.brain_model.set" && e.outcome == "ok"));
     assert!(tokio::time::timeout(Duration::from_millis(150), client.next()).await.is_err());

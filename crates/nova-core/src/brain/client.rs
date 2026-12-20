@@ -32,6 +32,8 @@ pub enum BrainError {
     Model(String),
     #[error("brain operation timed out")]
     Timeout,
+    #[error("brain is busy; retry shortly")]
+    Busy,
     #[error("invalid brain protocol: {0}")]
     Protocol(String),
 }
@@ -409,6 +411,12 @@ impl BrainClient {
         Ok(state)
     }
 
+    async fn model_idle_state(&self) -> Result<Value, BrainError> {
+        let state = self.idle_state(true).await?;
+        if state["isStreaming"] != false || state["isCompacting"] != false { return Err(BrainError::Busy); }
+        Ok(state)
+    }
+
     pub(crate) async fn check_state_and_compaction(&self) -> Result<Value, BrainError> {
         self.check_state_and_compaction_with_busy(false).await
     }
@@ -455,9 +463,16 @@ impl BrainClient {
         self.apply_model_with_previous(provider, model, level, None, None).await.map(|(current, _, _)| current)
     }
 
+    pub(crate) async fn acquire_model_lock(&self) -> Result<tokio::sync::OwnedMutexGuard<()>, BrainError> {
+        tokio::time::timeout(crate::daemon::serve::MAX_FOREIGN_RUN_WAIT, self.ask_lock.clone().lock_owned()).await.map_err(|_| BrainError::Timeout)
+    }
+
     pub(crate) async fn apply_model_with_previous(&self, provider: &str, model: &str, level: &str, mut cancelled: Option<watch::Receiver<bool>>, started: Option<Arc<std::sync::atomic::AtomicBool>>) -> Result<(Value, Value, tokio::sync::OwnedMutexGuard<()>), BrainError> {
-        let guard = self.ask_lock.clone().try_lock_owned()
-            .map_err(|_| BrainError::Command("brain is busy; retry shortly".into()))?;
+        let guard = if cancelled.is_some() {
+            self.ask_lock.clone().try_lock_owned().map_err(|_| BrainError::Busy)?
+        } else {
+            self.acquire_model_lock().await?
+        };
         let client = self.clone();
         let (mut tx, rx) = oneshot::channel();
         let (provider, model, level) = (provider.to_owned(), model.to_owned(), level.to_owned());
@@ -467,7 +482,7 @@ impl BrainClient {
                     biased;
                     _ = tx.closed() => return Err(BrainError::Closed),
                     _ = async { match cancelled.as_mut() { Some(cancelled) => { let _ = cancelled.wait_for(|closed| *closed).await; }, None => std::future::pending().await } } => return Err(BrainError::Closed),
-                    state = tokio::time::timeout(Duration::from_secs(5), client.idle_state(false)) => state.map_err(|_| BrainError::Timeout)??,
+                    state = tokio::time::timeout(Duration::from_secs(5), client.model_idle_state()) => state.map_err(|_| BrainError::Busy)??,
                 };
                 if tx.is_closed() || cancelled.as_ref().is_some_and(|cancelled| *cancelled.borrow()) { return Err(BrainError::Closed); }
                 if let Some(started) = started { started.store(true, Ordering::SeqCst); }

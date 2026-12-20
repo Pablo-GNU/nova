@@ -248,6 +248,7 @@ async fn initialize(client: &BrainClient, env: &BrainEnv, fallback: &watch::Send
     if let Some((model, level)) = selection {
         let result = async {
             let (provider, id) = model.split_once('/').ok_or_else(|| super::client::BrainError::Protocol("invalid configured model".into()))?;
+            let _guard = client.acquire_model_lock().await?;
             client.command(serde_json::json!({"type":"set_model", "provider":provider, "modelId":id})).await?;
             if let Err(error) = client.command(serde_json::json!({"type":"set_thinking_level", "level":level})).await {
                 if let (Some(provider), Some(id)) = (default_state["model"]["provider"].as_str(), default_state["model"]["id"].as_str()) {
@@ -320,6 +321,32 @@ fn rpc_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_reapply_waits_for_model_lock() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let temp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(temp.path());
+        crate::services::settings::set_brain(temp.path(), "p/selected", "high").unwrap();
+        let (client_io, fake) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(client_io); let client = BrainClient::new(r, w);
+        let (r, mut w) = tokio::io::split(fake); let mut lines = BufReader::new(r).lines();
+        let first = tokio::spawn({ let client = client.clone(); async move { client.apply_model("p", "other", "low").await } });
+        let held: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let init = tokio::spawn({ let client = client.clone(); async move { initialize(&client, &env, &watch::channel(None).0).await } });
+        let query: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let reply = |cmd: &serde_json::Value, data: serde_json::Value| format!("{}\n", serde_json::json!({"type":"response","id":cmd["id"],"success":true,"data":data}));
+        let state = serde_json::json!({"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true,"model":{"provider":"p","id":"base"},"thinkingLevel":"low"});
+        w.write_all(reply(&query, state.clone()).as_bytes()).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(150), lines.next_line()).await.is_err(), "startup must wait for the model lock");
+        w.write_all(reply(&held, state.clone()).as_bytes()).await.unwrap();
+        for (kind, data) in [("set_model", serde_json::json!({})), ("set_thinking_level", serde_json::json!({})), ("get_state", state.clone()), ("set_model", serde_json::json!({})), ("set_thinking_level", serde_json::json!({}))] {
+            let command: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(command["type"], kind);
+            w.write_all(reply(&command, data).as_bytes()).await.unwrap();
+        }
+        first.await.unwrap().unwrap(); init.await.unwrap().unwrap();
+    }
 
     #[test]
     fn rpc_arguments_fall_back_when_settings_are_invalid_or_unreadable() {

@@ -68,7 +68,9 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   assert.equal(nodes['brain-model'].children[0].textContent, 'Por defecto (usando p — r)');
   assert.equal(nodes['brain-level'].value, 'off');
   failure = 'brain model change in progress; retry shortly'; await nodes['brain-apply'].handlers.click();
-  assert.match(nodes['brain-status'].textContent, /ocupado.*intent/i);
+  assert.equal(nodes['brain-status'].textContent, 'El cerebro está ocupado. Inténtalo de nuevo en un momento.');
+  failure = 'brain is busy; retry shortly'; await nodes['brain-apply'].handlers.click();
+  assert.equal(nodes['brain-status'].textContent, 'El cerebro está ocupado. Inténtalo de nuevo en un momento.');
   failure = 'El cerebro no está disponible'; await nodes['brain-apply'].handlers.click();
   assert.match(nodes['brain-status'].textContent, /El cerebro no está disponible/);
   console.log('brain settings tests passed');

@@ -103,7 +103,7 @@ function create({invoke}) {
       await loadBrain(true);
     } catch (error) {
       const message = String(error);
-      brainStatus.textContent = /brain (is busy|model change in progress|options did not respond)/i.test(message) ? 'El cerebro está ocupado. Intentá de nuevo en un momento.' : message;
+      brainStatus.textContent = /brain (is busy|model change in progress|options did not respond)/i.test(message) ? 'El cerebro está ocupado. Inténtalo de nuevo en un momento.' : message;
     }
     finally { brainBusy = false; brainControls(); }
   }

@@ -74,6 +74,7 @@ pub struct ServeHandle {
     foreign_run_wait: Arc<Mutex<Duration>>,
     cancelled_turn: Arc<std::sync::atomic::AtomicBool>,
     brain_restart_observed: Arc<Notify>,
+    model_panic: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Dispatch decision and its bounded, non-blocking result stream when accepted.
@@ -96,6 +97,9 @@ impl ServeHandle {
 
     #[doc(hidden)]
     pub fn clear_brain_for_test(&self) { *self.brain_override.lock().unwrap() = None; }
+
+    #[doc(hidden)]
+    pub fn panic_next_model_transaction_for_test(&self) { self.model_panic.store(true, std::sync::atomic::Ordering::SeqCst); }
 
     #[doc(hidden)]
     pub fn cancelled_turn_for_test(&self) -> bool { self.cancelled_turn.load(std::sync::atomic::Ordering::SeqCst) }
@@ -495,7 +499,9 @@ async fn start_with_hello_policy_and_announcements(
     #[cfg(unix)]
     let speech = Arc::new(crate::services::speech::SpeechService::new(crate::services::speech::SpeechConfig::load(&config.state_dir)));
     let brain_env = crate::brain::BrainEnv::new(&config.state_dir);
-    let brain = crate::brain::supervisor::BrainSupervisor::start(brain_env, shutdown.clone());
+    // Keep Pi alive until started model transactions finish during shutdown.
+    let (brain_stop, brain_shutdown) = watch::channel(false);
+    let brain = crate::brain::supervisor::BrainSupervisor::start(brain_env, brain_shutdown);
     let brain_watch = brain.watch();
     let brain_status = brain.watch_status();
     let brain_restart = brain.restarter();
@@ -509,7 +515,9 @@ async fn start_with_hello_policy_and_announcements(
     let handle_brain_settle = brain_settle.clone();
     let brain_override = Arc::new(Mutex::new(None));
     let handle_brain_override = brain_override.clone();
-    let brain_sources = BrainSources { clients: brain_watch.clone(), client_override: brain_override.clone(), restart: brain_restart.clone(), status: brain_status.clone(), fallback: brain.fallback_handle() };
+    let model_transactions = Arc::new(tokio::sync::Semaphore::new(1024));
+    let model_panic = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let brain_sources = BrainSources { clients: brain_watch.clone(), client_override: brain_override.clone(), restart: brain_restart.clone(), status: brain_status.clone(), fallback: brain.fallback_handle(), model_transactions: model_transactions.clone(), model_panic: model_panic.clone() };
     let peer_shared = shared.clone();
     let turns = crate::services::turns::TurnHub::with_peers(heartbeat_send_timeout, Arc::new(move || peer_shared.lock().unwrap_or_else(|e| e.into_inner()).7.values().map(|e| (e.id.clone(), e.minor, e.sender.clone(), e.replaced.clone())).collect()))
         .with_settings(config.state_dir.clone(), brain_restart.clone(), brain_restart_observed.clone(), brain_watch.clone());
@@ -707,6 +715,10 @@ async fn start_with_hello_policy_and_announcements(
                 eprintln!("connection task: {e}");
             }
         }
+        if tokio::time::timeout(Duration::from_secs(120), model_transactions.acquire_many(1024)).await.is_err() {
+            eprintln!("timed out waiting for model transactions during shutdown");
+        }
+        let _ = brain_stop.send(true);
     });
     Ok(ServeHandle {
         local_addr,
@@ -720,6 +732,7 @@ async fn start_with_hello_policy_and_announcements(
         foreign_run_wait: handle_foreign_run_wait,
         cancelled_turn: handle_cancelled_turn,
         brain_restart_observed: handle_brain_restart_observed,
+        model_panic,
     })
 }
 
@@ -1084,6 +1097,8 @@ struct BrainSources {
     restart: Arc<Notify>,
     status: watch::Receiver<crate::brain::supervisor::BrainStatus>,
     fallback: watch::Sender<Option<(String, String)>>,
+    model_transactions: Arc<tokio::sync::Semaphore>,
+    model_panic: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn resolve_brain(brain: &BrainSources) -> Option<crate::brain::client::BrainClient> {
@@ -2091,17 +2106,52 @@ async fn control_connection(
                     let turns = turns.clone();
                     let request_id = envelope.id.clone();
                     in_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(request_id.clone());
-                    let guard = InFlightGuard { ids: in_flight.clone(), id: request_id };
+                    let guard = InFlightGuard { ids: in_flight.clone(), id: request_id.clone() };
                     let cancelled = connection_closed.subscribe();
                     let model_set = matches!(&envelope.message, Message::ControlBrainModelSet(_));
-                    requests.spawn(async move {
-                        let operation = async move { control_request(&shared, &id, envelope, client, status, fallback, &turns, cancelled).await };
-                        let reply = if model_set {
-                            // Dropping the connection's waiter must not abort a started model transaction.
-                            match tokio::spawn(operation).await { Ok(reply) => reply, Err(error) => { eprintln!("brain model transaction failed: {error}"); return; } }
-                        } else { operation.await };
+                    let transaction_permit = if model_set { brain.model_transactions.clone().try_acquire_owned().ok() } else { None };
+                    let model_panic = brain.model_panic.clone();
+                    if model_set && transaction_permit.is_none() {
+                        let error = Envelope::new(format!("busy-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Busy, message: "too many model transactions".into(), r#ref: Some(request_id) }));
                         drop(guard);
-                        let _ = sender.send(reply).await;
+                        if priority_sender.try_send(error).is_err() { break "busy reply delivery failed"; }
+                        continue;
+                    }
+                    requests.spawn(async move {
+                        if let Some(transaction_permit) = transaction_permit {
+                            let error_shared = shared.clone();
+                            let error_client = client.clone();
+                            let monitor = tokio::spawn(async move {
+                                let _transaction_permit = transaction_permit;
+                                let operation = tokio::spawn(async move {
+                                    if model_panic.swap(false, std::sync::atomic::Ordering::SeqCst) { panic!("injected model transaction panic"); }
+                                    control_request(&shared, &id, envelope, client, status, fallback, &turns, cancelled).await
+                                });
+                                let reply = match operation.await {
+                                    Ok(reply) => reply,
+                                    Err(error) => {
+                                        eprintln!("brain model transaction failed: {error}");
+                                        if let Some(client) = error_client {
+                                            if let Ok(state) = client.command(serde_json::json!({"type":"get_state"})).await {
+                                                if let (Some(provider), Some(model), Some(level)) = (state["model"]["provider"].as_str(), state["model"]["id"].as_str(), state["thinkingLevel"].as_str()) {
+                                                    let actual = nova_proto::ControlBrainModel { provider: provider.into(), model: model.into(), level: level.into() };
+                                                    let event = Envelope::new("brain-model-changed", "core", None, Message::ControlBrainModelChanged(actual));
+                                                    let guard = error_shared.lock().unwrap_or_else(|e| e.into_inner());
+                                                    for control in guard.7.values().filter(|control| control.minor >= nova_proto::BRAIN_MODEL_MINOR) { let _ = control.sender.try_send(event.clone()); }
+                                                }
+                                            }
+                                        }
+                                        Envelope::new(format!("reply-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Internal, message: "brain model transaction interrupted".into(), r#ref: Some(request_id) }))
+                                    }
+                                };
+                                let _ = sender.send(reply).await;
+                            });
+                            let _ = monitor.await;
+                        } else {
+                            let reply = control_request(&shared, &id, envelope, client, status, fallback, &turns, cancelled).await;
+                            let _ = sender.send(reply).await;
+                        }
+                        drop(guard);
                         drop(permit);
                     });
                 },
@@ -2373,7 +2423,11 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                         } else { tokio::select! {
                             biased;
                             _ = cancelled.wait_for(|closed| *closed) => Err(ServiceError { code: "unavailable".into(), message: "request disconnected".into() }),
-                            result = tokio::time::timeout(Duration::from_secs(5), brain::options(client.clone(), status)) => result.unwrap_or_else(|_| Err(ServiceError { code: "busy".into(), message: "brain options did not respond; retry shortly".into() })),
+                            result = tokio::time::timeout(Duration::from_secs(5), brain::options(client.clone(), status)) => match result {
+                                Ok(Err(mut error)) if error.code == "busy" => { error.code = "internal".into(); error.message = "brain options query failed".into(); Err(error) },
+                                Ok(result) => result,
+                                Err(_) => Err(ServiceError { code: "busy".into(), message: "brain options did not respond; retry shortly".into() }),
+                            },
                         } };
                         match options {
                             Err(error) => Err(error),
@@ -2389,7 +2443,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                     let mutation_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                                     let applied = if let (Some(client), Some((provider, model, level))) = (client.as_ref(), target) {
                                                 let state = client.apply_model_with_previous(&provider, &model, &level, Some(cancelled.clone()), Some(mutation_started.clone())).await;
-                                                state.map_err(|error| ServiceError { code: if matches!(&error, crate::brain::client::BrainError::Command(message) if message.contains("busy")) { "busy" } else { "internal" }.into(), message: error.to_string() }).and_then(|(state, previous, guard)| {
+                                                state.map_err(|error| ServiceError { code: if matches!(&error, crate::brain::client::BrainError::Busy) { "busy" } else { "internal" }.into(), message: error.to_string() }).and_then(|(state, previous, guard)| {
                                                     let invalid = || ServiceError { code: "internal".into(), message: "invalid brain state".into() };
                                                     let parse = |state: &serde_json::Value| -> Option<nova_proto::ControlBrainModel> { Some(nova_proto::ControlBrainModel {
                                                         provider: state["model"]["provider"].as_str()?.into(),
@@ -2437,18 +2491,17 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                             }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result);
                                             match changed {
                                                 Err(mut error) => {
-                                                    if live {
-                                                        let client = client.as_ref().unwrap();
+                                                    if let (Some(client), Some(transaction_guard)) = (client.as_ref(), transaction_guard.as_ref()) {
                                                         let restored = if let Some(previous) = previous.as_ref() {
-                                                            client.restore_model_locked(transaction_guard.as_ref().expect("live transaction guard"), &previous.provider, &previous.model, &previous.level).await.and_then(|state| {
+                                                            client.restore_model_locked(transaction_guard, &previous.provider, &previous.model, &previous.level).await.and_then(|state| {
                                                                 if state["model"]["provider"] == previous.provider && state["model"]["id"] == previous.model && state["thinkingLevel"] == previous.level { Ok(()) }
                                                                 else { Err(crate::brain::client::BrainError::Protocol("restored state does not match previous model".into())) }
                                                             })
                                                         } else { Err(crate::brain::client::BrainError::Protocol("previous model unavailable".into())) };
                                                         match restored {
                                                             Ok(()) => {
-                                                                if *cancelled.borrow() {
-                                                                    let event = Envelope::new("brain-model-changed", "core", None, Message::ControlBrainModelChanged(previous.clone().expect("restored model")));
+                                                                if let (true, Some(previous)) = (*cancelled.borrow(), previous.as_ref()) {
+                                                                    let event = Envelope::new("brain-model-changed", "core", None, Message::ControlBrainModelChanged(previous.clone()));
                                                                     let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                                                                     for control in guard.7.values().filter(|control| control.minor >= nova_proto::BRAIN_MODEL_MINOR) {
                                                                         if let Err(mpsc::error::TrySendError::Full(_)) = control.sender.try_send(event.clone()) { eprintln!("control {}: brain model change dropped: outbound queue full", control.id); }
@@ -2469,6 +2522,8 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                                                                 } else { error.message = format!("model could not be persisted; restoration failed ({restore_error}); actual model unavailable: {}", error.message); }
                                                             }
                                                         }
+                                                    } else if live {
+                                                        error.message = format!("model could not be persisted; transaction state unavailable: {}", error.message);
                                                     }
                                                     Err(error)
                                                 },
@@ -3223,7 +3278,7 @@ mod tests {
         let (shared, _, _) = announcement_fixture(Store::open_in_memory().unwrap());
         let (brain_tx, brain_rx) = watch::channel(None);
         let (stop, shutdown) = watch::channel(false);
-        (AnnouncerSpeaker { shared, brain: BrainSources { clients: brain_rx, client_override: Arc::new(Mutex::new(None)), restart: Arc::new(Notify::new()), status: watch::channel(crate::brain::supervisor::BrainStatus::NotSetUp).1, fallback: watch::channel(None).0 }, shutdown, brain_wait: wait }, brain_tx, stop)
+        (AnnouncerSpeaker { shared, brain: BrainSources { clients: brain_rx, client_override: Arc::new(Mutex::new(None)), restart: Arc::new(Notify::new()), status: watch::channel(crate::brain::supervisor::BrainStatus::NotSetUp).1, fallback: watch::channel(None).0, model_transactions: Arc::new(tokio::sync::Semaphore::new(1024)), model_panic: Arc::new(std::sync::atomic::AtomicBool::new(false)) }, shutdown, brain_wait: wait }, brain_tx, stop)
     }
 
     #[tokio::test]

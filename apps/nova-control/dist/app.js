@@ -100,7 +100,7 @@ function pairing(value) {
 function controls() {
   input.disabled = !online || !initialSnapshotReady || changingConversation || conversationUncertain;
   send.disabled = input.disabled;
-  led.textContent = conversationUncertain ? `${connectionState} · Conversación incierta: elegí Nueva o Retomar` : connectionState;
+  led.textContent = conversationUncertain ? `${connectionState} · Conversación incierta: elige Nueva o Retomar` : connectionState;
   stop.hidden = !runningId;
   stop.disabled = !runningId;
   if (conversations) conversations.update();
@@ -109,7 +109,7 @@ function canChangeConversation() {
   return online && initialSnapshotReady && !runningId && !sending && !changingConversation && ![...turns.values()].some(turn => turn.own && ['pending', 'queued', 'running'].includes(turn.status)) && ![...asksByAttention.values()].some(ask => ask.busy);
 }
 async function mutateConversation(name, args) {
-  if (!canChangeConversation()) throw new Error('Esperá a que termine la operación actual.');
+  if (!canChangeConversation()) throw new Error('Espera a que termine la operación actual.');
   changingConversation = true;
   mutationEvents = [];
   controls();
