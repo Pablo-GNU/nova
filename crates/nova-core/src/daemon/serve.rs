@@ -55,7 +55,8 @@ pub async fn start_with_announcement_config(
     start_multi_with_announcement_config(config, listens, announcements).await
 }
 
-/// Start one shared core service on the given ordered addresses.
+/// Start one shared core service on the given ordered addresses. Duplicate addresses are rejected;
+/// the first must bind immediately, while additional addresses are retried in the background.
 pub async fn start_multi(config: Config, listens: Vec<SocketAddr>) -> Result<ServeHandle, Error> {
     start_multi_with_announcement_config(config, listens, AnnouncementConfig::default()).await
 }
@@ -79,7 +80,7 @@ pub async fn start_multi_with_announcement_config(
 }
 pub struct ServeHandle {
     pub local_addr: SocketAddr,
-    /// Bound listener addresses, in configuration order.
+    /// Advertised addresses in configuration order; additional listeners may still be retrying.
     pub local_addrs: Vec<SocketAddr>,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
@@ -447,12 +448,21 @@ async fn start_with_hello_policy_and_announcements(
     if listens.first() != Some(&config.listen) {
         return Err("listener list must start with the configured listen address".into());
     }
-    let mut listeners = Vec::with_capacity(listens.len());
-    for addr in listens {
-        listeners.push(TcpListener::bind(addr).await?);
+    let mut seen = HashSet::new();
+    for addr in &listens {
+        if !seen.insert(*addr) { return Err(format!("duplicate listener address: {addr}").into()); }
     }
-    let local_addrs = listeners.iter().map(TcpListener::local_addr).collect::<std::io::Result<Vec<_>>>()?;
-    let local_addr = local_addrs[0];
+    let first = TcpListener::bind(config.listen).await.map_err(|e| std::io::Error::new(e.kind(), format!("bind {}: {e}", config.listen)))?;
+    let local_addr = first.local_addr()?;
+    let mut local_addrs = vec![local_addr];
+    let mut listeners = vec![first];
+    let mut pending = Vec::new();
+    for addr in listens.into_iter().skip(1) {
+        match TcpListener::bind(addr).await {
+            Ok(listener) => { local_addrs.push(listener.local_addr()?); listeners.push(listener); }
+            Err(e) => { eprintln!("additional listener {addr} bind failed: {e}; retrying in background"); local_addrs.push(addr); pending.push(addr); }
+        }
+    }
     #[cfg(unix)]
     let operator = super::operator::bind(&config.state_dir.join("operator.sock")).await?;
     Runtime::new(&store).reset_all_offline(now())?;
@@ -684,6 +694,19 @@ async fn start_with_hello_policy_and_announcements(
                 while connections.join_next().await.is_some() {}
             });
         }
+        let mut retries = JoinSet::new();
+        for addr in pending {
+            retries.spawn(async move {
+                let mut delay = Duration::from_secs(2);
+                loop {
+                    tokio::time::sleep(delay).await;
+                    match TcpListener::bind(addr).await {
+                        Ok(listener) => { eprintln!("additional listener {addr} bound"); return listener; }
+                        Err(e) => { eprintln!("additional listener {addr} bind retry failed: {e}"); delay = (delay * 2).min(Duration::from_secs(60)); }
+                    }
+                }
+            });
+        }
         let mut delay = Duration::from_millis(50);
         let mut next_listener = 0;
         let mut cleanup = tokio::time::interval_at(
@@ -744,9 +767,14 @@ async fn start_with_hello_policy_and_announcements(
                         delay = next_accept_delay(delay, false);
                     }
                 },
+                Some(result) = retries.join_next(), if !retries.is_empty() => match result {
+                    Ok(listener) => listeners.push(listener),
+                    Err(e) => eprintln!("listener retry task: {e}"),
+                },
                 Some(result) = tasks.join_next(), if !tasks.is_empty() => { if let Err(e) = result { eprintln!("connection task: {e}"); } }
             }
         }
+        retries.shutdown().await;
         while let Some(result) = tasks.join_next().await {
             if let Err(e) = result {
                 eprintln!("connection task: {e}");

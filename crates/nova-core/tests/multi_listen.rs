@@ -18,9 +18,10 @@ async fn multi_listen_pairing_bundle_and_control_connections() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("core");
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
-        init::init(&dir, &["127.0.0.1".into(), "127.0.0.2".into()], now).unwrap();
+        init::init(&dir, &["127.0.0.1".into()], now).unwrap();
         let first = "127.0.0.1:0".parse().unwrap();
-        let second = "127.0.0.2:0".parse().unwrap();
+        let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = busy.local_addr().unwrap();
         let server = serve::start_multi(Config { state_dir: dir.clone(), listen: first }, vec![first, second]).await.unwrap();
         assert_eq!(server.local_addrs.len(), 2);
         assert_eq!(server.local_addr, server.local_addrs[0]);
@@ -39,6 +40,14 @@ async fn multi_listen_pairing_bundle_and_control_connections() {
         listening.wait().await;
         let creds = client.bound_credentials().unwrap().unwrap();
         assert_eq!(creds.core_addrs, server.local_addrs.iter().map(ToString::to_string).collect::<Vec<_>>());
+        assert!(tokio::net::TcpStream::connect(server.local_addr).await.is_ok());
+        drop(busy);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if tokio::net::TcpStream::connect(second).await.is_ok() { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("second listener should be retried");
         let tls = Arc::new(nova_pki::client_config(&creds.ca_cert_der, creds.client_cert_chain.into_iter().map(Into::into).collect(), &creds.key).unwrap());
         let hello = nova_proto::Hello { node_id: creds.node_id.clone(), client_version: "test".into(), protocol_version: nova_proto::PROTOCOL_VERSION, protocol_minor: nova_proto::PROTOCOL_MINOR, os: "test".into(), child_nodes: vec![], app: Some("control".into()), capabilities: Some(nova_proto::Capabilities { audio_out: Some(Default::default()), ..Default::default() }) };
         for addr in &server.local_addrs {
@@ -47,6 +56,37 @@ async fn multi_listen_pairing_bundle_and_control_connections() {
         }
         server.shutdown().await;
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_addresses_are_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    init::init(&dir, &["127.0.0.1".into()], 1_700_000_000).unwrap();
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let error = match serve::start_multi(Config { state_dir: dir, listen: addr }, vec![addr, addr]).await {
+        Ok(server) => { server.shutdown().await; panic!("duplicate must fail") },
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("duplicate listener address"));
+}
+
+#[tokio::test]
+async fn busy_first_fails_with_address_and_does_not_bind_second() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    init::init(&dir, &["127.0.0.1".into()], 1_700_000_000).unwrap();
+    let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first = busy.local_addr().unwrap();
+    let spare = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = spare.local_addr().unwrap();
+    drop(spare);
+    let error = match serve::start_multi(Config { state_dir: dir, listen: first }, vec![first, second]).await {
+        Ok(server) => { server.shutdown().await; panic!("busy first must fail") },
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains(&first.to_string()), "{error}");
+    let _free = tokio::net::TcpListener::bind(second).await.unwrap();
 }
 
 #[tokio::test]

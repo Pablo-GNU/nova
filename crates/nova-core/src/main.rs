@@ -43,7 +43,7 @@ enum Command {
         /// Initialized core state directory
         #[arg(long)]
         state_dir: PathBuf,
-        /// TCP addresses to listen on, in advertised order (repeat or comma-separate; LAN/Tailscale only)
+        /// TCP addresses in advertised order (repeat or comma-separate; duplicates rejected; first required, others retried)
         #[arg(long, required = true, value_delimiter = ',')]
         listen: Vec<std::net::SocketAddr>,
         /// Seconds of inactivity before proactive announcements
@@ -81,8 +81,8 @@ mod listen_tests {
             _ => panic!("expected serve"),
         };
         assert_eq!(parse(&["nova-core", "serve", "--state-dir", "state", "--listen", "127.0.0.1:7443"]), ["127.0.0.1:7443"]);
-        assert_eq!(parse(&["nova-core", "serve", "--state-dir", "state", "--listen", "127.0.0.1:7443,127.0.0.2:7443"]), ["127.0.0.1:7443", "127.0.0.2:7443"]);
-        assert_eq!(parse(&["nova-core", "serve", "--state-dir", "state", "--listen", "127.0.0.1:7443", "--listen", "127.0.0.2:7443"]), ["127.0.0.1:7443", "127.0.0.2:7443"]);
+        assert_eq!(parse(&["nova-core", "serve", "--state-dir", "state", "--listen", "127.0.0.1:7443,127.0.0.1:7444"]), ["127.0.0.1:7443", "127.0.0.1:7444"]);
+        assert_eq!(parse(&["nova-core", "serve", "--state-dir", "state", "--listen", "127.0.0.1:7443", "--listen", "127.0.0.1:7444"]), ["127.0.0.1:7443", "127.0.0.1:7444"]);
         assert!(Cli::try_parse_from(["nova-core", "serve", "--state-dir", "state", "--listen", "127.0.0.1:7443,"]).is_err());
     }
 }
@@ -114,7 +114,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             tokio::runtime::Runtime::new()?.block_on(async {
                 let mut server = nova_core::daemon::serve::start_multi_with_announcement_config(nova_core::daemon::serve::Config { state_dir, listen: listen[0] }, listen, nova_core::daemon::serve::AnnouncementConfig { idle: std::time::Duration::from_secs(announcement_idle_secs) }).await.map_err(|e| e.to_string())?;
-                for addr in &server.local_addrs { eprintln!("listening on {addr}"); }
+                for addr in &server.local_addrs { eprintln!("configured listener {addr}"); }
                 #[cfg(unix)]
                 {
                     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
