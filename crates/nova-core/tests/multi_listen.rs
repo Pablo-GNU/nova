@@ -90,6 +90,32 @@ async fn busy_first_fails_with_address_and_does_not_bind_second() {
 }
 
 #[tokio::test]
+async fn single_listen_cli_reports_bound_address() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    init::init(&dir, &["127.0.0.1".into()], 1_700_000_000).unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-core")).args(["serve", "--state-dir"]).arg(&dir).args(["--listen", "127.0.0.1:0"]).stderr(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let line = tokio::time::timeout(Duration::from_secs(5), async { loop { let line = lines.next_line().await.unwrap().unwrap(); if line.starts_with("listening on ") || line.starts_with("configured listener ") { break line; } } }).await.unwrap();
+    let addr: std::net::SocketAddr = line.strip_prefix("listening on ").expect(&line).parse().unwrap();
+    assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn retry_cli_logs_only_after_bind() {
+    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("core");
+    init::init(&dir, &["127.0.0.1".into()], 1_700_000_000).unwrap();
+    let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let second = busy.local_addr().unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-core")).args(["serve", "--state-dir"]).arg(&dir).args(["--listen", &format!("127.0.0.1:0,{second}")]).stderr(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(5), async { loop { let line = lines.next_line().await.unwrap().unwrap(); assert_ne!(line, format!("listening on {second}")); if line.contains("retrying in background") { break; } } }).await.unwrap();
+    drop(busy);
+    tokio::time::timeout(Duration::from_secs(8), async { loop { if lines.next_line().await.unwrap().unwrap() == format!("listening on {second}") { break; } } }).await.unwrap();
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
 async fn single_listen_keeps_original_public_address() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("core");

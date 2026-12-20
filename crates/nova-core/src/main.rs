@@ -114,7 +114,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             tokio::runtime::Runtime::new()?.block_on(async {
                 let mut server = nova_core::daemon::serve::start_multi_with_announcement_config(nova_core::daemon::serve::Config { state_dir, listen: listen[0] }, listen, nova_core::daemon::serve::AnnouncementConfig { idle: std::time::Duration::from_secs(announcement_idle_secs) }).await.map_err(|e| e.to_string())?;
-                for addr in &server.local_addrs { eprintln!("configured listener {addr}"); }
                 #[cfg(unix)]
                 {
                     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;

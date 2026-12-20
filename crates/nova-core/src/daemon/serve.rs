@@ -561,6 +561,7 @@ async fn start_with_hello_policy_and_announcements(
     let handle_cancelled_turn = turns.cancelled_turn_flag();
     let next_connection = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let announcement_idle = announcements.idle;
+    for listener in &listeners { eprintln!("listening on {}", listener.local_addr()?); }
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
         let worker_hub = turns.clone();
@@ -701,7 +702,7 @@ async fn start_with_hello_policy_and_announcements(
                 loop {
                     tokio::time::sleep(delay).await;
                     match TcpListener::bind(addr).await {
-                        Ok(listener) => { eprintln!("additional listener {addr} bound"); return listener; }
+                        Ok(listener) => { eprintln!("listening on {}", listener.local_addr().unwrap_or(addr)); return listener; }
                         Err(e) => { eprintln!("additional listener {addr} bind retry failed: {e}"); delay = (delay * 2).min(Duration::from_secs(60)); }
                     }
                 }
