@@ -452,10 +452,10 @@ impl BrainClient {
     }
 
     pub async fn apply_model(&self, provider: &str, model: &str, level: &str) -> Result<Value, BrainError> {
-        self.apply_model_with_previous(provider, model, level, None).await.map(|(current, _)| current)
+        self.apply_model_with_previous(provider, model, level, None, None).await.map(|(current, _, _)| current)
     }
 
-    pub(crate) async fn apply_model_with_previous(&self, provider: &str, model: &str, level: &str, mut cancelled: Option<watch::Receiver<bool>>) -> Result<(Value, Value), BrainError> {
+    pub(crate) async fn apply_model_with_previous(&self, provider: &str, model: &str, level: &str, mut cancelled: Option<watch::Receiver<bool>>, started: Option<Arc<std::sync::atomic::AtomicBool>>) -> Result<(Value, Value, tokio::sync::OwnedMutexGuard<()>), BrainError> {
         let guard = self.ask_lock.clone().try_lock_owned()
             .map_err(|_| BrainError::Command("brain is busy; retry shortly".into()))?;
         let client = self.clone();
@@ -463,7 +463,6 @@ impl BrainClient {
         let (provider, model, level) = (provider.to_owned(), model.to_owned(), level.to_owned());
         tokio::spawn(async move {
             let result = async {
-                let _guard = guard;
                 let previous = tokio::select! {
                     biased;
                     _ = tx.closed() => return Err(BrainError::Closed),
@@ -471,24 +470,41 @@ impl BrainClient {
                     state = tokio::time::timeout(Duration::from_secs(5), client.idle_state(false)) => state.map_err(|_| BrainError::Timeout)??,
                 };
                 if tx.is_closed() || cancelled.as_ref().is_some_and(|cancelled| *cancelled.borrow()) { return Err(BrainError::Closed); }
+                if let Some(started) = started { started.store(true, Ordering::SeqCst); }
                 client.command(json!({"type":"set_model", "provider":provider, "modelId":model})).await?;
-                if let Err(error) = client.command(json!({"type":"set_thinking_level", "level":level})).await {
-                    if let (Some(provider), Some(model), Some(level)) = (previous["model"]["provider"].as_str(), previous["model"]["id"].as_str(), previous["thinkingLevel"].as_str()) {
-                        if let Err(restore) = client.command(json!({"type":"set_model", "provider":provider, "modelId":model})).await {
-                            return Err(BrainError::Command(format!("{error}; previous model restoration failed: {restore}")));
-                        }
-                        if let Err(restore) = client.command(json!({"type":"set_thinking_level", "level":level})).await {
-                            return Err(BrainError::Command(format!("{error}; previous level restoration failed: {restore}")));
-                        }
-                    } else { return Err(BrainError::Protocol(format!("{error}; previous model unavailable for restoration"))); }
-                    return Err(error);
+                let applied = async {
+                    client.command(json!({"type":"set_thinking_level", "level":level})).await?;
+                    let current = client.command(json!({"type":"get_state"})).await?;
+                    if current["model"]["provider"].as_str().is_none() || current["model"]["id"].as_str().is_none() || current["thinkingLevel"].as_str().is_none() {
+                        return Err(BrainError::Protocol("invalid brain state".into()));
+                    }
+                    Ok(current)
+                }.await;
+                match applied {
+                    Ok(current) => Ok((current, previous, guard)),
+                    Err(error) => {
+                        if let (Some(provider), Some(model), Some(level)) = (previous["model"]["provider"].as_str(), previous["model"]["id"].as_str(), previous["thinkingLevel"].as_str()) {
+                            if let Err(restore) = client.command(json!({"type":"set_model", "provider":provider, "modelId":model})).await {
+                                return Err(BrainError::Command(format!("{error}; previous model restoration failed: {restore}")));
+                            }
+                            if let Err(restore) = client.command(json!({"type":"set_thinking_level", "level":level})).await {
+                                return Err(BrainError::Command(format!("{error}; previous level restoration failed: {restore}")));
+                            }
+                        } else { return Err(BrainError::Protocol(format!("{error}; previous model unavailable for restoration"))); }
+                        Err(error)
+                    }
                 }
-                let current = client.command(json!({"type":"get_state"})).await?;
-                Ok((current, previous))
             }.await;
             let _ = tx.send(result);
         });
         rx.await.map_err(|_| BrainError::Closed)?
+    }
+
+    /// Restore while the caller still owns the model transaction's ask lock.
+    pub(crate) async fn restore_model_locked(&self, _guard: &tokio::sync::OwnedMutexGuard<()>, provider: &str, model: &str, level: &str) -> Result<Value, BrainError> {
+        self.command(json!({"type":"set_model", "provider":provider, "modelId":model})).await?;
+        self.command(json!({"type":"set_thinking_level", "level":level})).await?;
+        self.command(json!({"type":"get_state"})).await
     }
 
     pub async fn conversation_new(&self) -> Result<Value, BrainError> {

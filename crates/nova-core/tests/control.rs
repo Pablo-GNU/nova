@@ -501,6 +501,69 @@ async fn disconnected_model_set_does_not_apply() {
 }
 
 #[tokio::test]
+async fn model_transaction_survives_disconnect_after_mutation_starts() {
+    model_transaction_after_disconnect(false).await;
+}
+
+#[tokio::test]
+async fn failed_model_transaction_broadcasts_after_disconnect() {
+    model_transaction_after_disconnect(true).await;
+}
+
+async fn model_transaction_after_disconnect(fail_model: bool) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let mut observer = second_control(&tmp, &store, &server).await;
+    let (brain, fake) = tokio::io::duplex(8192); let (r, w) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r, w));
+    let (r, mut w) = tokio::io::split(fake); let mut lines = BufReader::new(r).lines();
+    let selection = nova_proto::ControlBrainModel { provider:"new".into(), model:"model".into(), level:"high".into() };
+    client.send(&Envelope::new("set-disconnect", "control", None, Message::ControlBrainModelSet(selection.clone()))).await.unwrap();
+    let mut state_calls = 0;
+    loop {
+        let cmd: serde_json::Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(3), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+        let kind = cmd["type"].as_str().unwrap();
+        if kind == "set_model" {
+            drop(client);
+            // Exceed the connection's 5 s request-drain timeout before completing the mutation.
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":cmd["id"],"success":!fail_model,"error":"model failed","data":{}})).as_bytes()).await.unwrap();
+            break;
+        }
+        let data = match kind {
+            "get_available_models" => serde_json::json!({"models":[{"provider":"new","id":"model","name":"M","reasoning":true}]}),
+            "get_available_thinking_levels" => serde_json::json!({"levels":["off","low","high"]}),
+            "get_state" => { state_calls += 1; serde_json::json!({"model":{"provider":"old","id":"model"},"thinkingLevel":"low","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}) },
+            _ => panic!("unexpected RPC {kind}"),
+        };
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":cmd["id"],"success":true,"data":data})).as_bytes()).await.unwrap();
+    }
+    assert!(state_calls >= 2);
+    if fail_model {
+        let cmd: serde_json::Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(3), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+        assert_eq!(cmd["type"], "get_state");
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":cmd["id"],"success":true,"data":{"model":{"provider":"old","id":"model"},"thinkingLevel":"low"}})).as_bytes()).await.unwrap();
+        let Event::Message(push) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut observer)).await.expect("failed transaction must broadcast actual state") else { panic!() };
+        assert!(matches!(push.message, Message::ControlBrainModelChanged(v) if v.provider == "old" && v.model == "model" && v.level == "low"));
+        assert!(std::fs::read(tmp.path().join("state/settings.json")).is_err());
+        assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "settings.brain_model.set"));
+        server.shutdown().await;
+        return;
+    }
+    for (kind, data) in [("set_thinking_level", serde_json::json!({})), ("get_state", serde_json::json!({"model":{"provider":"new","id":"model"},"thinkingLevel":"high","isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}))] {
+        let cmd: serde_json::Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(3), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+        assert_eq!(cmd["type"], kind);
+        w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":cmd["id"],"success":true,"data":data})).as_bytes()).await.unwrap();
+    }
+    let Event::Message(push) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut observer)).await.expect("detached transaction must broadcast") else { panic!() };
+    assert!(matches!(push.message, Message::ControlBrainModelChanged(v) if v == selection));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(tmp.path().join("state/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved["brain_model"], "new/model"); assert_eq!(saved["brain_thinking"], "high");
+    assert!(store.list_audit().unwrap().iter().any(|entry| entry.action == "settings.brain_model.set" && entry.outcome == "ok"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn brain_model_live_waits_for_idle_and_reports_state() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (tmp, store, server, mut client) = chat_fixture().await;
