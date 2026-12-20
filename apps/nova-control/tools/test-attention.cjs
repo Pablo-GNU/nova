@@ -1,5 +1,12 @@
 const assert = require('node:assert/strict');
 const {create} = require('../dist/attention.js');
+const fs = require('node:fs');
+const path = require('node:path');
+const html = fs.readFileSync(path.join(__dirname, '../dist/index.html'), 'utf8');
+const css = fs.readFileSync(path.join(__dirname, '../dist/app.css'), 'utf8');
+assert.match(html, /<nav class="conversation-actions"[^>]*>\s*<button id="attention-badge"[^>]*hidden>/);
+assert.match(html, /id="attention-dialog" class="attention-overlay mobile-sheet"/);
+assert.match(css, /\.platform-mobile[^\n]*#attention-badge[^\n]*min-width:\s*44px/);
 (async () => {
   const item = {id: 7, kind:'needs_you', node: 'n', session: 's', detail: 'Question?', options: ['yes', 'no']};
   let reject = true, calls = [];
@@ -28,6 +35,7 @@ const {create} = require('../dist/attention.js');
   elements['attention-free-text']={content:{firstElementChild:{cloneNode:makeForm}}};
   const handlers={}, sent=[]; let fails=true;
   const mounted=await require('../dist/attention.js').mount(doc, {list: async()=>({items:[item]}), answer: async(id,value)=>{sent.push([id,value]);if(fails)throw Error('refused');}}, async(type,cb)=>{handlers[type]=cb;});
+  assert.equal(elements['attention-badge'].hidden,false);
   assert.equal(elements['attention-badge'].textContent,'⚑ 1');
   elements['attention-badge'].handlers.click(); assert.equal(elements['attention-dialog'].hidden,false);
   elements['attention-close'].handlers.click(); assert.equal(elements['attention-dialog'].hidden,true);
@@ -41,6 +49,7 @@ const {create} = require('../dist/attention.js');
   row=elements['attention-items'].children[0]; let freeForm=row.children[2]; let freeInput=freeForm.querySelector('input');
   freeInput.value='answer'; freeInput.focus(); freeInput.setSelectionRange(1,4,'forward');
   handlers['attention-changed']({payload:{item:{id:9,kind:'needs_you',node:'n',session:'other',options:['yes']}}});
+  assert.equal(elements['attention-badge'].hidden,false); assert.equal(elements['attention-badge'].textContent,'⚑ 2');
   freeForm=elements['attention-items'].children[0].children[2]; freeInput=freeForm.querySelector('input');
   assert.equal(freeInput.value,'answer'); assert.equal(doc.activeElement,freeInput,'focus survives another notification'); assert.deepEqual([freeInput.selectionStart,freeInput.selectionEnd,freeInput.selectionDirection],[1,4,'forward']);
   fails=true; freeForm.handlers.submit({preventDefault(){}}); await new Promise(resolve=>setImmediate(resolve));

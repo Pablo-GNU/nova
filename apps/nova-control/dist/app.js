@@ -189,6 +189,7 @@ function voiceCommand(command, token) {
     if (voiceHeld?.token === token) {
       if (voiceHeld.source === 'pointer' && mic.hasPointerCapture(voiceHeld.pointerId)) mic.releasePointerCapture(voiceHeld.pointerId);
       voiceHeld = null;
+      mic.classList.remove('voice-held');
     }
     const message = error?.message || String(error);
     if (message !== 'Grabación cancelada.') voiceState({state:'error', message});
@@ -198,7 +199,13 @@ function startVoice(source, pointerId) {
   if (voiceHeld) return;
   const token = ++voiceToken;
   voiceHeld = {source, pointerId, token};
-  if (source === 'pointer') mic.setPointerCapture(pointerId);
+  mic.classList.add('voice-held');
+  if (source === 'pointer') {
+    if (document.documentElement?.classList.contains('platform-mobile')) {
+      // Touch may be implicitly captured before pointerdown; release it so leave ends the hold.
+      if (mic.hasPointerCapture(pointerId)) mic.releasePointerCapture(pointerId);
+    } else mic.setPointerCapture(pointerId);
+  }
   voiceCommand('voice_listen_start', token);
 }
 function endVoice(source, cancel, pointerId) {
@@ -206,6 +213,7 @@ function endVoice(source, cancel, pointerId) {
   const {token} = voiceHeld;
   if (source === 'pointer' && mic.hasPointerCapture(voiceHeld.pointerId)) mic.releasePointerCapture(voiceHeld.pointerId);
   voiceHeld = null;
+  mic.classList.remove('voice-held');
   if (cancel) voiceCommand('voice_listen_cancel', token);
   else voiceCommand('voice_listen_stop', token);
 }
@@ -213,6 +221,9 @@ if (mic) {
   mic.addEventListener('pointerdown', event => { if (event.button !== 0) return; event.preventDefault(); startVoice('pointer', event.pointerId); });
   mic.addEventListener('pointerup', event => endVoice('pointer', false, event.pointerId));
   mic.addEventListener('pointercancel', event => endVoice('pointer', true, event.pointerId));
+  mic.addEventListener('pointerleave', event => { if (document.documentElement?.classList.contains('platform-mobile')) endVoice('pointer', false, event.pointerId); });
+  mic.addEventListener('contextmenu', event => event.preventDefault());
+  mic.addEventListener('selectstart', event => event.preventDefault());
   document.addEventListener('keyup', event => { if (event.code === 'Space' || event.key === ' ' || event.key === 'Control') endVoice('keyboard', false); });
   window.addEventListener('blur', () => { if (voiceHeld) endVoice(voiceHeld.source, true); });
   voiceState({state:'idle'});

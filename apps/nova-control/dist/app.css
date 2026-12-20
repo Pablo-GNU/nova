@@ -20,7 +20,7 @@ textarea,input:not([type]),input:is([type="text"],[type="search"],[type="email"]
 .settings-persona{border:3px solid var(--ink);margin:16px 0 0;padding:12px;background:var(--paper);box-shadow:4px 4px 0 var(--ink)}.settings-persona legend{font-weight:900}.settings-persona label{display:inline-flex;align-items:center;gap:6px;margin:6px 16px 6px 0;font-weight:800}.settings-persona input{appearance:none;width:20px;height:20px;border:3px solid var(--ink);background:var(--paper)}.settings-persona input:checked{background:var(--accent);box-shadow:inset 0 0 0 3px var(--paper)}.settings-persona input:disabled{opacity:.5}.settings-persona input:focus-visible{outline:3px solid var(--hot);outline-offset:2px}.settings-persona p{margin:8px 0 0}
 button{cursor:pointer!important}
 .composer textarea.input{display:block;width:calc(100% - 122px);margin-right:107px;resize:none;border:0;background:transparent;color:var(--ink);font-family:inherit}
-#chat-mic{position:absolute;z-index:2;right:57px;top:17px;width:37px;height:37px;padding:0;border:3px solid var(--ink);color:var(--ink);background:radial-gradient(var(--dot) 1px,transparent 1.5px) 0 0/5px 5px,var(--accent);box-shadow:3px 3px 0 var(--ink);font:bold 19px system-ui;touch-action:none}
+#chat-mic{position:absolute;z-index:2;right:57px;top:17px;width:37px;height:37px;padding:0;border:3px solid var(--ink);color:var(--ink);background:radial-gradient(var(--dot) 1px,transparent 1.5px) 0 0/5px 5px,var(--accent);box-shadow:3px 3px 0 var(--ink);font:bold 19px system-ui;touch-action:none;-webkit-touch-callout:none;user-select:none;-webkit-user-select:none}
 #chat-mic.voice-listening{background-color:var(--hot);transform:translate(2px,2px);box-shadow:1px 1px 0 var(--ink)}
 #chat-mic.voice-transcribing,#chat-mic.voice-speaking{background-color:var(--paper)}
 .voice-status:not(:empty){position:absolute;z-index:8;right:0;bottom:100%;margin:0 0 5px;max-width:100%;font-size:12px;line-height:1.2}
@@ -77,6 +77,8 @@ button{cursor:pointer!important}
 .platform-mobile .composer textarea.input{font-size:16px;min-height:44px;margin:12px 112px 12px 12px;width:calc(100% - 124px)}
 .platform-mobile #chat-mic,.platform-mobile .send{width:44px;height:44px;top:12px}
 .platform-mobile #chat-mic{right:62px}
+.platform-mobile #chat-mic.voice-held{background-color:var(--hot);transform:translate(2px,2px);box-shadow:1px 1px 0 var(--ink)}
+.platform-mobile #attention-badge{min-width:44px;min-height:44px;flex-shrink:0}
 .platform-mobile .send{right:10px}
 .platform-mobile .led{bottom:88px;left:12px}
 .platform-mobile .mobile-sheet{position:fixed;inset:auto 0 auto;top:var(--mobile-viewport-top,0px);height:var(--mobile-viewport-height,100%);padding:0;display:flex}
