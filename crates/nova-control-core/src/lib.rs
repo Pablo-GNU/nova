@@ -81,6 +81,14 @@ pub struct Paired {
     pub core_addr: String,
 }
 
+/// Default control identity for a given operating system.
+pub fn identity_for_os(os: &str) -> &'static str {
+    if os == "ios" { "nova-control-ios" } else { "nova-control" }
+}
+
+/// Default identity for this platform.
+pub fn identity() -> &'static str { identity_for_os(std::env::consts::OS) }
+
 fn info(name: &str) -> ClientInfo {
     ClientInfo {
         name: name.into(),
@@ -129,7 +137,7 @@ pub fn status(dir: &Path) -> Result<Status, PairError> {
 
 /// Create or load the identity under nova-pair's state lock and return its fingerprint.
 pub fn fingerprint(dir: &Path) -> Result<String, PairError> {
-    Ok(PairingClient::open(dir, App::Control, info("nova-control"))?.fingerprint())
+    Ok(PairingClient::open(dir, App::Control, info(identity()))?.fingerprint())
 }
 
 /// Reset a binding using nova-pair's locked reset operation.

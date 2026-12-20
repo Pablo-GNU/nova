@@ -309,7 +309,7 @@ impl ControlClient {
         ) {
             return Err(ClientError::Offline);
         }
-        let identity = PairingClient::open(dir, App::Control, crate::info("nova-control"))
+        let identity = PairingClient::open(dir, App::Control, crate::info(crate::identity()))
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
         let creds = identity
             .bound_credentials()

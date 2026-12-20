@@ -311,7 +311,7 @@ where F: FnOnce() -> Fut, Fut: std::future::Future<Output = ()> {
 }
 
 #[cfg(target_os = "ios")]
-fn pairing_address(endpoint: &str) -> Option<String> {
+fn pairing_addresses(endpoint: &str) -> Option<(Option<String>, Option<String>)> {
     use std::net::{Ipv4Addr, SocketAddr};
     let port = endpoint.parse::<SocketAddr>().ok()?.port();
     let mut list = std::ptr::null_mut();
@@ -326,18 +326,25 @@ fn pairing_address(endpoint: &str) -> Option<String> {
             if item.ifa_flags & libc::IFF_UP as u32 != 0 && !item.ifa_addr.is_null()
                 && (*item.ifa_addr).sa_family as i32 == libc::AF_INET {
                 let addr = &*(item.ifa_addr as *const libc::sockaddr_in);
-                addresses.push(Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()));
+                if !item.ifa_name.is_null() {
+                    let name = std::ffi::CStr::from_ptr(item.ifa_name).to_string_lossy().into_owned();
+                    addresses.push((name, Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes())));
+                }
             }
             current = item.ifa_next;
         }
         if !list.is_null() { libc::freeifaddrs(list); }
     }
-    nova_control_app::pairing_ipv4(&addresses).map(|ip| format!("{ip}:{port}"))
+    Some((nova_control_app::pairing_ipv4(&addresses).map(|ip| format!("{ip}:{port}")),
+        nova_control_app::tailscale_ipv4(&addresses).map(|ip| format!("{ip}:{port}"))))
 }
 
 fn pairing_payload(fingerprint: &str, endpoint: &str) -> Value {
     #[cfg(target_os = "ios")]
-    { json!({"active":true,"fingerprint":fingerprint,"endpoint":endpoint,"ios":true,"phone_endpoint":pairing_address(endpoint)}) }
+    {
+        let (phone, tailscale) = pairing_addresses(endpoint).unwrap_or_default();
+        json!({"active":true,"fingerprint":fingerprint,"endpoint":endpoint,"ios":true,"phone_endpoint":phone,"tailscale_endpoint":tailscale})
+    }
     #[cfg(not(target_os = "ios"))]
     { json!({"active":true,"fingerprint":fingerprint,"endpoint":endpoint}) }
 }
@@ -362,7 +369,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             pairing_payload(&fingerprint, &settings.listen.to_string()),
         );
         let handle = app.clone();
-        nova_control_core::pair(&dir, settings.listen, "nova-control", move |announcement| {
+        nova_control_core::pair(&dir, settings.listen, nova_control_core::identity(), move |announcement| {
             publish(&handle, "pairing", pairing_payload(&announcement.fingerprint, &announcement.endpoint));
         }).await.map_err(|e| e.to_string())?;
     }
