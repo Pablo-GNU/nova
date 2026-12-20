@@ -19,20 +19,31 @@ fn session() -> *mut AnyObject {
 
 pub enum PermissionError { Denied, Unavailable }
 
-pub fn request_record_permission() -> Result<(), PermissionError> {
+pub fn request_record_permission() -> Result<bool, PermissionError> {
+    // AVAudioSessionRecordPermissionUndetermined = 'undt'.
+    let permission: usize = unsafe { msg_send![session(), recordPermission] };
+    let undetermined = permission == 0x756e6474;
     let (tx, rx) = mpsc::sync_channel(1);
     let callback = RcBlock::new(move |granted: Bool| {
         let _ = tx.send(granted.as_bool());
     });
     unsafe { let _: () = msg_send![session(), requestRecordPermission: &*callback]; }
     match rx.recv_timeout(PERMISSION_TIMEOUT) {
-        Ok(true) => Ok(()),
+        Ok(true) => Ok(undetermined),
         Ok(false) => Err(PermissionError::Denied),
         Err(_) => Err(PermissionError::Unavailable),
     }
 }
 
-fn configure_session() -> Result<(), ()> {
+fn session_error(step: &str, error: *mut AnyObject) -> String {
+    if error.is_null() { return format!("{step}: error desconocido"); }
+    unsafe {
+        let description: *mut objc2_foundation::NSString = msg_send![error, localizedDescription];
+        if description.is_null() { format!("{step}: error desconocido") } else { format!("{step}: {}", &*description) }
+    }
+}
+
+fn configure_session() -> Result<(), String> {
     // AVAudioSessionCategoryOptionAllowBluetooth = 1 << 2;
     // AVAudioSessionCategoryOptionDefaultToSpeaker = 1 << 3;
     // AVAudioSessionCategoryOptionAllowBluetoothA2DP = 1 << 5.
@@ -40,11 +51,11 @@ fn configure_session() -> Result<(), ()> {
     let mut error: *mut AnyObject = std::ptr::null_mut();
     unsafe {
         let ok: Bool = msg_send![session, setCategory: ns_string!("AVAudioSessionCategoryPlayAndRecord") withOptions: 44usize error: &mut error];
-        if !ok.as_bool() { return Err(()); }
+        if !ok.as_bool() { return Err(session_error("setCategory", error)); }
         let ok: Bool = msg_send![session, setMode: ns_string!("AVAudioSessionModeVoiceChat") error: &mut error];
-        if !ok.as_bool() { return Err(()); }
+        if !ok.as_bool() { return Err(session_error("setMode", error)); }
         let ok: Bool = msg_send![session, setActive: Bool::YES error: &mut error];
-        if !ok.as_bool() { return Err(()); }
+        if !ok.as_bool() { return Err(session_error("setActive", error)); }
     }
     Ok(())
 }
@@ -60,8 +71,12 @@ fn deactivate_session() {
 
 static REFS: super::audio_session_refs::SessionRefs = super::audio_session_refs::SessionRefs::new();
 
-pub fn acquire_session() -> Result<super::audio_session_refs::SessionGuard<'static>, ()> {
+pub fn acquire_session() -> Result<super::audio_session_refs::SessionGuard<'static>, String> {
     REFS.acquire(configure_session, &deactivate_session)
+}
+
+pub fn restart_session() -> Result<(), String> {
+    REFS.restart(deactivate_session, configure_session)
 }
 
 pub fn prepare_playback_route() -> Result<String, String> {

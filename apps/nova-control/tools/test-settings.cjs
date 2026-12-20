@@ -10,6 +10,8 @@ assert.match(html, /class="settings-panel comic-panel"/);
 assert.match(html, /Personalidad del cerebro/);
 assert.match(html, /Respuestas habladas/);
 assert.match(html, /id="settings-test-tone"[^>]*>Probar sonido<\/button>/);
+assert.match(html, /id="settings-test-microphone"[^>]*>Probar micrófono<\/button>/);
+assert.match(html, /id="settings-microphone-diagnostic"/);
 assert.match(html, /id="settings-tone-diagnostic"/);
 assert.match(html, /Micrófono/);
 assert.match(html, /Altavoz/);
@@ -35,7 +37,7 @@ class Element {
   insertAdjacentElement(_position, element) { nodes[element.id] = element; }
   focus() { document.activeElement = this; }
 }
-const ids = ['settings-core-alternative','settings-core-alternative-save','settings-widget-row','settings-autostart-row','settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-voice','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error','settings-input','settings-output','settings-refresh-devices','settings-test-tone','settings-tone-diagnostic','settings-brain-model','settings-brain-level','settings-brain-apply','settings-brain-status'];
+const ids = ['settings-core-alternative','settings-core-alternative-save','settings-widget-row','settings-autostart-row','settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-voice','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error','settings-input','settings-output','settings-refresh-devices','settings-test-tone','settings-tone-diagnostic','settings-test-microphone','settings-microphone-diagnostic','settings-brain-model','settings-brain-level','settings-brain-apply','settings-brain-status'];
 const nodes = Object.fromEntries(ids.map(id => [id, new Element()]));
 nodes['settings-dialog'].hidden = true;
 const document = {activeElement: nodes['settings-open'], handlers: {}, getElementById: id => nodes[id], createElement: () => new Element(), addEventListener(name, fn) { this.handlers[name] = fn; }};
@@ -51,6 +53,7 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
       if (args.address && !/^\d+\.\d+\.\d+\.\d+:\d+$/.test(args.address)) throw 'Dirección inválida. Usa host:puerto.';
       savedAddress = args.address; return;
     }
+    if (name === 'voice_test_microphone') return {input_device:'Mic', sample_rate:48000, channels:1, sample_format:'F32', peak:0.5, result:'ok'};
     if (name === 'voice_test_tone') return {platform:'ios', output_device:'Speaker', sample_rate:48000, channels:2, sample_format:'F32', session:'category mode route', result:toneError ? 'output_play: failed' : 'ok'};
     if (name === 'voice_devices') return {inputs: ['Mic A'], outputs: ['Speaker A'], input: 'Mic A', output: 'missing', input_error: null, output_error: null, missing_notice: 'fallback notice'};
     if (name === 'persona_get') return 'gentleman';
@@ -65,6 +68,8 @@ vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {win
   assert.equal(nodes['settings-autostart-row'].hidden, false);
   assert.equal(nodes['settings-autostart'].checked, false);
   assert.equal(nodes['settings-voice'].checked, false);
+  await nodes['settings-test-microphone'].handlers.click();
+  for (const value of ['Mic', '48000', '1', 'F32', '0.5', 'ok']) assert(nodes['settings-microphone-diagnostic'].textContent.includes(value));
   await nodes['settings-test-tone'].handlers.click();
   for (const value of ['ios', 'Speaker', '48000', '2', 'F32', 'category mode route', 'ok']) assert(nodes['settings-tone-diagnostic'].textContent.includes(value));
   toneError = true; await nodes['settings-test-tone'].handlers.click();

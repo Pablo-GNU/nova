@@ -1,6 +1,11 @@
 //! Device-independent PCM conversion and bounded playback buffering.
 use std::collections::VecDeque;
 
+/// Peak magnitude of signed PCM, normalized to the range 0–1.
+pub fn peak_level(samples: &[i16]) -> f32 {
+    samples.iter().map(|&sample| (sample as i32).abs()).max().unwrap_or(0) as f32 / 32768.0
+}
+
 /// One second of 440 Hz mono PCM for output diagnostics.
 pub fn test_tone(rate: u32) -> Vec<i16> {
     (0..rate).map(|i| ((i as f64 * std::f64::consts::TAU * 440.0 / rate as f64).sin() * 16000.0) as i16).collect()
@@ -156,6 +161,13 @@ impl JitterBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peak_level_handles_silence_and_signed_extremes() {
+        assert_eq!(peak_level(&[]), 0.0);
+        assert_eq!(peak_level(&[0, 16384, -8192]), 0.5);
+        assert_eq!(peak_level(&[i16::MIN, i16::MAX]), 1.0);
+    }
 
     #[test]
     fn test_tone_is_one_second_at_440_hz() {

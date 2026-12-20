@@ -5,6 +5,13 @@ pub struct SessionRefs(Mutex<usize>);
 impl SessionRefs {
     pub const fn new() -> Self { Self(Mutex::new(0)) }
 
+    #[cfg(target_os = "ios")]
+    pub fn restart<E>(&self, stop: impl FnOnce(), start: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        let _count = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        stop();
+        start()
+    }
+
     pub fn acquire<'a, E>(&'a self, start: impl FnOnce() -> Result<(), E>, stop: &'a dyn Fn()) -> Result<SessionGuard<'a>, E> {
         let mut count = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if *count == 0 { start()?; }
