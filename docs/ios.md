@@ -1,0 +1,16 @@
+# iOS feasibility spike
+
+This workflow checks selected Rust packages for iOS and builds the crypto packages in release mode. It does not produce an IPA or require an Apple Developer account or code signing.
+
+## Connect the repository
+
+1. Sign in to Codemagic and connect GitHub under your team integrations. Authorize the Codemagic GitHub app to access the private `Pablo-GNU/nova` repository; a repository owner may need to grant access.
+2. In Codemagic, add an application, select GitHub and `Pablo-GNU/nova`, and use the repository's `codemagic.yaml` configuration. Ensure the branch you select contains that file.
+
+## Run the spike
+
+1. Open the application in Codemagic and choose **Start new build**.
+2. Select the branch containing `codemagic.yaml` and the **iOS feasibility spike** (`ios-spike`) workflow, then start the build. The workflow has no automatic push trigger.
+3. Open the completed build and find `spike.log` under build artifacts. It contains the full output of the `cargo check` step; the other steps' output is in the build log. If setup fails before the check starts, `spike.log` will not exist.
+
+A successful build means both the iOS cargo check and the release build of `nova-pki` and `nova-pair` completed successfully. A failed build means at least one step failed: inspect the failed step's build log and, for check failures, `spike.log`. The release build exercises the iOS native crypto build, but does not by itself prove a final iOS app or IPA links or runs on a device.

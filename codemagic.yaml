@@ -1,0 +1,38 @@
+workflows:
+  ios-spike:
+    name: iOS feasibility spike
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    environment:
+      xcode: latest
+    cache:
+      cache_paths:
+        - ~/.cargo/registry
+        - ~/.cargo/git
+    scripts:
+      - name: Install Rust and iOS targets
+        script: |
+          set -eu
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          fi
+          . "$HOME/.cargo/env"
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          rustup --version
+          rustc --version
+          cargo --version
+          xcodebuild -version
+      - name: Check iOS workspace packages
+        script: |
+          set -eo pipefail
+          . "$HOME/.cargo/env"
+          cd "$CM_BUILD_DIR"
+          cargo check --locked --target aarch64-apple-ios -p nova-pki -p nova-pair -p nova-link -p nova-proto -p nova-control-core -p nova-control-app 2>&1 | tee spike.log
+      - name: Build iOS crypto packages
+        script: |
+          set -eu
+          . "$HOME/.cargo/env"
+          cd "$CM_BUILD_DIR"
+          cargo build --locked --release --target aarch64-apple-ios -p nova-pki -p nova-pair
+    artifacts:
+      - spike.log
