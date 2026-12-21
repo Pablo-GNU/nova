@@ -1,0 +1,36 @@
+const assert = require('node:assert/strict');
+const {mount} = require('../dist/desktop-control.js');
+class Element {
+  constructor() { this.children=[]; this.handlers={}; this.hidden=true; this.textContent=''; }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children=nodes; }
+  addEventListener(name, fn) { this.handlers[name]=fn; }
+  setAttribute() {}
+}
+(async () => {
+  const ids=['desktop-dialog','desktop-request','desktop-time','desktop-allow','desktop-reject','desktop-banner','desktop-active','desktop-stop-all','desktop-status'];
+  const elements=Object.fromEntries(ids.map(id=>[id,new Element()]));
+  const doc={getElementById:id=>elements[id],createElement:()=>new Element(),addEventListener(){}};
+  const handlers={}, calls=[];
+  const pending={request_id:42,node:'equipo',controller:'Nova',expires_ms:121000};
+  const active=[{node:'uno',controller:'Nova'},{node:'dos',controller:'gentle'}];
+  const view=await mount(doc,{snapshot:async()=>({pending:[pending],active}),answer:async(...a)=>calls.push(['answer',...a]),stop:async(...a)=>calls.push(['stop',...a])},async(name,cb)=>{handlers[name]=cb;},{now:()=>1000,interval:()=>{}});
+  assert.equal(elements['desktop-dialog'].hidden,false);
+  assert.equal(elements['desktop-request'].textContent,'Nova quiere controlar equipo');
+  assert.match(elements['desktop-time'].textContent,/2:00/);
+  assert.equal(elements['desktop-banner'].hidden,false);
+  assert.equal(elements['desktop-active'].children.length,2);
+  assert.match(elements['desktop-active'].children[0].children[0].textContent,/uno.*Nova/);
+  assert.equal(elements['desktop-stop-all'].hidden,false);
+  elements['desktop-allow'].handlers.click(); await new Promise(setImmediate);
+  elements['desktop-reject'].handlers.click(); await new Promise(setImmediate);
+  elements['desktop-active'].children[0].children[1].handlers.click(); await new Promise(setImmediate);
+  elements['desktop-stop-all'].handlers.click(); await new Promise(setImmediate);
+  assert.deepEqual(calls,[['answer',42,true],['answer',42,false],['stop','uno'],['stop',null]]);
+  handlers['desktop-changed']({payload:{pending:[],active:[active[0]]}});
+  assert.equal(elements['desktop-dialog'].hidden,true); assert.equal(elements['desktop-stop-all'].hidden,true);
+  handlers['desktop-changed']({payload:{pending:[],active:[]}});
+  assert.equal(elements['desktop-banner'].hidden,true);
+  assert.ok(view);
+  console.log('desktop control snapshot and actions passed');
+})().catch(error=>{console.error(error);process.exitCode=1;});
