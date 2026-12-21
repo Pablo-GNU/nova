@@ -158,7 +158,17 @@ fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Va
             ("act", json!({"node":node,"token":args["token"],"request":{"type":kind,"payload":payload}}))
         }
     };
-    let result = ipc_call(dir, caller, op, payload)?;
+    let result = loop {
+        match ipc_call(dir, caller, op, payload.clone()) {
+            Ok(result) if name != "desktop_wait" || result["queued"] != true => break result,
+            Ok(_) => {},
+            // A bounded daemon wait can expire while the ticket is still in core's queue.
+            Err(error) if name == "desktop_wait" && error == "timeout: desktop call timed out" => {},
+            Err(error) => return Err(error),
+        }
+        // A core may report queue status immediately rather than holding the call.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    };
     if name == "desktop_click" {
         return ipc_call(dir, caller, "act", json!({"node":node,"token":args["token"],"request":{"type":"desktop.pointer.click","payload":{"button":args.get("button").cloned().unwrap_or(json!("left")),"count":args.get("count").cloned().unwrap_or(json!(1))}}}));
     }
@@ -167,22 +177,62 @@ fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Va
 
 #[cfg(unix)]
 fn ipc_call(dir: &Path, caller: &str, op: &str, args: Value) -> Result<Value, String> {
-    use std::{io::Read, os::unix::net::UnixStream, time::Duration};
+    use std::{io::Read, os::unix::net::UnixStream};
     let mut stream = UnixStream::connect(dir.join("desktop.sock")).map_err(|e| e.to_string())?;
-    stream.set_read_timeout(Some(Duration::from_secs(155))).map_err(|e| e.to_string())?;
-    stream.set_write_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+    configure_stream(&stream, op, &args)?;
     writeln!(stream, "{}", json!({"caller":caller,"op":op,"args":args})).map_err(|e| e.to_string())?;
     let mut line = Vec::new();
     io::BufReader::new(stream).take(MAX_LINE + 1).read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
     if line.len() as u64 > MAX_LINE || line.last() != Some(&b'\n') { return Err("invalid daemon response".into()); }
     let response: Value = serde_json::from_slice(&line).map_err(|e| e.to_string())?;
+    parse_response(response)
+}
+
+#[cfg(unix)]
+fn configure_stream(stream: &std::os::unix::net::UnixStream, op: &str, args: &Value) -> Result<(), String> {
+    use std::time::Duration;
+    let deadline = nova_client::desktop_ipc::call_timeout(op, args) + Duration::from_secs(5);
+    stream.set_read_timeout(Some(deadline)).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn parse_response(response: Value) -> Result<Value, String> {
     if response["ok"] == true { return response.get("result").cloned().ok_or_else(|| "missing desktop result".into()); }
     let code = response["error"]["code"].as_str().unwrap_or("internal");
     let message = response["error"]["message"].as_str().unwrap_or("desktop request failed");
     Err(match code { "busy" => "otra captura en curso; reintenta en un momento".into(), "no_session" => "la sesión de escritorio ya no está activa".into(), _ => format!("{code}: {message}") })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn ipc_call(_dir: &Path, caller: &str, op: &str, args: Value) -> Result<Value, String> {
+    let deadline = nova_client::desktop_ipc::call_timeout(op, &args) + std::time::Duration::from_secs(5);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let response = runtime.block_on(nova_client::desktop_ipc::windows::exchange(json!({"caller":caller,"op":op,"args":args}), deadline))?;
+    parse_response(response)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn ipc_call(_dir: &Path, _caller: &str, _op: &str, _args: Value) -> Result<Value, String> {
-    Err("desktop IPC is not yet supported on Windows".into())
+    Err("desktop IPC is unsupported on this platform".into())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{os::unix::net::UnixStream, time::Duration};
+
+    #[test]
+    fn ipc_read_deadline_matches_each_call() {
+        let (stream, _) = UnixStream::pair().unwrap();
+        for (op, args, expected) in [
+            ("wait", json!({"ticket":"t"}), 125),
+            ("act", json!({"request":{"type":"desktop.exec","payload":{"request":{"timeout_secs":3600}}}}), 3620),
+            ("act", json!({"request":{"type":"desktop.exec","payload":{"request":{"timeout_secs":null}}}}), 80),
+            ("open", json!({}), 155),
+        ] {
+            configure_stream(&stream, op, &args).unwrap();
+            assert_eq!(stream.read_timeout().unwrap(), Some(Duration::from_secs(expected)));
+        }
+    }
 }

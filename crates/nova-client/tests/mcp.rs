@@ -11,6 +11,9 @@ async fn desktop_tools_forward_to_fake_daemon() {
         let fake = tokio::spawn(async move {
             for (op, expected, result) in [
                 ("open", json!({"node":"win","controller":"agent — test"}), json!({"queued":true,"ticket":"t","position":2})),
+                ("wait", json!({"ticket":"t"}), json!({"__timeout":true})),
+                ("wait", json!({"ticket":"t"}), json!({"queued":true,"ticket":"t","position":2})),
+                ("wait", json!({"ticket":"t"}), json!({"queued":true,"ticket":"t","position":1})),
                 ("wait", json!({"ticket":"t"}), json!({"token":"s"})),
                 ("act", json!({"node":"win","token":"s","request":{"type":"desktop.screenshot","payload":{"display":0,"max_dimension":null}}}), json!({"png":"aGVsbG8=","width":1,"height":2})),
                 ("act", json!({"node":"win","token":"s","request":{"type":"desktop.pointer.move","payload":{"x":1,"y":2}}}), json!({"ok":true})),
@@ -29,7 +32,8 @@ async fn desktop_tools_forward_to_fake_daemon() {
                 BufReader::new(r).read_line(&mut line).await.unwrap();
                 let request: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(request, json!({"caller":"agent","op":op,"args":expected}));
-                w.write_all(format!("{}\n", json!({"ok":true,"result":result})).as_bytes()).await.unwrap();
+                let reply = if result["__timeout"] == true { json!({"ok":false,"error":{"code":"timeout","message":"desktop call timed out"}}) } else { json!({"ok":true,"result":result}) };
+                w.write_all(format!("{}\n", reply).as_bytes()).await.unwrap();
             }
         });
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))

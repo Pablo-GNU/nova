@@ -331,10 +331,8 @@ where
     }
     let (tx, mut rx) = mpsc::channel(outbound_capacity);
     let ipc = if let Some(dir) = state_dir {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         { Some(crate::desktop_ipc::Broker::start(dir, &credentials.node_id, tx.clone(), online.subscribe())?) }
-        #[cfg(windows)]
-        { if let Err(error) = crate::desktop_ipc::Broker::start(dir, &credentials.node_id, tx.clone(), online.subscribe()) { eprintln!("{error}"); } None }
         #[cfg(not(any(unix, windows)))]
         { let _ = dir; None }
     } else { None };

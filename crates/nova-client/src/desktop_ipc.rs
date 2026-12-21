@@ -8,6 +8,21 @@ use tokio::sync::{mpsc, oneshot};
 const MAX_REQUEST: u64 = 1024 * 1024;
 const MAX_CALLS: usize = 64;
 const TIMEOUT: Duration = Duration::from_secs(150);
+
+/// Time allowed for a single call, excluding the transport grace period.
+pub fn call_timeout(op: &str, args: &Value) -> Duration {
+    if op == "wait" { return Duration::from_secs(120); }
+    if op == "act" && args["request"]["type"] == "desktop.exec" {
+        let seconds = args["request"]["payload"]["request"]["timeout_secs"].as_u64().filter(|n| (1..=3600).contains(n)).unwrap_or(60);
+        return Duration::from_secs(seconds + 15);
+    }
+    TIMEOUT
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod windows;
+
 type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<NodeDesktopResult>>>>;
 
 #[derive(Deserialize)]
@@ -16,7 +31,7 @@ struct Request { caller: String, op: String, args: Value }
 
 pub(crate) struct Broker {
     pending: Pending,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     listener: tokio::task::JoinHandle<()>,
     #[cfg(unix)]
     path: std::path::PathBuf,
@@ -58,8 +73,10 @@ impl Broker {
     }
 
     #[cfg(windows)]
-    pub(crate) fn start(_dir: &Path, _node: &str, _outbound: mpsc::Sender<Envelope>, _online: tokio::sync::watch::Receiver<bool>) -> Result<Self, String> {
-        Err("desktop IPC is not yet supported on Windows".into())
+    pub(crate) fn start(_dir: &Path, node: &str, outbound: mpsc::Sender<Envelope>, online: tokio::sync::watch::Receiver<bool>) -> Result<Self, String> {
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let listener = windows::listen(node.to_owned(), outbound, online, pending.clone())?;
+        Ok(Self { pending, listener })
     }
 
     pub(crate) fn deliver(&self, result: NodeDesktopResult) {
@@ -74,17 +91,17 @@ impl Broker {
 impl Drop for Broker {
     fn drop(&mut self) {
         self.disconnect();
-        #[cfg(unix)] {
-            self.listener.abort();
-            let _ = std::fs::remove_file(&self.path);
-        }
+        #[cfg(any(unix, windows))]
+        self.listener.abort();
+        #[cfg(unix)]
+        { let _ = std::fs::remove_file(&self.path); }
     }
 }
 
-#[cfg(unix)]
-async fn serve_one(stream: tokio::net::UnixStream, node: String, outbound: mpsc::Sender<Envelope>, online: tokio::sync::watch::Receiver<bool>, pending: Pending) {
+#[cfg(any(unix, windows))]
+async fn serve_one<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(stream: S, node: String, outbound: mpsc::Sender<Envelope>, online: tokio::sync::watch::Receiver<bool>, pending: Pending) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    let (read, mut write) = stream.into_split();
+    let (read, mut write) = tokio::io::split(stream);
     let mut line = Vec::new();
     let read = BufReader::new(read);
     let response = match tokio::time::timeout(TIMEOUT, read.take(MAX_REQUEST + 1).read_until(b'\n', &mut line)).await {
@@ -102,13 +119,14 @@ async fn serve_one(stream: tokio::net::UnixStream, node: String, outbound: mpsc:
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn forward(request: Request, node: &str, outbound: mpsc::Sender<Envelope>, online: tokio::sync::watch::Receiver<bool>, pending: Pending) -> Value {
     let failure = |code: &str, message: &str| json!({"ok":false,"error":{"code":code,"message":message}});
     if !*online.borrow() { return failure("offline", "core is offline"); }
     let mut random = [0u8; 16];
     if aws_lc_rs::rand::fill(&mut random).is_err() { return failure("internal", "call id generation failed"); }
     let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let timeout = call_timeout(&request.op, &request.args);
     let call = NodeDesktopCall { call_id: id.clone(), caller: request.caller, op: request.op, args: request.args };
     let envelope = Envelope::new(id.clone(), node, None, Message::NodeDesktopCall(call));
     if envelope.refusal().is_some() { return failure("invalid", "invalid desktop IPC request"); }
@@ -122,12 +140,56 @@ async fn forward(request: Request, node: &str, outbound: mpsc::Sender<Envelope>,
         pending.lock().unwrap().remove(&id);
         return failure("offline", "core is offline or busy");
     }
-    let result = tokio::time::timeout(TIMEOUT, rx).await;
+    let result = tokio::time::timeout(timeout, rx).await;
     pending.lock().unwrap().remove(&id);
     match result {
         Ok(Ok(result)) if result.ok => json!({"ok":true,"result":result.result}),
         Ok(Ok(result)) => json!({"ok":false,"error":result.error}),
         Ok(Err(_)) => failure("offline", "core disconnected"),
         Err(_) => failure("timeout", "desktop call timed out"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_call_timeout_boundaries() {
+        let exec = |seconds: Value| json!({"request":{"type":"desktop.exec","payload":{"request":{"timeout_secs":seconds}}}});
+        assert_eq!(call_timeout("wait", &json!({"ticket":"t"})), Duration::from_secs(120));
+        assert_eq!(call_timeout("act", &exec(json!(1))), Duration::from_secs(16));
+        assert_eq!(call_timeout("act", &exec(json!(3600))), Duration::from_secs(3615));
+        assert_eq!(call_timeout("act", &exec(Value::Null)), Duration::from_secs(75));
+        assert_eq!(call_timeout("act", &json!({"request":{"type":"desktop.screenshot"}})), Duration::from_secs(150));
+        assert_eq!(call_timeout("open", &json!({})), Duration::from_secs(150));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn forward_enforces_each_deadline() {
+        for (op, args, seconds) in [
+            ("wait", json!({"ticket":"t"}), 120),
+            ("act", json!({"request":{"type":"desktop.exec","payload":{"request":{"timeout_secs":3600}}}}), 3615),
+            ("act", json!({"request":{"type":"desktop.exec","payload":{"request":{"timeout_secs":null}}}}), 75),
+            ("open", json!({"node":"n","controller":"c"}), 150),
+        ] {
+            let (outbound, mut calls) = mpsc::channel(1);
+            let (_online, state) = watch_channel();
+            let pending = Arc::new(Mutex::new(HashMap::new()));
+            let request = Request { caller: "agent".into(), op: op.into(), args };
+            let task = tokio::spawn(forward(request, "node", outbound, state, pending.clone()));
+            assert!(matches!(calls.recv().await.unwrap().message, Message::NodeDesktopCall(_)));
+            tokio::time::advance(Duration::from_secs(seconds - 1)).await;
+            assert!(!task.is_finished(), "{op} expired too early");
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert_eq!(task.await.unwrap()["error"]["code"], "timeout");
+            assert!(pending.lock().unwrap().is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    fn watch_channel() -> (tokio::sync::watch::Sender<bool>, tokio::sync::watch::Receiver<bool>) {
+        tokio::sync::watch::channel(true)
     }
 }

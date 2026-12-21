@@ -126,7 +126,15 @@ fn execute(cli: Cli) -> Result<(), String> {
         runtime.block_on(nova_client::stdio::serve())?;
         return Ok(());
     }
-    let dir = state_dir(cli.state_dir)?;
+    let dir = match state_dir(cli.state_dir) {
+        #[cfg(windows)]
+        Err(_) if matches!(cli.command, Command::Run { .. } | Command::Mcp { .. }) => {
+            std::env::var_os("USERPROFILE").filter(|home| !home.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/state/nova-client"))
+                .ok_or("cannot determine state directory; use --state-dir")?
+        }
+        result => result?,
+    };
     match cli.command {
         Command::Mcp { caller } => {
             let caller = match caller {
