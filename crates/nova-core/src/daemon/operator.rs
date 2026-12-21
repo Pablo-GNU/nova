@@ -17,6 +17,7 @@ pub enum Op {
     Fs,
     Desktop,
     Schedule,
+    Email,
     Inventory,
     Session,
     Attention,
@@ -221,6 +222,7 @@ pub(super) mod server {
         speech: Arc<crate::services::speech::SpeechService>,
         desktop: Arc<Mutex<DesktopState>>,
         schedule_wake: Arc<tokio::sync::Notify>,
+        state_dir: std::path::PathBuf,
     ) {
         match stream.peer_cred() {
             Ok(cred) if same_uid(cred.uid(), rustix::process::geteuid().as_raw()) => {}
@@ -268,6 +270,26 @@ pub(super) mod server {
                             .or_else(|| brain.borrow().clone());
                         let status = *brain_status.borrow();
                         brain_ask(value, &shared, &mut writer, &mut shutdown, client, status).await;
+                        break;
+                    }
+                    if op == Some(Op::Email) {
+                        let dir = state_dir.clone();
+                        let request = value.clone();
+                        let handle = tokio::runtime::Handle::current();
+                        let response = tokio::task::spawn_blocking(move || {
+                            let store = match Store::open(dir.join("core.db")) {
+                                Ok(store) => store,
+                                Err(_) => return serde_json::json!({"id":request.get("id"),"ok":false,"error":{"code":"internal","message":"Almacenamiento no disponible"}}),
+                            };
+                            let actor = request.get("actor").and_then(Value::as_str).unwrap_or("operator");
+                            handle.block_on(super::super::email_ops::request(&store, &dir, &super::super::email_ops::NetworkFactory, &request, actor, now()))
+                        }).await.unwrap_or_else(|_| serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"internal","message":"Operación de correo fallida"}}));
+                        if let Some(id) = response["attention_id"].as_i64() {
+                            if let Ok(guard) = shared.lock() {
+                                if let Ok(item) = guard.0.get_attention(id) { crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]); }
+                            }
+                        }
+                        let _ = write_json(&mut writer, &response).await;
                         break;
                     }
                     if op == Some(Op::Schedule) {

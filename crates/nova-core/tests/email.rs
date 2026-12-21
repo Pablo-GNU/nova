@@ -10,6 +10,68 @@ fn input() -> EmailInput {
     }, password: Some("private-password".into()) }
 }
 
+#[derive(Clone)]
+struct FakeTransport;
+impl nova_core::daemon::email_ops::MailTransport for FakeTransport {
+    async fn list_folders(&self) -> Result<Vec<String>, nova_core::daemon::email_ops::MailError> { Ok(vec!["INBOX".into()]) }
+    async fn search(&self, _: &str, _: &nova_core::daemon::email_ops::MailSearchQuery, _: usize) -> Result<Vec<nova_core::daemon::email_ops::MailSummary>, nova_core::daemon::email_ops::MailError> { Ok(vec![]) }
+    async fn fetch(&self, _: &str, uid: u32) -> Result<nova_core::daemon::email_ops::RawMail, nova_core::daemon::email_ops::MailError> {
+        Ok(nova_core::daemon::email_ops::RawMail { summary: nova_core::daemon::email_ops::MailSummary { uid, from:"author@example.com".into(), to:vec!["a@example.com".into(), "other@example.com".into()], subject:"Original".into(), date:None, unseen:false, snippet:String::new() }, cc:vec!["copy@example.com".into()], message_id:Some("<original@example.com>".into()), references:None, text:None, html:None })
+    }
+    async fn send(&self, _: Vec<u8>) -> Result<(), nova_core::daemon::email_ops::MailError> { panic!("a request must not send") }
+}
+struct FakeFactory;
+impl nova_core::daemon::email_ops::MailFactory for FakeFactory {
+    type Transport = FakeTransport;
+    fn transport(&self, _: &EmailStore<'_>, _: &EmailAccount) -> Result<FakeTransport, nova_core::daemon::email_ops::MailError> { Ok(FakeTransport) }
+    async fn test_connection(&self, _: &EmailStore<'_>, _: &EmailAccount) -> Result<(), nova_core::daemon::email_ops::MailError> { Ok(()) }
+}
+
+#[tokio::test]
+async fn email_requests_require_confirmation_and_mcp_cannot_manage_accounts() {
+    use nova_core::daemon::email_ops;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let store = Store::open(&path).unwrap();
+    let mut account = input(); account.account.can_send = true;
+    EmailStore::new(&store, dir.path()).create(&account).unwrap();
+    for action in ["accounts_create", "accounts_update", "accounts_delete", "accounts_test"] {
+        let response = email_ops::request(&store, dir.path(), &FakeFactory, &json!({"id":7,"action":action,"account_id":"one"}), "mcp", 100).await;
+        assert_eq!(response["ok"], false); assert_eq!(response["error"]["code"], "forbidden");
+    }
+    assert_eq!(EmailStore::new(&store, dir.path()).list().unwrap(), vec![account.account.clone()]);
+    let body = "A complete message\nwith a second line";
+    let response = email_ops::request(&store, dir.path(), &FakeFactory, &json!({"id":1,"action":"send_request","account_id":"one","to":["to@example.com"],"cc":["cc@example.com"],"subject":"Hello","body":body}), "mcp", 100).await;
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["message"], "Pendiente de tu confirmación en la app");
+    let item = store.get_attention(response["attention_id"].as_i64().unwrap()).unwrap();
+    assert_eq!(item.session, format!("nova.email.confirm:{}", response["outbox_id"].as_str().unwrap()));
+    assert_eq!(item.title, "Nova quiere enviar un correo desde a@example.com");
+    assert_eq!(item.detail.as_deref(), Some("De: a@example.com\nPara: to@example.com\nCc: cc@example.com\nAsunto: Hello\n\nA complete message\nwith a second line"));
+    assert_eq!(item.options.unwrap(), ["Enviar", "Descartar"]);
+    let db = rusqlite::Connection::open(path).unwrap();
+    let row: (String, String, String, String) = db.query_row("SELECT to_json,cc_json,body,status FROM email_outbox WHERE id=?1", [response["outbox_id"].as_str().unwrap()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+    assert_eq!(row, ("[\"to@example.com\"]".into(), "[\"cc@example.com\"]".into(), body.into(), "pending".into()));
+    let audit = store.list_audit().unwrap();
+    assert!(!format!("{audit:?}").contains(body));
+    assert!(!format!("{audit:?}").contains("private-password"));
+}
+
+#[tokio::test]
+async fn reply_confirmation_uses_prepared_recipients() {
+    use nova_core::daemon::email_ops;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    EmailStore::new(&store, dir.path()).create(&input()).unwrap();
+    let response = email_ops::request(&store, dir.path(), &FakeFactory, &json!({"action":"reply_request","account_id":"one","folder":"INBOX","uid":42,"reply_all":true,"body":"Full reply"}), "mcp", 123).await;
+    assert_eq!(response["ok"], true, "{response}");
+    let item = store.get_attention(response["attention_id"].as_i64().unwrap()).unwrap();
+    assert_eq!(item.title, "Nova quiere responder un correo desde a@example.com");
+    assert_eq!(item.detail.as_deref(), Some("De: a@example.com\nPara: author@example.com, other@example.com\nCc: copy@example.com\nAsunto: Re: Original\n\nFull reply"));
+}
+
 #[test]
 fn crud_keeps_password_private_and_preserves_it_on_update() {
     let dir = tempfile::tempdir().unwrap();
