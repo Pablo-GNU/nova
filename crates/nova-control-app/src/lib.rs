@@ -443,10 +443,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             listen: SocketAddr::from(([0, 0, 0, 0], 7447)),
-            nodes: ["linux-1", "linux-2", "win-desktop", "win-desktop/wsl"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            nodes: Vec::new(),
         }
     }
 }

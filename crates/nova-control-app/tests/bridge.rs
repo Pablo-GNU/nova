@@ -22,10 +22,7 @@ fn status_maps_to_screen() {
 #[test]
 fn settings_default_and_errors() {
     let dir = tempfile::tempdir().unwrap();
-    assert_eq!(
-        settings(dir.path()).unwrap().nodes,
-        ["linux-1", "linux-2", "win-desktop", "win-desktop/wsl"]
-    );
+    assert!(settings(dir.path()).unwrap().nodes.is_empty());
     assert_eq!(
         settings(dir.path()).unwrap().listen.to_string(),
         "0.0.0.0:7447"

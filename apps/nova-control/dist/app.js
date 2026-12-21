@@ -83,6 +83,10 @@ function pairing(value) {
   panel.hidden = !value.active;
   frame.hidden = value.active;
   if (value.active) {
+    const error = document.getElementById('pairing-error');
+    error.textContent = value.error || '';
+    error.hidden = !value.error;
+    document.getElementById('pairing-details').hidden = !value.fingerprint;
     const fingerprint = document.getElementById('fingerprint');
     fingerprint.replaceChildren();
     fingerprint.setAttribute('aria-label', value.fingerprint);
@@ -303,6 +307,7 @@ document.addEventListener('visibilitychange', () => {
     typingTimer = null;
     reportPresence(false);
   } else {
+    invoke('presence', {active: false, foreground: true}).catch(() => {});
     if (document.activeElement === input) reportPresence(true);
     if (document.documentElement?.classList.contains('platform-mobile')) {
       void refreshConversation();

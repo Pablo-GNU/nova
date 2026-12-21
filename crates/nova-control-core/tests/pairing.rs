@@ -42,20 +42,20 @@ async fn pairing_deadline_and_bind_failure() {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dir = tempfile::tempdir().unwrap();
+    let (announced, received) = tokio::sync::oneshot::channel();
     let result = tokio::time::timeout(
         Duration::from_secs(2),
         pair(
             dir.path(),
             listener.local_addr().unwrap(),
             "control",
-            |_| {},
+            move |_| { let _ = announced.send(()); },
         ),
     )
     .await
     .expect("bind failure must finish");
-    assert!(
-        matches!(result, Err(nova_pair::PairError::State(message)) if message == "pairing listener ended before approval")
-    );
+    assert!(matches!(result, Err(nova_pair::PairError::Io(_))));
+    assert!(received.await.is_err(), "a failed bind must not announce");
 }
 
 #[tokio::test]
@@ -70,6 +70,8 @@ async fn control_pairing_round_trip() {
                 "127.0.0.1:0".parse().unwrap(),
                 "control",
                 move |announcement| {
+                    let error = std::net::TcpListener::bind(&announcement.endpoint).unwrap_err();
+                    assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
                     let _ = tx.send(announcement);
                 },
             )

@@ -1,5 +1,5 @@
 use futures_util::StreamExt;
-use nova_control_core::{ChatEvent, ConnState, ControlClient, Platform, Status};
+use nova_control_core::{ChatEvent, ConnState, ControlClient, Platform};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -105,6 +105,7 @@ pub struct Bridge {
     chats: Mutex<Chats>,
     next_chat: AtomicU64,
     presence: Mutex<(Instant, Option<u64>)>,
+    pairing_foreground: tokio::sync::Notify,
 }
 #[derive(Default)]
 struct Chats {
@@ -275,6 +276,7 @@ impl Default for Bridge {
             chats: Mutex::new(Chats::default()),
             next_chat: AtomicU64::new(1),
             presence: Mutex::new((Instant::now(), None)),
+            pairing_foreground: tokio::sync::Notify::new(),
         }
     }
 }
@@ -376,20 +378,22 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let status = nova_control_core::status(&dir).map_err(|e| e.to_string())?;
     if nova_control_app::screen_state(&status) == nova_control_app::ScreenState::Pairing {
         let settings = nova_control_app::settings(&dir)?;
-        let fingerprint = match status {
-            Status::Pending { fingerprint } => fingerprint,
-            _ => nova_control_core::fingerprint(&dir).map_err(|e| e.to_string())?,
-        };
-        publish(
-            &app,
-            "pairing",
-            pairing_payload(&fingerprint, &settings.listen.to_string()),
-        );
-        let handle = app.clone();
         let id = nova_control_core::installation_id(&dir, std::env::consts::OS).map_err(|e| e.to_string())?;
-        nova_control_core::pair(&dir, settings.listen, &id, move |announcement| {
-            publish(&handle, "pairing", pairing_payload(&announcement.fingerprint, &announcement.endpoint));
-        }).await.map_err(|e| e.to_string())?;
+        let state = app.state::<Bridge>();
+        let dir_ref = dir.as_path();
+        let id_ref = id.as_str();
+        let listen = settings.listen;
+        nova_control_core::retry_pairing(
+            &state.pairing_foreground,
+            || {
+                let handle = app.clone();
+                nova_control_core::pair(dir_ref, listen, id_ref, move |announcement| {
+                    publish(&handle, "pairing", pairing_payload(&announcement.fingerprint, &announcement.endpoint));
+                })
+            },
+            || publish(&app, "pairing", json!({"active":true})),
+            |error| publish(&app, "pairing", json!({"active":true, "error":error.to_string()})),
+        ).await;
     }
     publish(&app, "pairing", json!({"active":false}));
     let (alternative, _) = alternative_or_warning();
@@ -1338,7 +1342,14 @@ mod tests {
 }
 
 #[tauri::command]
-pub async fn presence(app: tauri::AppHandle, active: bool) -> Result<(), String> {
+pub async fn presence(app: tauri::AppHandle, active: bool, foreground: Option<bool>) -> Result<(), String> {
+    if foreground.unwrap_or(false) {
+        let state = app.state::<Bridge>();
+        if state.snapshot.lock().unwrap()["pairing"]["active"] == true {
+            state.pairing_foreground.notify_one();
+        }
+        return Ok(());
+    }
     let client = client(&app)?;
     let state = app.state::<Bridge>();
     {

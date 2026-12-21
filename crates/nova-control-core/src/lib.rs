@@ -234,11 +234,7 @@ where
             }),
             listen,
         )
-        .await
-        .map_err(|error| match error {
-            PairError::Io(_) => PairError::State("pairing listener ended before approval".into()),
-            other => other,
-        })?;
+        .await?;
     let mut listener = ListenerGuard(Some(listener));
     loop {
         if let Some(credentials) = client.bound_credentials()? {
@@ -267,6 +263,39 @@ where
                 return Err(PairError::State("pairing listener ended before approval".into()));
             }
         }
+    }
+}
+
+/// Restart a pairing attempt after failure or a foreground notification. Backoff is capped
+/// at 30 seconds; returning to the foreground interrupts both an attempt and its delay.
+pub async fn retry_pairing<T, E, F, Fut, Start, Error>(
+    foreground: &tokio::sync::Notify,
+    mut attempt: F,
+    mut on_start: Start,
+    mut on_error: Error,
+) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+    Start: FnMut(),
+    Error: FnMut(&E),
+{
+    let mut delay = Duration::from_secs(1);
+    loop {
+        on_start();
+        tokio::select! {
+            biased;
+            result = attempt() => match result {
+                Ok(value) => return value,
+                Err(error) => on_error(&error),
+            },
+            _ = foreground.notified() => continue,
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {},
+            _ = foreground.notified() => {},
+        }
+        delay = (delay * 2).min(Duration::from_secs(30));
     }
 }
 
