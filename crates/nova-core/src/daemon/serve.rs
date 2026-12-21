@@ -666,6 +666,7 @@ async fn start_with_hello_policy_and_announcements(
                         async move {
                             let event = turn.event(nova_proto::ControlTurnEventKind::Started, None);
                             turn.sender.publish(event);
+                            if let Some(client) = resolve_brain(&brain) { client.preempt_scheduled(); }
                             let Some((client, status)) = settle_brain(&brain, &brain_settle, &foreign_run_wait, &cancelled_turn, &restart_observed, gate_shutdown).await else { return }; 
                             let conv_tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
                             let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;

@@ -1,6 +1,6 @@
 use crate::{services::schedule::{Schedule, DEFAULT_HORIZON}, storage::{Error, Result, ScheduledRun, ScheduledTask, Store}};
 use chrono::{DateTime, Utc};
-use std::{future::Future, pin::Pin, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::HashSet, future::Future, pin::Pin, sync::{Arc, Mutex}, time::Duration};
 use tokio::{sync::watch, task::JoinSet};
 
 #[cfg(test)]
@@ -20,12 +20,99 @@ mod brain_executor_tests {
     fn task() -> ScheduledTask {
         ScheduledTask { id: "one".into(), name: "Noticias".into(), instruction: "Busca".into(), cron: "* * * * *".into(), enabled: true, deliver_ntfy: false, deliver_voice_device: None, deliver_conversation: true, created_at: 0, updated_at: 0, last_run_at: None, next_run_at: None }
     }
+    struct BlockingExecutor { started: Arc<tokio::sync::Notify>, second: Arc<tokio::sync::Notify> }
+    impl Executor for BlockingExecutor {
+        fn run(&self, task: ScheduledTask) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + '_>> {
+            Box::pin(async move {
+                if task.id == "one" {
+                    self.started.notify_one();
+                    std::future::pending::<()>().await;
+                } else { self.second.notify_one(); }
+                Ok("done".into())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduling_passes_remain_independent_with_blocked_execution() {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let mut first = task();
+        first.next_run_at = Some(1_700_000_100);
+        store.lock().unwrap().create_scheduled_task(&first).unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let second = Arc::new(tokio::sync::Notify::new());
+        let scheduler = Scheduler { store: store.clone(), executor: Arc::new(BlockingExecutor { started: started.clone(), second: second.clone() }) };
+        let (stop_tx, stop) = watch::channel(false);
+        let active = Arc::new(Mutex::new(HashSet::new()));
+        let mut executions = JoinSet::new();
+        scheduler.start_tick(1_700_000_100, false, &mut executions, active.clone(), stop.clone()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started.notified()).await.unwrap();
+        let mut next = task();
+        next.id = "two".into();
+        next.next_run_at = Some(1_700_000_101);
+        store.lock().unwrap().create_scheduled_task(&next).unwrap();
+        scheduler.start_tick(1_700_000_101, false, &mut executions, active, stop).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), second.notified()).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(2), executions.join_next()).await.unwrap().unwrap().unwrap().is_ok());
+        stop_tx.send(true).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(2), executions.join_next()).await.unwrap().unwrap().unwrap().is_ok());
+        let store = store.lock().unwrap();
+        let blocked = store.list_scheduled_runs("one", 1).unwrap().remove(0);
+        assert_eq!(blocked.status, "failed");
+        assert_eq!(blocked.error.as_deref(), Some("interrumpida al apagar"));
+        let completed = store.list_scheduled_runs("two", 1).unwrap().remove(0);
+        assert_eq!(completed.status, "ok");
+        assert_eq!(completed.output.as_deref(), Some("done"));
+    }
+
+    #[tokio::test]
+    async fn loop_wakes_for_new_task_and_interrupts_blocked_run_on_stop() {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let now = Utc::now().timestamp();
+        let mut first = task();
+        first.created_at = now - 120;
+        first.next_run_at = Some(now);
+        store.lock().unwrap().create_scheduled_task(&first).unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let second = Arc::new(tokio::sync::Notify::new());
+        let executor = Arc::new(BlockingExecutor { started: started.clone(), second: second.clone() });
+        let (stop_tx, stop) = watch::channel(false);
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let worker = tokio::spawn(run_with_wake(Scheduler { store: store.clone(), executor }, move || now, stop, wake.clone()));
+        tokio::time::timeout(Duration::from_secs(2), started.notified()).await.unwrap();
+        let mut next = task();
+        next.id = "two".into();
+        next.created_at = now;
+        next.next_run_at = Some(now);
+        store.lock().unwrap().create_scheduled_task(&next).unwrap();
+        wake.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), second.notified()).await.expect("second task did not run");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if store.lock().unwrap().list_scheduled_runs("two", 10).unwrap().first().is_some_and(|run| run.status == "ok") { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), worker).await.unwrap().unwrap();
+        let store = store.lock().unwrap();
+        let first = store.list_scheduled_runs("one", 10).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].status, "failed");
+        assert_eq!(first[0].error.as_deref(), Some("interrumpida al apagar"));
+        let second = store.list_scheduled_runs("two", 10).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].status, "ok");
+        assert_eq!(second[0].output.as_deref(), Some("done"));
+    }
+
     #[tokio::test]
     async fn scheduled_brain_success_error_and_busy_retry() {
         for (answers, expected, calls) in [
             (vec![Ok("respuesta".into())], Ok("respuesta".into()), 1),
             (vec![Err(BrainError::Closed)], Err("brain connection closed".into()), 1),
             (vec![Err(BrainError::Busy), Ok("listo".into())], Ok("listo".into()), 2),
+            (vec![Err(BrainError::Preempted), Ok("listo".into())], Ok("listo".into()), 2),
             (vec![Err(BrainError::Busy)], Err("el cerebro estuvo ocupado".into()), 0),
         ] {
             let brain = Arc::new(FakeBrain(Mutex::new(answers.into()), Mutex::new(Vec::new())));
@@ -69,7 +156,7 @@ impl<B: ScheduledBrain> Executor for BrainExecutor<B> {
             loop {
                 match self.brain.ask(message.clone(), self.ask_timeout).await {
                     Ok(text) => return Ok(text),
-                    Err(BrainError::Busy) => {
+                    Err(BrainError::Busy | BrainError::Preempted) => {
                         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                         if remaining.is_zero() { return Err("el cerebro estuvo ocupado".into()); }
                         tokio::time::sleep(delay.min(remaining)).await;
@@ -108,6 +195,15 @@ fn run_id() -> Result<String> {
 impl<E: Executor> Scheduler<E> {
     /// Executes one scheduling pass using an explicitly supplied clock instant.
     pub async fn tick(&self, now: i64, startup: bool) -> Result<()> {
+        let (_stop_tx, stop) = watch::channel(false);
+        let mut executions = JoinSet::new();
+        let active = Arc::new(Mutex::new(HashSet::new()));
+        self.start_tick(now, startup, &mut executions, active, stop)?;
+        while let Some(result) = executions.join_next().await { log_execution(result); }
+        Ok(())
+    }
+
+    fn start_tick(&self, now: i64, startup: bool, executions: &mut JoinSet<Result<()>>, active: Arc<Mutex<HashSet<String>>>, stop: watch::Receiver<bool>) -> Result<()> {
         let instant = timestamp(now)?;
         let started = tokio::time::Instant::now();
         let tasks = {
@@ -126,7 +222,6 @@ impl<E: Executor> Scheduler<E> {
                 Ok(tasks)
             })?
         };
-        let mut executions = JoinSet::new();
         for candidate in tasks {
             let claimed = (|| -> Result<_> {
                 let store = self.store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into()))?;
@@ -166,8 +261,17 @@ impl<E: Executor> Scheduler<E> {
             if let Some((task, id)) = claimed {
                 let executor = self.executor.clone();
                 let store = self.store.clone();
+                let active = active.clone();
+                let mut stop = stop.clone();
+                active.lock().unwrap().insert(id.clone());
                 executions.spawn(async move {
-                    let outcome = executor.run(task.clone()).await;
+                    let run_id = id.clone();
+                    let result = async {
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = stop.wait_for(|stopped| *stopped) => Err("interrumpida al apagar".to_string()),
+                        result = executor.run(task.clone()) => result,
+                    };
                     if let Err(error) = &outcome { eprintln!("scheduler: execution {}: {error}", task.id); }
                     let finished = now.saturating_add(i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX));
                     let store_guard = store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into()))?;
@@ -220,17 +324,21 @@ impl<E: Executor> Scheduler<E> {
                         store.append_scheduled_run_note(&id, &note)?;
                     }
                     Ok::<(), Error>(())
+                    }.await;
+                    active.lock().unwrap().remove(&run_id);
+                    result
                 });
             }
         }
-        while let Some(result) = executions.join_next().await {
-            match result {
-                Ok(Ok(())) => (),
-                Ok(Err(error)) => eprintln!("scheduler: execution: {error}"),
-                Err(error) => eprintln!("scheduler: execution task: {error}"),
-            }
-        }
         Ok(())
+    }
+}
+
+fn log_execution(result: std::result::Result<Result<()>, tokio::task::JoinError>) {
+    match result {
+        Ok(Ok(())) => (),
+        Ok(Err(error)) => eprintln!("scheduler: execution: {error}"),
+        Err(error) => eprintln!("scheduler: execution task: {error}"),
     }
 }
 
@@ -246,12 +354,33 @@ pub async fn run_with_clock<E: Executor>(scheduler: Scheduler<E>, clock: impl Fn
 
 async fn run_with_wake<E: Executor>(scheduler: Scheduler<E>, clock: impl Fn() -> i64, mut stop: watch::Receiver<bool>, wake: Arc<tokio::sync::Notify>) {
     let mut startup = true;
+    let mut executions = JoinSet::new();
+    let active = Arc::new(Mutex::new(HashSet::new()));
     loop {
         if *stop.borrow() { break; }
-        if let Err(e) = scheduler.tick(clock(), startup).await { eprintln!("scheduler: {e}"); }
+        if let Err(e) = scheduler.start_tick(clock(), startup, &mut executions, active.clone(), stop.clone()) { eprintln!("scheduler: {e}"); }
         startup = false;
         let now = clock();
         let wait = scheduler.store.lock().ok().and_then(|store| store.list_scheduled_tasks().ok()).and_then(|tasks| tasks.into_iter().filter(|t| t.enabled).filter_map(|t| t.next_run_at).min()).map(|next| next.saturating_sub(now).max(1) as u64).unwrap_or(30).min(30);
-        tokio::select! { _ = stop.changed() => break, _ = wake.notified() => {}, _ = tokio::time::sleep(Duration::from_secs(wait)) => {} }
+        tokio::select! {
+            _ = stop.changed() => break,
+            _ = wake.notified() => {},
+            _ = tokio::time::sleep(Duration::from_secs(wait)) => {},
+            Some(result) = executions.join_next(), if !executions.is_empty() => log_execution(result),
+        }
+    }
+    if tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(result) = executions.join_next().await { log_execution(result); }
+    }).await.is_err() {
+        executions.abort_all();
+        while let Some(result) = executions.join_next().await { log_execution(result); }
+        let ids = active.lock().unwrap().clone();
+        if let Ok(store) = scheduler.store.lock() {
+            for id in ids {
+                if let Err(error) = store.finish_scheduled_run(&id, clock(), "failed", None, Some("interrumpida al apagar")) {
+                    eprintln!("scheduler: mark run {id} interrupted: {error}");
+                }
+            }
+        }
     }
 }
