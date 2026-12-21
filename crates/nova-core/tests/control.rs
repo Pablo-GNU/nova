@@ -304,6 +304,30 @@ async fn desktop_call(path: &std::path::Path, value: serde_json::Value) -> serde
 }
 
 #[tokio::test]
+async fn desktop_mcp_cannot_answer_own_request() {
+    use serde_json::json;
+    let (tmp, _store, server, _control, _node) = session_fixture_screen().await;
+    let path = tmp.path().join("state/operator.sock");
+    let open_path = path.clone();
+    let open = tokio::spawn(async move { desktop_call(&open_path, json!({"id":1,"op":"desktop","action":"open","actor":"mcp","node":"node"})).await });
+    let request_id = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let list = desktop_call(&path, json!({"id":2,"op":"desktop","action":"list"})).await;
+            if let Some(id) = list["pending"][0]["request_id"].as_u64() { break id; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    let response = desktop_call(&path, json!({"id":3,"op":"desktop","action":"answer","actor":"mcp","request_id":request_id,"accept":true})).await;
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["code"], "forbidden");
+    let list = desktop_call(&path, json!({"id":4,"op":"desktop","action":"list"})).await;
+    assert_eq!(list["pending"][0]["request_id"], request_id);
+    assert_eq!(desktop_call(&path, json!({"id":5,"op":"desktop","action":"answer","actor":"operator","request_id":request_id,"accept":false})).await["ok"], true);
+    assert_eq!(open.await.unwrap()["error"]["code"], "denied");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn desktop_act_gates_and_dispatches() {
     use serde_json::json;
     let (tmp, store, server, _control, mut node) = session_fixture_screen().await;

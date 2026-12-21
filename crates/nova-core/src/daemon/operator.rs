@@ -458,7 +458,11 @@ mod server {
             return;
         }
         if action == "answer" {
-            let response = desktop_answer(&request, shared, desktop);
+            let response = if request["actor"] == "mcp" {
+                failure("forbidden", "automated requesters cannot answer desktop requests")
+            } else {
+                desktop_answer(&request, shared, desktop)
+            };
             let _ = write_json(writer, &response).await;
             return;
         }
