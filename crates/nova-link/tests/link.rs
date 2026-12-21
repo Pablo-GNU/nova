@@ -323,7 +323,7 @@ async fn desktop_role_direction() {
     assert!(matches!(node.next().await.unwrap(), Event::Message(e) if e.id == "request"));
     let (mut control, mut core, _) = setup(&w, "n", PkiRole::Control, control_hello("n")).await;
     assert!(matches!(core.send(&env("x", request)).await, Err(LinkError::AclDenied(_))));
-    let changed = unknown("control.desktop.changed", serde_json::json!({"session":"s","node":"n","active":true}));
+    let changed = unknown("control.desktop.changed", serde_json::json!({"pending":[],"active":[]}));
     control.send(&env("push", changed.clone())).await.unwrap();
     control.send(&env("heartbeat", hb())).await.unwrap();
     assert!(matches!(core.next().await.unwrap(), Event::Message(e) if e.id == "heartbeat"));
