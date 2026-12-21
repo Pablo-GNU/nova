@@ -22,10 +22,13 @@ fn desktop_round_trips() {
         ("desktop.exec.stream", json!({"session":"s","stream":"stdout","chunk":"aGk=","seq":0})),
         ("desktop.exec.result", json!({"session":"s","exit_code":0,"signal":null,"duration_ms":1,"truncated":false})),
         ("desktop.result", json!({"session":"s","ok":true})),
-        ("control.desktop.request", json!({"session":"s","node":"n","controller":"c"})),
-        ("control.desktop.answer", json!({"session":"s","confirmed":true})),
-        ("control.desktop.stop", json!({"session":"s"})),
-        ("control.desktop.changed", json!({"session":"s","node":"n","active":true})),
+        ("control.desktop.request", json!({"request_id":1,"node":"n","controller":"c"})),
+        ("control.desktop.answer", json!({"request_id":1,"accept":true})),
+        ("control.desktop.stop", json!({"node":null})),
+        ("control.desktop.stop", json!({"node":"n"})),
+        ("control.desktop.list", json!({})),
+        ("control.desktop.changed", json!({"pending":[],"active":[]})),
+        ("control.desktop.changed", json!({"pending":[{"request_id":1,"node":"n","controller":"c","expires_ms":123}],"active":[{"node":"m","controller":"d","since_ms":100,"idle_expires_ms":456}]})),
         ("error", json!({"code":"no_screen","message":"no screen","ref":null})),
     ] {
         let e = envelope(kind, payload.clone());

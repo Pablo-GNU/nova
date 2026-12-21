@@ -184,10 +184,11 @@ messages! {
     DesktopExecStream(DesktopExecStream) = "desktop.exec.stream" ["session", "stream", "chunk", "seq"],
     DesktopExecResult(DesktopExecResult) = "desktop.exec.result" ["session", "exit_code", "signal", "duration_ms", "truncated", "timed_out", "cancelled"],
     DesktopResult(DesktopResult) = "desktop.result" ["session", "ok"],
-    ControlDesktopRequest(ControlDesktopRequest) = "control.desktop.request" ["session", "node", "controller"],
-    ControlDesktopAnswer(ControlDesktopAnswer) = "control.desktop.answer" ["session", "confirmed"],
-    ControlDesktopStop(ControlDesktopStop) = "control.desktop.stop" ["session"],
-    ControlDesktopChanged(ControlDesktopChanged) = "control.desktop.changed" ["session", "node", "active"],
+    ControlDesktopRequest(ControlDesktopRequest) = "control.desktop.request" ["request_id", "node", "controller"],
+    ControlDesktopAnswer(ControlDesktopAnswer) = "control.desktop.answer" ["request_id", "accept"],
+    ControlDesktopStop(ControlDesktopStop) = "control.desktop.stop" ["node"],
+    ControlDesktopList(ControlDesktopList) = "control.desktop.list" [],
+    ControlDesktopChanged(ControlDesktopChanged) = "control.desktop.changed" ["pending", "active"],
     Error(ErrorPayload) = "error" ["code", "message", "ref"],
 }
 
@@ -1002,13 +1003,19 @@ pub struct DesktopExecResult { pub session: String, #[serde(flatten)] pub result
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesktopResult { pub session: String, pub ok: bool }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ControlDesktopRequest { pub session: String, pub node: String, pub controller: String }
+pub struct ControlDesktopRequest { pub request_id: u64, pub node: String, pub controller: String }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ControlDesktopAnswer { pub session: String, pub confirmed: bool }
+pub struct ControlDesktopAnswer { pub request_id: u64, pub accept: bool }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ControlDesktopStop { pub session: String }
+pub struct ControlDesktopStop { pub node: Option<String> }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ControlDesktopChanged { pub session: String, pub node: String, pub active: bool }
+pub struct ControlDesktopList {}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlDesktopPending { pub request_id: u64, pub node: String, pub controller: String, pub expires_ms: u64 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlDesktopActive { pub node: String, pub controller: String, pub since_ms: u64, pub idle_expires_ms: u64 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlDesktopChanged { pub pending: Vec<ControlDesktopPending>, pub active: Vec<ControlDesktopActive> }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
