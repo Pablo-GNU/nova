@@ -14,6 +14,72 @@ use tokio::{
     sync::{broadcast, mpsc, oneshot, watch, Mutex as AsyncMutex},
 };
 
+#[cfg(test)]
+mod scheduled_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn scheduled_turn_is_visible_in_active_conversation_history() {
+        let (stream, peer) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(stream);
+        let client = BrainClient::new(reader, writer);
+        let peer = tokio::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(peer);
+            let mut lines = BufReader::new(reader).lines();
+            let mut messages = Vec::new();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let cmd: Value = serde_json::from_str(&line).unwrap();
+                let data = match cmd["type"].as_str().unwrap() {
+                    "prompt" => {
+                        messages.push(json!({"role":"user","content":cmd["message"]}));
+                        messages.push(json!({"role":"assistant","content":"resultado"}));
+                        json!({"disposition":"handled"})
+                    }
+                    "get_last_assistant_text" => json!({"text":"resultado"}),
+                    "get_state" => json!({"sessionId":"session01"}),
+                    "get_messages" => json!({"messages":messages}),
+                    other => panic!("unexpected command {other}"),
+                };
+                writer.write_all(format!("{}\n", json!({"type":"response","id":cmd["id"],"success":true,"data":data})).as_bytes()).await.unwrap();
+                if cmd["type"] == "get_messages" { break; }
+            }
+        });
+        let prompt = "[Tarea programada «Noticias» — 01/01 01:00 Madrid]\nBusca";
+        assert_eq!(client.try_ask_when_idle(prompt, Duration::from_secs(2)).await.unwrap().text, "resultado");
+        let history = client.conversation_history().await.unwrap();
+        assert_eq!(history, json!({"id":"session01","messages":[{"role":"user","text":prompt},{"role":"assistant","text":"resultado"}]}));
+        client.close_stdin();
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scheduled_timeout_never_sends_abort() {
+        let (stream, peer) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(stream);
+        let client = BrainClient::new(reader, writer);
+        let (reader, mut writer) = tokio::io::split(peer);
+        let mut lines = BufReader::new(reader).lines();
+        let ask = tokio::spawn({ let client = client.clone(); async move { client.try_ask_when_idle("scheduled", Duration::from_millis(100)).await } });
+        let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(prompt["type"], "prompt");
+        writer.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+        assert!(matches!(ask.await.unwrap(), Err(BrainError::Timeout)));
+        assert!(tokio::time::timeout(Duration::from_millis(30), lines.next_line()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn busy_scheduled_ask_never_sends_abort_or_prompt() {
+        let (stream, mut peer) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(stream);
+        let client = BrainClient::new(reader, writer);
+        client.run.send_replace(RunState::Running);
+        assert!(matches!(client.try_ask_when_idle("scheduled", Duration::from_secs(1)).await, Err(BrainError::Busy)));
+        let mut bytes = [0; 128];
+        assert!(tokio::time::timeout(Duration::from_millis(30), peer.read(&mut bytes)).await.is_err());
+    }
+}
+
 const MAX_LINE: usize = 8 * 1024 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const STUCK_RESET: Duration = Duration::from_secs(120);
@@ -563,6 +629,10 @@ impl BrainClient {
         rx.await.map_err(|_| BrainError::Closed)?
     }
 
+    pub async fn try_ask_when_idle(&self, message: &str, timeout: Duration) -> Result<AskOutcome, BrainError> {
+        self.ask_inner(message, timeout, |_| {}, true).await
+    }
+
     pub async fn ask(&self, message: &str, timeout: Duration) -> Result<AskOutcome, BrainError> {
         self.ask_with_events(message, timeout, |_| {}).await
     }
@@ -571,15 +641,25 @@ impl BrainClient {
         &self,
         message: &str,
         timeout: Duration,
-        mut on_event: F,
+        on_event: F,
+    ) -> Result<AskOutcome, BrainError> {
+        self.ask_inner(message, timeout, on_event, false).await
+    }
+
+    async fn ask_inner<F: FnMut(&Value)>(
+        &self, message: &str, timeout: Duration, mut on_event: F, idle_only: bool,
     ) -> Result<AskOutcome, BrainError> {
         let deadline = tokio::time::Instant::now() + timeout;
-        let _guard = tokio::time::timeout_at(deadline, self.ask_lock.lock())
-            .await
-            .map_err(|_| BrainError::Timeout)?;
+        let _guard = if idle_only {
+            self.ask_lock.try_lock().map_err(|_| BrainError::Busy)?
+        } else {
+            tokio::time::timeout_at(deadline, self.ask_lock.lock())
+                .await.map_err(|_| BrainError::Timeout)?
+        };
         let mut run = self.run.subscribe();
         let mut closed = self.closed.clone();
         if *run.borrow_and_update() != RunState::Idle {
+            if idle_only { return Err(BrainError::Busy); }
             let _ = self.lines.send(json!({"type":"abort"}));
             tokio::select! {
                 result = tokio::time::timeout_at(deadline, run.wait_for(|run| *run == RunState::Idle)) => {
@@ -607,7 +687,7 @@ impl BrainClient {
             }
         }
         let mut events = self.subscribe();
-        let mut abort = AbortGuard(Some(self.lines.clone()));
+        let mut abort = AbortGuard(if idle_only { None } else { Some(self.lines.clone()) });
         let operation = async {
             let disposition = self
                 .command(json!({"type":"prompt", "message":message}))
@@ -684,6 +764,7 @@ impl BrainClient {
                 result
             }
             _ => {
+                if idle_only { return Err(BrainError::Timeout); }
                 let _ = self.lines.send(json!({"type":"abort"}));
                 abort.0 = None;
                 let _ = tokio::time::timeout(self.abort_settle_wait, async {

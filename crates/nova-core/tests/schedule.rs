@@ -78,6 +78,27 @@ async fn scheduler_executes_due_tasks_and_records_outcome() {
 }
 
 #[tokio::test]
+async fn scheduler_pass_runs_two_due_tasks_once() {
+    use std::sync::{Arc, Mutex};
+    use nova_core::daemon::scheduler::Scheduler;
+    let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    let mut task = sample_task();
+    task.next_run_at = Some(1_700_000_100);
+    store.lock().unwrap().create_scheduled_task(&task).unwrap();
+    task.id = "two".into();
+    store.lock().unwrap().create_scheduled_task(&task).unwrap();
+    let scheduler = Scheduler { store: store.clone(), executor: Arc::new(FakeExecutor) };
+    scheduler.tick(1_700_000_100, false).await.unwrap();
+    scheduler.tick(1_700_000_100, false).await.unwrap();
+    for id in ["one", "two"] {
+        let runs = store.lock().unwrap().list_scheduled_runs(id, 10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "ok");
+        assert_eq!(runs[0].output.as_deref(), Some("done"));
+    }
+}
+
+#[tokio::test]
 async fn scheduler_startup_runs_one_missed_occurrence_delayed() {
     use std::sync::{Arc, Mutex};
     use nova_core::daemon::scheduler::Scheduler;

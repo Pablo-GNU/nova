@@ -617,7 +617,15 @@ async fn start_with_hello_policy_and_announcements(
     let scheduler_store = Arc::new(Mutex::new(Store::open(config.state_dir.join("core.db"))?));
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
-        tasks.spawn(super::scheduler::run(scheduler_store, shutdown.clone()));
+        let executor = super::scheduler::BrainExecutor {
+            brain: Arc::new(brain_sources.clone()),
+            clock: Arc::new(|| chrono::Utc::now().timestamp()),
+            initial_backoff: Duration::from_secs(5),
+            max_backoff: Duration::from_secs(60),
+            retry_limit: Duration::from_secs(600),
+            ask_timeout: Duration::from_secs(300),
+        };
+        tasks.spawn(super::scheduler::run(scheduler_store, Arc::new(executor), shutdown.clone()));
         let worker_hub = turns.clone();
         let worker_shared = shared.clone();
         let worker_brain = brain_sources.clone();
@@ -1243,6 +1251,17 @@ struct BrainSources {
     fallback: watch::Sender<Option<(String, String)>>,
     model_transactions: Arc<tokio::sync::Semaphore>,
     model_panic: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl super::scheduler::ScheduledBrain for BrainSources {
+    fn ask(&self, message: String, timeout: Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, crate::brain::client::BrainError>> + Send + '_>> {
+        let client = resolve_brain(self);
+        Box::pin(async move {
+            let answer = client.ok_or(crate::brain::client::BrainError::Closed)?.try_ask_when_idle(&message, timeout).await?;
+            if answer.aborted { return Err(crate::brain::client::BrainError::Command("ejecución interrumpida".into())); }
+            Ok(answer.text)
+        })
+    }
 }
 
 fn resolve_brain(brain: &BrainSources) -> Option<crate::brain::client::BrainClient> {

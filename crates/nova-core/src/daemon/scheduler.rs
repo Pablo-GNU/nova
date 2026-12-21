@@ -3,8 +3,80 @@ use chrono::{DateTime, Utc};
 use std::{future::Future, pin::Pin, sync::{Arc, Mutex}, time::Duration};
 use tokio::{sync::watch, task::JoinSet};
 
+#[cfg(test)]
+mod brain_executor_tests {
+    use super::*;
+    use crate::brain::client::BrainError;
+    use std::collections::VecDeque;
+
+    struct FakeBrain(Mutex<VecDeque<std::result::Result<String, BrainError>>>, Mutex<Vec<String>>);
+    impl ScheduledBrain for FakeBrain {
+        fn ask(&self, message: String, _timeout: Duration) -> Pin<Box<dyn Future<Output = std::result::Result<String, BrainError>> + Send + '_>> {
+            self.1.lock().unwrap().push(message);
+            let result = self.0.lock().unwrap().pop_front().unwrap_or(Err(BrainError::Busy));
+            Box::pin(async move { result })
+        }
+    }
+    fn task() -> ScheduledTask {
+        ScheduledTask { id: "one".into(), name: "Noticias".into(), instruction: "Busca".into(), cron: "* * * * *".into(), enabled: true, deliver_ntfy: false, deliver_voice_device: None, deliver_conversation: true, created_at: 0, updated_at: 0, last_run_at: None, next_run_at: None }
+    }
+    #[tokio::test]
+    async fn scheduled_brain_success_error_and_busy_retry() {
+        for (answers, expected, calls) in [
+            (vec![Ok("respuesta".into())], Ok("respuesta".into()), 1),
+            (vec![Err(BrainError::Closed)], Err("brain connection closed".into()), 1),
+            (vec![Err(BrainError::Busy), Ok("listo".into())], Ok("listo".into()), 2),
+            (vec![Err(BrainError::Busy)], Err("el cerebro estuvo ocupado".into()), 0),
+        ] {
+            let brain = Arc::new(FakeBrain(Mutex::new(answers.into()), Mutex::new(Vec::new())));
+            let executor = BrainExecutor { brain: brain.clone(), clock: Arc::new(|| 1_704_067_200), initial_backoff: Duration::from_millis(1), max_backoff: Duration::from_millis(1), retry_limit: Duration::from_millis(50), ask_timeout: Duration::from_secs(1) };
+            assert_eq!(executor.run(task()).await, expected);
+            let messages = brain.1.lock().unwrap();
+            if calls == 0 { assert!(messages.len() >= 2); } else { assert_eq!(messages.len(), calls); }
+            assert_eq!(messages[0], "[Tarea programada «Noticias» — 01/01 01:00 Madrid]\nBusca");
+        }
+    }
+}
+
 pub trait Executor: Send + Sync + 'static {
     fn run(&self, task: ScheduledTask) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + '_>>;
+}
+
+pub trait ScheduledBrain: Send + Sync + 'static {
+    fn ask(&self, message: String, timeout: Duration) -> Pin<Box<dyn Future<Output = std::result::Result<String, crate::brain::client::BrainError>> + Send + '_>>;
+}
+
+pub struct BrainExecutor<B> {
+    pub brain: Arc<B>,
+    pub clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub retry_limit: Duration,
+    pub ask_timeout: Duration,
+}
+impl<B: ScheduledBrain> Executor for BrainExecutor<B> {
+    fn run(&self, task: ScheduledTask) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + '_>> {
+        Box::pin(async move {
+            use crate::brain::client::BrainError;
+            let time = DateTime::from_timestamp((self.clock)(), 0).ok_or_else(|| "fecha de tarea inválida".to_string())?.with_timezone(&chrono_tz::Europe::Madrid);
+            let message = format!("[Tarea programada «{}» — {} Madrid]\n{}", task.name, time.format("%d/%m %H:%M"), task.instruction);
+            let deadline = tokio::time::Instant::now() + self.retry_limit;
+            let mut delay = self.initial_backoff;
+            loop {
+                match self.brain.ask(message.clone(), self.ask_timeout).await {
+                    Ok(text) => return Ok(text),
+                    Err(BrainError::Busy) => {
+                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() { return Err("el cerebro estuvo ocupado".into()); }
+                        tokio::time::sleep(delay.min(remaining)).await;
+                        if tokio::time::Instant::now() >= deadline { return Err("el cerebro estuvo ocupado".into()); }
+                        delay = delay.saturating_mul(2).min(self.max_backoff);
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+        })
+    }
 }
 
 pub struct PendingExecutor;
@@ -112,20 +184,20 @@ impl<E: Executor> Scheduler<E> {
     }
 }
 
-/// Runs passes independently so a long execution does not block other due times.
-pub async fn run(store: Arc<Mutex<Store>>, mut stop: watch::Receiver<bool>) {
-    let scheduler = Arc::new(Scheduler { store, executor: Arc::new(PendingExecutor) });
-    let mut jobs = JoinSet::new();
+/// Runs startup catch-up and periodic passes sequentially.
+pub async fn run<E: Executor>(store: Arc<Mutex<Store>>, executor: Arc<E>, stop: watch::Receiver<bool>) {
+    let scheduler = Scheduler { store, executor };
+    run_with_clock(scheduler, || Utc::now().timestamp(), stop).await;
+}
+
+pub async fn run_with_clock<E: Executor>(scheduler: Scheduler<E>, clock: impl Fn() -> i64, mut stop: watch::Receiver<bool>) {
     let mut startup = true;
     loop {
         if *stop.borrow() { break; }
-        let now = Utc::now().timestamp();
-        let s = scheduler.clone();
-        jobs.spawn(async move { if let Err(e) = s.tick(now, startup).await { eprintln!("scheduler: {e}"); } });
+        if let Err(e) = scheduler.tick(clock(), startup).await { eprintln!("scheduler: {e}"); }
         startup = false;
+        let now = clock();
         let wait = scheduler.store.lock().ok().and_then(|store| store.list_scheduled_tasks().ok()).and_then(|tasks| tasks.into_iter().filter(|t| t.enabled).filter_map(|t| t.next_run_at).min()).map(|next| next.saturating_sub(now).max(1) as u64).unwrap_or(30).min(30);
         tokio::select! { _ = stop.changed() => break, _ = tokio::time::sleep(Duration::from_secs(wait)) => {} }
-        while let Some(result) = jobs.try_join_next() { if let Err(e) = result { eprintln!("scheduler worker: {e}"); } }
     }
-    while let Some(result) = jobs.join_next().await { if let Err(e) = result { eprintln!("scheduler worker: {e}"); } }
 }
