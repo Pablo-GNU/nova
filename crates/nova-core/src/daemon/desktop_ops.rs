@@ -10,7 +10,11 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
+enum TicketState { Queued, Pending, Granted(String), Denied, Cancelled, TimedOut, Failed { code: String, message: String } }
+struct Slot { state: TicketState, notify: Arc<tokio::sync::Notify> }
+
 pub(crate) struct DesktopState {
+    tickets: std::collections::HashMap<u64, Slot>,
     sessions: crate::services::desktop::DesktopSessions,
     ack_timeout: std::time::Duration,
     waiters: std::collections::HashMap<u64, tokio::sync::oneshot::Sender<crate::services::desktop::Event>>,
@@ -20,7 +24,7 @@ pub(crate) struct DesktopState {
 
 impl Default for DesktopState {
     fn default() -> Self {
-        Self { sessions: Default::default(), ack_timeout: std::time::Duration::from_secs(30), waiters: Default::default(), opening: Default::default(), attention: Default::default() }
+        Self { tickets: Default::default(), sessions: Default::default(), ack_timeout: std::time::Duration::from_secs(30), waiters: Default::default(), opening: Default::default(), attention: Default::default() }
     }
 }
 
@@ -53,6 +57,76 @@ fn desktop_changed(shared: &Shared, state: &DesktopState) {
     broadcast_desktop(shared, Message::ControlDesktopChanged(state.sessions.snapshot()));
 }
 
+fn set_ticket(state: &mut DesktopState, ticket: u64, value: TicketState) {
+    if let Some(slot) = state.tickets.get_mut(&ticket) {
+        slot.state = value;
+        slot.notify.notify_waiters();
+    }
+}
+
+fn start_promotions(shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, state: &mut DesktopState) {
+    use crate::services::desktop::Event;
+    loop {
+        let events = state.sessions.take_promotions();
+        if events.is_empty() { break; }
+        for event in events {
+        let Event::Requested { node, request_id, controller_label, actor_kind } = event else { continue };
+        let attention = match desktop_attention_create(shared, request_id, &node, &controller_label) {
+            Ok(id) => id,
+            Err(error) => {
+                eprintln!("desktop promotion attention: {error}");
+                set_ticket(state, request_id, TicketState::Failed { code: "internal".into(), message: "desktop attention unavailable".into() });
+                let _ = state.sessions.answer(request_id, false, std::time::Instant::now());
+                continue;
+            }
+        };
+        let (reader, writer) = match tokio::net::UnixStream::pair() {
+            Ok(pair) => pair,
+            Err(error) => {
+                eprintln!("desktop promotion socket: {error}");
+                state.attention.insert(request_id, attention);
+                desktop_attention_resolve(shared, state, request_id);
+                set_ticket(state, request_id, TicketState::Failed { code: "internal".into(), message: "desktop state unavailable".into() });
+                let _ = state.sessions.answer(request_id, false, std::time::Instant::now());
+                continue;
+            }
+        };
+        state.attention.insert(request_id, attention);
+        let audit = serde_json::json!({"actor":actor_kind});
+        if let Err(error) = audit_desktop(shared, &audit, "promote", Some(&node), serde_json::json!({"ticket":request_id})) { eprintln!("desktop promote audit: {error}"); }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state.waiters.insert(request_id, tx);
+        set_ticket(state, request_id, TicketState::Pending);
+        broadcast_desktop(shared, Message::ControlDesktopRequest(nova_proto::ControlDesktopRequest { request_id, node: node.clone(), controller: controller_label.clone() }));
+        desktop_changed(shared, state);
+        let limit = state.sessions.pending_limit();
+        let shared = shared.clone(); let desktop = desktop.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let (_, mut writer) = writer.into_split();
+            let (_shutdown_tx, mut shutdown) = watch::channel(false);
+            let request = serde_json::json!({"node":node,"controller":controller_label,"actor":actor_kind});
+            desktop_open_pending(request, &shared, &desktop, &mut writer, &mut shutdown, request_id, rx, limit).await;
+            drop(writer);
+            let mut line = String::new();
+            let _ = tokio::io::BufReader::new(reader).read_line(&mut line).await;
+            let result: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            let value = if let Some(token) = result["token"].as_str() { TicketState::Granted(token.into()) } else {
+                let code = result["error"]["code"].as_str().unwrap_or("internal");
+                let message = result["error"]["message"].as_str().unwrap_or("desktop request interrupted");
+                match code {
+                    "denied" => TicketState::Denied,
+                    "timed_out" => TicketState::TimedOut,
+                    "stopped" => TicketState::Cancelled,
+                    _ => TicketState::Failed { code: code.into(), message: message.into() },
+                }
+            };
+            if let Ok(mut state) = desktop.lock() { set_ticket(&mut state, request_id, value); }
+        });
+        }
+    }
+}
+
 struct PendingDesktop {
     state: Arc<Mutex<DesktopState>>,
     shared: Shared,
@@ -66,6 +140,7 @@ impl Drop for PendingDesktop {
             }
             desktop_attention_resolve(&self.shared, &mut state, self.id);
             state.opening.retain(|_, (request_id, _)| *request_id != self.id);
+            start_promotions(&self.shared, &self.state, &mut state);
         }
     }
 }
@@ -93,7 +168,7 @@ impl Drop for AcceptedDesktop {
     fn drop(&mut self) {
         if let Some(token) = self.token.take() {
             if let Ok(mut state) = self.state.lock() {
-                if state.sessions.close(&self.node, Some(&token), std::time::Instant::now()).is_ok() { desktop_changed(&self.shared, &state); }
+                if state.sessions.close(&self.node, Some(&token), std::time::Instant::now()).is_ok() { desktop_changed(&self.shared, &state); start_promotions(&self.shared, &self.state, &mut state); }
             }
         }
     }
@@ -148,6 +223,7 @@ pub(crate) fn desktop_answer(request: &Value, shared: &Shared, desktop: &Arc<Mut
             Err(_) => failure("internal", "desktop state unavailable"),
         }
     } else { failure("invalid", "missing request_id or accept") };
+    if let Ok(mut state) = desktop.lock() { start_promotions(shared, desktop, &mut state); }
     let outcome = if response["ok"] == true { Some("ok") } else if response["error"]["code"] == "timed_out" { Some("timed_out") } else { None };
     if let Some(outcome) = outcome {
         if let Err(error) = audit_desktop_outcome(shared, request, "answer", None, serde_json::json!({"request_id":request["request_id"],"accept":request["accept"]}), outcome) { eprintln!("desktop answer audit: {error}"); }
@@ -182,7 +258,7 @@ pub(crate) fn desktop_attention_answer(shared: &Shared, desktop: &Arc<Mutex<Desk
 
 pub(super) async fn desktop_request(request: Value, shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, writer: &mut tokio::net::unix::OwnedWriteHalf, shutdown: &mut watch::Receiver<bool>) {
     use crate::services::desktop::{Error, Event};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let failure = |code: &str, message: &str| serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}});
     let action = request["action"].as_str().unwrap_or("");
@@ -197,6 +273,32 @@ pub(super) async fn desktop_request(request: Value, shared: &Shared, desktop: &A
         };
         let _ = write_json(writer, &response).await;
         return;
+    }
+    if action == "wait" {
+        let Some(ticket) = request["ticket"].as_u64() else { let _ = write_json(writer, &failure("invalid", "missing ticket")).await; return; };
+        loop {
+            let (response, notify) = match desktop.lock() {
+                Ok(state) => match state.tickets.get(&ticket) {
+                    None => (Some(failure("no_request", "request not found")), None),
+                    Some(slot) => {
+                        let response = match &slot.state {
+                            TicketState::Queued | TicketState::Pending => None,
+                            TicketState::Granted(token) => Some(serde_json::json!({"id":id,"ok":true,"token":token})),
+                            TicketState::Denied => Some(failure("denied", "desktop request denied")),
+                            TicketState::Cancelled => Some(failure("cancelled", "desktop request cancelled")),
+                            TicketState::TimedOut => Some(failure("timed_out", "desktop request timed out")),
+                            TicketState::Failed { code, message } => Some(failure(code, message)),
+                        };
+                        let mut notified = Box::pin(slot.notify.clone().notified_owned());
+                        notified.as_mut().enable();
+                        (response, Some(notified))
+                    }
+                },
+                Err(_) => (Some(failure("internal", "desktop state unavailable")), None),
+            };
+            if let Some(response) = response { let _ = write_json(writer, &response).await; return; }
+            if let Some(notify) = notify { tokio::select! { _ = shutdown.changed() => return, _ = notify => {} } }
+        }
     }
     if action == "answer" {
         let response = if request["actor"] == "mcp" {
@@ -238,7 +340,12 @@ pub(super) async fn desktop_request(request: Value, shared: &Shared, desktop: &A
     };
     if let Some(response) = check { let _ = write_json(writer, &response).await; return; }
     let pending = match desktop.lock() {
-        Ok(mut state) => match state.sessions.request(node, request["controller"].as_str().unwrap_or("operator"), request["actor"].as_str().unwrap_or("operator"), Instant::now()) {
+        Ok(mut state) => match state.sessions.request_or_queue(node, request["controller"].as_str().unwrap_or("operator"), request["actor"].as_str().unwrap_or("operator"), Instant::now()) {
+            Ok((ticket, Event::Queued { position, .. })) => {
+                state.tickets.insert(ticket, Slot { state: TicketState::Queued, notify: Arc::new(tokio::sync::Notify::new()) });
+                if let Err(error) = audit_desktop(shared, &request, "enqueue", Some(node), serde_json::json!({"ticket":ticket,"position":position})) { eprintln!("desktop enqueue audit: {error}"); }
+                Err(serde_json::json!({"id":id,"ok":true,"queued":true,"ticket":ticket,"position":position}))
+            },
             Ok((request_id, event)) => {
                 let Event::Requested { node, controller_label, .. } = event else { unreachable!() };
                 match desktop_attention_create(shared, request_id, &node, &controller_label) {
@@ -259,6 +366,15 @@ pub(super) async fn desktop_request(request: Value, shared: &Shared, desktop: &A
         Err(_) => Err(failure("internal", "desktop state unavailable")),
     };
     let (request_id, rx, pending_limit) = match pending { Ok(pending) => pending, Err(response) => { let _ = write_json(writer, &response).await; return; } };
+    desktop_open_pending(request, shared, desktop, writer, shutdown, request_id, rx, pending_limit).await;
+}
+
+async fn desktop_open_pending(request: Value, shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, writer: &mut tokio::net::unix::OwnedWriteHalf, shutdown: &mut watch::Receiver<bool>, request_id: u64, rx: tokio::sync::oneshot::Receiver<crate::services::desktop::Event>, pending_limit: std::time::Duration) {
+    use crate::services::desktop::Event;
+    use std::time::{Duration, Instant};
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let failure = |code: &str, message: &str| serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}});
+    let node = request["node"].as_str().expect("pending desktop node");
     let _pending = PendingDesktop { state: desktop.clone(), shared: shared.clone(), id: request_id };
     if let Err(error) = audit_desktop(shared, &request, "request", Some(node), serde_json::json!({"request_id":request_id,"controller":summarize_desktop(&request["controller"])})) {
         eprintln!("desktop request audit: {error}");
@@ -342,7 +458,7 @@ pub(super) async fn desktop_request(request: Value, shared: &Shared, desktop: &A
                                             accepted.token.take();
                                         } else {
                                             if let Some(token) = accepted.token.take() {
-                                                if let Ok(mut state) = desktop.lock() { let _ = state.sessions.close(node, Some(&token), Instant::now()); desktop_changed(shared, &state); }
+                                                if let Ok(mut state) = desktop.lock() { let _ = state.sessions.close(node, Some(&token), Instant::now()); desktop_changed(shared, &state); start_promotions(shared, desktop, &mut state); }
                                             }
                                             let _ = dispatch_desktop_close(shared, node, session_id, nova_proto::DesktopCloseReason::Done, request["actor"].as_str().unwrap_or("operator"), shutdown).await;
                                         }
@@ -392,6 +508,7 @@ pub(crate) async fn desktop_expiry_worker(shared: Shared, desktop: Arc<Mutex<Des
                                 if let Some(waiter) = state.waiters.remove(request_id) { let _ = waiter.send(Event::TimedOut { request_id: *request_id, node: node.clone() }); }
                             }
                         }
+                        start_promotions(&shared, &desktop, &mut state);
                         events.into_iter().map(|event| { let opening = matches!(&event, Event::Closed { session_id, .. } if state.opening.contains_key(session_id)); (event, opening) }).collect::<Vec<_>>()
                     }
                     Err(error) => { eprintln!("desktop expiry state: {error}"); continue; }
@@ -439,12 +556,14 @@ pub(crate) fn desktop_stop(request: &Value, shared: &Shared, desktop: &Arc<Mutex
                 if let Event::Closed { session_id, .. } = event {
                     if let Some((_, reason)) = state.opening.get_mut(session_id) { *reason = Some(nova_proto::DesktopCloseReason::EmergencyStop); }
                 }
+                if let Event::Cancelled { request_id, .. } = event { set_ticket(&mut state, *request_id, TicketState::Cancelled); }
                 if let Event::Denied { request_id, node } = event {
                     desktop_attention_resolve(shared, &mut state, *request_id);
                     if let Some(waiter) = state.waiters.remove(request_id) { let _ = waiter.send(Event::Denied { node: node.clone(), request_id: *request_id }); }
                 }
             }
             if !events.is_empty() { desktop_changed(shared, &state); }
+            start_promotions(shared, desktop, &mut state);
             events.into_iter().filter(|event| !matches!(event, Event::Closed { session_id, .. } if state.opening.contains_key(session_id))).collect::<Vec<_>>()
         }
         Err(_) => return fail("internal", "desktop state unavailable"),
@@ -474,7 +593,7 @@ async fn desktop_close(request: &Value, shared: &Shared, desktop: &Arc<Mutex<Des
     if node.is_none() { let _ = write_json(writer, &fail("invalid", "missing node")).await; return; }
     let events = desktop.lock().map_err(|_| ()).map(|mut state| {
         let result = state.sessions.close(node.unwrap(), request["token"].as_str(), std::time::Instant::now()).map(|event| vec![event]);
-        if result.is_ok() { desktop_changed(shared, &state); }
+        if result.is_ok() { desktop_changed(shared, &state); start_promotions(shared, desktop, &mut state); }
         result
     });
     let events = match events {
