@@ -92,8 +92,11 @@ struct OutboxMessage {
     body: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeliveryOutcome { Sent, Failed(String), Unknown(String), Discarded }
+
 /// Claim before SMTP: a crash or cancellation can never cause a duplicate send.
-pub async fn answer_confirmation<F: MailFactory>(store: &Store, dir: &Path, factory: &F, attention_id: i64, answer: &str, actor: &str, now: i64) -> Result<(), Error> {
+pub async fn answer_confirmation<F: MailFactory>(store: &Store, dir: &Path, factory: &F, attention_id: i64, answer: &str, actor: &str, now: i64) -> Result<DeliveryOutcome, Error> {
     if actor == "mcp" { return Err(invalid("Esta solicitud requiere confirmación humana")); }
     let item = store.get_attention(attention_id)?;
     if item.resolved_at.is_some() || item.kind != "needs_you" || !item.session.starts_with(CONFIRM_PREFIX) { return Err(invalid("Este envío ya no está pendiente")); }
@@ -128,7 +131,7 @@ pub async fn answer_confirmation<F: MailFactory>(store: &Store, dir: &Path, fact
         audit(store, actor, if accept { "confirmation_allowed" } else { "confirmation_rejected" }, &account_id, None, now)?;
         Ok((OutboxMessage { account_id, prepared, body }, confirmed_from))
     })?;
-    if !accept { return Ok(()); }
+    if !accept { return Ok(DeliveryOutcome::Discarded); }
     let email = EmailStore::new(store, dir);
     let result = match email.get(&message.account_id) {
         Err(_) => Err(MailError::Other("Cuenta de correo no encontrada".into())),
@@ -138,17 +141,34 @@ pub async fn answer_confirmation<F: MailFactory>(store: &Store, dir: &Path, fact
             Ok(transport) => MailService::new(transport, Permissions { read:account.can_read, send:account.can_send, reply:account.can_reply }, &account.address).send_prepared(&message.prepared, &message.body).await,
         },
     };
-    let (status, result) = match result {
-        Ok(()) => ("sent", None),
-        Err(MailError::Timeout) => ("unknown", Some(MailError::Timeout.user_message())),
-        Err(error) => ("failed", Some(error.user_message())),
+    let outcome = match result {
+        Ok(()) => DeliveryOutcome::Sent,
+        Err(error @ (MailError::Timeout | MailError::Unknown)) => DeliveryOutcome::Unknown(error.user_message()),
+        Err(error) => DeliveryOutcome::Failed(error.user_message()),
+    };
+    let (status, result) = match &outcome {
+        DeliveryOutcome::Sent => ("sent", None),
+        DeliveryOutcome::Failed(message) => ("failed", Some(message)),
+        DeliveryOutcome::Unknown(message) => ("unknown", Some(message)),
+        DeliveryOutcome::Discarded => unreachable!(),
     };
     store.transaction(|store| {
         store.guard_write()?;
         store.conn.execute("UPDATE email_outbox SET status=?2,result=?3 WHERE id=(SELECT substr(session, ?4) FROM attention WHERE id=?1) AND status='unknown'", params![attention_id,status,result,(CONFIRM_PREFIX.len()+1) as i64])?;
         audit(store, actor, &format!("confirmation_{status}"), &message.account_id, None, now)?;
+        if let Some(error) = result {
+            let confirmation = store.get_attention(attention_id)?;
+            let outbox_id = confirmation.session.strip_prefix(CONFIRM_PREFIX).ok_or_else(|| Error::Corrupt("Correo pendiente inválido".into()))?;
+            let marker = format!("nova.email.result:{outbox_id}");
+            let title = if status == "unknown" { "No se sabe si el correo se envió" } else { "No se pudo enviar el correo" };
+            let warning = if status == "unknown" { "\nRevisa la carpeta Enviados antes de volver a intentarlo." } else { "" };
+            let detail = format!("Asunto: {}\nPara: {}\nCc: {}\n{}{}", message.prepared.subject, message.prepared.to.join(", "), message.prepared.cc.join(", "), error, warning);
+            let item = Attention { id:0, node:"core".into(), session:marker.clone(), kind:"failed".into(), title:title.into(), cwd:marker, detail:Some(detail), question_id:None, options:None, since:now, created_at:now, updated_at:now, resolved_at:None, resolution:None };
+            store.upsert_attention(&item)?;
+        }
         Ok(())
-    })
+    })?;
+    Ok(outcome)
 }
 
 pub fn expire_confirmations(store: &Store, now: i64) -> Result<Vec<i64>, Error> {

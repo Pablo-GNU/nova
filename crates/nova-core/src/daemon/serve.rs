@@ -1043,13 +1043,17 @@ async fn email_attention_answer(shared: &Shared, dir: &std::path::Path, actor: &
         let store = Store::open(dir.join("core.db"))?;
         handle.block_on(super::email_ops::answer_confirmation(&store, &dir, &super::email_ops::NetworkFactory, id, &value, &actor, now()))
     }).await.map_err(|_| crate::services::ServiceError { code:"internal".into(), message:"Error de correo".into() })?.map_err(crate::services::ServiceError::from);
-    // Even an SMTP failure resolves the item; the outbox records its outcome.
     if let Ok(guard) = shared.lock() {
-        if guard.0.get_attention(id).is_ok_and(|item| item.resolved_at.is_some()) {
-            crate::services::attention::broadcast_change(&guard.0, &guard.8, None, vec![id]);
+        if let Ok(item) = guard.0.get_attention(id) {
+            if item.resolved_at.is_some() {
+                let result_item = if matches!(&result, Ok(super::email_ops::DeliveryOutcome::Failed(_) | super::email_ops::DeliveryOutcome::Unknown(_))) {
+                    item.session.strip_prefix("nova.email.confirm:").and_then(|outbox| guard.0.open_attention("core", &format!("nova.email.result:{outbox}"), "failed").ok().flatten())
+                } else { None };
+                crate::services::attention::broadcast_change(&guard.0, &guard.8, result_item.as_ref(), vec![id]);
+            }
         }
     }
-    result
+    result.map(|_| ())
 }
 
 fn broadcast_schedule(guard: &SharedState, wake: &Notify) {

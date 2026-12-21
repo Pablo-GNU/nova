@@ -161,6 +161,44 @@ async fn reject_failure_timeout_and_expiry_have_distinct_outcomes() {
     assert!(!format!("{:?}",store.list_audit().unwrap()).contains("secret body"));
 }
 
+#[tokio::test]
+async fn delivery_results_create_attention_only_for_failures() {
+    use nova_core::daemon::email_ops::{self, MailError};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let store = Store::open(&path).unwrap();
+    let mut account = input(); account.account.can_send = true;
+    EmailStore::new(&store, dir.path()).create(&account).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    for (failure, status, title) in [
+        (Some(MailError::Auth), "failed", Some("No se pudo enviar el correo")),
+        (Some(MailError::Unknown), "unknown", Some("No se sabe si el correo se envió")),
+        (Some(MailError::Timeout), "unknown", Some("No se sabe si el correo se envió")),
+        (None, "sent", None),
+    ] {
+        let error = failure.as_ref().map(MailError::user_message);
+        let fake = RecordingTransport { failure, ..Default::default() };
+        let response = email_ops::request(&store, dir.path(), &fake, &json!({"action":"send_request","account_id":"one","to":["to@example.com"],"cc":["cc@example.com"],"subject":"Hello","body":"secret"}), "mcp", 100).await;
+        let outbox = response["outbox_id"].as_str().unwrap();
+        email_ops::answer_confirmation(&store, dir.path(), &fake, response["attention_id"].as_i64().unwrap(), "Enviar", "control:app", 101).await.unwrap();
+        let row: (String, Option<String>) = db.query_row("SELECT status,result FROM email_outbox WHERE id=?1", [outbox], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(row, (status.into(), error.clone()));
+        let marker = format!("nova.email.result:{outbox}");
+        let items: Vec<_> = store.list_attention(false).unwrap().into_iter().filter(|item| item.session == marker).collect();
+        if let Some(title) = title {
+            assert_eq!(items.len(), 1);
+            let item = &items[0];
+            assert_eq!(item.title, title);
+            assert!(item.options.is_none());
+            let detail = item.detail.as_deref().unwrap();
+            for part in ["Hello", "to@example.com", "cc@example.com", error.as_deref().unwrap()] { assert!(detail.contains(part), "{detail}"); }
+            assert_eq!(detail.contains("Revisa la carpeta Enviados antes de volver a intentarlo."), status == "unknown");
+            assert!(!detail.contains("secret"));
+        } else { assert!(items.is_empty()); }
+    }
+}
+
 #[test]
 fn crud_keeps_password_private_and_preserves_it_on_update() {
     let dir = tempfile::tempdir().unwrap();
