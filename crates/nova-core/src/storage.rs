@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -40,6 +40,10 @@ const MIGRATIONS: &[&str] = &[
         delayed INTEGER NOT NULL CHECK(delayed IN (0,1)), output TEXT NULL, error TEXT NULL
      );
      CREATE INDEX scheduled_runs_task_started ON scheduled_runs(task_id, started_at DESC);",
+    "CREATE TABLE pending_schedule_changes (
+        attention_id INTEGER PRIMARY KEY REFERENCES attention(id),
+        request_json TEXT NOT NULL, expires_at INTEGER NOT NULL
+     );",
 ];
 
 const MIGRATION_1: &str = "

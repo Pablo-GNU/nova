@@ -272,7 +272,13 @@ pub(super) mod server {
                     }
                     if op == Some(Op::Schedule) {
                         let response = match shared.lock() {
-                            Ok(guard) => super::super::schedule_ops::request(&guard.0, &schedule_wake, &value, value.get("actor").and_then(Value::as_str).unwrap_or("operator"), now()),
+                            Ok(guard) => {
+                                let response = super::super::schedule_ops::request(&guard.0, &schedule_wake, &value, value.get("actor").and_then(Value::as_str).unwrap_or("operator"), now());
+                                if let Some(id) = response["attention_id"].as_i64() {
+                                    if let Ok(item) = guard.0.get_attention(id) { crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]); }
+                                }
+                                response
+                            },
                             Err(_) => serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"internal","message":"Almacenamiento no disponible"}}),
                         };
                         let _ = write_json(&mut writer, &response).await;

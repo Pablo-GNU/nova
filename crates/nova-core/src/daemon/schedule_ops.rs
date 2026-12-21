@@ -38,10 +38,98 @@ fn audit(store: &Store, actor: &str, action: &str, id: &str, now: i64) -> Result
     store.append_audit(&NewAuditEntry { ts: now, actor: actor.into(), action: format!("schedule.{action}"), target_node: None, params_json: json!({"task_id":id}).to_string(), outcome: "ok".into() })?;
     Ok(())
 }
+const CONFIRM_PREFIX: &str = "nova.schedule.confirm:";
+const CONFIRM_TTL: i64 = 24 * 60 * 60;
+
+fn configuration(task: &ScheduledTask) -> Value {
+    json!({"id":task.id,"name":task.name,"instruction":task.instruction,"cron":task.cron,"enabled":task.enabled,"ntfy":task.deliver_ntfy,"voice_device":task.deliver_voice_device,"conversation":task.deliver_conversation})
+}
+
+fn pending_change(store: &Store, v: &Value, action: &str, now: i64) -> Result<Value, Error> {
+    let (mut task, baseline) = if action == "create" {
+        (ScheduledTask { id: String::new(), name: required(v,"name")?.into(), instruction: required(v,"instruction")?.into(), cron: required(v,"cron")?.into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, deliver_conversation:false, created_at:now, updated_at:now, last_run_at:None, next_run_at:None }, Value::Null)
+    } else {
+        let task = store.get_scheduled_task(required(v,"task_id")?)?;
+        let baseline = configuration(&task);
+        (task, baseline)
+    };
+    if matches!(action, "create" | "update") { apply(&mut task, v)?; }
+    if action == "set_enabled" { task.enabled = v.get("enabled").and_then(Value::as_bool).ok_or_else(|| invalid("enabled debe ser booleano"))?; }
+    let mut random = [0u8;16];
+    getrandom::fill(&mut random).map_err(|e| invalid(format!("No se pudo generar identificador: {e}")))?;
+    let change_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let marker = format!("{CONFIRM_PREFIX}{change_id}");
+    let verb = match action { "create" => "crear", "update" => "modificar", "delete" => "eliminar", "set_enabled" if task.enabled => "activar", _ => "desactivar" };
+    let instruction: String = task.instruction.chars().take(200).collect();
+    let suffix = if task.instruction.chars().count() > 200 { "…" } else { "" };
+    let title = format!("Nova quiere {verb} la tarea «{}»: {} — {instruction}{suffix}", task.name, Schedule::new(&task.cron).map_err(invalid)?.describe_es());
+    let item = crate::storage::Attention { id:0, node:"core".into(), session:marker.clone(), kind:"needs_you".into(), title, cwd:marker.clone(), detail:None, question_id:Some(marker), options:Some(vec!["Permitir".into(),"Rechazar".into()]), since:now, created_at:now, updated_at:now, resolved_at:None, resolution:None };
+    let (item, _) = store.upsert_attention(&item)?;
+    store.insert_pending_schedule_change(item.id, &json!({"request":v,"baseline":baseline}).to_string(), now.saturating_add(CONFIRM_TTL))?;
+    audit(store, "mcp", "confirmation_requested", &change_id, now)?;
+    Ok(json!({"message":"Pendiente de tu confirmación en la app", "attention_id":item.id}))
+}
+
+pub fn answer_confirmation(store: &Store, wake: &Notify, attention_id: i64, value: &str, actor: &str, now: i64) -> Result<(), Error> {
+    let accept = match value.trim().to_lowercase().as_str() {
+        "sí" | "si" | "permitir" | "acepto" | "hazlo" | "ok" | "yes" | "y" | "allow" | "accept" => true,
+        "no" | "rechazar" | "deniego" | "n" | "deny" | "reject" => false,
+        _ => return Err(invalid("Responde Permitir o Rechazar")),
+    };
+    if actor == "mcp" { return Err(invalid("Esta solicitud requiere confirmación humana")); }
+    store.transaction(|store| {
+        let item = store.get_attention(attention_id)?;
+        if item.resolved_at.is_some() || !item.session.starts_with(CONFIRM_PREFIX) { return Err(invalid("Esta solicitud ya no está pendiente")); }
+        let (payload, expires_at) = store.pending_schedule_change(attention_id)?.ok_or_else(|| invalid("Esta solicitud ya no está pendiente"))?;
+        if now >= expires_at { return Err(invalid("Esta solicitud ha caducado")); }
+        let payload: Value = serde_json::from_str(&payload).map_err(|e| invalid(format!("Cambio pendiente inválido: {e}")))?;
+        let request = &payload["request"];
+        if accept {
+            if !payload["baseline"].is_null() {
+                let current = store.get_scheduled_task(required(request, "task_id")?)?;
+                if configuration(&current) != payload["baseline"] { return Err(invalid("La tarea cambió desde la solicitud")); }
+            }
+            let response = request_impl(store, &Notify::new(), request, "mcp", now, false);
+            if response["ok"] != true { return Err(invalid(response["error"]["message"].as_str().unwrap_or("No se pudo aplicar el cambio"))); }
+        }
+        store.delete_pending_schedule_change(attention_id)?;
+        store.resolve_attention(attention_id, if accept { "allowed" } else { "rejected" }, now)?;
+        audit(store, actor, if accept { "confirmation_allowed" } else { "confirmation_rejected" }, &item.session, now)?;
+        Ok(())
+    })?;
+    if accept { wake.notify_one(); }
+    Ok(())
+}
+
+pub fn expire_confirmations(store: &Store, now: i64) -> Result<Vec<i64>, Error> {
+    store.transaction(|store| {
+        let mut expired = Vec::new();
+        for item in store.list_attention(false)? {
+            if !item.session.starts_with(CONFIRM_PREFIX) { continue; }
+            if store.pending_schedule_change(item.id)?.is_some_and(|(_, expires)| now >= expires) {
+                store.delete_pending_schedule_change(item.id)?;
+                if item.resolved_at.is_none() {
+                    store.resolve_attention(item.id, "expired", now)?;
+                    audit(store, "core", "confirmation_expired", &item.session, now)?;
+                    expired.push(item.id);
+                }
+            }
+        }
+        Ok(expired)
+    })
+}
+
 pub fn request(store: &Store, wake: &Notify, v: &Value, actor: &str, now: i64) -> Value {
+    request_impl(store, wake, v, actor, now, true)
+}
+
+fn request_impl(store: &Store, wake: &Notify, v: &Value, actor: &str, now: i64, defer: bool) -> Value {
     let id = v.get("id").cloned().unwrap_or(Value::Null);
     let action = v.get("action").and_then(Value::as_str).unwrap_or("");
     let result = store.transaction(|store| -> Result<Value, Error> {
+        if defer && actor == "mcp" && matches!(action, "create" | "update" | "delete" | "set_enabled") {
+            return pending_change(store, v, action, now);
+        }
         match action {
             "list" => Ok(json!({"tasks":store.list_scheduled_tasks()?.iter().map(task_json).collect::<Result<Vec<_>, _>>()?})),
             "get" => Ok(json!({"task":task_json(&store.get_scheduled_task(required(v,"task_id")?)?)?})),

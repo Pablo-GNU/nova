@@ -5,6 +5,78 @@ fn sample_task() -> ScheduledTask {
 }
 
 #[test]
+fn mcp_create_requires_durable_confirmation() {
+    use nova_core::daemon::schedule_ops;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let wake = tokio::sync::Notify::new();
+    let store = Store::open(&path).unwrap();
+    let response = schedule_ops::request(&store, &wake, &json!({"id":1,"action":"create","name":"Noticias","instruction":"Busca","cron":"0 7 * * *"}), "mcp", 100);
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["message"], "Pendiente de tu confirmación en la app");
+    assert!(store.list_scheduled_tasks().unwrap().is_empty());
+    let items = store.list_attention(true).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].kind, "needs_you");
+    assert!(items[0].session.starts_with("nova.schedule.confirm:"));
+    assert_eq!(items[0].options.as_ref().unwrap(), &["Permitir", "Rechazar"]);
+    assert_eq!(items[0].title, "Nova quiere crear la tarea «Noticias»: todos los días a las 07:00 — Busca");
+    drop(store);
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(reopened.list_attention(true).unwrap()[0].session, items[0].session);
+    assert!(reopened.pending_schedule_change(items[0].id).unwrap().is_some());
+    schedule_ops::answer_confirmation(&reopened, &wake, items[0].id, "Permitir", "control:app", 101).unwrap();
+    assert_eq!(reopened.list_scheduled_tasks().unwrap().len(), 1);
+    assert!(schedule_ops::answer_confirmation(&reopened, &wake, items[0].id, "Permitir", "control:app", 102).is_err());
+}
+
+#[test]
+fn mcp_confirmations_apply_reject_expire_and_validate() {
+    use nova_core::daemon::schedule_ops;
+    use serde_json::json;
+    let store = Store::open_in_memory().unwrap();
+    let wake = tokio::sync::Notify::new();
+    store.create_scheduled_task(&sample_task()).unwrap();
+    let pending = |value: serde_json::Value| -> i64 {
+        let response = schedule_ops::request(&store, &wake, &value, "mcp", 100);
+        assert_eq!(response["ok"], true, "{response}");
+        response["attention_id"].as_i64().unwrap()
+    };
+    let update = pending(json!({"action":"update","task_id":"one","name":"Nuevo"}));
+    assert_eq!(store.get_scheduled_task("one").unwrap().name, "name");
+    assert!(schedule_ops::answer_confirmation(&store, &wake, update, "maybe", "control:app", 101).is_err());
+    assert!(schedule_ops::answer_confirmation(&store, &wake, update, "yes", "mcp", 101).is_err());
+    schedule_ops::answer_confirmation(&store, &wake, update, "yes", "control:app", 101).unwrap();
+    assert_eq!(store.get_scheduled_task("one").unwrap().name, "Nuevo");
+    let disable = pending(json!({"action":"set_enabled","task_id":"one","enabled":false}));
+    schedule_ops::answer_confirmation(&store, &wake, disable, "deny", "control:app", 101).unwrap();
+    assert!(store.get_scheduled_task("one").unwrap().enabled);
+    let disable = pending(json!({"action":"set_enabled","task_id":"one","enabled":false}));
+    schedule_ops::answer_confirmation(&store, &wake, disable, "Permitir", "control:app", 101).unwrap();
+    assert!(!store.get_scheduled_task("one").unwrap().enabled);
+    let stale = pending(json!({"action":"update","task_id":"one","name":"stale"}));
+    let mut changed = store.get_scheduled_task("one").unwrap();
+    changed.name = "human edit".into();
+    store.update_scheduled_task(&changed).unwrap();
+    assert!(schedule_ops::answer_confirmation(&store, &wake, stale, "Permitir", "control:app", 101).is_err());
+    assert_eq!(store.get_scheduled_task("one").unwrap().name, "human edit");
+    schedule_ops::answer_confirmation(&store, &wake, stale, "Rechazar", "control:app", 101).unwrap();
+    let invalid = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":"one","cron":"bad"}), "mcp", 100);
+    assert_eq!(invalid["ok"], false);
+    assert_eq!(store.get_scheduled_task("one").unwrap().name, "human edit");
+    let delete = pending(json!({"action":"delete","task_id":"one"}));
+    assert!(schedule_ops::answer_confirmation(&store, &wake, delete, "allow", "control:app", 100 + 86400).is_err());
+    assert_eq!(schedule_ops::expire_confirmations(&store, 100 + 86400).unwrap(), vec![delete]);
+    assert!(store.get_scheduled_task("one").is_ok());
+    let delete = pending(json!({"action":"delete","task_id":"one"}));
+    schedule_ops::answer_confirmation(&store, &wake, delete, "sí", "control:app", 101).unwrap();
+    assert!(store.get_scheduled_task("one").is_err());
+    let audit = store.list_audit().unwrap();
+    for action in ["schedule.confirmation_allowed", "schedule.confirmation_rejected", "schedule.confirmation_expired", "schedule.update", "schedule.delete"] { assert!(audit.iter().any(|e| e.action == action), "{action}"); }
+}
+
+#[test]
 fn create_valid_schedule_and_reject_invalid_cron() {
     let store = Store::open_in_memory().unwrap();
     let mut task = sample_task();
@@ -89,7 +161,7 @@ async fn operator_schedule_crud_and_validation() {
     assert!(invalid["error"]["message"].as_str().unwrap().contains("Expresión cron no válida"));
     assert!(store.list_scheduled_tasks().unwrap().is_empty());
     assert_eq!(store.list_audit().unwrap().len(), before);
-    let created = request(json!({"id":2,"op":"schedule","action":"create","name":"Noticias","instruction":"Busca","cron":"0 7 * * *","actor":"mcp"}));
+    let created = request(json!({"id":2,"op":"schedule","action":"create","name":"Noticias","instruction":"Busca","cron":"0 7 * * *","actor":"operator"}));
     assert_eq!(created["ok"], true, "{created}");
     assert_eq!(created["task"]["describe_es"], "todos los días a las 07:00");
     assert!(created["task"]["next_run_at"]["iso"].is_string());
@@ -122,7 +194,7 @@ async fn operator_schedule_crud_and_validation() {
     assert_eq!(request(json!({"id":11,"op":"schedule","action":"delete","task_id":id}))["ok"], true);
     assert!(store.list_scheduled_tasks().unwrap().is_empty());
     let audit = store.list_audit().unwrap();
-    assert!(audit.iter().any(|entry| entry.actor == "mcp" && entry.action == "schedule.create"));
+    assert!(audit.iter().any(|entry| entry.actor == "operator" && entry.action == "schedule.create"));
     assert!(audit.iter().any(|entry| entry.action == "schedule.update"));
     assert_eq!(audit.iter().filter(|entry| entry.action == "schedule.set_enabled" && entry.actor == "operator").count(), 2);
     assert!(audit.iter().any(|entry| entry.action == "schedule.delete"));
@@ -390,7 +462,7 @@ fn scheduled_tables_are_created_and_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("core.db");
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 7);
+    assert_eq!(store.schema_version().unwrap(), 8);
     drop(store);
     Store::open(&path).unwrap();
     let conn = rusqlite::Connection::open(path).unwrap();

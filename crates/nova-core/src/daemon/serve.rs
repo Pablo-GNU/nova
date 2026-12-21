@@ -628,6 +628,42 @@ async fn start_with_hello_policy_and_announcements(
         };
         let executor = ScheduledDelivery { executor, shared: shared.clone() };
         tasks.spawn(super::scheduler::run(scheduler_store, Arc::new(executor), shutdown.clone(), schedule_wake.clone()));
+        let maintenance_shared = shared.clone();
+        let mut maintenance_shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(86400));
+            loop {
+                tokio::select! {
+                    _ = maintenance_shutdown.changed() => break,
+                    _ = tick.tick() => {
+                        if let Ok(guard) = maintenance_shared.lock() {
+                            match schedule_maintenance(&guard.0, now()) {
+                                Ok((_, expired)) if !expired.is_empty() => crate::services::attention::broadcast_change(&guard.0, &guard.8, None, expired),
+                                Ok(_) => (),
+                                Err(error) => eprintln!("schedule maintenance: {error}"),
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let expiry_shared = shared.clone();
+        let mut expiry_shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tokio::select! {
+                    _ = expiry_shutdown.changed() => break,
+                    _ = tick.tick() => if let Ok(guard) = expiry_shared.lock() {
+                        match super::schedule_ops::expire_confirmations(&guard.0, now()) {
+                            Ok(expired) if !expired.is_empty() => crate::services::attention::broadcast_change(&guard.0, &guard.8, None, expired),
+                            Ok(_) => (),
+                            Err(error) => eprintln!("schedule confirmation expiry: {error}"),
+                        }
+                    }
+                }
+            }
+        });
         let worker_hub = turns.clone();
         let worker_shared = shared.clone();
         let worker_brain = brain_sources.clone();
@@ -732,6 +768,7 @@ async fn start_with_hello_policy_and_announcements(
         {
             let operator_shared = shared.clone();
             let operator_desktop = desktop.clone();
+            let schedule_wake = schedule_wake.clone();
             tasks.spawn(super::operator::desktop_expiry_worker(shared.clone(), desktop.clone(), desktop_tick_rx, shutdown.clone()));
             let brain_watch = brain_watch.clone();
             let brain_status = brain_status.clone();
@@ -828,7 +865,7 @@ async fn start_with_hello_policy_and_announcements(
                     }
                     std::task::Poll::Pending
                 }) => match result {
-                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), #[cfg(unix)] desktop.clone(), (policy.clone(), heartbeat_send_timeout, brain_sources.clone(), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), schedule_wake.clone(), #[cfg(unix)] desktop.clone(), (policy.clone(), heartbeat_send_timeout, brain_sources.clone(), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
                     Err(e) => {
                         eprintln!("accept: {e}");
                         tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
@@ -966,6 +1003,24 @@ impl Drop for DispatchGuard {
             Err(error) => eprintln!("cancelled dispatch {} lock: {error}", self.id),
         }
     }
+}
+
+fn schedule_maintenance(store: &Store, at: i64) -> storage::Result<(usize, Vec<i64>)> {
+    let pruned = store.prune_scheduled_runs(at)?;
+    let expired = super::schedule_ops::expire_confirmations(store, at)?;
+    Ok((pruned, expired))
+}
+
+fn schedule_attention_answer(shared: &Shared, wake: &Notify, actor: &crate::services::Actor, id: i64, value: &str) -> Option<Result<(), crate::services::ServiceError>> {
+    let guard = match shared.lock() {
+        Ok(guard) => guard,
+        Err(_) => return Some(Err(crate::services::ServiceError { code:"internal".into(), message:"store unavailable".into() })),
+    };
+    let item = match guard.0.get_attention(id) { Ok(item) => item, Err(_) => return None };
+    if item.kind != "needs_you" || !item.session.starts_with("nova.schedule.confirm:") { return None; }
+    let result = super::schedule_ops::answer_confirmation(&guard.0, wake, id, value, &actor.as_audit(), now()).map_err(crate::services::ServiceError::from);
+    if result.is_ok() { crate::services::attention::broadcast_change(&guard.0, &guard.8, None, vec![id]); }
+    Some(result)
 }
 
 struct ScheduledDelivery<E> { executor: E, shared: Shared }
@@ -1378,6 +1433,7 @@ async fn connection(
     mut shutdown: watch::Receiver<bool>,
     mut gate: Option<watch::Receiver<bool>>,
     handoff: Option<Arc<tokio::sync::Notify>>,
+    schedule_wake: Arc<Notify>,
     #[cfg(unix)] desktop: Arc<Mutex<super::operator::DesktopState>>,
     (policy, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, state_dir): (HelloPolicy, Duration, BrainSources, crate::services::turns::TurnHub, Arc<crate::services::speech::SpeechService>, Arc<Mutex<Duration>>, u64, PathBuf),
 ) {
@@ -1390,7 +1446,7 @@ async fn connection(
     let peer = session.peer().expect("TLS peer");
     let id = peer.id.clone();
     if peer.role == nova_proto::Role::Control {
-        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps, state_dir, #[cfg(unix)] desktop).await;
+        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps, state_dir, schedule_wake, #[cfg(unix)] desktop).await;
         return;
     }
     let replaced = Arc::new(Notify::new());
@@ -1993,6 +2049,7 @@ async fn control_connection(
     minor: u64,
     caps: Option<nova_proto::Capabilities>,
     _state_dir: PathBuf,
+    schedule_wake: Arc<Notify>,
     #[cfg(unix)] desktop: Arc<Mutex<super::operator::DesktopState>>,
 ) {
     let voice_caps_ok = caps.as_ref().and_then(|c| c.audio_out.as_ref()).is_some_and(|a| a.codecs.iter().any(|c| c == "pcm16") && a.sample_rates.contains(&16000));
@@ -2212,6 +2269,7 @@ async fn control_connection(
                         },
                         Action::Answer { attention_id, value } => {
                             let shared = shared.clone(); let actor = crate::services::Actor::Control(id.clone());
+                            let schedule_wake = schedule_wake.clone();
                             #[cfg(unix)] let desktop = desktop.clone();
                             let tx = answers_tx.clone(); let generation = notification_generation;
                             requests.spawn(async move {
@@ -2219,7 +2277,8 @@ async fn control_connection(
                                 let desktop_result = super::operator::desktop_attention_answer(&shared, &desktop, &actor, attention_id, &value);
                                 #[cfg(not(unix))]
                                 let desktop_result: Option<Result<(), crate::services::ServiceError>> = None;
-                                let confirmed = match desktop_result { Some(result) => result.is_ok(), None => crate::services::attention::answer(&shared, &actor, attention_id, value).await.is_ok() };
+                                let result = schedule_attention_answer(&shared, &schedule_wake, &actor, attention_id, &value).or(desktop_result);
+                                let confirmed = match result { Some(result) => result.is_ok(), None => crate::services::attention::answer(&shared, &actor, attention_id, value).await.is_ok() };
                                 let _ = tx.send((generation, confirmed)).await;
                             });
                         },
@@ -2301,6 +2360,20 @@ async fn control_connection(
                         let reply = Envelope::new("desktop-result", "core", Some(envelope.id), message);
                         if priority_sender.try_send(reply).is_err() { break "desktop reply delivery failed"; }
                         continue;
+                    }
+                    if let Message::ControlAttentionAnswer(answer) = &envelope.message {
+                        if authorize(&id, envelope.message.type_name()) && envelope.refusal().is_none() {
+                            let actor = crate::services::Actor::Control(id.clone());
+                            if let Some(result) = schedule_attention_answer(&shared, &schedule_wake, &actor, answer.attention_id, &answer.value) {
+                                let message = match result {
+                                    Ok(()) => Message::ControlAttentionAnswerResult(nova_proto::SessionAnswerResult { ok: true }),
+                                    Err(error) => Message::Error(nova_proto::ErrorPayload { code: serde_json::from_value(serde_json::Value::String(error.code)).unwrap_or(nova_proto::ErrorCode::Internal), message: error.message, r#ref: Some(envelope.id.clone()) }),
+                                };
+                                let reply = Envelope::new("attention-result", "core", Some(envelope.id), message);
+                                if priority_sender.try_send(reply).is_err() { break "attention reply delivery failed"; }
+                                continue;
+                            }
+                        }
                     }
                     #[cfg(unix)]
                     if let Message::ControlAttentionAnswer(answer) = &envelope.message {
@@ -3797,6 +3870,34 @@ mod tests {
             HashMap::from([("test".into(), ControlEntry { id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
         (shared, row, receiver)
+    }
+
+    #[test]
+    fn schedule_attention_routes_human_answer_and_broadcasts() {
+        let (shared, _, _) = announcement_fixture(Store::open_in_memory().unwrap());
+        let wake = Notify::new();
+        let actor = crate::services::Actor::Control("test".into());
+        let mut changes = shared.lock().unwrap().8.subscribe();
+        let id = {
+            let guard = shared.lock().unwrap();
+            super::super::schedule_ops::request(&guard.0, &wake, &serde_json::json!({"action":"create", "name":"Prueba", "instruction":"Hazlo", "cron":"0 7 * * *"}), "mcp", now())["attention_id"].as_i64().unwrap()
+        };
+        assert!(schedule_attention_answer(&shared, &wake, &actor, id, "allow").unwrap().is_ok());
+        assert_eq!(shared.lock().unwrap().0.list_scheduled_tasks().unwrap().len(), 1);
+        assert_eq!(changes.try_recv().unwrap().resolved_ids, vec![id]);
+        assert!(schedule_attention_answer(&shared, &wake, &actor, id, "allow").unwrap().is_err());
+    }
+
+    #[test]
+    fn schedule_maintenance_prunes_old_finished_runs_not_running_or_recent() {
+        let store = Store::open_in_memory().unwrap();
+        let task = storage::ScheduledTask { id:"one".into(), name:"Tarea".into(), instruction:"hazlo".into(), cron:"0 7 * * *".into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, deliver_conversation:false, created_at:1, updated_at:1, last_run_at:None, next_run_at:None };
+        store.create_scheduled_task(&task).unwrap();
+        for (id, started, status) in [("old", 1, "ok"), ("running", 1, "running"), ("recent", 2, "ok")] {
+            store.insert_scheduled_run(&storage::ScheduledRun { id:id.into(), task_id:"one".into(), due_at:started, started_at:started, finished_at:if status == "running" { None } else { Some(started) }, status:status.into(), delayed:false, output:None, error:None }).unwrap();
+        }
+        assert_eq!(schedule_maintenance(&store, 90 * 86400 + 2).unwrap(), (1, vec![]));
+        assert_eq!(store.list_scheduled_runs("one", 10).unwrap().len(), 2);
     }
 
     #[tokio::test]

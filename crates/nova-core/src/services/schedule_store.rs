@@ -52,6 +52,22 @@ fn cap(text: &str) -> &str {
 }
 
 impl Store {
+    pub fn insert_pending_schedule_change(&self, attention_id: i64, request_json: &str, expires_at: i64) -> Result<()> {
+        self.guard_write()?;
+        self.conn.execute("INSERT INTO pending_schedule_changes(attention_id, request_json, expires_at) VALUES (?1, ?2, ?3)", params![attention_id, request_json, expires_at])?;
+        Ok(())
+    }
+
+    pub fn pending_schedule_change(&self, attention_id: i64) -> Result<Option<(String, i64)>> {
+        Ok(self.conn.query_row("SELECT request_json, expires_at FROM pending_schedule_changes WHERE attention_id=?1", [attention_id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
+    }
+
+    pub fn delete_pending_schedule_change(&self, attention_id: i64) -> Result<()> {
+        self.guard_write()?;
+        self.conn.execute("DELETE FROM pending_schedule_changes WHERE attention_id=?1", [attention_id])?;
+        Ok(())
+    }
+
     pub fn create_scheduled_task(&self, task: &ScheduledTask) -> Result<()> {
         super::schedule::Schedule::new(&task.cron).map_err(Error::InvalidState)?;
         self.guard_write()?;
