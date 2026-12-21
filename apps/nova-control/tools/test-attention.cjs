@@ -84,5 +84,11 @@ assert.match(css, /\.platform-mobile[^\n]*#attention-badge[^\n]*min-width:\s*44p
   handlers['attention-changed']({payload:{item}});
   handlers['attention-changed']({payload:{resolved_ids:[7]}});
   assert.equal(elements['attention-badge'].hidden,true); assert.equal(elements['attention-dialog'].hidden,false);
+  let runOpened=null;
+  const scheduleView=await require('../dist/attention.js').mount(doc, {list:async()=>({items:[{id:15,kind:'finished',node:'nova',session:'nova.schedule:run-123'}]})}, async()=>{}, {onSchedule:id=>{runOpened=id;}});
+  scheduleView.open(); await new Promise(resolve=>setImmediate(resolve));
+  row=elements['attention-items'].children[0];
+  row.children.find(child=>child.textContent==='Ver ejecución').handlers.click();
+  assert.equal(runOpened,'run-123'); assert.equal(scheduleView.state().open,false);
   console.log('attention modal state and view passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

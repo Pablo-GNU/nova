@@ -79,6 +79,11 @@
         heading.textContent = [item.node, item.session].filter(Boolean).join(' / ');
         detail.textContent = item.detail || item.title || 'Pregunta no disponible';
         row.append(heading, detail);
+        const schedule = typeof item.session === 'string' && /^nova\.schedule:([A-Za-z0-9_-]+)$/.exec(item.session);
+        if (schedule && options.onSchedule) {
+          const button=doc.createElement('button'); button.type='button'; button.className='comic-button'; button.textContent='Ver ejecución';
+          button.addEventListener('click',()=>{ view.close(); void options.onSchedule(schedule[1]); }); row.append(button);
+        }
         const choices = Array.isArray(item.options) ? item.options : [];
         if (informational(item)) {
           const button = doc.createElement('button'); button.type = 'button'; button.className = 'comic-button'; button.textContent = 'Visto'; button.disabled = state.busy.has(item.id);

@@ -48,7 +48,7 @@
     const el = id => doc.getElementById(id);
     const dialog=el('schedules-dialog'), title=el('schedules-title'), status=el('schedules-status');
     const items=el('schedules-items'), back=el('schedules-back');
-    let tasks=[], selected=null, runs=[], loadingRuns=false, revision=0, detailRevision=0, editing=false, editId=null, controlId=null;
+    let tasks=[], selected=null, runs=[], loadingRuns=false, revision=0, detailRevision=0, editing=false, editId=null, controlId=null, targetRun=null;
     const form=el('schedule-form'), field=id=>el('schedule-'+id);
     const confirmDelete=options.confirm || (message=>window.confirm(message));
     const element = (tag, text, className) => {
@@ -88,12 +88,13 @@
         items.append(button('Editar',()=>openForm(task)));
         if (loadingRuns) items.append(element('p','Cargando ejecuciones…'));
         else if (!runs.length && !status.textContent) items.append(element('p','Todavía no hay ejecuciones.'));
-        for (const run of runs) {
+        for (const run of runs.filter(run=>!targetRun || run.id===targetRun)) {
           const card=element('section',undefined,'schedule-card');
           card.append(chip(run), element('p',`Inicio: ${time(run.started_at)}`));
           if (run.error) card.append(element('p',`Error o notas: ${run.error}`));
           if (run.output) {
             const details=element('details'), summary=element('summary','Ver resultado'), output=element('pre',run.output);
+            if (targetRun === run.id) details.open=true;
             details.append(summary,output); card.append(details);
           }
           items.append(card);
@@ -177,7 +178,7 @@
       editing=false; selected=null; render();
     });
     async function openTask(id) {
-      selected=id; runs=[]; loadingRuns=true; const request=++detailRevision; status.textContent=''; render();
+      targetRun=null; selected=id; runs=[]; loadingRuns=true; const request=++detailRevision; status.textContent=''; render();
       const result=await action(()=>transport.runs(id,20));
       if (request !== detailRevision || selected !== id) return;
       loadingRuns=false;
@@ -185,13 +186,32 @@
       render();
     }
     async function open() {
-      dialog.hidden=false; editing=false; selected=null; detailRevision++; status.textContent=''; render();
+      dialog.hidden=false; editing=false; selected=null; targetRun=null; const request=++detailRevision; status.textContent=''; render();
       const before=revision;
       const result=await action(()=>transport.list());
-      if (result) {
+      if (result && request===detailRevision && !dialog.hidden) {
         controlId=typeof result.control_id==='string' ? result.control_id : null;
         if (before===revision) { tasks=Array.isArray(result.tasks) ? result.tasks : []; render(); }
       }
+      return !!result && request===detailRevision && !dialog.hidden;
+    }
+    async function openRun(id) {
+      if (!await open()) return;
+      const request=++detailRevision;
+      status.textContent='Buscando ejecución…';
+      let failed=false;
+      for (const task of tasks) {
+        if (request!==detailRevision || dialog.hidden) return;
+        let result;
+        try { result=check(await transport.runs(task.id,100)); }
+        catch (error) { failed=true; continue; }
+        if (request!==detailRevision || dialog.hidden) return;
+        const found=(result.runs || []).find(run=>run.id===id);
+        if (found) {
+          selected=task.id; targetRun=id; runs=[found]; loadingRuns=false; status.textContent=''; render(); return;
+        }
+      }
+      if (request===detailRevision && !dialog.hidden) status.textContent=failed ? 'No se pudo buscar la ejecución en todas las tareas.' : 'No se encontró la ejecución entre las últimas 100 de cada tarea.';
     }
     el('schedules-open').addEventListener('click',()=>{ void open(); });
     el('schedules-close').addEventListener('click',()=>{ dialog.hidden=true; detailRevision++; });
@@ -200,7 +220,7 @@
       if (!Array.isArray(event.payload)) return;
       revision++; tasks=event.payload; render();
     });
-    return {open, openTask};
+    return {open, openTask, openRun};
   }
   return {client, mount, presetToCron, cronToPreset};
 });
