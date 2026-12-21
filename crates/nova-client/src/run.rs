@@ -112,6 +112,29 @@ pub async fn pair_then_serve_with_child(
     shutdown: impl Future<Output = ()>,
     child: Option<ChildConfig>,
 ) -> Result<(), String> {
+    pair_then_serve_inner(client, bind, announcer, shutdown, child, None).await
+}
+
+/// Start a daemon with local IPC in its locked state directory.
+pub async fn pair_then_serve_with_state_dir(
+    client: PairingClient,
+    bind: SocketAddr,
+    announcer: Arc<dyn Announcer>,
+    shutdown: impl Future<Output = ()>,
+    child: Option<ChildConfig>,
+    state_dir: &std::path::Path,
+) -> Result<(), String> {
+    pair_then_serve_inner(client, bind, announcer, shutdown, child, Some(state_dir)).await
+}
+
+async fn pair_then_serve_inner(
+    client: PairingClient,
+    bind: SocketAddr,
+    announcer: Arc<dyn Announcer>,
+    shutdown: impl Future<Output = ()>,
+    child: Option<ChildConfig>,
+    state_dir: Option<&std::path::Path>,
+) -> Result<(), String> {
     tokio::pin!(shutdown);
     let mut credentials = client.bound_credentials().map_err(|e| e.to_string())?;
     if credentials.is_none() {
@@ -142,7 +165,7 @@ pub async fn pair_then_serve_with_child(
     }
     let credentials = credentials.ok_or("pairing listener closed without credentials")?;
     let config = nova_link::Config::new(&credentials.node_id);
-    serve_with_child(credentials, config, shutdown, child).await
+    serve_with_child_inner(credentials, config, shutdown, child, state_dir).await
 }
 
 /// Serve a verified credential snapshot until shutdown or a final refusal.
@@ -159,6 +182,16 @@ pub async fn serve_with_child(
     config: nova_link::Config,
     shutdown: impl Future<Output = ()>,
     child: Option<ChildConfig>,
+) -> Result<(), String> {
+    serve_with_child_inner(credentials, config, shutdown, child, None).await
+}
+
+async fn serve_with_child_inner(
+    credentials: BoundCredentials,
+    config: nova_link::Config,
+    shutdown: impl Future<Output = ()>,
+    child: Option<ChildConfig>,
+    state_dir: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let (child_tx, child_output) = mpsc::channel(QUEUE_CAPACITY);
     let (forward_tx, child_rx) = mpsc::channel(256);
@@ -189,6 +222,7 @@ pub async fn serve_with_child(
             .map(|(id, name, relay)| (id.as_str(), name.as_str(), relay)),
         child_rx,
         online,
+        state_dir,
         None,
         |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) },
     )
@@ -262,6 +296,7 @@ async fn serve_with_capacity<F, Fut>(
     child: Option<(&str, &str, &ChildRelay)>,
     mut child_rx: mpsc::Receiver<nova_proto::Envelope>,
     online: tokio::sync::watch::Sender<bool>,
+    state_dir: Option<&std::path::Path>,
     desktop_backend: Option<Box<dyn crate::desktop::DesktopBackend>>,
     inventory_provider: F,
 ) -> Result<(), String>
@@ -295,6 +330,14 @@ where
         return Err("no valid core address".into());
     }
     let (tx, mut rx) = mpsc::channel(outbound_capacity);
+    let ipc = if let Some(dir) = state_dir {
+        #[cfg(unix)]
+        { Some(crate::desktop_ipc::Broker::start(dir, &credentials.node_id, tx.clone(), online.subscribe())?) }
+        #[cfg(windows)]
+        { if let Err(error) = crate::desktop_ipc::Broker::start(dir, &credentials.node_id, tx.clone(), online.subscribe()) { eprintln!("{error}"); } None }
+        #[cfg(not(any(unix, windows)))]
+        { let _ = dir; None }
+    } else { None };
     let handler = Arc::new(match desktop_backend {
         Some(backend) => Handler::with_desktop_backend(&credentials.node_id, tx, backend),
         None => Handler::new(&credentials.node_id, tx),
@@ -404,6 +447,7 @@ where
             report = inventory_provider(handler.clone()) => report,
         };
         let mut inventory_failed_to_send = false;
+        online.send_replace(true);
         match inventory {
             Ok(inventory) => {
                 inventory_failed_to_send = tokio::select! {
@@ -413,7 +457,6 @@ where
             }
             Err(e) => eprintln!("inventory collection failed: {e}"),
         }
-        online.send_replace(true);
         if let Some((_, _, relay)) = child {
             if let Some(inventory) = relay.last_inventory() {
                 inventory_failed_to_send |= tokio::select! { _ = &mut shutdown => break 'connected true, result = session.send(&inventory) => result.is_err() };
@@ -427,6 +470,9 @@ where
                 break;
             }
             if let Some(message) = pending.take() {
+                if let Message::NodeDesktopCall(call) = &message.message {
+                    if !ipc.as_ref().is_some_and(|ipc| ipc.contains(&call.call_id)) { continue; }
+                }
                 if accepted_minor < 4 && matches!(message.message, Message::AttentionEvent(_)) {
                     continue;
                 }
@@ -435,7 +481,7 @@ where
                     result = session.send(&message) => result,
                 };
                 if result.is_err() {
-                    pending = Some(message);
+                    if !matches!(message.message, Message::NodeDesktopCall(_)) { pending = Some(message); }
                     break;
                 }
             }
@@ -477,6 +523,8 @@ where
                                 let reply = Handler::new(id, mpsc::channel(1).0).error(&envelope.id, code, &message);
                                 if session.send(&reply).await.is_err() { break; }
                             }
+                        } else if let Message::NodeDesktopResult(result) = &envelope.message {
+                            if let Some(ipc) = &ipc { ipc.deliver(result.clone()); }
                         } else if !matches!(envelope.message, Message::Heartbeat(_)) {
                             permit.take().expect("dispatcher permit").send((generation, envelope));
                         }
@@ -489,6 +537,7 @@ where
         false
         };
         online.send_replace(false);
+        if let Some(ipc) = &ipc { ipc.disconnect(); }
         if let Some(cleanup) = desktop_guard.cleanup() {
             match tokio::time::timeout(Duration::from_secs(5), cleanup).await {
                 Ok(Ok(())) => {},
@@ -565,7 +614,7 @@ mod tests {
             let attempts = Arc::new(AtomicUsize::new(0));
             let calls = attempts.clone();
             let (stop, stopped) = tokio::sync::oneshot::channel();
-            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, Some(Box::new(crate::desktop::NoScreen)), move |handler| {
+            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(Box::new(crate::desktop::NoScreen)), move |handler| {
                 let calls = calls.clone();
                 async move {
                     if calls.fetch_add(1, Ordering::SeqCst) == 0 { Err("injected failure".into()) }
@@ -610,7 +659,7 @@ mod tests {
             let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
             let fake = crate::desktop::Fake::default();
             let (stop, stopped) = tokio::sync::oneshot::channel();
-            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, Some(Box::new(fake.clone())), |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
+            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(Box::new(fake.clone())), |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
             let (socket, _) = listener.accept().await.unwrap();
             let mut session = acceptor.accept(socket).await.unwrap();
             session.serve_hello(&HelloPolicy::default()).await.unwrap();
@@ -654,7 +703,7 @@ mod tests {
         fake.set_release_blocked(!panic_release);
         fake.set_release_panics(panic_release);
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, Some(Box::new(fake.clone())), |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
+        let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(Box::new(fake.clone())), |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
         let (socket, _) = listener.accept().await.unwrap();
         let mut session = acceptor.accept(socket).await.unwrap();
         session.serve_hello(&HelloPolicy::default()).await.unwrap();
@@ -709,7 +758,7 @@ mod tests {
             let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
             let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
             let (stop, stopped) = tokio::sync::oneshot::channel();
-            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 1, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, Some(Box::new(crate::desktop::Fake::default())), |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
+            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 1, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(Box::new(crate::desktop::Fake::default())), |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
             let (socket, _) = listener.accept().await.unwrap();
             let mut session = acceptor.accept(socket).await.unwrap();
             let negotiated = session.serve_hello(&HelloPolicy::default()).await.unwrap();

@@ -218,12 +218,13 @@ fn execute(cli: Cli) -> Result<(), String> {
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
-            runtime.block_on(nova_client::run::pair_then_serve_with_child(
+            runtime.block_on(nova_client::run::pair_then_serve_with_state_dir(
                 client,
                 pair_listen,
                 std::sync::Arc::new(nova_client::run::ManualAnnouncer),
                 shutdown(),
                 child,
+                &dir,
             ))?;
         }
     }

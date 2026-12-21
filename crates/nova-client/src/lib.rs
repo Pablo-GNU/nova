@@ -3,6 +3,7 @@
 pub mod attention;
 pub mod child;
 pub mod desktop;
+mod desktop_ipc;
 mod exec;
 mod fs;
 pub mod gss;
