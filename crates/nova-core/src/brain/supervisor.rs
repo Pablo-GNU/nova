@@ -274,9 +274,21 @@ fn spawn(
     env: &BrainEnv,
     missing_prompt_logged: &mut bool,
 ) -> std::io::Result<tokio::process::Child> {
+    let nova = std::env::current_exe()?.with_file_name("nova");
+    spawn_with_nova(env, missing_prompt_logged, &nova)
+}
+
+fn spawn_with_nova(
+    env: &BrainEnv,
+    missing_prompt_logged: &mut bool,
+    nova: &std::path::Path,
+) -> std::io::Result<tokio::process::Child> {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    if let Err(error) = super::config::configure(env, nova) {
+        eprintln!("brain configuration reconciliation failed: {error}");
+    }
     let work = env.root.join("work");
     let sessions = super::client::conversations::prepare_sessions(&env.root)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -322,6 +334,42 @@ fn rpc_command(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_refreshes_managed_configuration_and_preserves_other_servers() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(temp.path());
+        fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+        fs::write(env.launcher(), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(temp.path().join("brain/setup.complete"), "5.3.0").unwrap();
+        let runtime = env.root.join(".gentle-shell/runtime/engram-test");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join("engram"), "").unwrap();
+        let nova = temp.path().join("nova");
+        fs::write(&nova, "").unwrap();
+        let agent = env.root.join(".gentle-shell/agent");
+        fs::create_dir_all(&agent).unwrap();
+        let mcp = agent.join("mcp.json");
+        fs::write(&mcp, r#"{"mcpServers":{"nova":{"command":"old","args":["--allow-sessions"]},"other":{"command":"keep"}},"extra":true}"#).unwrap();
+        let prompt = temp.path().join("brain/system.md");
+        fs::write(&prompt, "stale").unwrap();
+        let mut logged = false;
+        let mut child = spawn_with_nova(&env, &mut logged, &nova).unwrap();
+        assert!(child.wait().await.unwrap().success());
+        let config: serde_json::Value = serde_json::from_slice(&fs::read(&mcp).unwrap()).unwrap();
+        assert_eq!(config["mcpServers"]["nova"]["args"], serde_json::json!(["--state-dir", temp.path(), "mcp", "--allow-sessions", "--allow-desktop", "--caller", "nova"]));
+        assert_eq!(config["mcpServers"]["other"]["command"], "keep");
+        assert_eq!(config["extra"], true);
+        let system = fs::read_to_string(&prompt).unwrap();
+        assert!(system.contains("screenshot before acting"));
+        let mut child = spawn_with_nova(&env, &mut logged, &nova).unwrap();
+        assert!(child.wait().await.unwrap().success());
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&mcp).unwrap()).unwrap(), config);
+        assert_eq!(fs::read_to_string(prompt).unwrap(), system);
+    }
+
     #[tokio::test]
     async fn startup_reapply_waits_for_model_lock() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -346,6 +394,19 @@ mod tests {
             w.write_all(reply(&command, data).as_bytes()).await.unwrap();
         }
         first.await.unwrap().unwrap(); init.await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_still_runs_when_configuration_is_unavailable() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(temp.path());
+        fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+        fs::write(env.launcher(), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = spawn_with_nova(&env, &mut false, &temp.path().join("nova")).unwrap();
+        assert!(child.wait().await.unwrap().success());
     }
 
     #[test]
