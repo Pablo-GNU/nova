@@ -1476,7 +1476,7 @@ async fn connection(
                         }
                         if let Some(task_id) = &e.r#ref {
                             if guard.0.get_task(task_id).is_ok_and(|task| task.node_id == e.node && (!matches!(&e.message, Message::InventoryReport(_)) || task.kind == "inventory.request")) {
-                                let terminal = matches!(&e.message, Message::ExecResult(_) | Message::FsStatResult(_) | Message::Error(_) | Message::SessionListResult(_) | Message::SessionOpenResult(_) | Message::SessionSendResult(_) | Message::SessionReadResult(_) | Message::SessionAnswerResult(_) | Message::SessionAnswerVerifiedResult(_) | Message::SessionCloseResult(_) | Message::DesktopResult(_))
+                                let terminal = matches!(&e.message, Message::ExecResult(_) | Message::FsStatResult(_) | Message::Error(_) | Message::SessionListResult(_) | Message::SessionOpenResult(_) | Message::SessionSendResult(_) | Message::SessionReadResult(_) | Message::SessionAnswerResult(_) | Message::SessionAnswerVerifiedResult(_) | Message::SessionCloseResult(_) | Message::DesktopResult(_) | Message::DesktopScreenshotResult(_) | Message::DesktopExecResult(_))
                                     || matches!(&e.message, Message::FsResult(result) if result.last)
                                     || (matches!(&e.message, Message::InventoryReport(_)) && guard.0.get_task(task_id).is_ok_and(|task| task.kind == "inventory.request"));
                                 if terminal && matches!(result, Ok(false)) {
@@ -2959,6 +2959,9 @@ fn child_allowed(store: &Store, parent: &str, envelope: &Envelope) -> storage::R
             | Message::SessionAnswerVerifiedResult(_)
             | Message::SessionCloseResult(_)
             | Message::DesktopResult(_)
+            | Message::DesktopScreenshotResult(_)
+            | Message::DesktopExecStream(_)
+            | Message::DesktopExecResult(_)
             | Message::Error(_)
     ) {
         return Ok(false);
@@ -3224,6 +3227,8 @@ fn process_inbound_authorized(
         | Message::SessionAnswerVerifiedResult(_)
         | Message::SessionCloseResult(_) => (storage::TaskState::Done, None, serde_json::json!({})),
         Message::DesktopResult(result) => (if result.ok { storage::TaskState::Done } else { storage::TaskState::Failed }, None, serde_json::json!({})),
+        Message::DesktopScreenshotResult(_) => (storage::TaskState::Done, None, serde_json::json!({})),
+        Message::DesktopExecResult(result) => (if result.result.exit_code == Some(0) && !result.result.timed_out && !result.result.cancelled { storage::TaskState::Done } else { storage::TaskState::Failed }, result.result.exit_code, serde_json::json!({})),
         Message::Error(error) => (
             storage::TaskState::Failed,
             None,

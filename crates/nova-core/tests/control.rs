@@ -113,6 +113,122 @@ async fn desktop_accept_dispatches_open_to_node() {
     server.shutdown().await;
 }
 
+async fn desktop_call(path: &std::path::Path, value: serde_json::Value) -> serde_json::Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut socket = tokio::net::UnixStream::connect(path).await.unwrap();
+    socket.write_all(format!("{value}\n").as_bytes()).await.unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(3), BufReader::new(socket).read_line(&mut line)).await.unwrap().unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[tokio::test]
+async fn desktop_act_gates_and_dispatches() {
+    use serde_json::json;
+    let (tmp, store, server, _control, mut node) = session_fixture_screen().await;
+    let path = tmp.path().join("state/operator.sock");
+    let act = |token: &str| json!({"id":1,"op":"desktop","action":"act","node":"node","token":token,"request":{"type":"desktop.type","payload":{"text":"hello"}}});
+    let exec = |token: &str| json!({"id":5,"op":"desktop","action":"act","node":"node","token":token,"request":{"type":"desktop.exec","payload":{"request":{"command":{"kind":"argv","program":"echo","args":["hi"]},"cwd":null,"env":{},"stdin":false,"timeout_secs":null,"max_output_bytes":null}}}});
+    assert_eq!(desktop_call(&path, act("wrong")).await["error"]["code"], "no_session");
+    assert_eq!(desktop_call(&path, exec("wrong")).await["error"]["code"], "no_session");
+    let open_path = path.clone();
+    let open = tokio::spawn(async move { desktop_call(&open_path, json!({"id":2,"op":"desktop","action":"open","node":"node"})).await });
+    let request_id = tokio::time::timeout(Duration::from_secs(3), async {
+        loop { let list = desktop_call(&path, json!({"id":3,"op":"desktop","action":"list"})).await; if let Some(id) = list["pending"][0]["request_id"].as_u64() { break id; } tokio::time::sleep(Duration::from_millis(5)).await; }
+    }).await.unwrap();
+    assert_eq!(desktop_call(&path, json!({"id":4,"op":"desktop","action":"answer","request_id":request_id,"accept":true})).await["ok"], true);
+    let Event::Message(envelope) = node.next().await.unwrap() else { panic!("expected open") };
+    let Message::DesktopOpen(open_message) = envelope.message else { panic!("expected open") };
+    node.send(&Envelope::new("r", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: open_message.session.clone(), ok: true }))).await.unwrap();
+    let opened = open.await.unwrap();
+    let token = opened["token"].as_str().unwrap();
+    assert_eq!(desktop_call(&path, act("wrong")).await["error"]["code"], "forbidden");
+    assert_eq!(desktop_call(&path, exec("wrong")).await["error"]["code"], "forbidden");
+    let act_path = path.clone();
+    let request = act(token);
+    let response = tokio::spawn(async move { desktop_call(&act_path, request).await });
+    let Event::Message(envelope) = tokio::time::timeout(Duration::from_secs(3), node.next()).await.unwrap().unwrap() else { panic!("expected action") };
+    assert!(matches!(&envelope.message, Message::DesktopType(v) if v.text == "hello" && v.session == open_message.session));
+    node.send(&Envelope::new("result", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: open_message.session.clone(), ok: true }))).await.unwrap();
+    let response = response.await.unwrap();
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["result"]["ok"], true);
+    let exec_path = path.clone();
+    let request = exec(token);
+    let response = tokio::spawn(async move { desktop_call(&exec_path, request).await });
+    let Event::Message(envelope) = tokio::time::timeout(Duration::from_secs(3), node.next()).await.unwrap().unwrap() else { panic!("expected exec") };
+    assert!(matches!(&envelope.message, Message::DesktopExec(v) if v.session == open_message.session));
+    node.send(&Envelope::new("exec-result", "node", Some(envelope.id), Message::DesktopExecResult(nova_proto::DesktopExecResult { session: open_message.session, result: nova_proto::ExecResult { exit_code: Some(0), signal: None, duration_ms: 1, truncated: false, timed_out: false, cancelled: false } }))).await.unwrap();
+    let response = response.await.unwrap();
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["result"]["exit_code"], 0);
+    let rows = store.list_audit().unwrap();
+    for action in ["desktop.request", "desktop.answer", "desktop.open", "desktop.act"] {
+        assert!(rows.iter().any(|row| row.action == action), "missing {action}");
+    }
+    let act_audit = rows.iter().find(|row| row.action == "desktop.act" && row.params_json.contains("sha256")).expect("redacted action text");
+    assert!(!act_audit.params_json.contains("hello"));
+    assert!(act_audit.params_json.contains("\"chars\":5"));
+    assert!(!rows.iter().any(|row| row.params_json.contains(token)));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_close_and_stop_dispatch_reasons() {
+    use serde_json::json;
+    let (tmp, store, server, _control, mut node) = session_fixture_screen().await;
+    let path = tmp.path().join("state/operator.sock");
+    for action in ["close", "stop"] {
+        let open_path = path.clone();
+        let opened = tokio::spawn(async move { desktop_call(&open_path, json!({"id":1,"op":"desktop","action":"open","node":"node"})).await });
+        let request_id = tokio::time::timeout(Duration::from_secs(3), async { loop { let list = desktop_call(&path, json!({"id":2,"op":"desktop","action":"list"})).await; if let Some(id) = list["pending"][0]["request_id"].as_u64() { break id; } tokio::time::sleep(Duration::from_millis(5)).await; } }).await.unwrap();
+        assert_eq!(desktop_call(&path, json!({"id":3,"op":"desktop","action":"answer","request_id":request_id,"accept":true})).await["ok"], true);
+        let Event::Message(envelope) = node.next().await.unwrap() else { panic!("expected open") };
+        let Message::DesktopOpen(open) = envelope.message else { panic!("expected open") };
+        node.send(&Envelope::new("open-reply", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: open.session.clone(), ok: true }))).await.unwrap();
+        let response = opened.await.unwrap();
+        let token = response["token"].as_str().unwrap();
+        if action == "close" { assert_eq!(desktop_call(&path, json!({"id":4,"op":"desktop","action":"close","node":"node","token":"wrong"})).await["error"]["code"], "forbidden"); }
+        let action_path = path.clone();
+        let request = json!({"id":5,"op":"desktop","action":action,"node":"node","token":token});
+        let response = tokio::spawn(async move { desktop_call(&action_path, request).await });
+        let Event::Message(envelope) = tokio::time::timeout(Duration::from_secs(3), node.next()).await.unwrap().unwrap() else { panic!("expected close") };
+        let Message::DesktopClose(close) = envelope.message else { panic!("expected close") };
+        assert_eq!(close.session, open.session);
+        assert_eq!(close.reason, if action == "close" { nova_proto::DesktopCloseReason::Done } else { nova_proto::DesktopCloseReason::EmergencyStop });
+        node.send(&Envelope::new("close-reply", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: close.session, ok: true }))).await.unwrap();
+        assert_eq!(response.await.unwrap()["ok"], true);
+        assert!(desktop_call(&path, json!({"id":6,"op":"desktop","action":"list"})).await["sessions"].as_array().unwrap().is_empty());
+    }
+    let rows = store.list_audit().unwrap();
+    assert!(rows.iter().any(|row| row.action == "desktop.close"));
+    assert!(rows.iter().any(|row| row.action == "desktop.stop"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_failed_token_reply_closes_node_session() {
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt;
+    let (tmp, _store, server, _control, mut node) = session_fixture_screen().await;
+    let path = tmp.path().join("state/operator.sock");
+    let mut socket = tokio::net::UnixStream::connect(&path).await.unwrap();
+    socket.write_all(b"{\"id\":1,\"op\":\"desktop\",\"action\":\"open\",\"node\":\"node\"}\n").await.unwrap();
+    let request_id = tokio::time::timeout(Duration::from_secs(3), async { loop { let list = desktop_call(&path, json!({"id":2,"op":"desktop","action":"list"})).await; if let Some(id) = list["pending"][0]["request_id"].as_u64() { break id; } tokio::time::sleep(Duration::from_millis(5)).await; } }).await.unwrap();
+    assert_eq!(desktop_call(&path, json!({"id":3,"op":"desktop","action":"answer","request_id":request_id,"accept":true})).await["ok"], true);
+    let Event::Message(envelope) = node.next().await.unwrap() else { panic!("expected open") };
+    let Message::DesktopOpen(open) = envelope.message else { panic!("expected open") };
+    drop(socket);
+    node.send(&Envelope::new("open-reply", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: open.session.clone(), ok: true }))).await.unwrap();
+    let Event::Message(envelope) = tokio::time::timeout(Duration::from_secs(3), node.next()).await.unwrap().unwrap() else { panic!("expected close") };
+    let Message::DesktopClose(close) = envelope.message else { panic!("expected close") };
+    assert_eq!(close.session, open.session);
+    assert_eq!(close.reason, nova_proto::DesktopCloseReason::Done);
+    node.send(&Envelope::new("close-reply", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: close.session, ok: true }))).await.unwrap();
+    assert!(desktop_call(&path, json!({"id":4,"op":"desktop","action":"list"})).await["sessions"].as_array().unwrap().is_empty());
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn desktop_open_rejects_unknown_node() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
