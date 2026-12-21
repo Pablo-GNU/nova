@@ -144,13 +144,15 @@ impl DesktopSessions {
 pub fn is_desktop(message: &Message) -> bool { matches!(message, Message::DesktopOpen(_) | Message::DesktopClose(_) | Message::DesktopScreenshot(_) | Message::DesktopPointerMove(_) | Message::DesktopPointerClick(_) | Message::DesktopPointerScroll(_) | Message::DesktopKey(_) | Message::DesktopType(_) | Message::DesktopLaunch(_) | Message::DesktopExec(_)) }
 
 #[derive(Clone, Default)]
-pub struct Fake { calls: Arc<Mutex<Vec<String>>>, screen_missing: Arc<std::sync::atomic::AtomicBool>, cleanup_fails: Arc<std::sync::atomic::AtomicBool>, screenshot_delay_ms: Arc<std::sync::atomic::AtomicU64> }
+pub struct Fake { calls: Arc<Mutex<Vec<String>>>, screen_missing: Arc<std::sync::atomic::AtomicBool>, cleanup_fails: Arc<std::sync::atomic::AtomicBool>, screenshot_delay_ms: Arc<std::sync::atomic::AtomicU64>, release_blocked: Arc<std::sync::atomic::AtomicBool>, release_panics: Arc<std::sync::atomic::AtomicBool> }
 impl Fake {
     pub fn calls(&self) -> Vec<String> { self.calls.lock().unwrap().clone() }
     pub fn screen(&self) -> Option<Screen> { if self.screen_missing.load(std::sync::atomic::Ordering::SeqCst) { None } else { Some(Screen { width: 640, height: 480, color: "rgba".into(), fps_max: 30 }) } }
     pub fn set_screen_missing(&self, missing: bool) { self.screen_missing.store(missing, std::sync::atomic::Ordering::SeqCst); }
     pub fn set_cleanup_fails(&self, fails: bool) { self.cleanup_fails.store(fails, std::sync::atomic::Ordering::SeqCst); }
     pub fn set_screenshot_delay_ms(&self, delay: u64) { self.screenshot_delay_ms.store(delay, std::sync::atomic::Ordering::SeqCst); }
+    pub fn set_release_blocked(&self, blocked: bool) { self.release_blocked.store(blocked, std::sync::atomic::Ordering::SeqCst); }
+    pub fn set_release_panics(&self, panics: bool) { self.release_panics.store(panics, std::sync::atomic::Ordering::SeqCst); }
     fn record(&self, call: String) { self.calls.lock().unwrap().push(call); }
 }
 impl DesktopBackend for Fake {
@@ -164,5 +166,5 @@ impl DesktopBackend for Fake {
     fn type_text(&mut self,t:&str)->Result<()> { self.record(format!("type:{t}")); Ok(()) }
     fn launch(&mut self,p:&str,a:&[String])->Result<()> { self.record(format!("launch:{p}:{a:?}")); Ok(()) }
     fn border(&mut self,b:bool)->Result<()> { self.record(format!("border:{b}")); if !b && self.cleanup_fails.load(std::sync::atomic::Ordering::SeqCst) { return no_screen(); } Ok(()) }
-    fn release_all(&mut self)->Result<()> { self.record("release_all".into()); if self.cleanup_fails.load(std::sync::atomic::Ordering::SeqCst) { return no_screen(); } Ok(()) }
+    fn release_all(&mut self)->Result<()> { self.record("release_all".into()); while self.release_blocked.load(std::sync::atomic::Ordering::SeqCst) { std::thread::sleep(std::time::Duration::from_millis(10)); } assert!(!self.release_panics.load(std::sync::atomic::Ordering::SeqCst), "injected release panic"); if self.cleanup_fails.load(std::sync::atomic::Ordering::SeqCst) { return no_screen(); } Ok(()) }
 }

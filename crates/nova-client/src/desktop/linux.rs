@@ -119,9 +119,22 @@ fn capture_route(xwayland: bool, has_wayland: bool) -> CaptureRoute {
     match (xwayland, has_wayland) { (false, _) => CaptureRoute::X11, (true, true) => CaptureRoute::Wayland, (true, false) => CaptureRoute::Unsupported }
 }
 
+fn route_input<R>(session: &SessionEnv, tools: &[&str], which: impl Fn(&str) -> bool, wayland: impl FnOnce() -> R, x11: impl FnOnce() -> R) -> R {
+    if session.wayland_display.is_some() && (session.display.is_none() || tools.iter().any(|tool| which(tool))) { wayland() } else { x11() }
+}
+
 fn x11_result<T, R>(connection: &mut Option<T>, result: std::result::Result<R, super::x11::XError>) -> super::Result<R> {
     if result.as_ref().is_err_and(|error| error.connection) { *connection = None; }
     result.map_err(|error| error.error)
+}
+
+fn ensure_x11<T>(cache: &mut Option<T>, connect: impl FnOnce() -> super::Result<T>, restore_border: impl FnOnce(&mut T) -> super::Result<()>) -> super::Result<&mut T> {
+    if cache.is_none() {
+        let mut connection = connect()?;
+        if let Err(error) = restore_border(&mut connection) { eprintln!("nova-client: X11 border restoration failed: {error:?}"); }
+        *cache = Some(connection);
+    }
+    Ok(cache.as_mut().unwrap())
 }
 
 pub(super) struct LinuxBackend {
@@ -138,14 +151,12 @@ impl LinuxBackend {
     #[cfg(test)]
     fn with_session(session: SessionEnv) -> Self { Self::with_discoverer(Box::new(move || session.clone())) }
     fn x11(&mut self) -> super::Result<&mut super::x11::X11> {
-        if self.x11.is_none() {
-            let session = self.session();
-            let display = session.display.as_deref().ok_or_else(|| (nova_proto::ErrorCode::NoScreen, "no screen".into()))?;
-            let mut connection = super::x11::X11::connect(display).map_err(|e| e.error)?;
-            if self.border_shown { connection.border(true).map_err(|e| e.error)?; }
-            self.x11 = Some(connection);
-        }
-        Ok(self.x11.as_mut().unwrap())
+        let session = if self.x11.is_none() { Some(self.session()) } else { None };
+        let border_shown = self.border_shown;
+        ensure_x11(&mut self.x11, || {
+            let display = session.as_ref().and_then(|s| s.display.as_deref()).ok_or_else(|| (nova_proto::ErrorCode::NoScreen, "no screen".into()))?;
+            super::x11::X11::connect(display).map_err(|e| e.error)
+        }, |connection| if border_shown { connection.border(true).map_err(|e| e.error) } else { Ok(()) })
     }
     fn with_x11<R>(&mut self, f: impl FnOnce(&mut super::x11::X11) -> std::result::Result<R, super::x11::XError>) -> super::Result<R> {
         let result = f(self.x11()?);
@@ -180,11 +191,11 @@ impl super::DesktopBackend for LinuxBackend {
             CaptureRoute::Unsupported => Err(super::x11::rootless_capture_error()),
         }
     }
-    fn pointer_move(&mut self, x: i32, y: i32) -> super::Result<()> { let s = self.session(); if s.wayland_display.is_some() { super::wayland::pointer_move(&s, x, y) } else { self.with_x11(|x11| x11.pointer_move(x, y)) } }
-    fn click(&mut self, button: nova_proto::DesktopButton, count: u32) -> super::Result<()> { let s = self.session(); if s.wayland_display.is_some() { super::wayland::click(&s, button, count) } else { self.with_x11(|x11| x11.click(button, count)) } }
-    fn scroll(&mut self, x: i32, y: i32) -> super::Result<()> { let s = self.session(); if s.wayland_display.is_some() { super::wayland::scroll(&s, x, y) } else { self.with_x11(|x11| x11.scroll(x, y)) } }
-    fn key(&mut self, key: &str, modifiers: &[nova_proto::DesktopModifier]) -> super::Result<()> { let s = self.session(); if s.wayland_display.is_some() { super::wayland::key(&s, key, modifiers) } else { self.with_x11(|x11| x11.key(key, modifiers)) } }
-    fn type_text(&mut self, text: &str) -> super::Result<()> { let s = self.session(); if s.wayland_display.is_some() { super::wayland::text(&s, text) } else { self.with_x11(|x11| x11.type_text(text)) } }
+    fn pointer_move(&mut self, x: i32, y: i32) -> super::Result<()> { let s = self.session(); route_input(&s, &["ydotool"], super::wayland::has_tool, || super::wayland::pointer_move(&s, x, y), || self.with_x11(|x11| x11.pointer_move(x, y))) }
+    fn click(&mut self, button: nova_proto::DesktopButton, count: u32) -> super::Result<()> { let s = self.session(); route_input(&s, &["ydotool"], super::wayland::has_tool, || super::wayland::click(&s, button, count), || self.with_x11(|x11| x11.click(button, count))) }
+    fn scroll(&mut self, x: i32, y: i32) -> super::Result<()> { let s = self.session(); route_input(&s, &["ydotool"], super::wayland::has_tool, || super::wayland::scroll(&s, x, y), || self.with_x11(|x11| x11.scroll(x, y))) }
+    fn key(&mut self, key: &str, modifiers: &[nova_proto::DesktopModifier]) -> super::Result<()> { let s = self.session(); route_input(&s, &["wtype"], super::wayland::has_tool, || super::wayland::key(&s, key, modifiers), || self.with_x11(|x11| x11.key(key, modifiers))) }
+    fn type_text(&mut self, text: &str) -> super::Result<()> { let s = self.session(); route_input(&s, &["wtype", "ydotool"], super::wayland::has_tool, || super::wayland::text(&s, text), || self.with_x11(|x11| x11.type_text(text))) }
     fn launch(&mut self, program: &str, args: &[String]) -> super::Result<()> {
         use std::{os::unix::process::CommandExt, process::{Command, Stdio}};
         let mut command = Command::new(program);
@@ -326,6 +337,17 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_keeps_connection_after_border_failure() {
+        let mut cache = None;
+        let error = (nova_proto::ErrorCode::Internal, "border failed".to_string());
+        let connection = ensure_x11(&mut cache, || Ok(vec![]), |_| Err(error)).expect("connection should survive border failure");
+        connection.push("input");
+        let connection = ensure_x11(&mut cache, || panic!("unexpected reconnect"), |_| panic!("unexpected border restore")).unwrap();
+        connection.push("screenshot");
+        assert_eq!(cache, Some(vec!["input", "screenshot"]));
+    }
+
+    #[test]
     #[ignore = "requires an active X11 display"]
     fn live_x11_reconnect_after_injected_error() {
         let display = std::env::var("DISPLAY").expect("DISPLAY must identify a live X11 session");
@@ -341,14 +363,20 @@ mod tests {
     }
 
     #[test]
-    fn input_prefers_wayland_even_with_display_set() {
-        use super::super::DesktopBackend;
-        let env = SessionEnv { display: Some(":99999".into()), wayland_display: Some("wayland-test".into()), runtime_dir: None };
-        let mut backend = LinuxBackend::with_session(env);
-        // Zero clicks require no Wayland tool; an attempted X11 connection fails.
-        assert_eq!(backend.click(nova_proto::DesktopButton::Left, 0), Ok(()));
-        let mut x11 = LinuxBackend::with_session(SessionEnv { display: Some(":99999".into()), wayland_display: None, runtime_dir: None });
-        assert!(x11.click(nova_proto::DesktopButton::Left, 0).is_err());
+    fn input_prefers_wayland_and_falls_back_to_x11_when_tools_missing() {
+        let mixed = SessionEnv { display: Some(":1".into()), wayland_display: Some("wayland-test".into()), runtime_dir: None };
+        for tools in [&["ydotool"][..], &["wtype"][..], &["wtype", "ydotool"][..]] {
+            for available in tools {
+                assert_eq!(route_input(&mixed, tools, |name| name == *available, || "wayland", || "x11"), "wayland");
+            }
+            assert_eq!(route_input(&mixed, tools, |_| false, || "wayland", || "x11"), "x11");
+        }
+        let pure_wayland = SessionEnv { display: None, ..mixed.clone() };
+        assert_eq!(route_input(&pure_wayland, &["ydotool"], |_| false, || "wayland", || "x11"), "wayland");
+        let pure_x11 = SessionEnv { wayland_display: None, ..mixed };
+        assert_eq!(route_input(&pure_x11, &["ydotool"], |_| true, || "wayland", || "x11"), "x11");
+        let mixed = SessionEnv { display: Some(":1".into()), wayland_display: Some("wayland-test".into()), runtime_dir: None };
+        assert_eq!(route_input(&mixed, &["ydotool"], |_| true, || Err::<(), _>("runner failed"), || Ok(())), Err("runner failed"));
     }
 
     #[test]

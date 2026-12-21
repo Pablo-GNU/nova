@@ -489,7 +489,13 @@ where
         false
         };
         online.send_replace(false);
-        if let Some(cleanup) = desktop_guard.cleanup() { cleanup.await.map_err(|e| e.to_string())?; }
+        if let Some(cleanup) = desktop_guard.cleanup() {
+            match tokio::time::timeout(Duration::from_secs(5), cleanup).await {
+                Ok(Ok(())) => {},
+                Ok(Err(error)) => eprintln!("desktop cleanup worker failed: {error}"),
+                Err(_) => eprintln!("desktop cleanup timed out"),
+            }
+        }
         if shutdown_requested { return Ok(()); }
         #[cfg(unix)]
         attention_minor.store(0, std::sync::atomic::Ordering::Release);
@@ -632,6 +638,44 @@ mod tests {
             assert_eq!(fake.calls(), vec!["border:true", "release_all", "border:false", "border:true", "release_all", "border:false"]);
         }).await.unwrap();
     }
+
+    async fn cleanup_does_not_stop_reconnect(panic_release: bool) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let ca = Ca::generate(now).unwrap();
+        let server_key = PkiKey::generate().unwrap();
+        let server = ca.issue_server(&["127.0.0.1".into()], &server_key, now).unwrap();
+        let tls = nova_pki::server_config(ca.cert_der(), vec![server.der.into()], &server_key).unwrap();
+        let acceptor = Acceptor::new(tls, ca.cert_der().to_vec(), nova_link::Config::new("core"), Arc::new(|_| CertStatus::Valid));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let key = Arc::new(PkiKey::generate().unwrap());
+        let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
+        let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+        let fake = crate::desktop::Fake::default();
+        fake.set_release_blocked(!panic_release);
+        fake.set_release_panics(panic_release);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, Some(Box::new(fake.clone())), |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut session = acceptor.accept(socket).await.unwrap();
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::InventoryReport(_))));
+        session.send(&Envelope::new("open", "core", None, Message::DesktopOpen(nova_proto::DesktopOpen { session: "s".into(), controller: "test".into(), purple_border: true }))).await.unwrap();
+        assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::DesktopResult(ref r) if r.ok)));
+        drop(session);
+        let reconnect = tokio::time::timeout(Duration::from_secs(8), listener.accept()).await;
+        fake.set_release_blocked(false);
+        let _ = stop.send(());
+        let result = tokio::time::timeout(Duration::from_secs(8), client).await;
+        assert!(fake.calls().iter().any(|call| call == "release_all"));
+        assert!(reconnect.is_ok(), "reconnect stalled during cleanup");
+        assert!(matches!(result, Ok(Ok(Ok(())))), "serve failed after cleanup: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn blocked_cleanup_does_not_stop_reconnect() { cleanup_does_not_stop_reconnect(false).await; }
+
+    #[tokio::test]
+    async fn panicking_cleanup_does_not_stop_reconnect() { cleanup_does_not_stop_reconnect(true).await; }
 
     #[tokio::test]
     async fn stale_queued_desktop_open_is_discarded() {

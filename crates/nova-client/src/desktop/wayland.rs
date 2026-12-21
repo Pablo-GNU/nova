@@ -5,7 +5,7 @@ use std::{os::unix::fs::PermissionsExt, process::{Command, Stdio}};
 
 fn internal(e: impl std::fmt::Display) -> DesktopError { (ErrorCode::Internal, e.to_string()) }
 fn input_unavailable() -> DesktopError { (ErrorCode::Unsupported, "input not supported on this Wayland session".into()) }
-fn has_tool(name: &str) -> bool {
+pub(super) fn has_tool(name: &str) -> bool {
     std::env::var_os("PATH").map(|path| std::env::split_paths(&path).any(|dir| {
         std::fs::metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     })).unwrap_or(false)
