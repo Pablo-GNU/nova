@@ -39,6 +39,7 @@ pub struct Handler {
     critical_attention: Arc<Mutex<VecDeque<String>>>,
     desktop: Arc<Mutex<desktop::DesktopSessions>>,
     desktop_generation: Arc<std::sync::atomic::AtomicU64>,
+    desktop_capture: Arc<tokio::sync::Semaphore>,
     desktop_exec: Arc<Mutex<HashMap<String, String>>>,
 }
 impl Handler {
@@ -55,6 +56,7 @@ impl Handler {
             critical_attention: Arc::new(Mutex::new(VecDeque::new())),
             desktop: Arc::new(Mutex::new(desktop::DesktopSessions::new(desktop::default_backend()))),
             desktop_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            desktop_capture: Arc::new(tokio::sync::Semaphore::new(1)),
             desktop_exec: Arc::new(Mutex::new(HashMap::new())),
             idle,
             limits: NodeLimits {
@@ -101,9 +103,21 @@ impl Handler {
             return;
         }
         if desktop::is_desktop(&envelope.message) {
+            let capture_permit = if matches!(envelope.message, Message::DesktopScreenshot(_)) {
+                if generation.is_some_and(|generation| generation != self.desktop_generation()) { return; }
+                match self.desktop_capture.clone().try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        let _ = self.outbound.send(self.error(&reference, ErrorCode::Busy, "desktop screenshot already in progress")).await;
+                        return;
+                    }
+                }
+            } else { None };
             let handler = self.clone();
             let task_reference = reference.clone();
             let result = tokio::task::spawn_blocking(move || {
+                // Keep the permit in the worker even if the request future is cancelled.
+                let _capture_permit = capture_permit;
                 let mut desktop = handler.desktop.lock().expect("desktop mutex poisoned");
                 if generation.is_some_and(|generation| generation != handler.desktop_generation()) { return None; }
                 let result = match envelope.message {

@@ -128,6 +128,28 @@ async fn slow_screenshot_does_not_block_close() {
 }
 
 #[tokio::test]
+async fn concurrent_screenshot_is_busy_until_capture_finishes() {
+    use std::time::Duration;
+    let (h, fake, mut rx) = setup();
+    send(&h, &mut rx, open("s")).await;
+    fake.set_screenshot_delay_ms(1200);
+    let message = || Message::DesktopScreenshot(DesktopScreenshot { session: "s".into(), display: 0, max_dimension: None });
+    let first = h.clone();
+    let task = tokio::spawn(async move { first.handle(Envelope::new("first", "node", None, message())).await; });
+    tokio::time::timeout(Duration::from_secs(2), async { while !fake.calls().iter().any(|c| c.starts_with("screenshot:")) { tokio::time::sleep(Duration::from_millis(5)).await; } }).await.unwrap();
+    tokio::time::timeout(Duration::from_millis(400), h.handle(Envelope::new("second", "node", None, message()))).await.expect("second capture did not reply promptly");
+    let reply = rx.recv().await.unwrap();
+    assert_eq!(reply.r#ref.as_deref(), Some("second"));
+    assert!(matches!(reply.message, Message::Error(e) if e.code == ErrorCode::Busy));
+    assert_eq!(fake.calls(), vec!["border:true", "screenshot:0:None"]);
+    task.await.unwrap();
+    assert!(matches!(rx.recv().await.unwrap().message, Message::DesktopScreenshotResult(_)));
+    fake.set_screenshot_delay_ms(0);
+    assert!(matches!(send(&h, &mut rx, message()).await, Message::DesktopScreenshotResult(_)));
+    assert_eq!(fake.calls(), vec!["border:true", "screenshot:0:None", "screenshot:0:None"]);
+}
+
+#[tokio::test]
 async fn slow_capture_does_not_stall_runtime_timer() {
     use std::time::{Duration, Instant};
     let (h, fake, mut rx) = setup();

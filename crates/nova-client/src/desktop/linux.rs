@@ -119,22 +119,21 @@ fn capture_route(xwayland: bool, has_wayland: bool) -> CaptureRoute {
     match (xwayland, has_wayland) { (false, _) => CaptureRoute::X11, (true, true) => CaptureRoute::Wayland, (true, false) => CaptureRoute::Unsupported }
 }
 
-fn x11_result<T, R>(connection: &mut Option<T>, result: super::Result<R>) -> super::Result<R> {
-    // X11 errors are flattened at the backend boundary; evict on internal errors,
-    // which include connection failures, while retaining validation failures.
-    if matches!(&result, Err((nova_proto::ErrorCode::Internal, _))) { *connection = None; }
-    result
+fn x11_result<T, R>(connection: &mut Option<T>, result: std::result::Result<R, super::x11::XError>) -> super::Result<R> {
+    if result.as_ref().is_err_and(|error| error.connection) { *connection = None; }
+    result.map_err(|error| error.error)
 }
 
 pub(super) struct LinuxBackend {
     discover: Box<dyn Fn() -> SessionEnv + Send>,
     cache: std::sync::Mutex<Option<(std::time::Instant, SessionEnv)>>,
     x11: Option<super::x11::X11>,
+    border_shown: bool,
 }
 impl LinuxBackend {
     pub(super) fn new() -> Self { Self::with_discoverer(Box::new(discover_session)) }
     fn with_discoverer(discover: Box<dyn Fn() -> SessionEnv + Send>) -> Self {
-        Self { discover, cache: std::sync::Mutex::new(None), x11: None }
+        Self { discover, cache: std::sync::Mutex::new(None), x11: None, border_shown: false }
     }
     #[cfg(test)]
     fn with_session(session: SessionEnv) -> Self { Self::with_discoverer(Box::new(move || session.clone())) }
@@ -142,11 +141,13 @@ impl LinuxBackend {
         if self.x11.is_none() {
             let session = self.session();
             let display = session.display.as_deref().ok_or_else(|| (nova_proto::ErrorCode::NoScreen, "no screen".into()))?;
-            self.x11 = Some(super::x11::X11::connect(display)?);
+            let mut connection = super::x11::X11::connect(display).map_err(|e| e.error)?;
+            if self.border_shown { connection.border(true).map_err(|e| e.error)?; }
+            self.x11 = Some(connection);
         }
         Ok(self.x11.as_mut().unwrap())
     }
-    fn with_x11<R>(&mut self, f: impl FnOnce(&mut super::x11::X11) -> super::Result<R>) -> super::Result<R> {
+    fn with_x11<R>(&mut self, f: impl FnOnce(&mut super::x11::X11) -> std::result::Result<R, super::x11::XError>) -> super::Result<R> {
         let result = f(self.x11()?);
         x11_result(&mut self.x11, result)
     }
@@ -191,7 +192,14 @@ impl super::DesktopBackend for LinuxBackend {
         command.args(args).process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| (nova_proto::ErrorCode::Internal, e.to_string()))?;
         Ok(())
     }
-    fn border(&mut self, show: bool) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { if show { static ONCE: std::sync::Once = std::sync::Once::new(); ONCE.call_once(|| eprintln!("nova-client: Wayland desktop border is unavailable")); } Ok(()) } else { self.with_x11(|x11| x11.border(show)) } }
+    fn border(&mut self, show: bool) -> super::Result<()> {
+        let s = self.session();
+        if s.display.is_none() && s.wayland_display.is_some() { if show { static ONCE: std::sync::Once = std::sync::Once::new(); ONCE.call_once(|| eprintln!("nova-client: Wayland desktop border is unavailable")); } return Ok(()); }
+        if !show { self.border_shown = false; }
+        let result = self.with_x11(|x11| x11.border(show));
+        if show && result.is_ok() { self.border_shown = true; }
+        result
+    }
     fn release_all(&mut self) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { Ok(()) } else { self.with_x11(|x11| x11.release_all()) } }
 }
 
@@ -306,12 +314,12 @@ mod tests {
     fn x11_connection_error_evicts_cached_connection() {
         let mut connection = Some(1);
         let error = (nova_proto::ErrorCode::Internal, "connection lost".into());
-        assert_eq!(x11_result::<_, ()>(&mut connection, Err(error.clone())), Err(error));
+        assert_eq!(x11_result::<_, ()>(&mut connection, Err(super::super::x11::XError { error: error.clone(), connection: true })), Err(error));
         assert_eq!(connection, None);
         let next = connection.get_or_insert(2);
         assert_eq!(*next, 2);
-        let error = (nova_proto::ErrorCode::Invalid, "invalid key".into());
-        assert_eq!(x11_result::<_, ()>(&mut connection, Err(error.clone())), Err(error));
+        let error = (nova_proto::ErrorCode::Internal, "non-connection failure".into());
+        assert_eq!(x11_result::<_, ()>(&mut connection, Err(error.clone().into())), Err(error));
         assert_eq!(connection, Some(2));
         assert_eq!(x11_result(&mut connection, Ok(42)), Ok(42));
         assert_eq!(connection, Some(2));
@@ -322,13 +330,14 @@ mod tests {
     fn live_x11_reconnect_after_injected_error() {
         let display = std::env::var("DISPLAY").expect("DISPLAY must identify a live X11 session");
         let mut backend = LinuxBackend::with_session(SessionEnv { display: Some(display), wayland_display: None, runtime_dir: None });
-        backend.x11().unwrap();
-        assert!(backend.x11.is_some());
+        use super::super::DesktopBackend;
+        backend.border(true).unwrap();
+        assert!(backend.x11.as_ref().unwrap().border_window_count() > 0);
         let error = (nova_proto::ErrorCode::Internal, "injected connection failure".into());
-        assert_eq!(backend.with_x11::<()>(|_| Err(error.clone())), Err(error));
+        assert_eq!(backend.with_x11::<()>(|_| Err(super::super::x11::XError { error: error.clone(), connection: true })), Err(error));
         assert!(backend.x11.is_none());
-        backend.x11().unwrap();
-        assert!(backend.x11.is_some());
+        assert!(backend.x11().unwrap().border_window_count() > 0, "border not restored after reconnect");
+        backend.border(false).unwrap();
     }
 
     #[test]
