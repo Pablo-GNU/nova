@@ -33,6 +33,22 @@ fn task_crud_and_invalid_update() {
 }
 
 #[test]
+fn running_query_tracks_only_active_runs_for_the_task() {
+    let store = Store::open_in_memory().unwrap();
+    store.create_scheduled_task(&sample_task()).unwrap();
+    let mut other = sample_task();
+    other.id = "two".into();
+    store.create_scheduled_task(&other).unwrap();
+    assert!(!store.has_running_run("one").unwrap());
+    let run = ScheduledRun { id: "run".into(), task_id: "one".into(), due_at: 1, started_at: 1, finished_at: None, status: "running".into(), delayed: false, output: None, error: None };
+    store.insert_scheduled_run(&run).unwrap();
+    assert!(store.has_running_run("one").unwrap());
+    assert!(!store.has_running_run("two").unwrap());
+    store.finish_scheduled_run("run", 2, "ok", None, None).unwrap();
+    assert!(!store.has_running_run("one").unwrap());
+}
+
+#[test]
 fn run_history_is_bounded_sorted_and_pruned() {
     let store = Store::open_in_memory().unwrap();
     store.create_scheduled_task(&sample_task()).unwrap();
@@ -108,6 +124,7 @@ async fn operator_schedule_crud_and_validation() {
     let audit = store.list_audit().unwrap();
     assert!(audit.iter().any(|entry| entry.actor == "mcp" && entry.action == "schedule.create"));
     assert!(audit.iter().any(|entry| entry.action == "schedule.update"));
+    assert_eq!(audit.iter().filter(|entry| entry.action == "schedule.set_enabled" && entry.actor == "operator").count(), 2);
     assert!(audit.iter().any(|entry| entry.action == "schedule.delete"));
     server.shutdown().await;
 }

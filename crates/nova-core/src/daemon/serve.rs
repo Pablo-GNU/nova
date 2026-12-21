@@ -975,30 +975,34 @@ impl<E: super::scheduler::Executor> super::scheduler::Executor for ScheduledDeli
     }
     fn deliver(&self, task: &storage::ScheduledTask, id: &str, text: &str) -> Option<String> {
         let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut notes = Vec::new();
         if task.deliver_conversation {
             let event = Envelope::new(format!("schedule-{id}"), "core", None, Message::ControlChatPush(nova_proto::ControlChatPush {
                 chat_id: format!("schedule-{id}"), kind: nova_proto::ControlChatPushKind::Final, text: Some(text.into()), aborted: Some(false), code: None, message: None, origin: nova_proto::ControlChatOrigin::Nova, asks: None,
             }));
             for control in guard.7.values() {
-                if let Err(error) = control.sender.try_send(event.clone()) { eprintln!("schedule {id}: control {} push: {error}", control.id); }
+                if let Err(error) = control.sender.try_send(event.clone()) {
+                    eprintln!("schedule {id}: control {} push: {error}", control.id);
+                    if !notes.contains(&"conversación: no entregado") { notes.push("conversación: no entregado"); }
+                }
             }
         }
         if let Some(device) = &task.deliver_voice_device {
             match guard.7.get(device) {
-                None => return Some("voice: dispositivo no conectado".into()),
+                None => notes.push("voice: dispositivo no conectado"),
                 Some(control) => match &control.schedule_voice {
                     Some((sender, enabled)) if enabled.load(std::sync::atomic::Ordering::SeqCst) => {
                         match sender.try_send(text.into()) {
                             Ok(()) => (),
-                            Err(mpsc::error::TrySendError::Closed(_)) => return Some("voice: dispositivo no conectado".into()),
-                            Err(mpsc::error::TrySendError::Full(_)) => return Some("voice: cola llena".into()),
+                            Err(mpsc::error::TrySendError::Closed(_)) => notes.push("voice: dispositivo no conectado"),
+                            Err(mpsc::error::TrySendError::Full(_)) => notes.push("voice: cola llena"),
                         }
                     }
-                    _ => (),
+                    _ => notes.push("voz: salida de voz desactivada en el dispositivo"),
                 }
             }
         }
-        None
+        if notes.is_empty() { None } else { Some(notes.join("\n")) }
     }
     fn attention_changed(&self, item: &storage::Attention, resolved: Vec<i64>) {
         let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -3835,6 +3839,15 @@ mod tests {
         assert!(spoken.try_recv().is_err());
         let run = store.lock().unwrap().list_scheduled_runs("scheduled", 1).unwrap().remove(0);
         assert_eq!(run.error.as_deref(), Some("voice: dispositivo no conectado"));
+        task.deliver_voice_device = Some("test".into());
+        task.deliver_conversation = true;
+        task.next_run_at = Some(1_700_000_300);
+        enabled.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(chat);
+        store.lock().unwrap().update_scheduled_task(&task).unwrap();
+        scheduler.tick(1_700_000_300, false).await.unwrap();
+        let run = store.lock().unwrap().list_scheduled_runs("scheduled", 1).unwrap().remove(0);
+        assert_eq!(run.error.as_deref(), Some("conversación: no entregado\nvoz: salida de voz desactivada en el dispositivo"));
     }
 
     async fn discover_once(shared: Shared) -> crate::services::announcer::ItemEvent {

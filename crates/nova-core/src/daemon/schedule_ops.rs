@@ -70,11 +70,11 @@ pub fn request(store: &Store, wake: &Notify, v: &Value, actor: &str, now: i64) -
                     task.next_run_at = if task.enabled { Schedule::new(&task.cron).map_err(invalid)?.next_after(DateTime::from_timestamp(now,0).ok_or_else(|| invalid("Fecha inválida"))?).map(|d|d.timestamp()) } else { None };
                 } else {
                     if !task.enabled { return Err(invalid("La tarea está desactivada")); }
-                    if store.list_scheduled_runs(id, usize::MAX)?.iter().any(|r| r.status == "running") { return Err(invalid("La tarea ya se está ejecutando")); }
+                    if store.has_running_run(id)? { return Err(invalid("La tarea ya se está ejecutando")); }
                     task.next_run_at = Some(now);
                 }
                 task.updated_at = now; store.update_scheduled_task(&task)?;
-                if matches!(action,"update" | "run_now") { audit(store,actor,action,id,now)?; }
+                if matches!(action,"update" | "set_enabled" | "run_now") { audit(store,actor,action,id,now)?; }
                 Ok(json!({"task":task_json(&task)?}))
             }
             _ => Err(invalid("Acción de programación desconocida")),
