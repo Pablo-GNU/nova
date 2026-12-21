@@ -5,6 +5,9 @@ use nova_pair::{App, ClientInfo, PairingClient, State, Status};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+mod mcp;
+mod registration;
+
 const UNINITIALIZED: &str =
     "uninitialized: no identity yet (created by the first `nova-client run`)";
 
@@ -29,6 +32,12 @@ enum Command {
         /// Do not ask for confirmation
         #[arg(long)]
         yes: bool,
+    },
+    /// Serve local desktop tools over MCP stdio
+    Mcp {
+        /// Override the controller label sent to core
+        #[arg(long, value_parser = nonempty_name)]
+        caller: Option<String>,
     },
     /// Pair if needed, then run the client
     Run {
@@ -119,6 +128,16 @@ fn execute(cli: Cli) -> Result<(), String> {
     }
     let dir = state_dir(cli.state_dir)?;
     match cli.command {
+        Command::Mcp { caller } => {
+            let caller = match caller {
+                Some(caller) => caller,
+                None => {
+                    let node = inspect(&dir)?.and_then(|status| status.node_id).ok_or("client is not paired; use --caller or pair the daemon")?;
+                    format!("gentle-shell {node}")
+                }
+            };
+            mcp::serve(&dir, &caller)?;
+        }
         Command::Status => match inspect(&dir)? {
             None => println!("{UNINITIALIZED}"),
             Some(s) => {
@@ -214,6 +233,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                 user: std::env::var("USER").unwrap_or_default(),
             };
             let client = PairingClient::open(&dir, App::Client, info).map_err(|e| e.to_string())?;
+            if let Err(error) = registration::register_current_user() { eprintln!("desktop MCP registration: {error}"); }
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

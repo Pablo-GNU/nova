@@ -1,0 +1,169 @@
+#![cfg(unix)]
+use serde_json::{json, Value};
+use std::{process::Stdio, time::Duration};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+#[tokio::test]
+async fn desktop_tools_forward_to_fake_daemon() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("desktop.sock")).unwrap();
+        let fake = tokio::spawn(async move {
+            for (op, expected, result) in [
+                ("open", json!({"node":"win","controller":"agent — test"}), json!({"queued":true,"ticket":"t","position":2})),
+                ("wait", json!({"ticket":"t"}), json!({"token":"s"})),
+                ("act", json!({"node":"win","token":"s","request":{"type":"desktop.screenshot","payload":{"display":0,"max_dimension":null}}}), json!({"png":"aGVsbG8=","width":1,"height":2})),
+                ("act", json!({"node":"win","token":"s","request":{"type":"desktop.pointer.move","payload":{"x":1,"y":2}}}), json!({"ok":true})),
+                ("act", json!({"node":"win","token":"s","request":{"type":"desktop.pointer.click","payload":{"button":"left","count":1}}}), json!({"ok":true})),
+                ("act", json!({"node":"win","token":"s","request":{"type":"desktop.pointer.move","payload":{"x":3,"y":4}}}), json!({"ok":true})),
+                ("act", json!({"node":"win","token":"s","request":{"type":"desktop.pointer.scroll","payload":{"x":-100,"y":100}}}), json!({"ok":true})),
+                ("act", json!({"node":"win","token":"s","request":{"type":"desktop.key","payload":{"key":"a","modifiers":["control"]}}}), json!({"ok":true})),
+                ("act", json!({"node":"win","token":"s","request":{"type":"desktop.type","payload":{"text":"hi"}}}), json!({"ok":true})),
+                ("act", json!({"node":"win","token":"s","request":{"type":"desktop.launch","payload":{"program":"app","args":[]}}}), json!({"ok":true})),
+                ("act", json!({"node":"win","token":"s","request":{"type":"desktop.exec","payload":{"request":{"command":{"kind":"argv","program":"echo","args":["hi"]},"cwd":null,"env":{},"stdin":false,"timeout_secs":3600,"max_output_bytes":null}}}}), json!({"exit_code":0})),
+                ("close", json!({"node":"win","token":"s"}), json!({"closed":true})),
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(r).read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request, json!({"caller":"agent","op":op,"args":expected}));
+                w.write_all(format!("{}\n", json!({"ok":true,"result":result})).as_bytes()).await.unwrap();
+            }
+        });
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .args(["--state-dir", dir.path().to_str().unwrap(), "mcp", "--caller", "agent"])
+            .env("HOME", dir.path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        async fn request(input: &mut tokio::process::ChildStdin, output: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>, id: u64, method: &str, params: Value) -> Value {
+            input.write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).as_bytes()).await.unwrap();
+            let response: Value = serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(response["id"], id);
+            response["result"].clone()
+        }
+        let init = request(&mut input, &mut output, 1, "initialize", json!({})).await;
+        assert_eq!(init["protocolVersion"], "2025-06-18");
+        let list = request(&mut input, &mut output, 2, "tools/list", json!({})).await;
+        let names: Vec<_> = list["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["desktop_open", "desktop_wait", "desktop_screenshot", "desktop_click", "desktop_move", "desktop_scroll", "desktop_key", "desktop_type", "desktop_launch", "desktop_exec", "desktop_close"]);
+        let open = request(&mut input, &mut output, 3, "tools/call", json!({"name":"desktop_open","arguments":{"node":"win","purpose":"test"}})).await;
+        assert_eq!(open["structuredContent"], json!({"queued":true,"ticket":"t","position":2}));
+        let wait = request(&mut input, &mut output, 4, "tools/call", json!({"name":"desktop_wait","arguments":{"ticket":"t"}})).await;
+        assert_eq!(wait["structuredContent"], json!({"token":"s"}));
+        let screenshot = request(&mut input, &mut output, 5, "tools/call", json!({"name":"desktop_screenshot","arguments":{"node":"win","token":"s"}})).await;
+        assert_eq!(screenshot["content"], json!([{"type":"image","data":"aGVsbG8=","mimeType":"image/png"},{"type":"text","text":"1 × 2"}]));
+        let click = request(&mut input, &mut output, 6, "tools/call", json!({"name":"desktop_click","arguments":{"node":"win","token":"s","x":1,"y":2}})).await;
+        assert_eq!(click["structuredContent"], json!({"ok":true}));
+        for (index, (name, arguments)) in [
+            ("desktop_move", json!({"node":"win","token":"s","x":3,"y":4})),
+            ("desktop_scroll", json!({"node":"win","token":"s","x":-100,"y":100})),
+            ("desktop_key", json!({"node":"win","token":"s","key":"a","modifiers":["control"]})),
+            ("desktop_type", json!({"node":"win","token":"s","text":"hi"})),
+            ("desktop_launch", json!({"node":"win","token":"s","program":"app"})),
+            ("desktop_exec", json!({"node":"win","token":"s","argv":["echo","hi"],"timeout_secs":3600})),
+            ("desktop_close", json!({"node":"win","token":"s"})),
+        ].into_iter().enumerate() {
+            let response = request(&mut input, &mut output, 10 + index as u64, "tools/call", json!({"name":name,"arguments":arguments})).await;
+            assert_ne!(response["isError"], true, "{name}: {response}");
+        }
+        for (id, name, arguments, message) in [
+            (30, "desktop_scroll", json!({"node":"win","token":"s","x":101,"y":0}), "argument x must be between -100 and 100"),
+            (31, "desktop_click", json!({"node":"win","token":"s","x":1,"y":2,"count":11}), "argument count must be between 1 and 10"),
+            (32, "desktop_exec", json!({"node":"win","token":"s","argv":["echo"],"timeout_secs":3601}), "invalid argument: timeout_secs"),
+            (33, "desktop_open", json!({"node":"win","purpose":"  "}), "invalid argument: purpose"),
+        ] {
+            let invalid = request(&mut input, &mut output, id, "tools/call", json!({"name":name,"arguments":arguments})).await;
+            assert_eq!(invalid["isError"], true);
+            assert_eq!(invalid["content"][0]["text"], message);
+        }
+        fake.await.unwrap();
+        drop(input);
+        let result = child.wait_with_output().await.unwrap();
+        assert!(result.status.success());
+        assert!(result.stderr.is_empty());
+    }).await.unwrap();
+}
+
+struct Capture;
+impl nova_pair::Announcer for Capture {
+    fn announce(&self, _: &nova_pair::Announcement) -> std::io::Result<()> { Ok(()) }
+    fn withdraw(&self) {}
+}
+
+#[tokio::test]
+async fn default_caller_uses_paired_node_id() {
+    use nova_pair::{App, ClientInfo, PairingClient};
+    use std::{sync::Arc, time::{SystemTime, UNIX_EPOCH}};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let client = PairingClient::open(dir.path(), App::Client, ClientInfo { name: "node".into(), os: "test".into(), user: "user".into() }).unwrap();
+        let listener = client.start(Arc::new(Capture), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let ca = nova_pki::Ca::generate(now).unwrap();
+        let mut contact = nova_pair::connect(&listener.endpoint.to_string(), None).await.unwrap();
+        let csr = contact.fetch_csr().await.unwrap();
+        let cert = ca.issue_client(&csr, "linux-1", App::Client.role(), now).unwrap();
+        let bundle = nova_pair::Bundle { node_id: "linux-1".into(), role: "node".into(), nonce: contact.hello.nonce.clone(), core_addrs: vec!["127.0.0.1:7443".into()], ca_cert: nova_pair::hex(ca.cert_der()), client_cert: nova_pair::hex(&cert.der) };
+        contact.send_bundle(&bundle.sign(&ca).unwrap()).await.unwrap();
+        listener.wait().await;
+        drop(client);
+        let socket = tokio::net::UnixListener::bind(dir.path().join("desktop.sock")).unwrap();
+        let fake = tokio::spawn(async move {
+            let (stream, _) = socket.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(r).read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["caller"], "gentle-shell linux-1");
+            assert_eq!(request["args"]["controller"], "gentle-shell linux-1 — testing");
+            w.write_all(b"{\"ok\":true,\"result\":{\"token\":\"s\"}}\n").await.unwrap();
+        });
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .arg("--state-dir").arg(dir.path()).arg("mcp").env("HOME", dir.path())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_open","arguments":{"node":"win","purpose":"testing"}}})).as_bytes()).await.unwrap();
+        drop(input);
+        let result = child.wait_with_output().await.unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let response: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(response["result"]["structuredContent"]["token"], "s");
+        assert!(result.stderr.is_empty());
+        fake.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn desktop_errors_preserve_spanish_messages() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("desktop.sock")).unwrap();
+        let fake = tokio::spawn(async move {
+            for code in ["busy", "no_session"] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(r).read_line(&mut line).await.unwrap();
+                w.write_all(format!("{}\n", json!({"ok":false,"error":{"code":code,"message":"failure"}})).as_bytes()).await.unwrap();
+            }
+        });
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .args(["--state-dir", dir.path().to_str().unwrap(), "mcp", "--caller", "agent"])
+            .env("HOME", dir.path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        for (id, message) in [(1, "otra captura en curso; reintenta en un momento"), (2, "la sesión de escritorio ya no está activa")] {
+            input.write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"desktop_screenshot","arguments":{"node":"win","token":"s"}}})).as_bytes()).await.unwrap();
+            let response: Value = serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(response["result"]["isError"], true);
+            assert_eq!(response["result"]["content"][0]["text"], message);
+        }
+        fake.await.unwrap();
+        drop(input);
+        let result = child.wait_with_output().await.unwrap();
+        assert!(result.status.success());
+        assert!(result.stderr.is_empty());
+    }).await.unwrap();
+}

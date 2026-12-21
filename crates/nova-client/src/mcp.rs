@@ -1,0 +1,188 @@
+//! Local desktop MCP server. The daemon owns the authenticated core connection.
+use serde_json::{json, Value};
+use std::{io::{self, BufRead, Write}, path::Path};
+
+const EXEC_TIMEOUT_MAX: u64 = 3600;
+const MAX_LINE: u64 = 1024 * 1024;
+
+pub fn serve(dir: &Path, caller: &str) -> Result<(), String> {
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if input.read_until(b'\n', &mut line).map_err(|e| e.to_string())? == 0 { break; }
+        let response = match serde_json::from_slice::<Value>(&line) {
+            Ok(value) => handle(value, dir, caller),
+            Err(_) => Some(error(Value::Null, -32700, "Parse error")),
+        };
+        if let Some(response) = response {
+            writeln!(output, "{response}").map_err(|e| e.to_string())?;
+            output.flush().map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn error(id: Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+
+fn tools() -> Value {
+    let node = json!({"type":"string","description":"Node ID, including child IDs such as win-desktop/wsl."});
+    let token = json!({"type":"string","description":"Token returned by desktop_open or desktop_wait."});
+    let string = json!({"type":"string"});
+    let integer = json!({"type":"integer"});
+    let strings = json!({"type":"array","items":{"type":"string"}});
+    let mut list = Vec::new();
+    for (name, description, properties, required) in [
+        ("desktop_open", "Request human confirmation. If queued, use desktop_wait with the returned ticket; otherwise use the returned token.", json!({"node":node,"purpose":string}), json!(["node","purpose"])),
+        ("desktop_wait", "Wait for a queued desktop request using its ticket.", json!({"ticket":string}), json!(["ticket"])),
+        ("desktop_screenshot", "Capture the screen as a PNG image.", json!({"node":node,"token":token,"max_dim":{"type":"integer","minimum":1},"display":{"type":"integer","minimum":0}}), json!(["node","token"])),
+        ("desktop_click", "Move to coordinates and click; the two actions are not atomic.", json!({"node":node,"token":token,"x":integer,"y":integer,"button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":10}}), json!(["node","token","x","y"])),
+        ("desktop_move", "Move the pointer.", json!({"node":node,"token":token,"x":integer,"y":integer}), json!(["node","token","x","y"])),
+        ("desktop_scroll", "Scroll the pointer by x and y.", json!({"node":node,"token":token,"x":{"type":"integer","minimum":-100,"maximum":100},"y":{"type":"integer","minimum":-100,"maximum":100}}), json!(["node","token","x","y"])),
+        ("desktop_key", "Press a key with optional modifiers.", json!({"node":node,"token":token,"key":string,"modifiers":{"type":"array","items":{"type":"string","enum":["shift","control","alt","meta"]}}}), json!(["node","token","key"])),
+        ("desktop_type", "Type text.", json!({"node":node,"token":token,"text":string}), json!(["node","token","text"])),
+        ("desktop_launch", "Launch a program.", json!({"node":node,"token":token,"program":string,"args":strings}), json!(["node","token","program"])),
+        ("desktop_exec", "Execute a command inside the confirmed desktop session.", json!({"node":node,"token":token,"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":EXEC_TIMEOUT_MAX}}), json!(["node","token","argv"])),
+        ("desktop_close", "Close the desktop session.", json!({"node":node,"token":token}), json!(["node","token"])),
+    ] {
+        list.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}));
+    }
+    json!(list)
+}
+
+fn handle(request: Value, dir: &Path, caller: &str) -> Option<Value> {
+    let id = request.get("id").cloned();
+    if !request.is_object() || request["jsonrpc"] != "2.0" || !request["method"].is_string()
+        || id.as_ref().is_some_and(|id| !(id.is_string() || id.is_number())) {
+        return Some(error(Value::Null, -32600, "Invalid Request"));
+    }
+    let method = request["method"].as_str().unwrap();
+    let id = id?;
+    let result = match method {
+        "initialize" => json!({"protocolVersion":"2025-06-18","serverInfo":{"name":"nova-desktop","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}}),
+        "ping" => json!({}),
+        "tools/list" => json!({"tools":tools()}),
+        "tools/call" => {
+            let name = request["params"]["name"].as_str().unwrap_or("");
+            if !tools().as_array().unwrap().iter().any(|tool| tool["name"] == name) {
+                return Some(error(id, -32602, "Unknown tool"));
+            }
+            let empty = json!({});
+            let args = request["params"].get("arguments").unwrap_or(&empty);
+            match desktop_call(dir, name, args, caller) {
+                Ok(data) if name == "desktop_screenshot" => match (data["png"].as_str(), data["width"].as_u64(), data["height"].as_u64()) {
+                    (Some(png), Some(width), Some(height)) if png.len() <= nova_proto::MAX_DESKTOP_SCREENSHOT_BASE64_BYTES => json!({"content":[{"type":"image","data":png,"mimeType":"image/png"},{"type":"text","text":format!("{width} × {height}")}]}),
+                    _ => json!({"content":[{"type":"text","text":"invalid screenshot result"}],"isError":true}),
+                },
+                Ok(data) => json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data}),
+                Err(message) => json!({"content":[{"type":"text","text":message}],"isError":true}),
+            }
+        }
+        _ => return Some(error(id, -32601, "Method not found")),
+    };
+    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Value, String> {
+    let args = args.as_object().ok_or("arguments must be an object")?;
+    let (required, optional): (&[&str], &[&str]) = match name {
+        "desktop_open" => (&["node", "purpose"], &[]),
+        "desktop_wait" => (&["ticket"], &[]),
+        "desktop_close" => (&["node", "token"], &[]),
+        "desktop_screenshot" => (&["node", "token"], &["display", "max_dim"]),
+        "desktop_click" => (&["node", "token", "x", "y"], &["button", "count"]),
+        "desktop_move" | "desktop_scroll" => (&["node", "token", "x", "y"], &[]),
+        "desktop_key" => (&["node", "token", "key"], &["modifiers"]),
+        "desktop_type" => (&["node", "token", "text"], &[]),
+        "desktop_launch" => (&["node", "token", "program"], &["args"]),
+        "desktop_exec" => (&["node", "token", "argv"], &["cwd", "timeout_secs"]),
+        _ => return Err("unknown desktop tool".into()),
+    };
+    for key in args.keys() {
+        if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) { return Err(format!("unknown argument: {key}")); }
+    }
+    if name == "desktop_click" && args.get("count").is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=10).contains(&n))) {
+        return Err("argument count must be between 1 and 10".into());
+    }
+    if name == "desktop_scroll" {
+        for key in ["x", "y"] {
+            if args.get(key).is_some_and(|v| !v.as_i64().is_some_and(|n| (-100..=100).contains(&n))) { return Err(format!("argument {key} must be between -100 and 100")); }
+        }
+    }
+    for key in required.iter().chain(optional) {
+        let Some(value) = args.get(*key) else {
+            if required.contains(key) { return Err(format!("missing argument: {key}")); }
+            continue;
+        };
+        let valid = match *key {
+            "x" | "y" => value.as_i64().is_some_and(|v| i32::try_from(v).is_ok()),
+            "display" => value.as_u64().is_some_and(|v| u32::try_from(v).is_ok()),
+            "max_dim" | "count" => value.as_u64().is_some_and(|v| v > 0 && u32::try_from(v).is_ok()),
+            "timeout_secs" => value.as_u64().is_some_and(|v| (1..=EXEC_TIMEOUT_MAX).contains(&v)),
+            "node" | "token" | "ticket" | "key" | "program" => value.as_str().is_some_and(|v| !v.is_empty()),
+            "button" => value.as_str().is_some_and(|v| matches!(v, "left" | "middle" | "right")),
+            "modifiers" => value.as_array().is_some_and(|a| a.iter().all(|v| v.as_str().is_some_and(|s| matches!(s,"shift" | "control" | "alt" | "meta")))),
+            "args" | "argv" => value.as_array().is_some_and(|a| (*key != "argv" || !a.is_empty()) && a.iter().all(Value::is_string)),
+            _ => value.is_string(),
+        };
+        if !valid { return Err(format!("invalid argument: {key}")); }
+    }
+    let node = args.get("node").unwrap_or(&Value::Null);
+    let (op, payload) = match name {
+        "desktop_open" => {
+            let clean: String = args["purpose"].as_str().unwrap().chars().filter(|c| !c.is_control()).collect();
+            let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+            let clean: String = clean.chars().take(120).collect();
+            let clean = clean.trim_end();
+            if clean.is_empty() { return Err("invalid argument: purpose".into()); }
+            ("open", json!({"node":node,"controller":format!("{caller} — {clean}")}))
+        },
+        "desktop_wait" => ("wait", json!({"ticket":args["ticket"]})),
+        "desktop_close" => ("close", json!({"node":node,"token":args["token"]})),
+        _ => {
+            let (kind, payload) = match name {
+                "desktop_screenshot" => ("desktop.screenshot", json!({"display":args.get("display").cloned().unwrap_or(json!(0)),"max_dimension":args.get("max_dim").cloned().unwrap_or(Value::Null)})),
+                "desktop_move" | "desktop_click" => ("desktop.pointer.move", json!({"x":args["x"],"y":args["y"]})),
+                "desktop_scroll" => ("desktop.pointer.scroll", json!({"x":args["x"],"y":args["y"]})),
+                "desktop_key" => ("desktop.key", json!({"key":args["key"],"modifiers":args.get("modifiers").cloned().unwrap_or(json!([]))})),
+                "desktop_type" => ("desktop.type", json!({"text":args["text"]})),
+                "desktop_launch" => ("desktop.launch", json!({"program":args["program"],"args":args.get("args").cloned().unwrap_or(json!([]))})),
+                "desktop_exec" => { let argv = args["argv"].as_array().unwrap(); ("desktop.exec", json!({"request":{"command":{"kind":"argv","program":argv[0],"args":&argv[1..]},"cwd":args.get("cwd"),"env":{},"stdin":false,"timeout_secs":args.get("timeout_secs"),"max_output_bytes":null}})) },
+                _ => unreachable!(),
+            };
+            ("act", json!({"node":node,"token":args["token"],"request":{"type":kind,"payload":payload}}))
+        }
+    };
+    let result = ipc_call(dir, caller, op, payload)?;
+    if name == "desktop_click" {
+        return ipc_call(dir, caller, "act", json!({"node":node,"token":args["token"],"request":{"type":"desktop.pointer.click","payload":{"button":args.get("button").cloned().unwrap_or(json!("left")),"count":args.get("count").cloned().unwrap_or(json!(1))}}}));
+    }
+    Ok(result)
+}
+
+#[cfg(unix)]
+fn ipc_call(dir: &Path, caller: &str, op: &str, args: Value) -> Result<Value, String> {
+    use std::{io::Read, os::unix::net::UnixStream, time::Duration};
+    let mut stream = UnixStream::connect(dir.join("desktop.sock")).map_err(|e| e.to_string())?;
+    stream.set_read_timeout(Some(Duration::from_secs(155))).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+    writeln!(stream, "{}", json!({"caller":caller,"op":op,"args":args})).map_err(|e| e.to_string())?;
+    let mut line = Vec::new();
+    io::BufReader::new(stream).take(MAX_LINE + 1).read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
+    if line.len() as u64 > MAX_LINE || line.last() != Some(&b'\n') { return Err("invalid daemon response".into()); }
+    let response: Value = serde_json::from_slice(&line).map_err(|e| e.to_string())?;
+    if response["ok"] == true { return response.get("result").cloned().ok_or_else(|| "missing desktop result".into()); }
+    let code = response["error"]["code"].as_str().unwrap_or("internal");
+    let message = response["error"]["message"].as_str().unwrap_or("desktop request failed");
+    Err(match code { "busy" => "otra captura en curso; reintenta en un momento".into(), "no_session" => "la sesión de escritorio ya no está activa".into(), _ => format!("{code}: {message}") })
+}
+
+#[cfg(not(unix))]
+fn ipc_call(_dir: &Path, _caller: &str, _op: &str, _args: Value) -> Result<Value, String> {
+    Err("desktop IPC is not yet supported on Windows".into())
+}

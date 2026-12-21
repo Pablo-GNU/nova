@@ -6,6 +6,7 @@ const UNINITIALIZED: &str =
 
 fn command(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_nova-client"))
+        .env("HOME", dir)
         .arg("--state-dir")
         .arg(dir)
         .args(args)
@@ -44,6 +45,7 @@ async fn run_prints_manual_pairing_instructions() {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let dir = tempfile::tempdir().unwrap();
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .env("HOME", dir.path())
             .arg("--state-dir")
             .arg(dir.path())
             .arg("run")
@@ -88,6 +90,7 @@ async fn pairing_name_uses_hostname_and_override() {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .env("HOME", dir.path())
                 .arg("--state-dir")
                 .arg(dir.path())
                 .args(["run", "--pair-listen", "127.0.0.1:0"])
@@ -124,6 +127,7 @@ async fn blank_name_is_rejected_by_clap() {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let dir = tempfile::tempdir().unwrap();
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .env("HOME", dir.path())
             .arg("--state-dir")
             .arg(dir.path())
             .args(["run", "--name", "  "])
@@ -145,6 +149,7 @@ async fn invalid_child_name_is_rejected_before_pairing() {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let dir = tempfile::tempdir().unwrap();
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .env("HOME", dir.path())
             .arg("--state-dir")
             .arg(dir.path())
             .args(["run", "--child", "BAD/name", "--child-cmd", "unused"])
@@ -181,6 +186,7 @@ async fn child_configuration_waits_for_pairing() {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let dir = tempfile::tempdir().unwrap();
         let mut process = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .env("HOME", dir.path())
             .arg("--state-dir")
             .arg(dir.path())
             .args([
@@ -323,6 +329,7 @@ async fn bound_reset_confirmation_and_rotation() {
         assert!(before.status.success());
         assert!(String::from_utf8_lossy(&before.stdout).contains("state: bound"));
         let mut child = Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .env("HOME", dir.path())
             .arg("--state-dir")
             .arg(dir.path())
             .arg("reset")
