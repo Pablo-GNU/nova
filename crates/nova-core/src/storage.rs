@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -26,6 +26,20 @@ const MIGRATIONS: &[&str] = &[
     "CREATE TABLE attention (id INTEGER PRIMARY KEY, node TEXT NOT NULL, session TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, cwd TEXT NOT NULL, detail TEXT, question_id TEXT, since INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, resolved_at INTEGER, resolution TEXT);
      CREATE UNIQUE INDEX attention_open ON attention(node, session, kind) WHERE resolved_at IS NULL;",
     "ALTER TABLE attention ADD COLUMN options_json TEXT NULL;",
+    "CREATE TABLE scheduled_tasks (
+        id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, instruction TEXT NOT NULL,
+        cron TEXT NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+        deliver_ntfy INTEGER NOT NULL CHECK(deliver_ntfy IN (0,1)),
+        deliver_voice_device TEXT NULL, deliver_conversation INTEGER NOT NULL CHECK(deliver_conversation IN (0,1)),
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_run_at INTEGER NULL, next_run_at INTEGER NULL
+     );
+     CREATE TABLE scheduled_runs (
+        id TEXT NOT NULL PRIMARY KEY, task_id TEXT NOT NULL REFERENCES scheduled_tasks(id) ON DELETE CASCADE,
+        due_at INTEGER NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER NULL,
+        status TEXT NOT NULL CHECK(status IN ('running','ok','failed','skipped')),
+        delayed INTEGER NOT NULL CHECK(delayed IN (0,1)), output TEXT NULL, error TEXT NULL
+     );
+     CREATE INDEX scheduled_runs_task_started ON scheduled_runs(task_id, started_at DESC);",
 ];
 
 const MIGRATION_1: &str = "
