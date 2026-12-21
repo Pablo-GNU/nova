@@ -96,7 +96,7 @@ fn file_db() -> (tempfile::TempDir, std::path::PathBuf) {
 
 #[test]
 fn attention_schema_is_current() {
-    assert!(mem().schema_version().unwrap() >= 9);
+    assert_eq!(mem().schema_version().unwrap(), SCHEMA_VERSION);
 }
 
 #[test]
@@ -215,7 +215,7 @@ fn email_outbox_migration_has_expected_columns_and_constraints() {
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert!(SCHEMA_VERSION >= 10);
+    assert_eq!(SCHEMA_VERSION, 10);
 }
 
 #[test]

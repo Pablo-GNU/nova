@@ -242,9 +242,20 @@ async fn request_inner<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v
                 let folder = required(v,"folder")?;
                 let since = match v.get("since") { None | Some(Value::Null) => None, Some(Value::String(s)) => Some(chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| invalid("Fecha inválida"))?), _ => return Err(invalid("Fecha inválida")) };
                 let q = SearchQuery { from:v.get("from").and_then(Value::as_str).map(str::to_owned), subject:v.get("subject").and_then(Value::as_str).map(str::to_owned), since, unseen:v.get("unseen").and_then(Value::as_bool).unwrap_or(false) };
-                let limit = v.get("limit").map(|v| v.as_u64().filter(|n| (1..=100).contains(n)).ok_or_else(|| invalid("Límite inválido"))).transpose()?.unwrap_or(20) as usize;
+                let limit = match v.get("limit") {
+                    None => 20,
+                    Some(value) => match value.as_u64() {
+                        Some(n @ 1..=50) => n as usize,
+                        Some(n) if n > 50 => return Err(invalid("Como máximo 50 resultados.")),
+                        _ => return Err(invalid("Límite inválido")),
+                    },
+                };
                 let messages = svc.search(folder, &q, limit).await.map_err(mail_error)?;
-                return Ok(json!({"messages":messages.iter().map(|m| json!({"uid":m.uid,"from":m.from,"to":m.to,"subject":m.subject,"date":m.date,"unseen":m.unseen,"snippet":m.snippet})).collect::<Vec<_>>()}));
+                let mut result = json!({"messages":messages.iter().map(|m| json!({"uid":m.uid,"from":m.from,"to":m.to,"subject":m.subject,"date":m.date,"unseen":m.unseen,"snippet":m.snippet})).collect::<Vec<_>>()});
+                if q.from.as_deref().is_some_and(|s| !s.is_ascii()) || q.subject.as_deref().is_some_and(|s| !s.is_ascii()) {
+                    result["note"] = json!("Solo se han revisado los 50 correos más recientes de la carpeta.");
+                }
+                return Ok(result);
             }
             if action == "read" {
                 let uid = v["uid"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0).ok_or_else(|| invalid("UID inválido"))?;

@@ -139,6 +139,30 @@ async fn real_operator_accepts_brain_token_and_rotates_on_restart() {
 }
 
 #[tokio::test]
+async fn search_limit_and_unicode_window_note() {
+    use nova_core::daemon::email_ops;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    EmailStore::new(&store, dir.path()).create(&input()).unwrap();
+    let before = store.list_audit().unwrap().len();
+    for (limit, message) in [(json!(51), "Como máximo 50 resultados."), (json!(101), "Como máximo 50 resultados."), (json!(0), "Límite inválido"), (json!("50"), "Límite inválido"), (json!(-1), "Límite inválido")] {
+        let response = email_ops::request(&store, dir.path(), &FakeFactory, &json!({"id":7,"action":"search","account_id":"one","folder":"INBOX","limit":limit}), "control:test", 100).await;
+        assert_eq!(response, json!({"id":7,"ok":false,"error":{"code":"invalid","message":message}}));
+        assert_eq!(store.list_audit().unwrap().len(), before);
+        assert_eq!(EmailStore::new(&store, dir.path()).get("one").unwrap(), input().account);
+    }
+    let note = "Solo se han revisado los 50 correos más recientes de la carpeta.";
+    for (field, value) in [("subject", "reunión"), ("from", "josé@example.com")] {
+        let mut query = json!({"id":7,"action":"search","account_id":"one","folder":"INBOX","limit":50});
+        query[field] = json!(value);
+        assert_eq!(email_ops::request(&store, dir.path(), &FakeFactory, &query, "control:test", 100).await, json!({"id":7,"ok":true,"messages":[],"note":note}));
+    }
+    let response = email_ops::request(&store, dir.path(), &FakeFactory, &json!({"id":7,"action":"search","account_id":"one","folder":"INBOX","subject":"meeting","limit":50}), "control:test", 100).await;
+    assert_eq!(response, json!({"id":7,"ok":true,"messages":[]}));
+}
+
+#[tokio::test]
 async fn operator_email_token_gate_and_fake_transport() {
     use nova_core::daemon::email_ops;
     use serde_json::json;
