@@ -1,5 +1,5 @@
 //! Windows desktop implementation. All overlay windows belong to the overlay thread.
-use super::{encode_screenshot, helpers::{frame_bars, parse_key, button_index, NamedKey}, DesktopBackend, Result};
+use super::{encode_screenshot, helpers::{frame_bars, parse_key, button_index, typing_plan, NamedKey, TypeAction}, DesktopBackend, Result};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use nova_proto::{DesktopButton, DesktopModifier, ErrorCode, Screen};
 use std::{os::windows::process::CommandExt, process::Command, sync::mpsc, thread};
@@ -92,7 +92,20 @@ impl DesktopBackend for WindowsBackend {
         if result.is_err() { let _ = self.release_all(); }
         result
     }
-    fn type_text(&mut self, text: &str) -> Result<()> { self.input()?.text(text).map_err(internal) }
+    fn type_text(&mut self, text: &str) -> Result<()> {
+        for action in typing_plan(text) {
+            let key = match action {
+                TypeAction::Character(c) => Key::Unicode(c),
+                TypeAction::Return => Key::Return,
+                TypeAction::Tab => Key::Tab,
+                TypeAction::Pause(duration) => { thread::sleep(duration); continue; }
+            };
+            let result = self.press_key(key).and_then(|()| self.release_key(key));
+            if result.is_err() { let _ = self.release_all(); }
+            result?;
+        }
+        Ok(())
+    }
     fn launch(&mut self, program: &str, args: &[String]) -> Result<()> {
         const DETACHED_PROCESS: u32 = 0x00000008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
@@ -116,6 +129,40 @@ impl DesktopBackend for WindowsBackend {
     }
 }
 impl Drop for WindowsBackend { fn drop(&mut self) { let _ = self.release_all(); } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn live_type_text_into_edit_control() {
+        // An off-screen visible edit can receive real keyboard input without appearing on screen.
+        unsafe {
+            let class: Vec<u16> = "EDIT\0".encode_utf16().collect();
+            let hwnd = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), WS_POPUP | WS_VISIBLE | ES_MULTILINE as u32,
+                -32000, -32000, 300, 100, std::ptr::null_mut(), std::ptr::null_mut(),
+                GetModuleHandleW(std::ptr::null()), std::ptr::null());
+            assert!(!hwnd.is_null(), "CreateWindowExW failed: {}", std::io::Error::last_os_error());
+            struct Window(HWND);
+            impl Drop for Window { fn drop(&mut self) { unsafe { DestroyWindow(self.0); } } }
+            let _window = Window(hwnd);
+            assert_ne!(SetForegroundWindow(hwnd), 0, "could not foreground test edit");
+            SetFocus(hwnd);
+            assert_eq!(GetFocus(), hwnd, "test edit did not receive focus");
+            WindowsBackend::new().type_text("hola que tal").unwrap();
+            let mut msg = std::mem::zeroed();
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let mut buffer = [0u16; 64];
+            let len = SendMessageW(hwnd, WM_GETTEXT, buffer.len(), buffer.as_mut_ptr() as LPARAM) as usize;
+            assert_eq!(String::from_utf16(&buffer[..len]).unwrap(), "hola que tal");
+        }
+    }
+}
 
 const OVERLAY_MESSAGE: u32 = WM_APP + 1;
 type OverlayCommand = (bool, mpsc::Sender<std::result::Result<(), String>>);

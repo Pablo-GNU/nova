@@ -33,9 +33,37 @@ pub(super) fn button_index(b: nova_proto::DesktopButton) -> Option<u8> {
     match b { nova_proto::DesktopButton::Left => Some(0), nova_proto::DesktopButton::Middle => Some(1), nova_proto::DesktopButton::Right => Some(2), nova_proto::DesktopButton::Unknown => None }
 }
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TypeAction { Character(char), Return, Tab, Pause(std::time::Duration) }
+
+#[cfg(any(windows, test))]
+pub(super) const TYPE_PAUSE: std::time::Duration = std::time::Duration::from_millis(12);
+
+#[cfg(any(windows, test))]
+pub(super) fn typing_plan(text: &str) -> Vec<TypeAction> {
+    let mut actions = Vec::new();
+    for (index, c) in text.chars().enumerate() {
+        if index != 0 { actions.push(TypeAction::Pause(TYPE_PAUSE)); }
+        actions.push(match c { '\n' => TypeAction::Return, '\t' => TypeAction::Tab, c => TypeAction::Character(c) });
+    }
+    actions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_plan_splits_unicode_and_paces_only_between_characters() {
+        use TypeAction::*;
+        let pause = Pause(std::time::Duration::from_millis(12));
+        assert_eq!(typing_plan(""), vec![]);
+        assert_eq!(typing_plan("é"), vec![Character('é')]);
+        assert_eq!(typing_plan("a\n\t🦀"), vec![Character('a'), pause, Return, pause, Tab, pause, Character('🦀')]);
+        let expected = "hola que tal".chars().flat_map(|c| [pause, Character(c)]).skip(1).collect::<Vec<_>>();
+        assert_eq!(typing_plan("hola que tal"), expected);
+    }
 
     #[test]
     fn key_names_and_buttons_are_validated() {
