@@ -369,6 +369,36 @@ async fn startup_recovers_interrupted_run_and_catches_up() {
     assert!(runs[1].finished_at.is_some());
 }
 
+#[tokio::test]
+async fn startup_recovers_all_running_rows_without_changing_finished_history() {
+    use std::sync::{Arc, Mutex};
+    use nova_core::daemon::scheduler::Scheduler;
+    let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    let mut task = sample_task();
+    task.enabled = false;
+    store.lock().unwrap().create_scheduled_task(&task).unwrap();
+    let mut other = task.clone();
+    other.id = "two".into();
+    store.lock().unwrap().create_scheduled_task(&other).unwrap();
+    for (id, task_id, started) in [("active-old", "one", 1), ("finished", "one", 2), ("active-new", "one", 3), ("other", "two", 4)] {
+        let run = ScheduledRun { id: id.into(), task_id: task_id.into(), due_at: started, started_at: started, finished_at: None, status: "running".into(), delayed: false, output: None, error: None };
+        store.lock().unwrap().insert_scheduled_run(&run).unwrap();
+    }
+    store.lock().unwrap().finish_scheduled_run("finished", 5, "ok", Some("kept"), None).unwrap();
+    let before = store.lock().unwrap().list_scheduled_runs("one", 10).unwrap().into_iter().find(|run| run.id == "finished").unwrap();
+    let scheduler = Scheduler { store: store.clone(), executor: Arc::new(FakeExecutor) };
+    scheduler.tick(100, true).await.unwrap();
+    let guard = store.lock().unwrap();
+    let runs = guard.list_scheduled_runs("one", 10).unwrap();
+    assert_eq!(runs.len(), 3);
+    assert_eq!(*runs.iter().find(|run| run.id == "finished").unwrap(), before);
+    for run in runs.iter().filter(|run| run.id != "finished").chain(guard.list_scheduled_runs("two", 10).unwrap().iter()) {
+        assert_eq!(run.status, "failed");
+        assert_eq!(run.finished_at, Some(100));
+        assert_eq!(run.error.as_deref(), Some("ejecución interrumpida por reinicio"));
+    }
+}
+
 struct DeletingExecutor { store: std::sync::Arc<std::sync::Mutex<Store>> }
 impl nova_core::daemon::scheduler::Executor for DeletingExecutor {
     fn run(&self, task: ScheduledTask) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>> {

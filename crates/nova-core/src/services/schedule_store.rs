@@ -125,6 +125,10 @@ impl Store {
         Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM scheduled_runs WHERE task_id=?1 AND status='running')", [id], |row| row.get(0))?)
     }
 
+    pub fn list_running_run_ids(&self, id: &str) -> Result<Vec<String>> {
+        Ok(self.conn.prepare("SELECT id FROM scheduled_runs WHERE task_id=?1 AND status='running' ORDER BY started_at DESC, rowid DESC")?.query_map([id], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn list_scheduled_runs(&self, id: &str, limit: usize) -> Result<Vec<ScheduledRun>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         Ok(self.conn.prepare("SELECT * FROM scheduled_runs WHERE task_id=?1 ORDER BY started_at DESC, rowid DESC LIMIT ?2")?.query_map(params![id,limit], run_row)?.collect::<rusqlite::Result<Vec<_>>>()?)

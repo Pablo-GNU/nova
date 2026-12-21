@@ -212,10 +212,8 @@ impl<E: Executor> Scheduler<E> {
                 let tasks = store.list_scheduled_tasks()?;
                 if startup {
                     for task in &tasks {
-                        for run in store.list_scheduled_runs(&task.id, usize::MAX)? {
-                            if run.status == "running" {
-                                store.finish_scheduled_run(&run.id, now, "failed", None, Some("ejecución interrumpida por reinicio"))?;
-                            }
+                        for id in store.list_running_run_ids(&task.id)? {
+                            store.finish_scheduled_run(&id, now, "failed", None, Some("ejecución interrumpida por reinicio"))?;
                         }
                     }
                 }
@@ -246,7 +244,7 @@ impl<E: Executor> Scheduler<E> {
                         return Ok(None);
                     }
                     let due = due.unwrap();
-                    let running = store.list_scheduled_runs(&task.id, usize::MAX)?.iter().any(|r| r.status == "running");
+                    let running = store.has_running_run(&task.id)?;
                     let run = ScheduledRun { id: run_id()?, task_id: task.id.clone(), due_at: due, started_at: now, finished_at: running.then_some(now), status: if running { "skipped" } else { "running" }.into(), delayed: startup, output: None, error: None };
                     store.insert_scheduled_run(&run)?;
                     task.next_run_at = schedule.next_after(instant).map(|d| d.timestamp());
