@@ -336,6 +336,36 @@ async fn delivery_results_create_attention_only_for_failures() {
     }
 }
 
+#[tokio::test]
+async fn changing_destination_requires_new_password() {
+    use nova_core::daemon::email_ops;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let email = EmailStore::new(&store, dir.path());
+    let account = input();
+    email.create(&account).unwrap();
+    for (field, value) in [("imap_host",json!("other.example.com")), ("imap_port",json!(994)), ("smtp_host",json!("other.example.com")), ("smtp_port",json!(465)), ("username",json!("other")), ("address",json!("other@example.com"))] {
+        let before = store.list_audit().unwrap().len();
+        let previous = email.get("one").unwrap();
+        for password in [None, Some(json!(null)), Some(json!(""))] {
+            let mut request = json!({"id":7,"action":"accounts_update","account_id":"one"});
+            request[field] = value.clone();
+            if let Some(password) = password { request["password"] = password; }
+            let result = email_ops::request(&store, dir.path(), &FakeFactory, &request, "control:test", 2).await;
+            assert_eq!(result, json!({"id":7,"ok":false,"error":{"code":"invalid","message":"Si cambias el servidor o el usuario, vuelve a escribir la contraseña."}}));
+            assert_eq!(email.get("one").unwrap(), previous);
+            assert_eq!(store.list_audit().unwrap().len(), before);
+        }
+        let mut request = json!({"id":8,"action":"accounts_update","account_id":"one","password":"replacement"});
+        request[field] = value;
+        let result = email_ops::request(&store, dir.path(), &FakeFactory, &request, "control:test", 2).await;
+        assert_eq!(result["ok"], true, "{result}");
+    }
+    let result = email_ops::request(&store, dir.path(), &FakeFactory, &json!({"action":"accounts_update","account_id":"one","name":"Changed"}), "control:test", 3).await;
+    assert_eq!(result["ok"], true, "{result}");
+}
+
 #[test]
 fn crud_keeps_password_private_and_preserves_it_on_update() {
     let dir = tempfile::tempdir().unwrap();

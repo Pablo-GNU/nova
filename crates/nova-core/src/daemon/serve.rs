@@ -1139,16 +1139,16 @@ fn control_email(shared: &Shared, dir: &std::path::Path, actor: &str, message: &
         Message::ControlEmailTest(v) => (json!({"action":"accounts_test","account_id":v.id}), false, true),
         _ => return failure("internal", "Operación de correo desconocida"),
     };
-    let convert = |mut value: Value| -> Result<nova_proto::EmailAccount, serde_json::Error> {
-        // Every stored account has a non-null sealed password; never decrypt it for a snapshot.
-        value["has_password"] = json!(true);
-        serde_json::from_value(value)
-    };
     let actor = format!("control:{actor}");
     let execute = |store: &Store| runtime.block_on(super::email_ops::request(store, dir, &super::email_ops::NetworkFactory, &request, &actor, now()));
     let guard = if testing { None } else { match shared.lock() { Ok(guard) => Some(guard), Err(_) => return failure("internal", "Almacenamiento no disponible") } };
     let test_store = if testing { match Store::open(dir.join("core.db")) { Ok(store) => Some(store), Err(_) => return failure("internal", "Almacenamiento no disponible") } } else { None };
     let store = match (&guard, &test_store) { (Some(guard), _) => &guard.0, (_, Some(store)) => store, _ => unreachable!() };
+    let convert = |mut value: Value| -> Result<nova_proto::EmailAccount, String> {
+        let id = value.get("id").and_then(Value::as_str).ok_or("Cuenta de correo inválida")?;
+        value["has_password"] = json!(crate::services::email_store::EmailStore::new(store, dir).has_password(id)?);
+        serde_json::from_value(value).map_err(|e| e.to_string())
+    };
     let response = execute(store);
     if response["ok"] != true { return failure(response["error"]["code"].as_str().unwrap_or("internal"), response["error"]["message"].as_str().unwrap_or("Operación de correo fallida")); }
     let accounts = response.get("accounts").and_then(Value::as_array).map(|values| values.iter().cloned().map(&convert).collect::<Result<Vec<_>, _>>()).transpose();

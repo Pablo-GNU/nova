@@ -46,6 +46,9 @@ impl<'a> EmailStore<'a> {
     pub fn get(&self, id: &str) -> Result<EmailAccount, String> {
         self.store.conn.query_row(&format!("SELECT {COLUMNS} FROM email_accounts WHERE id=?1"), [id], row).optional().map_err(|e| e.to_string())?.ok_or_else(|| "Cuenta de correo no encontrada".into())
     }
+    pub fn has_password(&self, id: &str) -> Result<bool, String> {
+        self.store.conn.query_row("SELECT password_sealed IS NOT NULL AND length(password_sealed) > 0 FROM email_accounts WHERE id=?1", [id], |r| r.get(0)).optional().map_err(|e| e.to_string())?.ok_or_else(|| "Cuenta de correo no encontrada".into())
+    }
     pub fn list(&self) -> Result<Vec<EmailAccount>, String> {
         let mut stmt = self.store.conn.prepare(&format!("SELECT {COLUMNS} FROM email_accounts ORDER BY id")).map_err(|e| e.to_string())?;
         let rows = stmt.query_map([], row).map_err(|e| e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string());

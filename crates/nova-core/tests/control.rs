@@ -4282,6 +4282,47 @@ async fn control_email_delivery_failure_is_reported() {
 }
 
 #[tokio::test]
+async fn control_email_password_presence_comes_from_storage() {
+    use serde_json::json;
+    use nova_proto::{ControlEmailAccounts, ControlEmailUpsert};
+    let (tmp, store, server, mut control, _node) = session_fixture().await;
+    let fields = json!({"name":"Mail","address":"a@b","imap_host":"127.0.0.1","imap_port":1,"imap_tls":"tls","smtp_host":"127.0.0.1","smtp_port":1,"smtp_tls":"tls","username":"a","can_send":true});
+    async fn call(control: &mut nova_link::Session, id: &str, message: Message) -> nova_proto::ControlEmailResult {
+        control.send(&Envelope::new(id, "control", None, message)).await.unwrap();
+        loop {
+            if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(8), control.next()).await.unwrap().unwrap() {
+                if e.r#ref.as_deref() == Some(id) {
+                    let Message::ControlEmailResult(result) = e.message else { panic!("unexpected reply") };
+                    return result;
+                }
+            }
+        }
+    }
+    let before = store.list_audit().unwrap().len();
+    for (id, password) in [("missing", None), ("null", Some(json!(null))), ("empty", Some(json!("")))] {
+        let mut account = fields.clone();
+        if let Some(password) = password { account["password"] = password; }
+        let result = call(&mut control, id, Message::ControlEmailUpsert(ControlEmailUpsert { account })).await;
+        assert!(!result.ok);
+        assert_eq!(result.error.unwrap().message, "Falta la contraseña de aplicación.");
+        assert_eq!(store.list_audit().unwrap().len(), before);
+        assert!(call(&mut control, "empty-list", Message::ControlEmailAccounts(ControlEmailAccounts {})).await.accounts.unwrap().is_empty());
+    }
+    let mut account = fields;
+    account["password"] = json!("secret");
+    let created = call(&mut control, "create-password", Message::ControlEmailUpsert(ControlEmailUpsert { account })).await;
+    assert!(created.ok);
+    let id = created.account.unwrap().id;
+    let listed = call(&mut control, "list-password", Message::ControlEmailAccounts(ControlEmailAccounts {})).await;
+    assert!(listed.accounts.unwrap()[0].has_password);
+    let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    db.execute("UPDATE email_accounts SET password_sealed='' WHERE id=?1", [&id]).unwrap();
+    let listed = call(&mut control, "list-no-password", Message::ControlEmailAccounts(ControlEmailAccounts {})).await;
+    assert!(!listed.accounts.unwrap()[0].has_password);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn control_email_accounts_crud_and_privacy() {
     use nova_proto::*;
     use serde_json::json;
