@@ -13,6 +13,7 @@ pub fn register_current_user() -> Result<(), String> {
 fn register(dir: &Path, executable: &Path) -> Result<(), String> {
     if !dir.is_dir() { return Ok(()); }
     let executable = executable.to_str().ok_or("nova-client path is not UTF-8")?;
+    let executable = nova_client::registration_path::normal_executable_path(executable);
     let path = dir.join("mcp.json");
     let mut config: Value = match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_file() => serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?).map_err(|e| format!("invalid mcp.json: {e}"))?,
@@ -35,4 +36,17 @@ fn register(dir: &Path, executable: &Path) -> Result<(), String> {
     temp.as_file().sync_all().map_err(|e| e.to_string())?;
     temp.persist(&path).map_err(|e| e.error.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_writes_normal_windows_executable_path() {
+        let dir = tempfile::tempdir().unwrap();
+        register(dir.path(), Path::new(r"\\?\C:\Users\test\nova-client.exe")).unwrap();
+        let config: Value = serde_json::from_slice(&std::fs::read(dir.path().join("mcp.json")).unwrap()).unwrap();
+        assert_eq!(config["mcpServers"]["nova-desktop"]["command"], r"C:\Users\test\nova-client.exe");
+    }
 }

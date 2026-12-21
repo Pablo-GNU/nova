@@ -9,8 +9,8 @@ async fn daemon_merges_registration_without_overwriting_user_entries() {
         let agent = home.path().join(".gentle-shell/agent");
         std::fs::create_dir_all(&agent).unwrap();
         let config_path = agent.join("mcp.json");
-        let executable = std::fs::canonicalize(env!("CARGO_BIN_EXE_nova-client")).unwrap();
-        let managed = json!({"command":executable.to_str().unwrap(),"args":["mcp"]});
+        let executable = nova_client::registration_path::normal_executable_path(env!("CARGO_BIN_EXE_nova-client"));
+        let managed = json!({"command":executable,"args":["mcp"]});
         let custom = json!({"command":"custom","args":["mcp"],"user_owned":true});
         for (initial, expected) in [
             (json!({"extra":true,"mcpServers":{"other":{"command":"keep"}}}), managed.clone()),

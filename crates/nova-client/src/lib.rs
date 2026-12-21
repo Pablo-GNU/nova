@@ -9,6 +9,7 @@ mod fs;
 pub mod gss;
 pub mod inventory;
 pub mod oem;
+pub mod registration_path;
 pub mod run;
 mod sessions;
 mod signal;
