@@ -45,6 +45,36 @@ pub async fn desktop_stop(app: tauri::AppHandle, node: Option<String>) -> Result
 }
 
 #[tauri::command]
+pub async fn schedule_list(app: tauri::AppHandle) -> Result<Value, String> {
+    Ok(json!(client(&app)?.schedule_list().await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
+pub async fn schedule_upsert(app: tauri::AppHandle, task: Value) -> Result<Value, String> {
+    Ok(json!(client(&app)?.schedule_upsert(task).await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
+pub async fn schedule_delete(app: tauri::AppHandle, id: String) -> Result<Value, String> {
+    Ok(json!(client(&app)?.schedule_delete(&id).await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
+pub async fn schedule_enable(app: tauri::AppHandle, id: String, enabled: bool) -> Result<Value, String> {
+    Ok(json!(client(&app)?.schedule_enable(&id, enabled).await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
+pub async fn schedule_run_now(app: tauri::AppHandle, id: String) -> Result<Value, String> {
+    Ok(json!(client(&app)?.schedule_run_now(&id).await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
+pub async fn schedule_runs(app: tauri::AppHandle, id: String, limit: Option<u32>) -> Result<Value, String> {
+    Ok(json!(client(&app)?.schedule_runs(&id, limit).await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
 pub fn desktop_snapshot(app: tauri::AppHandle) -> Result<Value, String> {
     Ok(json!(client(&app)?.desktop_snapshot()))
 }
@@ -409,6 +439,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     );
     let mut changes = client.subscribe_attention();
     let mut desktop = client.subscribe_desktop();
+    let mut schedule = client.subscribe_schedule();
     let mut pushes = client.subscribe_chat_push();
     let mut turns = client.subscribe_turns();
     let mut conversations = client.subscribe_conversation();
@@ -433,6 +464,14 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             previous = snapshot.pending.iter().map(|request| request.request_id).collect::<HashSet<_>>();
             publish(&handle, "desktop-changed", json!(snapshot));
             if desktop.changed().await.is_err() { break; }
+        }
+    });
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let snapshot = schedule.borrow_and_update().clone();
+            publish(&handle, "schedule-changed", json!(snapshot));
+            if schedule.changed().await.is_err() { break; }
         }
     });
     let handle = app.clone();
