@@ -1,6 +1,6 @@
 //! Shared JSON operations for email accounts and confirmation requests.
 use std::path::Path;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use crate::{services::{email_store::{EmailAccount, EmailInput, EmailStore}, mail::{MailService, Permissions, PreparedKind, PreparedMessage, SearchQuery}, mail_net::NetworkMailTransport}, storage::{Attention, Error, NewAuditEntry, Store}};
@@ -81,6 +81,92 @@ pub async fn request<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v: 
         Err(Error::InvalidState(message)) => json!({"id":id,"ok":false,"error":{"code":"invalid","message":message}}),
         Err(_) => json!({"id":id,"ok":false,"error":{"code":"internal","message":"Error de almacenamiento"}}),
     }
+}
+
+const CONFIRM_PREFIX: &str = "nova.email.confirm:";
+const CONFIRM_TTL: i64 = 24 * 60 * 60;
+
+struct OutboxMessage {
+    account_id: String,
+    prepared: PreparedMessage,
+    body: String,
+}
+
+/// Claim before SMTP: a crash or cancellation can never cause a duplicate send.
+pub async fn answer_confirmation<F: MailFactory>(store: &Store, dir: &Path, factory: &F, attention_id: i64, answer: &str, actor: &str, now: i64) -> Result<(), Error> {
+    if actor == "mcp" { return Err(invalid("Esta solicitud requiere confirmación humana")); }
+    let item = store.get_attention(attention_id)?;
+    if item.resolved_at.is_some() || item.kind != "needs_you" || !item.session.starts_with(CONFIRM_PREFIX) { return Err(invalid("Este envío ya no está pendiente")); }
+    let accept = match answer.trim().to_lowercase().as_str() {
+        "enviar" | "sí" | "si" | "ok" | "envíalo" | "send" | "yes" => true,
+        "descartar" | "no" | "rechazar" | "discard" => false,
+        _ => return Err(invalid("Responde Enviar o Descartar")),
+    };
+    let (message, confirmed_from) = store.transaction(|store| {
+        let item = store.get_attention(attention_id)?;
+        let outbox_id = item.session.strip_prefix(CONFIRM_PREFIX).ok_or_else(|| invalid("Este envío ya no está pendiente"))?;
+        if item.kind != "needs_you" || item.resolved_at.is_some() { return Err(invalid("Este envío ya no está pendiente")); }
+        let row: Option<(String, String, String, String, String, String, Option<String>, Option<String>, i64, String)> = store.conn.query_row(
+            "SELECT account_id,kind,to_json,cc_json,subject,body,in_reply_to,references_json,created_at,status FROM email_outbox WHERE id=?1", [outbox_id],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?)),
+        ).optional()?;
+        let (account_id, kind, to, cc, subject, body, in_reply_to, references, created_at, status) = row.ok_or_else(|| invalid("Este envío ya no está pendiente"))?;
+        if status != "pending" { return Err(invalid("Este envío ya no está pendiente")); }
+        if now >= created_at.saturating_add(CONFIRM_TTL) { return Err(invalid("Este envío ya no está pendiente")); }
+        let parse = |value: &str| serde_json::from_str(value).map_err(|e| Error::Corrupt(format!("Correo pendiente inválido: {e}")));
+        let prepared = PreparedMessage {
+            kind: match kind.as_str() { "send" => PreparedKind::Send, "reply" => PreparedKind::Reply, _ => return Err(Error::Corrupt("Tipo de correo inválido".into())) },
+            to: parse(&to)?, cc: parse(&cc)?, subject, in_reply_to,
+            references: references.map(|s| serde_json::from_str(&s).map_err(|e| Error::Corrupt(format!("Referencias inválidas: {e}")))).transpose()?,
+        };
+        let confirmed_from = item.detail.as_deref().and_then(|d| d.lines().next()).and_then(|s| s.strip_prefix("De: ")).ok_or_else(|| Error::Corrupt("Remitente confirmado ausente".into()))?.to_owned();
+        store.guard_write()?;
+        let status = if accept { "unknown" } else { "rejected" };
+        let changed = store.conn.execute("UPDATE email_outbox SET status=?2,decided_at=?3 WHERE id=?1 AND status='pending'", params![outbox_id,status,now])?;
+        if changed != 1 { return Err(invalid("Este envío ya no está pendiente")); }
+        store.resolve_attention(attention_id, if accept { "allowed" } else { "rejected" }, now)?;
+        audit(store, actor, if accept { "confirmation_allowed" } else { "confirmation_rejected" }, &account_id, None, now)?;
+        Ok((OutboxMessage { account_id, prepared, body }, confirmed_from))
+    })?;
+    if !accept { return Ok(()); }
+    let email = EmailStore::new(store, dir);
+    let result = match email.get(&message.account_id) {
+        Err(_) => Err(MailError::Other("Cuenta de correo no encontrada".into())),
+        Ok(account) if account.address != confirmed_from => Err(MailError::Other("La dirección de la cuenta cambió desde la confirmación".into())),
+        Ok(account) => match factory.transport(&email, &account) {
+            Err(error) => Err(error),
+            Ok(transport) => MailService::new(transport, Permissions { read:account.can_read, send:account.can_send, reply:account.can_reply }, &account.address).send_prepared(&message.prepared, &message.body).await,
+        },
+    };
+    let (status, result) = match result {
+        Ok(()) => ("sent", None),
+        Err(MailError::Timeout) => ("unknown", Some(MailError::Timeout.user_message())),
+        Err(error) => ("failed", Some(error.user_message())),
+    };
+    store.transaction(|store| {
+        store.guard_write()?;
+        store.conn.execute("UPDATE email_outbox SET status=?2,result=?3 WHERE id=(SELECT substr(session, ?4) FROM attention WHERE id=?1) AND status='unknown'", params![attention_id,status,result,(CONFIRM_PREFIX.len()+1) as i64])?;
+        audit(store, actor, &format!("confirmation_{status}"), &message.account_id, None, now)?;
+        Ok(())
+    })
+}
+
+pub fn expire_confirmations(store: &Store, now: i64) -> Result<Vec<i64>, Error> {
+    store.transaction(|store| {
+        let mut expired = Vec::new();
+        for item in store.list_attention(false)? {
+            let Some(id) = item.session.strip_prefix(CONFIRM_PREFIX) else { continue };
+            store.guard_write()?;
+            let changed = store.conn.execute("UPDATE email_outbox SET status='expired',decided_at=?2 WHERE id=?1 AND status='pending' AND created_at<=?3", params![id,now,now.saturating_sub(CONFIRM_TTL)])?;
+            if changed == 1 {
+                store.resolve_attention(item.id, "expired", now)?;
+                let account_id: String = store.conn.query_row("SELECT account_id FROM email_outbox WHERE id=?1", [id], |r| r.get(0))?;
+                audit(store, "core", "confirmation_expired", &account_id, None, now)?;
+                expired.push(item.id);
+            }
+        }
+        Ok(expired)
+    })
 }
 
 async fn request_inner<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v: &Value, actor: &str, now: i64) -> Result<Value, Error> {

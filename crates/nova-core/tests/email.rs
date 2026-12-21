@@ -72,6 +72,93 @@ async fn reply_confirmation_uses_prepared_recipients() {
     assert_eq!(item.detail.as_deref(), Some("De: a@example.com\nPara: author@example.com, other@example.com\nCc: copy@example.com\nAsunto: Re: Original\n\nFull reply"));
 }
 
+#[derive(Clone, Default)]
+struct RecordingTransport {
+    sent: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    failure: Option<nova_core::daemon::email_ops::MailError>,
+}
+impl nova_core::daemon::email_ops::MailTransport for RecordingTransport {
+    async fn list_folders(&self) -> Result<Vec<String>, nova_core::daemon::email_ops::MailError> { Ok(vec![]) }
+    async fn search(&self, _: &str, _: &nova_core::daemon::email_ops::MailSearchQuery, _: usize) -> Result<Vec<nova_core::daemon::email_ops::MailSummary>, nova_core::daemon::email_ops::MailError> { Ok(vec![]) }
+    async fn fetch(&self, folder: &str, uid: u32) -> Result<nova_core::daemon::email_ops::RawMail, nova_core::daemon::email_ops::MailError> {
+        nova_core::daemon::email_ops::MailTransport::fetch(&FakeTransport, folder, uid).await
+    }
+    async fn send(&self, raw: Vec<u8>) -> Result<(), nova_core::daemon::email_ops::MailError> {
+        self.sent.lock().unwrap().push(raw);
+        match &self.failure { Some(error) => Err(error.clone()), None => Ok(()) }
+    }
+}
+impl nova_core::daemon::email_ops::MailFactory for RecordingTransport {
+    type Transport = Self;
+    fn transport(&self, _: &EmailStore<'_>, _: &EmailAccount) -> Result<Self, nova_core::daemon::email_ops::MailError> { Ok(self.clone()) }
+    async fn test_connection(&self, _: &EmailStore<'_>, _: &EmailAccount) -> Result<(), nova_core::daemon::email_ops::MailError> { Ok(()) }
+}
+
+#[tokio::test]
+async fn confirmation_sends_frozen_reply_once_and_rejects_bad_answers() {
+    use nova_core::daemon::email_ops;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let store = Store::open(&path).unwrap();
+    EmailStore::new(&store, dir.path()).create(&input()).unwrap();
+    let factory = RecordingTransport::default();
+    let response = email_ops::request(&store, dir.path(), &factory, &json!({"action":"reply_request","account_id":"one","folder":"INBOX","uid":42,"reply_all":true,"body":"Full reply"}), "mcp", 100).await;
+    let id = response["attention_id"].as_i64().unwrap();
+    assert!(email_ops::answer_confirmation(&store,dir.path(),&factory,id,"maybe","control:app",101).await.unwrap_err().to_string().contains("Responde Enviar o Descartar"));
+    assert!(factory.sent.lock().unwrap().is_empty());
+    email_ops::answer_confirmation(&store,dir.path(),&factory,id,"Enviar","control:app",101).await.unwrap();
+    let sent = factory.sent.lock().unwrap();
+    assert_eq!(sent.len(),1);
+    let raw = String::from_utf8_lossy(&sent[0]);
+    assert!(raw.contains("To: author@example.com, other@example.com\r\n"), "{raw}");
+    assert!(raw.contains("Cc: copy@example.com\r\n"), "{raw}");
+    assert!(raw.contains("In-Reply-To: <original@example.com>\r\n"), "{raw}");
+    assert!(raw.contains("Subject: Re: Original\r\n"), "{raw}");
+    assert!(raw.ends_with("Full reply"));
+    drop(sent);
+    assert!(email_ops::answer_confirmation(&store,dir.path(),&factory,id,"Enviar","control:app",102).await.unwrap_err().to_string().contains("Este envío ya no está pendiente"));
+    assert_eq!(factory.sent.lock().unwrap().len(),1);
+    let db = rusqlite::Connection::open(path).unwrap();
+    let row: (String, Option<String>, i64) = db.query_row("SELECT status,result,decided_at FROM email_outbox",[],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(row,("sent".into(),None,101));
+    assert!(store.get_attention(id).unwrap().resolved_at.is_some());
+    assert!(!format!("{:?}",store.list_audit().unwrap()).contains("Full reply"));
+}
+
+#[tokio::test]
+async fn reject_failure_timeout_and_expiry_have_distinct_outcomes() {
+    use nova_core::daemon::email_ops::{self, MailError};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let store = Store::open(&path).unwrap();
+    let mut account = input(); account.account.can_send = true;
+    EmailStore::new(&store, dir.path()).create(&account).unwrap();
+    let factory = RecordingTransport::default();
+    let db = rusqlite::Connection::open(path).unwrap();
+    for (answer, failure, expected, message) in [("Descartar",None,"rejected",None), ("send",Some(MailError::Auth),"failed",Some("Usuario o contraseña incorrectos")), ("yes",Some(MailError::Timeout),"unknown",Some("El servidor tardó demasiado"))] {
+        let fake = RecordingTransport { sent:factory.sent.clone(), failure };
+        let response = email_ops::request(&store, dir.path(), &fake, &json!({"action":"send_request","account_id":"one","to":["to@example.com"],"subject":"Hello","body":"secret body"}), "mcp", 100).await;
+        let id = response["attention_id"].as_i64().unwrap();
+        let before = factory.sent.lock().unwrap().len();
+        email_ops::answer_confirmation(&store,dir.path(),&fake,id,answer,"control:app",101).await.unwrap();
+        assert_eq!(factory.sent.lock().unwrap().len(),before + usize::from(answer != "Descartar"));
+        let row: (String,Option<String>) = db.query_row("SELECT status,result FROM email_outbox WHERE id=?1",[response["outbox_id"].as_str().unwrap()],|r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(row,(expected.into(),message.map(str::to_owned)));
+        assert!(store.get_attention(id).unwrap().resolved_at.is_some());
+    }
+    let response = email_ops::request(&store, dir.path(), &factory, &json!({"action":"send_request","account_id":"one","to":["to@example.com"],"subject":"Hello","body":"secret body"}), "mcp", 100).await;
+    let id = response["attention_id"].as_i64().unwrap();
+    assert!(email_ops::expire_confirmations(&store,86499).unwrap().is_empty());
+    assert_eq!(email_ops::expire_confirmations(&store,86500).unwrap(),vec![id]);
+    let status: String = db.query_row("SELECT status FROM email_outbox WHERE id=?1",[response["outbox_id"].as_str().unwrap()],|r| r.get(0)).unwrap();
+    assert_eq!(status,"expired");
+    assert_eq!(store.get_attention(id).unwrap().resolution.as_deref(),Some("expired"));
+    assert!(email_ops::answer_confirmation(&store,dir.path(),&factory,id,"yes","control:app",86501).await.is_err());
+    assert!(!format!("{:?}",store.list_audit().unwrap()).contains("secret body"));
+}
+
 #[test]
 fn crud_keeps_password_private_and_preserves_it_on_update() {
     let dir = tempfile::tempdir().unwrap();
