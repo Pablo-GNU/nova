@@ -38,6 +38,8 @@ pub struct Handler {
     limits: NodeLimits,
     critical_attention: Arc<Mutex<VecDeque<String>>>,
     desktop: Arc<Mutex<desktop::DesktopSessions>>,
+    desktop_generation: Arc<std::sync::atomic::AtomicU64>,
+    desktop_capture: Arc<tokio::sync::Semaphore>,
     desktop_exec: Arc<Mutex<HashMap<String, String>>>,
 }
 impl Handler {
@@ -53,6 +55,8 @@ impl Handler {
             transfers: Arc::new(Mutex::new(HashMap::new())),
             critical_attention: Arc::new(Mutex::new(VecDeque::new())),
             desktop: Arc::new(Mutex::new(desktop::DesktopSessions::new(desktop::default_backend()))),
+            desktop_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            desktop_capture: Arc::new(tokio::sync::Semaphore::new(1)),
             desktop_exec: Arc::new(Mutex::new(HashMap::new())),
             idle,
             limits: NodeLimits {
@@ -79,6 +83,10 @@ impl Handler {
     }
     /// Accept only envelopes decoded by nova-proto or delivered by nova-link.
     pub async fn handle(&self, envelope: Envelope) {
+        self.handle_generation(envelope, None).await;
+    }
+
+    async fn handle_generation(&self, envelope: Envelope, generation: Option<u64>) {
         let reference = envelope.id.clone();
         if let Some(code) = envelope.refusal() {
             let _ = self
@@ -95,17 +103,43 @@ impl Handler {
             return;
         }
         if desktop::is_desktop(&envelope.message) {
-            let result = {
-                let mut desktop = self.desktop.lock().expect("desktop mutex poisoned");
-                match envelope.message {
-                    Message::DesktopExec(r) => desktop.check(&r.session).and_then(|()| self.start_exec(&reference, r.request, Some(r.session))).map(|()| None),
+            let capture_permit = if matches!(envelope.message, Message::DesktopScreenshot(_)) {
+                if generation.is_some_and(|generation| generation != self.desktop_generation()) { return; }
+                match self.desktop_capture.clone().try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        let _ = self.outbound.send(self.error(&reference, ErrorCode::Busy, "desktop screenshot already in progress")).await;
+                        return;
+                    }
+                }
+            } else { None };
+            let handler = self.clone();
+            let task_reference = reference.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                // Keep the permit in the worker even if the request future is cancelled.
+                let _capture_permit = capture_permit;
+                let mut desktop = handler.desktop.lock().expect("desktop mutex poisoned");
+                if generation.is_some_and(|generation| generation != handler.desktop_generation()) { return None; }
+                let result = match envelope.message {
+                    Message::DesktopExec(r) => desktop.check(&r.session).and_then(|()| handler.start_exec(&task_reference, r.request, Some(r.session))).map(|()| None),
+                    Message::DesktopScreenshot(r) => {
+                        let backend = desktop.prepare_capture(&r.session);
+                        drop(desktop);
+                        return Some(backend.and_then(|backend| desktop::DesktopSessions::capture(backend, r)).map(Some));
+                    }
                     message => {
                         let closing = if let Message::DesktopClose(r) = &message { Some(r.session.clone()) } else { None };
                         let result = desktop.dispatch(message);
-                        if let Some(session) = closing { if desktop.check(&session).is_err() { self.cancel_desktop(&session); } }
+                        if let Some(session) = closing { if desktop.check(&session).is_err() { handler.cancel_desktop(&session); } }
                         result.map(Some)
                     }
-                }
+                };
+                Some(result)
+            }).await;
+            let result = match result {
+                Ok(Some(result)) => result,
+                Ok(None) => return,
+                Err(error) => Err((ErrorCode::Internal, format!("desktop worker failed: {error}"))),
             };
             match result {
                 Ok(Some(message)) => { let _ = self.outbound.send(self.reply(&reference, message)).await; }
@@ -158,6 +192,22 @@ impl Handler {
         let mut envelope = self.reply("", Message::InventoryReport(report));
         envelope.r#ref = None;
         Ok(envelope)
+    }
+
+    fn desktop_generation(&self) -> u64 {
+        self.desktop_generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn invalidate_desktop_generation(&self) {
+        self.desktop_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn disconnect_desktop(&self) {
+        let mut desktop = self.desktop.lock().expect("desktop mutex poisoned");
+        if let Some(session) = desktop.active_session() {
+            let _ = desktop.dispatch(Message::DesktopClose(nova_proto::DesktopClose { session: session.clone(), reason: nova_proto::DesktopCloseReason::EmergencyStop }));
+            self.cancel_desktop(&session);
+        }
     }
 
     fn cancel_desktop(&self, session: &str) {

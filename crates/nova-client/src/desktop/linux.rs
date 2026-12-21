@@ -119,15 +119,21 @@ fn capture_route(xwayland: bool, has_wayland: bool) -> CaptureRoute {
     match (xwayland, has_wayland) { (false, _) => CaptureRoute::X11, (true, true) => CaptureRoute::Wayland, (true, false) => CaptureRoute::Unsupported }
 }
 
+fn x11_result<T, R>(connection: &mut Option<T>, result: std::result::Result<R, super::x11::XError>) -> super::Result<R> {
+    if result.as_ref().is_err_and(|error| error.connection) { *connection = None; }
+    result.map_err(|error| error.error)
+}
+
 pub(super) struct LinuxBackend {
     discover: Box<dyn Fn() -> SessionEnv + Send>,
     cache: std::sync::Mutex<Option<(std::time::Instant, SessionEnv)>>,
     x11: Option<super::x11::X11>,
+    border_shown: bool,
 }
 impl LinuxBackend {
     pub(super) fn new() -> Self { Self::with_discoverer(Box::new(discover_session)) }
     fn with_discoverer(discover: Box<dyn Fn() -> SessionEnv + Send>) -> Self {
-        Self { discover, cache: std::sync::Mutex::new(None), x11: None }
+        Self { discover, cache: std::sync::Mutex::new(None), x11: None, border_shown: false }
     }
     #[cfg(test)]
     fn with_session(session: SessionEnv) -> Self { Self::with_discoverer(Box::new(move || session.clone())) }
@@ -135,9 +141,15 @@ impl LinuxBackend {
         if self.x11.is_none() {
             let session = self.session();
             let display = session.display.as_deref().ok_or_else(|| (nova_proto::ErrorCode::NoScreen, "no screen".into()))?;
-            self.x11 = Some(super::x11::X11::connect(display)?);
+            let mut connection = super::x11::X11::connect(display).map_err(|e| e.error)?;
+            if self.border_shown { connection.border(true).map_err(|e| e.error)?; }
+            self.x11 = Some(connection);
         }
         Ok(self.x11.as_mut().unwrap())
+    }
+    fn with_x11<R>(&mut self, f: impl FnOnce(&mut super::x11::X11) -> std::result::Result<R, super::x11::XError>) -> super::Result<R> {
+        let result = f(self.x11()?);
+        x11_result(&mut self.x11, result)
     }
     fn session(&self) -> SessionEnv {
         let mut cache = self.cache.lock().unwrap();
@@ -150,6 +162,10 @@ impl LinuxBackend {
     }
 }
 impl super::DesktopBackend for LinuxBackend {
+    fn capture_backend(&self) -> Box<dyn super::DesktopBackend> {
+        let session = self.session();
+        Box::new(Self::with_discoverer(Box::new(move || session.clone())))
+    }
     fn screen(&self) -> Option<nova_proto::Screen> {
         let session = self.session();
         if let Some(display) = session.display.as_deref() { super::x11::X11::connect(display).ok()?.screen() }
@@ -159,16 +175,16 @@ impl super::DesktopBackend for LinuxBackend {
         let session = self.session();
         if session.display.is_none() && session.wayland_display.is_some() { return super::wayland::screenshot(&session, display, max); }
         match capture_route(self.x11()?.is_xwayland(), session.wayland_display.is_some()) {
-            CaptureRoute::X11 => self.x11()?.screenshot(display, max),
+            CaptureRoute::X11 => self.with_x11(|x11| x11.screenshot(display, max)),
             CaptureRoute::Wayland => super::wayland::screenshot(&session, display, max),
             CaptureRoute::Unsupported => Err(super::x11::rootless_capture_error()),
         }
     }
-    fn pointer_move(&mut self, x: i32, y: i32) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { super::wayland::pointer_move(&s, x, y) } else { self.x11()?.pointer_move(x, y) } }
-    fn click(&mut self, button: nova_proto::DesktopButton, count: u32) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { super::wayland::click(&s, button, count) } else { self.x11()?.click(button, count) } }
-    fn scroll(&mut self, x: i32, y: i32) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { super::wayland::scroll(&s, x, y) } else { self.x11()?.scroll(x, y) } }
-    fn key(&mut self, key: &str, modifiers: &[nova_proto::DesktopModifier]) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { super::wayland::key(&s, key, modifiers) } else { self.x11()?.key(key, modifiers) } }
-    fn type_text(&mut self, text: &str) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { super::wayland::text(&s, text) } else { self.x11()?.type_text(text) } }
+    fn pointer_move(&mut self, x: i32, y: i32) -> super::Result<()> { let s = self.session(); if s.wayland_display.is_some() { super::wayland::pointer_move(&s, x, y) } else { self.with_x11(|x11| x11.pointer_move(x, y)) } }
+    fn click(&mut self, button: nova_proto::DesktopButton, count: u32) -> super::Result<()> { let s = self.session(); if s.wayland_display.is_some() { super::wayland::click(&s, button, count) } else { self.with_x11(|x11| x11.click(button, count)) } }
+    fn scroll(&mut self, x: i32, y: i32) -> super::Result<()> { let s = self.session(); if s.wayland_display.is_some() { super::wayland::scroll(&s, x, y) } else { self.with_x11(|x11| x11.scroll(x, y)) } }
+    fn key(&mut self, key: &str, modifiers: &[nova_proto::DesktopModifier]) -> super::Result<()> { let s = self.session(); if s.wayland_display.is_some() { super::wayland::key(&s, key, modifiers) } else { self.with_x11(|x11| x11.key(key, modifiers)) } }
+    fn type_text(&mut self, text: &str) -> super::Result<()> { let s = self.session(); if s.wayland_display.is_some() { super::wayland::text(&s, text) } else { self.with_x11(|x11| x11.type_text(text)) } }
     fn launch(&mut self, program: &str, args: &[String]) -> super::Result<()> {
         use std::{os::unix::process::CommandExt, process::{Command, Stdio}};
         let mut command = Command::new(program);
@@ -176,8 +192,15 @@ impl super::DesktopBackend for LinuxBackend {
         command.args(args).process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| (nova_proto::ErrorCode::Internal, e.to_string()))?;
         Ok(())
     }
-    fn border(&mut self, show: bool) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { if show { static ONCE: std::sync::Once = std::sync::Once::new(); ONCE.call_once(|| eprintln!("nova-client: Wayland desktop border is unavailable")); } Ok(()) } else { self.x11()?.border(show) } }
-    fn release_all(&mut self) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { Ok(()) } else { self.x11()?.release_all() } }
+    fn border(&mut self, show: bool) -> super::Result<()> {
+        let s = self.session();
+        if s.display.is_none() && s.wayland_display.is_some() { if show { static ONCE: std::sync::Once = std::sync::Once::new(); ONCE.call_once(|| eprintln!("nova-client: Wayland desktop border is unavailable")); } return Ok(()); }
+        if !show { self.border_shown = false; }
+        let result = self.with_x11(|x11| x11.border(show));
+        if show && result.is_ok() { self.border_shown = true; }
+        result
+    }
+    fn release_all(&mut self) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { Ok(()) } else { self.with_x11(|x11| x11.release_all()) } }
 }
 
 pub(super) fn x11_keysym(key: &str) -> Option<u32> {
@@ -285,6 +308,47 @@ mod tests {
         assert_eq!(capture_route(true, true), CaptureRoute::Wayland);
         assert_eq!(capture_route(true, false), CaptureRoute::Unsupported);
         assert_eq!(super::super::x11::rootless_capture_error(), (nova_proto::ErrorCode::Unsupported, "screen capture not supported on rootless Xwayland".into()));
+    }
+
+    #[test]
+    fn x11_connection_error_evicts_cached_connection() {
+        let mut connection = Some(1);
+        let error = (nova_proto::ErrorCode::Internal, "connection lost".into());
+        assert_eq!(x11_result::<_, ()>(&mut connection, Err(super::super::x11::XError { error: error.clone(), connection: true })), Err(error));
+        assert_eq!(connection, None);
+        let next = connection.get_or_insert(2);
+        assert_eq!(*next, 2);
+        let error = (nova_proto::ErrorCode::Internal, "non-connection failure".into());
+        assert_eq!(x11_result::<_, ()>(&mut connection, Err(error.clone().into())), Err(error));
+        assert_eq!(connection, Some(2));
+        assert_eq!(x11_result(&mut connection, Ok(42)), Ok(42));
+        assert_eq!(connection, Some(2));
+    }
+
+    #[test]
+    #[ignore = "requires an active X11 display"]
+    fn live_x11_reconnect_after_injected_error() {
+        let display = std::env::var("DISPLAY").expect("DISPLAY must identify a live X11 session");
+        let mut backend = LinuxBackend::with_session(SessionEnv { display: Some(display), wayland_display: None, runtime_dir: None });
+        use super::super::DesktopBackend;
+        backend.border(true).unwrap();
+        assert!(backend.x11.as_ref().unwrap().border_window_count() > 0);
+        let error = (nova_proto::ErrorCode::Internal, "injected connection failure".into());
+        assert_eq!(backend.with_x11::<()>(|_| Err(super::super::x11::XError { error: error.clone(), connection: true })), Err(error));
+        assert!(backend.x11.is_none());
+        assert!(backend.x11().unwrap().border_window_count() > 0, "border not restored after reconnect");
+        backend.border(false).unwrap();
+    }
+
+    #[test]
+    fn input_prefers_wayland_even_with_display_set() {
+        use super::super::DesktopBackend;
+        let env = SessionEnv { display: Some(":99999".into()), wayland_display: Some("wayland-test".into()), runtime_dir: None };
+        let mut backend = LinuxBackend::with_session(env);
+        // Zero clicks require no Wayland tool; an attempted X11 connection fails.
+        assert_eq!(backend.click(nova_proto::DesktopButton::Left, 0), Ok(()));
+        let mut x11 = LinuxBackend::with_session(SessionEnv { display: Some(":99999".into()), wayland_display: None, runtime_dir: None });
+        assert!(x11.click(nova_proto::DesktopButton::Left, 0).is_err());
     }
 
     #[test]

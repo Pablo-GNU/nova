@@ -1,10 +1,21 @@
 //! X11 desktop capture and control.
-use super::{encode_screenshot, helpers::frame_bars, linux::{x11_keysym, x11_pixels}, DesktopError, Result};
+use super::{encode_screenshot, helpers::frame_bars, linux::{x11_keysym, x11_pixels}, DesktopError};
 use nova_proto::{DesktopButton, DesktopModifier, ErrorCode, Screen};
 use x11rb::{connection::Connection, protocol::{randr::ConnectionExt as _, shape::{ConnectionExt as _, SK, SO}, xtest::ConnectionExt as _, xproto::{ConnectionExt as _, *}}, rust_connection::RustConnection};
 
-fn internal(e: impl std::fmt::Display) -> DesktopError { (ErrorCode::Internal, e.to_string()) }
-fn invalid(e: &str) -> DesktopError { (ErrorCode::Invalid, e.into()) }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct XError { pub(super) error: DesktopError, pub(super) connection: bool }
+type Result<T> = std::result::Result<T, XError>;
+impl From<DesktopError> for XError { fn from(error: DesktopError) -> Self { Self { error, connection: false } } }
+fn internal(e: impl std::fmt::Display) -> XError { (ErrorCode::Internal, e.to_string()).into() }
+fn invalid(e: &str) -> XError { (ErrorCode::Invalid, e.into()).into() }
+fn connection(e: x11rb::errors::ConnectionError) -> XError {
+    // These are also returned before a request is sent on a healthy RustConnection.
+    let lost = !matches!(e, x11rb::errors::ConnectionError::UnsupportedExtension | x11rb::errors::ConnectionError::MaximumRequestLengthExceeded);
+    XError { error: (ErrorCode::Internal, e.to_string()), connection: lost }
+}
+fn reply(e: x11rb::errors::ReplyError) -> XError { match e { x11rb::errors::ReplyError::ConnectionError(e) => connection(e), other => internal(other) } }
+fn reply_or_id(e: x11rb::errors::ReplyOrIdError) -> XError { match e { x11rb::errors::ReplyOrIdError::ConnectionError(e) => connection(e), other => internal(other) } }
 pub(super) fn rootless_capture_error() -> DesktopError { (ErrorCode::Unsupported, "screen capture not supported on rootless Xwayland".into()) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,21 +42,23 @@ pub(super) struct X11 {
 impl X11 {
     pub(super) fn connect(display: &str) -> Result<Self> {
         let (conn, screen) = RustConnection::connect(Some(display)).map_err(internal)?;
-        let xwayland = conn.query_extension(b"XWAYLAND").map_err(internal)?.reply().map_err(internal)?.present;
+        let xwayland = conn.query_extension(b"XWAYLAND").map_err(connection)?.reply().map_err(reply)?.present;
         Ok(Self { conn, screen, windows: Vec::new(), held: Vec::new(), xwayland })
     }
     pub(super) fn is_xwayland(&self) -> bool { self.xwayland }
+    #[cfg(test)]
+    pub(super) fn border_window_count(&self) -> usize { self.windows.len() }
     fn root(&self) -> &x11rb::protocol::xproto::Screen { &self.conn.setup().roots[self.screen] }
     fn monitors(&self) -> Result<Vec<x11rb::protocol::randr::MonitorInfo>> {
-        let mut monitors = self.conn.randr_get_monitors(self.root().root, true).map_err(internal)?.reply().map_err(internal)?.monitors;
+        let mut monitors = self.conn.randr_get_monitors(self.root().root, true).map_err(connection)?.reply().map_err(reply)?.monitors;
         monitors.retain(|m| m.width > 0 && m.height > 0);
         monitors.sort_by_key(|m| !m.primary);
         Ok(monitors)
     }
     fn capture_rects(&self) -> Result<Vec<Rect>> {
-        let geometry = self.conn.get_geometry(self.root().root).map_err(internal)?.reply().map_err(internal)?;
+        let geometry = self.conn.get_geometry(self.root().root).map_err(connection)?.reply().map_err(reply)?;
         let root = Rect { x: 0, y: 0, width: geometry.width.into(), height: geometry.height.into() };
-        let monitors: Vec<_> = self.monitors().unwrap_or_default().into_iter().map(|m| Rect { x: m.x.into(), y: m.y.into(), width: m.width.into(), height: m.height.into() }).collect();
+        let monitors: Vec<_> = match self.monitors() { Ok(monitors) => monitors, Err(e) if e.connection => return Err(e), Err(_) => Vec::new() }.into_iter().map(|m| Rect { x: m.x.into(), y: m.y.into(), width: m.width.into(), height: m.height.into() }).collect();
         Ok(capture_rects(root, &monitors))
     }
     pub(super) fn screen(&self) -> Option<Screen> {
@@ -53,26 +66,26 @@ impl X11 {
         Some(Screen { width: m.width, height: m.height, color: "rgba".into(), fps_max: 30 })
     }
     pub(super) fn screenshot(&self, display: u32, max: Option<u32>) -> Result<(Vec<u8>, u32, u32)> {
-        if self.xwayland { return Err(rootless_capture_error()); }
+        if self.xwayland { return Err(rootless_capture_error().into()); }
         let monitors = self.capture_rects()?;
         let m = monitors.get(display as usize).ok_or_else(|| invalid("invalid display"))?;
-        let reply = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root().root, m.x.try_into().map_err(internal)?, m.y.try_into().map_err(internal)?, m.width.try_into().map_err(internal)?, m.height.try_into().map_err(internal)?, u32::MAX).map_err(internal)?.reply().map_err(internal)?;
+        let reply = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root().root, m.x.try_into().map_err(internal)?, m.y.try_into().map_err(internal)?, m.width.try_into().map_err(internal)?, m.height.try_into().map_err(internal)?, u32::MAX).map_err(connection)?.reply().map_err(reply)?;
         let root = self.root();
         let visual = root.allowed_depths.iter().flat_map(|d| &d.visuals).find(|v| v.visual_id == root.root_visual).ok_or_else(|| internal("root visual unavailable"))?;
         if reply.depth != root.root_depth { return Err(internal("unexpected X11 image depth")); }
         let format = self.conn.setup().pixmap_formats.iter().find(|f| f.depth == root.root_depth).ok_or_else(|| internal("pixel format unavailable"))?;
         let image = x11_pixels(&reply.data, m.width.into(), m.height.into(), format.bits_per_pixel, format.scanline_pad, self.conn.setup().image_byte_order == ImageOrder::MSB_FIRST, (visual.red_mask, visual.green_mask, visual.blue_mask)).ok_or_else(|| internal("invalid X11 image"))?;
-        encode_screenshot(&image, max)
+        encode_screenshot(&image, max).map_err(Into::into)
     }
     fn fake(&self, event: u8, detail: u8, x: i16, y: i16) -> Result<()> {
-        self.conn.xtest_fake_input(event, detail, 0, self.root().root, x, y, 0).map_err(internal)?.check().map_err(internal)
+        self.conn.xtest_fake_input(event, detail, 0, self.root().root, x, y, 0).map_err(connection)?.check().map_err(reply)
     }
     fn press(&mut self, kind: u8, detail: u8) -> Result<()> { self.fake(kind, detail, 0, 0)?; self.held.push((kind + 1, detail)); Ok(()) }
     fn release(&mut self, kind: u8, detail: u8) -> Result<()> { self.fake(kind, detail, 0, 0)?; if let Some(i) = self.held.iter().rposition(|v| *v == (kind, detail)) { self.held.remove(i); } Ok(()) }
     fn keycode(&self, sym: u32) -> Result<(u8, bool)> {
         let setup = self.conn.setup();
         let count = setup.max_keycode - setup.min_keycode + 1;
-        let mapping = self.conn.get_keyboard_mapping(setup.min_keycode, count).map_err(internal)?.reply().map_err(internal)?;
+        let mapping = self.conn.get_keyboard_mapping(setup.min_keycode, count).map_err(connection)?.reply().map_err(reply)?;
         let per = usize::from(mapping.keysyms_per_keycode);
         if per == 0 { return Err(invalid("key mapping unavailable")); }
         for (index, syms) in mapping.keysyms.chunks(per).enumerate() {
@@ -101,18 +114,18 @@ impl X11 {
     pub(super) fn release_all(&mut self) -> Result<()> { let mut failure = None; while let Some((kind, key)) = self.held.pop() { if let Err(e) = self.fake(kind, key, 0, 0) { failure.get_or_insert(e); } } failure.map_or(Ok(()), Err) }
     pub(super) fn border(&mut self, show: bool) -> Result<()> {
         for w in self.windows.drain(..) { let _ = self.conn.destroy_window(w); }
-        if !show { return self.conn.flush().map_err(internal); }
+        if !show { return self.conn.flush().map_err(connection); }
         let monitors = self.monitors()?;
         let result = (|| {
             for m in monitors { for (x,y,w,h) in frame_bars(m.x.into(),m.y.into(),m.width.into(),m.height.into()) {
                 if w == 0 || h == 0 { continue; }
-                let id = self.conn.generate_id().map_err(internal)?;
-                self.conn.create_window(self.root().root_depth, id, self.root().root, x.try_into().map_err(internal)?, y.try_into().map_err(internal)?, w.try_into().map_err(internal)?, h.try_into().map_err(internal)?, 0, WindowClass::INPUT_OUTPUT, self.root().root_visual, &CreateWindowAux::new().background_pixel(0x8b5cf6).override_redirect(1)).map_err(internal)?.check().map_err(internal)?;
+                let id = self.conn.generate_id().map_err(reply_or_id)?;
+                self.conn.create_window(self.root().root_depth, id, self.root().root, x.try_into().map_err(internal)?, y.try_into().map_err(internal)?, w.try_into().map_err(internal)?, h.try_into().map_err(internal)?, 0, WindowClass::INPUT_OUTPUT, self.root().root_visual, &CreateWindowAux::new().background_pixel(0x8b5cf6).override_redirect(1)).map_err(connection)?.check().map_err(reply)?;
                 self.windows.push(id);
-                self.conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, id, 0, 0, &[]).map_err(internal)?.check().map_err(internal)?;
-                self.conn.map_window(id).map_err(internal)?.check().map_err(internal)?;
+                self.conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, id, 0, 0, &[]).map_err(connection)?.check().map_err(reply)?;
+                self.conn.map_window(id).map_err(connection)?.check().map_err(reply)?;
             }}
-            self.conn.flush().map_err(internal)
+            self.conn.flush().map_err(connection)
         })();
         if result.is_err() { let _ = self.border(false); } result
     }
@@ -122,6 +135,15 @@ impl Drop for X11 { fn drop(&mut self) { let _ = self.release_all(); let _ = sel
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn x11_transport_error_classification() {
+        use x11rb::errors::{ConnectionError, ReplyError, ReplyOrIdError};
+        assert!(!connection(ConnectionError::UnsupportedExtension).connection);
+        assert!(!connection(ConnectionError::MaximumRequestLengthExceeded).connection);
+        assert!(connection(ConnectionError::IoError(std::io::Error::other("disconnected"))).connection);
+        assert!(reply(ReplyError::ConnectionError(ConnectionError::IoError(std::io::Error::other("disconnected")))).connection);
+        assert!(!reply_or_id(ReplyOrIdError::IdsExhausted).connection);
+    }
     #[test]
     fn monitor_rectangles_clamp_and_fallback() {
         let root = Rect { x: 0, y: 0, width: 800, height: 600 };
@@ -143,7 +165,7 @@ mod tests {
         assert!(x11.screen().is_some());
         let capture = x11.screenshot(0, None);
         if x11.is_xwayland() {
-            assert_eq!(capture.unwrap_err(), rootless_capture_error());
+            assert_eq!(capture.unwrap_err().error, rootless_capture_error());
             eprintln!("capture: rootless Xwayland typed error");
         } else {
             let (png, width, height) = capture.unwrap();
