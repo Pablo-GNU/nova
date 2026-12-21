@@ -6,6 +6,7 @@ pub(crate) mod ntfy;
 pub mod brain;
 #[allow(dead_code)] // The announcer will use this state machine.
 pub mod conversation;
+pub mod desktop;
 pub mod sessions;
 pub mod speech;
 pub(crate) mod settings;
