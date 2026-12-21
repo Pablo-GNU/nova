@@ -276,7 +276,43 @@ async fn startup_recovers_interrupted_run_and_catches_up() {
     assert_eq!(runs[0].status, "ok");
     assert!(runs[0].delayed);
     assert_eq!(runs[1].status, "failed");
+    assert_eq!(runs[1].error.as_deref(), Some("ejecución interrumpida por reinicio"));
     assert!(runs[1].finished_at.is_some());
+}
+
+struct DeletingExecutor { store: std::sync::Arc<std::sync::Mutex<Store>> }
+impl nova_core::daemon::scheduler::Executor for DeletingExecutor {
+    fn run(&self, task: ScheduledTask) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>> {
+        Box::pin(async move {
+            if task.id == "one" {
+                self.store.lock().unwrap().delete_scheduled_task(&task.id).unwrap();
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Ok("done".into())
+        })
+    }
+}
+
+#[tokio::test]
+async fn scheduler_drains_other_execution_after_finish_error() {
+    use std::sync::{Arc, Mutex};
+    use nova_core::daemon::scheduler::Scheduler;
+    let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    let mut task = sample_task();
+    task.deliver_ntfy = false;
+    task.next_run_at = Some(1_700_000_100);
+    store.lock().unwrap().create_scheduled_task(&task).unwrap();
+    task.id = "two".into();
+    store.lock().unwrap().create_scheduled_task(&task).unwrap();
+    let scheduler = Scheduler { store: store.clone(), executor: Arc::new(DeletingExecutor { store: store.clone() }) };
+    scheduler.tick(1_700_000_100, false).await.unwrap();
+    let guard = store.lock().unwrap();
+    assert!(guard.get_scheduled_task("one").is_err());
+    let runs = guard.list_scheduled_runs("two", 10).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "ok");
+    assert_eq!(runs[0].output.as_deref(), Some("done"));
 }
 
 struct BlockingExecutor { started: std::sync::Arc<tokio::sync::Notify>, release: std::sync::Arc<tokio::sync::Notify> }

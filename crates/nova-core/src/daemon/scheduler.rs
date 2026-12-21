@@ -128,7 +128,7 @@ impl<E: Executor> Scheduler<E> {
         };
         let mut executions = JoinSet::new();
         for candidate in tasks {
-            let claimed = {
+            let claimed = (|| -> Result<_> {
                 let store = self.store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into()))?;
                 store.transaction(|store| {
                     let mut task = match store.get_scheduled_task(&candidate.id) {
@@ -157,18 +157,23 @@ impl<E: Executor> Scheduler<E> {
                     task.next_run_at = schedule.next_after(instant).map(|d| d.timestamp());
                     store.update_scheduled_task(&task)?;
                     Ok((!running).then_some((task, run.id)))
-                })?
+                })
+            })();
+            let claimed = match claimed {
+                Ok(claimed) => claimed,
+                Err(error) => { eprintln!("scheduler: claim {}: {error}", candidate.id); continue; }
             };
             if let Some((task, id)) = claimed {
                 let executor = self.executor.clone();
                 let store = self.store.clone();
                 executions.spawn(async move {
                     let outcome = executor.run(task.clone()).await;
+                    if let Err(error) = &outcome { eprintln!("scheduler: execution {}: {error}", task.id); }
                     let finished = now.saturating_add(i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX));
                     let store_guard = store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into()))?;
                     let mut attention = None;
                     let mut resolved = Vec::new();
-                    store_guard.transaction(|store| {
+                    let finish_result = store_guard.transaction(|store| {
                         match &outcome {
                             Ok(output) => store.finish_scheduled_run(&id, finished, "ok", Some(output), None)?,
                             Err(error) => store.finish_scheduled_run(&id, finished, "failed", None, Some(error))?,
@@ -199,7 +204,14 @@ impl<E: Executor> Scheduler<E> {
                             Err(error) => return Err(error),
                         }
                         Ok(())
-                    })?;
+                    });
+                    if let Err(error) = finish_result {
+                        eprintln!("scheduler: finish {}: {error}", task.id);
+                        if let Err(retry_error) = store_guard.finish_scheduled_run(&id, finished, "failed", None, Some(&error.to_string())) {
+                            eprintln!("scheduler: mark run {id} failed: {retry_error}");
+                        }
+                        return Err(error);
+                    }
                     drop(store_guard);
                     if let Some(item) = attention { executor.attention_changed(&item, resolved); }
                     let text = match &outcome { Ok(text) | Err(text) => text };
@@ -212,7 +224,11 @@ impl<E: Executor> Scheduler<E> {
             }
         }
         while let Some(result) = executions.join_next().await {
-            result.map_err(|e| Error::InvalidState(format!("scheduled execution task: {e}")))??;
+            match result {
+                Ok(Ok(())) => (),
+                Ok(Err(error)) => eprintln!("scheduler: execution: {error}"),
+                Err(error) => eprintln!("scheduler: execution task: {error}"),
+            }
         }
         Ok(())
     }
