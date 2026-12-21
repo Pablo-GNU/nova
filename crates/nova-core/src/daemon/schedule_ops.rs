@@ -63,7 +63,14 @@ fn pending_change(store: &Store, v: &Value, action: &str, now: i64) -> Result<Va
     let instruction: String = task.instruction.chars().take(200).collect();
     let suffix = if task.instruction.chars().count() > 200 { "…" } else { "" };
     let title = format!("Nova quiere {verb} la tarea «{}»: {} — {instruction}{suffix}", task.name, Schedule::new(&task.cron).map_err(invalid)?.describe_es());
-    let item = crate::storage::Attention { id:0, node:"core".into(), session:marker.clone(), kind:"needs_you".into(), title, cwd:marker.clone(), detail:None, question_id:Some(marker), options:Some(vec!["Permitir".into(),"Rechazar".into()]), since:now, created_at:now, updated_at:now, resolved_at:None, resolution:None };
+    let current = configuration(&task);
+    let changes = if action == "update" {
+        let before = baseline.as_object().expect("update baseline is an object");
+        let after = current.as_object().expect("task configuration is an object");
+        Value::Object(after.iter().filter(|(key, value)| before.get(*key) != Some(*value)).map(|(key, value)| (key.clone(), json!({"before": before.get(key), "after": value}))).collect())
+    } else { Value::Null };
+    let detail = json!({"configuration": current, "changes": changes}).to_string();
+    let item = crate::storage::Attention { id:0, node:"core".into(), session:marker.clone(), kind:"needs_you".into(), title, cwd:marker.clone(), detail:Some(detail), question_id:Some(marker), options:Some(vec!["Permitir".into(),"Rechazar".into()]), since:now, created_at:now, updated_at:now, resolved_at:None, resolution:None };
     let (item, _) = store.upsert_attention(&item)?;
     store.insert_pending_schedule_change(item.id, &json!({"request":v,"baseline":baseline}).to_string(), now.saturating_add(CONFIRM_TTL))?;
     audit(store, "mcp", "confirmation_requested", &change_id, now)?;
