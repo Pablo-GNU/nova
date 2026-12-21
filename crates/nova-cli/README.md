@@ -14,7 +14,9 @@ Mutating tools are disabled by default. `nova mcp --allow-exec` enables `exec` (
 
 `attention_list` is always available, with optional `all` to include resolved items; it returns items and counts computed from open items. Kinds are `needs_you` (a question or authorization is waiting), `failed`, `finished`, and `notice` (the agent reported something). `--allow-sessions` enables `attention_resolve` (`attention_id`, optional `note` and `dismiss`), audited as `mcp`. Resolving does not answer the session: use `session_answer` or `session_send` first.
 
-To enable these actions for the brain after approval, add `--allow-sessions` to the `nova` server's `args` in the brain's `mcp.json` (for example, `["mcp", "--allow-sessions"]`). Brain setup or configure may overwrite managed configuration, so reapply the option after those commands.
+`nova mcp --allow-desktop --caller LABEL` enables `desktop_open`, `desktop_screenshot`, `desktop_move`, `desktop_click`, `desktop_scroll`, `desktop_key`, `desktop_type`, `desktop_launch`, `desktop_exec`, and `desktop_close`. The caller label defaults to `nova`; for a remote Gentle Shell use e.g. `ssh core nova mcp --allow-desktop --caller 'gentle-shell linux-1'`. Opening requires a purpose and confirmation on the user's control app, waits up to two minutes for confirmation, and returns a token required for all other desktop tools. A purple border indicates an active session. Take a screenshot before acting and close the session when done; do not leave it idle. Screenshot results contain a PNG image and dimensions. Click first moves to the supplied coordinates, then clicks in a separate non-atomic operation. Scroll `x` and `y` are scroll amounts, not positions. `desktop_exec` runs only within the confirmed session and returns the operator's result and base64-encoded stream chunks.
+
+Brain setup or configure enables `--allow-sessions --allow-desktop --caller nova` in its managed `mcp.json`. General `exec` and `fs_write` remain disabled.
 
 For a remote MCP client, configure an SSH command, for example:
 

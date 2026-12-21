@@ -276,6 +276,101 @@ fn session_read_rejects_invalid_max() {
 }
 
 #[test]
+fn desktop_caller_and_validation() {
+    let (result, requests) = mutating_flags("desktop_open", json!({"node":"n","purpose":"build"}), &["--allow-desktop", "--caller", "gentle-shell linux-1"], vec![vec![json!({"id":1,"ok":true,"token":"s"})]]);
+    assert_ne!(result["isError"], true);
+    assert_eq!(requests[0]["controller"], "gentle-shell linux-1 — build");
+    for (name, args) in [
+        ("desktop_exec", json!({"node":"n","token":"s","argv":[]})),
+        ("desktop_click", json!({"node":"n","token":"s","x":0,"y":0,"count":0})),
+        ("desktop_screenshot", json!({"node":"n","token":"s","max_dim":0})),
+    ] {
+        let (result, requests) = mutating(name, args, "--allow-desktop", vec![]);
+        assert_eq!(result["isError"], true, "{name}"); assert!(requests.is_empty());
+    }
+}
+
+#[test]
+fn desktop_errors_and_disabled_gate() {
+    for code in ["denied", "timed_out", "stopped", "no_screen", "offline", "forbidden", "no_session"] {
+        let (result, requests) = mutating("desktop_open", json!({"node":"n","purpose":"test"}), "--allow-desktop", vec![vec![json!({"id":1,"ok":false,"error":{"code":code,"message":"reason"}})]]);
+        assert_eq!(requests.len(), 1); assert_eq!(result["isError"], true);
+        assert_eq!(result["content"][0]["text"], format!("{code}: reason"));
+    }
+    let (result, requests) = mutating("desktop_move", json!({"node":"n","token":"s","x":1,"y":2}), "--allow-desktop", vec![vec![json!({"id":1,"ok":false,"result":{"ok":false}})]]);
+    assert_eq!(requests.len(), 1); assert_eq!(result["isError"], true);
+    assert_eq!(result["content"][0]["text"], "desktop action failed");
+    let (result, _) = run("desktop_open", json!({}), None);
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["content"][0]["text"], "tool desktop_open is disabled; start nova mcp with --allow-desktop");
+}
+
+#[test]
+fn desktop_actions_forward() {
+    for (name, args, kind, payload) in [
+        ("desktop_move", json!({"x":12,"y":-3}), "desktop.pointer.move", json!({"x":12,"y":-3})),
+        ("desktop_scroll", json!({"x":2,"y":-4}), "desktop.pointer.scroll", json!({"x":2,"y":-4})),
+        ("desktop_key", json!({"key":"a","modifiers":["control"]}), "desktop.key", json!({"key":"a","modifiers":["control"]})),
+        ("desktop_type", json!({"text":"hola"}), "desktop.type", json!({"text":"hola"})),
+        ("desktop_launch", json!({"program":"app","args":["x"]}), "desktop.launch", json!({"program":"app","args":["x"]})),
+        ("desktop_exec", json!({"argv":["git","status"],"cwd":"/tmp","timeout_secs":20}), "desktop.exec", json!({"request":{"command":{"kind":"argv","program":"git","args":["status"]},"cwd":"/tmp","env":{},"stdin":false,"timeout_secs":20,"max_output_bytes":null}})),
+    ] {
+        let mut args = args; args["node"] = json!("n"); args["token"] = json!("s");
+        let result_data = if name == "desktop_exec" { json!({"exit_code":0}) } else { json!({"ok":true}) };
+        let (result, requests) = mutating(name, args, "--allow-desktop", vec![vec![json!({"id":1,"ok":true,"result":result_data,"streams":[]})]]);
+        assert_ne!(result["isError"], true, "{name}: {result}");
+        assert_eq!(requests, vec![json!({"id":1,"op":"desktop","action":"act","actor":"mcp","node":"n","token":"s","request":{"type":kind,"payload":payload}})]);
+    }
+    let args = json!({"node":"n","token":"s","x":10,"y":20,"button":"right","count":2});
+    let (result, requests) = mutating("desktop_click", args.clone(), "--allow-desktop", vec![vec![json!({"id":1,"ok":true,"result":{"ok":true}})];2]);
+    assert_ne!(result["isError"], true);
+    assert_eq!(requests[0]["request"], json!({"type":"desktop.pointer.move","payload":{"x":10,"y":20}}));
+    assert_eq!(requests[1]["request"], json!({"type":"desktop.pointer.click","payload":{"button":"right","count":2}}));
+    let (result, requests) = mutating("desktop_click", args, "--allow-desktop", vec![vec![json!({"id":1,"ok":false,"error":{"code":"stopped","message":"stopped"}})]]);
+    assert_eq!(result["isError"], true); assert_eq!(requests.len(), 1);
+}
+
+#[test]
+fn desktop_open_close_and_screenshot_forward() {
+    for (name, args, response, expected) in [
+        ("desktop_open", json!({"node":"n","purpose":"test"}), json!({"id":1,"ok":true,"token":"secret"}), json!({"id":1,"op":"desktop","action":"open","actor":"mcp","node":"n","controller":"nova — test"})),
+        ("desktop_close", json!({"node":"n","token":"secret"}), json!({"id":1,"ok":true}), json!({"id":1,"op":"desktop","action":"close","actor":"mcp","node":"n","token":"secret"})),
+        ("desktop_screenshot", json!({"node":"n","token":"secret","display":2,"max_dim":400}), json!({"id":1,"ok":true,"result":{"png":"aGk=","width":400,"height":200}}), json!({"id":1,"op":"desktop","action":"act","actor":"mcp","node":"n","token":"secret","request":{"type":"desktop.screenshot","payload":{"display":2,"max_dimension":400}}})),
+    ] {
+        let (result, requests) = mutating(name, args, "--allow-desktop", vec![vec![response]]);
+        assert_ne!(result["isError"], true, "{name}: {result}");
+        assert_eq!(requests, vec![expected]);
+        if name == "desktop_open" { assert_eq!(result["structuredContent"]["token"], "secret"); }
+        if name == "desktop_screenshot" {
+            assert_eq!(result["content"][0], json!({"type":"image","data":"aGk=","mimeType":"image/png"}));
+            assert!(result["content"][1]["text"].as_str().unwrap().contains("400"));
+            assert!(result["content"][1]["text"].as_str().unwrap().contains("200"));
+        }
+    }
+}
+
+#[test]
+fn desktop_tools_listing() {
+    for (flags, enabled) in [(vec![], false), (vec!["--allow-desktop"], true)] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nova"))
+            .arg("mcp").args(flags).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+        let out = wait_with_deadline(child);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty());
+        let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let tools = response["result"]["tools"].as_array().unwrap();
+        for name in ["desktop_open", "desktop_close", "desktop_screenshot", "desktop_click", "desktop_move", "desktop_scroll", "desktop_key", "desktop_type", "desktop_launch", "desktop_exec"] {
+            assert_eq!(tools.iter().any(|t| t["name"] == name), enabled, "{name}");
+        }
+        if enabled {
+            let description = tools.iter().find(|t| t["name"] == "desktop_open").unwrap()["description"].as_str().unwrap();
+            for phrase in ["control app", "2 minutes", "token", "purple border"] { assert!(description.contains(phrase), "{phrase}"); }
+        }
+    }
+}
+
+#[test]
 fn session_tools_listing() {
     for (flags, enabled) in [(vec![], false), (vec!["--allow-sessions"], true)] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_nova"))
@@ -464,6 +559,10 @@ fn mutating(
     flag: &str,
     responses: Vec<Vec<Value>>,
 ) -> (Value, Vec<Value>) {
+    mutating_flags(name, args, &[flag], responses)
+}
+
+fn mutating_flags(name: &str, args: Value, flags: &[&str], responses: Vec<Vec<Value>>) -> (Value, Vec<Value>) {
     let dir = tempfile::tempdir().unwrap();
     let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -498,7 +597,7 @@ fn mutating(
     let mut child = Command::new(env!("CARGO_BIN_EXE_nova"))
         .arg("--state-dir")
         .arg(dir.path())
-        .args(["mcp", flag])
+        .arg("mcp").args(flags)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -52,6 +52,12 @@ enum Command {
         /// Enable audited session actions that modify nodes
         #[arg(long)]
         allow_sessions: bool,
+        /// Enable confirmed desktop control sessions
+        #[arg(long)]
+        allow_desktop: bool,
+        /// Label identifying the desktop controller
+        #[arg(long, default_value = "nova")]
+        caller: String,
     },
     /// List or manage attention items
     Attention {
@@ -264,7 +270,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             allow_exec,
             allow_write,
             allow_sessions,
-        } => return mcp::serve(&dir, allow_exec, allow_write, allow_sessions),
+            allow_desktop,
+            caller,
+        } => return mcp::serve(&dir, allow_exec, allow_write, allow_sessions, allow_desktop, &caller),
         Command::Attention { all, json, command } => return attention(&dir, all, json, command),
         Command::Session { command } => return session(&dir, command),
         Command::Fs {
