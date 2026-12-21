@@ -49,7 +49,7 @@ fn write_mcp(env: &BrainEnv, nova: &Path) -> SetupResult<()> {
         .parent()
         .and_then(Path::parent)
         .ok_or("brain root has no state directory")?;
-    servers.insert("nova".into(), serde_json::json!({"command": nova, "args": ["--state-dir", state, "mcp", "--allow-sessions", "--allow-desktop", "--caller", "nova"], "exposure": "direct", "description": "nova nodes, sessions and confirmed desktop control (general exec/write disabled)"}));
+    servers.insert("nova".into(), serde_json::json!({"command": nova, "args": ["--state-dir", state, "mcp", "--allow-sessions", "--allow-desktop", "--allow-schedule", "--caller", "nova"], "exposure": "direct", "description": "nova nodes, sessions and confirmed desktop control (general exec/write disabled)"}));
     servers.insert("engram".into(), serde_json::json!({"command": engrams[0], "args": ["mcp"], "env": {"ENGRAM_DATA_DIR": env.root.join(".engram-brain")}, "exposure": "direct"}));
     let temp = dir.join(format!(".mcp.json.{}.tmp", std::process::id()));
     let mut opts = fs::OpenOptions::new();

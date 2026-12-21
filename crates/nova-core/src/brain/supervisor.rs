@@ -359,7 +359,7 @@ mod tests {
         let mut child = spawn_with_nova(&env, &mut logged, &nova).unwrap();
         assert!(child.wait().await.unwrap().success());
         let config: serde_json::Value = serde_json::from_slice(&fs::read(&mcp).unwrap()).unwrap();
-        assert_eq!(config["mcpServers"]["nova"]["args"], serde_json::json!(["--state-dir", temp.path(), "mcp", "--allow-sessions", "--allow-desktop", "--caller", "nova"]));
+        assert_eq!(config["mcpServers"]["nova"]["args"], serde_json::json!(["--state-dir", temp.path(), "mcp", "--allow-sessions", "--allow-desktop", "--allow-schedule", "--caller", "nova"]));
         assert_eq!(config["mcpServers"]["other"]["command"], "keep");
         assert_eq!(config["extra"], true);
         let system = fs::read_to_string(&prompt).unwrap();

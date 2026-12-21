@@ -59,6 +59,9 @@ enum Command {
         /// Enable confirmed desktop control sessions
         #[arg(long)]
         allow_desktop: bool,
+        /// Enable scheduled task management
+        #[arg(long)]
+        allow_schedule: bool,
         /// Label identifying the desktop controller
         #[arg(long, default_value = "nova", value_parser = nonempty_caller)]
         caller: String,
@@ -275,8 +278,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             allow_write,
             allow_sessions,
             allow_desktop,
+            allow_schedule,
             caller,
-        } => return mcp::serve(&dir, allow_exec, allow_write, allow_sessions, allow_desktop, &caller),
+        } => return mcp::serve(&dir, allow_exec, allow_write, allow_sessions, allow_desktop, allow_schedule, &caller),
         Command::Attention { all, json, command } => return attention(&dir, all, json, command),
         Command::Session { command } => return session(&dir, command),
         Command::Fs {

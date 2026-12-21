@@ -406,6 +406,43 @@ fn desktop_open_close_and_screenshot_forward() {
 }
 
 #[test]
+fn schedule_tools_forward_gate_and_listing() {
+    let cases = [
+        ("schedule_list", json!({}), "list", json!({"tasks":[]})),
+        ("schedule_create", json!({"name":"Noticias","instruction":"Busca","cron":"0 7 * * *","deliver":{"ntfy":true,"voice_device":"iphone","conversation":false}}), "create", json!({"task":{"describe_es":"todos los días a las 07:00","next_run_at":{"iso":"x","madrid":"y"}}})),
+        ("schedule_update", json!({"task_id":"t","name":"Nuevo","cron":"0 8 * * *"}), "update", json!({"task":{"id":"t"}})),
+        ("schedule_delete", json!({"task_id":"t"}), "delete", json!({"deleted":true})),
+        ("schedule_enable", json!({"task_id":"t","enabled":false}), "set_enabled", json!({"task":{"id":"t","enabled":false}})),
+        ("schedule_run_now", json!({"task_id":"t"}), "run_now", json!({"task":{"id":"t"}})),
+        ("schedule_runs", json!({"task_id":"t","limit":5}), "runs", json!({"runs":[]})),
+    ];
+    for (name, args, action, payload) in &cases {
+        let mut response = payload.clone(); response["id"] = json!(1); response["ok"] = json!(true);
+        let (result, requests) = mutating(name, args.clone(), "--allow-schedule", vec![vec![response]]);
+        assert_eq!(result["structuredContent"], *payload, "{name}: {result}");
+        let mut expected = args.clone(); expected["id"] = json!(1); expected["op"] = json!("schedule"); expected["actor"] = json!("mcp"); expected["action"] = json!(action);
+        assert_eq!(requests, vec![expected]);
+        let (disabled, _) = run(name, json!({}), None);
+        assert_eq!(disabled["isError"], true);
+        assert_eq!(disabled["content"][0]["text"], format!("tool {name} is disabled; start nova mcp with --allow-schedule"));
+    }
+    for (flags, enabled) in [(vec![], false), (vec!["--allow-schedule"], true)] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nova")).arg("mcp").args(flags).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+        let out = wait_with_deadline(child); assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr)); assert!(out.stderr.is_empty());
+        let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let tools = response["result"]["tools"].as_array().unwrap();
+        for (name, _, _, _) in &cases { assert_eq!(tools.iter().any(|t| t["name"] == *name), enabled, "{name}"); }
+        if enabled {
+            let description = tools.iter().find(|t| t["name"] == "schedule_create").unwrap()["description"].as_str().unwrap();
+            for phrase in ["5-field cron", "Europe/Madrid", "ALWAYS", "describe_es", "next", "node_list", "control"] { assert!(description.contains(phrase), "{phrase}"); }
+        }
+    }
+    let (result, requests) = mutating("schedule_create", json!({"name":"n","instruction":"i","cron":"bad"}), "--allow-schedule", vec![vec![json!({"id":1,"ok":false,"error":{"code":"invalid","message":"Expresión cron no válida"}})]]);
+    assert_eq!(requests.len(), 1); assert_eq!(result["isError"], true); assert_eq!(result["content"][0]["text"], "invalid: Expresión cron no válida");
+}
+
+#[test]
 fn desktop_tools_listing() {
     for (flags, enabled) in [(vec![], false), (vec!["--allow-desktop"], true)] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_nova"))

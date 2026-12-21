@@ -20,6 +20,7 @@ pub fn serve(
     allow_write: bool,
     allow_sessions: bool,
     allow_desktop: bool,
+    allow_schedule: bool,
     caller: &str,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let stdin = io::stdin();
@@ -34,7 +35,7 @@ pub fn serve(
         }
         let response = match serde_json::from_slice::<Value>(&line) {
             Err(_) => Some(error(Value::Null, -32700, "Parse error")),
-            Ok(value) => handle(value, dir, allow_exec, allow_write, allow_sessions, allow_desktop, caller),
+            Ok(value) => handle(value, dir, allow_exec, allow_write, allow_sessions, allow_desktop, allow_schedule, caller),
         };
         if let Some(response) = response {
             writeln!(output, "{response}").map_err(super::StdoutError)?;
@@ -48,7 +49,7 @@ fn error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_desktop: bool) -> Value {
+fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_desktop: bool, allow_schedule: bool) -> Value {
     let node =
         json!({"type":"string","description":"Node ID, including child IDs such as win-desktop/wsl."});
     let path = json!({"type":"string","description":"Path on the node."});
@@ -76,6 +77,21 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
     }
     if allow_write {
         list.push(json!({"name":"fs_write","description":"Write a file, modifying the node; dispatch is audited.","inputSchema":{"type":"object","properties":{"node":node,"path":path,"content":{"type":"string"},"encoding":{"type":"string","enum":["utf-8","base64"],"default":"utf-8"},"overwrite":{"type":"boolean","default":false}},"required":["node","path","content"],"additionalProperties":false}}));
+    }
+    if allow_schedule {
+        let description = "Convert natural-language time to a 5-field cron in Europe/Madrid. ALWAYS confirm the returned describe_es and next run time to the user. For voice, ask which control device should read aloud; use node_list and select devices whose role is control.";
+        let id = json!({"type":"string","description":"Scheduled task ID."});
+        let string = json!({"type":"string"});
+        let delivery = json!({"type":"object","properties":{"ntfy":{"type":"boolean"},"voice_device":{"type":["string","null"]},"conversation":{"type":"boolean"}},"additionalProperties":false});
+        for (name, properties, required) in [
+            ("schedule_list", json!({}), json!([])),
+            ("schedule_create", json!({"name":string,"instruction":string,"cron":string,"deliver":delivery}), json!(["name","instruction","cron"])),
+            ("schedule_update", json!({"task_id":id,"name":string,"instruction":string,"cron":string,"deliver":delivery}), json!(["task_id"])),
+            ("schedule_delete", json!({"task_id":id}), json!(["task_id"])),
+            ("schedule_enable", json!({"task_id":id,"enabled":{"type":"boolean"}}), json!(["task_id","enabled"])),
+            ("schedule_run_now", json!({"task_id":id}), json!(["task_id"])),
+            ("schedule_runs", json!({"task_id":id,"limit":{"type":"integer","minimum":1,"maximum":100}}), json!(["task_id"])),
+        ] { list.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})); }
     }
     if allow_desktop {
         let token = json!({"type":"string","description":"Token returned by desktop_open."});
@@ -536,6 +552,42 @@ fn desktop_error(error: String) -> String {
     }
 }
 
+fn schedule_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
+    let args = args.as_object().ok_or("arguments must be an object")?;
+    let (action, allowed, required): (&str, &[&str], &[&str]) = match name {
+        "schedule_list" => ("list", &[], &[]),
+        "schedule_create" => ("create", &["name","instruction","cron","deliver"], &["name","instruction","cron"]),
+        "schedule_update" => ("update", &["task_id","name","instruction","cron","deliver"], &["task_id"]),
+        "schedule_delete" => ("delete", &["task_id"], &["task_id"]),
+        "schedule_enable" => ("set_enabled", &["task_id","enabled"], &["task_id","enabled"]),
+        "schedule_run_now" => ("run_now", &["task_id"], &["task_id"]),
+        "schedule_runs" => ("runs", &["task_id","limit"], &["task_id"]),
+        _ => return Err("unknown tool".into()),
+    };
+    for key in args.keys() { if !allowed.contains(&key.as_str()) { return Err(format!("unknown argument: {key}")); } }
+    for key in required { if !args.contains_key(*key) { return Err(format!("missing argument: {key}")); } }
+    for key in ["task_id","name","instruction","cron"] {
+        if args.get(key).is_some_and(|v| !v.as_str().is_some_and(|s| !s.trim().is_empty())) { return Err(format!("invalid argument: {key}")); }
+    }
+    if args.get("enabled").is_some_and(|v| !v.is_boolean()) { return Err("invalid argument: enabled".into()); }
+    if args.get("limit").is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=100).contains(&n))) { return Err("invalid argument: limit".into()); }
+    if let Some(deliver) = args.get("deliver") {
+        let deliver = deliver.as_object().ok_or("invalid argument: deliver")?;
+        for (key, value) in deliver {
+            let valid = match key.as_str() { "ntfy" | "conversation" => value.is_boolean(), "voice_device" => value.is_null() || value.as_str().is_some_and(|s| !s.trim().is_empty()), _ => false };
+            if !valid { return Err(format!("invalid argument: deliver.{key}")); }
+        }
+    }
+    let mut request = json!({"id":1,"actor":"mcp","op":"schedule","action":action});
+    for (key, value) in args { request[key] = value.clone(); }
+    let mut operator = super::Operator::connect(dir, &request).map_err(|e| e.to_string())?;
+    let mut response = read_operator(&mut operator)?;
+    if response["ok"] != true { return Err("schedule request failed".into()); }
+    let object = response.as_object_mut().ok_or("invalid operator response")?;
+    object.remove("id"); object.remove("ok");
+    Ok(response)
+}
+
 fn handle(
     request: Value,
     dir: &Path,
@@ -543,6 +595,7 @@ fn handle(
     allow_write: bool,
     allow_sessions: bool,
     allow_desktop: bool,
+    allow_schedule: bool,
     caller: &str,
 ) -> Option<Value> {
     let id = request.get("id").cloned();
@@ -562,7 +615,7 @@ fn handle(
             json!({"protocolVersion":"2025-06-18","serverInfo":{"name":"nova","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}})
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools":tools(allow_exec, allow_write, allow_sessions, allow_desktop)}),
+        "tools/list" => json!({"tools":tools(allow_exec, allow_write, allow_sessions, allow_desktop, allow_schedule)}),
         "tools/call" => {
             let name = request["params"]["name"].as_str().unwrap_or("");
             if !matches!(
@@ -582,6 +635,7 @@ fn handle(
                     | "session_close"
                     | "attention_list"
                     | "attention_resolve"
+                    | "schedule_list" | "schedule_create" | "schedule_update" | "schedule_delete" | "schedule_enable" | "schedule_run_now" | "schedule_runs"
                     | "desktop_open" | "desktop_wait" | "desktop_close" | "desktop_screenshot"
                     | "desktop_click" | "desktop_move" | "desktop_scroll" | "desktop_key" | "desktop_type" | "desktop_launch" | "desktop_exec"
             ) {
@@ -601,6 +655,7 @@ fn handle(
                 || (name == "fs_write" && !allow_write)
                 || (session_mutation && !allow_sessions)
                 || (name.starts_with("desktop_") && !allow_desktop)
+                || (name.starts_with("schedule_") && !allow_schedule)
             {
                 Err(format!(
                     "tool {name} is disabled; start nova mcp with {}",
@@ -610,10 +665,14 @@ fn handle(
                         "--allow-write"
                     } else if name.starts_with("desktop_") {
                         "--allow-desktop"
+                    } else if name.starts_with("schedule_") {
+                        "--allow-schedule"
                     } else {
                         "--allow-sessions"
                     }
                 ))
+            } else if name.starts_with("schedule_") {
+                schedule_call(dir, name, args)
             } else if name.starts_with("desktop_") {
                 desktop_call(dir, name, args, caller)
             } else if name.starts_with("attention_") {

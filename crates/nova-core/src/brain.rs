@@ -659,7 +659,7 @@ mod tests {
         assert_eq!(config["mcpServers"]["other"]["command"], "keep");
         assert_eq!(
             config["mcpServers"]["nova"]["args"],
-            serde_json::json!(["--state-dir", d.path(), "mcp", "--allow-sessions", "--allow-desktop", "--caller", "nova"])
+            serde_json::json!(["--state-dir", d.path(), "mcp", "--allow-sessions", "--allow-desktop", "--allow-schedule", "--caller", "nova"])
         );
         let prompt = d.path().join("brain/system.md");
         let original = fs::read_to_string(&prompt).unwrap();
