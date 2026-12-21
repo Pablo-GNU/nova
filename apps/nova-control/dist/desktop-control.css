@@ -1,6 +1,6 @@
 .desktop-banner { position:relative; z-index:20; padding:.65rem; background:#6b21a8; color:white; border:3px solid #241038; font-weight:bold; }
 .desktop-banner[hidden], .desktop-dialog[hidden] { display:none; }
-.desktop-banner #desktop-active > div { display:flex; align-items:center; justify-content:space-between; gap:.75rem; margin:.35rem 0; overflow-wrap:anywhere; }
+.desktop-banner #desktop-active > div, .desktop-banner .desktop-queue > div { display:flex; align-items:center; justify-content:space-between; gap:.75rem; margin:.35rem 0; overflow-wrap:anywhere; }
 .desktop-stop { background:#bd142b; color:white; border:3px solid #3c0710; border-radius:.4rem; padding:.55rem .9rem; min-height:44px; font-weight:bold; }
 .desktop-dialog { z-index:100; }
 .desktop-status { position:relative; z-index:101; color:#b00020; }

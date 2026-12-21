@@ -7,7 +7,8 @@
     void api.mount(document, {
       snapshot: () => invoke('desktop_snapshot'),
       answer: (requestId, accept) => invoke('desktop_answer', {requestId, accept}),
-      stop: node => invoke('desktop_stop', {node})
+      stop: node => invoke('desktop_stop', {node}),
+      dequeue: queueId => invoke('desktop_dequeue', {queueId})
     }, listen).catch(error => console.warn('No se pudo iniciar el control remoto', error));
   }
 })(typeof window === 'undefined' ? null : window, function () {
@@ -16,6 +17,7 @@
     const el = id => doc.getElementById(id);
     const dialog=el('desktop-dialog'), request=el('desktop-request'), time=el('desktop-time');
     const banner=el('desktop-banner'), active=el('desktop-active'), all=el('desktop-stop-all'), status=el('desktop-status');
+    const queueView=doc.createElement('div'); queueView.className='desktop-queue'; banner.append(queueView);
     const now=options.now || Date.now;
     let snapshot={pending:[],active:[]}, revision=0, deadline=0;
     function setSnapshot(value) {
@@ -33,7 +35,8 @@
     }
     function render() {
       const pending=snapshot.pending[0];
-      dialog.hidden=!pending; banner.hidden=!snapshot.active.length;
+      const queue=snapshot.queue || [];
+      dialog.hidden=!pending; banner.hidden=!snapshot.active.length && !queue.length;
       request.textContent=pending ? `${pending.controller} quiere controlar ${pending.node}` : '';
       updateCountdown();
       active.replaceChildren();
@@ -45,6 +48,17 @@
         row.append(label,button); active.append(row);
       }
       all.hidden=snapshot.active.length<2;
+      queueView.replaceChildren();
+      if (queue.length) {
+        const heading=doc.createElement('strong'); heading.textContent='En cola'; queueView.append(heading);
+        for (const entry of queue) {
+          const row=doc.createElement('div'), label=doc.createElement('span'), button=doc.createElement('button');
+          label.textContent=`${entry.controller} espera para ${entry.node} (posición ${entry.position})`;
+          button.type='button'; button.className='desktop-stop'; button.textContent='Quitar';
+          button.addEventListener('click',()=>{ void action(()=>transport.dequeue(entry.queue_id)); });
+          row.append(label,button); queueView.append(row);
+        }
+      }
     }
     async function action(fn) { try { status.textContent=''; await fn(); } catch (error) { status.textContent=String(error); } }
     el('desktop-allow').addEventListener('click',()=>{ const p=snapshot.pending[0]; if(p) void action(()=>transport.answer(p.request_id,true)); });

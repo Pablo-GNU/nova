@@ -143,6 +143,33 @@ async fn desktop_dequeue_and_stop_cancel_waiters() {
 }
 
 #[tokio::test]
+async fn control_dequeue_cancels_waiter_and_broadcasts_snapshot() {
+    use serde_json::json;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (tmp, store, server, mut control, _node) = session_fixture_screen().await;
+        let path = tmp.path().join("state/operator.sock");
+        let first_path = path.clone();
+        let first = tokio::spawn(async move { desktop_call(&first_path, json!({"id":1,"op":"desktop","action":"open","node":"node"})).await });
+        loop { if let Event::Message(e) = control.next().await.unwrap() { if matches!(e.message, Message::ControlDesktopRequest(_)) { break; } } }
+        let queued = desktop_call(&path, json!({"id":2,"op":"desktop","action":"open","node":"node","controller":"second"})).await;
+        let ticket = queued["ticket"].as_str().unwrap().to_owned();
+        let snapshot = loop { if let Event::Message(e) = control.next().await.unwrap() { if let Message::ControlDesktopChanged(s) = e.message { if !s.queue.is_empty() { break s; } } } };
+        assert_eq!(snapshot.queue[0].controller, "second");
+        assert_eq!(snapshot.queue[0].node, "node");
+        assert_eq!(snapshot.queue[0].position, 1);
+        assert_ne!(snapshot.queue[0].queue_id.to_string(), ticket);
+        control.send(&Envelope::new("dequeue", "control", None, Message::ControlDesktopDequeue(nova_proto::ControlDesktopDequeue { queue_id: snapshot.queue[0].queue_id }))).await.unwrap();
+        let reply = loop { if let Event::Message(e) = control.next().await.unwrap() { if e.r#ref.as_deref() == Some("dequeue") { break e; } } };
+        assert!(matches!(reply.message, Message::ControlDesktopChanged(ref s) if s.queue.is_empty()));
+        let wait = desktop_call(&path, json!({"id":3,"op":"desktop","action":"wait","ticket":ticket})).await;
+        assert_eq!(wait["error"]["code"], "cancelled");
+        assert!(store.list_audit().unwrap().iter().any(|row| row.action == "desktop.dequeue" && row.actor == "control:control"));
+        server.shutdown().await;
+        first.abort();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn desktop_wait_reports_promoted_open_failure() {
     use serde_json::json;
     let (tmp, _store, server, mut control, mut node) = session_fixture_screen().await;

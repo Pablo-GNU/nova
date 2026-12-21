@@ -151,7 +151,8 @@ impl DesktopSessions {
         }
         pending.sort_by(|a, b| a.node.cmp(&b.node));
         active.sort_by(|a, b| a.node.cmp(&b.node));
-        nova_proto::ControlDesktopChanged { pending, active }
+        let queue = self.queue().into_iter().map(|(entry, position)| nova_proto::ControlDesktopQueue { queue_id: entry.ticket, node: entry.node.clone(), controller: entry.controller.clone(), position, since_ms: stamp(entry.since) }).collect();
+        nova_proto::ControlDesktopChanged { pending, active, queue }
     }
     pub fn expire_pending(&mut self, now: Instant) -> Vec<Event> {
         let expired: Vec<_> = self.nodes.iter().filter_map(|(node, state)| match state {

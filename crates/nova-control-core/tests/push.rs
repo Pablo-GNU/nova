@@ -44,7 +44,7 @@ async fn fake_core_push_and_presence() {
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlAttentionList(_))));
         let Event::Message(desktop_list) = session.next().await.unwrap() else { panic!("expected desktop list") };
         assert!(matches!(desktop_list.message, Message::ControlDesktopList(_)));
-        let desktop = nova_proto::ControlDesktopChanged { pending: vec![nova_proto::ControlDesktopPending { request_id: 7, node: "n".into(), controller: "Nova".into(), expires_ms: 12345 }], active: vec![] };
+        let desktop = nova_proto::ControlDesktopChanged { pending: vec![nova_proto::ControlDesktopPending { request_id: 7, node: "n".into(), controller: "Nova".into(), expires_ms: 12345 }], active: vec![], queue: vec![] };
         let mut desktop_updates = client.subscribe_desktop();
         session.send(&Envelope::new("desktop-list", "core", Some(desktop_list.id), Message::ControlDesktopChanged(desktop.clone()))).await.unwrap();
         desktop_updates.changed().await.unwrap();
@@ -52,7 +52,7 @@ async fn fake_core_push_and_presence() {
         // Core dropped its empty changed push; the periodic list must repair the snapshot.
         let Event::Message(refresh) = tokio::time::timeout(Duration::from_secs(12), session.next()).await.expect("desktop refresh missing").unwrap() else { panic!("expected refresh") };
         assert!(matches!(refresh.message, Message::ControlDesktopList(_)));
-        let empty = nova_proto::ControlDesktopChanged { pending: vec![], active: vec![] };
+        let empty = nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] };
         session.send(&Envelope::new("refresh", "core", Some(refresh.id), Message::ControlDesktopChanged(empty))).await.unwrap();
         desktop_updates.changed().await.unwrap();
         assert!(client.desktop_snapshot().pending.is_empty());
@@ -61,7 +61,7 @@ async fn fake_core_push_and_presence() {
         let (answer, ()) = tokio::join!(client.desktop_answer(7, true), async {
             let Event::Message(request) = session.next().await.unwrap() else { panic!("expected desktop answer") };
             assert_eq!(request.message, Message::ControlDesktopAnswer(nova_proto::ControlDesktopAnswer { request_id: 7, accept: true }));
-            session.send(&Envelope::new("desktop-answer", "core", Some(request.id), Message::ControlDesktopChanged(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![] }))).await.unwrap();
+            session.send(&Envelope::new("desktop-answer", "core", Some(request.id), Message::ControlDesktopChanged(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }))).await.unwrap();
         });
         answer.unwrap();
         assert!(client.desktop_snapshot().pending.is_empty());

@@ -35,6 +35,11 @@ pub async fn desktop_answer(app: tauri::AppHandle, request_id: u64, accept: bool
 }
 
 #[tauri::command]
+pub async fn desktop_dequeue(app: tauri::AppHandle, queue_id: u64) -> Result<(), String> {
+    client(&app)?.desktop_dequeue(queue_id).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn desktop_stop(app: tauri::AppHandle, node: Option<String>) -> Result<(), String> {
     client(&app)?.desktop_stop(node).await.map_err(|error| error.to_string())
 }

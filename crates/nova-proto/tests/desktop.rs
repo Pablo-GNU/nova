@@ -34,8 +34,10 @@ fn desktop_round_trips() {
         ("control.desktop.stop", json!({"node":null})),
         ("control.desktop.stop", json!({"node":"n"})),
         ("control.desktop.list", json!({})),
-        ("control.desktop.changed", json!({"pending":[],"active":[]})),
-        ("control.desktop.changed", json!({"pending":[{"request_id":1,"node":"n","controller":"c","expires_ms":123}],"active":[{"node":"m","controller":"d","since_ms":100,"idle_expires_ms":456}]})),
+        ("control.desktop.dequeue", json!({"queue_id":17})),
+        ("control.desktop.changed", json!({"pending":[],"active":[],"queue":[{"queue_id":17,"node":"n","controller":"c","position":1,"since_ms":123}]})),
+        ("control.desktop.changed", json!({"pending":[],"active":[],"queue":[]})),
+        ("control.desktop.changed", json!({"pending":[{"request_id":1,"node":"n","controller":"c","expires_ms":123}],"active":[{"node":"m","controller":"d","since_ms":100,"idle_expires_ms":456}],"queue":[]})),
         ("error", json!({"code":"no_screen","message":"no screen","ref":null})),
     ] {
         let e = envelope(kind, payload.clone());

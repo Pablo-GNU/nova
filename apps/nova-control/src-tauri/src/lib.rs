@@ -331,6 +331,7 @@ pub fn run() {
             bridge::attention_dismiss,
             bridge::desktop_answer,
             bridge::desktop_stop,
+            bridge::desktop_dequeue,
             bridge::desktop_snapshot,
             bridge::conversation_list,
             bridge::conversation_new,

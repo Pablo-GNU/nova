@@ -190,7 +190,8 @@ messages! {
     ControlDesktopAnswer(ControlDesktopAnswer) = "control.desktop.answer" ["request_id", "accept"],
     ControlDesktopStop(ControlDesktopStop) = "control.desktop.stop" ["node"],
     ControlDesktopList(ControlDesktopList) = "control.desktop.list" [],
-    ControlDesktopChanged(ControlDesktopChanged) = "control.desktop.changed" ["pending", "active"],
+    ControlDesktopDequeue(ControlDesktopDequeue) = "control.desktop.dequeue" ["queue_id"],
+    ControlDesktopChanged(ControlDesktopChanged) = "control.desktop.changed" ["pending", "active", "queue"],
     Error(ErrorPayload) = "error" ["code", "message", "ref"],
 }
 
@@ -1030,7 +1031,11 @@ pub struct ControlDesktopPending { pub request_id: u64, pub node: String, pub co
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlDesktopActive { pub node: String, pub controller: String, pub since_ms: u64, pub idle_expires_ms: u64 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ControlDesktopChanged { pub pending: Vec<ControlDesktopPending>, pub active: Vec<ControlDesktopActive> }
+pub struct ControlDesktopChanged { pub pending: Vec<ControlDesktopPending>, pub active: Vec<ControlDesktopActive>, #[serde(default)] pub queue: Vec<ControlDesktopQueue> }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlDesktopQueue { pub queue_id: u64, pub node: String, pub controller: String, pub position: usize, pub since_ms: u64 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlDesktopDequeue { pub queue_id: u64 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

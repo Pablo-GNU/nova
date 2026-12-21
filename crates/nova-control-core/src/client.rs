@@ -383,7 +383,7 @@ impl ControlClient {
         let (cancellations, cancel_rx) = mpsc::channel(64);
         let (state_tx, state) = watch::channel(ConnState::Connecting);
         let (attention, _) = broadcast::channel(64);
-        let (desktop_tx, desktop) = watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![] });
+        let (desktop_tx, desktop) = watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] });
         let (chat_push, _) = broadcast::channel(64);
         let (turns, _) = broadcast::channel(64);
         let (conversation, _) = broadcast::channel(64);
@@ -786,6 +786,9 @@ impl ControlClient {
     pub async fn desktop_answer(&self, request_id: u64, accept: bool) -> Result<(), ClientError> {
         self.desktop_command(Message::ControlDesktopAnswer(nova_proto::ControlDesktopAnswer { request_id, accept })).await
     }
+    pub async fn desktop_dequeue(&self, queue_id: u64) -> Result<(), ClientError> {
+        self.desktop_command(Message::ControlDesktopDequeue(nova_proto::ControlDesktopDequeue { queue_id })).await
+    }
     pub async fn desktop_stop(&self, node: Option<String>) -> Result<(), ClientError> {
         self.desktop_command(Message::ControlDesktopStop(nova_proto::ControlDesktopStop { node })).await
     }
@@ -1135,7 +1138,7 @@ async fn run(
                 let mut desktop_refresh = None;
                 let mut desktop_refresh_id: Option<String> = None;
                 loop {
-                    let occupied = { let snapshot = desktop.borrow(); !snapshot.pending.is_empty() || !snapshot.active.is_empty() };
+                    let occupied = { let snapshot = desktop.borrow(); !snapshot.pending.is_empty() || !snapshot.active.is_empty() || !snapshot.queue.is_empty() };
                     if occupied && desktop_refresh.is_none() {
                         desktop_refresh = Some(tokio::time::Instant::now() + Duration::from_secs(10));
                     } else if !occupied {
@@ -1301,7 +1304,7 @@ mod tests {
 
     #[tokio::test]
     async fn desktop_pushes_keep_snapshot_and_ignore_invalid_or_correlated_requests() {
-        let (tx, mut rx) = watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![] });
+        let (tx, mut rx) = watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] });
         let request = nova_proto::ControlDesktopRequest { request_id: 7, node: "n".into(), controller: "Nova".into() };
         let push = Envelope::new("push", "core", None, Message::ControlDesktopRequest(request.clone()));
         assert!(route_desktop(&push, &tx, 1000));
@@ -1310,7 +1313,7 @@ mod tests {
         assert!(route_desktop(&push, &tx, 2000));
         assert_eq!(rx.borrow().pending.len(), 1);
         assert_eq!(rx.borrow().pending[0].expires_ms, 121000);
-        let snapshot = nova_proto::ControlDesktopChanged { pending: vec![], active: vec![nova_proto::ControlDesktopActive { node: "n".into(), controller: "Nova".into(), since_ms: 3, idle_expires_ms: 9 }] };
+        let snapshot = nova_proto::ControlDesktopChanged { pending: vec![], active: vec![nova_proto::ControlDesktopActive { node: "n".into(), controller: "Nova".into(), since_ms: 3, idle_expires_ms: 9 }], queue: vec![] };
         assert!(route_desktop(&Envelope::new("change", "core", None, Message::ControlDesktopChanged(snapshot.clone())), &tx, 2000));
         assert_eq!(*rx.borrow(), snapshot);
         assert!(route_desktop(&Envelope::new("bad", "core", Some("ref".into()), Message::ControlDesktopRequest(request)), &tx, 2000));
@@ -1326,11 +1329,12 @@ mod tests {
                 Message::ControlDesktopAnswer(nova_proto::ControlDesktopAnswer { request_id: 7, accept: false }),
                 Message::ControlDesktopStop(nova_proto::ControlDesktopStop { node: Some("n".into()) }),
                 Message::ControlDesktopStop(nova_proto::ControlDesktopStop { node: None }),
+                Message::ControlDesktopDequeue(nova_proto::ControlDesktopDequeue { queue_id: 17 }),
             ] {
                 let request = requests.recv().await.unwrap();
                 assert_eq!(request.message, expected);
                 let Reply::Single(tx) = request.reply else { panic!("expected reply") };
-                tx.send(Ok(Message::ControlDesktopChanged(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![] }))).unwrap();
+                tx.send(Ok(Message::ControlDesktopChanged(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }))).unwrap();
             }
             let request = requests.recv().await.unwrap();
             let Reply::Single(tx) = request.reply else { panic!("expected reply") };
@@ -1341,6 +1345,7 @@ mod tests {
             client.desktop_answer(7, false).await.unwrap();
             client.desktop_stop(Some("n".into())).await.unwrap();
             client.desktop_stop(None).await.unwrap();
+            client.desktop_dequeue(17).await.unwrap();
             assert!(matches!(client.desktop_answer(7, true).await, Err(ClientError::Core { code, .. }) if code == "denied"));
             assert!(client.desktop_answer(0, true).await.is_err());
             assert!(client.desktop_stop(Some(String::new())).await.is_err());
@@ -1428,7 +1433,7 @@ mod tests {
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
         let (turns, mut events) = broadcast::channel(4);
-        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![] }).1, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let mut stream = client.ask_with_turns("hello", None).await;
         let request = rx.recv().await.unwrap();
         let id = request.id.unwrap();
@@ -1449,7 +1454,7 @@ mod tests {
         let client = ControlClient {
             requests, cancellations, state,
             attention: broadcast::channel(1).0,
-            desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![] }).1,
+            desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1,
             chat_push: broadcast::channel(1).0,
             turns: broadcast::channel(1).0,
             conversation: broadcast::channel(1).0,
@@ -1601,7 +1606,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![] }).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
         let new: nova_proto::Value = r#"{"id":"new"}"#.parse().unwrap();
         let old: nova_proto::Value = r#"{"id":"old","messages":[{"role":"user","text":"hi"},{"role":"assistant","text":"hello"}]}"#.parse().unwrap();
@@ -1634,7 +1639,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![] }).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let id: nova_proto::Value = r#"{"id":"i"}"#.parse().unwrap();
         let switch: nova_proto::Value = r#"{"id":"i","messages":[]}"#.parse().unwrap();
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();

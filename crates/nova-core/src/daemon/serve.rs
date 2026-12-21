@@ -1445,6 +1445,7 @@ async fn connection(
     let mut pending = VecDeque::new();
     let mut failed = None;
     let mut desktop_calls: JoinSet<Envelope> = JoinSet::new();
+    #[cfg(unix)] let mut desktop_call_ids = std::collections::HashMap::new();
     let reason = loop {
         tokio::select! {
             _ = shutdown.changed() => break "shutdown",
@@ -1467,8 +1468,17 @@ async fn connection(
                     }
                 }
             },
-            Some(result) = desktop_calls.join_next(), if !desktop_calls.is_empty() => {
-                if let Ok(envelope) = result { pending.push_back(envelope); }
+            Some(result) = desktop_calls.join_next_with_id(), if !desktop_calls.is_empty() => {
+                #[cfg(unix)] match result {
+                    Ok((task_id, envelope)) => { desktop_call_ids.remove(&task_id); pending.push_back(envelope); }
+                    Err(error) => {
+                        if let Some(call_id) = desktop_call_ids.remove(&error.id()) {
+                            eprintln!("node {id}: desktop call {call_id} task failed: {error}");
+                            pending.push_back(node_desktop_reply(&id, call_id, Err(serde_json::json!({"code":"internal","message":"desktop request interrupted"}))));
+                        }
+                    }
+                }
+                #[cfg(not(unix))] let _ = result;
             },
             Some(child) = child_events.recv() => {
                 if let Ok(mut guard) = shared.lock() {
@@ -1535,7 +1545,8 @@ async fn connection(
                         if desktop_calls.len() >= 4 {
                             pending.push_back(node_desktop_reply(&id, call.call_id.clone(), Err(serde_json::json!({"code":"busy","message":"too many desktop calls"}))));
                         } else {
-                            desktop_calls.spawn(node_desktop_call(id.clone(), call.clone(), shared.clone(), desktop.clone(), shutdown.clone()));
+                            let task = desktop_calls.spawn(node_desktop_call(id.clone(), call.clone(), shared.clone(), desktop.clone(), shutdown.clone()));
+                            desktop_call_ids.insert(task.id(), call.call_id.clone());
                         }
                         continue;
                     }
@@ -1682,6 +1693,9 @@ fn node_desktop_reply(node: &str, call_id: String, result: Result<serde_json::Va
 #[cfg(unix)]
 async fn node_desktop_call(node: String, call: nova_proto::NodeDesktopCall, shared: Shared, desktop: Arc<Mutex<super::operator::DesktopState>>, mut shutdown: watch::Receiver<bool>) -> Envelope {
     use tokio::io::{AsyncBufReadExt, BufReader};
+    if !matches!(call.op.as_str(), "open" | "wait" | "act" | "close" | "dequeue") {
+        return node_desktop_reply(&node, call.call_id, Err(serde_json::json!({"code":"forbidden","message":"desktop operation forbidden"})));
+    }
     let fail = || serde_json::json!({"code":"internal","message":"desktop request interrupted"});
     let mut args = call.args.as_object().cloned().unwrap_or_default();
     args.insert("action".into(), call.op.clone().into());
@@ -2192,10 +2206,11 @@ async fn control_connection(
                         continue;
                     }
                     #[cfg(unix)]
-                    if matches!(envelope.message, Message::ControlDesktopAnswer(_) | Message::ControlDesktopStop(_)) {
+                    if matches!(envelope.message, Message::ControlDesktopAnswer(_) | Message::ControlDesktopStop(_) | Message::ControlDesktopDequeue(_)) {
                         let actor = format!("control:{id}");
                         let result = match &envelope.message {
                             Message::ControlDesktopAnswer(answer) => super::operator::desktop_answer(&serde_json::json!({"id":envelope.id,"actor":actor,"request_id":answer.request_id,"accept":answer.accept}), &shared, &desktop),
+                            Message::ControlDesktopDequeue(entry) => super::desktop_ops::desktop_dequeue(&serde_json::json!({"id":envelope.id,"actor":actor,"queue_id":entry.queue_id}), &shared, &desktop),
                             Message::ControlDesktopStop(stop) => super::operator::desktop_stop(&serde_json::json!({"id":envelope.id,"actor":actor,"node":stop.node}), &shared, &desktop, &shutdown),
                             _ => unreachable!(),
                         };
@@ -3960,7 +3975,7 @@ mod tests {
             let control = guard.7.get("test").unwrap();
             (control.sender.clone(), control.replaced.clone())
         };
-        let event = Envelope::new("filler", "core", None, Message::ControlDesktopChanged(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![] }));
+        let event = Envelope::new("filler", "core", None, Message::ControlDesktopChanged(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }));
         sender.try_send(event.clone()).unwrap();
         sender.try_send(event.clone()).unwrap();
         broadcast_desktop(&shared, event.message.clone());

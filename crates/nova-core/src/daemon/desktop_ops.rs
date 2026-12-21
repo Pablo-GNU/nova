@@ -257,6 +257,22 @@ fn summarize_desktop(value: &Value) -> Value {
     }
 }
 
+pub(crate) fn desktop_dequeue(request: &Value, shared: &Shared, desktop: &Arc<Mutex<DesktopState>>) -> Value {
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let failure = |code: &str, message: &str| serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}});
+    let Some(queue_id) = request["queue_id"].as_u64() else { return failure("invalid", "missing queue_id"); };
+    let Ok(mut state) = desktop.lock() else { return failure("internal", "desktop state unavailable"); };
+    match state.sessions.dequeue(queue_id) {
+        Ok(crate::services::desktop::Event::Cancelled { node, request_id }) => {
+            set_ticket(&mut state, request_id, TicketState::Cancelled);
+            desktop_changed(shared, &state);
+            if let Err(error) = audit_desktop(shared, request, "dequeue", Some(&node), serde_json::json!({"queue_id":queue_id})) { eprintln!("desktop dequeue audit: {error}"); }
+            serde_json::json!({"id":id,"ok":true})
+        }
+        _ => failure("no_request", "request not found"),
+    }
+}
+
 pub(crate) fn desktop_answer(request: &Value, shared: &Shared, desktop: &Arc<Mutex<DesktopState>>) -> Value {
     use crate::services::desktop::{Error, Event};
     use std::time::Instant;
@@ -438,6 +454,7 @@ pub(super) async fn desktop_request(request: Value, shared: &Shared, desktop: &A
                 let secret: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
                 if state.tickets.values().any(|slot| slot.secret == secret) { let _ = state.sessions.dequeue(ticket); Err(failure("internal", "ticket generation failed")) } else {
                 state.tickets.insert(ticket, Slot { secret: secret.clone(), node: node.into(), state: TicketState::Queued, notify: Arc::new(tokio::sync::Notify::new()), delivered: false, deliveries: 0, terminal_at: None, grant_session: None });
+                desktop_changed(shared, &state);
                 if let Err(error) = audit_desktop(shared, &request, "enqueue", Some(node), serde_json::json!({"ticket":ticket,"position":position})) { eprintln!("desktop enqueue audit: {error}"); }
                 Err(serde_json::json!({"id":id,"ok":true,"queued":true,"ticket":secret,"position":position}))
                 }}

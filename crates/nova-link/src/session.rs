@@ -849,7 +849,7 @@ mod tests {
             (&["node.desktop.result", "desktop.open", "desktop.close", "desktop.screenshot", "desktop.pointer.move", "desktop.pointer.click", "desktop.pointer.scroll", "desktop.key", "desktop.type", "desktop.launch", "desktop.exec"][..], Class::NodeRequest),
             (&["node.desktop.call", "desktop.result", "desktop.screenshot.result", "desktop.exec.stream", "desktop.exec.result"][..], Class::NodeReport),
             (&["control.desktop.request", "control.desktop.changed"][..], Class::ControlPush),
-            (&["control.desktop.answer", "control.desktop.stop", "control.desktop.list"][..], Class::ControlOnly),
+            (&["control.desktop.answer", "control.desktop.stop", "control.desktop.list", "control.desktop.dequeue"][..], Class::ControlOnly),
         ] {
             for kind in kinds {
                 let c = classify(kind);
