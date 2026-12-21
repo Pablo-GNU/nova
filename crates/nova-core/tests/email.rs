@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use nova_core::storage::{EmailAccount, EmailInput, EmailStore, Store};
 
 fn input() -> EmailInput {

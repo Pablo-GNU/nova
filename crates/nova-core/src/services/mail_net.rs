@@ -19,7 +19,7 @@ pub struct NetworkMailTransport {
 
 impl NetworkMailTransport {
     pub fn from_store(store: &EmailStore<'_>, account: EmailAccount) -> Result<Self, MailError> {
-        let password = store.credentials(&account.id).map_err(|_| MailError::Other("No se pudieron leer las credenciales".into()))?;
+        let password = store.credentials(&account.id).map_err(MailError::Other)?;
         Ok(Self { account, password })
     }
 
@@ -30,7 +30,7 @@ impl NetworkMailTransport {
             _ => return Err(MailError::Tls),
         }.map_err(|_| MailError::Tls)?;
         let port = u16::try_from(self.account.smtp_port).map_err(|_| MailError::Unreachable)?;
-        Ok(builder.port(port).credentials(Credentials::new(self.account.username.clone(), self.password.clone())).build())
+        Ok(builder.port(port).timeout(None).credentials(Credentials::new(self.account.username.clone(), self.password.clone())).build())
     }
 
     async fn imap(&self) -> Result<ImapSession, MailError> {
@@ -76,8 +76,40 @@ impl NetworkMailTransport {
     }
 }
 
+fn smtp_code_error(code: Option<u16>, text: String, during_send: bool, io_failure: bool, tls: bool) -> MailError {
+    match code {
+        Some(535 | 534 | 530) => MailError::Auth,
+        Some(550 | 551 | 553 | 554) => MailError::Rejected(text),
+        Some(552) => MailError::TooLarge,
+        _ if during_send && io_failure => MailError::Unknown,
+        _ if tls => MailError::Tls,
+        _ => MailError::Unreachable,
+    }
+}
+
 fn smtp_error(error: lettre::transport::smtp::Error) -> MailError {
-    if error.is_timeout() { MailError::Timeout } else if error.is_tls() { MailError::Tls } else if error.is_permanent() { MailError::Auth } else { MailError::Unreachable }
+    use std::error::Error;
+    if error.is_timeout() { return MailError::Timeout; }
+    let mut source = error.source();
+    let mut io_failure = error.is_timeout();
+    while let Some(err) = source {
+        if err.downcast_ref::<std::io::Error>().is_some() { io_failure = true; }
+        source = err.source();
+    }
+    let text = error.source().map(ToString::to_string).unwrap_or_default();
+    smtp_code_error(error.status().map(u16::from), text, false, io_failure, error.is_tls())
+}
+
+fn smtp_send_error(error: lettre::transport::smtp::Error) -> MailError {
+    use std::error::Error;
+    let mut source = error.source();
+    let mut io_failure = error.is_timeout();
+    while let Some(err) = source {
+        if err.downcast_ref::<std::io::Error>().is_some() { io_failure = true; }
+        source = err.source();
+    }
+    let text = error.source().map(ToString::to_string).unwrap_or_default();
+    smtp_code_error(error.status().map(u16::from), text, true, io_failure || (!error.is_tls() && error.status().is_none()), error.is_tls())
 }
 
 fn imap_error(error: async_imap::error::Error) -> MailError {
@@ -127,12 +159,25 @@ fn parse_message(uid: u32, unseen: bool, bytes: &[u8]) -> Result<RawMail, MailEr
 
 const SEARCH_FETCH: &str = "(UID FLAGS ENVELOPE BODY.PEEK[TEXT]<0.2048>)";
 
-fn matches_client_filter(summary: &MailSummary, q: &SearchQuery) -> bool {
-    [(q.from.as_deref(), summary.from.as_str()), (q.subject.as_deref(), summary.subject.as_str())]
-        .into_iter().all(|(term, value)| term.is_none_or(|term| term.is_ascii() || value.to_lowercase().contains(&term.to_lowercase())))
+fn matches_client_filter(summary: &MailSummary, names: &[String], q: &SearchQuery) -> bool {
+    let from = q.from.as_deref().is_none_or(|term| term.is_ascii() || {
+        let term = term.to_lowercase();
+        summary.from.to_lowercase().contains(&term) || names.iter().any(|name| name.to_lowercase().contains(&term))
+    });
+    from && q.subject.as_deref().is_none_or(|term| term.is_ascii() || summary.subject.to_lowercase().contains(&term.to_lowercase()))
 }
 
-async fn search_messages(session: &mut ImapSession, uids: &str) -> Result<Vec<MailSummary>, MailError> {
+fn logout_in_background(mut session: ImapSession) {
+    tokio::spawn(async move {
+        match tokio::time::timeout(Duration::from_secs(2), session.logout()).await {
+            Ok(Ok(())) => {},
+            Ok(Err(error)) => eprintln!("Error cerrando sesión IMAP: {error}"),
+            Err(_) => eprintln!("Tiempo agotado cerrando sesión IMAP"),
+        }
+    });
+}
+
+async fn search_messages(session: &mut ImapSession, uids: &str, q: &SearchQuery) -> Result<Vec<MailSummary>, MailError> {
     let fetched: Vec<_> = session.uid_fetch(uids, SEARCH_FETCH).await.map_err(imap_error)?.try_collect().await.map_err(imap_error)?;
     Ok(fetched.iter().filter_map(|item| {
         let uid = item.uid?;
@@ -145,13 +190,19 @@ async fn search_messages(session: &mut ImapSession, uids: &str) -> Result<Vec<Ma
         };
         let subject_header = format!("Subject: {}\r\n\r\n", String::from_utf8_lossy(env.subject.as_deref().unwrap_or_default()));
         let parsed = MessageParser::default().parse(subject_header.as_bytes())?;
-        Some(MailSummary {
+        let names: Vec<String> = env.from.as_ref().into_iter().flatten().filter_map(|a| {
+            let name = String::from_utf8_lossy(a.name.as_deref()?);
+            let header = format!("Subject: {name}\r\n\r\n");
+            Some(MessageParser::default().parse(header.as_bytes())?.subject()?.to_owned())
+        }).collect();
+        let summary = MailSummary {
             uid, from: address(&env.from).into_iter().next().unwrap_or_default(), to: address(&env.to),
             subject: parsed.subject().unwrap_or_default().to_owned(),
             date: env.date.as_deref().map(|d| String::from_utf8_lossy(d).into_owned()),
             unseen: !item.flags().any(|f| f == async_imap::types::Flag::Seen),
             snippet: String::from_utf8_lossy(item.text().unwrap_or_default()).chars().take(200).collect(),
-        })
+        };
+        matches_client_filter(&summary, &names, q).then_some(summary)
     }).collect())
 }
 
@@ -170,7 +221,7 @@ impl MailTransport for NetworkMailTransport {
             let mut session = self.imap().await?;
             let names: Vec<_> = session.list(None, Some("*")).await.map_err(imap_error)?.try_collect().await.map_err(imap_error)?;
             let result = names.iter().map(|name| name.name().to_owned()).collect();
-            if let Err(error) = session.logout().await { eprintln!("Error cerrando sesión IMAP: {error}"); }
+            logout_in_background(session);
             Ok(result)
         }).await.map_err(|_| MailError::Timeout)?
     }
@@ -186,10 +237,10 @@ impl MailTransport for NetworkMailTransport {
             uids.truncate(limit.min(50));
             let mut result = if uids.is_empty() { vec![] } else {
                 let set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-                search_messages(&mut session, &set).await?.into_iter().filter(|summary| matches_client_filter(summary, q)).collect::<Vec<_>>()
+                search_messages(&mut session, &set, q).await?
             };
             result.sort_unstable_by(|a, b| b.uid.cmp(&a.uid));
-            if let Err(error) = session.logout().await { eprintln!("Error cerrando sesión IMAP: {error}"); }
+            logout_in_background(session);
             Ok(result)
         }).await.map_err(|_| MailError::Timeout)?
     }
@@ -199,7 +250,7 @@ impl MailTransport for NetworkMailTransport {
             let mut session = self.imap().await?;
             session.select(folder).await.map_err(imap_error)?;
             let raw = fetch_messages(&mut session, &uid.to_string()).await?.into_iter().find(|raw| raw.summary.uid == uid).ok_or(MailError::NotFound)?;
-            if let Err(error) = session.logout().await { eprintln!("Error cerrando sesión IMAP: {error}"); }
+            logout_in_background(session);
             Ok(raw)
         }).await.map_err(|_| MailError::Timeout)?
     }
@@ -209,7 +260,7 @@ impl MailTransport for NetworkMailTransport {
         let from = addresses(parsed.from()).into_iter().next().ok_or_else(|| MailError::Other("Remitente inválido".into()))?;
         let recipients = [parsed.to(), parsed.cc(), parsed.bcc()].into_iter().flat_map(addresses).map(|s| s.parse().map_err(|_| MailError::Other("Dirección de correo inválida".into()))).collect::<Result<Vec<_>, _>>()?;
         let envelope = Envelope::new(Some(from.parse().map_err(|_| MailError::Other("Remitente inválido".into()))?), recipients).map_err(|_| MailError::Other("Destinatario inválido".into()))?;
-        tokio::time::timeout(TIMEOUT, self.smtp()?.send_raw(&envelope, &raw)).await.map_err(|_| MailError::Timeout)?.map_err(smtp_error)?;
+        tokio::time::timeout(TIMEOUT, self.smtp()?.send_raw(&envelope, &raw)).await.map_err(|_| MailError::Unknown)?.map_err(smtp_send_error)?;
         Ok(())
     }
 }
@@ -232,9 +283,25 @@ mod tests {
         let q = SearchQuery { from: Some("JOSÉ".into()), subject: Some("MAÑANA".into()), ..Default::default() };
         assert_eq!(search_criteria(&q).unwrap(), "ALL");
         let mut summary = MailSummary { uid: 1, from: "josé@example.com".into(), to: vec![], subject: "Hasta mañana".into(), date: None, unseen: false, snippet: String::new() };
-        assert!(matches_client_filter(&summary, &q));
+        assert!(matches_client_filter(&summary, &[], &q));
+        summary.from = "sender@example.com".into();
+        assert!(matches_client_filter(&summary, &["José Pérez".into()], &q));
+        assert!(!matches_client_filter(&summary, &["Otra".into()], &q));
         summary.subject = "otro".into();
-        assert!(!matches_client_filter(&summary, &q));
+        assert!(!matches_client_filter(&summary, &["José".into()], &q));
+    }
+
+    #[test]
+    fn smtp_error_codes_and_unknown_delivery() {
+        for code in [530, 534, 535] { assert_eq!(smtp_code_error(Some(code), "bad".into(), true, false, false), MailError::Auth); }
+        for code in [550, 551, 553, 554] {
+            let error = smtp_code_error(Some(code), "destinatario rechazado".into(), true, false, false);
+            assert_eq!(error.user_message(), "El servidor rechazó el correo: destinatario rechazado");
+        }
+        assert_eq!(smtp_code_error(Some(552), String::new(), true, false, false).user_message(), "El mensaje es demasiado grande");
+        assert_eq!(smtp_code_error(None, String::new(), true, true, false).user_message(), "No se sabe si el correo llegó a enviarse; revisa la carpeta Enviados antes de reintentar");
+        assert_eq!(smtp_code_error(None, String::new(), false, true, false), MailError::Unreachable);
+        assert_eq!(smtp_code_error(None, String::new(), true, false, true), MailError::Tls);
     }
 
     #[test]
@@ -250,6 +317,20 @@ mod tests {
         assert_eq!(mail.references.as_deref(), Some("<old@example.com> <older@example.com>"));
         assert!(mail.text.is_none());
         assert_eq!(mail.html.as_deref(), Some("<p>Hola &amp; mundo</p>"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_store_preserves_credential_errors() {
+        use super::super::email_store::EmailInput;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Store::open_in_memory().unwrap();
+        let store = EmailStore::new(&db, dir.path());
+        let account = EmailAccount { id: "x".into(), name: "x".into(), address: "a@example.com".into(), imap_host: "host".into(), imap_port: 993, imap_tls: "tls".into(), smtp_host: "host".into(), smtp_port: 465, smtp_tls: "tls".into(), username: "u".into(), can_read: true, can_send: true, can_reply: true, created_at: 0, updated_at: 0 };
+        store.create(&EmailInput { account: account.clone(), password: Some("password".into()) }).unwrap();
+        std::fs::rename(dir.path().join("secrets.key"), dir.path().join("saved.key")).unwrap();
+        let error = NetworkMailTransport::from_store(&store, account).err().unwrap();
+        assert_eq!(error.user_message(), "Falta la clave de cifrado; las contraseñas guardadas no se pueden leer");
     }
 
     #[tokio::test]
