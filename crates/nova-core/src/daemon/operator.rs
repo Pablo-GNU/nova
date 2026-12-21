@@ -15,6 +15,7 @@ pub enum Op {
     NodeRevoke,
     Exec,
     Fs,
+    Desktop,
     Inventory,
     Session,
     Attention,
@@ -276,6 +277,23 @@ mod server {
                     }
                     if op == Some(Op::Fs) {
                         fs_request(value, &shared, &mut writer, &mut shutdown).await;
+                        break;
+                    }
+                    if op == Some(Op::Desktop) {
+                        let id = value.get("id").cloned().unwrap_or(Value::Null);
+                        let node = value["node"].as_str().unwrap_or("");
+                        let response = match shared.lock() {
+                            Ok(guard) if value["action"] == "open" && !node.is_empty() => {
+                                match guard.0.get_node(node) {
+                                    Err(storage::Error::NotFound { .. }) => serde_json::json!({"id":id,"ok":false,"error":{"code":"not_found","message":format!("node not found: {node}")}}),
+                                    Err(_) => serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"store unavailable"}}),
+                                    Ok(_) => serde_json::json!({"id":id,"ok":false,"error":{"code":"unsupported","message":"desktop control unavailable"}}),
+                                }
+                            }
+                            Ok(_) => serde_json::json!({"id":id,"ok":false,"error":{"code":"unsupported","message":"desktop control unavailable"}}),
+                            Err(_) => serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"store unavailable"}}),
+                        };
+                        let _ = write_json(&mut writer, &response).await;
                         break;
                     }
                     if op == Some(Op::Exec) {

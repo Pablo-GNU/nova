@@ -14,6 +14,22 @@ use std::{
 };
 
 #[tokio::test]
+async fn desktop_open_rejects_unknown_node() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, _store, server, _control) = chat_fixture().await;
+    let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+    let request = serde_json::json!({"id":99,"op":"desktop","action":"open","actor":"mcp","node":"missing","controller":"test — desktop task"});
+    socket.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line).await.unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], 99);
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["error"]["code"], "not_found");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn startup_survives_invalid_settings_and_reports_default() {
     let (tmp, _store, server, mut client) = chat_fixture_prepared(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, |dir| {
         std::fs::write(dir.join("settings.json"), b"invalid json").unwrap();
