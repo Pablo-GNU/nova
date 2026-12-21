@@ -52,20 +52,37 @@ fn resolve_session(process: SessionEnv, systemd: SessionEnv, sockets: SessionEnv
 fn run_command(command: &mut std::process::Command, timeout: std::time::Duration) -> Option<String> {
     use std::{io::Read, process::Stdio, time::Instant};
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = stdout.take(1024 * 1024).read_to_end(&mut bytes).map(|_| bytes);
-        let _ = tx.send(result);
-    });
+    let mut stdout = match child.stdout.take() { Some(stdout) => stdout, None => { let _ = child.kill(); let _ = child.wait(); return None; } };
+    let flags = rustix::fs::fcntl_getfl(&stdout).and_then(|flags| rustix::fs::fcntl_setfl(&stdout, flags | rustix::fs::OFlags::NONBLOCK));
+    if flags.is_err() { let _ = child.kill(); let _ = child.wait(); return None; }
     let deadline = Instant::now() + timeout;
+    let mut bytes = Vec::new();
     loop {
+        let mut buffer = [0; 8192];
+        loop {
+            match stdout.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) if bytes.len() + n <= 1024 * 1024 => bytes.extend_from_slice(&buffer[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                _ => { let _ = child.kill(); let _ = child.wait(); return None; }
+            }
+            if Instant::now() >= deadline { let _ = child.kill(); let _ = child.wait(); return None; }
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() { return None; }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                return rx.recv_timeout(remaining).ok()?.ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                loop {
+                    match stdout.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(n) if bytes.len() + n <= 1024 * 1024 => bytes.extend_from_slice(&buffer[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        _ => return None,
+                    }
+                    if Instant::now() >= deadline { return None; }
+                }
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
             }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
             _ => { let _ = child.kill(); let _ = child.wait(); return None; }
@@ -135,6 +152,13 @@ mod tests {
             None
         });
         assert_eq!(env, SessionEnv::default());
+    }
+
+    #[test]
+    fn completed_probe_does_not_wait_for_descendant_to_close_stdout() {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "sleep 1 & printf 'DISPLAY=:7\\n'"]);
+        assert_eq!(run_command(&mut command, std::time::Duration::from_millis(200)).as_deref(), Some("DISPLAY=:7\n"));
     }
 
     #[test]
