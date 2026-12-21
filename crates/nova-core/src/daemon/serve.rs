@@ -485,6 +485,7 @@ async fn start_with_hello_policy_and_announcements(
     }
     #[cfg(unix)]
     let operator = super::operator::bind(&config.state_dir.join("operator.sock")).await?;
+    crate::services::attention::resolve_stale_desktop(&store, now())?;
     Runtime::new(&store).reset_all_offline(now())?;
     #[cfg(unix)]
     let pairing = Arc::new(super::operator::PairingState {

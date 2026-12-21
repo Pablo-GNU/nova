@@ -14,6 +14,67 @@ use std::{
 };
 
 #[tokio::test]
+async fn desktop_request_publishes_ntfy() {
+    const CHILD: &str = "NOVA_TEST_DESKTOP_NTFY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "desktop_request_publishes_ntfy", "--nocapture"]).env(CHILD, "1").output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
+    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private");
+    std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
+    let (tmp, _store, server, mut control, _node) = session_fixture_screen().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let path = tmp.path().join("state/operator.sock");
+    let mut operator = tokio::net::UnixStream::connect(&path).await.unwrap();
+    operator.write_all(b"{\"id\":1,\"op\":\"desktop\",\"action\":\"open\",\"node\":\"node\",\"controller\":\"tester\"}\n").await.unwrap();
+    let request_id = loop { let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue }; if let Message::ControlDesktopRequest(r) = e.message { break r.request_id; } };
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(4), listener.accept()).await.expect("desktop notification").unwrap();
+    let request = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut bytes = Vec::new();
+        loop {
+            let mut chunk = [0; 1024]; let n = socket.read(&mut chunk).await.unwrap(); assert!(n > 0); bytes.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header = String::from_utf8_lossy(&bytes[..pos]).to_lowercase();
+                let len: usize = header.lines().find_map(|line| line.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+                if bytes.len() >= pos + 4 + len { break String::from_utf8(bytes).unwrap().to_lowercase(); }
+            }
+        }
+    }).await.unwrap();
+    for value in ["post /nova-private http/1.1", "title: nova · node", "priority: high", "tester pide control remoto de node"] { assert!(request.contains(value), "missing {value}: {request}"); }
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    assert_eq!(desktop_call(&path, serde_json::json!({"id":2,"op":"desktop","action":"answer","request_id":request_id,"accept":false})).await["ok"], true);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_stale_attention_is_resolved_on_restart() {
+    use serde_json::json;
+    let (tmp, store, server, mut control, _node) = session_fixture_screen().await;
+    let path = tmp.path().join("state/operator.sock");
+    use tokio::io::AsyncWriteExt;
+    let mut socket = tokio::net::UnixStream::connect(&path).await.unwrap();
+    socket.write_all(format!("{}\n", json!({"id":1,"op":"desktop","action":"open","node":"node","controller":"tester"})).as_bytes()).await.unwrap();
+    loop { let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue }; if matches!(e.message, Message::ControlDesktopRequest(_)) { break; } }
+    let pending = store.list_attention(true).unwrap().into_iter().find(|item| item.detail.as_deref() == Some("tester pide control remoto de node")).unwrap();
+    server.shutdown().await;
+    // Re-create the pending row left by an abrupt process loss, after the graceful shutdown removed it.
+    let (stale, _) = store.upsert_attention(&pending).unwrap();
+    let mut legacy = pending.clone(); legacy.session = "nova.desktop:999".into(); legacy.cwd.clear();
+    let (legacy, _) = store.upsert_attention(&legacy).unwrap();
+    let mut unrelated = pending.clone(); unrelated.session = "nova.desktop:unrelated".into(); unrelated.cwd = "/real/session".into();
+    let (unrelated, _) = store.upsert_attention(&unrelated).unwrap();
+    let restarted = serve::start(Config { state_dir: tmp.path().join("state"), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    assert!(store.get_attention(stale.id).unwrap().resolved_at.is_some());
+    assert!(store.get_attention(legacy.id).unwrap().resolved_at.is_some());
+    assert!(store.get_attention(unrelated.id).unwrap().resolved_at.is_none());
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
 async fn desktop_pending_attention_is_resolved_on_denial_stop_and_timeout() {
     use serde_json::json;
     let (tmp, store, server, mut control, mut node) = session_fixture_screen().await;

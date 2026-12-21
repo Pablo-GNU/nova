@@ -155,7 +155,7 @@ mod server {
         let guard = shared.lock().map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
         let at = now();
         let text = format!("{controller} pide control remoto de {node}");
-        let item = storage::Attention { id: 0, node: node.into(), session: format!("nova.desktop:{request_id}"), kind: "needs_you".into(), title: "Control remoto solicitado".into(), cwd: String::new(), detail: Some(text), question_id: None, options: None, since: at, created_at: at, updated_at: at, resolved_at: None, resolution: None };
+        let item = storage::Attention { id: 0, node: node.into(), session: format!("nova.desktop:{request_id}"), kind: "needs_you".into(), title: "Control remoto solicitado".into(), cwd: crate::services::attention::DESKTOP_REQUEST_MARKER.into(), detail: Some(text), question_id: None, options: None, since: at, created_at: at, updated_at: at, resolved_at: None, resolution: None };
         let (item, _) = guard.0.upsert_attention(&item)?;
         crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]);
         Ok(item.id)
@@ -740,9 +740,22 @@ mod server {
         let _ = write_json(writer, &response).await;
     }
 
+    fn desktop_action_timeout(exec_timeout: Option<u64>) -> std::time::Duration {
+        std::time::Duration::from_secs(exec_timeout.map_or(60, |seconds| seconds.saturating_add(5)))
+    }
+
+    #[test]
+    fn desktop_exec_deadline_honors_resolved_timeout() {
+        use std::time::Duration;
+        assert_eq!(desktop_action_timeout(Some(120)), Duration::from_secs(125));
+        assert_eq!(desktop_action_timeout(Some(3600)), Duration::from_secs(3605));
+        assert_eq!(desktop_action_timeout(Some(60)), Duration::from_secs(65));
+        assert_eq!(desktop_action_timeout(None), Duration::from_secs(60));
+    }
+
     async fn desktop_act(request: &Value, shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, writer: &mut tokio::net::unix::OwnedWriteHalf, shutdown: &mut watch::Receiver<bool>) {
         use crate::services::desktop::Error;
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let fail = |code: &str, message: &str| serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}});
         let Some(node) = request["node"].as_str().filter(|node| !node.is_empty()) else { let _ = write_json(writer, &fail("invalid", "missing node")).await; return; };
@@ -770,10 +783,11 @@ mod server {
         let wire = serde_json::json!({"v":1,"id":task_id,"node":node,"type":kind,"ref":null,"payload":payload});
         let mut envelope = match nova_proto::decode_frame(&wire.to_string()) { Ok(envelope) => envelope, Err(_) => { let _ = write_json(writer, &fail("invalid", "invalid action payload")).await; return; } };
         // Match nova-client's default policy and clamp through the shared proto resolver.
+        let mut exec_timeout = None;
         let output_limit = if let Message::DesktopExec(exec) = &mut envelope.message {
             let policy = nova_proto::NodeLimits { default_timeout_secs: 60, max_timeout_secs: 3600, default_max_output_bytes: 1_048_576, max_output_bytes: 16_777_216 };
             match exec.request.resolve_limits(&policy) {
-                Ok(limits) => { exec.request.max_output_bytes = Some(limits.max_output_bytes); limits.max_output_bytes }
+                Ok(limits) => { exec_timeout = Some(limits.timeout_secs); exec.request.timeout_secs = Some(limits.timeout_secs); exec.request.max_output_bytes = Some(limits.max_output_bytes); limits.max_output_bytes }
                 Err(_) => { let _ = write_json(writer, &fail("invalid", "invalid exec limits")).await; return; }
             }
         } else { 0 };
@@ -793,7 +807,7 @@ mod server {
         };
         let mut streams = Vec::new();
         let mut output_bytes = 0u64;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let deadline = tokio::time::Instant::now() + desktop_action_timeout(exec_timeout);
         let response = loop {
             let received = tokio::select! { _ = shutdown.changed() => return, result = tokio::time::timeout_at(deadline, subscriber.recv()) => result };
             match received {

@@ -5,6 +5,25 @@ use crate::{
 };
 use serde_json::Value;
 
+pub(crate) const DESKTOP_REQUEST_MARKER: &str = "nova.desktop.request.v1";
+
+/// Desktop requests do not survive a core restart. Resolve their durable notices
+/// before the publisher or control clients can observe them as still pending.
+pub(crate) fn resolve_stale_desktop(store: &storage::Store, at: i64) -> storage::Result<()> {
+    store.transaction(|store| {
+        for item in store.list_attention(true)? {
+            let legacy = item.cwd.is_empty() && item.title == "Control remoto solicitado"
+                && item.session.strip_prefix("nova.desktop:").is_some_and(|id| id.parse::<u64>().is_ok());
+            if item.kind == "needs_you" && item.question_id.is_none()
+                && (item.cwd == DESKTOP_REQUEST_MARKER || legacy) {
+                let item = store.resolve_attention(item.id, "expired", at)?;
+                audit_attention(store, &item, "core", "attention.resolve", None, at)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 fn lock_error() -> ServiceError {
     ServiceError {
         code: "internal".into(),
