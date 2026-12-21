@@ -120,7 +120,7 @@ fn classify(t: &str) -> Class {
         | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript"
         | "control.speak.start" | "control.speak.end" => Class::ControlPush,
         "hello" | "hello_ack" | "heartbeat" | "error" => Class::Common,
-        "desktop.result" | "desktop.screenshot.result" | "desktop.exec.stream" | "desktop.exec.result"
+        "node.desktop.call" | "desktop.result" | "desktop.screenshot.result" | "desktop.exec.stream" | "desktop.exec.result"
         | "inventory.report"
         | "exec.stream"
         | "exec.result"
@@ -134,7 +134,7 @@ fn classify(t: &str) -> Class {
         | "session.answer.verified.result"
         | "session.close.result"
         | "attention.event" => Class::NodeReport,
-        "desktop.open" | "desktop.close" | "desktop.screenshot" | "desktop.pointer.move"
+        "node.desktop.result" | "desktop.open" | "desktop.close" | "desktop.screenshot" | "desktop.pointer.move"
         | "desktop.pointer.click" | "desktop.pointer.scroll" | "desktop.key" | "desktop.type"
         | "desktop.launch" | "desktop.exec"
         | "inventory.request" | "exec.request" | "exec.stdin" | "exec.cancel" | "fs.list"
@@ -373,7 +373,7 @@ impl Session {
 
     async fn send_envelope(&mut self, env: &Envelope, scaled: bool) -> Result<(), LinkError> {
         if let Some(p) = &self.peer {
-            if !outbound_allowed(p.role, &classify(env.message.type_name())) {
+            if env.message.type_name() == "node.desktop.call" || !outbound_allowed(p.role, &classify(env.message.type_name())) {
                 return Err(LinkError::AclDenied(format!(
                     "`{}` to a {} peer",
                     env.message.type_name(),
@@ -846,8 +846,8 @@ mod tests {
     #[test]
     fn desktop_direction_acl() {
         for (kinds, expected) in [
-            (&["desktop.open", "desktop.close", "desktop.screenshot", "desktop.pointer.move", "desktop.pointer.click", "desktop.pointer.scroll", "desktop.key", "desktop.type", "desktop.launch", "desktop.exec"][..], Class::NodeRequest),
-            (&["desktop.result", "desktop.screenshot.result", "desktop.exec.stream", "desktop.exec.result"][..], Class::NodeReport),
+            (&["node.desktop.result", "desktop.open", "desktop.close", "desktop.screenshot", "desktop.pointer.move", "desktop.pointer.click", "desktop.pointer.scroll", "desktop.key", "desktop.type", "desktop.launch", "desktop.exec"][..], Class::NodeRequest),
+            (&["node.desktop.call", "desktop.result", "desktop.screenshot.result", "desktop.exec.stream", "desktop.exec.result"][..], Class::NodeReport),
             (&["control.desktop.request", "control.desktop.changed"][..], Class::ControlPush),
             (&["control.desktop.answer", "control.desktop.stop", "control.desktop.list"][..], Class::ControlOnly),
         ] {

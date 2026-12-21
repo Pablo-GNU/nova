@@ -310,6 +310,29 @@ async fn role_comes_from_certificate_not_hello() {
 }
 
 #[tokio::test]
+async fn node_desktop_role_direction() {
+    let w = world();
+    let (mut node, mut core, _) = setup(&w, "n", PkiRole::Node, hello("n", 0, None)).await;
+    let call = nova_proto::Message::NodeDesktopCall(nova_proto::NodeDesktopCall { call_id: "c".into(), caller: "gentle-shell n".into(), op: "wait".into(), args: serde_json::json!({"ticket":"t"}) });
+    let result = nova_proto::Message::NodeDesktopResult(nova_proto::NodeDesktopResult { call_id: "c".into(), ok: true, result: Some(serde_json::json!({})), error: None });
+    node.send(&env("call", call.clone())).await.unwrap();
+    assert!(matches!(core.next().await.unwrap(), Event::Message(e) if e.id == "call"));
+    core.send(&env("result", result.clone())).await.unwrap();
+    assert!(matches!(node.next().await.unwrap(), Event::Message(e) if e.id == "result"));
+    node.send(&env("bad", result.clone())).await.unwrap();
+    node.send(&env("hb", hb())).await.unwrap();
+    assert!(matches!(core.next().await.unwrap(), Event::Message(e) if e.id == "hb"));
+    expect_error(&mut node, ErrorCode::Unauthorized, "bad").await;
+    assert!(matches!(core.send(&env("bad2", call.clone())).await, Err(LinkError::AclDenied(_))));
+    let (mut control, mut core, _) = setup(&w, "n", PkiRole::Control, control_hello("n")).await;
+    control.send(&env("bad3", call)).await.unwrap();
+    control.send(&env("hb", hb())).await.unwrap();
+    assert!(matches!(core.next().await.unwrap(), Event::Message(e) if e.id == "hb"));
+    expect_error(&mut control, ErrorCode::Unauthorized, "bad3").await;
+    assert!(matches!(core.send(&env("bad4", result)).await, Err(LinkError::AclDenied(_))));
+}
+
+#[tokio::test]
 async fn desktop_role_direction() {
     let w = world();
     let (mut node, mut core, _) = setup(&w, "n", PkiRole::Node, hello("n", 0, None)).await;

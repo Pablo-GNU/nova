@@ -284,6 +284,8 @@ impl Envelope {
                     || asks.len() > MAX_PUSH_ASKS
                     || asks.iter().any(|ask| invalid_options(&ask.options))
             }),
+            Message::NodeDesktopCall(r) => r.call_id.is_empty() || r.caller.is_empty() || !matches!(r.op.as_str(), "open" | "wait" | "act" | "close" | "dequeue") || !r.args.is_object(),
+            Message::NodeDesktopResult(r) => r.call_id.is_empty() || if r.ok { r.result.is_none() || r.error.is_some() } else { r.error.is_none() || r.result.is_some() } || r.result.as_ref().and_then(|v| v.get("png")).and_then(Value::as_str).is_some_and(|png| png.len() > MAX_DESKTOP_SCREENSHOT_BASE64_BYTES),
             Message::DesktopOpen(r) => r.session.is_empty() || r.controller.is_empty() || !r.purple_border,
             Message::DesktopClose(r) => r.session.is_empty(),
             Message::DesktopScreenshot(r) => r.session.is_empty() || r.max_dimension == Some(0),
