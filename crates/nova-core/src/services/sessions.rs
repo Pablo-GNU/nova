@@ -256,6 +256,7 @@ mod tests {
             guard.1.insert(
                 "node".into(),
                 SessionEntry {
+                    screen: None,
                     sender,
                     replaced: Arc::new(tokio::sync::Notify::new()),
                     revoked: Arc::new(tokio::sync::Notify::new()),

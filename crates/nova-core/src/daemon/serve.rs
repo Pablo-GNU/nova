@@ -93,6 +93,10 @@ pub struct ServeHandle {
     cancelled_turn: Arc<std::sync::atomic::AtomicBool>,
     brain_restart_observed: Arc<Notify>,
     model_panic: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(unix)]
+    desktop: Arc<Mutex<super::operator::DesktopState>>,
+    #[cfg(unix)]
+    desktop_tick: watch::Sender<Duration>,
 }
 
 /// Dispatch decision and its bounded, non-blocking result stream when accepted.
@@ -172,6 +176,22 @@ impl ServeHandle {
         let hook = &guard.7.get(id).expect("control connected").lag_test;
         hook.fill_on_withdrawal.store(true, std::sync::atomic::Ordering::SeqCst);
         hook.pending_observed.clone()
+    }
+
+    /// Test hook for desktop expiry timing.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn set_desktop_expiry_for_test(&self, idle: Duration, tick: Duration) {
+        assert!(!tick.is_zero());
+        self.desktop.lock().unwrap().set_idle_limit(idle);
+        self.desktop_tick.send_replace(tick);
+    }
+
+    /// Test hook for the desktop confirmation deadline.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn set_desktop_pending_for_test(&self, pending: Duration) {
+        self.desktop.lock().unwrap().set_pending_limit(pending);
     }
 
     /// Test hook for shortening the inventory response deadline.
@@ -562,6 +582,12 @@ async fn start_with_hello_policy_and_announcements(
     let next_connection = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let announcement_idle = announcements.idle;
     for listener in &listeners { eprintln!("listening on {}", listener.local_addr()?); }
+    #[cfg(unix)]
+    let desktop = Arc::new(Mutex::new(super::operator::DesktopState::default()));
+    #[cfg(unix)]
+    let handle_desktop = desktop.clone();
+    #[cfg(unix)]
+    let (desktop_tick, desktop_tick_rx) = watch::channel(Duration::from_secs(5));
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
         let worker_hub = turns.clone();
@@ -667,6 +693,7 @@ async fn start_with_hello_policy_and_announcements(
         #[cfg(unix)]
         {
             let operator_shared = shared.clone();
+            tasks.spawn(super::operator::desktop_expiry_worker(shared.clone(), desktop.clone(), desktop_tick_rx, shutdown.clone()));
             let brain_watch = brain_watch.clone();
             let brain_status = brain_status.clone();
             let brain_override = brain_override.clone();
@@ -680,7 +707,7 @@ async fn start_with_hello_policy_and_announcements(
                     tokio::select! {
                         _ = operator_shutdown.changed() => break,
                         result = operator.accept() => match result {
-                            Ok((stream, _)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_status.clone(), brain_override.clone(), speech.clone())); },
+                            Ok((stream, _)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_status.clone(), brain_override.clone(), speech.clone(), desktop.clone())); },
                             Err(e) => {
                                 if last_log.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(1)) {
                                     eprintln!("operator accept: {e}");
@@ -801,6 +828,10 @@ async fn start_with_hello_policy_and_announcements(
         cancelled_turn: handle_cancelled_turn,
         brain_restart_observed: handle_brain_restart_observed,
         model_panic,
+        #[cfg(unix)]
+        desktop: handle_desktop,
+        #[cfg(unix)]
+        desktop_tick,
     })
 }
 
@@ -815,6 +846,7 @@ fn next_accept_delay(delay: Duration, success: bool) -> Duration {
 }
 
 pub(crate) struct SessionEntry {
+    pub(crate) screen: Option<nova_proto::Screen>,
     pub(crate) sender: mpsc::Sender<Envelope>,
     pub(crate) replaced: Arc<Notify>,
     pub(crate) revoked: Arc<Notify>,
@@ -1351,6 +1383,7 @@ async fn connection(
         guard.1.insert(
             id.clone(),
             SessionEntry {
+                screen: caps.and_then(|caps| caps.screen),
                 sender,
                 replaced: replaced.clone(),
                 revoked: revoked.clone(),
@@ -1473,7 +1506,7 @@ async fn connection(
                         }
                         if let Some(task_id) = &e.r#ref {
                             if guard.0.get_task(task_id).is_ok_and(|task| task.node_id == e.node && (!matches!(&e.message, Message::InventoryReport(_)) || task.kind == "inventory.request")) {
-                                let terminal = matches!(&e.message, Message::ExecResult(_) | Message::FsStatResult(_) | Message::Error(_) | Message::SessionListResult(_) | Message::SessionOpenResult(_) | Message::SessionSendResult(_) | Message::SessionReadResult(_) | Message::SessionAnswerResult(_) | Message::SessionAnswerVerifiedResult(_) | Message::SessionCloseResult(_))
+                                let terminal = matches!(&e.message, Message::ExecResult(_) | Message::FsStatResult(_) | Message::Error(_) | Message::SessionListResult(_) | Message::SessionOpenResult(_) | Message::SessionSendResult(_) | Message::SessionReadResult(_) | Message::SessionAnswerResult(_) | Message::SessionAnswerVerifiedResult(_) | Message::SessionCloseResult(_) | Message::DesktopResult(_) | Message::DesktopScreenshotResult(_) | Message::DesktopExecResult(_))
                                     || matches!(&e.message, Message::FsResult(result) if result.last)
                                     || (matches!(&e.message, Message::InventoryReport(_)) && guard.0.get_task(task_id).is_ok_and(|task| task.kind == "inventory.request"));
                                 if terminal && matches!(result, Ok(false)) {
@@ -2955,6 +2988,10 @@ fn child_allowed(store: &Store, parent: &str, envelope: &Envelope) -> storage::R
             | Message::SessionAnswerResult(_)
             | Message::SessionAnswerVerifiedResult(_)
             | Message::SessionCloseResult(_)
+            | Message::DesktopResult(_)
+            | Message::DesktopScreenshotResult(_)
+            | Message::DesktopExecStream(_)
+            | Message::DesktopExecResult(_)
             | Message::Error(_)
     ) {
         return Ok(false);
@@ -3219,6 +3256,9 @@ fn process_inbound_authorized(
         | Message::SessionAnswerResult(_)
         | Message::SessionAnswerVerifiedResult(_)
         | Message::SessionCloseResult(_) => (storage::TaskState::Done, None, serde_json::json!({})),
+        Message::DesktopResult(result) => (if result.ok { storage::TaskState::Done } else { storage::TaskState::Failed }, None, serde_json::json!({})),
+        Message::DesktopScreenshotResult(_) => (storage::TaskState::Done, None, serde_json::json!({})),
+        Message::DesktopExecResult(result) => (if result.result.exit_code == Some(0) && !result.result.timed_out && !result.result.cancelled { storage::TaskState::Done } else { storage::TaskState::Failed }, result.result.exit_code, serde_json::json!({})),
         Message::Error(error) => (
             storage::TaskState::Failed,
             None,
@@ -3953,7 +3993,7 @@ mod tests {
             let (old, _old_rx) = mpsc::channel(1);
             let (current, _current_rx) = mpsc::channel(1);
             let mut sessions = HashMap::new();
-            sessions.insert("parent".into(), SessionEntry { sender: current.clone(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), announced: HashSet::new(), child_online: mpsc::unbounded_channel().0 });
+            sessions.insert("parent".into(), SessionEntry { screen: None, sender: current.clone(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), announced: HashSet::new(), child_online: mpsc::unbounded_channel().0 });
             let report = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"report","node":"parent/wsl","type":"inventory.report","ref":null,"payload":{"hostname":"wsl","os":"linux","os_version":"1","arch":"x","user":"u","cpu_cores":1,"ram_total_bytes":2,"disk_total_bytes":3,"ips":[],"tools":[]}}).to_string()).unwrap();
             assert!(session_inbound(&store, &sessions, &old.downgrade(), "parent", &report).is_none());
             assert_eq!(store.get_node("parent/wsl").unwrap().status, NodeStatus::Offline);

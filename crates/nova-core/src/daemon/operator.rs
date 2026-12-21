@@ -15,6 +15,7 @@ pub enum Op {
     NodeRevoke,
     Exec,
     Fs,
+    Desktop,
     Inventory,
     Session,
     Attention,
@@ -136,6 +137,48 @@ mod server {
         actor: Option<String>,
     }
 
+    #[derive(Default)]
+    pub(crate) struct DesktopState {
+        sessions: crate::services::desktop::DesktopSessions,
+        waiters: std::collections::HashMap<u64, tokio::sync::oneshot::Sender<crate::services::desktop::Event>>,
+        opening: std::collections::HashMap<u64, (u64, Option<nova_proto::DesktopCloseReason>)>,
+    }
+
+    impl DesktopState {
+        pub(crate) fn set_idle_limit(&mut self, idle: std::time::Duration) { self.sessions.set_idle_limit(idle); }
+        pub(crate) fn set_pending_limit(&mut self, pending: std::time::Duration) { self.sessions.set_pending_limit(pending); }
+    }
+
+    struct PendingDesktop {
+        state: Arc<Mutex<DesktopState>>,
+        id: u64,
+    }
+    impl Drop for PendingDesktop {
+        fn drop(&mut self) {
+            if let Ok(mut state) = self.state.lock() {
+                if state.waiters.remove(&self.id).is_some() {
+                    let _ = state.sessions.answer(self.id, false, std::time::Instant::now());
+                }
+                state.opening.retain(|_, (request_id, _)| *request_id != self.id);
+            }
+        }
+    }
+
+    struct AcceptedDesktop {
+        state: Arc<Mutex<DesktopState>>,
+        node: String,
+        token: Option<String>,
+    }
+    impl Drop for AcceptedDesktop {
+        fn drop(&mut self) {
+            if let Some(token) = self.token.take() {
+                if let Ok(mut state) = self.state.lock() {
+                    let _ = state.sessions.close(&self.node, Some(&token), std::time::Instant::now());
+                }
+            }
+        }
+    }
+
     pub(crate) struct PairingState {
         pub store: Mutex<Store>,
         pub ca: nova_pki::Ca,
@@ -216,6 +259,7 @@ mod server {
         brain_status: watch::Receiver<crate::brain::supervisor::BrainStatus>,
         brain_override: Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
         speech: Arc<crate::services::speech::SpeechService>,
+        desktop: Arc<Mutex<DesktopState>>,
     ) {
         match stream.peer_cred() {
             Ok(cred) if same_uid(cred.uid(), rustix::process::geteuid().as_raw()) => {}
@@ -278,6 +322,10 @@ mod server {
                         fs_request(value, &shared, &mut writer, &mut shutdown).await;
                         break;
                     }
+                    if op == Some(Op::Desktop) {
+                        desktop_request(value, &shared, &desktop, &mut writer, &mut shutdown).await;
+                        break;
+                    }
                     if op == Some(Op::Exec) {
                         match serde_json::from_value::<OperatorExec>(value) {
                             Ok(request) => exec(request, &shared, &mut writer, &mut shutdown).await,
@@ -317,6 +365,393 @@ mod server {
         let mut bytes = serde_json::to_vec(value)?;
         bytes.push(b'\n');
         writer.write_all(&bytes).await
+    }
+
+    fn audit_desktop(shared: &Shared, request: &Value, action: &str, node: Option<&str>, params: Value) -> storage::Result<()> {
+        let guard = shared.lock().map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
+        guard.0.append_audit(&storage::NewAuditEntry { ts: now(), actor: request["actor"].as_str().unwrap_or("operator").into(), action: format!("desktop.{action}"), target_node: node.map(str::to_owned), params_json: params.to_string(), outcome: "ok".into() })?;
+        Ok(())
+    }
+
+    fn summarize_desktop(value: &Value) -> Value {
+        use sha2::{Digest, Sha256};
+        match value {
+            Value::String(text) => { let hash = format!("{:x}", Sha256::digest(text.as_bytes())); serde_json::json!({"sha256": &hash[..16], "chars":text.chars().count()}) }
+            Value::Array(values) => Value::Array(values.iter().map(summarize_desktop).collect()),
+            Value::Object(values) => Value::Object(values.iter().filter(|(key, _)| key.as_str() != "token").map(|(key, value)| (key.clone(), summarize_desktop(value))).collect()),
+            _ => value.clone(),
+        }
+    }
+
+    async fn desktop_request(request: Value, shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, writer: &mut tokio::net::unix::OwnedWriteHalf, shutdown: &mut watch::Receiver<bool>) {
+        use crate::services::desktop::{Error, Event};
+        use std::time::{Duration, Instant};
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let failure = |code: &str, message: &str| serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}});
+        let action = request["action"].as_str().unwrap_or("");
+        if action == "list" {
+            let response = match desktop.lock() {
+                Ok(state) => {
+                    let (pending, sessions) = state.sessions.list();
+                    serde_json::json!({"id":id,"ok":true,"pending":pending.into_iter().map(|(node, request_id)| serde_json::json!({"node":node,"request_id":request_id})).collect::<Vec<_>>(),"sessions":sessions.into_iter().map(|(node, session_id)| serde_json::json!({"node":node,"session_id":session_id})).collect::<Vec<_>>()})
+                }
+                Err(_) => failure("internal", "desktop state unavailable"),
+            };
+            let _ = write_json(writer, &response).await;
+            return;
+        }
+        if action == "answer" {
+            let response = if let (Some(request_id), Some(accept)) = (request["request_id"].as_u64(), request["accept"].as_bool()) {
+                match desktop.lock() {
+                    Ok(mut state) => match state.sessions.answer(request_id, accept, Instant::now()) {
+                        Ok(event) => {
+                            if let Some(waiter) = state.waiters.remove(&request_id) {
+                                if let Event::Accepted { session_id, .. } = &event { state.opening.insert(*session_id, (request_id, None)); }
+                                match waiter.send(event) {
+                                    Ok(()) => serde_json::json!({"id":id,"ok":true}),
+                                    Err(Event::Accepted { node, token, session_id, .. }) => { state.opening.remove(&session_id); let _ = state.sessions.close(&node, Some(&token), Instant::now()); failure("no_request", "requester disconnected") },
+                                    Err(_) => failure("no_request", "requester disconnected"),
+                                }
+                            } else { failure("no_request", "request not found") }
+                        }
+                        Err(Error::NoRequest) => failure("no_request", "request not found"),
+                        Err(_) => failure("internal", "answer failed"),
+                    },
+                    Err(_) => failure("internal", "desktop state unavailable"),
+                }
+            } else { failure("invalid", "missing request_id or accept") };
+            if response["ok"] == true { let _ = audit_desktop(shared, &request, "answer", None, serde_json::json!({"request_id":request["request_id"],"accept":request["accept"]})); }
+            let _ = write_json(writer, &response).await;
+            return;
+        }
+        if action == "act" {
+            desktop_act(&request, shared, desktop, writer, shutdown).await;
+            return;
+        }
+        if matches!(action, "close" | "stop") {
+            desktop_close(&request, shared, desktop, writer, shutdown).await;
+            return;
+        }
+        let Some(node) = request["node"].as_str().filter(|n| !n.is_empty()).filter(|_| action == "open") else {
+            let _ = write_json(writer, &failure("unsupported", "desktop control unavailable")).await;
+            return;
+        };
+        let check = match shared.lock() {
+            Ok(guard) => match guard.0.get_node(node) {
+                Err(storage::Error::NotFound { .. }) => Some(failure("not_found", &format!("node not found: {node}"))),
+                Err(_) => Some(failure("internal", "store unavailable")),
+                Ok(target) if target.status != NodeStatus::Online => Some(failure("offline", "node is offline")),
+                Ok(target) => {
+                    if let Some(session) = guard.1.get(node).filter(|session| !session.sender.is_closed()) {
+                        if session.screen.is_none() { Some(failure("no_screen", "node has no screen")) } else { None }
+                    } else if target.parent_id.as_deref().and_then(|parent| guard.1.get(parent)).is_some_and(|session| !session.sender.is_closed()) {
+                        Some(failure("no_screen", "node has no screen"))
+                    } else {
+                        Some(failure("offline", "node is offline"))
+                    }
+                }
+            },
+            Err(_) => Some(failure("internal", "store unavailable")),
+        };
+        if let Some(response) = check { let _ = write_json(writer, &response).await; return; }
+        let pending = match desktop.lock() {
+            Ok(mut state) => match state.sessions.request(node, request["controller"].as_str().unwrap_or("operator"), request["actor"].as_str().unwrap_or("operator"), Instant::now()) {
+                Ok((request_id, _)) => {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    state.waiters.insert(request_id, tx);
+                    Ok((request_id, rx, state.sessions.pending_limit()))
+                }
+                Err(Error::Busy) => Err(failure("busy", "desktop session already exists")),
+                Err(_) => Err(failure("internal", "desktop request failed")),
+            },
+            Err(_) => Err(failure("internal", "desktop state unavailable")),
+        };
+        let (request_id, rx, pending_limit) = match pending { Ok(pending) => pending, Err(response) => { let _ = write_json(writer, &response).await; return; } };
+        let _pending = PendingDesktop { state: desktop.clone(), id: request_id };
+        if let Err(error) = audit_desktop(shared, &request, "request", Some(node), serde_json::json!({"request_id":request_id,"controller":summarize_desktop(&request["controller"])})) {
+            eprintln!("desktop request audit: {error}");
+            let _ = write_json(writer, &failure("internal", "desktop audit unavailable")).await;
+            return;
+        }
+        let event = tokio::select! {
+            _ = shutdown.changed() => return,
+            result = tokio::time::timeout(pending_limit, rx) => result,
+        };
+        let response = match event {
+            Ok(Ok(Event::Accepted { token, session_id, .. })) => {
+                let mut accepted = AcceptedDesktop { state: desktop.clone(), node: node.into(), token: Some(token) };
+                if let Err(error) = audit_desktop(shared, &request, "open", Some(node), serde_json::json!({"session_id":session_id})) {
+                    eprintln!("desktop open audit: {error}");
+                    let _ = write_json(writer, &failure("internal", "desktop audit unavailable")).await;
+                    return;
+                }
+                let mut random = [0u8; 16];
+                if getrandom::fill(&mut random).is_err() {
+                    failure("internal", "task id generation failed")
+                } else {
+                    let task_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+                    let session = session_id.to_string();
+                    let controller: String = request["controller"].as_str().unwrap_or("operator").chars().take(200).collect();
+                    let envelope = Envelope::new(task_id.clone(), node.to_owned(), None, Message::DesktopOpen(nova_proto::DesktopOpen { session: session.clone(), controller, purple_border: true }));
+                    let dispatched = tokio::select! {
+                        _ = shutdown.changed() => return,
+                        result = dispatch(shared, DispatchRequest { task_id, node_id: node.into(), kind: "desktop.open".into(), request_json: serde_json::to_string(&envelope).expect("serialize envelope"), queue_ttl_secs: None }, envelope, request["actor"].as_str().unwrap_or("operator")) => result,
+                    };
+                    match dispatched {
+                        Ok(result) => match (result.outcome, result.subscriber) {
+                            (Dispatch::Rejected { code, message }, _) => serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}}),
+                            (Dispatch::Deliver(_), Some(mut subscriber)) => {
+                                let received = tokio::select! {
+                                    _ = shutdown.changed() => return,
+                                    result = tokio::time::timeout(Duration::from_secs(30), subscriber.recv()) => result,
+                                };
+                                match received {
+                                    Ok(Some(envelope)) => match envelope.message {
+                                        Message::DesktopResult(result) if result.session == session && result.ok => {
+                                            let stopped = desktop.lock().map_err(|_| ()).map(|mut state| {
+                                                let reason = state.opening.remove(&session_id).and_then(|(_, reason)| reason);
+                                                if state.sessions.is_active(node, session_id, Instant::now()) { None } else { Some(reason.unwrap_or(nova_proto::DesktopCloseReason::Expired)) }
+                                            });
+                                            match stopped {
+                                                Ok(Some(reason)) => {
+                                                    accepted.token.take();
+                                                    let shared = shared.clone();
+                                                    let node = node.to_owned();
+                                                    let actor = request["actor"].as_str().unwrap_or("operator").to_owned();
+                                                    let mut shutdown = shutdown.clone();
+                                                    tokio::spawn(async move {
+                                                        if let Err(error) = dispatch_desktop_close(&shared, &node, session_id, reason, &actor, &mut shutdown).await { eprintln!("desktop stopped open close {node}: {error}"); }
+                                                    });
+                                                    let _ = write_json(writer, &failure("stopped", "desktop session stopped")).await;
+                                                    return;
+                                                }
+                                                Err(_) => {
+                                                    let _ = write_json(writer, &failure("internal", "desktop state unavailable")).await;
+                                                    return;
+                                                }
+                                                Ok(None) => {}
+                                            }
+                                            let response = serde_json::json!({"id":id,"ok":true,"token":accepted.token.as_deref().unwrap()});
+                                            if write_json(writer, &response).await.is_ok() {
+                                                accepted.token.take();
+                                            } else {
+                                                if let Some(token) = accepted.token.take() {
+                                                    if let Ok(mut state) = desktop.lock() { let _ = state.sessions.close(node, Some(&token), Instant::now()); }
+                                                }
+                                                let _ = dispatch_desktop_close(shared, node, session_id, nova_proto::DesktopCloseReason::Done, request["actor"].as_str().unwrap_or("operator"), shutdown).await;
+                                            }
+                                            return;
+                                        },
+                                        Message::Error(error) => serde_json::json!({"id":id,"ok":false,"error":{"code":error.code,"message":error.message}}),
+                                        _ => failure("internal", "invalid desktop open result"),
+                                    },
+                                    Err(_) => failure("timeout", "desktop open timed out"),
+                                    _ => failure("internal", "desktop subscriber closed"),
+                                }
+                            }
+                            _ => failure("offline", "node is offline"),
+                        },
+                        Err(_) => failure("internal", "desktop dispatch failed"),
+                    }
+                }
+            },
+            Ok(Ok(Event::Denied { .. })) => failure("denied", "desktop request denied"),
+            Ok(Ok(Event::TimedOut { .. })) | Err(_) => failure("timed_out", "desktop request timed out"),
+            _ => failure("internal", "desktop request interrupted"),
+        };
+        let _ = write_json(writer, &response).await;
+    }
+
+    pub(crate) async fn desktop_expiry_worker(shared: Shared, desktop: Arc<Mutex<DesktopState>>, mut tick: watch::Receiver<std::time::Duration>, mut shutdown: watch::Receiver<bool>) {
+        use crate::services::desktop::Event;
+        let mut jobs = tokio::task::JoinSet::new();
+        loop {
+            let delay = *tick.borrow_and_update();
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                result = tick.changed() => if result.is_err() { break; },
+                _ = tokio::time::sleep(delay) => {
+                    let events = match desktop.lock() {
+                        Ok(mut state) => {
+                            let now = std::time::Instant::now();
+                            let mut events = state.sessions.expire_pending(now);
+                            events.extend(state.sessions.expire_idle(now));
+                            for event in &events {
+                                if let Event::Closed { session_id, .. } = event {
+                                    if let Some((_, reason)) = state.opening.get_mut(session_id) { *reason = Some(nova_proto::DesktopCloseReason::Expired); }
+                                }
+                                if let Event::TimedOut { request_id, node } = event {
+                                    if let Some(waiter) = state.waiters.remove(request_id) { let _ = waiter.send(Event::TimedOut { request_id: *request_id, node: node.clone() }); }
+                                }
+                            }
+                            events.into_iter().map(|event| { let opening = matches!(&event, Event::Closed { session_id, .. } if state.opening.contains_key(session_id)); (event, opening) }).collect::<Vec<_>>()
+                        }
+                        Err(error) => { eprintln!("desktop expiry state: {error}"); continue; }
+                    };
+                    for (event, opening) in events {
+                        if let Event::Closed { node, session_id, .. } = event {
+                            let shared = shared.clone();
+                            let mut shutdown = shutdown.clone();
+                            jobs.spawn(async move {
+                                let audit = serde_json::json!({"actor":"core"});
+                                if let Err(error) = audit_desktop(&shared, &audit, "expire", Some(&node), serde_json::json!({"session_id":session_id})) { eprintln!("desktop expiry audit: {error}"); }
+                                if !opening { if let Err(error) = dispatch_desktop_close(&shared, &node, session_id, nova_proto::DesktopCloseReason::Expired, "core", &mut shutdown).await { eprintln!("desktop expiry close {node}: {error}"); } }
+                            });
+                        }
+                    }
+                }
+                Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
+            }
+        }
+        while jobs.join_next().await.is_some() {}
+    }
+
+    async fn dispatch_desktop_close(shared: &Shared, node: &str, session_id: u64, reason: nova_proto::DesktopCloseReason, actor: &str, shutdown: &mut watch::Receiver<bool>) -> Result<(), &'static str> {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|_| "internal")?;
+        let task_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let session = session_id.to_string();
+        let envelope = Envelope::new(task_id.clone(), node.to_owned(), None, Message::DesktopClose(nova_proto::DesktopClose { session: session.clone(), reason }));
+        let result = tokio::select! { _ = shutdown.changed() => return Err("shutdown"), result = dispatch(shared, DispatchRequest { task_id, node_id:node.into(), kind:"desktop.close".into(), request_json:serde_json::to_string(&envelope).expect("serialize envelope"), queue_ttl_secs:None }, envelope, actor) => result.map_err(|_| "internal")? };
+        let mut subscriber = match (result.outcome, result.subscriber) { (Dispatch::Deliver(_), Some(rx)) => rx, _ => return Err("offline") };
+        let received = tokio::select! { _ = shutdown.changed() => return Err("shutdown"), result = tokio::time::timeout(std::time::Duration::from_secs(30), subscriber.recv()) => result };
+        match received { Ok(Some(envelope)) if matches!(envelope.message, Message::DesktopResult(ref result) if result.session == session && result.ok) => Ok(()), Err(_) => Err("timeout"), _ => Err("internal") }
+    }
+
+    async fn desktop_close(request: &Value, shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, writer: &mut tokio::net::unix::OwnedWriteHalf, shutdown: &mut watch::Receiver<bool>) {
+        use crate::services::desktop::{Error, Event};
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let fail = |code: &str, message: &str| serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}});
+        let action = request["action"].as_str().unwrap_or("");
+        let node = request["node"].as_str().filter(|n| !n.is_empty());
+        if action == "close" && node.is_none() { let _ = write_json(writer, &fail("invalid", "missing node")).await; return; }
+        if action == "stop" && request.get("node").is_some_and(|v| !v.is_null() && node.is_none()) { let _ = write_json(writer, &fail("invalid", "invalid node")).await; return; }
+        let events = desktop.lock().map_err(|_| ()).map(|mut state| {
+            if action == "close" { state.sessions.close(node.unwrap(), request["token"].as_str(), std::time::Instant::now()).map(|event| vec![event]) }
+            else {
+                let events = state.sessions.emergency_stop(node);
+                for event in &events {
+                    if let Event::Closed { session_id, .. } = event {
+                        if let Some((_, reason)) = state.opening.get_mut(session_id) { *reason = Some(nova_proto::DesktopCloseReason::EmergencyStop); }
+                    }
+                    if let Event::Denied { request_id, node } = event {
+                        if let Some(waiter) = state.waiters.remove(request_id) { let _ = waiter.send(Event::Denied { node: node.clone(), request_id: *request_id }); }
+                    }
+                }
+                Ok(events.into_iter().filter(|event| !matches!(event, Event::Closed { session_id, .. } if state.opening.contains_key(session_id))).collect())
+            }
+        });
+        let events = match events {
+            Ok(Ok(events)) => events,
+            Ok(Err(Error::Forbidden)) => { let _ = write_json(writer, &fail("forbidden", "invalid token")).await; return; }
+            Ok(Err(Error::NoSession)) => { let _ = write_json(writer, &fail("no_session", "no active session")).await; return; }
+            _ => { let _ = write_json(writer, &fail("internal", "desktop state unavailable")).await; return; }
+        };
+        if action == "stop" {
+            for event in events {
+                if let Event::Closed { node, session_id, .. } = event {
+                    let shared = shared.clone();
+                    let mut shutdown = shutdown.clone();
+                    let actor = request["actor"].as_str().unwrap_or("operator").to_owned();
+                    tokio::spawn(async move {
+                        match tokio::time::timeout(std::time::Duration::from_secs(2), dispatch_desktop_close(&shared, &node, session_id, nova_proto::DesktopCloseReason::EmergencyStop, &actor, &mut shutdown)).await {
+                            Ok(Ok(())) => {},
+                            Ok(Err(error)) => eprintln!("desktop emergency close {node}: {error}"),
+                            Err(_) => eprintln!("desktop emergency close {node}: timeout"),
+                        }
+                    });
+                }
+            }
+            if let Err(error) = audit_desktop(shared, request, action, node, serde_json::json!({})) { eprintln!("desktop stop audit: {error}"); }
+            let _ = write_json(writer, &serde_json::json!({"id":id,"ok":true})).await;
+            return;
+        }
+        let mut failure = None;
+        for event in events {
+            if let Event::Closed { node, session_id, reason } = event {
+                let reason = match reason { crate::services::desktop::CloseReason::Done => nova_proto::DesktopCloseReason::Done, crate::services::desktop::CloseReason::EmergencyStop => nova_proto::DesktopCloseReason::EmergencyStop, crate::services::desktop::CloseReason::Expired => nova_proto::DesktopCloseReason::Expired };
+                if let Err(code) = dispatch_desktop_close(shared, &node, session_id, reason, request["actor"].as_str().unwrap_or("operator"), shutdown).await { failure = Some(code); }
+            }
+        }
+        let response = match failure { Some(code) => fail(code, "desktop close failed"), None => serde_json::json!({"id":id,"ok":true}) };
+        if let Err(error) = audit_desktop(shared, request, action, node, serde_json::json!({})) { eprintln!("desktop {action} audit: {error}"); }
+        let _ = write_json(writer, &response).await;
+    }
+
+    async fn desktop_act(request: &Value, shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, writer: &mut tokio::net::unix::OwnedWriteHalf, shutdown: &mut watch::Receiver<bool>) {
+        use crate::services::desktop::Error;
+        use std::time::{Duration, Instant};
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let fail = |code: &str, message: &str| serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}});
+        let Some(node) = request["node"].as_str().filter(|node| !node.is_empty()) else { let _ = write_json(writer, &fail("invalid", "missing node")).await; return; };
+        let kind = request["request"]["type"].as_str().unwrap_or("");
+        let session = desktop.lock().map_err(|_| ()).map(|mut state| {
+            let token = request["token"].as_str();
+            if kind == "desktop.exec" { state.sessions.authorize_exec(node, token, Instant::now()) } else { state.sessions.authorize(node, token, Instant::now()) }
+        });
+        let session = match session {
+            Ok(Ok(session)) => session.to_string(),
+            Ok(Err(Error::Forbidden)) => { let _ = write_json(writer, &fail("forbidden", "invalid token")).await; return; }
+            Ok(Err(Error::NoSession)) => { let _ = write_json(writer, &fail("no_session", "no active session")).await; return; }
+            _ => { let _ = write_json(writer, &fail("internal", "authorization failed")).await; return; }
+        };
+        if !matches!(kind, "desktop.screenshot" | "desktop.pointer.move" | "desktop.pointer.click" | "desktop.pointer.scroll" | "desktop.key" | "desktop.type" | "desktop.launch" | "desktop.exec") {
+            let _ = write_json(writer, &fail("invalid", "invalid desktop action")).await; return;
+        }
+        let Some(mut payload) = request["request"]["payload"].as_object().cloned() else { let _ = write_json(writer, &fail("invalid", "missing action payload")).await; return; };
+        payload.insert("session".into(), Value::String(session.clone()));
+        let mut random = [0u8; 16];
+        if getrandom::fill(&mut random).is_err() { let _ = write_json(writer, &fail("internal", "task id generation failed")).await; return; }
+        let task_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let wire = serde_json::json!({"v":1,"id":task_id,"node":node,"type":kind,"ref":null,"payload":payload});
+        let mut envelope = match nova_proto::decode_frame(&wire.to_string()) { Ok(envelope) => envelope, Err(_) => { let _ = write_json(writer, &fail("invalid", "invalid action payload")).await; return; } };
+        // Match nova-client's default policy and clamp through the shared proto resolver.
+        let output_limit = if let Message::DesktopExec(exec) = &mut envelope.message {
+            let policy = nova_proto::NodeLimits { default_timeout_secs: 60, max_timeout_secs: 3600, default_max_output_bytes: 1_048_576, max_output_bytes: 16_777_216 };
+            match exec.request.resolve_limits(&policy) {
+                Ok(limits) => { exec.request.max_output_bytes = Some(limits.max_output_bytes); limits.max_output_bytes }
+                Err(_) => { let _ = write_json(writer, &fail("invalid", "invalid exec limits")).await; return; }
+            }
+        } else { 0 };
+        if let Err(error) = audit_desktop(shared, request, "act", Some(node), serde_json::json!({"type":kind,"payload":summarize_desktop(&request["request"]["payload"])})) {
+            eprintln!("desktop act audit: {error}");
+            let _ = write_json(writer, &fail("internal", "desktop audit unavailable")).await;
+            return;
+        }
+        let result = tokio::select! { _ = shutdown.changed() => return, result = dispatch(shared, DispatchRequest { task_id:task_id.clone(), node_id:node.into(), kind:kind.into(), request_json:serde_json::to_string(&envelope).expect("serialize envelope"), queue_ttl_secs:None }, envelope, request["actor"].as_str().unwrap_or("operator")) => result };
+        let mut subscriber = match result {
+            Ok(result) => match result.outcome {
+                Dispatch::Rejected { code, message } => { let _ = write_json(writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}})).await; return; }
+                Dispatch::Deliver(_) => match result.subscriber { Some(rx) => rx, None => { let _ = write_json(writer, &fail("internal", "subscriber unavailable")).await; return; } },
+                _ => { let _ = write_json(writer, &fail("offline", "node is offline")).await; return; }
+            },
+            Err(_) => { let _ = write_json(writer, &fail("internal", "desktop dispatch failed")).await; return; }
+        };
+        let mut streams = Vec::new();
+        let mut output_bytes = 0u64;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let response = loop {
+            let received = tokio::select! { _ = shutdown.changed() => return, result = tokio::time::timeout_at(deadline, subscriber.recv()) => result };
+            match received {
+                Ok(Some(envelope)) => match envelope.message {
+                    Message::DesktopResult(v) if v.session == session && kind != "desktop.exec" && kind != "desktop.screenshot" => break serde_json::json!({"id":id,"ok":v.ok,"result":v}),
+                    Message::DesktopScreenshotResult(v) if v.session == session && kind == "desktop.screenshot" => break serde_json::json!({"id":id,"ok":true,"result":v}),
+                    Message::DesktopExecStream(v) if v.session == session && kind == "desktop.exec" => {
+                        let decoded = match STANDARD.decode(&v.stream.chunk) { Ok(bytes) => bytes, Err(_) => break fail("invalid", "invalid exec output") };
+                        if decoded.is_empty() { continue; }
+                        output_bytes = output_bytes.saturating_add(decoded.len() as u64);
+                        if output_bytes > output_limit || streams.len() >= 4096 { break fail("output_limit", "desktop exec output limit exceeded"); }
+                        streams.push(serde_json::json!(v));
+                    },
+                    Message::DesktopExecResult(v) if v.session == session && kind == "desktop.exec" => break serde_json::json!({"id":id,"ok":true,"result":v,"streams":streams}),
+                    Message::Error(e) => break serde_json::json!({"id":id,"ok":false,"error":{"code":e.code,"message":e.message}}),
+                    _ => break fail("internal", "invalid desktop result"),
+                },
+                Err(_) => break fail("timeout", "desktop action timed out"),
+                _ => break fail("internal", "desktop subscriber closed"),
+            }
+        };
+        let _ = write_json(writer, &response).await;
     }
 
     fn attention_request(request: &Value, shared: &Shared) -> Value {
@@ -1384,4 +1819,4 @@ mod server {
     }
 }
 #[cfg(unix)]
-pub(super) use server::{bind, connection, PairingState};
+pub(super) use server::{bind, connection, desktop_expiry_worker, DesktopState, PairingState};
