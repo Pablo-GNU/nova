@@ -1,6 +1,6 @@
 //! Local desktop MCP server. The daemon owns the authenticated core connection.
 use serde_json::{json, Value};
-use std::{io::{self, BufRead, Write}, path::Path};
+use std::{io::{self, BufRead, Write}, path::Path, time::{Duration, Instant}};
 
 const EXEC_TIMEOUT_MAX: u64 = 3600;
 const MAX_LINE: u64 = 1024 * 1024;
@@ -39,7 +39,7 @@ fn tools() -> Value {
     let mut list = Vec::new();
     for (name, description, properties, required) in [
         ("desktop_open", "Request human confirmation. If queued, use desktop_wait with the returned ticket; otherwise use the returned token.", json!({"node":node,"purpose":string}), json!(["node","purpose"])),
-        ("desktop_wait", "Wait for a queued desktop request using its ticket.", json!({"ticket":string}), json!(["ticket"])),
+        ("desktop_wait", "Wait up to 10 minutes for a queued desktop request; call again with the same ticket if still queued.", json!({"ticket":string}), json!(["ticket"])),
         ("desktop_screenshot", "Capture the screen as a PNG image.", json!({"node":node,"token":token,"max_dim":{"type":"integer","minimum":1},"display":{"type":"integer","minimum":0}}), json!(["node","token"])),
         ("desktop_click", "Move to coordinates and click; the two actions are not atomic.", json!({"node":node,"token":token,"x":integer,"y":integer,"button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":10}}), json!(["node","token","x","y"])),
         ("desktop_move", "Move the pointer.", json!({"node":node,"token":token,"x":integer,"y":integer}), json!(["node","token","x","y"])),
@@ -158,31 +158,54 @@ fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Va
             ("act", json!({"node":node,"token":args["token"],"request":{"type":kind,"payload":payload}}))
         }
     };
-    let result = loop {
-        match ipc_call(dir, caller, op, payload.clone()) {
-            Ok(result) if name != "desktop_wait" || result["queued"] != true => break result,
-            Ok(_) => {},
-            // A bounded daemon wait can expire while the ticket is still in core's queue.
-            Err(error) if name == "desktop_wait" && error == "timeout: desktop call timed out" => {},
-            Err(error) => return Err(error),
-        }
-        // A core may report queue status immediately rather than holding the call.
-        std::thread::sleep(std::time::Duration::from_millis(250));
+    let result = if name == "desktop_wait" {
+        wait_with_deadline(Duration::from_secs(600), |remaining| ipc_call(dir, caller, op, payload.clone(), Some(remaining)))?
+    } else {
+        ipc_call(dir, caller, op, payload.clone(), None)?
     };
     if name == "desktop_click" {
-        return ipc_call(dir, caller, "act", json!({"node":node,"token":args["token"],"request":{"type":"desktop.pointer.click","payload":{"button":args.get("button").cloned().unwrap_or(json!("left")),"count":args.get("count").cloned().unwrap_or(json!(1))}}}));
+        return ipc_call(dir, caller, "act", json!({"node":node,"token":args["token"],"request":{"type":"desktop.pointer.click","payload":{"button":args.get("button").cloned().unwrap_or(json!("left")),"count":args.get("count").cloned().unwrap_or(json!(1))}}}), None);
     }
     Ok(result)
 }
 
+fn wait_with_deadline(timeout: Duration, mut call: impl FnMut(Duration) -> Result<Value, String>) -> Result<Value, String> {
+    let deadline = Instant::now() + timeout;
+    let mut position = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Ok(wait_retry(position, false)); }
+        match call(remaining) {
+            Ok(result) if result["queued"] != true => return Ok(result),
+            Ok(result) => position = result["position"].as_u64().or(position),
+            Err(_) if Instant::now() >= deadline => return Ok(wait_retry(position, false)),
+            Err(error) if error == "timeout: desktop call timed out" => {},
+            Err(error) if error.starts_with("IPC local no disponible:") || error.starts_with("offline:") => return Ok(wait_retry(position, true)),
+            Err(error) => return Err(error),
+        }
+        std::thread::sleep(Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now())));
+    }
+}
+
+fn wait_retry(position: Option<u64>, disconnected: bool) -> Value {
+    let position_text = position.map(|n| n.to_string()).unwrap_or_else(|| "desconocida".into());
+    let prefix = if disconnected { "conexión interrumpida; " } else { "" };
+    json!({"queued":true,"position":position,"message":format!("{prefix}sigues en cola (posición {position_text}); vuelve a llamar a desktop_wait con el mismo ticket")})
+}
+
 #[cfg(unix)]
-fn ipc_call(dir: &Path, caller: &str, op: &str, args: Value) -> Result<Value, String> {
+fn ipc_call(dir: &Path, caller: &str, op: &str, args: Value, remaining: Option<Duration>) -> Result<Value, String> {
     use std::{io::Read, os::unix::net::UnixStream};
     let mut stream = UnixStream::connect(dir.join("desktop.sock")).map_err(|e| format!("IPC local no disponible: {e}"))?;
     configure_stream(&stream, op, &args)?;
-    writeln!(stream, "{}", json!({"caller":caller,"op":op,"args":args})).map_err(|e| e.to_string())?;
+    if let Some(remaining) = remaining {
+        stream.set_read_timeout(Some(remaining.min(nova_client::desktop_ipc::call_timeout(op, &args) + Duration::from_secs(5)))).map_err(|e| e.to_string())?;
+        stream.set_write_timeout(Some(remaining.min(Duration::from_secs(10)))).map_err(|e| e.to_string())?;
+    }
+    writeln!(stream, "{}", json!({"caller":caller,"op":op,"args":args})).map_err(|e| format!("IPC local no disponible: {e}"))?;
     let mut line = Vec::new();
-    io::BufReader::new(stream).take(MAX_LINE + 1).read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
+    io::BufReader::new(stream).take(MAX_LINE + 1).read_until(b'\n', &mut line).map_err(|e| format!("IPC local no disponible: {e}"))?;
+    if line.is_empty() { return Err("IPC local no disponible: daemon disconnected".into()); }
     if line.len() as u64 > MAX_LINE || line.last() != Some(&b'\n') { return Err("invalid daemon response".into()); }
     let response: Value = serde_json::from_slice(&line).map_err(|e| e.to_string())?;
     parse_response(response)
@@ -201,19 +224,19 @@ fn parse_response(response: Value) -> Result<Value, String> {
     if response["ok"] == true { return response.get("result").cloned().ok_or_else(|| "missing desktop result".into()); }
     let code = response["error"]["code"].as_str().unwrap_or("internal");
     let message = response["error"]["message"].as_str().unwrap_or("desktop request failed");
-    Err(match code { "busy" => "otra captura en curso; reintenta en un momento".into(), "no_session" => "la sesión de escritorio ya no está activa".into(), _ => format!("{code}: {message}") })
+    Err(match code { "busy" if message == "too many desktop calls" => "demasiadas llamadas de escritorio; reintenta en un momento".into(), "busy" => "otra captura en curso; reintenta en un momento".into(), "no_session" => "la sesión de escritorio ya no está activa".into(), _ => format!("{code}: {message}") })
 }
 
 #[cfg(windows)]
-fn ipc_call(dir: &Path, caller: &str, op: &str, args: Value) -> Result<Value, String> {
-    let deadline = nova_client::desktop_ipc::call_timeout(op, &args) + std::time::Duration::from_secs(5);
+fn ipc_call(dir: &Path, caller: &str, op: &str, args: Value, remaining: Option<Duration>) -> Result<Value, String> {
+    let deadline = (nova_client::desktop_ipc::call_timeout(op, &args) + Duration::from_secs(5)).min(remaining.unwrap_or(Duration::MAX));
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     let response = runtime.block_on(nova_client::desktop_ipc::windows::exchange(dir, json!({"caller":caller,"op":op,"args":args}), deadline)).map_err(|e| format!("IPC local no disponible: {e}"))?;
     parse_response(response)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn ipc_call(_dir: &Path, _caller: &str, _op: &str, _args: Value) -> Result<Value, String> {
+fn ipc_call(_dir: &Path, _caller: &str, _op: &str, _args: Value, _remaining: Option<Duration>) -> Result<Value, String> {
     Err("desktop IPC is unsupported on this platform".into())
 }
 
@@ -221,6 +244,20 @@ fn ipc_call(_dir: &Path, _caller: &str, _op: &str, _args: Value) -> Result<Value
 mod tests {
     use super::*;
     use std::{os::unix::net::UnixStream, time::Duration};
+
+    #[test]
+    fn wait_deadline_and_disconnect_are_retryable() {
+        let result = wait_with_deadline(Duration::from_millis(5), |_| Ok(json!({"queued":true,"position":3}))).unwrap();
+        assert_eq!(result["message"], "sigues en cola (posición 3); vuelve a llamar a desktop_wait con el mismo ticket");
+        assert_eq!(result["position"], 3);
+        let mut calls = 0;
+        let result = wait_with_deadline(Duration::from_secs(2), |_| {
+            calls += 1;
+            if calls == 1 { Ok(json!({"queued":true,"position":2})) } else { Err("offline: core disconnected".into()) }
+        }).unwrap();
+        assert_eq!(result["message"], "conexión interrumpida; sigues en cola (posición 2); vuelve a llamar a desktop_wait con el mismo ticket");
+        assert_eq!(parse_response(json!({"ok":false,"error":{"code":"busy","message":"too many desktop calls"}})).unwrap_err(), "demasiadas llamadas de escritorio; reintenta en un momento");
+    }
 
     #[test]
     fn ipc_read_deadline_matches_each_call() {

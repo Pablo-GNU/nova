@@ -59,9 +59,13 @@ impl Broker {
         let node = node.to_owned();
         let listener = tokio::spawn(async move {
             let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CALLS));
+            let mut backoff = Duration::from_millis(100);
             loop {
-                let (stream, _) = match socket.accept().await { Ok(v) => v, Err(e) => { eprintln!("desktop IPC accept: {e}"); break; } };
-                let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
+                let (stream, _) = match socket.accept().await {
+                    Ok(v) => { backoff = Duration::from_millis(100); v },
+                    Err(e) => { eprintln!("desktop IPC accept: {e}"); retry_delay(&mut backoff).await; continue; }
+                };
+                let Ok(permit) = permits.clone().try_acquire_owned() else { reject_busy(stream).await; continue }; 
                 let pending = tasks_pending.clone();
                 let outbound = outbound.clone();
                 let online = online.clone();
@@ -96,6 +100,24 @@ impl Drop for Broker {
         #[cfg(unix)]
         { let _ = std::fs::remove_file(&self.path); }
     }
+}
+
+#[cfg(any(unix, windows))]
+async fn retry_delay(backoff: &mut Duration) {
+    tokio::time::sleep(*backoff).await;
+    *backoff = (*backoff * 2).min(Duration::from_secs(5));
+}
+
+#[cfg(any(unix, windows))]
+async fn reject_busy<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(stream: S) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let (read, mut write) = tokio::io::split(stream);
+    // Drain one bounded request before closing, so Unix clients receive the reply rather than a reset.
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        let mut line = Vec::new();
+        let _ = BufReader::new(read).take(MAX_REQUEST + 1).read_until(b'\n', &mut line).await;
+        let _ = write.write_all(b"{\"ok\":false,\"error\":{\"code\":\"busy\",\"message\":\"too many desktop calls\"}}\n").await;
+    }).await;
 }
 
 #[cfg(any(unix, windows))]
@@ -186,6 +208,44 @@ mod tests {
             assert_eq!(task.await.unwrap()["error"]["code"], "timeout");
             assert!(pending.lock().unwrap().is_empty());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn over_limit_connection_receives_busy_and_listener_survives() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let (outbound, mut calls) = mpsc::channel(MAX_CALLS);
+            let (_online, state) = watch_channel();
+            let broker = Broker::start(dir.path(), "node", outbound, state).unwrap();
+            let mut held = Vec::new();
+            let mut first_id = None;
+            for _ in 0..MAX_CALLS {
+                let mut stream = tokio::net::UnixStream::connect(dir.path().join("desktop.sock")).await.unwrap();
+                stream.write_all(b"{\"caller\":\"agent\",\"op\":\"wait\",\"args\":{\"ticket\":\"t\"}}\n").await.unwrap();
+                let envelope = calls.recv().await.unwrap();
+                if first_id.is_none() {
+                    let Message::NodeDesktopCall(call) = envelope.message else { panic!("expected desktop call") };
+                    first_id = Some(call.call_id);
+                }
+                held.push(stream);
+            }
+            let mut excess = tokio::net::UnixStream::connect(dir.path().join("desktop.sock")).await.unwrap();
+            excess.write_all(b"{\"caller\":\"agent\",\"op\":\"wait\",\"args\":{\"ticket\":\"t\"}}\n").await.unwrap();
+            let mut line = String::new();
+            BufReader::new(excess).read_line(&mut line).await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"ok":false,"error":{"code":"busy","message":"too many desktop calls"}}));
+            assert!(calls.try_recv().is_err());
+            broker.deliver(NodeDesktopResult { call_id: first_id.unwrap(), ok: true, result: Some(json!({"token":"s"})), error: None });
+            let mut line = String::new();
+            BufReader::new(&mut held[0]).read_line(&mut line).await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["result"]["token"], "s");
+            let mut next = tokio::net::UnixStream::connect(dir.path().join("desktop.sock")).await.unwrap();
+            next.write_all(b"{\"caller\":\"agent\",\"op\":\"wait\",\"args\":{\"ticket\":\"t\"}}\n").await.unwrap();
+            assert!(matches!(calls.recv().await.unwrap().message, Message::NodeDesktopCall(_)));
+            drop(held);
+        }).await.unwrap();
     }
 
     #[cfg(unix)]

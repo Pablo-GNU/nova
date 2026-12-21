@@ -1,5 +1,5 @@
 //! Per-user Windows named-pipe transport. The DACL grants only the current token's SID.
-use super::{serve_one, Pending, MAX_CALLS, MAX_REQUEST};
+use super::{reject_busy, retry_delay, serve_one, Pending, MAX_CALLS, MAX_REQUEST};
 use nova_proto::Envelope;
 use serde_json::Value;
 use std::{io, mem, os::windows::{ffi::{OsStrExt, OsStringExt}, io::AsRawHandle}, path::Path, ptr, sync::Arc, time::Duration};
@@ -100,14 +100,29 @@ fn listen_named(name: String, node: String, outbound: mpsc::Sender<Envelope>, on
     let first = create_pipe(&name, true).map_err(|e| e.to_string())?;
     Ok(tokio::spawn(async move {
         let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CALLS));
-        let mut server = first;
+        let mut server = Some(first);
+        let mut backoff = Duration::from_millis(100);
         loop {
-            if let Err(error) = server.connect().await { eprintln!("desktop IPC connect: {error}"); break; }
-            let next = match create_pipe(&name, false) { Ok(next) => next, Err(error) => { eprintln!("desktop IPC create: {error}"); break; } };
-            let connected = std::mem::replace(&mut server, next);
-            let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
-            let (node, outbound, online, pending) = (node.clone(), outbound.clone(), online.clone(), pending.clone());
-            tokio::spawn(async move { let _permit = permit; serve_one(connected, node, outbound, online, pending).await; });
+            if server.is_none() {
+                match create_pipe(&name, false) {
+                    Ok(next) => server = Some(next),
+                    Err(error) => { eprintln!("desktop IPC create: {error}"); retry_delay(&mut backoff).await; continue; }
+                }
+            }
+            let connected = server.take().unwrap();
+            if let Err(error) = connected.connect().await {
+                eprintln!("desktop IPC connect: {error}");
+                drop(connected);
+                retry_delay(&mut backoff).await;
+                continue;
+            }
+            backoff = Duration::from_millis(100);
+            if let Ok(permit) = permits.clone().try_acquire_owned() {
+                let (node, outbound, online, pending) = (node.clone(), outbound.clone(), online.clone(), pending.clone());
+                tokio::spawn(async move { let _permit = permit; serve_one(connected, node, outbound, online, pending).await; });
+            } else {
+                reject_busy(connected).await;
+            }
         }
     }))
 }

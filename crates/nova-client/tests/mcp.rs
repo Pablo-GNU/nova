@@ -145,12 +145,12 @@ async fn desktop_errors_preserve_spanish_messages() {
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::UnixListener::bind(dir.path().join("desktop.sock")).unwrap();
         let fake = tokio::spawn(async move {
-            for code in ["busy", "no_session"] {
+            for (code, message) in [("busy", "failure"), ("no_session", "failure"), ("busy", "too many desktop calls"), ("offline", "core disconnected")] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (r, mut w) = stream.into_split();
                 let mut line = String::new();
                 BufReader::new(r).read_line(&mut line).await.unwrap();
-                w.write_all(format!("{}\n", json!({"ok":false,"error":{"code":code,"message":"failure"}})).as_bytes()).await.unwrap();
+                w.write_all(format!("{}\n", json!({"ok":false,"error":{"code":code,"message":message}})).as_bytes()).await.unwrap();
             }
         });
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
@@ -158,12 +158,16 @@ async fn desktop_errors_preserve_spanish_messages() {
             .env("HOME", dir.path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let mut input = child.stdin.take().unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
-        for (id, message) in [(1, "otra captura en curso; reintenta en un momento"), (2, "la sesión de escritorio ya no está activa")] {
+        for (id, message) in [(1, "otra captura en curso; reintenta en un momento"), (2, "la sesión de escritorio ya no está activa"), (3, "demasiadas llamadas de escritorio; reintenta en un momento")] {
             input.write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"desktop_screenshot","arguments":{"node":"win","token":"s"}}})).as_bytes()).await.unwrap();
             let response: Value = serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(response["result"]["isError"], true);
             assert_eq!(response["result"]["content"][0]["text"], message);
         }
+        input.write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"desktop_wait","arguments":{"ticket":"t"}}})).as_bytes()).await.unwrap();
+        let response: Value = serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
+        assert_ne!(response["result"]["isError"], true);
+        assert_eq!(response["result"]["structuredContent"]["message"], "conexión interrumpida; sigues en cola (posición desconocida); vuelve a llamar a desktop_wait con el mismo ticket");
         fake.await.unwrap();
         drop(input);
         let result = child.wait_with_output().await.unwrap();
