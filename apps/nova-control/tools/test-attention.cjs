@@ -55,6 +55,12 @@ assert.match(css, /\.platform-mobile[^\n]*#attention-badge[^\n]*min-width:\s*44p
   assert.equal(elements['attention-badge'].hidden,false);
   assert.equal(elements['attention-badge'].textContent,'⚑ 1');
   elements['attention-badge'].handlers.click(); assert.equal(elements['attention-dialog'].hidden,false);
+  let scrolled = 0;
+  Element.prototype.scrollIntoView = function() { scrolled++; };
+  mounted.open(7); await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(scrolled > 0, 'deep link scrolls the matching notification');
+  const before = listCalls; mounted.open(); await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(listCalls > before, 'opening refreshes the notification list');
   elements['attention-close'].handlers.click(); assert.equal(elements['attention-dialog'].hidden,true);
   elements['attention-badge'].handlers.click();
   let row=elements['attention-items'].children[0];

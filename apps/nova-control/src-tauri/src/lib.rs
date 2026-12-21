@@ -359,11 +359,17 @@ pub fn run() {
             voice::voice_listen_cancel,
             avatar_resize,
             avatar_open_main
-        ])
-        .plugin(tauri_plugin_notification::init());
+        ]);
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)));
-    let builder = builder.setup(|app| {
+    let builder = builder.plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_notification::init())
+        .setup(|app| {
+            #[cfg(windows)]
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                if let Err(error) = app.deep_link().register_all() { eprintln!("No se pudo registrar el enlace de Nova: {error}"); }
+            }
             #[cfg(mobile)]
             bridge::init_state_dir(app.handle())?;
             #[cfg(target_os = "ios")]

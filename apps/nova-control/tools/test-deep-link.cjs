@@ -1,0 +1,20 @@
+const assert = require('node:assert/strict');
+const router = require('../dist/deep-link.js');
+(async () => {
+  assert.deepEqual(router.parse('nova://notifications'), {id:null});
+  assert.deepEqual(router.parse('nova://notifications/42'), {id:42});
+  for (const url of ['https://notifications/42','nova://other','nova://notifications/0','nova://notifications/1/2','nova://notifications/1?x=1','nova://user@notifications','nova://notifications/9007199254740992']) assert.equal(router.parse(url), null, url);
+  let callback, calls=[];
+  const view={open:id=>calls.push(id)};
+  const route=await router.start({listen:async cb=>{callback=cb;}, current:async()=>['nova://notifications/42'], view:Promise.resolve(view)});
+  assert.deepEqual(calls,[42]);
+  await callback(['nova://notifications','nova://other']);
+  assert.deepEqual(calls,[42,null]);
+  await route(['nova://notifications/7']);
+  assert.deepEqual(calls,[42,null,7]);
+  let duringSetup;
+  calls=[];
+  await router.start({listen:async cb=>{duringSetup=cb;}, current:async()=>{await duringSetup(['nova://other']); return ['nova://notifications/42'];}, view:Promise.resolve(view)});
+  assert.deepEqual(calls,[42], 'an unrelated warm link does not hide the cold-start link');
+  console.log('deep link parsing, cold and warm notification routing passed');
+})().catch(error=>{console.error(error);process.exitCode=1;});

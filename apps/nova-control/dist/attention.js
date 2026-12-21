@@ -59,7 +59,7 @@
   async function mount(doc, transport, listen, options = {}) {
     const badge = doc.getElementById('attention-badge'), dialog = doc.getElementById('attention-dialog');
     const close = doc.getElementById('attention-close'), list = doc.getElementById('attention-items'), status = doc.getElementById('attention-status');
-    let previousOpen = false, inputs = new Map();
+    let previousOpen = false, inputs = new Map(), targetId = null;
     function render(state) {
       const drafts = new Map(); let focused = null;
       for (const [id, input] of inputs) {
@@ -102,6 +102,10 @@
           }
         }
         list.append(row);
+        if (state.open && targetId !== null && item.id === targetId) {
+          row.scrollIntoView({block:'center'});
+          targetId = null;
+        }
       }
       if (state.open && focused && inputs.has(focused.id)) {
         const input = inputs.get(focused.id); input.focus();
@@ -109,6 +113,8 @@
       }
     }
     const view = create(transport, render);
+    const open = view.open;
+    view.open = id => { targetId = Number.isSafeInteger(id) ? id : null; open(); };
     badge.addEventListener('click', () => view.open());
     close.addEventListener('click', () => view.close());
     doc.addEventListener('keydown', event => { if (event.key === 'Escape' && view.state().open) { event.preventDefault(); view.close(); } });

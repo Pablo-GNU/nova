@@ -21,10 +21,11 @@ tokio = { version = "1", features = ["sync", "macros"] }
 futures-util = "0.3"
 tauri = { version = "2", features = ["image-png"] }
 tauri-plugin-notification = "2"
+tauri-plugin-deep-link = "2"
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-single-instance = "2"
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 libc = "0.2"
