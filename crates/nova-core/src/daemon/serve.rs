@@ -187,6 +187,13 @@ impl ServeHandle {
         self.desktop_tick.send_replace(tick);
     }
 
+    /// Test hook for the desktop open acknowledgement deadline.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn set_desktop_ack_timeout_for_test(&self, timeout: Duration) {
+        self.desktop.lock().unwrap().set_ack_timeout(timeout);
+    }
+
     /// Test hook for the desktop confirmation deadline.
     #[cfg(unix)]
     #[doc(hidden)]
@@ -485,7 +492,9 @@ async fn start_with_hello_policy_and_announcements(
     }
     #[cfg(unix)]
     let operator = super::operator::bind(&config.state_dir.join("operator.sock")).await?;
-    crate::services::attention::resolve_stale_desktop(&store, now())?;
+    if let Err(error) = crate::services::attention::resolve_stale_desktop(&store, now()) {
+        eprintln!("desktop startup cleanup failed: {error}");
+    }
     Runtime::new(&store).reset_all_offline(now())?;
     #[cfg(unix)]
     let pairing = Arc::new(super::operator::PairingState {
@@ -873,11 +882,11 @@ pub(crate) type Shared = Arc<Mutex<SharedState>>;
 #[cfg(unix)]
 pub(crate) fn broadcast_desktop(shared: &Shared, message: Message) {
     let event = Envelope::new("desktop-changed", "core", None, message);
-    if let Ok(guard) = shared.lock() {
-        for control in guard.7.values() {
-            if control.sender.try_send(event.clone()).is_err() {
-                // A stale display must reconnect and resynchronize rather than silently miss a stop.
-                control.replaced.notify_one();
+    if let Ok(mut guard) = shared.lock() {
+        for control in guard.7.values_mut() {
+            if matches!(control.sender.try_send(event.clone()), Err(mpsc::error::TrySendError::Full(_))) && !control.desktop_drop_logged {
+                eprintln!("control {}: desktop notification dropped; resynchronize on reconnect", control.id);
+                control.desktop_drop_logged = true;
             }
         }
     }
@@ -889,6 +898,7 @@ pub(crate) struct ControlEntry {
     sender: mpsc::Sender<Envelope>,
     replaced: Arc<Notify>,
     pub(crate) revoked: Arc<Notify>,
+    desktop_drop_logged: bool,
     lag_test: Arc<LagTest>,
 }
 
@@ -1851,6 +1861,7 @@ async fn control_connection(
                 sender: sender.clone(),
                 replaced: replaced.clone(),
                 revoked: revoked.clone(),
+                desktop_drop_logged: false,
                 lag_test: lag_test.clone(),
             },
         ) {
@@ -3586,7 +3597,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel(2);
         let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(),
             DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT,
-            HashMap::from([("test".into(), ControlEntry { id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), lag_test: Arc::new(LagTest::default()) })]),
+            HashMap::from([("test".into(), ControlEntry { id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()) })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
         (shared, row, receiver)
     }
@@ -3610,7 +3621,7 @@ mod tests {
         let (sender, mut modern) = mpsc::channel(2);
         shared.lock().unwrap().7.insert("modern".into(), ControlEntry {
             id: "modern".into(), minor: ATTENTION_MODAL_MINOR, sender,
-            replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), lag_test: Arc::new(LagTest::default()),
+            replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()),
         });
         let delivery = Arc::new(AnnouncerDelivery(shared.clone()));
         assert!(delivery.online());
@@ -3720,7 +3731,7 @@ mod tests {
             store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT,
             HashMap::new(), INVENTORY_TIMEOUT,
             HashMap::from([("test".into(), ControlEntry {
-                id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), lag_test: Arc::new(LagTest::default()),
+                id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()),
             })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0,
         )));
@@ -3774,6 +3785,7 @@ mod tests {
                 sender,
                 replaced: Arc::new(Notify::new()),
                 revoked: Arc::new(Notify::new()),
+                desktop_drop_logged: false,
                 lag_test: Arc::new(LagTest::default()),
             },
         );
@@ -3835,6 +3847,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn desktop_full_queue_does_not_replace_control() {
+        let (shared, _, mut receiver) = announcement_fixture(Store::open_in_memory().unwrap());
+        let (sender, replaced) = {
+            let guard = shared.lock().unwrap();
+            let control = guard.7.get("test").unwrap();
+            (control.sender.clone(), control.replaced.clone())
+        };
+        let event = Envelope::new("filler", "core", None, Message::ControlDesktopChanged(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![] }));
+        sender.try_send(event.clone()).unwrap();
+        sender.try_send(event.clone()).unwrap();
+        broadcast_desktop(&shared, event.message.clone());
+        broadcast_desktop(&shared, event.message.clone());
+        assert!(tokio::time::timeout(Duration::from_millis(50), replaced.notified()).await.is_err(), "full queue replaced control");
+        assert!(receiver.recv().await.is_some());
+        broadcast_desktop(&shared, event.message);
+        assert!(receiver.recv().await.is_some());
+        assert!(receiver.recv().await.is_some());
+    }
+
+    #[tokio::test]
     async fn announcement_skips_blocked_control_and_delivers_to_healthy() {
         use crate::services::announcer::{Delivery, SpeakEvent};
         let (blocked, mut blocked_rx) = mpsc::channel(64);
@@ -3849,6 +3881,7 @@ mod tests {
                         sender,
                         replaced: Arc::new(Notify::new()),
                         revoked: Arc::new(Notify::new()),
+                        desktop_drop_logged: false,
                         lag_test: Arc::new(LagTest::default()),
                     },
                 )

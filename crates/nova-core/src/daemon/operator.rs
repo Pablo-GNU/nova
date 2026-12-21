@@ -137,15 +137,22 @@ mod server {
         actor: Option<String>,
     }
 
-    #[derive(Default)]
     pub(crate) struct DesktopState {
         sessions: crate::services::desktop::DesktopSessions,
+        ack_timeout: std::time::Duration,
         waiters: std::collections::HashMap<u64, tokio::sync::oneshot::Sender<crate::services::desktop::Event>>,
         opening: std::collections::HashMap<u64, (u64, Option<nova_proto::DesktopCloseReason>)>,
         attention: std::collections::HashMap<u64, i64>,
     }
 
+    impl Default for DesktopState {
+        fn default() -> Self {
+            Self { sessions: Default::default(), ack_timeout: std::time::Duration::from_secs(30), waiters: Default::default(), opening: Default::default(), attention: Default::default() }
+        }
+    }
+
     impl DesktopState {
+        pub(crate) fn set_ack_timeout(&mut self, timeout: std::time::Duration) { assert!(!timeout.is_zero()); self.ack_timeout = timeout; }
         pub(crate) fn snapshot(&self) -> nova_proto::ControlDesktopChanged { self.sessions.snapshot() }
         pub(crate) fn set_idle_limit(&mut self, idle: std::time::Duration) { self.sessions.set_idle_limit(idle); }
         pub(crate) fn set_pending_limit(&mut self, pending: std::time::Duration) { self.sessions.set_pending_limit(pending); }
@@ -395,8 +402,12 @@ mod server {
     }
 
     fn audit_desktop(shared: &Shared, request: &Value, action: &str, node: Option<&str>, params: Value) -> storage::Result<()> {
+        audit_desktop_outcome(shared, request, action, node, params, "ok")
+    }
+
+    fn audit_desktop_outcome(shared: &Shared, request: &Value, action: &str, node: Option<&str>, params: Value, outcome: &str) -> storage::Result<()> {
         let guard = shared.lock().map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
-        guard.0.append_audit(&storage::NewAuditEntry { ts: now(), actor: request["actor"].as_str().unwrap_or("operator").into(), action: format!("desktop.{action}"), target_node: node.map(str::to_owned), params_json: params.to_string(), outcome: "ok".into() })?;
+        guard.0.append_audit(&storage::NewAuditEntry { ts: now(), actor: request["actor"].as_str().unwrap_or("operator").into(), action: format!("desktop.{action}"), target_node: node.map(str::to_owned), params_json: params.to_string(), outcome: outcome.into() })?;
         Ok(())
     }
 
@@ -421,7 +432,10 @@ mod server {
                     Ok(event) => {
                         desktop_attention_resolve(shared, &mut state, request_id);
                         desktop_changed(shared, &state);
-                        if let Some(waiter) = state.waiters.remove(&request_id) {
+                        if matches!(event, Event::TimedOut { .. }) {
+                            if let Some(waiter) = state.waiters.remove(&request_id) { let _ = waiter.send(event); }
+                            failure("timed_out", "desktop request timed out")
+                        } else if let Some(waiter) = state.waiters.remove(&request_id) {
                             if let Event::Accepted { session_id, .. } = &event { state.opening.insert(*session_id, (request_id, None)); }
                             match waiter.send(event) {
                                 Ok(()) => serde_json::json!({"id":id,"ok":true}),
@@ -436,7 +450,10 @@ mod server {
                 Err(_) => failure("internal", "desktop state unavailable"),
             }
         } else { failure("invalid", "missing request_id or accept") };
-        if response["ok"] == true { let _ = audit_desktop(shared, request, "answer", None, serde_json::json!({"request_id":request["request_id"],"accept":request["accept"]})); }
+        let outcome = if response["ok"] == true { Some("ok") } else if response["error"]["code"] == "timed_out" { Some("timed_out") } else { None };
+        if let Some(outcome) = outcome {
+            if let Err(error) = audit_desktop_outcome(shared, request, "answer", None, serde_json::json!({"request_id":request["request_id"],"accept":request["accept"]}), outcome) { eprintln!("desktop answer audit: {error}"); }
+        }
         response
     }
 
@@ -555,11 +572,21 @@ mod server {
                         Ok(result) => match (result.outcome, result.subscriber) {
                             (Dispatch::Rejected { code, message }, _) => serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}}),
                             (Dispatch::Deliver(_), Some(mut subscriber)) => {
+                                let ack_timeout = desktop.lock().map(|state| state.ack_timeout).unwrap_or(Duration::from_secs(30));
                                 let received = tokio::select! {
-                                    _ = shutdown.changed() => return,
-                                    result = tokio::time::timeout(Duration::from_secs(30), subscriber.recv()) => result,
+                                    _ = shutdown.changed() => None,
+                                    result = tokio::time::timeout(ack_timeout, subscriber.recv()) => Some(result),
                                 };
-                                match received {
+                                if received.is_none() || matches!(received, Some(Err(_))) {
+                                    // Shutdown must not cancel the best-effort close before it is dispatched.
+                                    let (_close_tx, mut close_shutdown) = watch::channel(false);
+                                    let close = dispatch_desktop_close(shared, node, session_id, nova_proto::DesktopCloseReason::Done, request["actor"].as_str().unwrap_or("operator"), &mut close_shutdown);
+                                    if !matches!(tokio::time::timeout(Duration::from_secs(2), close).await, Ok(Ok(()))) {
+                                        eprintln!("desktop open cleanup close {node} failed or timed out");
+                                    }
+                                    if received.is_none() { return; }
+                                }
+                                match received.expect("shutdown handled above") {
                                     Ok(Some(envelope)) => match envelope.message {
                                         Message::DesktopResult(result) if result.session == session && result.ok => {
                                             let stopped = desktop.lock().map_err(|_| ()).map(|mut state| {
@@ -766,9 +793,7 @@ mod server {
         let kind = request["request"]["type"].as_str().unwrap_or("");
         let session = desktop.lock().map_err(|_| ()).map(|mut state| {
             let token = request["token"].as_str();
-            let result = if kind == "desktop.exec" { state.sessions.authorize_exec(node, token, Instant::now()) } else { state.sessions.authorize(node, token, Instant::now()) };
-            if result.is_ok() { desktop_changed(shared, &state); }
-            result
+            if kind == "desktop.exec" { state.sessions.authorize_exec(node, token, Instant::now()) } else { state.sessions.authorize(node, token, Instant::now()) }
         });
         let session = match session {
             Ok(Ok(session)) => session.to_string(),
@@ -795,7 +820,13 @@ mod server {
                 Err(_) => { let _ = write_json(writer, &fail("invalid", "invalid exec limits")).await; return; }
             }
         } else { 0 };
-        if let Err(error) = audit_desktop(shared, request, "act", Some(node), serde_json::json!({"type":kind,"payload":summarize_desktop(&request["request"]["payload"])})) {
+        let mut audit_payload = summarize_desktop(&request["request"]["payload"]);
+        if kind == "desktop.type" {
+            if let (Some(text), Some(payload)) = (request["request"]["payload"]["text"].as_str(), audit_payload.as_object_mut()) {
+                payload.insert("text".into(), serde_json::json!({"chars": text.chars().count()}));
+            }
+        }
+        if let Err(error) = audit_desktop(shared, request, "act", Some(node), serde_json::json!({"type":kind,"payload":audit_payload})) {
             eprintln!("desktop act audit: {error}");
             let _ = write_json(writer, &fail("internal", "desktop audit unavailable")).await;
             return;
