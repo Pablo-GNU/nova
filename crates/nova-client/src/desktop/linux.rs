@@ -107,14 +107,23 @@ fn discover_session() -> SessionEnv {
 pub(super) struct LinuxBackend {
     discover: Box<dyn Fn() -> SessionEnv + Send>,
     cache: std::sync::Mutex<Option<(std::time::Instant, SessionEnv)>>,
+    x11: Option<super::x11::X11>,
 }
 impl LinuxBackend {
     pub(super) fn new() -> Self { Self::with_discoverer(Box::new(discover_session)) }
     fn with_discoverer(discover: Box<dyn Fn() -> SessionEnv + Send>) -> Self {
-        Self { discover, cache: std::sync::Mutex::new(None) }
+        Self { discover, cache: std::sync::Mutex::new(None), x11: None }
     }
     #[cfg(test)]
     fn with_session(session: SessionEnv) -> Self { Self::with_discoverer(Box::new(move || session.clone())) }
+    fn x11(&mut self) -> super::Result<&mut super::x11::X11> {
+        if self.x11.is_none() {
+            let session = self.session();
+            let display = session.display.as_deref().ok_or_else(|| (nova_proto::ErrorCode::NoScreen, "no screen".into()))?;
+            self.x11 = Some(super::x11::X11::connect(display)?);
+        }
+        Ok(self.x11.as_mut().unwrap())
+    }
     fn session(&self) -> SessionEnv {
         let mut cache = self.cache.lock().unwrap();
         if let Some((at, session)) = &*cache {
@@ -126,22 +135,69 @@ impl LinuxBackend {
     }
 }
 impl super::DesktopBackend for LinuxBackend {
-    fn screen(&self) -> Option<nova_proto::Screen> { let _session = self.session(); None }
-    fn screenshot(&mut self, display: u32, max: Option<u32>) -> super::Result<(Vec<u8>, u32, u32)> { super::NoScreen.screenshot(display, max) }
-    fn pointer_move(&mut self, x: i32, y: i32) -> super::Result<()> { super::NoScreen.pointer_move(x, y) }
-    fn click(&mut self, button: nova_proto::DesktopButton, count: u32) -> super::Result<()> { super::NoScreen.click(button, count) }
-    fn scroll(&mut self, x: i32, y: i32) -> super::Result<()> { super::NoScreen.scroll(x, y) }
-    fn key(&mut self, key: &str, modifiers: &[nova_proto::DesktopModifier]) -> super::Result<()> { super::NoScreen.key(key, modifiers) }
-    fn type_text(&mut self, text: &str) -> super::Result<()> { super::NoScreen.type_text(text) }
+    fn screen(&self) -> Option<nova_proto::Screen> { let session = self.session(); super::x11::X11::connect(session.display.as_deref()?).ok()?.screen() }
+    fn screenshot(&mut self, display: u32, max: Option<u32>) -> super::Result<(Vec<u8>, u32, u32)> { self.x11()?.screenshot(display, max) }
+    fn pointer_move(&mut self, x: i32, y: i32) -> super::Result<()> { self.x11()?.pointer_move(x, y) }
+    fn click(&mut self, button: nova_proto::DesktopButton, count: u32) -> super::Result<()> { self.x11()?.click(button, count) }
+    fn scroll(&mut self, x: i32, y: i32) -> super::Result<()> { self.x11()?.scroll(x, y) }
+    fn key(&mut self, key: &str, modifiers: &[nova_proto::DesktopModifier]) -> super::Result<()> { self.x11()?.key(key, modifiers) }
+    fn type_text(&mut self, text: &str) -> super::Result<()> { self.x11()?.type_text(text) }
     fn launch(&mut self, program: &str, args: &[String]) -> super::Result<()> { super::NoScreen.launch(program, args) }
-    fn border(&mut self, show: bool) -> super::Result<()> { super::NoScreen.border(show) }
-    fn release_all(&mut self) -> super::Result<()> { super::NoScreen.release_all() }
+    fn border(&mut self, show: bool) -> super::Result<()> { self.x11()?.border(show) }
+    fn release_all(&mut self) -> super::Result<()> { self.x11()?.release_all() }
+}
+
+pub(super) fn x11_keysym(key: &str) -> Option<u32> {
+    Some(match key.to_ascii_lowercase().as_str() {
+        "enter" | "return" => 0xff0d, "tab" => 0xff09, "escape" | "esc" => 0xff1b,
+        "backspace" => 0xff08, "delete" => 0xffff, "insert" => 0xff63,
+        "home" => 0xff50, "end" => 0xff57, "pageup" => 0xff55, "pagedown" => 0xff56,
+        "left" | "arrowleft" => 0xff51, "up" | "arrowup" => 0xff52,
+        "right" | "arrowright" => 0xff53, "down" | "arrowdown" => 0xff54, "space" => 0x20,
+        _ => { let mut chars = key.chars(); let c = chars.next()? as u32; if chars.next().is_some() { return None; } if (0x20..=0x7e).contains(&c) || (0xa0..=0xff).contains(&c) { c } else { 0x01000000 | c } }
+    })
+}
+
+pub(super) fn x11_pixels(data: &[u8], width: u32, height: u32, bpp: u8, pad: u8, big_endian: bool, masks: (u32, u32, u32)) -> Option<image::RgbaImage> {
+    if !matches!(bpp, 8 | 16 | 24 | 32) || !matches!(pad, 8 | 16 | 32) || [masks.0, masks.1, masks.2].contains(&0) { return None; }
+    let stride_bits = width.checked_mul(bpp.into())?.checked_add(u32::from(pad) - 1)? / u32::from(pad) * u32::from(pad);
+    let stride = usize::try_from(stride_bits / 8).ok()?;
+    if data.len() < stride.checked_mul(height as usize)? { return None; }
+    let mut image = image::RgbaImage::new(width, height);
+    let bytes = usize::from(bpp / 8);
+    let channel = |value: u32, mask: u32| -> u8 { let shift = mask.trailing_zeros(); let max = mask >> shift; ((u64::from((value & mask) >> shift) * 255 + u64::from(max / 2)) / u64::from(max)) as u8 };
+    for y in 0..height as usize { for x in 0..width as usize {
+        let chunk = &data[y * stride + x * bytes..][..bytes];
+        let value = if big_endian { chunk.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b)) } else { chunk.iter().rev().fold(0u32, |v, b| (v << 8) | u32::from(*b)) };
+        image.put_pixel(x as u32, y as u32, image::Rgba([channel(value, masks.0), channel(value, masks.1), channel(value, masks.2), 255]));
+    }}
+    Some(image)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, os::unix::net::UnixListener};
+
+    #[test]
+    fn x11_keysyms_cover_named_and_unicode_keys() {
+        assert_eq!(x11_keysym("Enter"), Some(0xff0d));
+        assert_eq!(x11_keysym("arrowleft"), Some(0xff51));
+        assert_eq!(x11_keysym("a"), Some(0x61));
+        assert_eq!(x11_keysym("é"), Some(0xe9));
+        assert_eq!(x11_keysym("€"), Some(0x010020ac));
+        assert_eq!(x11_keysym("not-a-key"), None);
+    }
+
+    #[test]
+    fn x11_pixels_decode_masks_stride_and_byte_order() {
+        let data = [0x33, 0x22, 0x11, 0x00, 0xff, 0x00, 0x80, 0x00];
+        let image = x11_pixels(&data, 2, 1, 32, 32, false, (0xff0000, 0xff00, 0xff)).unwrap();
+        assert_eq!(image.as_raw(), &[0x11, 0x22, 0x33, 255, 0x80, 0x00, 0xff, 255]);
+        assert!(x11_pixels(&data[..3], 2, 1, 32, 32, false, (0xff0000, 0xff00, 0xff)).is_none());
+        let big = [0x12, 0x34, 0x00, 0x00];
+        assert_eq!(x11_pixels(&big, 1, 1, 16, 32, true, (0xf800, 0x07e0, 0x001f)).unwrap().as_raw(), &[16, 69, 165, 255]);
+    }
 
     #[test]
     fn systemd_timeout_returns_empty_environment() {

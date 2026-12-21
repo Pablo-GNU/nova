@@ -1,5 +1,5 @@
 /// Four rectangles, in virtual-desktop coordinates, inset at the monitor edge.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub(super) fn frame_bars(x: i32, y: i32, width: u32, height: u32) -> [(i32, i32, u32, u32); 4] {
     let horizontal = height.min(6);
     let vertical = width.min(6);

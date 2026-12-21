@@ -2,6 +2,8 @@
 mod helpers;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod x11;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;

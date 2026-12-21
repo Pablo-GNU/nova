@@ -1,0 +1,94 @@
+//! X11 desktop capture and control.
+use super::{encode_screenshot, helpers::frame_bars, linux::{x11_keysym, x11_pixels}, DesktopError, Result};
+use nova_proto::{DesktopButton, DesktopModifier, ErrorCode, Screen};
+use x11rb::{connection::Connection, protocol::{randr::ConnectionExt as _, shape::{ConnectionExt as _, SK, SO}, xtest::ConnectionExt as _, xproto::{ConnectionExt as _, *}}, rust_connection::RustConnection};
+
+fn internal(e: impl std::fmt::Display) -> DesktopError { (ErrorCode::Internal, e.to_string()) }
+fn invalid(e: &str) -> DesktopError { (ErrorCode::Invalid, e.into()) }
+
+pub(super) struct X11 {
+    conn: RustConnection,
+    screen: usize,
+    windows: Vec<u32>,
+    held: Vec<(u8, u8)>,
+}
+impl X11 {
+    pub(super) fn connect(display: &str) -> Result<Self> {
+        let (conn, screen) = RustConnection::connect(Some(display)).map_err(internal)?;
+        Ok(Self { conn, screen, windows: Vec::new(), held: Vec::new() })
+    }
+    fn root(&self) -> &x11rb::protocol::xproto::Screen { &self.conn.setup().roots[self.screen] }
+    fn monitors(&self) -> Result<Vec<x11rb::protocol::randr::MonitorInfo>> {
+        let mut monitors = self.conn.randr_get_monitors(self.root().root, true).map_err(internal)?.reply().map_err(internal)?.monitors;
+        monitors.retain(|m| m.width > 0 && m.height > 0);
+        monitors.sort_by_key(|m| !m.primary);
+        Ok(monitors)
+    }
+    pub(super) fn screen(&self) -> Option<Screen> {
+        let m = self.monitors().ok()?.into_iter().next()?;
+        Some(Screen { width: m.width.into(), height: m.height.into(), color: "rgba".into(), fps_max: 30 })
+    }
+    pub(super) fn screenshot(&self, display: u32, max: Option<u32>) -> Result<(Vec<u8>, u32, u32)> {
+        let monitors = self.monitors()?;
+        let m = monitors.get(display as usize).ok_or_else(|| invalid("invalid display"))?;
+        let reply = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root().root, m.x, m.y, m.width, m.height, u32::MAX).map_err(internal)?.reply().map_err(internal)?;
+        let root = self.root();
+        let visual = root.allowed_depths.iter().flat_map(|d| &d.visuals).find(|v| v.visual_id == root.root_visual).ok_or_else(|| internal("root visual unavailable"))?;
+        let format = self.conn.setup().pixmap_formats.iter().find(|f| f.depth == reply.depth).ok_or_else(|| internal("pixel format unavailable"))?;
+        let image = x11_pixels(&reply.data, m.width.into(), m.height.into(), format.bits_per_pixel, format.scanline_pad, self.conn.setup().image_byte_order == ImageOrder::MSB_FIRST, (visual.red_mask, visual.green_mask, visual.blue_mask)).ok_or_else(|| internal("invalid X11 image"))?;
+        encode_screenshot(&image, max)
+    }
+    fn fake(&self, event: u8, detail: u8, x: i16, y: i16) -> Result<()> {
+        self.conn.xtest_fake_input(event, detail, 0, self.root().root, x, y, 0).map_err(internal)?.check().map_err(internal)
+    }
+    fn press(&mut self, kind: u8, detail: u8) -> Result<()> { self.fake(kind, detail, 0, 0)?; self.held.push((kind + 1, detail)); Ok(()) }
+    fn release(&mut self, kind: u8, detail: u8) -> Result<()> { self.fake(kind, detail, 0, 0)?; if let Some(i) = self.held.iter().rposition(|v| *v == (kind, detail)) { self.held.remove(i); } Ok(()) }
+    fn keycode(&self, sym: u32) -> Result<(u8, bool)> {
+        let setup = self.conn.setup();
+        let count = setup.max_keycode - setup.min_keycode + 1;
+        let mapping = self.conn.get_keyboard_mapping(setup.min_keycode, count).map_err(internal)?.reply().map_err(internal)?;
+        let per = usize::from(mapping.keysyms_per_keycode);
+        if per == 0 { return Err(invalid("key mapping unavailable")); }
+        for (index, syms) in mapping.keysyms.chunks(per).enumerate() {
+            if syms.first() == Some(&sym) { return Ok((setup.min_keycode + index as u8, false)); }
+            if syms.get(1) == Some(&sym) { return Ok((setup.min_keycode + index as u8, true)); }
+        }
+        Err(invalid("unmappable key"))
+    }
+    pub(super) fn pointer_move(&self, x: i32, y: i32) -> Result<()> { self.fake(MOTION_NOTIFY_EVENT, 0, x.try_into().map_err(|_| invalid("invalid pointer position"))?, y.try_into().map_err(|_| invalid("invalid pointer position"))?) }
+    pub(super) fn click(&mut self, button: DesktopButton, count: u32) -> Result<()> {
+        let b = match button { DesktopButton::Left => 1, DesktopButton::Middle => 2, DesktopButton::Right => 3, _ => return Err(invalid("invalid button")) };
+        for _ in 0..count { self.press(BUTTON_PRESS_EVENT, b)?; self.release(BUTTON_RELEASE_EVENT, b)?; } Ok(())
+    }
+    pub(super) fn scroll(&mut self, x: i32, y: i32) -> Result<()> {
+        for (delta, positive, negative) in [(x, 7, 6), (y, 4, 5)] { for _ in 0..delta.unsigned_abs() { let b = if delta > 0 { positive } else { negative }; self.press(BUTTON_PRESS_EVENT, b)?; self.release(BUTTON_RELEASE_EVENT, b)?; } } Ok(())
+    }
+    pub(super) fn key(&mut self, name: &str, mods: &[DesktopModifier]) -> Result<()> {
+        let (key, shift) = self.keycode(x11_keysym(name).ok_or_else(|| invalid("invalid key"))?)?;
+        let mut keys = Vec::new();
+        for m in mods { let sym = match m { DesktopModifier::Shift => 0xffe1, DesktopModifier::Control => 0xffe3, DesktopModifier::Alt => 0xffe9, DesktopModifier::Meta => 0xffeb, _ => return Err(invalid("invalid modifier")) }; keys.push(self.keycode(sym)?.0); }
+        if shift && !mods.contains(&DesktopModifier::Shift) { keys.push(self.keycode(0xffe1)?.0); }
+        let result = (|| { for &m in &keys { self.press(KEY_PRESS_EVENT, m)?; } self.press(KEY_PRESS_EVENT, key)?; self.release(KEY_RELEASE_EVENT, key)?; for &m in keys.iter().rev() { self.release(KEY_RELEASE_EVENT, m)?; } Ok(()) })();
+        if result.is_err() { let _ = self.release_all(); } result
+    }
+    pub(super) fn type_text(&mut self, text: &str) -> Result<()> { for c in text.chars() { self.key(&c.to_string(), &[])?; } Ok(()) }
+    pub(super) fn release_all(&mut self) -> Result<()> { let mut failure = None; while let Some((kind, key)) = self.held.pop() { if let Err(e) = self.fake(kind, key, 0, 0) { failure.get_or_insert(e); } } failure.map_or(Ok(()), Err) }
+    pub(super) fn border(&mut self, show: bool) -> Result<()> {
+        for w in self.windows.drain(..) { let _ = self.conn.destroy_window(w); }
+        if !show { return self.conn.flush().map_err(internal); }
+        let monitors = self.monitors()?;
+        let result = (|| {
+            for m in monitors { for (x,y,w,h) in frame_bars(m.x.into(),m.y.into(),m.width.into(),m.height.into()) {
+                if w == 0 || h == 0 { continue; }
+                let id = self.conn.generate_id().map_err(internal)?;
+                self.conn.create_window(self.root().root_depth, id, self.root().root, x.try_into().map_err(internal)?, y.try_into().map_err(internal)?, w.try_into().map_err(internal)?, h.try_into().map_err(internal)?, 0, WindowClass::INPUT_OUTPUT, self.root().root_visual, &CreateWindowAux::new().background_pixel(0x8b5cf6).override_redirect(1)).map_err(internal)?.check().map_err(internal)?;
+                self.windows.push(id);
+                self.conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, id, 0, 0, &[]).map_err(internal)?.check().map_err(internal)?;
+                self.conn.map_window(id).map_err(internal)?.check().map_err(internal)?;
+            }}
+            self.conn.flush().map_err(internal)
+        })();
+        if result.is_err() { let _ = self.border(false); } result
+    }
+}
+impl Drop for X11 { fn drop(&mut self) { let _ = self.release_all(); let _ = self.border(false); } }
