@@ -92,3 +92,19 @@ impl X11 {
     }
 }
 impl Drop for X11 { fn drop(&mut self) { let _ = self.release_all(); let _ = self.border(false); } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires an active X11 display"]
+    fn live_x11_smoke() {
+        let display = std::env::var("DISPLAY").expect("DISPLAY must identify a live X11 session");
+        let mut x11 = X11::connect(&display).unwrap();
+        assert!(x11.screen().is_some());
+        let (png, width, height) = x11.screenshot(0, None).unwrap();
+        assert!(!png.is_empty() && width > 0 && height > 0);
+        x11.border(true).unwrap();
+        x11.border(false).unwrap();
+    }
+}

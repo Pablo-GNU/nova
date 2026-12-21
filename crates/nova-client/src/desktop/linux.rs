@@ -2,10 +2,17 @@
 use std::{fs, os::unix::fs::FileTypeExt, path::Path};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct SessionEnv {
-    display: Option<String>,
-    wayland_display: Option<String>,
-    runtime_dir: Option<String>,
+pub(super) struct SessionEnv {
+    pub(super) display: Option<String>,
+    pub(super) wayland_display: Option<String>,
+    pub(super) runtime_dir: Option<String>,
+}
+impl SessionEnv {
+    pub(super) fn apply(&self, command: &mut std::process::Command) {
+        for (key, value) in [("DISPLAY", &self.display), ("WAYLAND_DISPLAY", &self.wayland_display), ("XDG_RUNTIME_DIR", &self.runtime_dir)] {
+            match value { Some(value) => { command.env(key, value); }, None => { command.env_remove(key); } }
+        }
+    }
 }
 
 fn parse_systemd_environment(output: &str) -> SessionEnv {
@@ -135,16 +142,26 @@ impl LinuxBackend {
     }
 }
 impl super::DesktopBackend for LinuxBackend {
-    fn screen(&self) -> Option<nova_proto::Screen> { let session = self.session(); super::x11::X11::connect(session.display.as_deref()?).ok()?.screen() }
-    fn screenshot(&mut self, display: u32, max: Option<u32>) -> super::Result<(Vec<u8>, u32, u32)> { self.x11()?.screenshot(display, max) }
-    fn pointer_move(&mut self, x: i32, y: i32) -> super::Result<()> { self.x11()?.pointer_move(x, y) }
-    fn click(&mut self, button: nova_proto::DesktopButton, count: u32) -> super::Result<()> { self.x11()?.click(button, count) }
-    fn scroll(&mut self, x: i32, y: i32) -> super::Result<()> { self.x11()?.scroll(x, y) }
-    fn key(&mut self, key: &str, modifiers: &[nova_proto::DesktopModifier]) -> super::Result<()> { self.x11()?.key(key, modifiers) }
-    fn type_text(&mut self, text: &str) -> super::Result<()> { self.x11()?.type_text(text) }
-    fn launch(&mut self, program: &str, args: &[String]) -> super::Result<()> { super::NoScreen.launch(program, args) }
-    fn border(&mut self, show: bool) -> super::Result<()> { self.x11()?.border(show) }
-    fn release_all(&mut self) -> super::Result<()> { self.x11()?.release_all() }
+    fn screen(&self) -> Option<nova_proto::Screen> {
+        let session = self.session();
+        if let Some(display) = session.display.as_deref() { super::x11::X11::connect(display).ok()?.screen() }
+        else if session.wayland_display.is_some() { super::wayland::screen(&session) } else { None }
+    }
+    fn screenshot(&mut self, display: u32, max: Option<u32>) -> super::Result<(Vec<u8>, u32, u32)> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { super::wayland::screenshot(&s, display, max) } else { self.x11()?.screenshot(display, max) } }
+    fn pointer_move(&mut self, x: i32, y: i32) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { super::wayland::pointer_move(&s, x, y) } else { self.x11()?.pointer_move(x, y) } }
+    fn click(&mut self, button: nova_proto::DesktopButton, count: u32) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { super::wayland::click(&s, button, count) } else { self.x11()?.click(button, count) } }
+    fn scroll(&mut self, x: i32, y: i32) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { super::wayland::scroll(&s, x, y) } else { self.x11()?.scroll(x, y) } }
+    fn key(&mut self, key: &str, modifiers: &[nova_proto::DesktopModifier]) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { super::wayland::key(&s, key, modifiers) } else { self.x11()?.key(key, modifiers) } }
+    fn type_text(&mut self, text: &str) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { super::wayland::text(&s, text) } else { self.x11()?.type_text(text) } }
+    fn launch(&mut self, program: &str, args: &[String]) -> super::Result<()> {
+        use std::{os::unix::process::CommandExt, process::{Command, Stdio}};
+        let mut command = Command::new(program);
+        self.session().apply(&mut command);
+        command.args(args).process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| (nova_proto::ErrorCode::Internal, e.to_string()))?;
+        Ok(())
+    }
+    fn border(&mut self, show: bool) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { if show { static ONCE: std::sync::Once = std::sync::Once::new(); ONCE.call_once(|| eprintln!("nova-client: Wayland desktop border is unavailable")); } Ok(()) } else { self.x11()?.border(show) } }
+    fn release_all(&mut self) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { Ok(()) } else { self.x11()?.release_all() } }
 }
 
 pub(super) fn x11_keysym(key: &str) -> Option<u32> {

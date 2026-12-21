@@ -4,6 +4,8 @@ mod helpers;
 mod linux;
 #[cfg(target_os = "linux")]
 mod x11;
+#[cfg(target_os = "linux")]
+mod wayland;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
