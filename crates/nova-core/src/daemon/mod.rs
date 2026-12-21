@@ -1,4 +1,6 @@
 pub mod init;
+#[cfg(unix)]
+mod desktop_ops;
 pub mod operator;
 pub mod serve;
 
