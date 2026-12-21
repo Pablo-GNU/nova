@@ -2,6 +2,7 @@
 //! Node-side filesystem handling for decoded nova envelopes.
 pub mod attention;
 pub mod child;
+pub mod desktop;
 mod exec;
 mod fs;
 pub mod gss;
@@ -36,6 +37,8 @@ pub struct Handler {
     idle: Duration,
     limits: NodeLimits,
     critical_attention: Arc<Mutex<VecDeque<String>>>,
+    desktop: Arc<Mutex<desktop::DesktopSessions>>,
+    desktop_exec: Arc<Mutex<HashMap<String, String>>>,
 }
 impl Handler {
     pub fn new(node: &str, outbound: mpsc::Sender<Envelope>) -> Self {
@@ -49,6 +52,8 @@ impl Handler {
             node: node.into(),
             transfers: Arc::new(Mutex::new(HashMap::new())),
             critical_attention: Arc::new(Mutex::new(VecDeque::new())),
+            desktop: Arc::new(Mutex::new(desktop::DesktopSessions::new(desktop::default_backend()))),
+            desktop_exec: Arc::new(Mutex::new(HashMap::new())),
             idle,
             limits: NodeLimits {
                 default_timeout_secs: 60,
@@ -57,6 +62,14 @@ impl Handler {
                 max_output_bytes: 16777216,
             },
         }
+    }
+    pub fn with_desktop_backend(node: &str, outbound: mpsc::Sender<Envelope>, backend: Box<dyn desktop::DesktopBackend>) -> Self {
+        let mut handler = Self::new(node, outbound);
+        handler.desktop = Arc::new(Mutex::new(desktop::DesktopSessions::new(backend)));
+        handler
+    }
+    pub fn screen(&self) -> Option<nova_proto::Screen> {
+        self.desktop.lock().expect("desktop mutex poisoned").screen()
     }
     /// Construct a handler with an explicit local exec policy.
     pub fn with_limits(node: &str, limits: NodeLimits, outbound: mpsc::Sender<Envelope>) -> Self {
@@ -78,6 +91,26 @@ impl Handler {
             if envelope.r#ref.as_deref().is_some_and(|id| self.forget_critical_attention(id))
                 && error.code == ErrorCode::Unsupported {
                 eprintln!("core refused critical attention update (unsupported critical field)");
+            }
+            return;
+        }
+        if desktop::is_desktop(&envelope.message) {
+            let result = {
+                let mut desktop = self.desktop.lock().expect("desktop mutex poisoned");
+                match envelope.message {
+                    Message::DesktopExec(r) => desktop.check(&r.session).and_then(|()| self.start_exec(&reference, r.request, Some(r.session))).map(|()| None),
+                    message => {
+                        let closing = if let Message::DesktopClose(r) = &message { Some(r.session.clone()) } else { None };
+                        let result = desktop.dispatch(message);
+                        if let Some(session) = closing { if desktop.check(&session).is_err() { self.cancel_desktop(&session); } }
+                        result.map(Some)
+                    }
+                }
+            };
+            match result {
+                Ok(Some(message)) => { let _ = self.outbound.send(self.reply(&reference, message)).await; }
+                Err((code, message)) => { let _ = self.outbound.send(self.error(&reference, code, &message)).await; }
+                Ok(None) => {}
             }
             return;
         }
@@ -127,6 +160,14 @@ impl Handler {
         Ok(envelope)
     }
 
+    fn cancel_desktop(&self, session: &str) {
+        let running = self.running.lock().expect("running mutex poisoned");
+        let refs = self.desktop_exec.lock().expect("desktop exec mutex poisoned");
+        for (reference, owner) in refs.iter() {
+            if owner == session { if let Some(cancel) = running.get(reference).and_then(|h| h.cancel.as_ref()) { let _ = cancel.send(()); } }
+        }
+    }
+
     fn cancel_all(&self) {
         let running = self.running.lock().expect("running mutex poisoned");
         for handle in running.values() {
@@ -137,6 +178,12 @@ impl Handler {
     }
 
     fn reply(&self, reference: &str, message: Message) -> Envelope {
+        let session = self.desktop_exec.lock().expect("desktop exec mutex poisoned").get(reference).cloned();
+        let message = match (session, message) {
+            (Some(session), Message::ExecStream(stream)) => Message::DesktopExecStream(nova_proto::DesktopExecStream { session, stream }),
+            (Some(session), Message::ExecResult(result)) => Message::DesktopExecResult(nova_proto::DesktopExecResult { session, result }),
+            (_, message) => message,
+        };
         let ms = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()

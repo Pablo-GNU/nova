@@ -36,10 +36,6 @@ pub struct ChildConfig {
     pub program: std::path::PathBuf,
     pub args: Vec<String>,
 }
-/// Placeholder until the platform desktop backends can discover a screen.
-fn screen_capability() -> Option<nova_proto::Screen> {
-    None
-}
 
 // A brief successful hello must not reset outage backoff.
 const STABLE_SESSION: Duration = Duration::from_secs(30);
@@ -284,6 +280,8 @@ where
     if dialers.is_empty() {
         return Err("no valid core address".into());
     }
+    let (tx, mut rx) = mpsc::channel(outbound_capacity);
+    let handler = Arc::new(Handler::new(&credentials.node_id, tx));
     let hello = Hello {
         node_id: credentials.node_id.clone(),
         client_version: env!("CARGO_PKG_VERSION").into(),
@@ -293,29 +291,17 @@ where
         child_nodes: vec![],
         app: Some("client".into()),
         capabilities: Some(nova_proto::Capabilities {
-            screen: screen_capability(),
+            screen: handler.screen(),
             ..Default::default()
         }),
     };
-    let (tx, mut rx) = mpsc::channel(outbound_capacity);
-    let handler = Arc::new(Handler::new(&credentials.node_id, tx));
     #[cfg(unix)]
     let attention_minor = Arc::new(std::sync::atomic::AtomicU16::new(0));
     let (dispatch_tx, mut dispatch_rx) = mpsc::channel::<nova_proto::Envelope>(QUEUE_CAPACITY);
     let dispatcher = handler.clone();
     tokio::spawn(async move {
         while let Some(envelope) = dispatch_rx.recv().await {
-            if screen_capability().is_none() && matches!(envelope.message,
-                Message::DesktopOpen(_) | Message::DesktopClose(_) | Message::DesktopScreenshot(_)
-                | Message::DesktopPointerMove(_) | Message::DesktopPointerClick(_)
-                | Message::DesktopPointerScroll(_) | Message::DesktopKey(_) | Message::DesktopType(_)
-                | Message::DesktopLaunch(_) | Message::DesktopExec(_)) {
-                let code = envelope.refusal().unwrap_or(nova_proto::ErrorCode::NoScreen);
-                let reply = dispatcher.error(&envelope.id, code, "no screen");
-                if dispatcher.outbound.send(reply).await.is_err() { break; }
-            } else {
-                dispatcher.handle(envelope).await;
-            }
+            dispatcher.handle(envelope).await;
         }
     });
     let mut permit = None;

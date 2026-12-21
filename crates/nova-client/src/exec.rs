@@ -89,7 +89,7 @@ impl Handler {
             return true;
         }
         if let Message::ExecRequest(req) = &envelope.message {
-            if let Err((code, message)) = self.start_exec(reference, req.clone()) {
+            if let Err((code, message)) = self.start_exec(reference, req.clone(), None) {
                 let _ = self
                     .outbound
                     .send(self.error(reference, code, &message))
@@ -104,6 +104,7 @@ impl Handler {
         &self,
         reference: &str,
         req: nova_proto::ExecRequest,
+        desktop_session: Option<String>,
     ) -> Result<(), (ErrorCode, String)> {
         let limits = req
             .resolve_limits(&self.limits)
@@ -149,6 +150,9 @@ impl Handler {
         }
         let start = std::time::Instant::now();
         let mut child = cmd.spawn().map_err(io_error)?;
+        if let Some(session) = desktop_session {
+            self.desktop_exec.lock().expect("desktop exec mutex poisoned").insert(reference.to_owned(), session);
+        }
         let child_id = child.id();
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -339,11 +343,9 @@ impl Handler {
             if let Ok(permit) = permit {
                 permit.send(handler.reply(&reference, message));
             }
-            handler
-                .running
-                .lock()
-                .expect("running mutex poisoned")
-                .remove(&reference);
+            let mut running = handler.running.lock().expect("running mutex poisoned");
+            running.remove(&reference);
+            handler.desktop_exec.lock().expect("desktop exec mutex poisoned").remove(&reference);
         });
         Ok(())
     }

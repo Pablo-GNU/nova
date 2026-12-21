@@ -1,0 +1,125 @@
+//! Platform-neutral desktop session and backend support.
+use base64::{engine::general_purpose::STANDARD, Engine};
+use image::{imageops::FilterType, RgbaImage};
+use nova_proto::*;
+use std::{io::Cursor, sync::{Arc, Mutex}};
+
+pub type DesktopError = (ErrorCode, String);
+type Result<T> = std::result::Result<T, DesktopError>;
+fn no_screen<T>() -> Result<T> { Err((ErrorCode::NoScreen, "no screen".into())) }
+
+pub trait DesktopBackend: Send {
+    fn screen(&self) -> Option<Screen>;
+    fn screenshot(&mut self, display: u32, max_dim: Option<u32>) -> Result<(Vec<u8>, u32, u32)>;
+    fn pointer_move(&mut self, x: i32, y: i32) -> Result<()>;
+    fn click(&mut self, button: DesktopButton, count: u32) -> Result<()>;
+    fn scroll(&mut self, x: i32, y: i32) -> Result<()>;
+    fn key(&mut self, key: &str, modifiers: &[DesktopModifier]) -> Result<()>;
+    fn type_text(&mut self, text: &str) -> Result<()>;
+    fn launch(&mut self, program: &str, args: &[String]) -> Result<()>;
+    fn border(&mut self, show: bool) -> Result<()>;
+    fn release_all(&mut self) -> Result<()>;
+}
+pub struct NoScreen;
+impl DesktopBackend for NoScreen {
+    fn screen(&self) -> Option<Screen> { None }
+    fn screenshot(&mut self, _: u32, _: Option<u32>) -> Result<(Vec<u8>,u32,u32)> { no_screen() }
+    fn pointer_move(&mut self, _: i32, _: i32) -> Result<()> { no_screen() }
+    fn click(&mut self, _: DesktopButton, _: u32) -> Result<()> { no_screen() }
+    fn scroll(&mut self, _: i32, _: i32) -> Result<()> { no_screen() }
+    fn key(&mut self, _: &str, _: &[DesktopModifier]) -> Result<()> { no_screen() }
+    fn type_text(&mut self, _: &str) -> Result<()> { no_screen() }
+    fn launch(&mut self, _: &str, _: &[String]) -> Result<()> { no_screen() }
+    fn border(&mut self, _: bool) -> Result<()> { no_screen() }
+    fn release_all(&mut self) -> Result<()> { no_screen() }
+}
+pub fn default_backend() -> Box<dyn DesktopBackend> { Box::new(NoScreen) }
+
+/// Encode an RGBA capture, reducing both dimensions until it fits the wire cap.
+pub fn encode_screenshot(image: &RgbaImage, max_dim: Option<u32>) -> Result<(Vec<u8>,u32,u32)> {
+    if image.width() == 0 || image.height() == 0 || max_dim == Some(0) { return Err((ErrorCode::Invalid, "invalid screenshot dimensions".into())); }
+    let mut current = image.clone();
+    let max = max_dim.unwrap_or(u32::MAX);
+    if current.width().max(current.height()) > max {
+        let scale = max as f64 / current.width().max(current.height()) as f64;
+        current = image::imageops::resize(&current, ((current.width() as f64 * scale) as u32).max(1), ((current.height() as f64 * scale) as u32).max(1), FilterType::Triangle);
+    }
+    loop {
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(current.clone()).write_to(&mut bytes, image::ImageFormat::Png).map_err(|e| (ErrorCode::Internal, e.to_string()))?;
+        let png = bytes.into_inner();
+        if png.len().div_ceil(3) * 4 <= MAX_DESKTOP_SCREENSHOT_BASE64_BYTES { return Ok((png, current.width(), current.height())); }
+        if current.width() == 1 && current.height() == 1 { return Err((ErrorCode::Limit, "screenshot exceeds limit".into())); }
+        current = image::imageops::resize(&current, (current.width() * 3 / 4).max(1), (current.height() * 3 / 4).max(1), FilterType::Triangle);
+    }
+}
+
+pub struct DesktopSessions { backend: Box<dyn DesktopBackend>, active: Option<String> }
+impl DesktopSessions {
+    pub fn new(backend: Box<dyn DesktopBackend>) -> Self { Self { backend, active: None } }
+    pub fn screen(&self) -> Option<Screen> { self.backend.screen() }
+    pub fn check(&self, session: &str) -> Result<()> {
+        if self.backend.screen().is_none() { return no_screen(); }
+        if self.active.as_deref() != Some(session) { return Err((ErrorCode::Denied, "desktop session not active".into())); }
+        Ok(())
+    }
+    pub fn dispatch(&mut self, message: Message) -> Result<Message> {
+        if self.backend.screen().is_none() { return no_screen(); }
+        let session = match &message {
+            Message::DesktopOpen(r) => &r.session, Message::DesktopClose(r) => &r.session,
+            Message::DesktopScreenshot(r) => &r.session, Message::DesktopPointerMove(r) => &r.session,
+            Message::DesktopPointerClick(r) => &r.session, Message::DesktopPointerScroll(r) => &r.session,
+            Message::DesktopKey(r) => &r.session, Message::DesktopType(r) => &r.session,
+            Message::DesktopLaunch(r) => &r.session, _ => return Err((ErrorCode::Unsupported, "unsupported request".into())),
+        }.clone();
+        if matches!(message, Message::DesktopOpen(_)) {
+            if self.active.is_some() { return Err((ErrorCode::Busy, "desktop session already active".into())); }
+            self.backend.border(true)?; self.active = Some(session.clone());
+        } else {
+            self.check(&session)?;
+            match message {
+                Message::DesktopClose(_) => {
+                    self.active = None;
+                    let release = self.backend.release_all();
+                    let border = self.backend.border(false);
+                    release?; border?;
+                }
+                Message::DesktopScreenshot(r) => {
+                    let (png, width, height) = self.backend.screenshot(r.display, r.max_dimension)?;
+                    let png = STANDARD.encode(png);
+                    if png.len() > MAX_DESKTOP_SCREENSHOT_BASE64_BYTES || width == 0 || height == 0 || r.max_dimension.is_some_and(|max| width > max || height > max) { return Err((ErrorCode::Limit, "invalid screenshot size".into())); }
+                    return Ok(Message::DesktopScreenshotResult(DesktopScreenshotResult { session, png, width, height, display: r.display }));
+                }
+                Message::DesktopPointerMove(r) => self.backend.pointer_move(r.x, r.y)?,
+                Message::DesktopPointerClick(r) => self.backend.click(r.button, r.count)?,
+                Message::DesktopPointerScroll(r) => self.backend.scroll(r.x, r.y)?,
+                Message::DesktopKey(r) => self.backend.key(&r.key, &r.modifiers)?,
+                Message::DesktopType(r) => self.backend.type_text(&r.text)?,
+                Message::DesktopLaunch(r) => self.backend.launch(&r.program, &r.args)?,
+                _ => unreachable!(),
+            }
+        }
+        Ok(Message::DesktopResult(DesktopResult { session, ok: true }))
+    }
+}
+pub fn is_desktop(message: &Message) -> bool { matches!(message, Message::DesktopOpen(_) | Message::DesktopClose(_) | Message::DesktopScreenshot(_) | Message::DesktopPointerMove(_) | Message::DesktopPointerClick(_) | Message::DesktopPointerScroll(_) | Message::DesktopKey(_) | Message::DesktopType(_) | Message::DesktopLaunch(_) | Message::DesktopExec(_)) }
+
+#[derive(Clone, Default)]
+pub struct Fake { calls: Arc<Mutex<Vec<String>>> }
+impl Fake {
+    pub fn calls(&self) -> Vec<String> { self.calls.lock().unwrap().clone() }
+    pub fn screen(&self) -> Option<Screen> { Some(Screen { width: 640, height: 480, color: "rgba".into(), fps_max: 30 }) }
+    fn record(&self, call: String) { self.calls.lock().unwrap().push(call); }
+}
+impl DesktopBackend for Fake {
+    fn screen(&self) -> Option<Screen> { self.screen() }
+    fn screenshot(&mut self, display:u32, max:Option<u32>) -> Result<(Vec<u8>,u32,u32)> { self.record(format!("screenshot:{display}:{max:?}")); encode_screenshot(&RgbaImage::new(4,4), max) }
+    fn pointer_move(&mut self,x:i32,y:i32)->Result<()> { self.record(format!("move:{x}:{y}")); Ok(()) }
+    fn click(&mut self,b:DesktopButton,n:u32)->Result<()> { self.record(format!("click:{b:?}:{n}")); Ok(()) }
+    fn scroll(&mut self,x:i32,y:i32)->Result<()> { self.record(format!("scroll:{x}:{y}")); Ok(()) }
+    fn key(&mut self,k:&str,m:&[DesktopModifier])->Result<()> { self.record(format!("key:{k}:{m:?}")); Ok(()) }
+    fn type_text(&mut self,t:&str)->Result<()> { self.record(format!("type:{t}")); Ok(()) }
+    fn launch(&mut self,p:&str,a:&[String])->Result<()> { self.record(format!("launch:{p}:{a:?}")); Ok(()) }
+    fn border(&mut self,b:bool)->Result<()> { self.record(format!("border:{b}")); Ok(()) }
+    fn release_all(&mut self)->Result<()> { self.record("release_all".into()); Ok(()) }
+}

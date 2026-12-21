@@ -17,6 +17,7 @@ nova-pki = { path = "../nova-pki" }
 rustls = { version = "=0.23.49", default-features = false }
 nova-proto = { path = "../nova-proto" }
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 aws-lc-rs = "=1.20.0"
