@@ -56,6 +56,9 @@ async fn voice_roundtrip() {
         let Event::Message(schedule_list) = session.next().await.unwrap() else { panic!("expected schedule list") };
         assert!(matches!(schedule_list.message, Message::ControlScheduleList(_)));
         session.send(&Envelope::new("schedule", "core", Some(schedule_list.id), Message::ControlScheduleResult(ControlScheduleResult { ok:true, tasks:Some(vec![]), task:None, runs:None, error:None }))).await.unwrap();
+        let Event::Message(email_list) = session.next().await.unwrap() else { panic!("expected email list") };
+        assert!(matches!(email_list.message, Message::ControlEmailAccounts(_)));
+        session.send(&Envelope::new("email", "core", Some(email_list.id), Message::ControlEmailResult(ControlEmailResult { ok:true, accounts:Some(vec![]), account:None, test:None, error:None }))).await.unwrap();
         let mut state = client.connection_state();
         while !matches!(*state.borrow_and_update(), ConnState::Connected) { state.changed().await.unwrap(); }
         let (listen, ()) = tokio::join!(client.listen_start(Some(1000)), async {

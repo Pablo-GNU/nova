@@ -46,6 +46,46 @@ async fn fake_core_push_and_presence() {
         assert!(matches!(desktop_list.message, Message::ControlDesktopList(_)));
         let Event::Message(schedule_list) = session.next().await.unwrap() else { panic!("expected schedule list") };
         assert!(matches!(schedule_list.message, Message::ControlScheduleList(_)));
+        let Event::Message(email_list) = session.next().await.unwrap() else { panic!("expected email list") };
+        assert!(matches!(email_list.message, Message::ControlEmailAccounts(_)));
+        let account: nova_proto::EmailAccount = serde_json::from_value(serde_json::json!({"id":"a","name":"Mail","address":"a@b","imap_host":"imap","imap_port":993,"imap_tls":"tls","smtp_host":"smtp","smtp_port":465,"smtp_tls":"tls","username":"a","has_password":true,"can_read":true,"can_send":false,"can_reply":true})).unwrap();
+        let email_result = |accounts| nova_proto::ControlEmailResult { ok:true, accounts:Some(accounts), account:None, test:None, error:None };
+        let mut email_updates = client.subscribe_email();
+        session.send(&Envelope::new("email-list", "core", Some(email_list.id), Message::ControlEmailResult(email_result(vec![account.clone()])))).await.unwrap();
+        email_updates.changed().await.unwrap();
+        assert_eq!(client.email_snapshot(), vec![account.clone()]);
+        session.send(&Envelope::new("email-change", "core", None, Message::ControlEmailChanged(nova_proto::ControlEmailChanged { accounts:vec![] }))).await.unwrap();
+        email_updates.changed().await.unwrap();
+        assert!(client.email_snapshot().is_empty());
+        let (listed, ()) = tokio::join!(client.email_accounts(), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected email accounts") };
+            assert!(matches!(request.message, Message::ControlEmailAccounts(_)));
+            session.send(&Envelope::new("email-result", "core", Some(request.id), Message::ControlEmailResult(email_result(vec![account.clone()])))).await.unwrap();
+        });
+        assert_eq!(listed.unwrap().accounts.unwrap(), vec![account.clone()]);
+        assert_eq!(client.email_snapshot(), vec![account.clone()]);
+        let input = serde_json::json!({"name":"New","password":"secret"});
+        let empty_email = nova_proto::ControlEmailResult { ok:true, accounts:None, account:None, test:None, error:None };
+        let server = async {
+            for expected in [Message::ControlEmailUpsert(nova_proto::ControlEmailUpsert { account:input.clone() }), Message::ControlEmailDelete(nova_proto::ControlEmailId { id:"a".into() }), Message::ControlEmailTest(nova_proto::ControlEmailId { id:"a".into() })] {
+                let Event::Message(request) = session.next().await.unwrap() else { panic!("expected email request") };
+                assert_eq!(request.message, expected);
+                session.send(&Envelope::new("email-result", "core", Some(request.id), Message::ControlEmailResult(empty_email.clone()))).await.unwrap();
+            }
+        };
+        let calls = async {
+            assert_eq!(client.email_upsert(input.clone()).await.unwrap(), empty_email);
+            assert_eq!(client.email_delete("a").await.unwrap(), empty_email);
+            assert_eq!(client.email_test("a").await.unwrap(), empty_email);
+        };
+        tokio::join!(server, calls);
+        let (listed, ()) = tokio::join!(client.email_accounts(), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected email accounts") };
+            session.send(&Envelope::new("new-email", "core", None, Message::ControlEmailChanged(nova_proto::ControlEmailChanged { accounts:vec![] }))).await.unwrap();
+            session.send(&Envelope::new("stale-email", "core", Some(request.id), Message::ControlEmailResult(email_result(vec![account.clone()])))).await.unwrap();
+        });
+        assert!(listed.unwrap().ok);
+        assert!(client.email_snapshot().is_empty());
         let task: nova_proto::ScheduleTask = serde_json::from_value(serde_json::json!({"id":"one","name":"News","instruction":"Search","cron":"0 7 * * *","describe_es":"diario","enabled":true,"deliver":{"ntfy":true,"voice_device":null,"conversation":false},"next_run_at":null,"last_run":null})).unwrap();
         let result = |tasks| nova_proto::ControlScheduleResult { ok:true, tasks:Some(tasks), task:None, runs:None, error:None };
         let mut schedule_updates = client.subscribe_schedule();
@@ -171,6 +211,12 @@ async fn fake_core_push_and_presence() {
         assert!(matches!(reconnected.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlDesktopList(_))));
         let Event::Message(request) = reconnected.next().await.unwrap() else { panic!("expected reconnect list") };
         assert!(matches!(request.message, Message::ControlScheduleList(_)));
+        let Event::Message(email_request) = reconnected.next().await.unwrap() else { panic!("expected reconnect email list") };
+        assert!(matches!(email_request.message, Message::ControlEmailAccounts(_)));
+        email_updates.borrow_and_update();
+        reconnected.send(&Envelope::new("reconnect-email", "core", Some(email_request.id), Message::ControlEmailResult(email_result(vec![account.clone()])))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), email_updates.changed()).await.unwrap().unwrap();
+        assert_eq!(client.email_snapshot(), vec![account]);
         schedule_updates.borrow_and_update();
         reconnected.send(&Envelope::new("reconnect-schedule", "core", Some(request.id), Message::ControlScheduleResult(result(vec![task.clone()])))).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), schedule_updates.changed()).await.unwrap().unwrap();

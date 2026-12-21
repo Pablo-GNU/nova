@@ -1108,6 +1108,50 @@ fn control_schedule(shared: &Shared, wake: &Notify, actor: &str, message: &Messa
     Some(result.unwrap_or_else(|error| failure("internal", &error)))
 }
 
+fn control_email(shared: &Shared, dir: &std::path::Path, actor: &str, message: &Message, runtime: &tokio::runtime::Handle) -> nova_proto::ControlEmailResult {
+    use serde_json::{json, Value};
+    let failure = |code: &str, message: &str| nova_proto::ControlEmailResult { ok:false, accounts:None, account:None, test:None, error:Some(nova_proto::ScheduleError { code:code.into(), message:message.into() }) };
+    let (request, changed, testing) = match message {
+        Message::ControlEmailAccounts(_) => (json!({"action":"accounts_list"}), false, false),
+        Message::ControlEmailUpsert(upsert) => {
+            let Some(mut fields) = upsert.account.as_object().cloned() else { return failure("invalid", "El campo account debe ser un objeto") };
+            let action = match fields.remove("id") {
+                None | Some(Value::Null) => "accounts_create",
+                Some(Value::String(id)) if !id.trim().is_empty() => { fields.insert("account_id".into(), Value::String(id)); "accounts_update" },
+                _ => return failure("invalid", "El campo id debe ser un identificador válido"),
+            };
+            fields.insert("action".into(), Value::String(action.into()));
+            (Value::Object(fields), true, false)
+        }
+        Message::ControlEmailDelete(v) => (json!({"action":"accounts_delete","account_id":v.id}), true, false),
+        Message::ControlEmailTest(v) => (json!({"action":"accounts_test","account_id":v.id}), false, true),
+        _ => return failure("internal", "Operación de correo desconocida"),
+    };
+    let convert = |mut value: Value| -> Result<nova_proto::EmailAccount, serde_json::Error> {
+        // Every stored account has a non-null sealed password; never decrypt it for a snapshot.
+        value["has_password"] = json!(true);
+        serde_json::from_value(value)
+    };
+    let actor = format!("control:{actor}");
+    let execute = |store: &Store| runtime.block_on(super::email_ops::request(store, dir, &super::email_ops::NetworkFactory, &request, &actor, now()));
+    let guard = if testing { None } else { match shared.lock() { Ok(guard) => Some(guard), Err(_) => return failure("internal", "Almacenamiento no disponible") } };
+    let test_store = if testing { match Store::open(dir.join("core.db")) { Ok(store) => Some(store), Err(_) => return failure("internal", "Almacenamiento no disponible") } } else { None };
+    let store = match (&guard, &test_store) { (Some(guard), _) => &guard.0, (_, Some(store)) => store, _ => unreachable!() };
+    let response = execute(store);
+    if response["ok"] != true { return failure(response["error"]["code"].as_str().unwrap_or("internal"), response["error"]["message"].as_str().unwrap_or("Operación de correo fallida")); }
+    let accounts = response.get("accounts").and_then(Value::as_array).map(|values| values.iter().cloned().map(&convert).collect::<Result<Vec<_>, _>>()).transpose();
+    let account = response.get("account").cloned().map(&convert).transpose();
+    let (Ok(accounts), Ok(account)) = (accounts, account) else { return failure("internal", "Respuesta de correo inválida") };
+    if changed {
+        let snapshot = runtime.block_on(super::email_ops::request(store, dir, &super::email_ops::NetworkFactory, &json!({"action":"accounts_list"}), &actor, now()));
+        if let Some(Ok(accounts)) = snapshot.get("accounts").and_then(Value::as_array).map(|values| values.iter().cloned().map(&convert).collect::<Result<Vec<_>, _>>()) {
+            let event = Envelope::new("email-changed", "core", None, Message::ControlEmailChanged(nova_proto::ControlEmailChanged { accounts }));
+            if let Some(guard) = &guard { for control in guard.7.values() { if let Err(error) = control.sender.try_send(event.clone()) { eprintln!("control {}: email change dropped: {error}", control.id); } } }
+        }
+    }
+    nova_proto::ControlEmailResult { ok:true, accounts, account, test:response.get("tested").and_then(Value::as_bool), error:None }
+}
+
 struct ScheduledDelivery<E> { executor: E, shared: Shared }
 impl<E: super::scheduler::Executor> super::scheduler::Executor for ScheduledDelivery<E> {
     fn run(&self, task: storage::ScheduledTask) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<String, String>> + Send + '_>> {
@@ -2690,6 +2734,7 @@ async fn control_connection(
                     let model_set = matches!(&envelope.message, Message::ControlBrainModelSet(_));
                     let transaction_permit = if model_set { brain.model_transactions.clone().try_acquire_owned().ok() } else { None };
                     let model_panic = brain.model_panic.clone();
+                    let email_dir = state_dir.clone();
                     if model_set && transaction_permit.is_none() {
                         let error = Envelope::new(format!("busy-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Busy, message: "too many model transactions".into(), r#ref: Some(request_id) }));
                         drop(guard);
@@ -2697,6 +2742,15 @@ async fn control_connection(
                         continue;
                     }
                     requests.spawn(async move {
+                        if matches!(&envelope.message, Message::ControlEmailAccounts(_) | Message::ControlEmailUpsert(_) | Message::ControlEmailDelete(_) | Message::ControlEmailTest(_)) {
+                            let handle = tokio::runtime::Handle::current();
+                            let result = tokio::task::spawn_blocking(move || control_email(&shared, &email_dir, &id, &envelope.message, &handle)).await.unwrap_or_else(|_| nova_proto::ControlEmailResult { ok:false, accounts:None, account:None, test:None, error:Some(nova_proto::ScheduleError { code:"internal".into(), message:"Operación de correo fallida".into() }) });
+                            let reply = Envelope::new("email-result", "core", Some(request_id), Message::ControlEmailResult(result));
+                            drop(guard);
+                            drop(permit);
+                            let _ = sender.send(reply).await;
+                            return;
+                        }
                         if let Some(transaction_permit) = transaction_permit {
                             let error_shared = shared.clone();
                             let error_client = client.clone();

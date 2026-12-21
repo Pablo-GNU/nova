@@ -4251,6 +4251,61 @@ async fn session_fixture_with_screen(idle: Duration, minor: u64, screen: bool) -
 }
 
 #[tokio::test]
+async fn control_email_accounts_crud_and_privacy() {
+    use nova_proto::*;
+    use serde_json::json;
+    async fn call(control: &mut nova_link::Session, id: &str, message: Message) -> (ControlEmailResult, Vec<ControlEmailChanged>) {
+        control.send(&Envelope::new(id, "control", None, message)).await.unwrap();
+        let mut changes = vec![];
+        loop {
+            if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(8), control.next()).await.unwrap().unwrap() {
+                if let Message::ControlEmailChanged(change) = &e.message { changes.push(change.clone()); }
+                if e.r#ref.as_deref() == Some(id) {
+                    let Message::ControlEmailResult(result) = e.message else { panic!("unexpected email reply: {:?}", e.message) };
+                    return (result, changes);
+                }
+            }
+        }
+    }
+    let (_tmp, store, server, mut control, _node) = session_fixture().await;
+    let (list, _) = call(&mut control, "email-list", Message::ControlEmailAccounts(ControlEmailAccounts {})).await;
+    assert!(list.ok && list.accounts.unwrap().is_empty());
+    let (created, changes) = call(&mut control, "email-create", Message::ControlEmailUpsert(ControlEmailUpsert { account:json!({"name":"Mail","address":"a@b","imap_host":"127.0.0.1","imap_port":1,"imap_tls":"tls","smtp_host":"127.0.0.1","smtp_port":1,"smtp_tls":"tls","username":"a","password":"secret-password","can_read":true,"can_send":false,"can_reply":true}) })).await;
+    assert!(created.ok, "{:?}", created.error);
+    assert!(!serde_json::to_string(&created).unwrap().contains("secret-password"));
+    let account = created.account.unwrap();
+    assert!(account.has_password);
+    assert_eq!(changes.last().unwrap().accounts, vec![account.clone()]);
+    assert!(!serde_json::to_string(&changes).unwrap().contains("password\":\""));
+    let id = account.id;
+    let (listed, _) = call(&mut control, "email-list2", Message::ControlEmailAccounts(ControlEmailAccounts {})).await;
+    let wire = serde_json::to_value(&listed).unwrap();
+    assert_eq!(wire["accounts"][0]["has_password"], true);
+    assert!(wire["accounts"][0].get("password").is_none());
+    let (updated, _) = call(&mut control, "email-update", Message::ControlEmailUpsert(ControlEmailUpsert { account:json!({"id":id,"name":"Updated"}) })).await;
+    let updated = updated.account.unwrap();
+    assert_eq!(updated.name, "Updated"); assert!(updated.has_password);
+    let audit_before = store.list_audit().unwrap().len();
+    let (invalid, changes) = call(&mut control, "email-invalid", Message::ControlEmailUpsert(ControlEmailUpsert { account:json!({"id":id,"imap_port":0}) })).await;
+    assert!(!invalid.ok); assert_eq!(invalid.error.unwrap().code, "invalid"); assert!(changes.is_empty());
+    let (unchanged, _) = call(&mut control, "email-unchanged", Message::ControlEmailAccounts(ControlEmailAccounts {})).await;
+    assert_eq!(unchanged.accounts.unwrap(), vec![updated]);
+    assert_eq!(store.list_audit().unwrap().len(), audit_before);
+    let (tested, _) = call(&mut control, "email-test", Message::ControlEmailTest(ControlEmailId { id:id.clone() })).await;
+    assert!(!tested.ok); let error = tested.error.unwrap(); assert_eq!(error.code, "invalid"); assert_eq!(error.message, "No se puede conectar con el servidor");
+    let (deleted, changes) = call(&mut control, "email-delete", Message::ControlEmailDelete(ControlEmailId { id:id.clone() })).await;
+    assert!(deleted.ok); assert!(changes.last().unwrap().accounts.is_empty());
+    let (list, _) = call(&mut control, "email-list3", Message::ControlEmailAccounts(ControlEmailAccounts {})).await;
+    assert!(list.accounts.unwrap().is_empty());
+    let audit = store.list_audit().unwrap();
+    for action in ["email.accounts_create", "email.accounts_update", "email.accounts_delete"] {
+        assert!(audit.iter().any(|entry| entry.actor == "control:control" && entry.action == action));
+    }
+    assert!(!format!("{audit:?}").contains("secret-password"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn control_schedule_crud_runs_and_pushes() {
     use nova_proto::*;
     use serde_json::json;
