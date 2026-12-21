@@ -64,6 +64,9 @@ pub enum MailError {
     Unreachable,
     Tls,
     Timeout,
+    Unknown,
+    Rejected(String),
+    TooLarge,
     Permission(&'static str),
     NotFound,
     Other(String),
@@ -76,6 +79,9 @@ impl MailError {
             Self::Unreachable => "No se puede conectar con el servidor".into(),
             Self::Tls => "Error de cifrado TLS".into(),
             Self::Timeout => "El servidor tardó demasiado".into(),
+            Self::Unknown => "No se sabe si el correo llegó a enviarse; revisa la carpeta Enviados antes de reintentar".into(),
+            Self::Rejected(text) => format!("El servidor rechazó el correo: {text}"),
+            Self::TooLarge => "El mensaje es demasiado grande".into(),
             Self::Permission(action) => format!("La cuenta no tiene permiso para {action}"),
             Self::NotFound => "Mensaje no encontrado".into(),
             Self::Other(message) => message.clone(),
@@ -135,7 +141,7 @@ impl<T: MailTransport> MailService<T> {
         for address in to { builder = builder.to(parse_mailbox(address)?); }
         for address in cc { builder = builder.cc(parse_mailbox(address)?); }
         let message = builder.body(body.to_owned()).map_err(|_| MailError::Other("No se pudo crear el mensaje".into()))?;
-        tokio::time::timeout(self.timeout, self.transport.send(message.formatted())).await.map_err(|_| MailError::Timeout)?
+        self.transport.send(message.formatted()).await
     }
 
     pub async fn prepare_reply(&self, folder: &str, uid: u32, reply_all: bool) -> Result<PreparedMessage, MailError> {
@@ -196,7 +202,7 @@ impl<T: MailTransport> MailService<T> {
         if let Some(id) = &prepared.in_reply_to { builder = builder.in_reply_to(id.clone()); }
         if let Some(references) = &prepared.references { builder = builder.references(references.clone()); }
         let message = builder.body(body.to_owned()).map_err(|_| MailError::Other("No se pudo crear el mensaje".into()))?;
-        tokio::time::timeout(self.timeout, self.transport.send(message.formatted())).await.map_err(|_| MailError::Timeout)?
+        self.transport.send(message.formatted()).await
     }
 
     pub async fn reply(&self, folder: &str, uid: u32, body: &str, reply_all: bool) -> Result<(), MailError> {

@@ -14,28 +14,47 @@ impl Secrets {
         {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             let path = dir.join("secrets.key");
+            static CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = CREATE_LOCK.lock().map_err(|_| "Error creando clave".to_string())?;
             let mut key = [0u8; 32];
-            let mut file = if has_saved_passwords {
-                std::fs::File::open(&path).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound {
-                    "Falta la clave de cifrado; las contraseñas guardadas no se pueden leer".to_string()
-                } else { format!("Error abriendo clave: {e}") })?
-            } else { match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
-                Ok(mut file) => {
-                    getrandom::fill(&mut key).map_err(|e| format!("Error generando clave: {e}"))?;
-                    file.write_all(&key).map_err(|e| format!("Error guardando clave: {e}"))?;
-                    file.sync_all().map_err(|e| format!("Error guardando clave: {e}"))?;
-                    return Ok(Self(key));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::fs::File::open(&path).map_err(|e| format!("Error abriendo clave: {e}"))?,
-                Err(e) => return Err(format!("Error creando clave: {e}")),
-            }};
+            let mut file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && has_saved_passwords => return Err("Falta la clave de cifrado; las contraseñas guardadas no se pueden leer".into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let tmp = dir.join(format!("secrets.key.tmp-{}", std::process::id()));
+                    let mut tmp_file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| format!("Error creando clave temporal: {e}"))?;
+                    let result = (|| -> Result<(), String> {
+                        getrandom::fill(&mut key).map_err(|e| format!("Error generando clave: {e}"))?;
+                        tmp_file.write_all(&key).map_err(|e| format!("Error guardando clave: {e}"))?;
+                        tmp_file.sync_all().map_err(|e| format!("Error guardando clave: {e}"))?;
+                        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+                        match rustix::fs::renameat_with(rustix::fs::CWD, &tmp, rustix::fs::CWD, &path, rustix::fs::RenameFlags::NOREPLACE) {
+                            Ok(()) | Err(rustix::io::Errno::EXIST) => {},
+                            Err(e) => return Err(format!("Error publicando clave: {e}")),
+                        }
+                        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+                        match std::fs::hard_link(&tmp, &path) {
+                            Ok(()) => {},
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {},
+                            Err(e) => return Err(format!("Error publicando clave: {e}")),
+                        }
+                        std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|e| format!("Error guardando directorio de clave: {e}"))?;
+                        Ok(())
+                    })();
+                    let cleanup = std::fs::remove_file(&tmp);
+                    result?;
+                    if let Err(e) = cleanup { if e.kind() != std::io::ErrorKind::NotFound { return Err(format!("Error eliminando clave temporal: {e}")); } }
+                    std::fs::File::open(&path).map_err(|e| format!("Error abriendo clave: {e}"))?
+                },
+                Err(e) => return Err(format!("Error abriendo clave: {e}")),
+            };
             let meta = file.metadata().map_err(|e| format!("Error comprobando clave: {e}"))?;
             if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
                 return Err("La clave tiene permisos inseguros o no es un archivo normal".into());
             }
             let mut bytes = Vec::new();
             Read::by_ref(&mut file).take(33).read_to_end(&mut bytes).map_err(|e| format!("Error leyendo clave: {e}"))?;
-            if bytes.len() != 32 { return Err("Longitud de clave inválida".into()); }
+            if bytes.len() != 32 { return Err("La clave de cifrado está dañada (secrets.key); restaura una copia o bórrala solo si no hay cuentas guardadas".into()); }
             key.copy_from_slice(&bytes);
             Ok(Self(key))
         }
@@ -61,6 +80,7 @@ mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine};
 
+    #[cfg(unix)]
     #[test]
     fn round_trip_wrong_aad_and_tampering() {
         let dir = tempfile::tempdir().unwrap();
@@ -73,6 +93,33 @@ mod tests {
         bytes[last] ^= 1;
         assert!(s.open(&STANDARD.encode(bytes), b"account1").is_err());
         assert_eq!(Secrets::load(dir.path()).unwrap().open(&sealed, b"account1").unwrap(), b"password");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn malformed_key_is_reported_without_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        for length in [0, 31, 33] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("secrets.key");
+            std::fs::write(&path, vec![7; length]).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(Secrets::load(dir.path()).err().unwrap(), "La clave de cifrado está dañada (secrets.key); restaura una copia o bórrala solo si no hay cuentas guardadas");
+            assert_eq!(std::fs::metadata(path).unwrap().len(), length as u64);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_creation_reuses_one_complete_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8).map(|_| scope.spawn(|| Secrets::load(dir.path()).unwrap())).collect();
+            let keys: Vec<_> = handles.into_iter().map(|h| h.join().unwrap().0).collect();
+            assert!(keys.iter().all(|key| key == &keys[0]));
+        });
+        assert_eq!(std::fs::metadata(dir.path().join("secrets.key")).unwrap().len(), 32);
+        assert!(!dir.path().join(format!("secrets.key.tmp-{}", std::process::id())).exists());
     }
 
     #[cfg(unix)]
