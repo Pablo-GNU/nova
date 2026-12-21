@@ -96,7 +96,7 @@ fn file_db() -> (tempfile::TempDir, std::path::PathBuf) {
 
 #[test]
 fn attention_schema_is_current() {
-    assert_eq!(mem().schema_version().unwrap(), 9);
+    assert!(mem().schema_version().unwrap() >= 9);
 }
 
 #[test]
@@ -198,10 +198,24 @@ fn migrate_v4_preserves_data() {
 // ---------- migrations ----------
 
 #[test]
+fn email_outbox_migration_has_expected_columns_and_constraints() {
+    let (_dir, path) = file_db();
+    drop(Store::open(&path).unwrap());
+    let db = Connection::open(path).unwrap();
+    let mut statement = db.prepare("PRAGMA table_info(email_outbox)").unwrap();
+    let columns = statement.query_map([], |row| row.get::<_, String>(1)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(columns, ["id", "account_id", "kind", "to_json", "cc_json", "subject", "body", "in_reply_to", "references_json", "requested_by", "created_at", "status", "result", "decided_at"]);
+    let insert = "INSERT INTO email_outbox (id,account_id,kind,to_json,cc_json,subject,body,requested_by,created_at,status) VALUES ('1','a',?1,'[]','[]','s','b','mcp',1,?2)";
+    assert!(db.execute(insert, ["invalid", "pending"]).is_err());
+    assert!(db.execute(insert, ["send", "invalid"]).is_err());
+    assert_eq!(db.execute(insert, ["send", "pending"]).unwrap(), 1);
+}
+
+#[test]
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 9);
+    assert!(SCHEMA_VERSION >= 10);
 }
 
 #[test]

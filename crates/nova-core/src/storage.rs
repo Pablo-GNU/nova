@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -55,6 +55,15 @@ const MIGRATIONS: &[&str] = &[
         can_send INTEGER NOT NULL CHECK(can_send IN (0,1)),
         can_reply INTEGER NOT NULL CHECK(can_reply IN (0,1)),
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+     );",
+    "CREATE TABLE email_outbox (
+        id TEXT NOT NULL PRIMARY KEY, account_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('send','reply')),
+        to_json TEXT NOT NULL, cc_json TEXT NOT NULL, subject TEXT NOT NULL,
+        body TEXT NOT NULL, in_reply_to TEXT NULL, references_json TEXT NULL,
+        requested_by TEXT NOT NULL, created_at INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('pending','sent','rejected','expired','failed','unknown')),
+        result TEXT NULL, decided_at INTEGER NULL
      );",
 ];
 
