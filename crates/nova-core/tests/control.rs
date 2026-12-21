@@ -96,7 +96,7 @@ async fn desktop_stale_attention_is_resolved_on_restart() {
     server.shutdown().await;
     // Re-create the pending row left by an abrupt process loss, after the graceful shutdown removed it.
     let (stale, _) = store.upsert_attention(&pending).unwrap();
-    let mut legacy = pending.clone(); legacy.session = "nova.desktop:999".into(); legacy.cwd.clear();
+    let mut legacy = pending.clone(); legacy.session = "nova.desktop:999".into(); legacy.cwd.clear(); legacy.question_id = None; legacy.options = None;
     let (legacy, _) = store.upsert_attention(&legacy).unwrap();
     let mut unrelated = pending.clone(); unrelated.session = "nova.desktop:unrelated".into(); unrelated.cwd = "/real/session".into();
     let (unrelated, _) = store.upsert_attention(&unrelated).unwrap();
@@ -119,7 +119,7 @@ async fn desktop_pending_attention_is_resolved_on_denial_stop_and_timeout() {
         let request_id = loop { let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue }; if let Message::ControlDesktopRequest(r) = e.message { break r.request_id; } };
         let items = store.list_attention(true).unwrap();
         let item = items.iter().find(|item| item.detail.as_deref() == Some("tester pide control remoto de node")).expect("pending desktop attention");
-        assert_eq!(item.node, "node"); assert_eq!(item.kind, "needs_you"); assert_eq!(item.question_id, None);
+        assert_eq!(item.node, "node"); assert_eq!(item.kind, "needs_you"); assert_eq!(item.question_id.as_deref(), Some("nova.desktop.request.v1"));
         let attention_id = item.id;
         if action == "deny" {
             control.send(&Envelope::new("attention-answer", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id, value: "yes".into() }))).await.unwrap();
@@ -132,6 +132,50 @@ async fn desktop_pending_attention_is_resolved_on_denial_stop_and_timeout() {
         assert!(store.get_attention(attention_id).unwrap().resolved_at.is_some(), "{action}");
     }
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_attention_answers() {
+    use serde_json::json;
+    for (value, accept) in [("Permitir", true), ("Rechazar", false), ("hazlo", true)] {
+        let (tmp, store, server, mut control, mut node) = session_fixture_screen().await;
+        let path = tmp.path().join("state/operator.sock");
+        let open_path = path.clone();
+        let opened = tokio::spawn(async move { desktop_call(&open_path, json!({"id":1,"op":"desktop","action":"open","node":"node"})).await });
+        let request_id = loop { let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue }; if let Message::ControlDesktopRequest(r) = e.message { break r.request_id; } };
+        control.send(&Envelope::new("list", "control", None, Message::ControlAttentionList(ControlAttentionList { all: Some(false) }))).await.unwrap();
+        let list = loop { let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue }; if e.r#ref.as_deref() == Some("list") { break e; } };
+        let Message::ControlAttentionListResult(list) = list.message else { panic!("expected attention list") };
+        let item = list.items.iter().find(|item| item.session == format!("nova.desktop:{request_id}")).unwrap();
+        assert_eq!(item.question_id.as_deref(), Some("nova.desktop.request.v1"));
+        assert_eq!(item.options.as_deref(), Some(["Permitir".to_string(), "Rechazar".to_string()].as_slice()));
+        let attention_id = item.id;
+        for (reference, answer) in [("bad", "gibberish"), ("answer", value), ("again", value)] {
+            control.send(&Envelope::new(reference, "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id, value: answer.into() }))).await.unwrap();
+            let reply = loop { let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue }; if e.r#ref.as_deref() == Some(reference) { break e; } };
+            match reference {
+                "bad" => {
+                    assert!(matches!(reply.message, Message::Error(ref e) if e.code == nova_proto::ErrorCode::Invalid && e.message == "Responde Permitir o Rechazar"), "{reply:?}");
+                    assert!(store.get_attention(attention_id).unwrap().resolved_at.is_none());
+                    assert_eq!(desktop_call(&path, json!({"id":2,"op":"desktop","action":"list"})).await["pending"][0]["request_id"], request_id);
+                }
+                "answer" => {
+                    assert!(matches!(reply.message, Message::ControlAttentionAnswerResult(ref r) if r.ok), "{reply:?}");
+                    if accept {
+                        let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), node.next()).await.unwrap().unwrap() else { panic!("expected open") };
+                        let Message::DesktopOpen(payload) = e.message else { panic!("expected desktop.open") };
+                        node.send(&Envelope::new("open-ok", "node", Some(e.id), Message::DesktopResult(nova_proto::DesktopResult { session: payload.session, ok: true }))).await.unwrap();
+                    }
+                }
+                _ => assert!(matches!(reply.message, Message::Error(ref e) if e.code == nova_proto::ErrorCode::Invalid && e.message == "Esta solicitud ya no está pendiente"), "{reply:?}"),
+            }
+        }
+        let result = opened.await.unwrap();
+        assert_eq!(result["ok"], accept);
+        if accept { assert_eq!(result["token"].as_str().unwrap().len(), 32); } else { assert_eq!(result["error"]["code"], "denied"); }
+        assert!(store.get_attention(attention_id).unwrap().resolved_at.is_some());
+        server.shutdown().await;
+    }
 }
 
 #[tokio::test]

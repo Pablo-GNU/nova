@@ -162,7 +162,7 @@ mod server {
         let guard = shared.lock().map_err(|_| storage::Error::InvalidState("serve lock poisoned".into()))?;
         let at = now();
         let text = format!("{controller} pide control remoto de {node}");
-        let item = storage::Attention { id: 0, node: node.into(), session: format!("nova.desktop:{request_id}"), kind: "needs_you".into(), title: "Control remoto solicitado".into(), cwd: crate::services::attention::DESKTOP_REQUEST_MARKER.into(), detail: Some(text), question_id: None, options: None, since: at, created_at: at, updated_at: at, resolved_at: None, resolution: None };
+        let item = storage::Attention { id: 0, node: node.into(), session: format!("nova.desktop:{request_id}"), kind: "needs_you".into(), title: "Control remoto solicitado".into(), cwd: crate::services::attention::DESKTOP_REQUEST_MARKER.into(), detail: Some(text), question_id: Some(crate::services::attention::DESKTOP_REQUEST_MARKER.into()), options: Some(vec!["Permitir".into(), "Rechazar".into()]), since: at, created_at: at, updated_at: at, resolved_at: None, resolution: None };
         let (item, _) = guard.0.upsert_attention(&item)?;
         crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]);
         Ok(item.id)
@@ -455,6 +455,31 @@ mod server {
             if let Err(error) = audit_desktop_outcome(shared, request, "answer", None, serde_json::json!({"request_id":request["request_id"],"accept":request["accept"]}), outcome) { eprintln!("desktop answer audit: {error}"); }
         }
         response
+    }
+
+    pub(crate) fn desktop_attention_answer(shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, actor: &crate::services::Actor, id: i64, value: &str) -> Option<Result<(), crate::services::ServiceError>> {
+        use crate::services::ServiceError;
+        let invalid = |message: &str| ServiceError { code: "invalid".into(), message: message.into() };
+        let item = match shared.lock() {
+            Ok(guard) => match guard.0.get_attention(id) { Ok(item) => item, Err(_) => return None },
+            Err(_) => return Some(Err(ServiceError { code: "internal".into(), message: "store unavailable".into() })),
+        };
+        let legacy = item.cwd.is_empty() && item.title == "Control remoto solicitado" && item.question_id.is_none();
+        if item.kind != "needs_you" || !(item.cwd == crate::services::attention::DESKTOP_REQUEST_MARKER || legacy) { return None; }
+        let request_id = match item.session.strip_prefix("nova.desktop:").and_then(|id| id.parse::<u64>().ok()) { Some(id) => id, None => return Some(Err(invalid("Esta solicitud ya no está pendiente"))) };
+        if item.resolved_at.is_some() { return Some(Err(invalid("Esta solicitud ya no está pendiente"))); }
+        let accept = match value.trim().to_lowercase().as_str() {
+            "sí" | "si" | "permitir" | "acepto" | "hazlo" | "ok" => true,
+            "no" | "rechazar" | "deniego" => false,
+            _ => return Some(Err(invalid("Responde Permitir o Rechazar"))),
+        };
+        let result = desktop_answer(&serde_json::json!({"actor":actor.as_audit(),"request_id":request_id,"accept":accept}), shared, desktop);
+        Some(if result["ok"] == true { Ok(()) } else {
+            match result["error"]["code"].as_str() {
+                Some("no_request" | "timed_out") => Err(invalid("Esta solicitud ya no está pendiente")),
+                _ => Err(ServiceError { code: result["error"]["code"].as_str().unwrap_or("internal").into(), message: result["error"]["message"].as_str().unwrap_or("desktop answer failed").into() }),
+            }
+        })
     }
 
     async fn desktop_request(request: Value, shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, writer: &mut tokio::net::unix::OwnedWriteHalf, shutdown: &mut watch::Receiver<bool>) {
@@ -1932,4 +1957,4 @@ mod server {
     }
 }
 #[cfg(unix)]
-pub(super) use server::{bind, connection, desktop_answer, desktop_expiry_worker, desktop_stop, DesktopState, PairingState};
+pub(super) use server::{bind, connection, desktop_answer, desktop_attention_answer, desktop_expiry_worker, desktop_stop, DesktopState, PairingState};

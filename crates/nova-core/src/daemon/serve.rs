@@ -2037,9 +2037,14 @@ async fn control_connection(
                         },
                         Action::Answer { attention_id, value } => {
                             let shared = shared.clone(); let actor = crate::services::Actor::Control(id.clone());
+                            #[cfg(unix)] let desktop = desktop.clone();
                             let tx = answers_tx.clone(); let generation = notification_generation;
                             requests.spawn(async move {
-                                let confirmed = crate::services::attention::answer(&shared, &actor, attention_id, value).await.is_ok();
+                                #[cfg(unix)]
+                                let desktop_result = super::operator::desktop_attention_answer(&shared, &desktop, &actor, attention_id, &value);
+                                #[cfg(not(unix))]
+                                let desktop_result: Option<Result<(), crate::services::ServiceError>> = None;
+                                let confirmed = match desktop_result { Some(result) => result.is_ok(), None => crate::services::attention::answer(&shared, &actor, attention_id, value).await.is_ok() };
                                 let _ = tx.send((generation, confirmed)).await;
                             });
                         },
@@ -2120,6 +2125,21 @@ async fn control_connection(
                         let reply = Envelope::new("desktop-result", "core", Some(envelope.id), message);
                         if priority_sender.try_send(reply).is_err() { break "desktop reply delivery failed"; }
                         continue;
+                    }
+                    #[cfg(unix)]
+                    if let Message::ControlAttentionAnswer(answer) = &envelope.message {
+                        if authorize(&id, envelope.message.type_name()) && envelope.refusal().is_none() {
+                            let actor = crate::services::Actor::Control(id.clone());
+                            if let Some(result) = super::operator::desktop_attention_answer(&shared, &desktop, &actor, answer.attention_id, &answer.value) {
+                                let message = match result {
+                                    Ok(()) => Message::ControlAttentionAnswerResult(nova_proto::SessionAnswerResult { ok: true }),
+                                    Err(error) => Message::Error(nova_proto::ErrorPayload { code: serde_json::from_value(serde_json::Value::String(error.code)).unwrap_or(nova_proto::ErrorCode::Internal), message: error.message, r#ref: Some(envelope.id.clone()) }),
+                                };
+                                let reply = Envelope::new("attention-result", "core", Some(envelope.id), message);
+                                if priority_sender.try_send(reply).is_err() { break "attention reply delivery failed"; }
+                                continue;
+                            }
+                        }
                     }
                     if let Message::ControlPresence(presence) = &envelope.message {
                         if envelope.refusal().is_none() {

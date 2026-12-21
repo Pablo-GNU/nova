@@ -14,8 +14,8 @@ pub(crate) fn resolve_stale_desktop(store: &storage::Store, at: i64) -> storage:
         for item in store.list_attention(true)? {
             let legacy = item.cwd.is_empty() && item.title == "Control remoto solicitado"
                 && item.session.strip_prefix("nova.desktop:").is_some_and(|id| id.parse::<u64>().is_ok());
-            if item.kind == "needs_you" && item.question_id.is_none()
-                && (item.cwd == DESKTOP_REQUEST_MARKER || legacy) {
+            if item.kind == "needs_you"
+                && (item.cwd == DESKTOP_REQUEST_MARKER || (legacy && item.question_id.is_none())) {
                 let item = store.resolve_attention(item.id, "expired", at)?;
                 audit_attention(store, &item, "core", "attention.resolve", None, at)?;
             }
