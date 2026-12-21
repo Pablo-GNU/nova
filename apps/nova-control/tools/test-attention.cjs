@@ -9,6 +9,15 @@ assert.match(html, /id="attention-dialog" class="attention-overlay mobile-sheet"
 assert.match(css, /\.platform-mobile[^\n]*#attention-badge[^\n]*min-width:\s*44px/);
 (async () => {
   const item = {id: 7, kind:'needs_you', node: 'n', session: 's', detail: 'Question?', options: ['yes', 'no']};
+  let snapshot = [item];
+  const stale = create({list: async () => ({items:snapshot}), answer: async () => { throw 'core error "invalid": that question was answered or replaced; read the session'; }});
+  await stale.refresh(); snapshot = [{...item,id:8}];
+  await stale.answer(7, 'yes');
+  assert.deepEqual(stale.state().items.map(i=>i.id), [8]);
+  assert.equal(stale.state().message, 'Esa pregunta ya cambió; te muestro la actual.');
+  assert.equal(stale.state().error, '');
+  snapshot = []; stale.open(); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(stale.state().count, 0);
   let reject = true, calls = [];
   const view = create({list: async () => ({items:[item]}), answer: async (id, value) => { calls.push([id,value]); if (reject) throw Error('failed'); }});
   await view.refresh();
@@ -35,7 +44,10 @@ assert.match(css, /\.platform-mobile[^\n]*#attention-badge[^\n]*min-width:\s*44p
   const makeForm=()=>{ const form=new Element(), input=new Element(), button=new Element(); input.focus=()=>{doc.activeElement=input;}; input.setSelectionRange=(start,end,direction)=>{input.selectionStart=start;input.selectionEnd=end;input.selectionDirection=direction;}; form.querySelector=selector=>selector==='input'?input:button; return form; };
   elements['attention-free-text']={content:{firstElementChild:{cloneNode:makeForm}}};
   const handlers={}, sent=[]; let fails=true, listed=[item], listCalls=0;
+  const sentinelItem = {...item, options:['Type something.', 'TYPE YOUR ANSWER', 'type something', 'Escribe tu respuesta', 'yes']};
   const mounted=await require('../dist/attention.js').mount(doc, {list: async()=>{listCalls++;return {items:listed};}, answer: async(id,value)=>{sent.push([id,value]);if(fails)throw Error('refused');}}, async(type,cb)=>{handlers[type]=cb;});
+  handlers['attention-changed']({payload:{item:sentinelItem}});
+  assert.deepEqual(elements['attention-items'].children[0].children.slice(2).map(el=>el.textContent), ['yes', '']);
   listed=[]; doc.hidden=true; docHandlers.visibilitychange(); await new Promise(resolve=>setImmediate(resolve)); assert.equal(listCalls,1);
   doc.hidden=false; docHandlers.visibilitychange(); await new Promise(resolve=>setImmediate(resolve));
   assert.equal(listCalls,2); assert.equal(elements['attention-badge'].hidden,true); assert.equal(elements['attention-badge'].textContent,'⚑ 0');

@@ -511,6 +511,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             };
             publish(&handle, "conn-state", payload);
             if connected {
+                publish(&handle, "attention-refresh", json!({}));
                 if let Ok(speak) = super::settings::voice() {
                     let _ = sync_voice(&connected_client, speak).await;
                 }

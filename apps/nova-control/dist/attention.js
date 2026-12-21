@@ -7,17 +7,18 @@
   const informational = item => item.kind === 'finished' || item.kind === 'failed';
   const visible = item => item.resolved_at == null && (item.kind === 'needs_you' || informational(item));
   function create(transport, onChange = () => {}) {
-    let items = new Map(), open = false, error = '', message = '', busy = new Set(), revision = 0;
+    let items = new Map(), open = false, error = '', message = '', busy = new Set(), revision = 0, refreshId = 0;
     function state() { return {items:[...items.values()], count:items.size, open, error, message, busy:new Set(busy)}; }
     function notify() { onChange(state()); }
     async function refresh() {
-      const start = revision;
+      const start = revision, id = ++refreshId;
       try {
         const list = await transport.list();
+        if (id !== refreshId) return;
         if (start !== revision) return refresh();
         items = new Map((list.items || []).filter(visible).map(item => [item.id,item]));
         error = ''; notify();
-      } catch (e) { error = String(e); notify(); }
+      } catch (e) { if (id === refreshId) { error = String(e); notify(); } }
     }
     function changed(value) {
       revision++;
@@ -36,7 +37,12 @@
       try {
         await transport.answer(id, value);
         revision++; items.delete(id); message = 'Notificación respondida.';
-      } catch (e) { error = String(e); }
+      } catch (e) {
+        if (/that question was answered or replaced; read the session/i.test(String(e))) {
+          await refresh();
+          message = 'Esa pregunta ya cambió; te muestro la actual.';
+        } else error = String(e);
+      }
       finally { busy.delete(id); notify(); }
     }
     async function dismiss(id) {
@@ -48,7 +54,7 @@
       } catch (e) { error = String(e); }
       finally { busy.delete(id); notify(); }
     }
-    return {state, refresh, changed, answer, dismiss, open(){open=true;notify();}, close(){open=false;notify();}};
+    return {state, refresh, changed, answer, dismiss, open(){open=true;notify();void refresh();}, close(){open=false;notify();}};
   }
   async function mount(doc, transport, listen, options = {}) {
     const badge = doc.getElementById('attention-badge'), dialog = doc.getElementById('attention-dialog');
@@ -78,7 +84,7 @@
           const button = doc.createElement('button'); button.type = 'button'; button.className = 'comic-button'; button.textContent = 'Visto'; button.disabled = state.busy.has(item.id);
           button.addEventListener('click', () => { void view.dismiss(item.id); }); row.append(button);
         } else {
-          const placeholder = value => typeof value === 'string' && value.trim().toLowerCase() === 'type your answer';
+          const placeholder = value => typeof value === 'string' && ['type your answer', 'type something.', 'type something', 'escribe tu respuesta'].includes(value.trim().toLowerCase());
           const custom = option => typeof option === 'string' ? placeholder(option) : option && (placeholder(option.value) || placeholder(option.label));
           for (const option of choices.filter(option => !custom(option))) {
             const value = typeof option === 'string' ? option : option.value;
@@ -107,7 +113,7 @@
     close.addEventListener('click', () => view.close());
     doc.addEventListener('keydown', event => { if (event.key === 'Escape' && view.state().open) { event.preventDefault(); view.close(); } });
     doc.addEventListener('visibilitychange', () => {
-      if (!doc.hidden && doc.documentElement?.classList.contains('platform-mobile')) void view.refresh();
+      if (!doc.hidden) void view.refresh();
     });
     await listen('attention-changed', event => view.changed(event.payload || {}));
     await listen('attention-refresh', () => { void view.refresh(); });

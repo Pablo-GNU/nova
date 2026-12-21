@@ -163,6 +163,13 @@ async fn real_core_attention_and_restart() {
             Err(ClientError::Offline) | Err(ClientError::Timeout)
         ));
         while changes.try_recv().is_ok() {}
+        // Replace the resolved item while the client cannot receive change events.
+        let (replacement, _) = store.upsert_attention(&Attention {
+            id: 0, node: "control".into(), session: "s".into(), kind: "needs_you".into(),
+            title: "new question".into(), cwd: "/".into(), detail: None,
+            question_id: Some("new-question".into()), options: None, since: now + 1,
+            created_at: now + 1, updated_at: now + 1, resolved_at: None, resolution: None,
+        }).unwrap();
         let server = serve::start(Config {
             state_dir: core,
             listen: addr,
@@ -174,8 +181,11 @@ async fn real_core_attention_and_restart() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(change.counts.attention, 0);
+        assert_eq!(change.counts.attention, 1);
         assert!(change.item.is_none());
+        let snapshot = client.attention_list(false).await.unwrap();
+        assert_eq!(snapshot.items.iter().map(|item| item.id).collect::<Vec<_>>(), vec![replacement.id]);
+        assert_ne!(replacement.id, item.id);
 
         let (brain, fake) = tokio::io::duplex(8192);
         let (r, w) = tokio::io::split(brain);
