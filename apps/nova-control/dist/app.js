@@ -179,6 +179,7 @@ async function refreshConversation() {
 }
 if (window.Conversations) conversations = window.Conversations.create({invoke, canChange: canChangeConversation, mutate: mutateConversation});
 const settings = window.Settings ? window.Settings.create({invoke}) : null;
+window.settingsView = settings;
 if (settings) {
   listen('open-settings', () => settings.open());
   listen('widget-changed', event => settings.widgetChanged(event.payload));

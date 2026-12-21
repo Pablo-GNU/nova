@@ -2,6 +2,39 @@
 function create({invoke}) {
   const el = id => document.getElementById(`settings-${id}`);
   const openButton = el('open'), dialog = el('dialog'), closeButton = el('close');
+  const tabNames = ['general', 'voice', 'schedules', 'mail'];
+  const tabs = tabNames.map(name => el(`tab-${name}`));
+  const panels = tabNames.map(name => el(`panel-${name}`));
+  const hasTabs = tabs.every(Boolean) && panels.every(Boolean);
+  let selectedTab = 'general';
+  try { const saved = window.localStorage.getItem('nova-settings-tab'); if (tabNames.includes(saved)) selectedTab = saved; } catch (_) {}
+  function selectTab(name, focus = false, load = true) {
+    if (!hasTabs || !tabNames.includes(name)) return;
+    selectedTab = name;
+    tabs.forEach((tab, index) => {
+      const selected = tabNames[index] === name;
+      tab.setAttribute('aria-selected', String(selected)); tab.tabIndex = selected ? 0 : -1;
+      panels[index].hidden = !selected;
+    });
+    try { window.localStorage.setItem('nova-settings-tab', name); } catch (_) {}
+    if (focus) tabs[tabNames.indexOf(name)].focus();
+    if (load && name === 'schedules' && window.schedulesView) void window.schedulesView.then(view => view.open());
+  }
+  if (hasTabs) {
+    tabs.forEach((tab, index) => {
+      tab.addEventListener('click', () => selectTab(tabNames[index]));
+      tab.addEventListener('keydown', event => {
+        let next = index;
+        if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
+        else if (event.key === 'ArrowLeft') next = (index + tabs.length - 1) % tabs.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = tabs.length - 1;
+        else return;
+        event.preventDefault(); selectTab(tabNames[next], true);
+      });
+    });
+    selectTab(selectedTab, false, false);
+  }
   const widget = el('widget'), voice = el('voice'), autostart = el('autostart'), status = el('status');
   const coreAlternative = el('core-alternative'), coreAlternativeSave = el('core-alternative-save');
   const alternativeError = document.createElement('span');
@@ -138,10 +171,10 @@ function create({invoke}) {
   function update() { widget.disabled = busy || !widgetReady; voice.disabled = busy || !voiceReady; autostart.disabled = busy || !autostartReady; input.disabled = output.disabled = busy || !devicesReady; refresh.disabled = busy; if (coreAlternative) coreAlternative.disabled = busy; if (coreAlternativeSave) coreAlternativeSave.disabled = busy; radios.forEach(radio => { radio.disabled = busy || !personaReady; }); }
   function errorMessage(error) { status.textContent = String(error); status.dataset.state = 'error'; }
   function clearError() { status.textContent = ''; status.dataset.state = ''; }
-  async function open() {
+  async function open(loadTab = true) {
     if (!dialog.hidden || busy) return;
     returnFocus = document.activeElement || openButton;
-    dialog.hidden = false; closeButton.focus(); widgetReady = autostartReady = voiceReady = false; busy = true; update(); clearError();
+    dialog.hidden = false; closeButton.focus(); selectTab(selectedTab, false, loadTab); widgetReady = autostartReady = voiceReady = false; busy = true; update(); clearError();
     const desktopRows = ['widget-row', 'autostart-row'].map(el).filter(Boolean);
     desktopRows.forEach(row => { row.hidden = true; });
     if (voiceNotice) errorMessage(voiceNotice);
@@ -260,12 +293,13 @@ function create({invoke}) {
     if (dialog.hidden) return;
     if (event.key === 'Escape') { event.preventDefault(); close(); return; }
     if (event.key !== 'Tab') return;
-    const focusable = [closeButton, coreAlternative, coreAlternativeSave, widget, voice, input.trigger, output.trigger, refresh, toneButton, microphoneButton, autostart, ...radios, brainModel.trigger, brainLevel.trigger, brainApply].filter(item => item && !item.disabled && !item.hidden);
+    const focusable = hasTabs ? Array.from(dialog.querySelectorAll('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex="0"]')).filter(item => !item.closest('[hidden]') && item.tabIndex !== -1) : [closeButton, coreAlternative, coreAlternativeSave, widget, voice, input.trigger, output.trigger, refresh, toneButton, microphoneButton, autostart, ...radios, brainModel.trigger, brainLevel.trigger, brainApply].filter(item => item && !item.disabled && !item.hidden);
     const pos = focusable.indexOf(document.activeElement);
     if (event.shiftKey && pos <= 0) { event.preventDefault(); focusable[focusable.length - 1].focus(); }
     else if (!event.shiftKey && (pos < 0 || pos === focusable.length - 1)) { event.preventDefault(); focusable[0].focus(); }
   });
-  return {open, personaChanged, brainModelChanged, widgetChanged(enabled) { widget.checked = widgetValue = enabled; }, voiceRejected(message) { voiceRevision++; voice.checked = voiceValue = false; voiceNotice = message; errorMessage(message); }};
+  async function openTab(name) { selectTab(name, false, false); await open(false); }
+  return {open, openTab, personaChanged, brainModelChanged, widgetChanged(enabled) { widget.checked = widgetValue = enabled; }, voiceRejected(message) { voiceRevision++; voice.checked = voiceValue = false; voiceNotice = message; errorMessage(message); }};
 }
 window.Settings = {create};
 })();

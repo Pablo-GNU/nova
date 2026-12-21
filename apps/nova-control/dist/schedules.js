@@ -186,6 +186,7 @@
       render();
     }
     async function open() {
+      if (typeof window !== 'undefined' && window.settingsView) await window.settingsView.openTab('schedules');
       dialog.hidden=false; editing=false; selected=null; targetRun=null; const request=++detailRevision; status.textContent=''; render();
       const before=revision;
       const result=await action(()=>transport.list());
@@ -213,8 +214,9 @@
       }
       if (request===detailRevision && !dialog.hidden) status.textContent=failed ? 'No se pudo buscar la ejecución en todas las tareas.' : 'No se encontró la ejecución entre las últimas 100 de cada tarea.';
     }
-    el('schedules-open').addEventListener('click',()=>{ void open(); });
-    el('schedules-close').addEventListener('click',()=>{ dialog.hidden=true; detailRevision++; });
+    const openButton=el('schedules-open'), closeButton=el('schedules-close');
+    if (openButton) openButton.addEventListener('click',()=>{ void open(); });
+    if (closeButton) closeButton.addEventListener('click',()=>{ dialog.hidden=true; detailRevision++; });
     back.addEventListener('click',()=>{ if (editing) { editing=false; } else { selected=null; detailRevision++; } status.textContent=''; render(); });
     await listen('schedule-changed',event=>{
       if (!Array.isArray(event.payload)) return;
