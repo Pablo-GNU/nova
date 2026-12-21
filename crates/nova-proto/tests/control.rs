@@ -7,6 +7,35 @@ fn envelope(kind: &str, payload: Value) -> Envelope {
 }
 
 #[test]
+fn schedule_wire_round_trips() {
+    let task = json!({"id":"t1","name":"Noticias","instruction":"Busca noticias","cron":"0 7 * * *","describe_es":"Todos los días","enabled":true,"deliver":{"ntfy":true,"voice_device":"iphone","conversation":false},"next_run_at":{"iso":"2025-01-01T06:00:00+00:00","madrid":"01/01/2025 07:00 CET"},"last_run":{"status":"ok","delayed":false,"finished_at":123,"summary":"Listo"}});
+    let run = json!({"id":"r1","due_at":100,"started_at":101,"finished_at":123,"status":"ok","delayed":false,"output":"Listo","error":null});
+    for (kind, payload) in [
+        ("control.schedule.list", json!({})),
+        ("control.schedule.upsert", json!({"task":{"name":"Noticias","instruction":"Busca","cron":"0 7 * * *"}})),
+        ("control.schedule.upsert", json!({"task":{"id":"t1","deliver":{"voice_device":null}}})),
+        ("control.schedule.delete", json!({"id":"t1"})),
+        ("control.schedule.enable", json!({"id":"t1","enabled":false})),
+        ("control.schedule.run_now", json!({"id":"t1"})),
+        ("control.schedule.runs", json!({"id":"t1","limit":20})),
+        ("control.schedule.runs", json!({"id":"t1"})),
+        ("control.schedule.result", json!({"ok":true,"tasks":[task.clone()]})),
+        ("control.schedule.result", json!({"ok":true,"task":task.clone()})),
+        ("control.schedule.result", json!({"ok":true,"runs":[run]})),
+        ("control.schedule.result", json!({"ok":false,"error":{"code":"invalid","message":"bad"}})),
+        ("control.schedule.changed", json!({"tasks":[task]})),
+        ("control.schedule.changed", json!({"tasks":[]})),
+    ] {
+        let e = envelope(kind, payload.clone());
+        assert!(!matches!(e.message, Message::Unknown(_)), "{kind}");
+        assert_eq!(e.refusal(), None, "{kind}");
+        let encoded = encode_frame(&e).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap()["payload"], payload, "{kind}");
+        assert_eq!(decode_frame(&encoded).unwrap(), e);
+    }
+}
+
+#[test]
 fn brain_options_fallback_note_round_trips() {
     let payload = json!({"models":[],"current":null,"levels":[],"fallback":"persisted model failed; running with defaults"});
     let e = envelope("control.brain.options.result", payload.clone());

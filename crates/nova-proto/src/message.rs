@@ -129,6 +129,14 @@ messages! {
     ControlTranscript(ControlTranscript) = "control.transcript" ["stream_id", "text", "final", "provider"],
     ControlSpeakStart(ControlSpeakStart) = "control.speak.start" ["turn_id", "stream_id", "codec", "sample_rate", "text"],
     ControlSpeakEnd(ControlSpeakEnd) = "control.speak.end" ["stream_id", "reason"],
+    ControlScheduleList(ControlScheduleList) = "control.schedule.list" [],
+    ControlScheduleUpsert(ControlScheduleUpsert) = "control.schedule.upsert" ["task"],
+    ControlScheduleDelete(ControlScheduleId) = "control.schedule.delete" ["id"],
+    ControlScheduleEnable(ControlScheduleEnable) = "control.schedule.enable" ["id", "enabled"],
+    ControlScheduleRunNow(ControlScheduleId) = "control.schedule.run_now" ["id"],
+    ControlScheduleRuns(ControlScheduleRuns) = "control.schedule.runs" ["id", "limit"],
+    ControlScheduleResult(ControlScheduleResult) = "control.schedule.result" ["ok", "tasks", "task", "runs", "error"],
+    ControlScheduleChanged(ControlScheduleChanged) = "control.schedule.changed" ["tasks"],
     ControlSettingsGet(ControlSettingsGet) = "control.settings.get" [],
     ControlSettingsResult(ControlSettingsResult) = "control.settings.result" ["persona"],
     ControlSettingsSet(ControlSettingsSet) = "control.settings.set" ["persona"],
@@ -665,6 +673,82 @@ pub struct ControlSpeakEnd {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
+
+/// Request the schedule snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlScheduleList {}
+
+/// Create a task when `task.id` is absent, otherwise update the identified task.
+/// The task object may contain partial updates, including explicit null delivery targets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlScheduleUpsert { pub task: Value }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlScheduleId { pub id: String }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlScheduleEnable { pub id: String, pub enabled: bool }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlScheduleRuns {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleDelivery {
+    pub ntfy: bool,
+    pub voice_device: Option<String>,
+    pub conversation: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleNextRun { pub iso: String, pub madrid: String }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleLastRun {
+    pub status: String,
+    pub delayed: bool,
+    pub finished_at: Option<i64>,
+    pub summary: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleTask {
+    pub id: String,
+    pub name: String,
+    pub instruction: String,
+    pub cron: String,
+    pub describe_es: String,
+    pub enabled: bool,
+    pub deliver: ScheduleDelivery,
+    pub next_run_at: Option<ScheduleNextRun>,
+    pub last_run: Option<ScheduleLastRun>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleRun {
+    pub id: String,
+    pub due_at: i64,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+    pub status: String,
+    pub delayed: bool,
+    pub output: Option<String>,
+    pub error: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleError { pub code: String, pub message: String }
+/// The envelope `ref` correlates the result with the request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlScheduleResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<Vec<ScheduleTask>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<ScheduleTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<Vec<ScheduleRun>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ScheduleError>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlScheduleChanged { pub tasks: Vec<ScheduleTask> }
 
 /// Request the core-wide brain settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

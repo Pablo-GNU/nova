@@ -108,6 +108,8 @@ enum Class {
     /// Requests core sends to a node.
     NodeRequest,
     ControlOnly,
+    /// A request sent only by a control to core.
+    ControlRequest,
     ControlPush,
     Other,
 }
@@ -116,6 +118,8 @@ enum Class {
 /// [`Message::Unknown`] carrying `fs.list` is an `fs.list` as far as the ACL is concerned.
 fn classify(t: &str) -> Class {
     match t {
+        "control.schedule.list" | "control.schedule.upsert" | "control.schedule.delete" | "control.schedule.enable" | "control.schedule.run_now" | "control.schedule.runs" => Class::ControlRequest,
+        "control.schedule.result" | "control.schedule.changed" => Class::ControlPush,
         "control.desktop.request" | "control.desktop.changed" | "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed"
         | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript"
         | "control.speak.start" | "control.speak.end" => Class::ControlPush,
@@ -160,7 +164,7 @@ fn inbound_allowed(role: Role, c: &Class) -> bool {
         Class::Common | Class::Other => true,
         Class::NodeReport => role == Role::Node,
         Class::NodeRequest | Class::ControlPush => false,
-        Class::ControlOnly => role == Role::Control,
+        Class::ControlOnly | Class::ControlRequest => role == Role::Control,
     }
 }
 
@@ -171,7 +175,7 @@ fn dialer_inbound_allowed(local: Role, c: &Class) -> bool {
         Class::Common | Class::Other => true,
         Class::NodeRequest => local == Role::Node,
         Class::ControlOnly | Class::ControlPush => local == Role::Control,
-        Class::NodeReport => false,
+        Class::NodeReport | Class::ControlRequest => false,
     }
 }
 
@@ -180,6 +184,7 @@ fn outbound_allowed(role: Role, c: &Class) -> bool {
         Class::Common | Class::Other => true,
         Class::NodeReport | Class::NodeRequest => role == Role::Node,
         Class::ControlOnly | Class::ControlPush => role == Role::Control,
+        Class::ControlRequest => false,
     }
 }
 
@@ -830,7 +835,7 @@ mod tests {
     fn control_v1_types_are_restricted_to_control_roles() {
         for kind in Message::KNOWN_TYPES
             .iter()
-            .filter(|kind| kind.starts_with("control.") && !matches!(**kind, "control.desktop.request" | "control.desktop.changed" | "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed" | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript" | "control.speak.start" | "control.speak.end"))
+            .filter(|kind| kind.starts_with("control.") && !kind.starts_with("control.schedule.") && !matches!(**kind, "control.desktop.request" | "control.desktop.changed" | "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed" | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript" | "control.speak.start" | "control.speak.end"))
         {
             let class = classify(kind);
             assert!(class == Class::ControlOnly, "{kind}");
@@ -920,6 +925,29 @@ mod tests {
                 assert_eq!(dialer_inbound_allowed(role, &actual), dialer_inbound_allowed(role, &expected));
                 assert_eq!(outbound_allowed(role, &actual), outbound_allowed(role, &expected));
             }
+        }
+    }
+
+    #[test]
+    fn schedule_direction_and_roles() {
+        for kind in ["control.schedule.list", "control.schedule.upsert", "control.schedule.delete", "control.schedule.enable", "control.schedule.run_now", "control.schedule.runs"] {
+            let class = classify(kind);
+            assert!(class == Class::ControlRequest, "{kind}");
+            assert!(inbound_allowed(Role::Control, &class));
+            assert!(!inbound_allowed(Role::Node, &class));
+            for role in [Role::Node, Role::Control] {
+                assert!(!dialer_inbound_allowed(role, &class));
+                assert!(!outbound_allowed(role, &class));
+            }
+        }
+        for kind in ["control.schedule.result", "control.schedule.changed"] {
+            let class = classify(kind);
+            assert!(class == Class::ControlPush, "{kind}");
+            for role in [Role::Node, Role::Control] { assert!(!inbound_allowed(role, &class)); }
+            assert!(dialer_inbound_allowed(Role::Control, &class));
+            assert!(!dialer_inbound_allowed(Role::Node, &class));
+            assert!(outbound_allowed(Role::Control, &class));
+            assert!(!outbound_allowed(Role::Node, &class));
         }
     }
 
