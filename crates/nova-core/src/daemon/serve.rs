@@ -201,6 +201,13 @@ impl ServeHandle {
         self.desktop.lock().unwrap().set_grant_timeout(timeout);
     }
 
+    /// Test hook for terminal desktop ticket retention.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn set_desktop_terminal_ttl_for_test(&self, timeout: Duration) {
+        self.desktop.lock().unwrap().set_terminal_ttl(timeout);
+    }
+
     /// Test hook for the desktop confirmation deadline.
     #[cfg(unix)]
     #[doc(hidden)]

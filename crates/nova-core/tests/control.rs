@@ -17,6 +17,7 @@ use std::{
 async fn desktop_queue_promotes_and_wait_reports_denial() {
     use serde_json::json;
     let (tmp, store, server, mut control, _node) = session_fixture_screen().await;
+    server.set_desktop_terminal_ttl_for_test(Duration::from_millis(300));
     let path = tmp.path().join("state/operator.sock");
     let first_path = path.clone();
     let first = tokio::spawn(async move { desktop_call(&first_path, json!({"id":1,"op":"desktop","action":"open","node":"node","controller":"first"})).await });
@@ -35,6 +36,9 @@ async fn desktop_queue_promotes_and_wait_reports_denial() {
     assert_eq!(desktop_call(&path, json!({"id":4,"op":"desktop","action":"answer","request_id":promoted_id,"accept":false})).await["ok"], true);
     let result = desktop_call(&path, json!({"id":5,"op":"desktop","action":"wait","ticket":ticket})).await;
     assert_eq!(result["error"]["code"], "denied");
+    assert_eq!(desktop_call(&path, json!({"id":5,"op":"desktop","action":"wait","ticket":ticket})).await, result);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(desktop_call(&path, json!({"id":5,"op":"desktop","action":"wait","ticket":ticket})).await["error"]["code"], "no_request");
     for action in ["desktop.enqueue", "desktop.promote"] { assert!(store.list_audit().unwrap().iter().any(|row| row.action == action)); }
     server.shutdown().await;
 }
@@ -125,6 +129,8 @@ async fn desktop_grant_expiry_case(collect: bool) {
         let mut wrong = ticket.clone(); wrong.replace_range(0..1, if &wrong[0..1] == "0" { "1" } else { "0" });
         assert_eq!(desktop_call(&path, json!({"id":10,"op":"desktop","action":"wait","ticket":wrong})).await["error"]["code"], "no_request");
         assert_eq!(desktop_call(&path, json!({"id":6,"op":"desktop","action":"wait","ticket":ticket})).await["token"], token);
+        assert!(tokio::time::timeout(Duration::from_millis(600), node.next()).await.is_err(), "collected session was closed before first action");
+        assert_eq!(desktop_call(&path, json!({"id":11,"op":"desktop","action":"wait","ticket":ticket})).await["token"], token);
         let act_path = path.clone(); let token = token.to_owned();
         let act = tokio::spawn(async move { desktop_call(&act_path, json!({"id":9,"op":"desktop","action":"act","node":"node","token":token,"request":{"type":"desktop.type","payload":{"text":"hi"}}})).await });
         let Event::Message(envelope) = node.next().await.unwrap() else { panic!("expected action") };

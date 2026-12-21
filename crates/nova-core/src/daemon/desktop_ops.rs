@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 enum TicketState { Queued, Pending, Granted(String), Denied, Cancelled, TimedOut, Failed { code: String, message: String } }
-struct Slot { secret: String, state: TicketState, notify: Arc<tokio::sync::Notify> }
+struct Slot { secret: String, node: String, state: TicketState, notify: Arc<tokio::sync::Notify>, delivered: bool, deliveries: usize, terminal_at: Option<std::time::Instant>, grant_session: Option<u64> }
 
 pub(crate) struct DesktopState {
     tickets: std::collections::HashMap<u64, Slot>,
@@ -19,6 +19,7 @@ pub(crate) struct DesktopState {
     sessions: crate::services::desktop::DesktopSessions,
     ack_timeout: std::time::Duration,
     grant_timeout: std::time::Duration,
+    terminal_ttl: std::time::Duration,
     waiters: std::collections::HashMap<u64, tokio::sync::oneshot::Sender<crate::services::desktop::Event>>,
     opening: std::collections::HashMap<u64, (u64, Option<nova_proto::DesktopCloseReason>)>,
     attention: std::collections::HashMap<u64, i64>,
@@ -26,7 +27,7 @@ pub(crate) struct DesktopState {
 
 impl Default for DesktopState {
     fn default() -> Self {
-        Self { tickets: Default::default(), shutdown: None, sessions: Default::default(), ack_timeout: std::time::Duration::from_secs(30), grant_timeout: std::time::Duration::from_secs(120), waiters: Default::default(), opening: Default::default(), attention: Default::default() }
+        Self { tickets: Default::default(), shutdown: None, sessions: Default::default(), ack_timeout: std::time::Duration::from_secs(30), grant_timeout: std::time::Duration::from_secs(120), terminal_ttl: std::time::Duration::from_secs(300), waiters: Default::default(), opening: Default::default(), attention: Default::default() }
     }
 }
 
@@ -34,6 +35,7 @@ impl DesktopState {
     pub(crate) fn set_shutdown(&mut self, shutdown: watch::Receiver<bool>) { self.shutdown = Some(shutdown); }
     pub(crate) fn set_ack_timeout(&mut self, timeout: std::time::Duration) { assert!(!timeout.is_zero()); self.ack_timeout = timeout; }
     pub(crate) fn set_grant_timeout(&mut self, timeout: std::time::Duration) { assert!(!timeout.is_zero()); self.grant_timeout = timeout; }
+    pub(crate) fn set_terminal_ttl(&mut self, timeout: std::time::Duration) { assert!(!timeout.is_zero()); self.terminal_ttl = timeout; }
     pub(crate) fn snapshot(&self) -> nova_proto::ControlDesktopChanged { self.sessions.snapshot() }
     pub(crate) fn set_idle_limit(&mut self, idle: std::time::Duration) { self.sessions.set_idle_limit(idle); }
     pub(crate) fn set_pending_limit(&mut self, pending: std::time::Duration) { self.sessions.set_pending_limit(pending); }
@@ -63,8 +65,32 @@ fn desktop_changed(shared: &Shared, state: &DesktopState) {
 
 fn set_ticket(state: &mut DesktopState, ticket: u64, value: TicketState) {
     if let Some(slot) = state.tickets.get_mut(&ticket) {
+        if matches!(value, TicketState::Denied | TicketState::Cancelled | TicketState::TimedOut | TicketState::Failed { .. }) { slot.terminal_at.get_or_insert_with(std::time::Instant::now); }
         slot.state = value;
         slot.notify.notify_waiters();
+    }
+}
+
+fn prune_terminal(state: &mut DesktopState) {
+    let ttl = state.terminal_ttl;
+    let sessions = &state.sessions;
+    state.tickets.retain(|_, slot| {
+        let expired = slot.terminal_at.is_some_and(|at| at.elapsed() >= ttl) || slot.grant_session.is_some_and(|id| !sessions.is_active(&slot.node, id, std::time::Instant::now()));
+        if expired { slot.notify.notify_waiters(); }
+        !expired
+    });
+}
+
+struct GrantDelivery { desktop: Arc<Mutex<DesktopState>>, ticket: u64, delivered: bool }
+impl Drop for GrantDelivery {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.desktop.lock() {
+            if let Some(slot) = state.tickets.get_mut(&self.ticket) {
+                slot.deliveries -= 1;
+                slot.delivered |= self.delivered;
+                slot.notify.notify_waiters();
+            }
+        }
     }
 }
 
@@ -127,21 +153,34 @@ fn start_promotions(shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, state: 
                 }
             };
             let granted = if let TicketState::Granted(token) = &value { Some(token.clone()) } else { None };
-            if let Ok(mut state) = desktop.lock() { set_ticket(&mut state, request_id, value); }
+            if let Ok(mut state) = desktop.lock() {
+                let session_id = granted.as_ref().and_then(|_| state.sessions.list().1.into_iter().find_map(|(name, id)| (name == node).then_some(id)));
+                if let Some(slot) = state.tickets.get_mut(&request_id) { slot.grant_session = session_id; }
+                set_ticket(&mut state, request_id, value);
+            }
             if let Some(token) = granted {
                 tokio::select! {
                     _ = shutdown.changed() => return,
                     _ = tokio::time::sleep(grant_timeout) => {}
                 }
-                let session_id = if let Ok(mut state) = desktop.lock() {
-                    let expired = state.tickets.get(&request_id).is_some_and(|slot| matches!(&slot.state, TicketState::Granted(current) if current == &token));
-                    if expired {
-                        state.tickets.remove(&request_id);
-                        let event = state.sessions.close(&node, Some(&token), std::time::Instant::now());
-                        if event.is_ok() { desktop_changed(&shared, &state); start_promotions(&shared, &desktop, &mut state); }
-                        match event { Ok(Event::Closed { session_id, .. }) => Some(session_id), _ => None }
-                    } else { None }
-                } else { None };
+                let session_id = loop {
+                    let (session_id, waiting) = if let Ok(mut state) = desktop.lock() {
+                        match state.tickets.get(&request_id) {
+                            Some(slot) if matches!(&slot.state, TicketState::Granted(current) if current == &token) && !slot.delivered && slot.deliveries > 0 => {
+                                let mut notified = Box::pin(slot.notify.clone().notified_owned()); notified.as_mut().enable();
+                                (None, Some(notified))
+                            }
+                            Some(slot) if matches!(&slot.state, TicketState::Granted(current) if current == &token) && !slot.delivered => {
+                                state.tickets.remove(&request_id);
+                                let event = state.sessions.close(&node, Some(&token), std::time::Instant::now());
+                                if event.is_ok() { desktop_changed(&shared, &state); start_promotions(&shared, &desktop, &mut state); }
+                                (match event { Ok(Event::Closed { session_id, .. }) => Some(session_id), _ => None }, None)
+                            }
+                            _ => (None, None),
+                        }
+                    } else { (None, None) };
+                    if let Some(waiting) = waiting { tokio::select! { _ = shutdown.changed() => return, _ = waiting => {} } } else { break session_id; }
+                };
                 if let Some(session_id) = session_id {
                     if let Err(error) = dispatch_desktop_close(&shared, &node, session_id, nova_proto::DesktopCloseReason::Done, "core", &mut shutdown).await { eprintln!("desktop uncollected close {node}: {error}"); }
                 }
@@ -321,8 +360,9 @@ pub(super) async fn desktop_request(request: Value, shared: &Shared, desktop: &A
         let Some(secret) = request["ticket"].as_str() else { let _ = write_json(writer, &failure("invalid", "missing ticket")).await; return; };
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(110);
         loop {
+            let mut delivery = None;
             let (response, notify) = match desktop.lock() {
-                Ok(mut state) => match state.tickets.iter().find_map(|(id, slot)| (slot.secret == secret).then_some(*id)) {
+                Ok(mut state) => { prune_terminal(&mut state); match state.tickets.iter().find_map(|(id, slot)| (slot.secret == secret).then_some(*id)) {
                     None => (Some(failure("no_request", "request not found")), None),
                     Some(ticket) => {
                         let slot = &state.tickets[&ticket];
@@ -335,15 +375,19 @@ pub(super) async fn desktop_request(request: Value, shared: &Shared, desktop: &A
                             TicketState::TimedOut => Some(failure("timed_out", "desktop request timed out")),
                             TicketState::Failed { code, message } => Some(failure(code, message)),
                         };
-                        let terminal = matches!(slot.state, TicketState::Denied | TicketState::Cancelled | TicketState::TimedOut | TicketState::Failed { .. });
+                        let granted = matches!(slot.state, TicketState::Granted(_));
                         let mut notified = Box::pin(slot.notify.clone().notified_owned()); notified.as_mut().enable();
-                        if terminal { if let Some(slot) = state.tickets.remove(&ticket) { slot.notify.notify_waiters(); } }
+                        if granted { state.tickets.get_mut(&ticket).unwrap().deliveries += 1; delivery = Some(GrantDelivery { desktop: desktop.clone(), ticket, delivered: false }); }
                         (response, Some(notified))
                     }
-                },
+                } },
                 Err(_) => (Some(failure("internal", "desktop state unavailable")), None),
             };
-            if let Some(response) = response { let _ = write_json(writer, &response).await; return; }
+            if let Some(response) = response {
+                let written = write_json(writer, &response).await.is_ok();
+                if let Some(delivery) = delivery.as_mut() { delivery.delivered = written; }
+                return;
+            }
             if let Some(notify) = notify { tokio::select! { _ = shutdown.changed() => return, _ = tokio::time::sleep_until(deadline) => {}, _ = notify => {} } }
         }
     }
@@ -393,7 +437,7 @@ pub(super) async fn desktop_request(request: Value, shared: &Shared, desktop: &A
                 if getrandom::fill(&mut bytes).is_err() { let _ = state.sessions.dequeue(ticket); Err(failure("internal", "ticket generation failed")) } else {
                 let secret: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
                 if state.tickets.values().any(|slot| slot.secret == secret) { let _ = state.sessions.dequeue(ticket); Err(failure("internal", "ticket generation failed")) } else {
-                state.tickets.insert(ticket, Slot { secret: secret.clone(), state: TicketState::Queued, notify: Arc::new(tokio::sync::Notify::new()) });
+                state.tickets.insert(ticket, Slot { secret: secret.clone(), node: node.into(), state: TicketState::Queued, notify: Arc::new(tokio::sync::Notify::new()), delivered: false, deliveries: 0, terminal_at: None, grant_session: None });
                 if let Err(error) = audit_desktop(shared, &request, "enqueue", Some(node), serde_json::json!({"ticket":ticket,"position":position})) { eprintln!("desktop enqueue audit: {error}"); }
                 Err(serde_json::json!({"id":id,"ok":true,"queued":true,"ticket":secret,"position":position}))
                 }}
@@ -548,6 +592,7 @@ pub(crate) async fn desktop_expiry_worker(shared: Shared, desktop: Arc<Mutex<Des
                 let events = match desktop.lock() {
                     Ok(mut state) => {
                         let now = std::time::Instant::now();
+                        prune_terminal(&mut state);
                         let mut events = state.sessions.expire_pending(now);
                         events.extend(state.sessions.expire_idle(now));
                         if !events.is_empty() { desktop_changed(&shared, &state); }
