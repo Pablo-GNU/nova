@@ -187,6 +187,13 @@ impl ServeHandle {
         self.desktop_tick.send_replace(tick);
     }
 
+    /// Test hook for the desktop confirmation deadline.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn set_desktop_pending_for_test(&self, pending: Duration) {
+        self.desktop.lock().unwrap().set_pending_limit(pending);
+    }
+
     /// Test hook for shortening the inventory response deadline.
     #[doc(hidden)]
     pub fn set_inventory_timeout(&self, timeout: Duration) {

@@ -37,14 +37,16 @@ enum State {
     Pending { id: RequestId, since: Instant },
     Active { id: SessionId, hash: [u8; 32], last_activity: Instant },
 }
-pub struct DesktopSessions { nodes: HashMap<String, State>, next_id: u64, idle_limit: Duration }
+pub struct DesktopSessions { nodes: HashMap<String, State>, next_id: u64, idle_limit: Duration, pending_limit: Duration }
 
 impl Default for DesktopSessions {
-    fn default() -> Self { Self { nodes: HashMap::new(), next_id: 0, idle_limit: IDLE_LIMIT } }
+    fn default() -> Self { Self { nodes: HashMap::new(), next_id: 0, idle_limit: IDLE_LIMIT, pending_limit: PENDING_LIMIT } }
 }
 
 impl DesktopSessions {
     pub fn set_idle_limit(&mut self, limit: Duration) { assert!(!limit.is_zero()); self.idle_limit = limit; }
+    pub fn set_pending_limit(&mut self, limit: Duration) { assert!(!limit.is_zero()); self.pending_limit = limit; }
+    pub fn pending_limit(&self) -> Duration { self.pending_limit }
     fn next_id(&mut self) -> u64 {
         self.next_id = self.next_id.checked_add(1).expect("desktop ID space exhausted");
         self.next_id
@@ -59,7 +61,7 @@ impl DesktopSessions {
         let (node, since) = self.nodes.iter().find_map(|(node, state)| match state {
             State::Pending { id, since } if *id == request_id => Some((node.clone(), *since)), _ => None,
         }).ok_or(Error::NoRequest)?;
-        if now.saturating_duration_since(since) > PENDING_LIMIT {
+        if now.saturating_duration_since(since) > self.pending_limit {
             self.nodes.remove(&node);
             return Ok(Event::TimedOut { node, request_id });
         }
@@ -74,6 +76,10 @@ impl DesktopSessions {
         let id = self.next_id();
         self.nodes.insert(node.clone(), State::Active { id, hash, last_activity: now });
         Ok(Event::Accepted { node, request_id, session_id: id, token })
+    }
+    /// Verify the exact active generation without refreshing its idle deadline.
+    pub fn is_active(&self, node: &str, session_id: SessionId, now: Instant) -> bool {
+        matches!(self.nodes.get(node), Some(State::Active { id, last_activity, .. }) if *id == session_id && now.saturating_duration_since(*last_activity) <= self.idle_limit)
     }
     /// Public snapshots never contain the token or its hash.
     pub fn list(&self) -> (Vec<(String, RequestId)>, Vec<(String, SessionId)>) {
@@ -91,7 +97,7 @@ impl DesktopSessions {
     }
     pub fn expire_pending(&mut self, now: Instant) -> Vec<Event> {
         let expired: Vec<_> = self.nodes.iter().filter_map(|(node, state)| match state {
-            State::Pending { id, since } if now.saturating_duration_since(*since) > PENDING_LIMIT => Some((node.clone(), *id)), _ => None,
+            State::Pending { id, since } if now.saturating_duration_since(*since) > self.pending_limit => Some((node.clone(), *id)), _ => None,
         }).collect();
         expired.into_iter().map(|(node, request_id)| { self.nodes.remove(&node); Event::TimedOut { node, request_id } }).collect()
     }
