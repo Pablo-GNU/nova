@@ -170,6 +170,8 @@ messages! {
     ControlSessionAnswerResult(SessionAnswerResult) = "control.session.answer.result" ["ok"],
     ControlSessionClose(ControlSessionClose) = "control.session.close" ["node", "session"],
     ControlSessionCloseResult(SessionCloseResult) = "control.session.close.result" ["ok"],
+    NodeDesktopCall(NodeDesktopCall) = "node.desktop.call" ["call_id", "caller", "op", "args"],
+    NodeDesktopResult(NodeDesktopResult) = "node.desktop.result" ["call_id", "ok", "result", "error"],
     DesktopOpen(DesktopOpen) = "desktop.open" ["session", "controller", "purple_border"],
     DesktopClose(DesktopClose) = "desktop.close" ["session", "reason"],
     DesktopScreenshot(DesktopScreenshot) = "desktop.screenshot" ["session", "display", "max_dimension"],
@@ -965,6 +967,19 @@ control_session!(ControlSessionClose, SessionClose);
 /// originating envelope through its `ref` field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesktopOpen { pub session: String, pub controller: String, pub purple_border: bool }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeDesktopCall { pub call_id: String, pub caller: String, pub op: String, pub args: Value }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeDesktopResult {
+    pub call_id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Value>,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DesktopCloseReason { Done, Expired, EmergencyStop, #[serde(other)] Unknown }

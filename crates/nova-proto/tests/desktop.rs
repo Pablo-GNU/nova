@@ -8,6 +8,13 @@ fn envelope(kind: &str, payload: serde_json::Value) -> Envelope {
 #[test]
 fn desktop_round_trips() {
     for (kind, payload) in [
+        ("node.desktop.call", json!({"call_id":"c1","caller":"gentle-shell n","op":"open","args":{"node":"n","controller":"test"}})),
+        ("node.desktop.call", json!({"call_id":"c2","caller":"gentle-shell n","op":"wait","args":{"ticket":"t"}})),
+        ("node.desktop.call", json!({"call_id":"c3","caller":"gentle-shell n","op":"act","args":{"node":"n","token":"t","request":{"type":"desktop.type","payload":{"text":"hi"}}}})),
+        ("node.desktop.call", json!({"call_id":"c4","caller":"gentle-shell n","op":"close","args":{"node":"n","token":"t"}})),
+        ("node.desktop.call", json!({"call_id":"c5","caller":"gentle-shell n","op":"dequeue","args":{"ticket":"t"}})),
+        ("node.desktop.result", json!({"call_id":"c1","ok":true,"result":{"queued":true,"ticket":"t","position":1}})),
+        ("node.desktop.result", json!({"call_id":"c2","ok":false,"error":{"code":"offline","message":"offline"}})),
         ("desktop.open", json!({"session":"s","controller":"c","purple_border":true})),
         ("desktop.close", json!({"session":"s","reason":"emergency_stop"})),
         ("desktop.screenshot", json!({"session":"s","display":0,"max_dimension":800})),

@@ -3,11 +3,13 @@
 pub mod attention;
 pub mod child;
 pub mod desktop;
+pub mod desktop_ipc;
 mod exec;
 mod fs;
 pub mod gss;
 pub mod inventory;
 pub mod oem;
+pub mod registration_path;
 pub mod run;
 mod sessions;
 mod signal;
