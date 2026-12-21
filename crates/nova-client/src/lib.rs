@@ -124,8 +124,15 @@ impl Handler {
                     Message::DesktopExec(r) => desktop.check(&r.session).and_then(|()| handler.start_exec(&task_reference, r.request, Some(r.session))).map(|()| None),
                     Message::DesktopScreenshot(r) => {
                         let backend = desktop.prepare_capture(&r.session);
+                        let session = r.session.clone();
+                        let capture_generation = desktop.generation();
                         drop(desktop);
-                        return Some(backend.and_then(|backend| desktop::DesktopSessions::capture(backend, r)).map(Some));
+                        let result = backend.and_then(|backend| desktop::DesktopSessions::capture(backend, r));
+                        let desktop = handler.desktop.lock().expect("desktop mutex poisoned");
+                        if desktop.generation() != capture_generation || desktop.active_session().as_deref() != Some(&session) {
+                            return Some(Err((ErrorCode::Denied, "desktop session not active".into())));
+                        }
+                        return Some(result.map(Some));
                     }
                     message => {
                         let closing = if let Message::DesktopClose(r) = &message { Some(r.session.clone()) } else { None };
