@@ -115,9 +115,9 @@ impl<T: MailTransport> MailService<T> {
         Ok(MailMessage { uid, from, to, subject, date, unseen, snippet, body: cap_body(body) })
     }
 
-    pub async fn send(&self, account_address: &str, to: &[String], cc: &[String], subject: &str, body: &str) -> Result<(), MailError> {
+    pub async fn send(&self, to: &[String], cc: &[String], subject: &str, body: &str) -> Result<(), MailError> {
         if !self.permissions.send { return Err(MailError::Permission("enviar")); }
-        let mut builder = Message::builder().from(parse_mailbox(account_address)?).subject(subject);
+        let mut builder = Message::builder().from(parse_mailbox(&self.account_address)?).subject(subject);
         for address in to { builder = builder.to(parse_mailbox(address)?); }
         for address in cc { builder = builder.cc(parse_mailbox(address)?); }
         let message = builder.body(body.to_owned()).map_err(|_| MailError::Other("No se pudo crear el mensaje".into()))?;
@@ -132,15 +132,24 @@ impl<T: MailTransport> MailService<T> {
         let mut seen = std::collections::HashSet::new();
         seen.insert(own.email.to_string().to_ascii_lowercase());
         let mut builder = Message::builder().from(own);
-        if seen.insert(from.email.to_string().to_ascii_lowercase()) { builder = builder.to(from); }
-        if reply_all {
+        let own_message = !seen.insert(from.email.to_string().to_ascii_lowercase());
+        if !own_message { builder = builder.to(from); }
+        if reply_all || own_message {
             for address in &raw.summary.to {
-                let mailbox = parse_mailbox(address)?;
-                if seen.insert(mailbox.email.to_string().to_ascii_lowercase()) { builder = builder.to(mailbox); }
+                match parse_mailbox(address) {
+                    Ok(mailbox) if seen.insert(mailbox.email.to_string().to_ascii_lowercase()) => builder = builder.to(mailbox),
+                    Err(_) => eprintln!("Se omitió una dirección de destinatario inválida"),
+                    _ => {}
+                }
             }
+        }
+        if reply_all {
             for address in &raw.cc {
-                let mailbox = parse_mailbox(address)?;
-                if seen.insert(mailbox.email.to_string().to_ascii_lowercase()) { builder = builder.cc(mailbox); }
+                match parse_mailbox(address) {
+                    Ok(mailbox) if seen.insert(mailbox.email.to_string().to_ascii_lowercase()) => builder = builder.cc(mailbox),
+                    Err(_) => eprintln!("Se omitió una dirección de destinatario inválida"),
+                    _ => {}
+                }
             }
         }
         let subject = &raw.summary.subject;
@@ -295,7 +304,7 @@ mod tests {
     #[tokio::test]
     async fn send_and_reply_require_their_permissions() {
         let svc = service(None, None, false);
-        assert_eq!(svc.send("me@example.com", &["a@example.com".into()], &[], "Subject", "body").await, Err(MailError::Permission("enviar")));
+        assert_eq!(svc.send(&["a@example.com".into()], &[], "Subject", "body").await, Err(MailError::Permission("enviar")));
         assert_eq!(svc.reply("INBOX", 1, "body", true).await, Err(MailError::Permission("responder")));
         assert_eq!(svc.transport.calls.load(Ordering::SeqCst), 0);
         assert!(svc.transport.sent.lock().unwrap().is_empty());
@@ -330,16 +339,55 @@ mod tests {
     async fn send_validates_addresses_and_sends_formatted_message() {
         let mut svc = service(None, None, false);
         svc.permissions.send = true;
-        let error = svc.send("me@example.com", &["bad address".into()], &[], "Subject", "body").await.unwrap_err();
+        let error = svc.send(&["bad address".into()], &[], "Subject", "body").await.unwrap_err();
         assert_eq!(error.user_message(), "Dirección de correo inválida");
         assert_eq!(svc.transport.calls.load(Ordering::SeqCst), 0);
-        svc.send("me@example.com", &["to@example.com".into()], &["cc@example.com".into()], "Subject", "body").await.unwrap();
+        svc.send(&["to@example.com".into()], &["cc@example.com".into()], "Subject", "body").await.unwrap();
         let sent = svc.transport.sent.lock().unwrap();
         let message = String::from_utf8_lossy(&sent[0]);
         assert!(message.contains("To: to@example.com\r\n"));
         assert!(message.contains("Cc: cc@example.com\r\n"));
         assert!(message.contains("Subject: Subject\r\n"));
         assert!(message.ends_with("body"));
+    }
+
+    #[tokio::test]
+    async fn send_uses_service_account_as_sender() {
+        let mut svc = service(None, None, false);
+        svc.permissions.send = true;
+        svc.send(&["to@example.com".into()], &[], "Subject", "body").await.unwrap();
+        let sent = svc.transport.sent.lock().unwrap();
+        let message = String::from_utf8_lossy(&sent[0]);
+        assert!(message.contains("From: me@example.com\r\n"), "{message}");
+        assert!(!message.contains("impostor@example.com"));
+    }
+
+    #[tokio::test]
+    async fn reply_to_own_message_uses_original_recipients() {
+        let mut svc = service(None, None, false);
+        svc.permissions.reply = true;
+        svc.transport.raw.summary.from = "ME@example.com".into();
+        svc.transport.raw.summary.to = vec!["recipient@example.com".into()];
+        svc.reply("Sent", 1, "body", false).await.unwrap();
+        let sent = svc.transport.sent.lock().unwrap();
+        let message = String::from_utf8_lossy(&sent[0]);
+        assert!(message.contains("To: recipient@example.com\r\n"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn reply_all_skips_invalid_recipients() {
+        let mut svc = service(None, None, false);
+        svc.permissions.reply = true;
+        svc.transport.raw.summary.from = "author@example.com".into();
+        svc.transport.raw.summary.to = vec!["bad address".into(), "other@example.com".into()];
+        svc.transport.raw.cc = vec!["bad address".into(), "cc@example.com".into()];
+        svc.reply("INBOX", 1, "body", true).await.unwrap();
+        let sent = svc.transport.sent.lock().unwrap();
+        let message = String::from_utf8_lossy(&sent[0]);
+        assert!(message.contains("author@example.com"));
+        assert!(message.contains("other@example.com"));
+        assert!(message.contains("cc@example.com"));
+        assert!(!message.contains("bad address"));
     }
 
     #[tokio::test]
