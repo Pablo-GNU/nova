@@ -93,10 +93,11 @@ fn search_criteria(q: &SearchQuery) -> Result<String, MailError> {
         if value.chars().any(|c| c.is_control()) { return Err(MailError::Other("Búsqueda inválida".into())); }
         Ok(format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")))
     }
-    let unicode = q.from.as_deref().is_some_and(|s| !s.is_ascii()) || q.subject.as_deref().is_some_and(|s| !s.is_ascii());
-    let mut parts = vec![if unicode { "CHARSET UTF-8 ALL" } else { "ALL" }.to_string()];
-    if let Some(from) = &q.from { parts.push(format!("FROM {}", quoted(from)?)); }
-    if let Some(subject) = &q.subject { parts.push(format!("SUBJECT {}", quoted(subject)?)); }
+    let mut parts = vec!["ALL".to_string()];
+    // Non-ASCII criteria are filtered client-side within the newest 50 hits,
+    // since quoted IMAP strings cannot safely carry arbitrary UTF-8.
+    if let Some(from) = &q.from { let value = quoted(from)?; if from.is_ascii() { parts.push(format!("FROM {value}")); } }
+    if let Some(subject) = &q.subject { let value = quoted(subject)?; if subject.is_ascii() { parts.push(format!("SUBJECT {value}")); } }
     if let Some(since) = q.since { parts.push(format!("SINCE {}", since.format("%d-%b-%Y"))); }
     if q.unseen { parts.push("UNSEEN".into()); }
     Ok(parts.join(" "))
@@ -124,13 +125,43 @@ fn parse_message(uid: u32, unseen: bool, bytes: &[u8]) -> Result<RawMail, MailEr
     })
 }
 
+const SEARCH_FETCH: &str = "(UID FLAGS ENVELOPE BODY.PEEK[TEXT]<0.2048>)";
+
+fn matches_client_filter(summary: &MailSummary, q: &SearchQuery) -> bool {
+    [(q.from.as_deref(), summary.from.as_str()), (q.subject.as_deref(), summary.subject.as_str())]
+        .into_iter().all(|(term, value)| term.is_none_or(|term| term.is_ascii() || value.to_lowercase().contains(&term.to_lowercase())))
+}
+
+async fn search_messages(session: &mut ImapSession, uids: &str) -> Result<Vec<MailSummary>, MailError> {
+    let fetched: Vec<_> = session.uid_fetch(uids, SEARCH_FETCH).await.map_err(imap_error)?.try_collect().await.map_err(imap_error)?;
+    Ok(fetched.iter().filter_map(|item| {
+        let uid = item.uid?;
+        let env = item.envelope()?;
+        let address = |addresses: &Option<Vec<async_imap::imap_proto::Address<'_>>>| -> Vec<String> {
+            addresses.as_ref().into_iter().flatten().filter_map(|a| {
+                let (mailbox, host) = (a.mailbox.as_deref()?, a.host.as_deref()?);
+                Some(format!("{}@{}", String::from_utf8_lossy(mailbox), String::from_utf8_lossy(host)))
+            }).collect()
+        };
+        let subject_header = format!("Subject: {}\r\n\r\n", String::from_utf8_lossy(env.subject.as_deref().unwrap_or_default()));
+        let parsed = MessageParser::default().parse(subject_header.as_bytes())?;
+        Some(MailSummary {
+            uid, from: address(&env.from).into_iter().next().unwrap_or_default(), to: address(&env.to),
+            subject: parsed.subject().unwrap_or_default().to_owned(),
+            date: env.date.as_deref().map(|d| String::from_utf8_lossy(d).into_owned()),
+            unseen: !item.flags().any(|f| f == async_imap::types::Flag::Seen),
+            snippet: String::from_utf8_lossy(item.text().unwrap_or_default()).chars().take(200).collect(),
+        })
+    }).collect())
+}
+
 async fn fetch_messages(session: &mut ImapSession, uids: &str) -> Result<Vec<RawMail>, MailError> {
     let fetched: Vec<_> = session.uid_fetch(uids, "(UID FLAGS ENVELOPE BODY.PEEK[])").await.map_err(imap_error)?.try_collect().await.map_err(imap_error)?;
-    fetched.iter().map(|item| {
-        let uid = item.uid.ok_or_else(|| MailError::Other("UID ausente".into()))?;
-        let body = item.body().ok_or_else(|| MailError::Other("Mensaje vacío".into()))?;
-        parse_message(uid, !item.flags().any(|f| f == async_imap::types::Flag::Seen), body)
-    }).collect()
+    Ok(fetched.iter().filter_map(|item| {
+        let uid = item.uid?;
+        let body = item.body()?;
+        parse_message(uid, !item.flags().any(|f| f == async_imap::types::Flag::Seen), body).ok()
+    }).collect())
 }
 
 impl MailTransport for NetworkMailTransport {
@@ -139,7 +170,7 @@ impl MailTransport for NetworkMailTransport {
             let mut session = self.imap().await?;
             let names: Vec<_> = session.list(None, Some("*")).await.map_err(imap_error)?.try_collect().await.map_err(imap_error)?;
             let result = names.iter().map(|name| name.name().to_owned()).collect();
-            session.logout().await.map_err(imap_error)?;
+            if let Err(error) = session.logout().await { eprintln!("Error cerrando sesión IMAP: {error}"); }
             Ok(result)
         }).await.map_err(|_| MailError::Timeout)?
     }
@@ -152,13 +183,13 @@ impl MailTransport for NetworkMailTransport {
             session.select(folder).await.map_err(imap_error)?;
             let mut uids: Vec<_> = session.uid_search(criteria).await.map_err(imap_error)?.into_iter().collect();
             uids.sort_unstable_by(|a, b| b.cmp(a));
-            uids.truncate(limit);
+            uids.truncate(limit.min(50));
             let mut result = if uids.is_empty() { vec![] } else {
                 let set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-                fetch_messages(&mut session, &set).await?.into_iter().map(|raw| raw.summary).collect::<Vec<_>>()
+                search_messages(&mut session, &set).await?.into_iter().filter(|summary| matches_client_filter(summary, q)).collect::<Vec<_>>()
             };
             result.sort_unstable_by(|a, b| b.uid.cmp(&a.uid));
-            session.logout().await.map_err(imap_error)?;
+            if let Err(error) = session.logout().await { eprintln!("Error cerrando sesión IMAP: {error}"); }
             Ok(result)
         }).await.map_err(|_| MailError::Timeout)?
     }
@@ -168,7 +199,7 @@ impl MailTransport for NetworkMailTransport {
             let mut session = self.imap().await?;
             session.select(folder).await.map_err(imap_error)?;
             let raw = fetch_messages(&mut session, &uid.to_string()).await?.into_iter().find(|raw| raw.summary.uid == uid).ok_or(MailError::NotFound)?;
-            session.logout().await.map_err(imap_error)?;
+            if let Err(error) = session.logout().await { eprintln!("Error cerrando sesión IMAP: {error}"); }
             Ok(raw)
         }).await.map_err(|_| MailError::Timeout)?
     }
@@ -190,9 +221,20 @@ mod tests {
     #[test]
     fn search_escapes_values_and_rejects_command_injection() {
         let q = SearchQuery { from: Some("a\"b\\c".into()), subject: Some("español".into()), since: Some(chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap()), unseen: true };
-        assert_eq!(search_criteria(&q).unwrap(), "CHARSET UTF-8 ALL FROM \"a\\\"b\\\\c\" SUBJECT \"español\" SINCE 02-Jan-2024 UNSEEN");
+        assert_eq!(search_criteria(&q).unwrap(), "ALL FROM \"a\\\"b\\\\c\" SINCE 02-Jan-2024 UNSEEN");
         let bad = SearchQuery { subject: Some("x\r\nLOGOUT".into()), ..Default::default() };
         assert!(search_criteria(&bad).is_err());
+    }
+
+    #[test]
+    fn unicode_filter_and_bounded_fetch_command() {
+        assert_eq!(SEARCH_FETCH, "(UID FLAGS ENVELOPE BODY.PEEK[TEXT]<0.2048>)");
+        let q = SearchQuery { from: Some("JOSÉ".into()), subject: Some("MAÑANA".into()), ..Default::default() };
+        assert_eq!(search_criteria(&q).unwrap(), "ALL");
+        let mut summary = MailSummary { uid: 1, from: "josé@example.com".into(), to: vec![], subject: "Hasta mañana".into(), date: None, unseen: false, snippet: String::new() };
+        assert!(matches_client_filter(&summary, &q));
+        summary.subject = "otro".into();
+        assert!(!matches_client_filter(&summary, &q));
     }
 
     #[test]
