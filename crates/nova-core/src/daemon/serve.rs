@@ -615,6 +615,7 @@ async fn start_with_hello_policy_and_announcements(
     #[cfg(unix)]
     let (desktop_tick, desktop_tick_rx) = watch::channel(Duration::from_secs(5));
     let scheduler_store = Arc::new(Mutex::new(Store::open(config.state_dir.join("core.db"))?));
+    let schedule_wake = Arc::new(tokio::sync::Notify::new());
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
         let executor = super::scheduler::BrainExecutor {
@@ -626,7 +627,7 @@ async fn start_with_hello_policy_and_announcements(
             ask_timeout: Duration::from_secs(300),
         };
         let executor = ScheduledDelivery { executor, shared: shared.clone() };
-        tasks.spawn(super::scheduler::run(scheduler_store, Arc::new(executor), shutdown.clone()));
+        tasks.spawn(super::scheduler::run(scheduler_store, Arc::new(executor), shutdown.clone(), schedule_wake.clone()));
         let worker_hub = turns.clone();
         let worker_shared = shared.clone();
         let worker_brain = brain_sources.clone();
@@ -745,7 +746,7 @@ async fn start_with_hello_policy_and_announcements(
                     tokio::select! {
                         _ = operator_shutdown.changed() => break,
                         result = operator.accept() => match result {
-                            Ok((stream, _)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_status.clone(), brain_override.clone(), speech.clone(), operator_desktop.clone())); },
+                            Ok((stream, _)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_status.clone(), brain_override.clone(), speech.clone(), operator_desktop.clone(), schedule_wake.clone())); },
                             Err(e) => {
                                 if last_log.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(1)) {
                                     eprintln!("operator accept: {e}");

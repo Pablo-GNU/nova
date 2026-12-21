@@ -219,12 +219,16 @@ impl<E: Executor> Scheduler<E> {
 }
 
 /// Runs startup catch-up and periodic passes sequentially.
-pub async fn run<E: Executor>(store: Arc<Mutex<Store>>, executor: Arc<E>, stop: watch::Receiver<bool>) {
+pub async fn run<E: Executor>(store: Arc<Mutex<Store>>, executor: Arc<E>, stop: watch::Receiver<bool>, wake: Arc<tokio::sync::Notify>) {
     let scheduler = Scheduler { store, executor };
-    run_with_clock(scheduler, || Utc::now().timestamp(), stop).await;
+    run_with_wake(scheduler, || Utc::now().timestamp(), stop, wake).await;
 }
 
-pub async fn run_with_clock<E: Executor>(scheduler: Scheduler<E>, clock: impl Fn() -> i64, mut stop: watch::Receiver<bool>) {
+pub async fn run_with_clock<E: Executor>(scheduler: Scheduler<E>, clock: impl Fn() -> i64, stop: watch::Receiver<bool>) {
+    run_with_wake(scheduler, clock, stop, Arc::new(tokio::sync::Notify::new())).await;
+}
+
+async fn run_with_wake<E: Executor>(scheduler: Scheduler<E>, clock: impl Fn() -> i64, mut stop: watch::Receiver<bool>, wake: Arc<tokio::sync::Notify>) {
     let mut startup = true;
     loop {
         if *stop.borrow() { break; }
@@ -232,6 +236,6 @@ pub async fn run_with_clock<E: Executor>(scheduler: Scheduler<E>, clock: impl Fn
         startup = false;
         let now = clock();
         let wait = scheduler.store.lock().ok().and_then(|store| store.list_scheduled_tasks().ok()).and_then(|tasks| tasks.into_iter().filter(|t| t.enabled).filter_map(|t| t.next_run_at).min()).map(|next| next.saturating_sub(now).max(1) as u64).unwrap_or(30).min(30);
-        tokio::select! { _ = stop.changed() => break, _ = tokio::time::sleep(Duration::from_secs(wait)) => {} }
+        tokio::select! { _ = stop.changed() => break, _ = wake.notified() => {}, _ = tokio::time::sleep(Duration::from_secs(wait)) => {} }
     }
 }

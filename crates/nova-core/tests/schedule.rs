@@ -49,6 +49,69 @@ fn run_history_is_bounded_sorted_and_pruned() {
     assert_eq!(store.list_scheduled_runs("one", 5).unwrap().len(), 1);
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_schedule_crud_and_validation() {
+    use std::{io::{BufRead, BufReader, Write}, os::unix::net::UnixStream, time::Duration};
+    use nova_core::daemon::{init, serve::{self, Config}};
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let request = |v: serde_json::Value| -> serde_json::Value {
+        let mut s = UnixStream::connect(dir.join("operator.sock")).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        writeln!(s, "{v}").unwrap();
+        let mut line = String::new(); BufReader::new(s).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let before = store.list_audit().unwrap().len();
+    let invalid = request(json!({"id":1,"op":"schedule","action":"create","name":"Noticias","instruction":"Busca","cron":"bad"}));
+    assert_eq!(invalid["ok"], false);
+    assert!(invalid["error"]["message"].as_str().unwrap().contains("Expresión cron no válida"));
+    assert!(store.list_scheduled_tasks().unwrap().is_empty());
+    assert_eq!(store.list_audit().unwrap().len(), before);
+    let created = request(json!({"id":2,"op":"schedule","action":"create","name":"Noticias","instruction":"Busca","cron":"0 7 * * *","actor":"mcp"}));
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(created["task"]["describe_es"], "todos los días a las 07:00");
+    assert!(created["task"]["next_run_at"]["iso"].is_string());
+    assert!(created["task"]["next_run_at"]["madrid"].is_string());
+    let id = created["task"]["id"].as_str().unwrap();
+    assert_eq!(request(json!({"id":3,"op":"schedule","action":"list"}))["tasks"][0]["id"], id);
+    assert_eq!(request(json!({"id":4,"op":"schedule","action":"get","task_id":id}))["task"]["id"], id);
+    assert_eq!(request(json!({"id":5,"op":"schedule","action":"update","task_id":id,"name":"Nuevo"}))["task"]["name"], "Nuevo");
+    assert_eq!(request(json!({"id":6,"op":"schedule","action":"set_enabled","task_id":id,"enabled":false}))["task"]["enabled"], false);
+    assert_eq!(request(json!({"id":7,"op":"schedule","action":"set_enabled","task_id":id,"enabled":true}))["task"]["enabled"], true);
+    assert_eq!(request(json!({"id":8,"op":"schedule","action":"runs","task_id":id,"limit":10}))["runs"], json!([]));
+    let now = chrono::Utc::now().timestamp();
+    let active = ScheduledRun { id: "active-test".into(), task_id: id.into(), due_at: now, started_at: now, finished_at: None, status: "running".into(), delayed: false, output: None, error: None };
+    store.insert_scheduled_run(&active).unwrap();
+    let before_task = store.get_scheduled_task(id).unwrap();
+    let before_audit = store.list_audit().unwrap().len();
+    let busy = request(json!({"id":9,"op":"schedule","action":"run_now","task_id":id}));
+    assert_eq!(busy["error"]["message"], "La tarea ya se está ejecutando");
+    assert_eq!(store.get_scheduled_task(id).unwrap(), before_task);
+    assert_eq!(store.list_audit().unwrap().len(), before_audit);
+    store.finish_scheduled_run("active-test", now, "ok", None, None).unwrap();
+    assert_eq!(request(json!({"id":10,"op":"schedule","action":"run_now","task_id":id,"actor":"mcp"}))["ok"], true);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if store.list_scheduled_runs(id, 10).unwrap().len() >= 2 { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("scheduler did not wake");
+    assert!(store.list_audit().unwrap().iter().any(|entry| entry.actor == "mcp" && entry.action == "schedule.run_now"));
+    assert_eq!(request(json!({"id":11,"op":"schedule","action":"delete","task_id":id}))["ok"], true);
+    assert!(store.list_scheduled_tasks().unwrap().is_empty());
+    let audit = store.list_audit().unwrap();
+    assert!(audit.iter().any(|entry| entry.actor == "mcp" && entry.action == "schedule.create"));
+    assert!(audit.iter().any(|entry| entry.action == "schedule.update"));
+    assert!(audit.iter().any(|entry| entry.action == "schedule.delete"));
+    server.shutdown().await;
+}
+
 struct FakeExecutor;
 impl nova_core::daemon::scheduler::Executor for FakeExecutor {
     fn run(&self, task: ScheduledTask) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>> {

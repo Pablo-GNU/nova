@@ -4,6 +4,7 @@ mod desktop_ops;
 pub mod operator;
 pub mod serve;
 pub mod scheduler;
+pub mod schedule_ops;
 
 pub(crate) fn is_chunked(write: &nova_proto::FsWrite) -> bool {
     !write.last || write.transfer.is_some()

@@ -16,6 +16,7 @@ pub enum Op {
     Exec,
     Fs,
     Desktop,
+    Schedule,
     Inventory,
     Session,
     Attention,
@@ -219,6 +220,7 @@ pub(super) mod server {
         brain_override: Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
         speech: Arc<crate::services::speech::SpeechService>,
         desktop: Arc<Mutex<DesktopState>>,
+        schedule_wake: Arc<tokio::sync::Notify>,
     ) {
         match stream.peer_cred() {
             Ok(cred) if same_uid(cred.uid(), rustix::process::geteuid().as_raw()) => {}
@@ -266,6 +268,14 @@ pub(super) mod server {
                             .or_else(|| brain.borrow().clone());
                         let status = *brain_status.borrow();
                         brain_ask(value, &shared, &mut writer, &mut shutdown, client, status).await;
+                        break;
+                    }
+                    if op == Some(Op::Schedule) {
+                        let response = match shared.lock() {
+                            Ok(guard) => super::super::schedule_ops::request(&guard.0, &schedule_wake, &value, value.get("actor").and_then(Value::as_str).unwrap_or("operator"), now()),
+                            Err(_) => serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"internal","message":"Almacenamiento no disponible"}}),
+                        };
+                        let _ = write_json(&mut writer, &response).await;
                         break;
                     }
                     if op == Some(Op::Attention) {
