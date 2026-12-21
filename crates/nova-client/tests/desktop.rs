@@ -124,7 +124,11 @@ async fn slow_screenshot_does_not_block_close() {
     assert!(start.elapsed() < Duration::from_millis(500));
     assert!(matches!(rx.recv().await.unwrap().message, Message::DesktopResult(r) if r.ok));
     assert_eq!(fake.calls(), vec!["border:true", "screenshot:0:None", "release_all", "border:false"]);
+    assert!(matches!(send(&h, &mut rx, open("s")).await, Message::DesktopResult(r) if r.ok));
     capture.await.unwrap();
+    let reply = rx.recv().await.unwrap();
+    assert_eq!(reply.r#ref.as_deref(), Some("capture"));
+    assert!(matches!(reply.message, Message::Error(e) if e.code == ErrorCode::Denied && e.message == "desktop session not active"));
 }
 
 #[tokio::test]

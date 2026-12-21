@@ -73,9 +73,10 @@ pub fn encode_screenshot(image: &RgbaImage, max_dim: Option<u32>) -> Result<(Vec
     }
 }
 
-pub struct DesktopSessions { backend: Box<dyn DesktopBackend>, active: Option<String> }
+pub struct DesktopSessions { backend: Box<dyn DesktopBackend>, active: Option<String>, generation: u64 }
 impl DesktopSessions {
-    pub fn new(backend: Box<dyn DesktopBackend>) -> Self { Self { backend, active: None } }
+    pub fn new(backend: Box<dyn DesktopBackend>) -> Self { Self { backend, active: None, generation: 0 } }
+    pub fn generation(&self) -> u64 { self.generation }
     pub fn screen(&self) -> Option<Screen> { self.backend.screen() }
     pub fn active_session(&self) -> Option<String> { self.active.clone() }
     pub fn prepare_capture(&self, session: &str) -> Result<Box<dyn DesktopBackend>> {
@@ -104,7 +105,7 @@ impl DesktopSessions {
         }.clone();
         if matches!(message, Message::DesktopOpen(_)) {
             if self.active.is_some() { return Err((ErrorCode::Busy, "desktop session already active".into())); }
-            self.backend.border(true)?; self.active = Some(session.clone());
+            self.backend.border(true)?; self.generation = self.generation.wrapping_add(1); self.active = Some(session.clone());
         } else {
             if matches!(message, Message::DesktopClose(_)) {
                 if self.active.as_deref() != Some(&session) { return Err((ErrorCode::Denied, "desktop session not active".into())); }
@@ -112,6 +113,7 @@ impl DesktopSessions {
             match message {
                 Message::DesktopClose(_) => {
                     self.active = None;
+                    self.generation = self.generation.wrapping_add(1);
                     if let Err(error) = self.backend.release_all() { eprintln!("desktop input release failed after close: {error:?}"); }
                     if let Err(error) = self.backend.border(false) { eprintln!("desktop border removal failed after close: {error:?}"); }
                 }
