@@ -364,6 +364,9 @@ mod tests {
         assert_eq!(config["extra"], true);
         let system = fs::read_to_string(&prompt).unwrap();
         assert!(system.contains("screenshot before acting"));
+        assert!(system.contains("5-field cron in Europe/Madrid"));
+        assert!(system.contains("describe_es"));
+        assert!(system.contains("node_list"));
         let mut child = spawn_with_nova(&env, &mut logged, &nova).unwrap();
         assert!(child.wait().await.unwrap().success());
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&mcp).unwrap()).unwrap(), config);
