@@ -316,11 +316,30 @@ fn desktop_caller_and_validation() {
 }
 
 #[test]
+fn desktop_limits_and_node_errors() {
+    for (name, args, message) in [
+        ("desktop_click", json!({"node":"n","token":"s","x":0,"y":0,"count":11}), "argument count must be between 1 and 10"),
+        ("desktop_scroll", json!({"node":"n","token":"s","x":-101,"y":0}), "argument x must be between -100 and 100"),
+        ("desktop_scroll", json!({"node":"n","token":"s","x":0,"y":101}), "argument y must be between -100 and 100"),
+    ] {
+        let (result, requests) = mutating(name, args, "--allow-desktop", vec![]);
+        assert_eq!(result["content"][0]["text"], message);
+        assert_eq!(result["isError"], true);
+        assert!(requests.is_empty());
+    }
+    for (code, expected) in [("busy", "otra captura en curso; reintenta en un momento"), ("invalid", "invalid: node detail"), ("no_session", "la sesión de escritorio ya no está activa")] {
+        let (result, _) = mutating("desktop_move", json!({"node":"n","token":"s","x":0,"y":0}), "--allow-desktop", vec![vec![json!({"id":1,"error":{"code":code,"message":"node detail"}})]]);
+        assert_eq!(result["content"][0]["text"], expected);
+        assert_eq!(result["isError"], true);
+    }
+}
+
+#[test]
 fn desktop_errors_and_disabled_gate() {
     for code in ["denied", "timed_out", "stopped", "no_screen", "offline", "forbidden", "no_session"] {
         let (result, requests) = mutating("desktop_open", json!({"node":"n","purpose":"test"}), "--allow-desktop", vec![vec![json!({"id":1,"ok":false,"error":{"code":code,"message":"reason"}})]]);
         assert_eq!(requests.len(), 1); assert_eq!(result["isError"], true);
-        assert_eq!(result["content"][0]["text"], format!("{code}: reason"));
+        assert_eq!(result["content"][0]["text"], if code == "no_session" { "la sesión de escritorio ya no está activa".to_owned() } else { format!("{code}: reason") });
     }
     let (result, requests) = mutating("desktop_move", json!({"node":"n","token":"s","x":1,"y":2}), "--allow-desktop", vec![vec![json!({"id":1,"ok":false,"result":{"ok":false}})]]);
     assert_eq!(requests.len(), 1); assert_eq!(result["isError"], true);
@@ -389,6 +408,10 @@ fn desktop_tools_listing() {
             assert_eq!(tools.iter().any(|t| t["name"] == name), enabled, "{name}");
         }
         if enabled {
+            let click = tools.iter().find(|t| t["name"] == "desktop_click").unwrap();
+            assert_eq!(click["inputSchema"]["properties"]["count"]["maximum"], 10);
+            let scroll_limits = tools.iter().find(|t| t["name"] == "desktop_scroll").unwrap();
+            for axis in ["x", "y"] { assert_eq!(scroll_limits["inputSchema"]["properties"][axis]["minimum"], -100); assert_eq!(scroll_limits["inputSchema"]["properties"][axis]["maximum"], 100); }
             let key = tools.iter().find(|t| t["name"] == "desktop_key").unwrap();
             assert_eq!(key["inputSchema"]["properties"]["modifiers"]["items"]["enum"], json!(["shift","control","alt","meta"]));
             let scroll = tools.iter().find(|t| t["name"] == "desktop_scroll").unwrap();

@@ -85,9 +85,9 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
         for (name, description, properties, required) in [
             ("desktop_open", "The user confirms on their control app; this call waits up to 2 minutes. Returns a session token needed by every other desktop tool. A purple border shows on the screen while active.", json!({"node":node,"purpose":string}), json!(["node","purpose"])),
             ("desktop_screenshot", "Capture the screen as a PNG image.", json!({"node":node,"token":token,"max_dim":{"type":"integer","minimum":1},"display":{"type":"integer","minimum":0}}), json!(["node","token"])),
-            ("desktop_click", "Move to coordinates and click; the two actions are not atomic.", json!({"node":node,"token":token,"x":integer,"y":integer,"button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1}}), json!(["node","token","x","y"])),
+            ("desktop_click", "Move to coordinates and click; the two actions are not atomic.", json!({"node":node,"token":token,"x":integer,"y":integer,"button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":10}}), json!(["node","token","x","y"])),
             ("desktop_move", "Move the pointer.", json!({"node":node,"token":token,"x":integer,"y":integer}), json!(["node","token","x","y"])),
-            ("desktop_scroll", "Scroll the pointer by x and y.", json!({"node":node,"token":token,"x":{"type":"integer","description":"Horizontal scroll delta."},"y":{"type":"integer","description":"Vertical scroll delta."}}), json!(["node","token","x","y"])),
+            ("desktop_scroll", "Scroll the pointer by x and y.", json!({"node":node,"token":token,"x":{"type":"integer","minimum":-100,"maximum":100,"description":"Horizontal scroll delta."},"y":{"type":"integer","minimum":-100,"maximum":100,"description":"Vertical scroll delta."}}), json!(["node","token","x","y"])),
             ("desktop_key", "Press a key with optional modifiers.", json!({"node":node,"token":token,"key":string,"modifiers":{"type":"array","items":{"type":"string","enum":["shift","control","alt","meta"]}}}), json!(["node","token","key"])),
             ("desktop_type", "Type text.", json!({"node":node,"token":token,"text":string}), json!(["node","token","text"])),
             ("desktop_launch", "Launch a program.", json!({"node":node,"token":token,"program":string,"args":strings}), json!(["node","token","program"])),
@@ -439,6 +439,16 @@ fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Va
     for key in args.keys() {
         if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) { return Err(format!("unknown argument: {key}")); }
     }
+    if name == "desktop_click" && args.get("count").is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=10).contains(&n))) {
+        return Err("argument count must be between 1 and 10".into());
+    }
+    if name == "desktop_scroll" {
+        for key in ["x", "y"] {
+            if args.get(key).is_some_and(|v| !v.as_i64().is_some_and(|n| (-100..=100).contains(&n))) {
+                return Err(format!("argument {key} must be between -100 and 100"));
+            }
+        }
+    }
     for key in required.iter().chain(optional) {
         let Some(value) = args.get(*key) else {
             if required.contains(key) { return Err(format!("missing argument: {key}")); }
@@ -485,12 +495,12 @@ fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Va
     };
     let mut operator = super::Operator::connect(dir, &request).map_err(|e| e.to_string())?;
     if name == "desktop_open" { operator.reader.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(DESKTOP_OPEN_READ_TIMEOUT_SECS))).map_err(|e| e.to_string())?; }
-    let response = read_operator(&mut operator)?;
+    let response = read_operator(&mut operator).map_err(desktop_error)?;
     if response["ok"] != true { return Err(if matches!(name, "desktop_open" | "desktop_close") { "desktop request failed" } else { "desktop action failed" }.into()); }
     if name == "desktop_click" {
         let click = json!({"id":1,"actor":"mcp","op":"desktop","action":"act","node":node,"token":args["token"],"request":{"type":"desktop.pointer.click","payload":{"button":args.get("button").cloned().unwrap_or(json!("left")),"count":args.get("count").cloned().unwrap_or(json!(1))}}});
         let mut operator = super::Operator::connect(dir, &click).map_err(|e| e.to_string())?;
-        let result = read_operator(&mut operator)?;
+        let result = read_operator(&mut operator).map_err(desktop_error)?;
         if result["ok"] != true { return Err("desktop click failed".into()); }
         return Ok(result.get("result").cloned().unwrap_or(json!({"ok":true})));
     }
@@ -499,6 +509,14 @@ fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Va
         "desktop_close" => Ok(json!({"closed":true})),
         "desktop_exec" => Ok(json!({"result":response.get("result").ok_or("missing exec result")?,"streams":response.get("streams").ok_or("missing exec streams")?})),
         _ => Ok(response.get("result").cloned().ok_or("missing desktop result")?),
+    }
+}
+
+fn desktop_error(error: String) -> String {
+    match error.split_once(": ").map(|(code, _)| code) {
+        Some("busy") => "otra captura en curso; reintenta en un momento".into(),
+        Some("no_session") => "la sesión de escritorio ya no está activa".into(),
+        _ => error,
     }
 }
 

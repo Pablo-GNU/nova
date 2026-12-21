@@ -1132,7 +1132,15 @@ async fn run(
                     .unwrap_or(Duration::from_secs(15));
                 let mut heartbeat =
                     tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+                let mut desktop_refresh = None;
+                let mut desktop_refresh_id: Option<String> = None;
                 loop {
+                    let occupied = { let snapshot = desktop.borrow(); !snapshot.pending.is_empty() || !snapshot.active.is_empty() };
+                    if occupied && desktop_refresh.is_none() {
+                        desktop_refresh = Some(tokio::time::Instant::now() + Duration::from_secs(10));
+                    } else if !occupied {
+                        desktop_refresh = None;
+                    }
                     tokio::select! {
                         biased;
                         Some(cancel) = cancel_rx.recv() => {
@@ -1194,6 +1202,13 @@ async fn run(
                                 if session.send(&env).await.is_err() { break; }
                             }
                         },
+                        _ = async { tokio::time::sleep_until(desktop_refresh.unwrap()).await }, if desktop_refresh.is_some() => {
+                            let id = match next_id() { Ok(id) => id, Err(_) => break };
+                            let env = Envelope::new(&id, &hello.node_id, None, Message::ControlDesktopList(nova_proto::ControlDesktopList {}));
+                            if session.send(&env).await.is_err() { break; }
+                            desktop_refresh_id = Some(id);
+                            desktop_refresh = Some(tokio::time::Instant::now() + Duration::from_secs(10));
+                        },
                         _ = heartbeat.tick() => {
                             pending.retain(|_, reply| matches!(reply, Reply::Chat(_)) || !reply.is_closed());
                             let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
@@ -1202,6 +1217,8 @@ async fn run(
                         event = session.next() => match event {
                             Ok(Event::Message(env)) => {
                                 let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u128::from(u64::MAX)) as u64;
+                                if matches!(env.message, Message::ControlDesktopChanged(_)) && env.r#ref.as_ref().is_some_and(|id| id != &desktop_sync_id && Some(id) != desktop_refresh_id.as_ref() && !pending.contains_key(id)) { continue; }
+                                if env.r#ref.as_ref().is_some_and(|id| Some(id) == desktop_refresh_id.as_ref()) { desktop_refresh_id = None; }
                                 if route_desktop(&env, &desktop, now_ms) { continue; }
                                 if route_voice(&env, &voice, &mut speak_stream, &mut voice_refs) { continue; }
                                 if route_settings(&env, &settings) { continue; }

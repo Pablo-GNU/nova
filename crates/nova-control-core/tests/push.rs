@@ -49,6 +49,15 @@ async fn fake_core_push_and_presence() {
         session.send(&Envelope::new("desktop-list", "core", Some(desktop_list.id), Message::ControlDesktopChanged(desktop.clone()))).await.unwrap();
         desktop_updates.changed().await.unwrap();
         assert_eq!(client.desktop_snapshot(), desktop);
+        // Core dropped its empty changed push; the periodic list must repair the snapshot.
+        let Event::Message(refresh) = tokio::time::timeout(Duration::from_secs(12), session.next()).await.expect("desktop refresh missing").unwrap() else { panic!("expected refresh") };
+        assert!(matches!(refresh.message, Message::ControlDesktopList(_)));
+        let empty = nova_proto::ControlDesktopChanged { pending: vec![], active: vec![] };
+        session.send(&Envelope::new("refresh", "core", Some(refresh.id), Message::ControlDesktopChanged(empty))).await.unwrap();
+        desktop_updates.changed().await.unwrap();
+        assert!(client.desktop_snapshot().pending.is_empty());
+        session.send(&Envelope::new("desktop-again", "core", None, Message::ControlDesktopChanged(desktop.clone()))).await.unwrap();
+        desktop_updates.changed().await.unwrap();
         let (answer, ()) = tokio::join!(client.desktop_answer(7, true), async {
             let Event::Message(request) = session.next().await.unwrap() else { panic!("expected desktop answer") };
             assert_eq!(request.message, Message::ControlDesktopAnswer(nova_proto::ControlDesktopAnswer { request_id: 7, accept: true }));
