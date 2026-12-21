@@ -77,6 +77,7 @@ fn error_parts(error: ClientError) -> (String, String) {
 fn wire_code(code: ErrorCode) -> &'static str {
     match code {
         ErrorCode::NotFound => "not_found",
+        ErrorCode::NoScreen => "no_screen",
         ErrorCode::Denied => "denied",
         ErrorCode::Timeout => "timeout",
         ErrorCode::Offline => "offline",
@@ -1698,6 +1699,16 @@ mod tests {
             )),
             Ok(())
         );
+    }
+
+    #[test]
+    fn no_screen_error_preserves_wire_code_and_message() {
+        let error = ClientError::Core {
+            code: wire_code(ErrorCode::NoScreen).into(),
+            message: "Ese equipo no tiene pantalla".into(),
+        };
+        assert_eq!(error_parts(error), ("no_screen".into(), "Ese equipo no tiene pantalla".into()));
+        assert_eq!(wire_code(ErrorCode::Denied), "denied");
     }
 
     #[test]
