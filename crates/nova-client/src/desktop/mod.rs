@@ -74,13 +74,14 @@ pub struct DesktopSessions { backend: Box<dyn DesktopBackend>, active: Option<St
 impl DesktopSessions {
     pub fn new(backend: Box<dyn DesktopBackend>) -> Self { Self { backend, active: None } }
     pub fn screen(&self) -> Option<Screen> { self.backend.screen() }
+    pub fn active_session(&self) -> Option<String> { self.active.clone() }
     pub fn check(&self, session: &str) -> Result<()> {
         if self.backend.screen().is_none() { return no_screen(); }
         if self.active.as_deref() != Some(session) { return Err((ErrorCode::Denied, "desktop session not active".into())); }
         Ok(())
     }
     pub fn dispatch(&mut self, message: Message) -> Result<Message> {
-        if self.backend.screen().is_none() { return no_screen(); }
+        if !(matches!(message, Message::DesktopClose(_)) && self.active.is_some()) && self.backend.screen().is_none() { return no_screen(); }
         let session = match &message {
             Message::DesktopOpen(r) => &r.session, Message::DesktopClose(r) => &r.session,
             Message::DesktopScreenshot(r) => &r.session, Message::DesktopPointerMove(r) => &r.session,
@@ -92,13 +93,14 @@ impl DesktopSessions {
             if self.active.is_some() { return Err((ErrorCode::Busy, "desktop session already active".into())); }
             self.backend.border(true)?; self.active = Some(session.clone());
         } else {
-            self.check(&session)?;
+            if matches!(message, Message::DesktopClose(_)) {
+                if self.active.as_deref() != Some(&session) { return Err((ErrorCode::Denied, "desktop session not active".into())); }
+            } else { self.check(&session)?; }
             match message {
                 Message::DesktopClose(_) => {
                     self.active = None;
-                    let release = self.backend.release_all();
-                    let border = self.backend.border(false);
-                    release?; border?;
+                    if let Err(error) = self.backend.release_all() { eprintln!("desktop input release failed after close: {error:?}"); }
+                    if let Err(error) = self.backend.border(false) { eprintln!("desktop border removal failed after close: {error:?}"); }
                 }
                 Message::DesktopScreenshot(r) => {
                     let (png, width, height) = self.backend.screenshot(r.display, r.max_dimension)?;
@@ -121,10 +123,12 @@ impl DesktopSessions {
 pub fn is_desktop(message: &Message) -> bool { matches!(message, Message::DesktopOpen(_) | Message::DesktopClose(_) | Message::DesktopScreenshot(_) | Message::DesktopPointerMove(_) | Message::DesktopPointerClick(_) | Message::DesktopPointerScroll(_) | Message::DesktopKey(_) | Message::DesktopType(_) | Message::DesktopLaunch(_) | Message::DesktopExec(_)) }
 
 #[derive(Clone, Default)]
-pub struct Fake { calls: Arc<Mutex<Vec<String>>> }
+pub struct Fake { calls: Arc<Mutex<Vec<String>>>, screen_missing: Arc<std::sync::atomic::AtomicBool>, cleanup_fails: Arc<std::sync::atomic::AtomicBool> }
 impl Fake {
     pub fn calls(&self) -> Vec<String> { self.calls.lock().unwrap().clone() }
-    pub fn screen(&self) -> Option<Screen> { Some(Screen { width: 640, height: 480, color: "rgba".into(), fps_max: 30 }) }
+    pub fn screen(&self) -> Option<Screen> { if self.screen_missing.load(std::sync::atomic::Ordering::SeqCst) { None } else { Some(Screen { width: 640, height: 480, color: "rgba".into(), fps_max: 30 }) } }
+    pub fn set_screen_missing(&self, missing: bool) { self.screen_missing.store(missing, std::sync::atomic::Ordering::SeqCst); }
+    pub fn set_cleanup_fails(&self, fails: bool) { self.cleanup_fails.store(fails, std::sync::atomic::Ordering::SeqCst); }
     fn record(&self, call: String) { self.calls.lock().unwrap().push(call); }
 }
 impl DesktopBackend for Fake {
@@ -136,6 +140,6 @@ impl DesktopBackend for Fake {
     fn key(&mut self,k:&str,m:&[DesktopModifier])->Result<()> { self.record(format!("key:{k}:{m:?}")); Ok(()) }
     fn type_text(&mut self,t:&str)->Result<()> { self.record(format!("type:{t}")); Ok(()) }
     fn launch(&mut self,p:&str,a:&[String])->Result<()> { self.record(format!("launch:{p}:{a:?}")); Ok(()) }
-    fn border(&mut self,b:bool)->Result<()> { self.record(format!("border:{b}")); Ok(()) }
-    fn release_all(&mut self)->Result<()> { self.record("release_all".into()); Ok(()) }
+    fn border(&mut self,b:bool)->Result<()> { self.record(format!("border:{b}")); if !b && self.cleanup_fails.load(std::sync::atomic::Ordering::SeqCst) { return no_screen(); } Ok(()) }
+    fn release_all(&mut self)->Result<()> { self.record("release_all".into()); if self.cleanup_fails.load(std::sync::atomic::Ordering::SeqCst) { return no_screen(); } Ok(()) }
 }

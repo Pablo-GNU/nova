@@ -463,6 +463,7 @@ where
             }
         }
         online.send_replace(false);
+        handler.disconnect_desktop();
         #[cfg(unix)]
         attention_minor.store(0, std::sync::atomic::Ordering::Release);
         if connected_at.elapsed() >= STABLE_SESSION {
@@ -556,6 +557,42 @@ mod tests {
             session.serve_hello(&HelloPolicy::default()).await.unwrap();
             assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::InventoryReport(_))));
             assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            stop.send(()).unwrap();
+            client.await.unwrap().unwrap();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disconnect_closes_desktop_and_reconnect_can_open() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+            let ca = Ca::generate(now).unwrap();
+            let server_key = PkiKey::generate().unwrap();
+            let server = ca.issue_server(&["127.0.0.1".into()], &server_key, now).unwrap();
+            let tls = nova_pki::server_config(ca.cert_der(), vec![server.der.into()], &server_key).unwrap();
+            let acceptor = Acceptor::new(tls, ca.cert_der().to_vec(), nova_link::Config::new("core"), Arc::new(|_| CertStatus::Valid));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let key = Arc::new(PkiKey::generate().unwrap());
+            let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
+            let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+            let fake = crate::desktop::Fake::default();
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, Some(Box::new(fake.clone())), |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut session = acceptor.accept(socket).await.unwrap();
+            session.serve_hello(&HelloPolicy::default()).await.unwrap();
+            assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::InventoryReport(_))));
+            let open = |id: &str| Envelope::new(id, "core", None, Message::DesktopOpen(nova_proto::DesktopOpen { session: id.into(), controller: "test".into(), purple_border: true }));
+            session.send(&open("first")).await.unwrap();
+            assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::DesktopResult(ref r) if r.ok)));
+            drop(session);
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut session = acceptor.accept(socket).await.unwrap();
+            session.serve_hello(&HelloPolicy::default()).await.unwrap();
+            assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::InventoryReport(_))));
+            assert_eq!(fake.calls(), vec!["border:true", "release_all", "border:false"]);
+            session.send(&open("second")).await.unwrap();
+            assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::DesktopResult(ref r) if r.ok)));
             stop.send(()).unwrap();
             client.await.unwrap().unwrap();
         }).await.unwrap();

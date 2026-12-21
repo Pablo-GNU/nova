@@ -160,6 +160,14 @@ impl Handler {
         Ok(envelope)
     }
 
+    fn disconnect_desktop(&self) {
+        let mut desktop = self.desktop.lock().expect("desktop mutex poisoned");
+        if let Some(session) = desktop.active_session() {
+            let _ = desktop.dispatch(Message::DesktopClose(nova_proto::DesktopClose { session: session.clone(), reason: nova_proto::DesktopCloseReason::EmergencyStop }));
+            self.cancel_desktop(&session);
+        }
+    }
+
     fn cancel_desktop(&self, session: &str) {
         let running = self.running.lock().expect("running mutex poisoned");
         let refs = self.desktop_exec.lock().expect("desktop exec mutex poisoned");

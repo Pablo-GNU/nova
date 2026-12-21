@@ -48,6 +48,21 @@ async fn close_releases_for_every_reason() {
 }
 
 #[tokio::test]
+async fn close_succeeds_after_screen_disappears_and_cleanup_fails() {
+    for reason in [DesktopCloseReason::Done, DesktopCloseReason::Expired, DesktopCloseReason::EmergencyStop] {
+        let (h, fake, mut rx) = setup();
+        assert!(matches!(send(&h, &mut rx, open("s")).await, Message::DesktopResult(r) if r.ok));
+        fake.set_screen_missing(true);
+        fake.set_cleanup_fails(true);
+        assert!(matches!(send(&h, &mut rx, Message::DesktopClose(DesktopClose { session: "s".into(), reason })).await, Message::DesktopResult(r) if r.ok));
+        assert_eq!(fake.calls(), vec!["border:true", "release_all", "border:false"]);
+        fake.set_screen_missing(false);
+        fake.set_cleanup_fails(false);
+        assert!(matches!(send(&h, &mut rx, open("next")).await, Message::DesktopResult(r) if r.ok));
+    }
+}
+
+#[tokio::test]
 async fn no_screen_errors_for_desktop_requests() {
     let (tx, mut rx) = mpsc::channel(64);
     let h = Handler::with_desktop_backend("node", tx, Box::new(NoScreen));
