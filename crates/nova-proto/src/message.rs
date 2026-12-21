@@ -129,6 +129,12 @@ messages! {
     ControlTranscript(ControlTranscript) = "control.transcript" ["stream_id", "text", "final", "provider"],
     ControlSpeakStart(ControlSpeakStart) = "control.speak.start" ["turn_id", "stream_id", "codec", "sample_rate", "text"],
     ControlSpeakEnd(ControlSpeakEnd) = "control.speak.end" ["stream_id", "reason"],
+    ControlEmailAccounts(ControlEmailAccounts) = "control.email.accounts" [],
+    ControlEmailUpsert(ControlEmailUpsert) = "control.email.upsert" ["account"],
+    ControlEmailDelete(ControlEmailId) = "control.email.delete" ["id"],
+    ControlEmailTest(ControlEmailId) = "control.email.test" ["id"],
+    ControlEmailResult(ControlEmailResult) = "control.email.result" ["ok", "accounts", "account", "test", "error"],
+    ControlEmailChanged(ControlEmailChanged) = "control.email.changed" ["accounts"],
     ControlScheduleList(ControlScheduleList) = "control.schedule.list" [],
     ControlScheduleUpsert(ControlScheduleUpsert) = "control.schedule.upsert" ["task"],
     ControlScheduleDelete(ControlScheduleId) = "control.schedule.delete" ["id"],
@@ -673,6 +679,35 @@ pub struct ControlSpeakEnd {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlEmailAccounts {}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlEmailUpsert { pub account: Value }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlEmailId { pub id: String }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmailAccount {
+    pub id: String, pub name: String, pub address: String,
+    pub imap_host: String, pub imap_port: u32, pub imap_tls: String,
+    pub smtp_host: String, pub smtp_port: u32, pub smtp_tls: String,
+    pub username: String, pub has_password: bool,
+    pub can_read: bool, pub can_send: bool, pub can_reply: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlEmailResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<Vec<EmailAccount>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<EmailAccount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ScheduleError>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlEmailChanged { pub accounts: Vec<EmailAccount> }
 
 /// Request the schedule snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

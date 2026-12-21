@@ -7,6 +7,29 @@ fn envelope(kind: &str, payload: Value) -> Envelope {
 }
 
 #[test]
+fn email_wire_round_trips() {
+    let account = json!({"id":"a","name":"Mail","address":"a@b","imap_host":"imap","imap_port":993,"imap_tls":"tls","smtp_host":"smtp","smtp_port":465,"smtp_tls":"tls","username":"a","has_password":true,"can_read":true,"can_send":false,"can_reply":true});
+    for (kind, payload) in [
+        ("control.email.accounts", json!({})),
+        ("control.email.upsert", json!({"account":{"name":"Mail","password":"secret"}})),
+        ("control.email.delete", json!({"id":"a"})),
+        ("control.email.test", json!({"id":"a"})),
+        ("control.email.result", json!({"ok":true,"accounts":[account.clone()]})),
+        ("control.email.result", json!({"ok":true,"account":account.clone()})),
+        ("control.email.result", json!({"ok":true,"test":true})),
+        ("control.email.result", json!({"ok":false,"error":{"code":"invalid","message":"bad"}})),
+        ("control.email.changed", json!({"accounts":[account]})),
+    ] {
+        let e = envelope(kind, payload.clone());
+        assert!(!matches!(e.message, Message::Unknown(_)), "{kind}");
+        assert_eq!(e.refusal(), None, "{kind}");
+        let encoded = encode_frame(&e).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap()["payload"], payload, "{kind}");
+        assert_eq!(decode_frame(&encoded).unwrap(), e);
+    }
+}
+
+#[test]
 fn schedule_wire_round_trips() {
     let task = json!({"id":"t1","name":"Noticias","instruction":"Busca noticias","cron":"0 7 * * *","describe_es":"Todos los días","enabled":true,"deliver":{"ntfy":true,"voice_device":"iphone","conversation":false},"next_run_at":{"iso":"2025-01-01T06:00:00+00:00","madrid":"01/01/2025 07:00 CET"},"last_run":{"status":"ok","delayed":false,"finished_at":123,"summary":"Listo"}});
     let run = json!({"id":"r1","due_at":100,"started_at":101,"finished_at":123,"status":"ok","delayed":false,"output":"Listo","error":null});

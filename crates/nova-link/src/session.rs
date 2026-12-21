@@ -118,6 +118,8 @@ enum Class {
 /// [`Message::Unknown`] carrying `fs.list` is an `fs.list` as far as the ACL is concerned.
 fn classify(t: &str) -> Class {
     match t {
+        "control.email.accounts" | "control.email.upsert" | "control.email.delete" | "control.email.test" => Class::ControlRequest,
+        "control.email.result" | "control.email.changed" => Class::ControlPush,
         "control.schedule.list" | "control.schedule.upsert" | "control.schedule.delete" | "control.schedule.enable" | "control.schedule.run_now" | "control.schedule.runs" => Class::ControlRequest,
         "control.schedule.result" | "control.schedule.changed" => Class::ControlPush,
         "control.desktop.request" | "control.desktop.changed" | "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed"
@@ -835,7 +837,7 @@ mod tests {
     fn control_v1_types_are_restricted_to_control_roles() {
         for kind in Message::KNOWN_TYPES
             .iter()
-            .filter(|kind| kind.starts_with("control.") && !kind.starts_with("control.schedule.") && !matches!(**kind, "control.desktop.request" | "control.desktop.changed" | "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed" | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript" | "control.speak.start" | "control.speak.end"))
+            .filter(|kind| kind.starts_with("control.") && !kind.starts_with("control.schedule.") && !kind.starts_with("control.email.") && !matches!(**kind, "control.desktop.request" | "control.desktop.changed" | "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed" | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript" | "control.speak.start" | "control.speak.end"))
         {
             let class = classify(kind);
             assert!(class == Class::ControlOnly, "{kind}");
@@ -916,6 +918,27 @@ mod tests {
             ("control.brain.model.set", "control.settings.set"),
             ("control.brain.model.result", "control.settings.result"),
             ("control.brain.model.changed", "control.settings.changed"),
+        ] {
+            let actual = classify(new);
+            let expected = classify(old);
+            assert!(actual == expected, "{new}");
+            for role in [Role::Node, Role::Control] {
+                assert_eq!(inbound_allowed(role, &actual), inbound_allowed(role, &expected));
+                assert_eq!(dialer_inbound_allowed(role, &actual), dialer_inbound_allowed(role, &expected));
+                assert_eq!(outbound_allowed(role, &actual), outbound_allowed(role, &expected));
+            }
+        }
+    }
+
+    #[test]
+    fn email_direction_and_roles() {
+        for (new, old) in [
+            ("control.email.accounts", "control.schedule.list"),
+            ("control.email.upsert", "control.schedule.upsert"),
+            ("control.email.delete", "control.schedule.delete"),
+            ("control.email.test", "control.schedule.run_now"),
+            ("control.email.result", "control.schedule.result"),
+            ("control.email.changed", "control.schedule.changed"),
         ] {
             let actual = classify(new);
             let expected = classify(old);
