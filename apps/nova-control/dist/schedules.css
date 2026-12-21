@@ -16,5 +16,11 @@
 .schedules-panel #schedule-form textarea,.schedules-panel #schedule-form select{box-sizing:border-box;max-width:100%;padding:8px;border:3px solid var(--ink);background:var(--paper);color:var(--ink);font:inherit}
 .schedules-panel #schedule-form textarea{min-height:100px;resize:vertical}
 .platform-mobile .schedules-panel button,.platform-mobile .schedules-panel select,.platform-mobile .schedules-panel input{min-height:44px}
+.email-form:not([hidden]),#email-manual:not([hidden]){display:flex;flex-direction:column;gap:12px}
+.email-form label{display:grid;gap:8px}.email-form label:has(input[type=checkbox]){display:flex;align-items:center}
+.email-form input[type=checkbox]{width:24px;height:24px;min-width:0}.email-form select{max-width:100%;padding:8px;font:inherit}
+#email-items .schedule-card{display:flex;flex-wrap:wrap;align-items:center;gap:8px}#email-items .schedule-card p{flex-basis:100%}
+#email-items .schedule-chip{display:inline-block;padding:3px 8px;border:2px solid var(--ink);border-radius:1em;background:var(--user)}
+.platform-mobile .email-form input,.platform-mobile .email-form select,.platform-mobile #email-items button{min-height:44px}
 .platform-mobile .conversation-actions{overflow-x:auto;scrollbar-width:thin}
 .platform-mobile .conversation-actions button{flex:0 0 auto}

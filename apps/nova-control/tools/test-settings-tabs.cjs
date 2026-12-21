@@ -11,7 +11,7 @@ assert.match(panel('general'), /settings-core-alternative/);
 assert.match(panel('voice'), /settings-test-tone/);
 assert.match(panel('voice'), /settings-test-microphone/);
 assert.match(panel('schedules'), /schedules-dialog/);
-assert.match(panel('mail'), /Aquí podrás añadir tus cuentas de correo\./);
+assert.match(panel('mail'), /id="email-form"/);
 assert.match(html, /role="tablist"/);
 for (const name of ['general','voice','schedules','mail']) {
  assert.match(html, new RegExp(`id="settings-tab-${name}" role="tab" aria-controls="settings-panel-${name}"`));

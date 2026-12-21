@@ -45,6 +45,26 @@ pub async fn desktop_stop(app: tauri::AppHandle, node: Option<String>) -> Result
 }
 
 #[tauri::command]
+pub async fn email_accounts(app: tauri::AppHandle) -> Result<Value, String> {
+    Ok(json!(client(&app)?.email_accounts().await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
+pub async fn email_upsert(app: tauri::AppHandle, account: Value) -> Result<Value, String> {
+    Ok(json!(client(&app)?.email_upsert(account).await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
+pub async fn email_delete(app: tauri::AppHandle, id: String) -> Result<Value, String> {
+    Ok(json!(client(&app)?.email_delete(&id).await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
+pub async fn email_test(app: tauri::AppHandle, id: String) -> Result<Value, String> {
+    Ok(json!(client(&app)?.email_test(&id).await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
 pub async fn schedule_list(app: tauri::AppHandle) -> Result<Value, String> {
     let mut result = json!(client(&app)?.schedule_list().await.map_err(|e| e.to_string())?);
     if let Ok(nova_control_core::Status::Paired { id, .. }) = state_dir().and_then(|dir| nova_control_core::status(&dir).map_err(|e| e.to_string())) {
@@ -444,6 +464,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let mut changes = client.subscribe_attention();
     let mut desktop = client.subscribe_desktop();
     let mut schedule = client.subscribe_schedule();
+    let mut email = client.subscribe_email();
     let mut pushes = client.subscribe_chat_push();
     let mut turns = client.subscribe_turns();
     let mut conversations = client.subscribe_conversation();
@@ -468,6 +489,14 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             previous = snapshot.pending.iter().map(|request| request.request_id).collect::<HashSet<_>>();
             publish(&handle, "desktop-changed", json!(snapshot));
             if desktop.changed().await.is_err() { break; }
+        }
+    });
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let snapshot = email.borrow_and_update().clone();
+            publish(&handle, "email-changed", json!(snapshot));
+            if email.changed().await.is_err() { break; }
         }
     });
     let handle = app.clone();

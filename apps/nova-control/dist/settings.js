@@ -19,6 +19,7 @@ function create({invoke}) {
     try { window.localStorage.setItem('nova-settings-tab', name); } catch (_) {}
     if (focus) tabs[tabNames.indexOf(name)].focus();
     if (load && name === 'schedules' && window.schedulesView) void window.schedulesView.then(view => view.open());
+    if (load && name === 'mail' && window.emailView) void window.emailView.then(view => view.open());
   }
   if (hasTabs) {
     tabs.forEach((tab, index) => {
