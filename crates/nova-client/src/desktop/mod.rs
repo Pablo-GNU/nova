@@ -40,7 +40,9 @@ impl DesktopBackend for NoScreen {
     fn border(&mut self, _: bool) -> Result<()> { no_screen() }
     fn release_all(&mut self) -> Result<()> { no_screen() }
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn default_backend() -> Box<dyn DesktopBackend> { Box::new(linux::LinuxBackend::new()) }
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn default_backend() -> Box<dyn DesktopBackend> { Box::new(NoScreen) }
 #[cfg(windows)]
 pub fn default_backend() -> Box<dyn DesktopBackend> { Box::new(windows::WindowsBackend::new()) }

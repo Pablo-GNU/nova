@@ -41,10 +41,70 @@ fn scan_sockets(runtime: &Path, x11: &Path) -> SessionEnv {
     }
 }
 
+fn resolve_session(process: SessionEnv, systemd: SessionEnv, sockets: SessionEnv) -> SessionEnv {
+    SessionEnv {
+        display: process.display.or(systemd.display).or(sockets.display),
+        wayland_display: process.wayland_display.or(systemd.wayland_display).or(sockets.wayland_display),
+        runtime_dir: process.runtime_dir.or(systemd.runtime_dir).or(sockets.runtime_dir),
+    }
+}
+
+fn discover_session() -> SessionEnv {
+    let nonempty = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let process = SessionEnv { display: nonempty("DISPLAY"), wayland_display: nonempty("WAYLAND_DISPLAY"), runtime_dir: nonempty("XDG_RUNTIME_DIR") };
+    let systemd = std::process::Command::new("systemctl").args(["--user", "show-environment"]).output().ok()
+        .filter(|output| output.status.success())
+        .map(|output| parse_systemd_environment(&String::from_utf8_lossy(&output.stdout))).unwrap_or_default();
+    let runtime = process.runtime_dir.as_deref().or(systemd.runtime_dir.as_deref());
+    let sockets = scan_sockets(runtime.map(Path::new).unwrap_or_else(|| Path::new("")), Path::new("/tmp/.X11-unix"));
+    resolve_session(process, systemd, sockets)
+}
+
+pub(super) struct LinuxBackend { _session: SessionEnv }
+impl LinuxBackend {
+    pub(super) fn new() -> Self { Self::with_session(discover_session()) }
+    fn with_session(session: SessionEnv) -> Self { Self { _session: session } }
+}
+impl super::DesktopBackend for LinuxBackend {
+    fn screen(&self) -> Option<nova_proto::Screen> { None }
+    fn screenshot(&mut self, display: u32, max: Option<u32>) -> super::Result<(Vec<u8>, u32, u32)> { super::NoScreen.screenshot(display, max) }
+    fn pointer_move(&mut self, x: i32, y: i32) -> super::Result<()> { super::NoScreen.pointer_move(x, y) }
+    fn click(&mut self, button: nova_proto::DesktopButton, count: u32) -> super::Result<()> { super::NoScreen.click(button, count) }
+    fn scroll(&mut self, x: i32, y: i32) -> super::Result<()> { super::NoScreen.scroll(x, y) }
+    fn key(&mut self, key: &str, modifiers: &[nova_proto::DesktopModifier]) -> super::Result<()> { super::NoScreen.key(key, modifiers) }
+    fn type_text(&mut self, text: &str) -> super::Result<()> { super::NoScreen.type_text(text) }
+    fn launch(&mut self, program: &str, args: &[String]) -> super::Result<()> { super::NoScreen.launch(program, args) }
+    fn border(&mut self, show: bool) -> super::Result<()> { super::NoScreen.border(show) }
+    fn release_all(&mut self) -> super::Result<()> { super::NoScreen.release_all() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, os::unix::net::UnixListener};
+
+    #[test]
+    fn resolution_prefers_process_then_systemd_then_sockets() {
+        let process = parse_systemd_environment("DISPLAY=:1\nXDG_RUNTIME_DIR=/run/user/1\n");
+        let systemd = parse_systemd_environment("DISPLAY=:2\nWAYLAND_DISPLAY=wayland-2\nXDG_RUNTIME_DIR=/run/user/2\n");
+        let sockets = parse_systemd_environment("DISPLAY=:3\nWAYLAND_DISPLAY=wayland-3\n");
+        let resolved = resolve_session(process, systemd, sockets);
+        assert_eq!(resolved.display.as_deref(), Some(":1"));
+        assert_eq!(resolved.wayland_display.as_deref(), Some("wayland-2"));
+        assert_eq!(resolved.runtime_dir.as_deref(), Some("/run/user/1"));
+        let resolved = resolve_session(SessionEnv::default(), SessionEnv::default(), parse_systemd_environment("DISPLAY=:3\n"));
+        assert_eq!(resolved.display.as_deref(), Some(":3"));
+    }
+
+    #[test]
+    fn headless_backend_keeps_no_screen_errors() {
+        use super::super::{DesktopBackend, DesktopSessions};
+        use nova_proto::{DesktopOpen, ErrorCode, Message};
+        let backend = LinuxBackend::with_session(SessionEnv::default());
+        assert!(backend.screen().is_none());
+        let mut sessions = DesktopSessions::new(Box::new(backend));
+        assert_eq!(sessions.dispatch(Message::DesktopOpen(DesktopOpen { session: "test".into(), controller: "controller".into(), purple_border: true })).unwrap_err(), (ErrorCode::NoScreen, "no screen".into()));
+    }
 
     #[test]
     fn systemd_environment_only_extracts_nonempty_display_values() {
