@@ -1,6 +1,6 @@
 //! In-memory desktop confirmation and session lifecycle. Call the expiry methods
 //! regularly and deliver their events; authorization also rejects stale sessions.
-use std::{collections::HashMap, time::{Duration, Instant}};
+use std::{collections::{HashMap, VecDeque}, time::{Duration, Instant}};
 use sha2::{Digest, Sha256};
 
 const PENDING_LIMIT: Duration = Duration::from_secs(120);
@@ -15,6 +15,8 @@ pub enum CloseReason { Done, EmergencyStop, Expired }
 #[derive(PartialEq, Eq)]
 pub enum Event {
     Requested { node: String, request_id: RequestId, controller_label: String, actor_kind: String },
+    Queued { node: String, request_id: RequestId, position: usize },
+    Cancelled { node: String, request_id: RequestId },
     Accepted { node: String, request_id: RequestId, session_id: SessionId, token: String },
     Denied { node: String, request_id: RequestId },
     TimedOut { node: String, request_id: RequestId },
@@ -26,6 +28,8 @@ impl std::fmt::Debug for Event {
         match self {
             Self::Accepted { node, request_id, session_id, .. } => f.debug_struct("Accepted").field("node", node).field("request_id", request_id).field("session_id", session_id).field("token", &"[redacted]").finish(),
             Self::Requested { node, request_id, controller_label, actor_kind } => f.debug_struct("Requested").field("node", node).field("request_id", request_id).field("controller_label", controller_label).field("actor_kind", actor_kind).finish(),
+            Self::Queued { node, request_id, position } => f.debug_struct("Queued").field("node", node).field("request_id", request_id).field("position", position).finish(),
+            Self::Cancelled { node, request_id } => f.debug_struct("Cancelled").field("node", node).field("request_id", request_id).finish(),
             Self::Denied { node, request_id } => f.debug_struct("Denied").field("node", node).field("request_id", request_id).finish(),
             Self::TimedOut { node, request_id } => f.debug_struct("TimedOut").field("node", node).field("request_id", request_id).finish(),
             Self::Closed { node, session_id, reason } => f.debug_struct("Closed").field("node", node).field("session_id", session_id).field("reason", reason).finish(),
@@ -37,10 +41,11 @@ enum State {
     Pending { id: RequestId, since: Instant, controller: String },
     Active { id: SessionId, hash: [u8; 32], since: Instant, last_activity: Instant, controller: String, running_execs: usize },
 }
-pub struct DesktopSessions { nodes: HashMap<String, State>, next_id: u64, idle_limit: Duration, pending_limit: Duration }
+pub struct QueueEntry { pub ticket: RequestId, pub node: String, pub controller: String, pub actor_kind: String, pub since: Instant }
+pub struct DesktopSessions { nodes: HashMap<String, State>, queues: HashMap<String, VecDeque<QueueEntry>>, promotions: Vec<Event>, next_id: u64, idle_limit: Duration, pending_limit: Duration }
 
 impl Default for DesktopSessions {
-    fn default() -> Self { Self { nodes: HashMap::new(), next_id: 0, idle_limit: IDLE_LIMIT, pending_limit: PENDING_LIMIT } }
+    fn default() -> Self { Self { nodes: HashMap::new(), queues: HashMap::new(), promotions: Vec::new(), next_id: 0, idle_limit: IDLE_LIMIT, pending_limit: PENDING_LIMIT } }
 }
 
 impl DesktopSessions {
@@ -53,10 +58,40 @@ impl DesktopSessions {
     }
     pub fn request(&mut self, node: &str, controller_label: &str, actor_kind: &str, now: Instant) -> Result<(RequestId, Event), Error> {
         if self.nodes.contains_key(node) { return Err(Error::Busy); }
+        self.request_or_queue(node, controller_label, actor_kind, now)
+    }
+    pub fn request_or_queue(&mut self, node: &str, controller_label: &str, actor_kind: &str, now: Instant) -> Result<(RequestId, Event), Error> {
         let id = self.next_id();
         let controller_label: String = controller_label.chars().take(200).collect();
+        if self.nodes.contains_key(node) {
+            let queue = self.queues.entry(node.into()).or_default();
+            queue.push_back(QueueEntry { ticket: id, node: node.into(), controller: controller_label, actor_kind: actor_kind.into(), since: now });
+            return Ok((id, Event::Queued { node: node.into(), request_id: id, position: queue.len() }));
+        }
         self.nodes.insert(node.into(), State::Pending { id, since: now, controller: controller_label.clone() });
         Ok((id, Event::Requested { node: node.into(), request_id: id, controller_label, actor_kind: actor_kind.into() }))
+    }
+    fn promote(&mut self, node: &str, now: Instant) {
+        let entry = self.queues.get_mut(node).and_then(VecDeque::pop_front);
+        if self.queues.get(node).is_some_and(VecDeque::is_empty) { self.queues.remove(node); }
+        if let Some(entry) = entry {
+            self.nodes.insert(node.into(), State::Pending { id: entry.ticket, since: now, controller: entry.controller.clone() });
+            self.promotions.push(Event::Requested { node: node.into(), request_id: entry.ticket, controller_label: entry.controller, actor_kind: entry.actor_kind });
+        }
+    }
+    pub fn take_promotions(&mut self) -> Vec<Event> { std::mem::take(&mut self.promotions) }
+    pub fn queue(&self) -> Vec<(&QueueEntry, usize)> {
+        let mut entries: Vec<_> = self.queues.values().flat_map(|queue| queue.iter().enumerate().map(|(i, entry)| (entry, i + 1))).collect();
+        entries.sort_by(|a, b| a.0.node.cmp(&b.0.node).then(a.1.cmp(&b.1)));
+        entries
+    }
+    pub fn dequeue(&mut self, ticket: RequestId) -> Result<Event, Error> {
+        let node = self.queues.iter().find_map(|(node, queue)| queue.iter().any(|entry| entry.ticket == ticket).then(|| node.clone())).ok_or(Error::NoRequest)?;
+        let queue = self.queues.get_mut(&node).unwrap();
+        let index = queue.iter().position(|entry| entry.ticket == ticket).unwrap();
+        queue.remove(index);
+        if queue.is_empty() { self.queues.remove(&node); }
+        Ok(Event::Cancelled { node, request_id: ticket })
     }
     pub fn answer(&mut self, request_id: RequestId, accept: bool, now: Instant) -> Result<Event, Error> {
         let (node, since, controller) = self.nodes.iter().find_map(|(node, state)| match state {
@@ -64,10 +99,12 @@ impl DesktopSessions {
         }).ok_or(Error::NoRequest)?;
         if now.saturating_duration_since(since) > self.pending_limit {
             self.nodes.remove(&node);
+            self.promote(&node, now);
             return Ok(Event::TimedOut { node, request_id });
         }
         if !accept {
             self.nodes.remove(&node);
+            self.promote(&node, now);
             return Ok(Event::Denied { node, request_id });
         }
         let mut bytes = [0u8; 16];
@@ -120,7 +157,7 @@ impl DesktopSessions {
         let expired: Vec<_> = self.nodes.iter().filter_map(|(node, state)| match state {
             State::Pending { id, since, .. } if now.saturating_duration_since(*since) > self.pending_limit => Some((node.clone(), *id)), _ => None,
         }).collect();
-        expired.into_iter().map(|(node, request_id)| { self.nodes.remove(&node); Event::TimedOut { node, request_id } }).collect()
+        expired.into_iter().map(|(node, request_id)| { self.nodes.remove(&node); self.promote(&node, now); Event::TimedOut { node, request_id } }).collect()
     }
     pub fn authorize(&mut self, node: &str, token: Option<&str>, now: Instant) -> Result<SessionId, Error> {
         match self.nodes.get_mut(node) {
@@ -155,21 +192,25 @@ impl DesktopSessions {
     pub fn close(&mut self, node: &str, token: Option<&str>, now: Instant) -> Result<Event, Error> {
         let session_id = self.authorize(node, token, now)?;
         self.nodes.remove(node);
+        self.promote(node, now);
         Ok(Event::Closed { node: node.into(), session_id, reason: CloseReason::Done })
     }
     /// A stop cancels pending confirmations as well as terminating active sessions.
     pub fn emergency_stop(&mut self, node: Option<&str>) -> Vec<Event> {
         let nodes: Vec<_> = self.nodes.keys().filter(|n| node.is_none_or(|target| n.as_str() == target)).cloned().collect();
-        nodes.into_iter().map(|node| match self.nodes.remove(&node).unwrap() {
+        let mut events: Vec<_> = nodes.into_iter().map(|node| match self.nodes.remove(&node).unwrap() {
             State::Active { id, .. } => Event::Closed { node, session_id: id, reason: CloseReason::EmergencyStop },
             State::Pending { id, .. } => Event::Denied { node, request_id: id },
-        }).collect()
+        }).collect();
+        let queued_nodes: Vec<_> = self.queues.keys().filter(|n| node.is_none_or(|target| n.as_str() == target)).cloned().collect();
+        for node in queued_nodes { if let Some(queue) = self.queues.remove(&node) { events.extend(queue.into_iter().map(|entry| Event::Cancelled { node: node.clone(), request_id: entry.ticket })); } }
+        events
     }
     pub fn expire_idle(&mut self, now: Instant) -> Vec<Event> {
         let expired: Vec<_> = self.nodes.iter().filter_map(|(node, state)| match state {
             State::Active { id, last_activity, running_execs, .. } if *running_execs == 0 && now.saturating_duration_since(*last_activity) > self.idle_limit => Some((node.clone(), *id)), _ => None,
         }).collect();
-        expired.into_iter().map(|(node, session_id)| { self.nodes.remove(&node); Event::Closed { node, session_id, reason: CloseReason::Expired } }).collect()
+        expired.into_iter().map(|(node, session_id)| { self.nodes.remove(&node); self.promote(&node, now); Event::Closed { node, session_id, reason: CloseReason::Expired } }).collect()
     }
 }
 
@@ -200,6 +241,60 @@ mod tests {
         assert_eq!(s.answer(id, true, now), Err(Error::NoRequest));
         let (id, _) = s.request("a", "x", "mcp", now).unwrap();
         assert!(matches!(s.answer(id, true, now).unwrap(), Event::Accepted { request_id, ref token, .. } if request_id == id && token.len() == 32 && token.chars().all(|c| c.is_ascii_hexdigit())));
+    }
+
+    #[test]
+    fn queued_requests_promote_fifo_after_denial() {
+        let now = Instant::now();
+        let mut s = DesktopSessions::default();
+        let (first, _) = s.request("a", "one", "mcp", now).unwrap();
+        let (second, _) = s.request_or_queue("a", "two", "mcp", now).unwrap();
+        let (third, _) = s.request_or_queue("a", "three", "mcp", now).unwrap();
+        assert_eq!(s.list().0, vec![("a".into(), first)]);
+        assert!(matches!(s.answer(first, false, now).unwrap(), Event::Denied { .. }));
+        assert_eq!(s.list().0, vec![("a".into(), second)]);
+        assert!(matches!(s.answer(second, false, now).unwrap(), Event::Denied { .. }));
+        assert_eq!(s.list().0, vec![("a".into(), third)]);
+    }
+
+    #[test]
+    fn queue_positions_dequeue_and_stop_are_per_node() {
+        let now = Instant::now();
+        let mut s = DesktopSessions::default();
+        let _ = s.request("a", "one", "mcp", now).unwrap();
+        let _ = s.request("b", "one", "mcp", now).unwrap();
+        let (a, event) = s.request_or_queue("a", "two", "mcp", now).unwrap();
+        assert!(matches!(event, Event::Queued { position: 1, .. }));
+        let (b, event) = s.request_or_queue("a", "three", "mcp", now).unwrap();
+        assert!(matches!(event, Event::Queued { position: 2, .. }));
+        let (other, _) = s.request_or_queue("b", "other", "mcp", now).unwrap();
+        assert!(matches!(s.dequeue(a).unwrap(), Event::Cancelled { request_id, .. } if request_id == a));
+        assert_eq!(s.queue().iter().map(|(entry, pos)| (entry.ticket, *pos)).collect::<Vec<_>>(), vec![(b, 1), (other, 1)]);
+        assert_eq!(s.dequeue(a), Err(Error::NoRequest));
+        assert!(s.emergency_stop(Some("a")).iter().any(|e| matches!(e, Event::Cancelled { request_id, .. } if *request_id == b)));
+        assert_eq!(s.queue().len(), 1);
+        assert!(s.emergency_stop(None).iter().any(|e| matches!(e, Event::Cancelled { request_id, .. } if *request_id == other)));
+        assert!(s.queue().is_empty());
+    }
+
+    #[test]
+    fn queue_promotes_after_close_and_expirations() {
+        let now = Instant::now();
+        let mut s = DesktopSessions::default();
+        s.set_idle_limit(Duration::from_secs(1));
+        s.set_pending_limit(Duration::from_secs(1));
+        let (_, token) = accepted(&mut s, "a", now);
+        let (first, _) = s.request_or_queue("a", "two", "mcp", now).unwrap();
+        let (second, _) = s.request_or_queue("a", "three", "mcp", now).unwrap();
+        s.close("a", Some(&token), now).unwrap();
+        assert!(matches!(s.take_promotions().as_slice(), [Event::Requested { request_id, .. }] if *request_id == first));
+        assert!(matches!(s.expire_pending(now + Duration::from_secs(2)).as_slice(), [Event::TimedOut { request_id, .. }] if *request_id == first));
+        assert!(matches!(s.take_promotions().as_slice(), [Event::Requested { request_id, .. }] if *request_id == second));
+        let (_, token) = match s.answer(second, true, now + Duration::from_secs(2)).unwrap() { Event::Accepted { session_id, token, .. } => (session_id, token), _ => panic!("expected accepted") };
+        let (third, _) = s.request_or_queue("a", "four", "mcp", now).unwrap();
+        assert!(!token.is_empty());
+        assert!(matches!(s.expire_idle(now + Duration::from_secs(4)).as_slice(), [Event::Closed { reason: CloseReason::Expired, .. }]));
+        assert!(matches!(s.take_promotions().as_slice(), [Event::Requested { request_id, .. }] if *request_id == third));
     }
 
     #[test]
