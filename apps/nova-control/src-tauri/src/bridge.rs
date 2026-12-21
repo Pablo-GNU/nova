@@ -46,7 +46,11 @@ pub async fn desktop_stop(app: tauri::AppHandle, node: Option<String>) -> Result
 
 #[tauri::command]
 pub async fn schedule_list(app: tauri::AppHandle) -> Result<Value, String> {
-    Ok(json!(client(&app)?.schedule_list().await.map_err(|e| e.to_string())?))
+    let mut result = json!(client(&app)?.schedule_list().await.map_err(|e| e.to_string())?);
+    if let Ok(nova_control_core::Status::Paired { id, .. }) = state_dir().and_then(|dir| nova_control_core::status(&dir).map_err(|e| e.to_string())) {
+        result["control_id"] = json!(id);
+    }
+    Ok(result)
 }
 
 #[tauri::command]

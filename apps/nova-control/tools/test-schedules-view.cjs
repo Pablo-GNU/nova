@@ -12,7 +12,7 @@ const descendants = e => [e,...e.children.flatMap(descendants)];
 const text = e => descendants(e).map(n=>n.textContent).join(' ');
 const find = (e, predicate) => descendants(e).find(predicate);
 (async()=>{
-  const ids=['schedules-open','schedules-dialog','schedules-close','schedules-back','schedules-title','schedules-status','schedules-items'];
+  const ids=['schedules-open','schedules-dialog','schedules-close','schedules-back','schedules-title','schedules-status','schedules-items','schedule-form','schedule-name','schedule-instruction','schedule-preset','schedule-time','schedule-day','schedule-cron','schedule-time-row','schedule-day-row','schedule-cron-row','schedule-ntfy','schedule-conversation','schedule-voice','schedule-device','schedule-save','schedule-delete'];
   const elements=Object.fromEntries(ids.map(id=>[id,new Element()]));
   const doc={getElementById:id=>elements[id],createElement:tag=>new Element(tag)};
   const handlers={}, calls=[];

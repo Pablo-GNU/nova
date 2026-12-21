@@ -44,13 +44,15 @@
     }
     return {kind:'advanced',cron:original};
   }
-  async function mount(doc, transport, listen) {
+  async function mount(doc, transport, listen, options = {}) {
     const el = id => doc.getElementById(id);
     const dialog=el('schedules-dialog'), title=el('schedules-title'), status=el('schedules-status');
     const items=el('schedules-items'), back=el('schedules-back');
-    let tasks=[], selected=null, runs=[], loadingRuns=false, revision=0, detailRevision=0;
+    let tasks=[], selected=null, runs=[], loadingRuns=false, revision=0, detailRevision=0, editing=false, editId=null, controlId=null;
+    const form=el('schedule-form'), field=id=>el('schedule-'+id);
+    const confirmDelete=options.confirm || (message=>window.confirm(message));
     const element = (tag, text, className) => {
-      const node=({button:()=>doc.createElement('button'), span:()=>doc.createElement('span'), p:()=>doc.createElement('p'), section:()=>doc.createElement('section'), details:()=>doc.createElement('details'), summary:()=>doc.createElement('summary'), pre:()=>doc.createElement('pre')})[tag]();
+      const node=({button:()=>doc.createElement('button'), span:()=>doc.createElement('span'), p:()=>doc.createElement('p'), section:()=>doc.createElement('section'), details:()=>doc.createElement('details'), summary:()=>doc.createElement('summary'), pre:()=>doc.createElement('pre'), option:()=>doc.createElement('option')})[tag]();
       if (text !== undefined) node.textContent=text;
       if (className) node.className=className;
       return node;
@@ -75,12 +77,15 @@
       catch (error) { status.textContent=error?.message || String(error); return null; }
     }
     function render() {
+      if (editing) return;
+      form.hidden=true; items.hidden=false;
       items.replaceChildren();
       const task=tasks.find(value=>value.id===selected);
       if (selected && !task) { selected=null; detailRevision++; }
       back.hidden=!selected;
       title.textContent=task ? task.name : 'Tareas';
       if (task) {
+        items.append(button('Editar',()=>openForm(task)));
         if (loadingRuns) items.append(element('p','Cargando ejecuciones…'));
         else if (!runs.length && !status.textContent) items.append(element('p','Todavía no hay ejecuciones.'));
         for (const run of runs) {
@@ -95,6 +100,7 @@
         }
         return;
       }
+      items.append(button('Nueva tarea',()=>openForm(null)));
       if (!tasks.length) items.append(element('p','Todavía no tienes tareas programadas.'));
       for (const task of tasks) {
         const card=element('section',undefined,'schedule-card');
@@ -119,6 +125,57 @@
         card.append(run); items.append(card);
       }
     }
+    function updatePreset() {
+      const kind=field('preset').value;
+      field('time-row').hidden=kind==='advanced';
+      field('day-row').hidden=kind!=='weekly';
+      field('cron-row').hidden=kind!=='advanced';
+    }
+    function openForm(task) {
+      editing=true; editId=task?.id || null; detailRevision++; status.textContent='';
+      items.hidden=true; form.hidden=false; back.hidden=false;
+      title.textContent=task ? 'Editar tarea' : 'Nueva tarea';
+      field('name').value=task?.name || ''; field('instruction').value=task?.instruction || '';
+      const preset=task ? cronToPreset(task.cron) : {kind:'daily',time:'07:00'};
+      field('preset').value=preset.kind; field('time').value=preset.time || '07:00';
+      field('day').value=String(preset.day ?? 1); field('cron').value=preset.cron || '';
+      field('ntfy').checked=!!task?.deliver?.ntfy; field('conversation').checked=!!task?.deliver?.conversation;
+      const voice=task?.deliver?.voice_device || null; field('voice').checked=!!voice;
+      const device=field('device'); device.replaceChildren();
+      for (const id of [...new Set([controlId,voice].filter(Boolean))]) {
+        const option=element('option',id===controlId ? 'Este dispositivo' : id); option.value=id; device.append(option);
+      }
+      device.value=voice || controlId || ''; device.disabled=!field('voice').checked;
+      field('delete').hidden=!task; updatePreset();
+    }
+    field('preset').addEventListener('change',updatePreset);
+    field('voice').addEventListener('change',()=>{ field('device').disabled=!field('voice').checked; });
+    form.addEventListener('submit',async event=>{
+      event.preventDefault();
+      const name=field('name').value.trim(), instruction=field('instruction').value.trim();
+      let cron;
+      try {
+        if (!name || !instruction) throw new Error('Escribe un nombre y una instrucción.');
+        cron=presetToCron({kind:field('preset').value,time:field('time').value,day:Number(field('day').value),cron:field('cron').value});
+        if (field('voice').checked && !field('device').value) throw new Error('No se pudo identificar el dispositivo de voz.');
+      } catch (error) { status.textContent=error.message; return; }
+      const task={...(editId ? {id:editId} : {}),name,instruction,cron,deliver:{ntfy:field('ntfy').checked,conversation:field('conversation').checked,voice_device:field('voice').checked ? field('device').value : null}};
+      field('save').disabled=true; field('delete').disabled=true;
+      const before=revision, result=await action(()=>transport.upsert(task));
+      field('save').disabled=false; field('delete').disabled=false;
+      if (!result) return;
+      if (before===revision && result.task) tasks=[...tasks.filter(value=>value.id!==result.task.id),result.task];
+      editing=false; selected=null; render();
+    });
+    field('delete').addEventListener('click',async()=>{
+      if (!editId || !confirmDelete('¿Borrar esta tarea programada?')) return;
+      const id=editId, before=revision; field('save').disabled=true; field('delete').disabled=true;
+      const result=await action(()=>transport.delete(id));
+      field('save').disabled=false; field('delete').disabled=false;
+      if (!result) return;
+      if (before===revision) tasks=tasks.filter(task=>task.id!==id);
+      editing=false; selected=null; render();
+    });
     async function openTask(id) {
       selected=id; runs=[]; loadingRuns=true; const request=++detailRevision; status.textContent=''; render();
       const result=await action(()=>transport.runs(id,20));
@@ -128,14 +185,17 @@
       render();
     }
     async function open() {
-      dialog.hidden=false; selected=null; detailRevision++; status.textContent=''; render();
+      dialog.hidden=false; editing=false; selected=null; detailRevision++; status.textContent=''; render();
       const before=revision;
       const result=await action(()=>transport.list());
-      if (result && before===revision) { tasks=Array.isArray(result.tasks) ? result.tasks : []; render(); }
+      if (result) {
+        controlId=typeof result.control_id==='string' ? result.control_id : null;
+        if (before===revision) { tasks=Array.isArray(result.tasks) ? result.tasks : []; render(); }
+      }
     }
     el('schedules-open').addEventListener('click',()=>{ void open(); });
     el('schedules-close').addEventListener('click',()=>{ dialog.hidden=true; detailRevision++; });
-    back.addEventListener('click',()=>{ selected=null; detailRevision++; status.textContent=''; render(); });
+    back.addEventListener('click',()=>{ if (editing) { editing=false; } else { selected=null; detailRevision++; } status.textContent=''; render(); });
     await listen('schedule-changed',event=>{
       if (!Array.isArray(event.payload)) return;
       revision++; tasks=event.payload; render();
