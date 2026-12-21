@@ -49,14 +49,16 @@ fn scan_sockets(runtime: &Path, x11: &Path) -> SessionEnv {
 }
 
 fn resolve_session(process: SessionEnv, systemd: SessionEnv, sockets: SessionEnv) -> SessionEnv {
-    SessionEnv {
-        display: process.display.or(systemd.display).or(sockets.display),
-        wayland_display: process.wayland_display.or(systemd.wayland_display).or(sockets.wayland_display),
-        runtime_dir: process.runtime_dir.or(systemd.runtime_dir).or(sockets.runtime_dir),
-    }
+    let wayland_display = process.wayland_display.or(systemd.wayland_display).or(sockets.wayland_display);
+    let display = process.display.or(systemd.display).or_else(|| if wayland_display.is_none() { sockets.display } else { None });
+    SessionEnv { display, wayland_display, runtime_dir: process.runtime_dir.or(systemd.runtime_dir).or(sockets.runtime_dir) }
 }
 
 fn run_command(command: &mut std::process::Command, timeout: std::time::Duration) -> Option<String> {
+    run_bytes(command, timeout, 1024 * 1024).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(super) fn run_bytes(command: &mut std::process::Command, timeout: std::time::Duration, max_bytes: usize) -> Option<Vec<u8>> {
     use std::{io::Read, process::Stdio, time::Instant};
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut stdout = match child.stdout.take() { Some(stdout) => stdout, None => { let _ = child.kill(); let _ = child.wait(); return None; } };
@@ -69,7 +71,7 @@ fn run_command(command: &mut std::process::Command, timeout: std::time::Duration
         loop {
             match stdout.read(&mut buffer) {
                 Ok(0) => break,
-                Ok(n) if bytes.len() + n <= 1024 * 1024 => bytes.extend_from_slice(&buffer[..n]),
+                Ok(n) if bytes.len() + n <= max_bytes => bytes.extend_from_slice(&buffer[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 _ => { let _ = child.kill(); let _ = child.wait(); return None; }
@@ -82,14 +84,14 @@ fn run_command(command: &mut std::process::Command, timeout: std::time::Duration
                 loop {
                     match stdout.read(&mut buffer) {
                         Ok(0) => break,
-                        Ok(n) if bytes.len() + n <= 1024 * 1024 => bytes.extend_from_slice(&buffer[..n]),
+                        Ok(n) if bytes.len() + n <= max_bytes => bytes.extend_from_slice(&buffer[..n]),
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         _ => return None,
                     }
                     if Instant::now() >= deadline { return None; }
                 }
-                return Some(String::from_utf8_lossy(&bytes).into_owned());
+                return Some(bytes);
             }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
             _ => { let _ = child.kill(); let _ = child.wait(); return None; }
@@ -260,6 +262,14 @@ mod tests {
         backend.cache.lock().unwrap().as_mut().unwrap().0 = std::time::Instant::now() - std::time::Duration::from_secs(6);
         assert!(backend.screen().is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn wayland_precedes_discovered_x11_but_not_explicit_display() {
+        let wayland = parse_systemd_environment("WAYLAND_DISPLAY=wayland-0\n");
+        let socket = parse_systemd_environment("DISPLAY=:8\n");
+        assert_eq!(resolve_session(SessionEnv::default(), wayland.clone(), socket.clone()).display, None);
+        assert_eq!(resolve_session(parse_systemd_environment("DISPLAY=:1\n"), wayland, socket).display.as_deref(), Some(":1"));
     }
 
     #[test]

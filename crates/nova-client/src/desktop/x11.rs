@@ -6,6 +6,20 @@ use x11rb::{connection::Connection, protocol::{randr::ConnectionExt as _, shape:
 fn internal(e: impl std::fmt::Display) -> DesktopError { (ErrorCode::Internal, e.to_string()) }
 fn invalid(e: &str) -> DesktopError { (ErrorCode::Invalid, e.into()) }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rect { x: i32, y: i32, width: u32, height: u32 }
+fn capture_rects(root: Rect, monitors: &[Rect]) -> Vec<Rect> {
+    let mut result = Vec::new();
+    for m in monitors {
+        let x = m.x.max(root.x); let y = m.y.max(root.y);
+        let right = (i64::from(m.x) + i64::from(m.width)).min(i64::from(root.x) + i64::from(root.width));
+        let bottom = (i64::from(m.y) + i64::from(m.height)).min(i64::from(root.y) + i64::from(root.height));
+        if right > i64::from(x) && bottom > i64::from(y) { result.push(Rect { x, y, width: (right - i64::from(x)) as u32, height: (bottom - i64::from(y)) as u32 }); }
+    }
+    if result.is_empty() && root.width > 0 && root.height > 0 { result.push(root); }
+    result
+}
+
 pub(super) struct X11 {
     conn: RustConnection,
     screen: usize,
@@ -24,17 +38,24 @@ impl X11 {
         monitors.sort_by_key(|m| !m.primary);
         Ok(monitors)
     }
+    fn capture_rects(&self) -> Result<Vec<Rect>> {
+        let geometry = self.conn.get_geometry(self.root().root).map_err(internal)?.reply().map_err(internal)?;
+        let root = Rect { x: 0, y: 0, width: geometry.width.into(), height: geometry.height.into() };
+        let monitors: Vec<_> = self.monitors().unwrap_or_default().into_iter().map(|m| Rect { x: m.x.into(), y: m.y.into(), width: m.width.into(), height: m.height.into() }).collect();
+        Ok(capture_rects(root, &monitors))
+    }
     pub(super) fn screen(&self) -> Option<Screen> {
-        let m = self.monitors().ok()?.into_iter().next()?;
-        Some(Screen { width: m.width.into(), height: m.height.into(), color: "rgba".into(), fps_max: 30 })
+        let m = self.capture_rects().ok()?.into_iter().next()?;
+        Some(Screen { width: m.width, height: m.height, color: "rgba".into(), fps_max: 30 })
     }
     pub(super) fn screenshot(&self, display: u32, max: Option<u32>) -> Result<(Vec<u8>, u32, u32)> {
-        let monitors = self.monitors()?;
+        let monitors = self.capture_rects()?;
         let m = monitors.get(display as usize).ok_or_else(|| invalid("invalid display"))?;
-        let reply = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root().root, m.x, m.y, m.width, m.height, u32::MAX).map_err(internal)?.reply().map_err(internal)?;
+        let reply = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root().root, m.x.try_into().map_err(internal)?, m.y.try_into().map_err(internal)?, m.width.try_into().map_err(internal)?, m.height.try_into().map_err(internal)?, u32::MAX).map_err(internal)?.reply().map_err(internal)?;
         let root = self.root();
         let visual = root.allowed_depths.iter().flat_map(|d| &d.visuals).find(|v| v.visual_id == root.root_visual).ok_or_else(|| internal("root visual unavailable"))?;
-        let format = self.conn.setup().pixmap_formats.iter().find(|f| f.depth == reply.depth).ok_or_else(|| internal("pixel format unavailable"))?;
+        if reply.depth != root.root_depth { return Err(internal("unexpected X11 image depth")); }
+        let format = self.conn.setup().pixmap_formats.iter().find(|f| f.depth == root.root_depth).ok_or_else(|| internal("pixel format unavailable"))?;
         let image = x11_pixels(&reply.data, m.width.into(), m.height.into(), format.bits_per_pixel, format.scanline_pad, self.conn.setup().image_byte_order == ImageOrder::MSB_FIRST, (visual.red_mask, visual.green_mask, visual.blue_mask)).ok_or_else(|| internal("invalid X11 image"))?;
         encode_screenshot(&image, max)
     }
@@ -97,10 +118,23 @@ impl Drop for X11 { fn drop(&mut self) { let _ = self.release_all(); let _ = sel
 mod tests {
     use super::*;
     #[test]
+    fn monitor_rectangles_clamp_and_fallback() {
+        let root = Rect { x: 0, y: 0, width: 800, height: 600 };
+        assert_eq!(capture_rects(root, &[]), vec![root]);
+        assert_eq!(capture_rects(root, &[Rect { x: 900, y: 0, width: 100, height: 100 }]), vec![root]);
+        assert_eq!(capture_rects(root, &[Rect { x: -50, y: 500, width: 200, height: 200 }]), vec![Rect { x: 0, y: 500, width: 150, height: 100 }]);
+    }
+    #[test]
     #[ignore = "requires an active X11 display"]
     fn live_x11_smoke() {
         let display = std::env::var("DISPLAY").expect("DISPLAY must identify a live X11 session");
         let mut x11 = X11::connect(&display).unwrap();
+        let geometry = x11.conn.get_geometry(x11.root().root).unwrap().reply().unwrap();
+        eprintln!("root: x={} y={} width={} height={} depth={} setup_depth={}", geometry.x, geometry.y, geometry.width, geometry.height, geometry.depth, x11.root().root_depth);
+        for m in x11.monitors().unwrap() { eprintln!("monitor: x={} y={} width={} height={}", m.x, m.y, m.width, m.height); }
+        let attrs = x11.conn.get_window_attributes(x11.root().root).unwrap().reply().unwrap();
+        eprintln!("root map_state={:?} class={:?}", attrs.map_state, attrs.class);
+        for (x,y,w,h) in [(0,0,1,1), (0,0,100,100), (100,100,100,100)] { eprintln!("probe {x},{y} {w}x{h}: {:?}", x11.conn.get_image(ImageFormat::Z_PIXMAP, x11.root().root, x,y,w,h,u32::MAX).unwrap().reply().map(|r| (r.depth, r.data.len()))); }
         assert!(x11.screen().is_some());
         let (png, width, height) = x11.screenshot(0, None).unwrap();
         assert!(!png.is_empty() && width > 0 && height > 0);

@@ -16,11 +16,13 @@ impl Tools {
     fn keyboard(&self) -> Option<&'static str> { if self.wtype { Some("wtype") } else if self.ydotool { Some("ydotool") } else { None } }
 }
 fn run(env: &SessionEnv, program: &str, args: &[String]) -> Result<Vec<u8>> {
+    run_with_timeout(env, program, args, std::time::Duration::from_secs(10))
+}
+fn run_with_timeout(env: &SessionEnv, program: &str, args: &[String], timeout: std::time::Duration) -> Result<Vec<u8>> {
     let mut command = Command::new(program);
     env.apply(&mut command);
-    let output = command.args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().map_err(internal)?;
-    if !output.status.success() { return Err(internal(format!("{program} failed: {}", output.status))); }
-    Ok(output.stdout)
+    command.args(args).stdin(Stdio::null());
+    super::linux::run_bytes(&mut command, timeout, 64 * 1024 * 1024).ok_or_else(|| internal(format!("{program} failed or timed out")))
 }
 fn screenshot_image(env: &SessionEnv) -> Result<image::RgbaImage> {
     if !Tools::detect(has_tool).grim { return Err((ErrorCode::Unsupported, "grim not available".into())); }
@@ -64,6 +66,15 @@ pub(super) fn key(env: &SessionEnv, key: &str, modifiers: &[DesktopModifier]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hanging_tool_is_timed_out() {
+        let env = SessionEnv::default();
+        let start = std::time::Instant::now();
+        let result = run_with_timeout(&env, "sh", &["-c".into(), "exec sleep 5".into()], std::time::Duration::from_millis(50));
+        assert!(result.is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
 
     #[test]
     fn selects_tools_and_reports_missing_input() {
