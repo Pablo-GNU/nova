@@ -96,7 +96,7 @@ fn file_db() -> (tempfile::TempDir, std::path::PathBuf) {
 
 #[test]
 fn attention_schema_is_current() {
-    assert_eq!(mem().schema_version().unwrap(), 8);
+    assert_eq!(mem().schema_version().unwrap(), 9);
 }
 
 #[test]
@@ -201,7 +201,7 @@ fn migrate_v4_preserves_data() {
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 8);
+    assert_eq!(SCHEMA_VERSION, 9);
 }
 
 #[test]

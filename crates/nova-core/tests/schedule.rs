@@ -517,7 +517,7 @@ fn scheduled_tables_are_created_and_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("core.db");
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 8);
+    assert!(store.schema_version().unwrap() >= 8);
     drop(store);
     Store::open(&path).unwrap();
     let conn = rusqlite::Connection::open(path).unwrap();

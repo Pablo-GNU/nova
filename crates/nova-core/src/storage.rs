@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -43,6 +43,18 @@ const MIGRATIONS: &[&str] = &[
     "CREATE TABLE pending_schedule_changes (
         attention_id INTEGER PRIMARY KEY REFERENCES attention(id),
         request_json TEXT NOT NULL, expires_at INTEGER NOT NULL
+     );",
+    "CREATE TABLE email_accounts (
+        id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, address TEXT NOT NULL,
+        imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL CHECK(imap_port BETWEEN 1 AND 65535),
+        imap_tls TEXT NOT NULL CHECK(imap_tls IN ('tls','starttls')),
+        smtp_host TEXT NOT NULL, smtp_port INTEGER NOT NULL CHECK(smtp_port BETWEEN 1 AND 65535),
+        smtp_tls TEXT NOT NULL CHECK(smtp_tls IN ('tls','starttls')),
+        username TEXT NOT NULL, password_sealed TEXT NOT NULL,
+        can_read INTEGER NOT NULL CHECK(can_read IN (0,1)),
+        can_send INTEGER NOT NULL CHECK(can_send IN (0,1)),
+        can_reply INTEGER NOT NULL CHECK(can_reply IN (0,1)),
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
      );",
 ];
 
@@ -197,6 +209,7 @@ impl From<rusqlite::Error> for Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub use crate::services::schedule_store::{ScheduledRun, ScheduledTask};
+pub use crate::services::email_store::{EmailAccount, EmailInput, EmailStore};
 
 macro_rules! text_enum {
     ($(#[$m:meta])* $name:ident { $($var:ident => $s:literal),+ $(,)? }) => {
