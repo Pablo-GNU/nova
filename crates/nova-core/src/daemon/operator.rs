@@ -143,6 +143,10 @@ mod server {
         waiters: std::collections::HashMap<u64, tokio::sync::oneshot::Sender<crate::services::desktop::Event>>,
     }
 
+    impl DesktopState {
+        pub(crate) fn set_idle_limit(&mut self, idle: std::time::Duration) { self.sessions.set_idle_limit(idle); }
+    }
+
     struct PendingDesktop {
         state: Arc<Mutex<DesktopState>>,
         id: u64,
@@ -459,8 +463,12 @@ mod server {
             Err(_) => Err(failure("internal", "desktop state unavailable")),
         };
         let (request_id, rx) = match pending { Ok(pending) => pending, Err(response) => { let _ = write_json(writer, &response).await; return; } };
-        let _ = audit_desktop(shared, &request, "request", Some(node), serde_json::json!({"request_id":request_id,"controller":summarize_desktop(&request["controller"])}));
         let _pending = PendingDesktop { state: desktop.clone(), id: request_id };
+        if let Err(error) = audit_desktop(shared, &request, "request", Some(node), serde_json::json!({"request_id":request_id,"controller":summarize_desktop(&request["controller"])})) {
+            eprintln!("desktop request audit: {error}");
+            let _ = write_json(writer, &failure("internal", "desktop audit unavailable")).await;
+            return;
+        }
         let event = tokio::select! {
             _ = shutdown.changed() => return,
             result = tokio::time::timeout(Duration::from_secs(120), rx) => result,
@@ -468,6 +476,11 @@ mod server {
         let response = match event {
             Ok(Ok(Event::Accepted { token, session_id, .. })) => {
                 let mut accepted = AcceptedDesktop { state: desktop.clone(), node: node.into(), token: Some(token) };
+                if let Err(error) = audit_desktop(shared, &request, "open", Some(node), serde_json::json!({"session_id":session_id})) {
+                    eprintln!("desktop open audit: {error}");
+                    let _ = write_json(writer, &failure("internal", "desktop audit unavailable")).await;
+                    return;
+                }
                 let mut random = [0u8; 16];
                 if getrandom::fill(&mut random).is_err() {
                     failure("internal", "task id generation failed")
@@ -491,7 +504,6 @@ mod server {
                                 match received {
                                     Ok(Some(envelope)) => match envelope.message {
                                         Message::DesktopResult(result) if result.session == session && result.ok => {
-                                            let _ = audit_desktop(shared, &request, "open", Some(node), serde_json::json!({"session_id":session_id}));
                                             let response = serde_json::json!({"id":id,"ok":true,"token":accepted.token.as_deref().unwrap()});
                                             if write_json(writer, &response).await.is_ok() {
                                                 accepted.token.take();
@@ -517,10 +529,51 @@ mod server {
                 }
             },
             Ok(Ok(Event::Denied { .. })) => failure("denied", "desktop request denied"),
-            Ok(Ok(Event::TimedOut { .. })) | Err(_) => failure("timeout", "desktop request timed out"),
+            Ok(Ok(Event::TimedOut { .. })) | Err(_) => failure("timed_out", "desktop request timed out"),
             _ => failure("internal", "desktop request interrupted"),
         };
         let _ = write_json(writer, &response).await;
+    }
+
+    pub(crate) async fn desktop_expiry_worker(shared: Shared, desktop: Arc<Mutex<DesktopState>>, mut tick: watch::Receiver<std::time::Duration>, mut shutdown: watch::Receiver<bool>) {
+        use crate::services::desktop::Event;
+        let mut jobs = tokio::task::JoinSet::new();
+        loop {
+            let delay = *tick.borrow_and_update();
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                result = tick.changed() => if result.is_err() { break; },
+                _ = tokio::time::sleep(delay) => {
+                    let events = match desktop.lock() {
+                        Ok(mut state) => {
+                            let now = std::time::Instant::now();
+                            let mut events = state.sessions.expire_pending(now);
+                            events.extend(state.sessions.expire_idle(now));
+                            for event in &events {
+                                if let Event::TimedOut { request_id, node } = event {
+                                    if let Some(waiter) = state.waiters.remove(request_id) { let _ = waiter.send(Event::TimedOut { request_id: *request_id, node: node.clone() }); }
+                                }
+                            }
+                            events
+                        }
+                        Err(error) => { eprintln!("desktop expiry state: {error}"); continue; }
+                    };
+                    for event in events {
+                        if let Event::Closed { node, session_id, .. } = event {
+                            let shared = shared.clone();
+                            let mut shutdown = shutdown.clone();
+                            jobs.spawn(async move {
+                                let audit = serde_json::json!({"actor":"core"});
+                                if let Err(error) = audit_desktop(&shared, &audit, "expire", Some(&node), serde_json::json!({"session_id":session_id})) { eprintln!("desktop expiry audit: {error}"); }
+                                if let Err(error) = dispatch_desktop_close(&shared, &node, session_id, nova_proto::DesktopCloseReason::Expired, "core", &mut shutdown).await { eprintln!("desktop expiry close {node}: {error}"); }
+                            });
+                        }
+                    }
+                }
+                Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
+            }
+        }
+        while jobs.join_next().await.is_some() {}
     }
 
     async fn dispatch_desktop_close(shared: &Shared, node: &str, session_id: u64, reason: nova_proto::DesktopCloseReason, actor: &str, shutdown: &mut watch::Receiver<bool>) -> Result<(), &'static str> {
@@ -561,6 +614,25 @@ mod server {
             Ok(Err(Error::NoSession)) => { let _ = write_json(writer, &fail("no_session", "no active session")).await; return; }
             _ => { let _ = write_json(writer, &fail("internal", "desktop state unavailable")).await; return; }
         };
+        if action == "stop" {
+            for event in events {
+                if let Event::Closed { node, session_id, .. } = event {
+                    let shared = shared.clone();
+                    let mut shutdown = shutdown.clone();
+                    let actor = request["actor"].as_str().unwrap_or("operator").to_owned();
+                    tokio::spawn(async move {
+                        match tokio::time::timeout(std::time::Duration::from_secs(2), dispatch_desktop_close(&shared, &node, session_id, nova_proto::DesktopCloseReason::EmergencyStop, &actor, &mut shutdown)).await {
+                            Ok(Ok(())) => {},
+                            Ok(Err(error)) => eprintln!("desktop emergency close {node}: {error}"),
+                            Err(_) => eprintln!("desktop emergency close {node}: timeout"),
+                        }
+                    });
+                }
+            }
+            if let Err(error) = audit_desktop(shared, request, action, node, serde_json::json!({})) { eprintln!("desktop stop audit: {error}"); }
+            let _ = write_json(writer, &serde_json::json!({"id":id,"ok":true})).await;
+            return;
+        }
         let mut failure = None;
         for event in events {
             if let Event::Closed { node, session_id, reason } = event {
@@ -569,7 +641,7 @@ mod server {
             }
         }
         let response = match failure { Some(code) => fail(code, "desktop close failed"), None => serde_json::json!({"id":id,"ok":true}) };
-        if response["ok"] == true { let _ = audit_desktop(shared, request, action, node, serde_json::json!({})); }
+        if let Err(error) = audit_desktop(shared, request, action, node, serde_json::json!({})) { eprintln!("desktop {action} audit: {error}"); }
         let _ = write_json(writer, &response).await;
     }
 
@@ -599,7 +671,20 @@ mod server {
         if getrandom::fill(&mut random).is_err() { let _ = write_json(writer, &fail("internal", "task id generation failed")).await; return; }
         let task_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let wire = serde_json::json!({"v":1,"id":task_id,"node":node,"type":kind,"ref":null,"payload":payload});
-        let envelope = match nova_proto::decode_frame(&wire.to_string()) { Ok(envelope) => envelope, Err(_) => { let _ = write_json(writer, &fail("invalid", "invalid action payload")).await; return; } };
+        let mut envelope = match nova_proto::decode_frame(&wire.to_string()) { Ok(envelope) => envelope, Err(_) => { let _ = write_json(writer, &fail("invalid", "invalid action payload")).await; return; } };
+        // Match nova-client's default policy and clamp through the shared proto resolver.
+        let output_limit = if let Message::DesktopExec(exec) = &mut envelope.message {
+            let policy = nova_proto::NodeLimits { default_timeout_secs: 60, max_timeout_secs: 3600, default_max_output_bytes: 1_048_576, max_output_bytes: 16_777_216 };
+            match exec.request.resolve_limits(&policy) {
+                Ok(limits) => { exec.request.max_output_bytes = Some(limits.max_output_bytes); limits.max_output_bytes }
+                Err(_) => { let _ = write_json(writer, &fail("invalid", "invalid exec limits")).await; return; }
+            }
+        } else { 0 };
+        if let Err(error) = audit_desktop(shared, request, "act", Some(node), serde_json::json!({"type":kind,"payload":summarize_desktop(&request["request"]["payload"])})) {
+            eprintln!("desktop act audit: {error}");
+            let _ = write_json(writer, &fail("internal", "desktop audit unavailable")).await;
+            return;
+        }
         let result = tokio::select! { _ = shutdown.changed() => return, result = dispatch(shared, DispatchRequest { task_id:task_id.clone(), node_id:node.into(), kind:kind.into(), request_json:serde_json::to_string(&envelope).expect("serialize envelope"), queue_ttl_secs:None }, envelope, request["actor"].as_str().unwrap_or("operator")) => result };
         let mut subscriber = match result {
             Ok(result) => match result.outcome {
@@ -610,6 +695,7 @@ mod server {
             Err(_) => { let _ = write_json(writer, &fail("internal", "desktop dispatch failed")).await; return; }
         };
         let mut streams = Vec::new();
+        let mut output_bytes = 0u64;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let response = loop {
             let received = tokio::select! { _ = shutdown.changed() => return, result = tokio::time::timeout_at(deadline, subscriber.recv()) => result };
@@ -617,7 +703,13 @@ mod server {
                 Ok(Some(envelope)) => match envelope.message {
                     Message::DesktopResult(v) if v.session == session && kind != "desktop.exec" && kind != "desktop.screenshot" => break serde_json::json!({"id":id,"ok":v.ok,"result":v}),
                     Message::DesktopScreenshotResult(v) if v.session == session && kind == "desktop.screenshot" => break serde_json::json!({"id":id,"ok":true,"result":v}),
-                    Message::DesktopExecStream(v) if v.session == session && kind == "desktop.exec" => streams.push(serde_json::json!(v)),
+                    Message::DesktopExecStream(v) if v.session == session && kind == "desktop.exec" => {
+                        let decoded = match STANDARD.decode(&v.stream.chunk) { Ok(bytes) => bytes, Err(_) => break fail("invalid", "invalid exec output") };
+                        if decoded.is_empty() { continue; }
+                        output_bytes = output_bytes.saturating_add(decoded.len() as u64);
+                        if output_bytes > output_limit || streams.len() >= 4096 { break fail("output_limit", "desktop exec output limit exceeded"); }
+                        streams.push(serde_json::json!(v));
+                    },
                     Message::DesktopExecResult(v) if v.session == session && kind == "desktop.exec" => break serde_json::json!({"id":id,"ok":true,"result":v,"streams":streams}),
                     Message::Error(e) => break serde_json::json!({"id":id,"ok":false,"error":{"code":e.code,"message":e.message}}),
                     _ => break fail("internal", "invalid desktop result"),
@@ -626,7 +718,6 @@ mod server {
                 _ => break fail("internal", "desktop subscriber closed"),
             }
         };
-        if response["ok"] == true { let _ = audit_desktop(shared, request, "act", Some(node), serde_json::json!({"type":kind,"payload":summarize_desktop(&request["request"]["payload"])})); }
         let _ = write_json(writer, &response).await;
     }
 
@@ -1695,4 +1786,4 @@ mod server {
     }
 }
 #[cfg(unix)]
-pub(super) use server::{bind, connection, DesktopState, PairingState};
+pub(super) use server::{bind, connection, desktop_expiry_worker, DesktopState, PairingState};

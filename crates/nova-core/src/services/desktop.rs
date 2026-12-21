@@ -37,10 +37,14 @@ enum State {
     Pending { id: RequestId, since: Instant },
     Active { id: SessionId, hash: [u8; 32], last_activity: Instant },
 }
-#[derive(Default)]
-pub struct DesktopSessions { nodes: HashMap<String, State>, next_id: u64 }
+pub struct DesktopSessions { nodes: HashMap<String, State>, next_id: u64, idle_limit: Duration }
+
+impl Default for DesktopSessions {
+    fn default() -> Self { Self { nodes: HashMap::new(), next_id: 0, idle_limit: IDLE_LIMIT } }
+}
 
 impl DesktopSessions {
+    pub fn set_idle_limit(&mut self, limit: Duration) { assert!(!limit.is_zero()); self.idle_limit = limit; }
     fn next_id(&mut self) -> u64 {
         self.next_id = self.next_id.checked_add(1).expect("desktop ID space exhausted");
         self.next_id
@@ -93,7 +97,7 @@ impl DesktopSessions {
     }
     pub fn authorize(&mut self, node: &str, token: Option<&str>, now: Instant) -> Result<SessionId, Error> {
         match self.nodes.get_mut(node) {
-            Some(State::Active { id, hash, last_activity }) if now.saturating_duration_since(*last_activity) <= IDLE_LIMIT => {
+            Some(State::Active { id, hash, last_activity }) if now.saturating_duration_since(*last_activity) <= self.idle_limit => {
                 let token = token.ok_or(Error::Forbidden)?;
                 let candidate: [u8; 32] = Sha256::digest(token.as_bytes()).into();
                 // Black-box each accumulated comparison to avoid optimization into an early exit.
@@ -126,7 +130,7 @@ impl DesktopSessions {
     }
     pub fn expire_idle(&mut self, now: Instant) -> Vec<Event> {
         let expired: Vec<_> = self.nodes.iter().filter_map(|(node, state)| match state {
-            State::Active { id, last_activity, .. } if now.saturating_duration_since(*last_activity) > IDLE_LIMIT => Some((node.clone(), *id)), _ => None,
+            State::Active { id, last_activity, .. } if now.saturating_duration_since(*last_activity) > self.idle_limit => Some((node.clone(), *id)), _ => None,
         }).collect();
         expired.into_iter().map(|(node, session_id)| { self.nodes.remove(&node); Event::Closed { node, session_id, reason: CloseReason::Expired } }).collect()
     }

@@ -162,6 +162,14 @@ async fn desktop_act_gates_and_dispatches() {
     let response = response.await.unwrap();
     assert_eq!(response["ok"], true);
     assert_eq!(response["result"]["exit_code"], 0);
+    let exec_path = path.clone();
+    let mut request = exec(token);
+    request["request"]["payload"]["request"]["max_output_bytes"] = json!(4);
+    let response = tokio::spawn(async move { desktop_call(&exec_path, request).await });
+    let Event::Message(envelope) = node.next().await.unwrap() else { panic!("expected exec") };
+    let Message::DesktopExec(exec_message) = envelope.message else { panic!("expected exec") };
+    node.send(&Envelope::new("stream", "node", Some(envelope.id), Message::DesktopExecStream(nova_proto::DesktopExecStream { session: exec_message.session, stream: nova_proto::ExecStream { stream: nova_proto::StreamKind::Stdout, chunk: "aGVsbG8=".into(), seq: 0 } }))).await.unwrap();
+    assert_eq!(response.await.unwrap()["error"]["code"], "output_limit");
     let rows = store.list_audit().unwrap();
     for action in ["desktop.request", "desktop.answer", "desktop.open", "desktop.act"] {
         assert!(rows.iter().any(|row| row.action == action), "missing {action}");
@@ -227,6 +235,102 @@ async fn desktop_failed_token_reply_closes_node_session() {
     node.send(&Envelope::new("close-reply", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: close.session, ok: true }))).await.unwrap();
     assert!(desktop_call(&path, json!({"id":4,"op":"desktop","action":"list"})).await["sessions"].as_array().unwrap().is_empty());
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_idle_expiry_delivers_close_and_audit() {
+    use serde_json::json;
+    let (tmp, store, server, _control, mut node) = session_fixture_screen().await;
+    server.set_desktop_expiry_for_test(Duration::from_secs(1), Duration::from_millis(100));
+    let path = tmp.path().join("state/operator.sock");
+    let open_path = path.clone();
+    let opened = tokio::spawn(async move { desktop_call(&open_path, json!({"id":1,"op":"desktop","action":"open","node":"node"})).await });
+    let request_id = loop { let list = desktop_call(&path, json!({"id":2,"op":"desktop","action":"list"})).await; if let Some(id) = list["pending"][0]["request_id"].as_u64() { break id; } tokio::time::sleep(Duration::from_millis(5)).await; };
+    assert_eq!(desktop_call(&path, json!({"id":3,"op":"desktop","action":"answer","request_id":request_id,"accept":true})).await["ok"], true);
+    let Event::Message(envelope) = node.next().await.unwrap() else { panic!("expected open") };
+    let Message::DesktopOpen(open) = envelope.message else { panic!("expected open") };
+    node.send(&Envelope::new("open-reply", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: open.session.clone(), ok: true }))).await.unwrap();
+    assert_eq!(opened.await.unwrap()["ok"], true);
+    let (envelope_id, close) = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match node.next().await.unwrap() {
+                Event::Message(envelope) => if let Message::DesktopClose(close) = envelope.message { break (envelope.id, close); },
+                Event::Offline => panic!("node went offline before expiry"),
+                _ => {}
+            }
+        }
+    }).await.expect("expiry close not delivered");
+    assert_eq!(close.reason, nova_proto::DesktopCloseReason::Expired);
+    assert_eq!(close.session, open.session);
+    node.send(&Envelope::new("expiry-reply", "node", Some(envelope_id), Message::DesktopResult(nova_proto::DesktopResult { session: close.session, ok: true }))).await.unwrap();
+    assert!(desktop_call(&path, json!({"id":5,"op":"desktop","action":"list"})).await["sessions"].as_array().unwrap().is_empty());
+    assert!(store.list_audit().unwrap().iter().any(|row| row.action == "desktop.expire" && row.target_node.as_deref() == Some("node")));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_stop_all_does_not_wait_for_slow_node() {
+    use serde_json::json;
+    let (tmp, store, server, _control, mut first) = session_fixture_screen().await;
+    let mut second = add_test_node(&tmp, &store, &server, "node2", nova_proto::PROTOCOL_MINOR, true).await;
+    let path = tmp.path().join("state/operator.sock");
+    for (name, node) in [("node", &mut first), ("node2", &mut second)] {
+        let open_path = path.clone();
+        let name = name.to_string();
+        let target = name.clone();
+        let opened = tokio::spawn(async move { desktop_call(&open_path, json!({"id":1,"op":"desktop","action":"open","node":target})).await });
+        let request_id = loop { let list = desktop_call(&path, json!({"id":2,"op":"desktop","action":"list"})).await; if let Some(item) = list["pending"].as_array().unwrap().iter().find(|item| item["node"] == name) { break item["request_id"].as_u64().unwrap(); } tokio::time::sleep(Duration::from_millis(5)).await; };
+        assert_eq!(desktop_call(&path, json!({"id":3,"op":"desktop","action":"answer","request_id":request_id,"accept":true})).await["ok"], true);
+        let Event::Message(envelope) = node.next().await.unwrap() else { panic!("expected open") };
+        let Message::DesktopOpen(open) = envelope.message else { panic!("expected open") };
+        node.send(&Envelope::new("open-reply", &name, Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: open.session, ok: true }))).await.unwrap();
+        assert_eq!(opened.await.unwrap()["ok"], true);
+    }
+    let reply = tokio::time::timeout(Duration::from_secs(2), desktop_call(&path, json!({"id":4,"op":"desktop","action":"stop"}))).await.expect("stop waited for node");
+    assert_eq!(reply["ok"], true);
+    assert!(desktop_call(&path, json!({"id":5,"op":"desktop","action":"list"})).await["sessions"].as_array().unwrap().is_empty());
+    for node in [&mut first, &mut second] {
+        let envelope = tokio::time::timeout(Duration::from_secs(2), async { loop { if let Event::Message(envelope) = node.next().await.unwrap() { if matches!(envelope.message, Message::DesktopClose(_)) { break envelope; } } } }).await.expect("close missing");
+        assert!(matches!(envelope.message, Message::DesktopClose(close) if close.reason == nova_proto::DesktopCloseReason::EmergencyStop));
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_audit_failure_rejects_before_dispatch() {
+    use serde_json::json;
+    for action in ["request", "open", "act"] {
+        let (tmp, _store, server, _control, mut node) = session_fixture_screen().await;
+        let path = tmp.path().join("state/operator.sock");
+        let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+        let fail_audit = || db.execute_batch(&format!("CREATE TRIGGER reject_desktop_audit BEFORE INSERT ON audit_log WHEN NEW.action='desktop.{action}' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;")).unwrap();
+        if action == "request" {
+            fail_audit();
+            let response = desktop_call(&path, json!({"id":1,"op":"desktop","action":"open","node":"node"})).await;
+            assert_eq!(response["error"]["code"], "internal");
+            assert!(desktop_call(&path, json!({"id":2,"op":"desktop","action":"list"})).await["pending"].as_array().unwrap().is_empty());
+        } else {
+            let open_path = path.clone();
+            let opened = tokio::spawn(async move { desktop_call(&open_path, json!({"id":1,"op":"desktop","action":"open","node":"node"})).await });
+            let request_id = loop { let list = desktop_call(&path, json!({"id":2,"op":"desktop","action":"list"})).await; if let Some(id) = list["pending"][0]["request_id"].as_u64() { break id; } tokio::time::sleep(Duration::from_millis(5)).await; };
+            if action == "open" { fail_audit(); }
+            assert_eq!(desktop_call(&path, json!({"id":3,"op":"desktop","action":"answer","request_id":request_id,"accept":true})).await["ok"], true);
+            if action == "open" {
+                assert_eq!(opened.await.unwrap()["error"]["code"], "internal");
+            } else {
+                let Event::Message(envelope) = node.next().await.unwrap() else { panic!("expected open") };
+                let Message::DesktopOpen(open) = envelope.message else { panic!("expected open") };
+                node.send(&Envelope::new("open-reply", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: open.session, ok: true }))).await.unwrap();
+                let response = opened.await.unwrap();
+                let token = response["token"].as_str().unwrap();
+                fail_audit();
+                let response = desktop_call(&path, json!({"id":4,"op":"desktop","action":"act","node":"node","token":token,"request":{"type":"desktop.type","payload":{"text":"sensitive"}}})).await;
+                assert_eq!(response["error"]["code"], "internal");
+            }
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(150), node.next()).await.is_err(), "{action} dispatched despite failed audit");
+        server.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -4637,6 +4741,10 @@ async fn failed_attention_answer_keeps_item_pending() {
 }
 
 async fn add_attention_test_node(tmp: &tempfile::TempDir, store: &Store, server: &serve::ServeHandle, id: &str, minor: u64) -> nova_link::Session {
+    add_test_node(tmp, store, server, id, minor, false).await
+}
+
+async fn add_test_node(tmp: &tempfile::TempDir, store: &Store, server: &serve::ServeHandle, id: &str, minor: u64, screen: bool) -> nova_link::Session {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
     let ca = Ca::load(&tmp.path().join("state/ca")).unwrap();
     let key = PkiKey::generate().unwrap();
@@ -4645,7 +4753,7 @@ async fn add_attention_test_node(tmp: &tempfile::TempDir, store: &Store, server:
     store.insert_certificate(&Certificate { serial:cert.serial.clone(), node_id:id.into(), role:Role::Node, fingerprint:key.spki_fingerprint(), bundle_sent_at:Some(now), not_before:cert.not_before, not_after:cert.not_after, revoked_at:None, revoke_reason:None }).unwrap();
     let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
     let dial = Dialer::new(server.local_addr.to_string(), "127.0.0.1", Arc::new(tls), nova_link::Config::new(id));
-    let hello = Hello { node_id:id.into(), client_version:"1".into(), protocol_version:1, os:"linux".into(), child_nodes:vec![], protocol_minor:minor, app:None, capabilities:None };
+    let hello = Hello { node_id:id.into(), client_version:"1".into(), protocol_version:1, os:"linux".into(), child_nodes:vec![], protocol_minor:minor, app:None, capabilities:screen.then(|| Capabilities { screen: Some(Default::default()), ..Default::default() }) };
     let (node, _) = dial.connect(&hello, Some(1)).await.unwrap();
     while store.get_node(id).unwrap().status != NodeStatus::Online { tokio::time::sleep(Duration::from_millis(5)).await; }
     node
