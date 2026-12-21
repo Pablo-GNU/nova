@@ -51,6 +51,39 @@ async fn desktop_request_publishes_ntfy() {
 }
 
 #[tokio::test]
+async fn desktop_startup_preserves_resolved_and_survives_cleanup_failure() {
+    use serde_json::json;
+    let (tmp, store, server, _control, _node) = session_fixture_screen().await;
+    let path = tmp.path().join("state/operator.sock");
+    let open_path = path.clone();
+    let opened = tokio::spawn(async move { desktop_call(&open_path, json!({"id":1,"op":"desktop","action":"open","node":"node"})).await });
+    let request_id = tokio::time::timeout(Duration::from_secs(3), async { loop {
+        let list = desktop_call(&path, json!({"id":2,"op":"desktop","action":"list"})).await;
+        if let Some(id) = list["pending"][0]["request_id"].as_u64() { break id; }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }}).await.unwrap();
+    assert_eq!(desktop_call(&path, json!({"id":3,"op":"desktop","action":"answer","request_id":request_id,"accept":false})).await["ok"], true);
+    assert_eq!(opened.await.unwrap()["error"]["code"], "denied");
+    let resolved = store.list_attention(false).unwrap().into_iter().find(|item| item.session == format!("nova.desktop:{request_id}")).unwrap();
+    assert!(resolved.resolved_at.is_some());
+    server.shutdown().await;
+    let before = store.list_audit().unwrap().iter().filter(|row| row.action == "attention.resolve").count();
+    let clean_restart = serve::start(Config { state_dir: tmp.path().join("state"), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    assert_eq!(serde_json::to_value(store.get_attention(resolved.id).unwrap()).unwrap(), serde_json::to_value(&resolved).unwrap());
+    assert_eq!(store.list_audit().unwrap().iter().filter(|row| row.action == "attention.resolve").count(), before);
+    clean_restart.shutdown().await;
+    let mut stale = resolved.clone(); stale.session = "nova.desktop:9999".into(); stale.resolved_at = None; stale.resolution = None;
+    let (stale, _) = store.upsert_attention(&stale).unwrap();
+    let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_stale_cleanup BEFORE UPDATE ON attention WHEN NEW.resolved_at IS NOT NULL AND OLD.resolved_at IS NULL BEGIN SELECT RAISE(ABORT,'cleanup unavailable'); END;").unwrap();
+    let restarted = serve::start(Config { state_dir: tmp.path().join("state"), listen: "127.0.0.1:0".parse().unwrap() }).await.expect("cleanup failure must not abort startup");
+    assert_eq!(serde_json::to_value(store.get_attention(resolved.id).unwrap()).unwrap(), serde_json::to_value(resolved).unwrap());
+    assert!(store.get_attention(stale.id).unwrap().resolved_at.is_none());
+    assert_eq!(store.list_audit().unwrap().iter().filter(|row| row.action == "attention.resolve").count(), before);
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
 async fn desktop_stale_attention_is_resolved_on_restart() {
     use serde_json::json;
     let (tmp, store, server, mut control, _node) = session_fixture_screen().await;
@@ -304,6 +337,68 @@ async fn desktop_call(path: &std::path::Path, value: serde_json::Value) -> serde
 }
 
 #[tokio::test]
+async fn desktop_mcp_cannot_answer_own_request() {
+    use serde_json::json;
+    let (tmp, _store, server, _control, _node) = session_fixture_screen().await;
+    let path = tmp.path().join("state/operator.sock");
+    let open_path = path.clone();
+    let open = tokio::spawn(async move { desktop_call(&open_path, json!({"id":1,"op":"desktop","action":"open","actor":"mcp","node":"node"})).await });
+    let request_id = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let list = desktop_call(&path, json!({"id":2,"op":"desktop","action":"list"})).await;
+            if let Some(id) = list["pending"][0]["request_id"].as_u64() { break id; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    let response = desktop_call(&path, json!({"id":3,"op":"desktop","action":"answer","actor":"mcp","request_id":request_id,"accept":true})).await;
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["code"], "forbidden");
+    let list = desktop_call(&path, json!({"id":4,"op":"desktop","action":"list"})).await;
+    assert_eq!(list["pending"][0]["request_id"], request_id);
+    assert_eq!(desktop_call(&path, json!({"id":5,"op":"desktop","action":"answer","actor":"operator","request_id":request_id,"accept":false})).await["ok"], true);
+    assert_eq!(open.await.unwrap()["error"]["code"], "denied");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_actions_do_not_push_snapshots() {
+    use serde_json::json;
+    let (tmp, _store, server, mut control, mut node) = session_fixture_screen().await;
+    let path = tmp.path().join("state/operator.sock");
+    let open_path = path.clone();
+    let opened = tokio::spawn(async move { desktop_call(&open_path, json!({"id":1,"op":"desktop","action":"open","node":"node"})).await });
+    let request_id = tokio::time::timeout(Duration::from_secs(3), async { loop {
+        let list = desktop_call(&path, json!({"id":2,"op":"desktop","action":"list"})).await;
+        if let Some(id) = list["pending"][0]["request_id"].as_u64() { break id; }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }}).await.unwrap();
+    assert_eq!(desktop_call(&path, json!({"id":3,"op":"desktop","action":"answer","request_id":request_id,"accept":true})).await["ok"], true);
+    let Event::Message(envelope) = node.next().await.unwrap() else { panic!("expected open") };
+    let Message::DesktopOpen(open) = envelope.message else { panic!("expected open") };
+    node.send(&Envelope::new("open-reply", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: open.session.clone(), ok: true }))).await.unwrap();
+    let response = opened.await.unwrap();
+    let token = response["token"].as_str().unwrap();
+    // Drain lifecycle notifications before checking action-only traffic.
+    while tokio::time::timeout(Duration::from_millis(100), control.next()).await.is_ok() {}
+    for id in 0..3 {
+        let action_path = path.clone();
+        let request = json!({"id":id,"op":"desktop","action":"act","node":"node","token":token,"request":{"type":"desktop.type","payload":{"text":"hi"}}});
+        let action = tokio::spawn(async move { desktop_call(&action_path, request).await });
+        let Event::Message(envelope) = node.next().await.unwrap() else { panic!("expected action") };
+        assert!(matches!(envelope.message, Message::DesktopType(_)));
+        node.send(&Envelope::new("action-reply", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: open.session.clone(), ok: true }))).await.unwrap();
+        assert_eq!(action.await.unwrap()["ok"], true);
+    }
+    let no_snapshot = tokio::time::timeout(Duration::from_millis(200), async { loop {
+        if let Event::Message(envelope) = control.next().await.unwrap() {
+            if matches!(envelope.message, Message::ControlDesktopChanged(_)) { break; }
+        }
+    }}).await;
+    assert!(no_snapshot.is_err(), "action generated a desktop snapshot");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn desktop_act_gates_and_dispatches() {
     use serde_json::json;
     let (tmp, store, server, _control, mut node) = session_fixture_screen().await;
@@ -355,9 +450,11 @@ async fn desktop_act_gates_and_dispatches() {
     for action in ["desktop.request", "desktop.answer", "desktop.open", "desktop.act"] {
         assert!(rows.iter().any(|row| row.action == action), "missing {action}");
     }
-    let act_audit = rows.iter().find(|row| row.action == "desktop.act" && row.params_json.contains("sha256")).expect("redacted action text");
+    let act_audit = rows.iter().find(|row| row.action == "desktop.act" && row.params_json.contains("desktop.type")).expect("redacted action text");
+    let params: serde_json::Value = serde_json::from_str(&act_audit.params_json).unwrap();
+    assert_eq!(params["payload"]["text"], json!({"chars":5}));
     assert!(!act_audit.params_json.contains("hello"));
-    assert!(act_audit.params_json.contains("\"chars\":5"));
+    assert!(!act_audit.params_json.contains("sha256"));
     assert!(!rows.iter().any(|row| row.params_json.contains(token)));
     server.shutdown().await;
 }
@@ -544,6 +641,65 @@ async fn desktop_open_ack_after_stop_or_expiry_closes_and_returns_stopped() {
         assert!(result.get("token").is_none());
         server.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn desktop_open_ack_timeout_closes_node() {
+    use serde_json::json;
+    let (tmp, _store, server, _control, mut node) = session_fixture_screen().await;
+    server.set_desktop_ack_timeout_for_test(Duration::from_millis(100));
+    let path = tmp.path().join("state/operator.sock");
+    let open_path = path.clone();
+    let opened = tokio::spawn(async move { desktop_call(&open_path, json!({"id":1,"op":"desktop","action":"open","node":"node"})).await });
+    let request_id = tokio::time::timeout(Duration::from_secs(3), async { loop {
+        let list = desktop_call(&path, json!({"id":2,"op":"desktop","action":"list"})).await;
+        if let Some(id) = list["pending"][0]["request_id"].as_u64() { break id; }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }}).await.unwrap();
+    assert_eq!(desktop_call(&path, json!({"id":3,"op":"desktop","action":"answer","request_id":request_id,"accept":true})).await["ok"], true);
+    let Event::Message(envelope) = node.next().await.unwrap() else { panic!("expected open") };
+    let Message::DesktopOpen(open) = envelope.message else { panic!("expected open") };
+    let envelope = tokio::time::timeout(Duration::from_secs(2), async { loop {
+        if let Event::Message(envelope) = node.next().await.unwrap() {
+            if matches!(envelope.message, Message::DesktopClose(_)) { break envelope; }
+        }
+    }}).await.expect("missing timeout close");
+    let Message::DesktopClose(close) = envelope.message else { unreachable!() };
+    assert_eq!(close.session, open.session);
+    assert_eq!(close.reason, nova_proto::DesktopCloseReason::Done);
+    node.send(&Envelope::new("close-reply", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: close.session, ok: true }))).await.unwrap();
+    let response = opened.await.unwrap();
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["code"], "timeout");
+    assert!(desktop_call(&path, json!({"id":4,"op":"desktop","action":"list"})).await["sessions"].as_array().unwrap().is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_late_answer_reports_and_audits_timeout() {
+    use serde_json::json;
+    let (tmp, store, server, _control, _node) = session_fixture_screen().await;
+    let path = tmp.path().join("state/operator.sock");
+    let open_path = path.clone();
+    let opened = tokio::spawn(async move { desktop_call(&open_path, json!({"id":1,"op":"desktop","action":"open","node":"node"})).await });
+    let request_id = tokio::time::timeout(Duration::from_secs(3), async { loop {
+        let list = desktop_call(&path, json!({"id":2,"op":"desktop","action":"list"})).await;
+        if let Some(id) = list["pending"][0]["request_id"].as_u64() { break id; }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }}).await.unwrap();
+    server.set_desktop_pending_for_test(Duration::from_millis(1));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let answer = desktop_call(&path, json!({"id":3,"op":"desktop","action":"answer","request_id":request_id,"accept":true})).await;
+    assert_eq!(answer["ok"], false);
+    assert_eq!(answer["error"]["code"], "timed_out");
+    assert_eq!(opened.await.unwrap()["error"]["code"], "timed_out");
+    let list = desktop_call(&path, json!({"id":4,"op":"desktop","action":"list"})).await;
+    assert!(list["pending"].as_array().unwrap().is_empty());
+    assert!(list["sessions"].as_array().unwrap().is_empty());
+    let audit = store.list_audit().unwrap();
+    assert!(audit.iter().any(|row| row.action == "desktop.answer" && row.outcome == "timed_out"));
+    assert!(!audit.iter().any(|row| row.action == "desktop.answer" && row.outcome == "ok"));
+    server.shutdown().await;
 }
 
 #[tokio::test]
