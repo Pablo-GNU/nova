@@ -58,6 +58,48 @@ async fn desktop_denial_promotes_queued_open() {
 }
 
 #[tokio::test]
+async fn desktop_dequeue_and_stop_cancel_waiters() {
+    use serde_json::json;
+    for action in ["dequeue", "stop"] {
+        let (tmp, store, server, mut control, _node) = session_fixture_screen().await;
+        let path = tmp.path().join("state/operator.sock");
+        let first_path = path.clone();
+        let first = tokio::spawn(async move { desktop_call(&first_path, json!({"id":1,"op":"desktop","action":"open","node":"node"})).await });
+        loop { let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue }; if matches!(e.message, Message::ControlDesktopRequest(_)) { break; } }
+        let ticket = desktop_call(&path, json!({"id":2,"op":"desktop","action":"open","node":"node"})).await["ticket"].as_u64().unwrap();
+        let wait_path = path.clone();
+        let wait = tokio::spawn(async move { desktop_call(&wait_path, json!({"id":3,"op":"desktop","action":"wait","ticket":ticket})).await });
+        let request = if action == "dequeue" { json!({"id":4,"op":"desktop","action":"dequeue","ticket":ticket}) } else { json!({"id":4,"op":"desktop","action":"stop","node":"node"}) };
+        assert_eq!(desktop_call(&path, request).await, json!({"id":4,"ok":true}));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(3), wait).await.unwrap().unwrap(), json!({"id":3,"ok":false,"error":{"code":"cancelled","message":"desktop request cancelled"}}));
+        assert!(desktop_call(&path, json!({"id":5,"op":"desktop","action":"list"})).await["queue"].as_array().unwrap().is_empty());
+        if action == "dequeue" { assert!(store.list_audit().unwrap().iter().any(|row| row.action == "desktop.dequeue")); }
+        server.shutdown().await;
+        first.abort();
+    }
+}
+
+#[tokio::test]
+async fn desktop_wait_reports_promoted_open_failure() {
+    use serde_json::json;
+    let (tmp, _store, server, mut control, mut node) = session_fixture_screen().await;
+    let path = tmp.path().join("state/operator.sock");
+    let first_path = path.clone();
+    let first = tokio::spawn(async move { desktop_call(&first_path, json!({"id":1,"op":"desktop","action":"open","node":"node"})).await });
+    let first_id = loop { let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue }; if let Message::ControlDesktopRequest(r) = e.message { break r.request_id; } };
+    let ticket = desktop_call(&path, json!({"id":2,"op":"desktop","action":"open","node":"node"})).await["ticket"].as_u64().unwrap();
+    assert_eq!(desktop_call(&path, json!({"id":3,"op":"desktop","action":"answer","request_id":first_id,"accept":false})).await["ok"], true);
+    assert_eq!(first.await.unwrap()["error"]["code"], "denied");
+    assert_eq!(desktop_call(&path, json!({"id":4,"op":"desktop","action":"answer","request_id":ticket,"accept":true})).await["ok"], true);
+    let Event::Message(envelope) = node.next().await.unwrap() else { panic!("expected open") };
+    let Message::DesktopOpen(open) = envelope.message else { panic!("expected open") };
+    node.send(&Envelope::new("bad-open", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: open.session, ok: false }))).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), desktop_call(&path, json!({"id":5,"op":"desktop","action":"wait","ticket":ticket}))).await.unwrap();
+    assert_eq!(result, json!({"id":5,"ok":false,"error":{"code":"internal","message":"invalid desktop open result"}}));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn desktop_second_open_is_queued() {
     use serde_json::json;
     let (tmp, _store, server, mut control, _node) = session_fixture_screen().await;

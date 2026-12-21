@@ -595,6 +595,8 @@ async fn start_with_hello_policy_and_announcements(
     #[cfg(unix)]
     let desktop = Arc::new(Mutex::new(super::operator::DesktopState::default()));
     #[cfg(unix)]
+    desktop.lock().unwrap().set_shutdown(shutdown.clone());
+    #[cfg(unix)]
     let handle_desktop = desktop.clone();
     #[cfg(unix)]
     let (desktop_tick, desktop_tick_rx) = watch::channel(Duration::from_secs(5));
