@@ -8,6 +8,7 @@ pub mod brain;
 pub mod conversation;
 pub mod desktop;
 pub mod schedule;
+pub mod schedule_store;
 pub mod sessions;
 pub mod speech;
 pub(crate) mod settings;

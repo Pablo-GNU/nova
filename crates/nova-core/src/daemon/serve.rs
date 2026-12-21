@@ -614,8 +614,10 @@ async fn start_with_hello_policy_and_announcements(
     let handle_desktop = desktop.clone();
     #[cfg(unix)]
     let (desktop_tick, desktop_tick_rx) = watch::channel(Duration::from_secs(5));
+    let scheduler_store = Arc::new(Mutex::new(Store::open(config.state_dir.join("core.db"))?));
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
+        tasks.spawn(super::scheduler::run(scheduler_store, shutdown.clone()));
         let worker_hub = turns.clone();
         let worker_shared = shared.clone();
         let worker_brain = brain_sources.clone();

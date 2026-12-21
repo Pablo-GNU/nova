@@ -192,6 +192,8 @@ impl From<rusqlite::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+pub use crate::services::schedule_store::{ScheduledRun, ScheduledTask};
+
 macro_rules! text_enum {
     ($(#[$m:meta])* $name:ident { $($var:ident => $s:literal),+ $(,)? }) => {
         $(#[$m])*
@@ -481,7 +483,7 @@ fn restrict_file_mode(_path: &Path) -> Result<Option<String>> {
 
 /// Handle to the core database.
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
     warnings: Vec<String>,
     /// Nesting depth of [`Store::transaction`] on this handle (0 = none open).
     depth: Cell<u32>,
@@ -585,7 +587,7 @@ impl Store {
     /// Direct mutators must not autocommit after SQLite ended an enclosing transaction
     /// (`RAISE(ROLLBACK)`) that a caller swallowed: inside [`Store::transaction`] the
     /// connection has to still be in a transaction.
-    fn guard_write(&self) -> Result<()> {
+    pub(crate) fn guard_write(&self) -> Result<()> {
         if self.depth.get() > 0 {
             self.ensure_open()?;
         }

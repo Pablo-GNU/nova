@@ -1,0 +1,110 @@
+use crate::storage::{Error, Result, Store};
+use rusqlite::{params, OptionalExtension, Row};
+
+const MAX_OUTPUT: usize = 16 * 1024;
+const RETENTION_SECONDS: i64 = 90 * 24 * 60 * 60;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledTask {
+    pub id: String,
+    pub name: String,
+    pub instruction: String,
+    pub cron: String,
+    pub enabled: bool,
+    pub deliver_ntfy: bool,
+    pub deliver_voice_device: Option<String>,
+    pub deliver_conversation: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_run_at: Option<i64>,
+    pub next_run_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledRun {
+    pub id: String,
+    pub task_id: String,
+    pub due_at: i64,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+    pub status: String,
+    pub delayed: bool,
+    pub output: Option<String>,
+    pub error: Option<String>,
+}
+
+fn task_row(row: &Row<'_>) -> rusqlite::Result<ScheduledTask> {
+    Ok(ScheduledTask { id: row.get(0)?, name: row.get(1)?, instruction: row.get(2)?, cron: row.get(3)?, enabled: row.get(4)?, deliver_ntfy: row.get(5)?, deliver_voice_device: row.get(6)?, deliver_conversation: row.get(7)?, created_at: row.get(8)?, updated_at: row.get(9)?, last_run_at: row.get(10)?, next_run_at: row.get(11)? })
+}
+
+fn run_row(row: &Row<'_>) -> rusqlite::Result<ScheduledRun> {
+    Ok(ScheduledRun { id: row.get(0)?, task_id: row.get(1)?, due_at: row.get(2)?, started_at: row.get(3)?, finished_at: row.get(4)?, status: row.get(5)?, delayed: row.get(6)?, output: row.get(7)?, error: row.get(8)? })
+}
+
+fn missing(entity: &'static str, id: &str) -> Error {
+    Error::NotFound { entity, key: id.into() }
+}
+
+fn cap(text: &str) -> &str {
+    let mut end = text.len().min(MAX_OUTPUT);
+    while !text.is_char_boundary(end) { end -= 1; }
+    &text[..end]
+}
+
+impl Store {
+    pub fn create_scheduled_task(&self, task: &ScheduledTask) -> Result<()> {
+        super::schedule::Schedule::new(&task.cron).map_err(Error::InvalidState)?;
+        self.guard_write()?;
+        self.conn.execute(
+            "INSERT INTO scheduled_tasks (id,name,instruction,cron,enabled,deliver_ntfy,deliver_voice_device,deliver_conversation,created_at,updated_at,last_run_at,next_run_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![task.id,task.name,task.instruction,task.cron,task.enabled,task.deliver_ntfy,task.deliver_voice_device,task.deliver_conversation,task.created_at,task.updated_at,task.last_run_at,task.next_run_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_scheduled_task(&self, id: &str) -> Result<ScheduledTask> {
+        self.conn.query_row("SELECT * FROM scheduled_tasks WHERE id=?1", [id], task_row).optional()?.ok_or_else(|| missing("scheduled task", id))
+    }
+
+    pub fn list_scheduled_tasks(&self) -> Result<Vec<ScheduledTask>> {
+        Ok(self.conn.prepare("SELECT * FROM scheduled_tasks ORDER BY created_at,id")?.query_map([], task_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn update_scheduled_task(&self, task: &ScheduledTask) -> Result<()> {
+        super::schedule::Schedule::new(&task.cron).map_err(Error::InvalidState)?;
+        self.guard_write()?;
+        let n = self.conn.execute("UPDATE scheduled_tasks SET name=?2,instruction=?3,cron=?4,enabled=?5,deliver_ntfy=?6,deliver_voice_device=?7,deliver_conversation=?8,updated_at=?9,last_run_at=?10,next_run_at=?11 WHERE id=?1", params![task.id,task.name,task.instruction,task.cron,task.enabled,task.deliver_ntfy,task.deliver_voice_device,task.deliver_conversation,task.updated_at,task.last_run_at,task.next_run_at])?;
+        if n == 0 { return Err(missing("scheduled task", &task.id)); }
+        Ok(())
+    }
+
+    pub fn delete_scheduled_task(&self, id: &str) -> Result<()> {
+        self.guard_write()?;
+        if self.conn.execute("DELETE FROM scheduled_tasks WHERE id=?1", [id])? == 0 { return Err(missing("scheduled task", id)); }
+        Ok(())
+    }
+
+    pub fn insert_scheduled_run(&self, run: &ScheduledRun) -> Result<()> {
+        self.guard_write()?;
+        self.conn.execute("INSERT INTO scheduled_runs(id,task_id,due_at,started_at,finished_at,status,delayed,output,error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![run.id,run.task_id,run.due_at,run.started_at,run.finished_at,run.status,run.delayed,run.output.as_deref().map(cap),run.error])?;
+        Ok(())
+    }
+
+    pub fn finish_scheduled_run(&self, id: &str, at: i64, status: &str, output: Option<&str>, error: Option<&str>) -> Result<()> {
+        if !matches!(status, "ok" | "failed" | "skipped") { return Err(Error::InvalidState(format!("invalid scheduled run outcome: {status}"))); }
+        self.guard_write()?;
+        let n = self.conn.execute("UPDATE scheduled_runs SET finished_at=?2,status=?3,output=?4,error=?5 WHERE id=?1 AND status='running'", params![id,at,status,output.map(cap),error])?;
+        if n == 0 { return Err(Error::InvalidState(format!("scheduled run {id} not running"))); }
+        Ok(())
+    }
+
+    pub fn list_scheduled_runs(&self, id: &str, limit: usize) -> Result<Vec<ScheduledRun>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        Ok(self.conn.prepare("SELECT * FROM scheduled_runs WHERE task_id=?1 ORDER BY started_at DESC, rowid DESC LIMIT ?2")?.query_map(params![id,limit], run_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn prune_scheduled_runs(&self, now: i64) -> Result<usize> {
+        self.guard_write()?;
+        Ok(self.conn.execute("DELETE FROM scheduled_runs WHERE started_at < ?1 AND status <> 'running'", [now.saturating_sub(RETENTION_SECONDS)])?)
+    }
+}
