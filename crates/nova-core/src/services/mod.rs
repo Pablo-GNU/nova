@@ -9,6 +9,7 @@ pub mod conversation;
 pub mod desktop;
 pub mod email_store;
 pub mod mail;
+pub mod mail_net;
 pub mod schedule;
 pub mod schedule_store;
 pub mod secrets;

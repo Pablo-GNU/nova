@@ -177,7 +177,7 @@ fn cap_body(mut body: String) -> String {
     body
 }
 
-fn html_to_text(html: &str) -> String {
+pub(super) fn html_to_text(html: &str) -> String {
     let mut output = String::new();
     let mut rest = html;
     let mut hidden: Option<&str> = None;
