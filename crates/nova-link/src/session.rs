@@ -116,11 +116,12 @@ enum Class {
 /// [`Message::Unknown`] carrying `fs.list` is an `fs.list` as far as the ACL is concerned.
 fn classify(t: &str) -> Class {
     match t {
-        "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed"
+        "control.desktop.request" | "control.desktop.changed" | "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed"
         | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript"
         | "control.speak.start" | "control.speak.end" => Class::ControlPush,
         "hello" | "hello_ack" | "heartbeat" | "error" => Class::Common,
-        "inventory.report"
+        "desktop.result" | "desktop.screenshot.result" | "desktop.exec.stream" | "desktop.exec.result"
+        | "inventory.report"
         | "exec.stream"
         | "exec.result"
         | "fs.result"
@@ -133,7 +134,10 @@ fn classify(t: &str) -> Class {
         | "session.answer.verified.result"
         | "session.close.result"
         | "attention.event" => Class::NodeReport,
-        "inventory.request" | "exec.request" | "exec.stdin" | "exec.cancel" | "fs.list"
+        "desktop.open" | "desktop.close" | "desktop.screenshot" | "desktop.pointer.move"
+        | "desktop.pointer.click" | "desktop.pointer.scroll" | "desktop.key" | "desktop.type"
+        | "desktop.launch" | "desktop.exec"
+        | "inventory.request" | "exec.request" | "exec.stdin" | "exec.cancel" | "fs.list"
         | "fs.stat" | "fs.read" | "fs.write" | "fs.mkdir" | "session.list" | "session.open"
         | "session.send" | "session.read" | "session.answer" | "session.answer.verified" | "session.close" => {
             Class::NodeRequest
@@ -826,7 +830,7 @@ mod tests {
     fn control_v1_types_are_restricted_to_control_roles() {
         for kind in Message::KNOWN_TYPES
             .iter()
-            .filter(|kind| kind.starts_with("control.") && !matches!(**kind, "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed" | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript" | "control.speak.start" | "control.speak.end"))
+            .filter(|kind| kind.starts_with("control.") && !matches!(**kind, "control.desktop.request" | "control.desktop.changed" | "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed" | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript" | "control.speak.start" | "control.speak.end"))
         {
             let class = classify(kind);
             assert!(class == Class::ControlOnly, "{kind}");
@@ -836,6 +840,25 @@ mod tests {
             assert!(dialer_inbound_allowed(Role::Control, &class), "{kind}");
             assert!(!outbound_allowed(Role::Node, &class), "{kind}");
             assert!(outbound_allowed(Role::Control, &class), "{kind}");
+        }
+    }
+
+    #[test]
+    fn desktop_direction_acl() {
+        for (kinds, expected) in [
+            (&["desktop.open", "desktop.close", "desktop.screenshot", "desktop.pointer.move", "desktop.pointer.click", "desktop.pointer.scroll", "desktop.key", "desktop.type", "desktop.launch", "desktop.exec"][..], Class::NodeRequest),
+            (&["desktop.result", "desktop.screenshot.result", "desktop.exec.stream", "desktop.exec.result"][..], Class::NodeReport),
+            (&["control.desktop.request", "control.desktop.changed"][..], Class::ControlPush),
+            (&["control.desktop.answer", "control.desktop.stop"][..], Class::ControlOnly),
+        ] {
+            for kind in kinds {
+                let c = classify(kind);
+                assert!(c == expected, "{kind}");
+                assert_eq!(inbound_allowed(Role::Node, &c), expected == Class::NodeReport, "{kind}");
+                assert_eq!(inbound_allowed(Role::Control, &c), expected == Class::ControlOnly, "{kind}");
+                assert_eq!(dialer_inbound_allowed(Role::Node, &c), expected == Class::NodeRequest, "{kind}");
+                assert_eq!(dialer_inbound_allowed(Role::Control, &c), matches!(expected, Class::ControlOnly | Class::ControlPush), "{kind}");
+            }
         }
     }
 

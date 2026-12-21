@@ -101,6 +101,10 @@ pub fn valid_brain_result(value: &Value) -> bool {
     })
 }
 
+/// Maximum encoded PNG bytes per desktop screenshot (512 KiB, or 384 KiB
+/// decoded). The complete envelope must also fit the negotiated transport cap.
+pub const MAX_DESKTOP_SCREENSHOT_BASE64_BYTES: usize = 512 * 1024;
+
 /// Maximum UTF-8 bytes in control text input.
 pub const MAX_CONTROL_TEXT_BYTES: usize = 48 * 1024;
 
@@ -280,6 +284,24 @@ impl Envelope {
                     || asks.len() > MAX_PUSH_ASKS
                     || asks.iter().any(|ask| invalid_options(&ask.options))
             }),
+            Message::DesktopOpen(r) => r.session.is_empty() || r.controller.is_empty() || !r.purple_border,
+            Message::DesktopClose(r) => r.session.is_empty(),
+            Message::DesktopScreenshot(r) => r.session.is_empty() || r.max_dimension == Some(0),
+            Message::DesktopScreenshotResult(r) => r.session.is_empty() || r.png.len() > MAX_DESKTOP_SCREENSHOT_BASE64_BYTES || r.width == 0 || r.height == 0,
+            Message::DesktopPointerMove(r) => r.session.is_empty(),
+            Message::DesktopPointerClick(r) => r.session.is_empty() || r.count == 0,
+            Message::DesktopPointerScroll(r) => r.session.is_empty(),
+            Message::DesktopKey(r) => r.session.is_empty() || r.key.is_empty(),
+            Message::DesktopType(r) => r.session.is_empty(),
+            Message::DesktopLaunch(r) => r.session.is_empty() || r.program.is_empty(),
+            Message::DesktopExec(r) => r.session.is_empty(),
+            Message::DesktopExecStream(r) => r.session.is_empty(),
+            Message::DesktopExecResult(r) => r.session.is_empty(),
+            Message::DesktopResult(r) => r.session.is_empty(),
+            Message::ControlDesktopRequest(r) => r.session.is_empty() || r.node.is_empty() || r.controller.is_empty(),
+            Message::ControlDesktopAnswer(r) => r.session.is_empty(),
+            Message::ControlDesktopStop(r) => r.session.is_empty(),
+            Message::ControlDesktopChanged(r) => r.session.is_empty() || r.node.is_empty(),
             Message::SessionOpen(r) => r.cwd.is_empty(),
             Message::SessionSend(r) => r.session.is_empty(),
             Message::SessionRead(r) => r.session.is_empty(),
@@ -303,6 +325,10 @@ impl Envelope {
         let unknown = match &self.message {
             Message::Unknown(_) => true,
             Message::ExecRequest(r) => matches!(r.command, ExecCommand::Unknown),
+            Message::DesktopExec(r) => matches!(r.request.command, ExecCommand::Unknown),
+            Message::DesktopClose(r) => r.reason == DesktopCloseReason::Unknown,
+            Message::DesktopPointerClick(r) => r.button == DesktopButton::Unknown,
+            Message::DesktopKey(r) => r.modifiers.contains(&DesktopModifier::Unknown),
             Message::FsWrite(w) => w.write_mode == WriteMode::Unknown,
             // Display-only unknowns (`StreamKind::Unknown` in `exec.stream`,
             // `FsEntryKind::Unknown` in an `fs.result` listing) drive no

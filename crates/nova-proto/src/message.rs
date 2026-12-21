@@ -170,6 +170,24 @@ messages! {
     ControlSessionAnswerResult(SessionAnswerResult) = "control.session.answer.result" ["ok"],
     ControlSessionClose(ControlSessionClose) = "control.session.close" ["node", "session"],
     ControlSessionCloseResult(SessionCloseResult) = "control.session.close.result" ["ok"],
+    DesktopOpen(DesktopOpen) = "desktop.open" ["session", "controller", "purple_border"],
+    DesktopClose(DesktopClose) = "desktop.close" ["session", "reason"],
+    DesktopScreenshot(DesktopScreenshot) = "desktop.screenshot" ["session", "display", "max_dimension"],
+    DesktopScreenshotResult(DesktopScreenshotResult) = "desktop.screenshot.result" ["session", "png", "width", "height", "display"],
+    DesktopPointerMove(DesktopPointerMove) = "desktop.pointer.move" ["session", "x", "y"],
+    DesktopPointerClick(DesktopPointerClick) = "desktop.pointer.click" ["session", "button", "count"],
+    DesktopPointerScroll(DesktopPointerScroll) = "desktop.pointer.scroll" ["session", "x", "y"],
+    DesktopKey(DesktopKey) = "desktop.key" ["session", "key", "modifiers"],
+    DesktopType(DesktopType) = "desktop.type" ["session", "text"],
+    DesktopLaunch(DesktopLaunch) = "desktop.launch" ["session", "program", "args"],
+    DesktopExec(DesktopExec) = "desktop.exec" ["session", "request"],
+    DesktopExecStream(DesktopExecStream) = "desktop.exec.stream" ["session", "stream", "chunk", "seq"],
+    DesktopExecResult(DesktopExecResult) = "desktop.exec.result" ["session", "exit_code", "signal", "duration_ms", "truncated", "timed_out", "cancelled"],
+    DesktopResult(DesktopResult) = "desktop.result" ["session", "ok"],
+    ControlDesktopRequest(ControlDesktopRequest) = "control.desktop.request" ["session", "node", "controller"],
+    ControlDesktopAnswer(ControlDesktopAnswer) = "control.desktop.answer" ["session", "confirmed"],
+    ControlDesktopStop(ControlDesktopStop) = "control.desktop.stop" ["session"],
+    ControlDesktopChanged(ControlDesktopChanged) = "control.desktop.changed" ["session", "node", "active"],
     Error(ErrorPayload) = "error" ["code", "message", "ref"],
 }
 
@@ -942,10 +960,61 @@ control_session!(ControlSessionRead, SessionRead);
 control_session!(ControlSessionAnswer, SessionAnswer);
 control_session!(ControlSessionClose, SessionClose);
 
+/// Requests carry the confirmed desktop session identifier. Results refer to the
+/// originating envelope through its `ref` field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopOpen { pub session: String, pub controller: String, pub purple_border: bool }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopCloseReason { Done, Expired, EmergencyStop, #[serde(other)] Unknown }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopClose { pub session: String, pub reason: DesktopCloseReason }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopScreenshot { pub session: String, pub display: u32, pub max_dimension: Option<u32> }
+/// PNG data is base64, limited to [`crate::MAX_DESKTOP_SCREENSHOT_BASE64_BYTES`]
+/// encoded bytes; the complete envelope must also fit the negotiated link limit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopScreenshotResult { pub session: String, pub png: String, pub width: u32, pub height: u32, pub display: u32 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopPointerMove { pub session: String, pub x: i32, pub y: i32 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopButton { Left, Middle, Right, #[serde(other)] Unknown }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopPointerClick { pub session: String, pub button: DesktopButton, pub count: u32 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopPointerScroll { pub session: String, pub x: i32, pub y: i32 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopModifier { Shift, Control, Alt, Meta, #[serde(other)] Unknown }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopKey { pub session: String, pub key: String, pub modifiers: Vec<DesktopModifier> }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopType { pub session: String, pub text: String }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopLaunch { pub session: String, pub program: String, pub args: Vec<String> }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopExec { pub session: String, pub request: ExecRequest }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopExecStream { pub session: String, #[serde(flatten)] pub stream: ExecStream }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopExecResult { pub session: String, #[serde(flatten)] pub result: ExecResult }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopResult { pub session: String, pub ok: bool }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlDesktopRequest { pub session: String, pub node: String, pub controller: String }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlDesktopAnswer { pub session: String, pub confirmed: bool }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlDesktopStop { pub session: String }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlDesktopChanged { pub session: String, pub node: String, pub active: bool }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     NotFound,
+    NoScreen,
     Denied,
     Timeout,
     Offline,

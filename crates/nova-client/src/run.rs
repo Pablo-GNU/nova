@@ -36,6 +36,11 @@ pub struct ChildConfig {
     pub program: std::path::PathBuf,
     pub args: Vec<String>,
 }
+/// Placeholder until the platform desktop backends can discover a screen.
+fn screen_capability() -> Option<nova_proto::Screen> {
+    None
+}
+
 // A brief successful hello must not reset outage backoff.
 const STABLE_SESSION: Duration = Duration::from_secs(30);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1); // Avoid hot redials.
@@ -287,17 +292,30 @@ where
         os: std::env::consts::OS.into(),
         child_nodes: vec![],
         app: Some("client".into()),
-        capabilities: None,
+        capabilities: Some(nova_proto::Capabilities {
+            screen: screen_capability(),
+            ..Default::default()
+        }),
     };
     let (tx, mut rx) = mpsc::channel(outbound_capacity);
     let handler = Arc::new(Handler::new(&credentials.node_id, tx));
     #[cfg(unix)]
     let attention_minor = Arc::new(std::sync::atomic::AtomicU16::new(0));
-    let (dispatch_tx, mut dispatch_rx) = mpsc::channel(QUEUE_CAPACITY);
+    let (dispatch_tx, mut dispatch_rx) = mpsc::channel::<nova_proto::Envelope>(QUEUE_CAPACITY);
     let dispatcher = handler.clone();
     tokio::spawn(async move {
         while let Some(envelope) = dispatch_rx.recv().await {
-            dispatcher.handle(envelope).await;
+            if screen_capability().is_none() && matches!(envelope.message,
+                Message::DesktopOpen(_) | Message::DesktopClose(_) | Message::DesktopScreenshot(_)
+                | Message::DesktopPointerMove(_) | Message::DesktopPointerClick(_)
+                | Message::DesktopPointerScroll(_) | Message::DesktopKey(_) | Message::DesktopType(_)
+                | Message::DesktopLaunch(_) | Message::DesktopExec(_)) {
+                let code = envelope.refusal().unwrap_or(nova_proto::ErrorCode::NoScreen);
+                let reply = dispatcher.error(&envelope.id, code, "no screen");
+                if dispatcher.outbound.send(reply).await.is_err() { break; }
+            } else {
+                dispatcher.handle(envelope).await;
+            }
         }
     });
     let mut permit = None;
@@ -531,7 +549,12 @@ mod tests {
             }));
             let (socket, _) = listener.accept().await.unwrap();
             let mut session = acceptor.accept(socket).await.unwrap();
-            session.serve_hello(&HelloPolicy::default()).await.unwrap();
+            let negotiated = session.serve_hello(&HelloPolicy::default()).await.unwrap();
+            assert_eq!(negotiated.hello.capabilities.unwrap().screen, None);
+            session.send(&Envelope::new("desktop", "core", None, Message::DesktopOpen(nova_proto::DesktopOpen { session: "s".into(), controller: "test".into(), purple_border: true }))).await.unwrap();
+            let Event::Message(reply) = session.next().await.unwrap() else { panic!("expected no screen error") };
+            assert_eq!(reply.r#ref.as_deref(), Some("desktop"));
+            assert!(matches!(reply.message, Message::Error(e) if e.code == nova_proto::ErrorCode::NoScreen));
             session.send(&Envelope::new("list", "core", None, Message::FsList(FsList { path: ".".into() }))).await.unwrap();
             let Event::Message(reply) = session.next().await.unwrap() else { panic!("expected reply") };
             assert_eq!(reply.r#ref.as_deref(), Some("list"));

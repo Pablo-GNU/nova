@@ -310,6 +310,29 @@ async fn role_comes_from_certificate_not_hello() {
 }
 
 #[tokio::test]
+async fn desktop_role_direction() {
+    let w = world();
+    let (mut node, mut core, _) = setup(&w, "n", PkiRole::Node, hello("n", 0, None)).await;
+    let request = unknown("desktop.open", serde_json::json!({"session":"s","controller":"c","purple_border":true}));
+    let result = unknown("desktop.result", serde_json::json!({"session":"s","ok":true}));
+    node.send(&env("bad", request.clone())).await.unwrap();
+    node.send(&env("good", result)).await.unwrap();
+    assert!(matches!(core.next().await.unwrap(), Event::Message(e) if e.id == "good"));
+    expect_error(&mut node, ErrorCode::Unauthorized, "bad").await;
+    core.send(&env("request", request.clone())).await.unwrap();
+    assert!(matches!(node.next().await.unwrap(), Event::Message(e) if e.id == "request"));
+    let (mut control, mut core, _) = setup(&w, "n", PkiRole::Control, control_hello("n")).await;
+    assert!(matches!(core.send(&env("x", request)).await, Err(LinkError::AclDenied(_))));
+    let changed = unknown("control.desktop.changed", serde_json::json!({"session":"s","node":"n","active":true}));
+    control.send(&env("push", changed.clone())).await.unwrap();
+    control.send(&env("heartbeat", hb())).await.unwrap();
+    assert!(matches!(core.next().await.unwrap(), Event::Message(e) if e.id == "heartbeat"));
+    expect_error(&mut control, ErrorCode::Unauthorized, "push").await;
+    core.send(&env("push2", changed)).await.unwrap();
+    assert!(matches!(control.next().await.unwrap(), Event::Message(e) if e.id == "push2"));
+}
+
+#[tokio::test]
 async fn voice_controls_and_bidirectional_audio() {
     let w = world();
     let (mut c, mut s, _) = setup(&w, "n", PkiRole::Control, control_hello("n")).await;
