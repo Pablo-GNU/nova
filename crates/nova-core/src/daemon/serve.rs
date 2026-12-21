@@ -194,6 +194,13 @@ impl ServeHandle {
         self.desktop.lock().unwrap().set_ack_timeout(timeout);
     }
 
+    /// Test hook for the uncollected desktop grant deadline.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn set_desktop_grant_timeout_for_test(&self, timeout: Duration) {
+        self.desktop.lock().unwrap().set_grant_timeout(timeout);
+    }
+
     /// Test hook for the desktop confirmation deadline.
     #[cfg(unix)]
     #[doc(hidden)]

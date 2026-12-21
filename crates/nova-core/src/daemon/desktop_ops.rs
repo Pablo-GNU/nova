@@ -11,13 +11,14 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 enum TicketState { Queued, Pending, Granted(String), Denied, Cancelled, TimedOut, Failed { code: String, message: String } }
-struct Slot { state: TicketState, notify: Arc<tokio::sync::Notify>, collected: bool }
+struct Slot { state: TicketState, notify: Arc<tokio::sync::Notify> }
 
 pub(crate) struct DesktopState {
     tickets: std::collections::HashMap<u64, Slot>,
     shutdown: Option<watch::Receiver<bool>>,
     sessions: crate::services::desktop::DesktopSessions,
     ack_timeout: std::time::Duration,
+    grant_timeout: std::time::Duration,
     waiters: std::collections::HashMap<u64, tokio::sync::oneshot::Sender<crate::services::desktop::Event>>,
     opening: std::collections::HashMap<u64, (u64, Option<nova_proto::DesktopCloseReason>)>,
     attention: std::collections::HashMap<u64, i64>,
@@ -25,13 +26,14 @@ pub(crate) struct DesktopState {
 
 impl Default for DesktopState {
     fn default() -> Self {
-        Self { tickets: Default::default(), shutdown: None, sessions: Default::default(), ack_timeout: std::time::Duration::from_secs(30), waiters: Default::default(), opening: Default::default(), attention: Default::default() }
+        Self { tickets: Default::default(), shutdown: None, sessions: Default::default(), ack_timeout: std::time::Duration::from_secs(30), grant_timeout: std::time::Duration::from_secs(120), waiters: Default::default(), opening: Default::default(), attention: Default::default() }
     }
 }
 
 impl DesktopState {
     pub(crate) fn set_shutdown(&mut self, shutdown: watch::Receiver<bool>) { self.shutdown = Some(shutdown); }
     pub(crate) fn set_ack_timeout(&mut self, timeout: std::time::Duration) { assert!(!timeout.is_zero()); self.ack_timeout = timeout; }
+    pub(crate) fn set_grant_timeout(&mut self, timeout: std::time::Duration) { assert!(!timeout.is_zero()); self.grant_timeout = timeout; }
     pub(crate) fn snapshot(&self) -> nova_proto::ControlDesktopChanged { self.sessions.snapshot() }
     pub(crate) fn set_idle_limit(&mut self, idle: std::time::Duration) { self.sessions.set_idle_limit(idle); }
     pub(crate) fn set_pending_limit(&mut self, pending: std::time::Duration) { self.sessions.set_pending_limit(pending); }
@@ -102,6 +104,7 @@ fn start_promotions(shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, state: 
         broadcast_desktop(shared, Message::ControlDesktopRequest(nova_proto::ControlDesktopRequest { request_id, node: node.clone(), controller: controller_label.clone() }));
         desktop_changed(shared, state);
         let limit = state.sessions.pending_limit();
+        let grant_timeout = state.grant_timeout;
         let Some(mut shutdown) = state.shutdown.clone() else { eprintln!("desktop promotion missing shutdown"); continue; };
         let shared = shared.clone(); let desktop = desktop.clone();
         tokio::spawn(async move {
@@ -128,10 +131,10 @@ fn start_promotions(shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, state: 
             if let Some(token) = granted {
                 tokio::select! {
                     _ = shutdown.changed() => return,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(120)) => {}
+                    _ = tokio::time::sleep(grant_timeout) => {}
                 }
                 let session_id = if let Ok(mut state) = desktop.lock() {
-                    let expired = state.tickets.get(&request_id).is_some_and(|slot| !slot.collected && matches!(&slot.state, TicketState::Granted(current) if current == &token));
+                    let expired = state.tickets.get(&request_id).is_some_and(|slot| matches!(&slot.state, TicketState::Granted(current) if current == &token));
                     if expired {
                         state.tickets.remove(&request_id);
                         let event = state.sessions.close(&node, Some(&token), std::time::Instant::now());
@@ -318,30 +321,32 @@ pub(super) async fn desktop_request(request: Value, shared: &Shared, desktop: &A
         let Some(ticket) = request["ticket"].as_u64() else { let _ = write_json(writer, &failure("invalid", "missing ticket")).await; return; };
         loop {
             let (response, notify) = match desktop.lock() {
-                Ok(state) => match state.tickets.get(&ticket) {
-                    None => (Some(failure("no_request", "request not found")), None),
-                    Some(slot) => {
-                        let response = match &slot.state {
-                            TicketState::Queued | TicketState::Pending => None,
-                            TicketState::Granted(token) => Some(serde_json::json!({"id":id,"ok":true,"token":token})),
-                            TicketState::Denied => Some(failure("denied", "desktop request denied")),
-                            TicketState::Cancelled => Some(failure("cancelled", "desktop request cancelled")),
-                            TicketState::TimedOut => Some(failure("timed_out", "desktop request timed out")),
-                            TicketState::Failed { code, message } => Some(failure(code, message)),
-                        };
-                        let mut notified = Box::pin(slot.notify.clone().notified_owned());
-                        notified.as_mut().enable();
-                        (response, Some(notified))
-                    }
+                Ok(mut state) => {
+                    if state.tickets.get(&ticket).is_some_and(|slot| matches!(slot.state, TicketState::Granted(_))) {
+                        let slot = state.tickets.remove(&ticket).expect("granted ticket exists");
+                        slot.notify.notify_waiters();
+                        let TicketState::Granted(token) = slot.state else { unreachable!() };
+                        (Some(serde_json::json!({"id":id,"ok":true,"token":token})), None)
+                    } else { match state.tickets.get(&ticket) {
+                        None => (Some(failure("no_request", "request not found")), None),
+                        Some(slot) => {
+                            let response = match &slot.state {
+                                TicketState::Queued | TicketState::Pending => None,
+                                TicketState::Granted(_) => unreachable!(),
+                                TicketState::Denied => Some(failure("denied", "desktop request denied")),
+                                TicketState::Cancelled => Some(failure("cancelled", "desktop request cancelled")),
+                                TicketState::TimedOut => Some(failure("timed_out", "desktop request timed out")),
+                                TicketState::Failed { code, message } => Some(failure(code, message)),
+                            };
+                            let mut notified = Box::pin(slot.notify.clone().notified_owned());
+                            notified.as_mut().enable();
+                            (response, Some(notified))
+                        }
+                    }}
                 },
                 Err(_) => (Some(failure("internal", "desktop state unavailable")), None),
             };
-            if let Some(response) = response {
-                if write_json(writer, &response).await.is_ok() && response["token"].is_string() {
-                    if let Ok(mut state) = desktop.lock() { if let Some(slot) = state.tickets.get_mut(&ticket) { slot.collected = true; } }
-                }
-                return;
-            }
+            if let Some(response) = response { let _ = write_json(writer, &response).await; return; }
             if let Some(notify) = notify { tokio::select! { _ = shutdown.changed() => return, _ = notify => {} } }
         }
     }
@@ -387,7 +392,7 @@ pub(super) async fn desktop_request(request: Value, shared: &Shared, desktop: &A
     let pending = match desktop.lock() {
         Ok(mut state) => match state.sessions.request_or_queue(node, request["controller"].as_str().unwrap_or("operator"), request["actor"].as_str().unwrap_or("operator"), Instant::now()) {
             Ok((ticket, Event::Queued { position, .. })) => {
-                state.tickets.insert(ticket, Slot { state: TicketState::Queued, notify: Arc::new(tokio::sync::Notify::new()), collected: false });
+                state.tickets.insert(ticket, Slot { state: TicketState::Queued, notify: Arc::new(tokio::sync::Notify::new()) });
                 if let Err(error) = audit_desktop(shared, &request, "enqueue", Some(node), serde_json::json!({"ticket":ticket,"position":position})) { eprintln!("desktop enqueue audit: {error}"); }
                 Err(serde_json::json!({"id":id,"ok":true,"queued":true,"ticket":ticket,"position":position}))
             },

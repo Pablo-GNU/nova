@@ -99,6 +99,46 @@ async fn desktop_wait_reports_promoted_open_failure() {
     server.shutdown().await;
 }
 
+async fn desktop_grant_expiry_case(collect: bool) {
+    use serde_json::json;
+    let (tmp, _store, server, mut control, mut node) = session_fixture_screen().await;
+    server.set_desktop_grant_timeout_for_test(Duration::from_millis(300));
+    let path = tmp.path().join("state/operator.sock");
+    let first_path = path.clone();
+    let first = tokio::spawn(async move { desktop_call(&first_path, json!({"id":1,"op":"desktop","action":"open","node":"node"})).await });
+    let first_id = loop { let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue }; if let Message::ControlDesktopRequest(r) = e.message { break r.request_id; } };
+    let ticket = desktop_call(&path, json!({"id":2,"op":"desktop","action":"open","node":"node"})).await["ticket"].as_u64().unwrap();
+    assert_eq!(desktop_call(&path, json!({"id":3,"op":"desktop","action":"answer","request_id":first_id,"accept":false})).await["ok"], true);
+    assert_eq!(first.await.unwrap()["error"]["code"], "denied");
+    assert_eq!(desktop_call(&path, json!({"id":4,"op":"desktop","action":"answer","request_id":ticket,"accept":true})).await["ok"], true);
+    let Event::Message(envelope) = tokio::time::timeout(Duration::from_secs(3), node.next()).await.unwrap().unwrap() else { panic!("expected open") };
+    let Message::DesktopOpen(open) = envelope.message else { panic!("expected open") };
+    node.send(&Envelope::new("open-reply", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: open.session.clone(), ok: true }))).await.unwrap();
+    if collect {
+        let response = tokio::time::timeout(Duration::from_secs(3), desktop_call(&path, json!({"id":5,"op":"desktop","action":"wait","ticket":ticket}))).await.unwrap();
+        assert_eq!(response["ok"], true);
+        assert!(!response["token"].as_str().unwrap().is_empty());
+        assert_eq!(desktop_call(&path, json!({"id":6,"op":"desktop","action":"wait","ticket":ticket})).await["error"]["code"], "no_request");
+        assert!(tokio::time::timeout(Duration::from_millis(600), node.next()).await.is_err(), "collected session was closed");
+        assert_eq!(desktop_call(&path, json!({"id":7,"op":"desktop","action":"list"})).await["sessions"].as_array().unwrap().len(), 1);
+    } else {
+        let Event::Message(envelope) = tokio::time::timeout(Duration::from_secs(3), node.next()).await.unwrap().unwrap() else { panic!("expected close") };
+        let Message::DesktopClose(close) = envelope.message else { panic!("expected close") };
+        assert_eq!(close.session, open.session);
+        assert_eq!(close.reason, nova_proto::DesktopCloseReason::Done);
+        node.send(&Envelope::new("close-reply", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: close.session, ok: true }))).await.unwrap();
+        assert_eq!(desktop_call(&path, json!({"id":5,"op":"desktop","action":"wait","ticket":ticket})).await["error"]["code"], "no_request");
+        assert!(desktop_call(&path, json!({"id":6,"op":"desktop","action":"list"})).await["sessions"].as_array().unwrap().is_empty());
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_uncollected_grant_expires() { desktop_grant_expiry_case(false).await; }
+
+#[tokio::test]
+async fn desktop_collected_grant_survives_expiry() { desktop_grant_expiry_case(true).await; }
+
 #[tokio::test]
 async fn desktop_second_open_is_queued() {
     use serde_json::json;
