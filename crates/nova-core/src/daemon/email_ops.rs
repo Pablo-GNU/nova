@@ -3,6 +3,7 @@ use std::path::Path;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use crate::{services::{email_store::{EmailAccount, EmailInput, EmailStore}, mail::{MailService, Permissions, PreparedKind, PreparedMessage, SearchQuery}, mail_net::NetworkMailTransport}, storage::{Attention, Error, NewAuditEntry, Store}};
 pub use crate::services::mail::{MailError, MailTransport, MailSummary, RawMail};
 pub use crate::services::mail::SearchQuery as MailSearchQuery;
@@ -72,11 +73,7 @@ fn service<F: MailFactory>(factory: &F, email: &EmailStore<'_>, a: &EmailAccount
 pub fn operator_forbidden(v: &Value, expected: &str) -> Option<Value> {
     let supplied = v.get("brain_token").and_then(Value::as_str).unwrap_or("").as_bytes();
     let expected = expected.as_bytes();
-    let mut difference = supplied.len() ^ expected.len();
-    for (i, byte) in expected.iter().enumerate() {
-        difference |= usize::from(std::hint::black_box(*byte) ^ std::hint::black_box(supplied.get(i).copied().unwrap_or(0)));
-    }
-    if difference != 0 || expected.is_empty() || matches!(v["action"].as_str(), Some("accounts_create" | "accounts_update" | "accounts_delete" | "accounts_test")) {
+    if !bool::from(supplied.ct_eq(expected)) || expected.is_empty() || matches!(v["action"].as_str(), Some("accounts_create" | "accounts_update" | "accounts_delete" | "accounts_test")) {
         Some(json!({"id":v.get("id"),"ok":false,"error":{"code":"forbidden","message":"El correo solo está disponible para Nova"}}))
     } else { None }
 }

@@ -41,6 +41,8 @@ async fn operator_socket_hides_email_and_rejects_untrusted_requests() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let pending = email_ops::request(&store, &dir, &FakeFactory, &json!({"action":"send_request","account_id":"one","to":["to@example.com"],"subject":"private subject","body":"private message"}), "mcp", now).await;
     let id = pending["attention_id"].as_i64().unwrap();
+    let visible = nova_core::storage::Attention { id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "normal".into(), cwd: "/".into(), detail: Some("ordinary detail".into()), question_id: None, options: None, since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None };
+    let (visible, _) = store.upsert_attention(&visible).unwrap();
     let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
     async fn request(dir: &std::path::Path, value: Value) -> Value {
         let mut socket = tokio::net::UnixStream::connect(dir.join("operator.sock")).await.unwrap();
@@ -58,13 +60,79 @@ async fn operator_socket_hides_email_and_rejects_untrusted_requests() {
     }
     for all in [false, true] {
         let response = request(&dir, json!({"id":1,"op":"attention","action":"list","all":all})).await;
-        assert_eq!(response["items"], json!([])); assert_eq!(response["counts"]["attention"], 0);
+        assert_eq!(response["items"], json!([visible]));
+        assert_eq!(response["counts"], json!({"needs_you":1,"failed":0,"finished":0,"notice":0,"attention":1}));
     }
     for action in ["resolve", "dismiss"] {
         let response = request(&dir, json!({"id":1,"op":"attention","action":action,"attention_id":id})).await;
         assert_eq!(response["error"]["code"], "forbidden");
     }
     assert!(store.get_attention(id).unwrap().resolved_at.is_none());
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_operator_accepts_brain_token_and_rotates_on_restart() {
+    use nova_core::{brain::BrainEnv, daemon::{init, serve::{self, Config}}};
+    use serde_json::{json, Value};
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    const CHILD: &str = "NOVA_EMAIL_SOCKET_TEST_CHILD";
+    let Some(base) = std::env::var_os(CHILD) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let executable = tmp.path().join("email-test");
+        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        fs::write(tmp.path().join("nova"), "test executable placeholder").unwrap();
+        let out = std::process::Command::new(executable).args(["--exact", "real_operator_accepts_brain_token_and_rotates_on_restart", "--nocapture"]).env(CHILD, tmp.path()).output().unwrap();
+        assert!(out.status.success(), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        return;
+    };
+    let dir = std::path::PathBuf::from(base).join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let account = input(); EmailStore::new(&store, &dir).create(&account).unwrap();
+    let env = BrainEnv::new(&dir);
+    fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+    fs::write(env.launcher(), "#!/bin/sh\nwhile IFS= read -r line; do :; done\n").unwrap();
+    fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
+    let runtime = env.root.join(".gentle-shell/runtime/engram-test");
+    fs::create_dir_all(&runtime).unwrap(); fs::write(runtime.join("engram"), "").unwrap();
+    let config = env.root.join(".gentle-shell/agent/mcp.json");
+    async fn token(path: &std::path::Path, previous: Option<&str>) -> String {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(bytes) = std::fs::read(path) {
+                    let value: Value = serde_json::from_slice(&bytes).unwrap();
+                    if let Some(token) = value["mcpServers"]["nova"]["env"]["NOVA_BRAIN_TOKEN"].as_str().filter(|v| Some(*v) != previous) { return token.to_owned(); }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("brain config was not refreshed")
+    }
+    async fn request(dir: &std::path::Path, value: Value) -> Value {
+        let mut socket = tokio::net::UnixStream::connect(dir.join("operator.sock")).await.unwrap();
+        socket.write_all(format!("{value}\n").as_bytes()).await.unwrap();
+        let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap(); serde_json::from_str(&line).unwrap()
+    }
+    let start = || serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() });
+    let server = start().await.unwrap();
+    let first = token(&config, None).await;
+    assert_eq!(first.len(), 64); assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600);
+    let forbidden = json!({"id":7,"ok":false,"error":{"code":"forbidden","message":"El correo solo está disponible para Nova"}});
+    for value in [json!({"id":7,"op":"email","action":"accounts_list"}), json!({"id":7,"op":"email","action":"accounts_list","brain_token":"wrong"}), json!({"id":7,"op":"email","action":"accounts_create","brain_token":first})] {
+        assert_eq!(request(&dir, value).await, forbidden);
+    }
+    let accepted = request(&dir, json!({"id":7,"op":"email","action":"accounts_list","brain_token":first})).await;
+    assert_eq!(accepted, json!({"id":7,"ok":true,"accounts":[account.account]}));
+    assert_eq!(EmailStore::new(&store, &dir).list().unwrap(), vec![account.account.clone()]);
+    server.shutdown().await;
+    let server = start().await.unwrap();
+    let second = token(&config, Some(&first)).await;
+    assert_ne!(first, second);
+    assert_eq!(request(&dir, json!({"id":7,"op":"email","action":"accounts_list","brain_token":first})).await, forbidden);
+    assert_eq!(request(&dir, json!({"id":7,"op":"email","action":"accounts_list","brain_token":second})).await, json!({"id":7,"ok":true,"accounts":[account.account]}));
     server.shutdown().await;
 }
 
