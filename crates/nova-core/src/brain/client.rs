@@ -54,6 +54,54 @@ mod scheduled_tests {
     }
 
     #[tokio::test]
+    async fn interactive_preempts_scheduled_and_proceeds() {
+        let (stream, peer) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(stream);
+        let client = BrainClient::new(reader, writer);
+        let (reader, mut writer) = tokio::io::split(peer);
+        let mut lines = BufReader::new(reader).lines();
+        let scheduled = tokio::spawn({ let client = client.clone(); async move { client.try_ask_when_idle("scheduled", Duration::from_secs(30)).await } });
+        let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(prompt["message"], "scheduled");
+        writer.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+        let user = tokio::spawn({ let client = client.clone(); async move { client.ask("user", Duration::from_secs(2)).await } });
+        let abort: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(1), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+        assert_eq!(abort["type"], "abort");
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(1), scheduled).await.unwrap().unwrap(), Err(BrainError::Preempted)));
+        writer.write_all(b"{\"type\":\"agent_settled\",\"aborted\":true}\n").await.unwrap();
+        let prompt = loop {
+            let command: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(1), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+            if command["type"] == "prompt" { break command; }
+            assert_eq!(command["type"], "abort");
+        };
+        assert_eq!(prompt["message"], "user");
+        writer.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"handled"}})).as_bytes()).await.unwrap();
+        let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(last["type"], "get_last_assistant_text");
+        writer.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"answer"}})).as_bytes()).await.unwrap();
+        assert_eq!(user.await.unwrap().unwrap().text, "answer");
+    }
+
+    #[tokio::test]
+    async fn interactive_waiter_does_not_preempt_interactive_ask() {
+        let (stream, peer) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(stream);
+        let client = BrainClient::new(reader, writer);
+        let (reader, mut writer) = tokio::io::split(peer);
+        let mut lines = BufReader::new(reader).lines();
+        let first = tokio::spawn({ let client = client.clone(); async move { client.ask("first", Duration::from_secs(2)).await } });
+        let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        writer.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+        let second = tokio::spawn({ let client = client.clone(); async move { client.ask("second", Duration::from_millis(100)).await } });
+        assert!(matches!(second.await.unwrap(), Err(BrainError::Timeout)));
+        assert!(tokio::time::timeout(Duration::from_millis(30), lines.next_line()).await.is_err());
+        writer.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
+        let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        writer.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"first answer"}})).as_bytes()).await.unwrap();
+        assert_eq!(first.await.unwrap().unwrap().text, "first answer");
+    }
+
+    #[tokio::test]
     async fn scheduled_timeout_never_sends_abort() {
         let (stream, peer) = tokio::io::duplex(8192);
         let (reader, writer) = tokio::io::split(stream);
@@ -100,6 +148,8 @@ pub enum BrainError {
     Timeout,
     #[error("brain is busy; retry shortly")]
     Busy,
+    #[error("scheduled brain operation preempted")]
+    Preempted,
     #[error("invalid brain protocol: {0}")]
     Protocol(String),
 }
@@ -144,6 +194,21 @@ impl Drop for PendingGuard {
     }
 }
 
+struct ScheduledGuard {
+    scheduled: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    lines: mpsc::UnboundedSender<Value>,
+    run: watch::Sender<RunState>,
+    abort_on_drop: bool,
+}
+impl Drop for ScheduledGuard {
+    fn drop(&mut self) {
+        if self.abort_on_drop && *self.run.borrow() != RunState::Idle {
+            let _ = self.lines.send(json!({"type":"abort"}));
+        }
+        *self.scheduled.lock().unwrap() = None;
+    }
+}
+
 struct AbortGuard(Option<mpsc::UnboundedSender<Value>>);
 impl Drop for AbortGuard {
     fn drop(&mut self) {
@@ -160,6 +225,7 @@ pub struct BrainClient {
     state: Arc<Mutex<State>>,
     next_id: Arc<AtomicU64>,
     ask_lock: Arc<AsyncMutex<()>>,
+    scheduled: Arc<Mutex<Option<watch::Sender<bool>>>>,
     default_model: Arc<Mutex<Option<(String, String, String)>>>,
     sessions: Option<Arc<std::path::PathBuf>>,
     closed: watch::Receiver<bool>,
@@ -346,6 +412,7 @@ impl BrainClient {
             state,
             next_id: Arc::new(AtomicU64::new(1)),
             ask_lock: Arc::new(AsyncMutex::new(())),
+            scheduled: Arc::new(Mutex::new(None)),
             default_model: Arc::new(Mutex::new(None)),
             sessions: None,
             closed,
@@ -380,6 +447,11 @@ impl BrainClient {
 
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.events.subscribe()
+    }
+
+    /// Give an interactive turn priority over a scheduled turn, but not another user.
+    pub(crate) fn preempt_scheduled(&self) {
+        if let Some(tx) = self.scheduled.lock().unwrap().as_ref() { tx.send_replace(true); }
     }
 
     /// Wait for a run to finish, optionally aborting a forcibly cancelled turn.
@@ -650,12 +722,29 @@ impl BrainClient {
         &self, message: &str, timeout: Duration, mut on_event: F, idle_only: bool,
     ) -> Result<AskOutcome, BrainError> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut preempt = None;
         let _guard = if idle_only {
-            self.ask_lock.try_lock().map_err(|_| BrainError::Busy)?
+            let mut scheduled = self.scheduled.lock().unwrap();
+            let guard = self.ask_lock.try_lock().map_err(|_| BrainError::Busy)?;
+            let (tx, rx) = watch::channel(false);
+            *scheduled = Some(tx);
+            preempt = Some(rx);
+            guard
         } else {
-            tokio::time::timeout_at(deadline, self.ask_lock.lock())
-                .await.map_err(|_| BrainError::Timeout)?
+            let lock = self.ask_lock.lock();
+            tokio::pin!(lock);
+            loop {
+                self.preempt_scheduled();
+                tokio::select! {
+                    result = &mut lock => break result,
+                    _ = tokio::time::sleep_until(deadline) => return Err(BrainError::Timeout),
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+                }
+            }
         };
+        let mut scheduled_guard = idle_only.then(|| ScheduledGuard {
+            scheduled: self.scheduled.clone(), lines: self.lines.clone(), run: self.run.clone(), abort_on_drop: false,
+        });
         let mut run = self.run.subscribe();
         let mut closed = self.closed.clone();
         if *run.borrow_and_update() != RunState::Idle {
@@ -686,6 +775,7 @@ impl BrainClient {
                 _ = closed.wait_for(|closed| *closed) => return Err(BrainError::Closed),
             }
         }
+        if let Some(guard) = scheduled_guard.as_mut() { guard.abort_on_drop = true; }
         let mut events = self.subscribe();
         let mut abort = AbortGuard(if idle_only { None } else { Some(self.lines.clone()) });
         let operation = async {
@@ -755,7 +845,22 @@ impl BrainClient {
             }
             Ok(outcome)
         };
-        let result = tokio::time::timeout_at(deadline, operation).await;
+        let result = if let Some(mut preempt) = preempt {
+            tokio::select! {
+                biased;
+                _ = preempt.wait_for(|value| *value) => {
+                    if *self.run.borrow() != RunState::Idle {
+                        let _ = self.lines.send(json!({"type":"abort"}));
+                    }
+                    if let Some(guard) = scheduled_guard.as_mut() { guard.abort_on_drop = false; }
+                    return Err(BrainError::Preempted);
+                }
+                result = tokio::time::timeout_at(deadline, operation) => result,
+            }
+        } else {
+            tokio::time::timeout_at(deadline, operation).await
+        };
+        if let Some(guard) = scheduled_guard.as_mut() { guard.abort_on_drop = false; }
         match result {
             Ok(result) if !matches!(result, Err(BrainError::Timeout)) => {
                 if result.is_ok() || matches!(result, Err(BrainError::Model(_))) {

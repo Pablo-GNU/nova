@@ -6784,6 +6784,43 @@ async fn stuck_foreign_run_restarts_and_unblocks_turn() {
 }
 
 #[tokio::test]
+async fn user_turn_preempts_scheduled_brain_run() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use nova_core::brain::client::BrainError;
+    let (_tmp, _store, server, mut client) = chat_fixture().await;
+    let (stream, fake) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(stream);
+    let brain = nova_core::brain::client::BrainClient::new(r, w);
+    server.set_brain_for_test(brain.clone());
+    let scheduled = tokio::spawn(async move { brain.try_ask_when_idle("scheduled", Duration::from_secs(30)).await });
+    let (r, mut w) = tokio::io::split(fake);
+    let mut lines = BufReader::new(r).lines();
+    let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+    send_turn(&mut client, "user", None).await;
+    let abort: serde_json::Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+    assert_eq!(abort["type"], "abort");
+    assert!(matches!(tokio::time::timeout(Duration::from_secs(2), scheduled).await.unwrap().unwrap(), Err(BrainError::Preempted)));
+    w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":true}\n").await.unwrap();
+    let prompt: serde_json::Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+    assert_eq!(prompt["type"], "prompt");
+    assert_eq!(prompt["message"], "user");
+    w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"handled"}})).as_bytes()).await.unwrap();
+    let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(last["type"], "get_last_assistant_text");
+    w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":last["id"],"success":true,"data":{"text":"answer"}})).as_bytes()).await.unwrap();
+    loop {
+        if let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(2), next_reply(&mut client)).await.unwrap() {
+            if let Message::ControlTextReply(reply) = reply.message {
+                assert_eq!(reply.text.as_deref(), Some("answer"));
+                break;
+            }
+        }
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn user_turn_waits_for_non_turn_brain_run_without_aborting() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (_tmp, _store, server, mut client) = chat_fixture().await;
