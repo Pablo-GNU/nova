@@ -1024,10 +1024,69 @@ fn schedule_attention_answer(shared: &Shared, wake: &Notify, actor: &crate::serv
     Some(result)
 }
 
+fn broadcast_schedule(guard: &SharedState, wake: &Notify) {
+    match super::schedule_ops::control_snapshot(&guard.0, wake, now()) {
+        Ok(tasks) => {
+            let event = Envelope::new("schedule-changed", "core", None, Message::ControlScheduleChanged(nova_proto::ControlScheduleChanged { tasks }));
+            for control in guard.7.values() {
+                if let Err(error) = control.sender.try_send(event.clone()) { eprintln!("control {}: schedule change dropped: {error}", control.id); }
+            }
+        }
+        Err(error) => eprintln!("schedule snapshot: {error}"),
+    }
+}
+
+fn control_schedule(shared: &Shared, wake: &Notify, actor: &str, message: &Message) -> Option<nova_proto::ControlScheduleResult> {
+    use serde_json::{json, Value};
+    let mut invalid = None;
+    let (request, changed) = match message {
+        Message::ControlScheduleList(_) => (json!({"action":"list"}), false),
+        Message::ControlScheduleUpsert(upsert) => {
+            let mut fields = match upsert.task.as_object() {
+                Some(fields) => fields.clone(),
+                None => { invalid = Some("El campo task debe ser un objeto"); serde_json::Map::new() }
+            };
+            let id = fields.remove("id");
+            let action = match id {
+                None | Some(Value::Null) => "create",
+                Some(Value::String(id)) if !id.trim().is_empty() => { fields.insert("task_id".into(), Value::String(id)); "update" },
+                _ => { invalid = Some("El campo id debe ser un identificador válido"); "create" },
+            };
+            fields.insert("action".into(), Value::String(action.into()));
+            (Value::Object(fields), true)
+        }
+        Message::ControlScheduleDelete(v) => (json!({"action":"delete","task_id":v.id}), true),
+        Message::ControlScheduleEnable(v) => (json!({"action":"set_enabled","task_id":v.id,"enabled":v.enabled}), true),
+        Message::ControlScheduleRunNow(v) => (json!({"action":"run_now","task_id":v.id}), true),
+        Message::ControlScheduleRuns(v) => {
+            let mut request = json!({"action":"runs","task_id":v.id});
+            if let Some(limit) = v.limit { request["limit"] = json!(limit); }
+            (request, false)
+        }
+        _ => return None,
+    };
+    let failure = |code: &str, message: &str| nova_proto::ControlScheduleResult { ok:false, tasks:None, task:None, runs:None, error:Some(nova_proto::ScheduleError { code:code.into(), message:message.into() }) };
+    if let Some(error) = invalid { return Some(failure("invalid", error)); }
+    let guard = match shared.lock() { Ok(guard) => guard, Err(_) => return Some(failure("internal", "store unavailable")) };
+    let response = super::schedule_ops::request(&guard.0, wake, &request, &format!("control:{actor}"), now());
+    if response["ok"] != true { return Some(failure(response["error"]["code"].as_str().unwrap_or("internal"), response["error"]["message"].as_str().unwrap_or("schedule operation failed"))); }
+    let result = (|| -> Result<_, String> {
+        let tasks = if response.get("tasks").is_some() { Some(super::schedule_ops::control_snapshot(&guard.0, wake, now()).map_err(|e| e.to_string())?) } else { None };
+        let task = response.get("task").map(|task| super::schedule_ops::control_task(&guard.0, task).map_err(|e| e.to_string())).transpose()?;
+        let runs = response.get("runs").map(|runs| serde_json::from_value(runs.clone()).map_err(|e| format!("{e}"))).transpose()?;
+        Ok(nova_proto::ControlScheduleResult { ok:true, tasks, task, runs, error:None })
+    })();
+    if changed { broadcast_schedule(&guard, wake); }
+    Some(result.unwrap_or_else(|error| failure("internal", &error)))
+}
+
 struct ScheduledDelivery<E> { executor: E, shared: Shared }
 impl<E: super::scheduler::Executor> super::scheduler::Executor for ScheduledDelivery<E> {
     fn run(&self, task: storage::ScheduledTask) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<String, String>> + Send + '_>> {
         self.executor.run(task)
+    }
+    fn schedule_changed(&self) {
+        if let Ok(guard) = self.shared.lock() { broadcast_schedule(&guard, &Notify::new()); }
     }
     fn deliver(&self, task: &storage::ScheduledTask, id: &str, text: &str) -> Option<String> {
         let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -2509,6 +2568,11 @@ async fn control_connection(
                         if priority_sender.try_send(error).is_err() { break "duplicate reply delivery failed"; }
                         continue;
                     }
+                    if let Some(result) = control_schedule(&shared, &schedule_wake, &id, &envelope.message) {
+                        let reply = Envelope::new("schedule-result", "core", Some(envelope.id), Message::ControlScheduleResult(result));
+                        if priority_sender.try_send(reply).is_err() { break "schedule reply delivery failed"; }
+                        continue;
+                    }
                     if let Message::ControlTextInput(input) = &envelope.message {
                         if authorize(&id, envelope.message.type_name()) && envelope.refusal().is_none() {
                             if let Err(error) = turns.enqueue(conn, envelope.id.clone(), input.clone(), id.clone(), sender.clone(), minor) {
@@ -3928,6 +3992,7 @@ mod tests {
         assert_eq!(push.origin, nova_proto::ControlChatOrigin::Nova);
         assert_eq!(spoken.recv().await.as_deref(), Some("resultado"));
         assert_eq!(changes.recv().await.unwrap().item.unwrap().kind, "finished");
+        assert!(matches!(chat.try_recv().unwrap().message, Message::ControlScheduleChanged(_)));
         let run = store.lock().unwrap().list_scheduled_runs("scheduled", 1).unwrap().remove(0);
         assert_eq!(run.error, None);
         task = store.lock().unwrap().get_scheduled_task("scheduled").unwrap();
@@ -3937,6 +4002,7 @@ mod tests {
         task.next_run_at = Some(1_700_000_200);
         store.lock().unwrap().update_scheduled_task(&task).unwrap();
         scheduler.tick(1_700_000_200, false).await.unwrap();
+        assert!(matches!(chat.try_recv().unwrap().message, Message::ControlScheduleChanged(_)));
         assert!(chat.try_recv().is_err());
         assert!(spoken.try_recv().is_err());
         let run = store.lock().unwrap().list_scheduled_runs("scheduled", 1).unwrap().remove(0);

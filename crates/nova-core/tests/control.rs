@@ -4251,6 +4251,66 @@ async fn session_fixture_with_screen(idle: Duration, minor: u64, screen: bool) -
 }
 
 #[tokio::test]
+async fn control_schedule_crud_runs_and_pushes() {
+    use nova_proto::*;
+    use serde_json::json;
+    async fn call(control: &mut nova_link::Session, id: &str, message: Message) -> ControlScheduleResult {
+        control.send(&Envelope::new(id, "control", None, message)).await.unwrap();
+        loop {
+            if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(8), control.next()).await.unwrap().unwrap() {
+                if e.r#ref.as_deref() == Some(id) {
+                    let Message::ControlScheduleResult(result) = e.message else { panic!("unexpected schedule reply: {:?}", e.message) };
+                    return result;
+                }
+            }
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let (_tmp, store, server, mut control, _node) = session_fixture().await;
+        let list = call(&mut control, "list", Message::ControlScheduleList(ControlScheduleList {})).await;
+        assert!(list.ok && list.tasks.unwrap().is_empty());
+        let created = call(&mut control, "create", Message::ControlScheduleUpsert(ControlScheduleUpsert { task:json!({"name":"Noticias","instruction":"Busca","cron":"0 7 * * *","enabled":false,"deliver":{"ntfy":false,"voice_device":null,"conversation":false}}) })).await;
+        let task = created.task.unwrap();
+        assert!(!task.enabled && task.next_run_at.is_none() && task.last_run.is_none());
+        let id = task.id;
+        let push = loop { if let Event::Message(e) = control.next().await.unwrap() { if let Message::ControlScheduleChanged(change) = e.message { if change.tasks.iter().any(|t| t.id == id) { break change; } } } };
+        assert_eq!(push.tasks[0].name, "Noticias");
+        let invalid = call(&mut control, "invalid", Message::ControlScheduleUpsert(ControlScheduleUpsert { task:json!({"id":id,"cron":"bad"}) })).await;
+        assert!(!invalid.ok); assert_eq!(invalid.error.unwrap().code, "invalid");
+        assert_eq!(store.get_scheduled_task(&id).unwrap().cron, "0 7 * * *");
+        let updated = call(&mut control, "update", Message::ControlScheduleUpsert(ControlScheduleUpsert { task:json!({"id":id,"name":"Resumen","deliver":{"voice_device":"iphone"}}) })).await;
+        assert_eq!(updated.task.unwrap().deliver.voice_device.as_deref(), Some("iphone"));
+        let disabled = call(&mut control, "disabled-run", Message::ControlScheduleRunNow(ControlScheduleId { id:id.clone() })).await;
+        assert_eq!(disabled.error.unwrap().code, "invalid");
+        let enabled = call(&mut control, "enable", Message::ControlScheduleEnable(ControlScheduleEnable { id:id.clone(), enabled:true })).await;
+        assert!(enabled.task.unwrap().enabled);
+        assert!(call(&mut control, "run", Message::ControlScheduleRunNow(ControlScheduleId { id:id.clone() })).await.ok);
+        loop {
+            if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(12), control.next()).await.unwrap().unwrap() {
+                if let Message::ControlScheduleChanged(change) = e.message {
+                    if change.tasks.iter().any(|t| t.id == id && t.last_run.as_ref().is_some_and(|r| r.finished_at.is_some())) { break; }
+                }
+            }
+        }
+        let runs = call(&mut control, "runs", Message::ControlScheduleRuns(ControlScheduleRuns { id:id.clone(), limit:Some(1) })).await.runs.unwrap();
+        assert_eq!(runs.len(), 1); assert!(runs[0].finished_at.is_some());
+        let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 + 60;
+        store.insert_scheduled_run(&nova_core::storage::ScheduledRun { id:"large".into(), task_id:id.clone(), due_at:at, started_at:at, finished_at:Some(at), status:"ok".into(), delayed:true, output:Some("é".repeat(10000)), error:None }).unwrap();
+        let runs = call(&mut control, "capped", Message::ControlScheduleRuns(ControlScheduleRuns { id:id.clone(), limit:Some(1) })).await.runs.unwrap();
+        assert_eq!(runs[0].output.as_ref().unwrap().len(), 16 * 1024);
+        let list = call(&mut control, "last", Message::ControlScheduleList(ControlScheduleList {})).await;
+        let last = list.tasks.unwrap().remove(0).last_run.unwrap();
+        assert!(last.delayed); assert_eq!(last.status, "ok"); assert_eq!(last.summary.unwrap().chars().count(), 300);
+        assert!(call(&mut control, "delete", Message::ControlScheduleDelete(ControlScheduleId { id:id.clone() })).await.ok);
+        assert!(store.get_scheduled_task(&id).is_err());
+        for action in ["schedule.create", "schedule.update", "schedule.set_enabled", "schedule.run_now", "schedule.delete"] {
+            assert!(store.list_audit().unwrap().iter().any(|entry| entry.actor == "control:control" && entry.action == action), "{action}");
+        }
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn pending_non_chat_id_rejects_chat_and_non_chat_duplicates() {
     let (_tmp, _store, server, mut control, mut node) = session_fixture().await;
     let list = || Envelope::new("same", "control", None, Message::ControlSessionList(nova_proto::ControlSessionList { node: "node".into() }));

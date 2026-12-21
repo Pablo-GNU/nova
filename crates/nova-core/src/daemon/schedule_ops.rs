@@ -34,6 +34,24 @@ fn apply(t: &mut ScheduledTask, v: &Value) -> Result<(), Error> {
     Schedule::new(&t.cron).map_err(invalid)?;
     Ok(())
 }
+
+/// Produce the control snapshot from the same operations used by operator and MCP.
+pub fn control_snapshot(store: &Store, wake: &Notify, now: i64) -> Result<Vec<nova_proto::ScheduleTask>, Error> {
+    let value = request(store, wake, &json!({"action":"list"}), "control", now);
+    let tasks = value["tasks"].as_array().ok_or_else(|| invalid("No se pudo consultar la programación"))?;
+    tasks.iter().map(|value| control_task(store, value)).collect()
+}
+
+pub fn control_task(store: &Store, value: &Value) -> Result<nova_proto::ScheduleTask, Error> {
+    let mut value = value.clone();
+    let id = required(&value, "id")?;
+    let last = store.list_scheduled_runs(id, 1)?.into_iter().next();
+    value["last_run"] = match last {
+        Some(run) => json!({"status":run.status,"delayed":run.delayed,"finished_at":run.finished_at,"summary":run.output.or(run.error).map(|s| s.chars().take(300).collect::<String>())}),
+        None => Value::Null,
+    };
+    serde_json::from_value(value).map_err(|e| invalid(format!("Tarea inválida: {e}")))
+}
 fn audit(store: &Store, actor: &str, action: &str, id: &str, now: i64) -> Result<(), Error> {
     store.append_audit(&NewAuditEntry { ts: now, actor: actor.into(), action: format!("schedule.{action}"), target_node: None, params_json: json!({"task_id":id}).to_string(), outcome: "ok".into() })?;
     Ok(())
@@ -150,7 +168,8 @@ fn request_impl(store: &Store, wake: &Notify, v: &Value, actor: &str, now: i64, 
                 let mut bytes = [0u8;16]; getrandom::fill(&mut bytes).map_err(|e| invalid(format!("No se pudo generar identificador: {e}")))?;
                 let mut task = ScheduledTask { id: bytes.iter().map(|b| format!("{b:02x}")).collect(), name: required(v,"name")?.into(), instruction: required(v,"instruction")?.into(), cron: required(v,"cron")?.into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, deliver_conversation:false, created_at:now, updated_at:now, last_run_at:None, next_run_at:None };
                 apply(&mut task,v)?;
-                task.next_run_at = Schedule::new(&task.cron).map_err(invalid)?.next_after(DateTime::from_timestamp(now,0).ok_or_else(|| invalid("Fecha inválida"))?).map(|d|d.timestamp());
+                if actor.starts_with("control:") { if let Some(enabled) = v.get("enabled") { task.enabled = enabled.as_bool().ok_or_else(|| invalid("enabled debe ser booleano"))?; } }
+                task.next_run_at = if task.enabled { Schedule::new(&task.cron).map_err(invalid)?.next_after(DateTime::from_timestamp(now,0).ok_or_else(|| invalid("Fecha inválida"))?).map(|d|d.timestamp()) } else { None };
                 store.create_scheduled_task(&task)?; audit(store,actor,action,&task.id,now)?;
                 Ok(json!({"task":task_json(&task)?}))
             }
@@ -158,8 +177,9 @@ fn request_impl(store: &Store, wake: &Notify, v: &Value, actor: &str, now: i64, 
                 let id = required(v,"task_id")?; let mut task = store.get_scheduled_task(id)?;
                 if action == "delete" { store.delete_scheduled_task(id)?; audit(store,actor,action,id,now)?; return Ok(json!({"deleted":true})); }
                 if action == "update" {
-                    let old_cron = task.cron.clone(); apply(&mut task,v)?;
-                    if task.cron != old_cron { task.next_run_at = if task.enabled { Schedule::new(&task.cron).map_err(invalid)?.next_after(DateTime::from_timestamp(now,0).ok_or_else(|| invalid("Fecha inválida"))?).map(|d|d.timestamp()) } else { None }; }
+                    let old_cron = task.cron.clone(); let old_enabled = task.enabled; apply(&mut task,v)?;
+                    if actor.starts_with("control:") { if let Some(enabled) = v.get("enabled") { task.enabled = enabled.as_bool().ok_or_else(|| invalid("enabled debe ser booleano"))?; } }
+                    if task.cron != old_cron || task.enabled != old_enabled { task.next_run_at = if task.enabled { Schedule::new(&task.cron).map_err(invalid)?.next_after(DateTime::from_timestamp(now,0).ok_or_else(|| invalid("Fecha inválida"))?).map(|d|d.timestamp()) } else { None }; }
                 } else if action == "set_enabled" {
                     task.enabled = v.get("enabled").and_then(Value::as_bool).ok_or_else(|| invalid("enabled debe ser booleano"))?;
                     task.next_run_at = if task.enabled { Schedule::new(&task.cron).map_err(invalid)?.next_after(DateTime::from_timestamp(now,0).ok_or_else(|| invalid("Fecha inválida"))?).map(|d|d.timestamp()) } else { None };

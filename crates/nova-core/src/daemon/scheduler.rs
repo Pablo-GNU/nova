@@ -131,6 +131,8 @@ pub trait Executor: Send + Sync + 'static {
         task.deliver_voice_device.as_ref().map(|_| "voice: dispositivo no conectado".into())
     }
     fn attention_changed(&self, _item: &crate::storage::Attention, _resolved: Vec<i64>) {}
+    /// Notify consumers after a persisted schedule or run change.
+    fn schedule_changed(&self) {}
 }
 
 pub trait ScheduledBrain: Send + Sync + 'static {
@@ -206,6 +208,7 @@ impl<E: Executor> Scheduler<E> {
     fn start_tick(&self, now: i64, startup: bool, executions: &mut JoinSet<Result<()>>, active: Arc<Mutex<HashSet<String>>>, stop: watch::Receiver<bool>) -> Result<()> {
         let instant = timestamp(now)?;
         let started = tokio::time::Instant::now();
+        let mut recovered = false;
         let tasks = {
             let store = self.store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into()))?;
             store.transaction(|store| {
@@ -214,13 +217,16 @@ impl<E: Executor> Scheduler<E> {
                     for task in &tasks {
                         for id in store.list_running_run_ids(&task.id)? {
                             store.finish_scheduled_run(&id, now, "failed", None, Some("ejecución interrumpida por reinicio"))?;
+                            recovered = true;
                         }
                     }
                 }
                 Ok(tasks)
             })?
         };
+        if recovered { self.executor.schedule_changed(); }
         for candidate in tasks {
+            let mut skipped = false;
             let claimed = (|| -> Result<_> {
                 let store = self.store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into()))?;
                 store.transaction(|store| {
@@ -247,6 +253,7 @@ impl<E: Executor> Scheduler<E> {
                     let running = store.has_running_run(&task.id)?;
                     let run = ScheduledRun { id: run_id()?, task_id: task.id.clone(), due_at: due, started_at: now, finished_at: running.then_some(now), status: if running { "skipped" } else { "running" }.into(), delayed: startup, output: None, error: None };
                     store.insert_scheduled_run(&run)?;
+                    skipped = running;
                     task.next_run_at = schedule.next_after(instant).map(|d| d.timestamp());
                     store.update_scheduled_task(&task)?;
                     Ok((!running).then_some((task, run.id)))
@@ -256,6 +263,7 @@ impl<E: Executor> Scheduler<E> {
                 Ok(claimed) => claimed,
                 Err(error) => { eprintln!("scheduler: claim {}: {error}", candidate.id); continue; }
             };
+            if skipped { self.executor.schedule_changed(); }
             if let Some((task, id)) = claimed {
                 let executor = self.executor.clone();
                 let store = self.store.clone();
@@ -309,19 +317,20 @@ impl<E: Executor> Scheduler<E> {
                     });
                     if let Err(error) = finish_result {
                         eprintln!("scheduler: finish {}: {error}", task.id);
-                        if let Err(retry_error) = store_guard.finish_scheduled_run(&id, finished, "failed", None, Some(&error.to_string())) {
-                            eprintln!("scheduler: mark run {id} failed: {retry_error}");
-                        }
+                        let retried = store_guard.finish_scheduled_run(&id, finished, "failed", None, Some(&error.to_string()));
+                        if let Err(retry_error) = &retried { eprintln!("scheduler: mark run {id} failed: {retry_error}"); }
+                        drop(store_guard);
+                        if retried.is_ok() { executor.schedule_changed(); }
                         return Err(error);
                     }
                     drop(store_guard);
                     if let Some(item) = attention { executor.attention_changed(&item, resolved); }
                     let text = match &outcome { Ok(text) | Err(text) => text };
-                    if let Some(note) = executor.deliver(&task, &id, text) {
-                        let store = store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into()))?;
-                        store.append_scheduled_run_note(&id, &note)?;
-                    }
-                    Ok::<(), Error>(())
+                    let note_result = if let Some(note) = executor.deliver(&task, &id, text) {
+                        store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into())).and_then(|store| store.append_scheduled_run_note(&id, &note))
+                    } else { Ok(()) };
+                    executor.schedule_changed();
+                    note_result
                     }.await;
                     active.lock().unwrap().remove(&run_id);
                     result
@@ -362,7 +371,7 @@ async fn run_with_wake<E: Executor>(scheduler: Scheduler<E>, clock: impl Fn() ->
         let wait = scheduler.store.lock().ok().and_then(|store| store.list_scheduled_tasks().ok()).and_then(|tasks| tasks.into_iter().filter(|t| t.enabled).filter_map(|t| t.next_run_at).min()).map(|next| next.saturating_sub(now).max(1) as u64).unwrap_or(30).min(30);
         tokio::select! {
             _ = stop.changed() => break,
-            _ = wake.notified() => {},
+            _ = wake.notified() => { scheduler.executor.schedule_changed(); },
             _ = tokio::time::sleep(Duration::from_secs(wait)) => {},
             Some(result) = executions.join_next(), if !executions.is_empty() => log_execution(result),
         }
