@@ -14,6 +14,29 @@ use std::{
 };
 
 #[tokio::test]
+async fn desktop_open_checks_screen_and_presence() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, _control, node) = session_fixture().await;
+    async fn open(path: &std::path::Path) -> serde_json::Value {
+        let mut socket = tokio::net::UnixStream::connect(path).await.unwrap();
+        socket.write_all(b"{\"id\":1,\"op\":\"desktop\",\"action\":\"open\",\"node\":\"node\"}\n").await.unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(3), BufReader::new(socket).read_line(&mut line)).await.unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+    let path = tmp.path().join("state/operator.sock");
+    assert_eq!(open(&path).await["error"]["code"], "no_screen");
+    drop(node);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while store.get_node("node").unwrap().status != NodeStatus::Offline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(open(&path).await["error"]["code"], "offline");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn desktop_open_rejects_unknown_node() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (tmp, _store, server, _control) = chat_fixture().await;

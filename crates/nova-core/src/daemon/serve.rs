@@ -815,6 +815,7 @@ fn next_accept_delay(delay: Duration, success: bool) -> Duration {
 }
 
 pub(crate) struct SessionEntry {
+    pub(crate) screen: Option<nova_proto::Screen>,
     pub(crate) sender: mpsc::Sender<Envelope>,
     pub(crate) replaced: Arc<Notify>,
     pub(crate) revoked: Arc<Notify>,
@@ -1351,6 +1352,7 @@ async fn connection(
         guard.1.insert(
             id.clone(),
             SessionEntry {
+                screen: caps.and_then(|caps| caps.screen),
                 sender,
                 replaced: replaced.clone(),
                 revoked: revoked.clone(),
@@ -3953,7 +3955,7 @@ mod tests {
             let (old, _old_rx) = mpsc::channel(1);
             let (current, _current_rx) = mpsc::channel(1);
             let mut sessions = HashMap::new();
-            sessions.insert("parent".into(), SessionEntry { sender: current.clone(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), announced: HashSet::new(), child_online: mpsc::unbounded_channel().0 });
+            sessions.insert("parent".into(), SessionEntry { screen: None, sender: current.clone(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), announced: HashSet::new(), child_online: mpsc::unbounded_channel().0 });
             let report = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"report","node":"parent/wsl","type":"inventory.report","ref":null,"payload":{"hostname":"wsl","os":"linux","os_version":"1","arch":"x","user":"u","cpu_cores":1,"ram_total_bytes":2,"disk_total_bytes":3,"ips":[],"tools":[]}}).to_string()).unwrap();
             assert!(session_inbound(&store, &sessions, &old.downgrade(), "parent", &report).is_none());
             assert_eq!(store.get_node("parent/wsl").unwrap().status, NodeStatus::Offline);

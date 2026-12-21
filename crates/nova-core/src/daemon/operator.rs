@@ -287,7 +287,11 @@ mod server {
                                 match guard.0.get_node(node) {
                                     Err(storage::Error::NotFound { .. }) => serde_json::json!({"id":id,"ok":false,"error":{"code":"not_found","message":format!("node not found: {node}")}}),
                                     Err(_) => serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"store unavailable"}}),
-                                    Ok(_) => serde_json::json!({"id":id,"ok":false,"error":{"code":"unsupported","message":"desktop control unavailable"}}),
+                                    Ok(_) => match guard.1.get(node).filter(|session| !session.sender.is_closed()) {
+                                        None => serde_json::json!({"id":id,"ok":false,"error":{"code":"offline","message":"node is offline"}}),
+                                        Some(session) if session.screen.is_none() => serde_json::json!({"id":id,"ok":false,"error":{"code":"no_screen","message":"node has no screen"}}),
+                                        Some(_) => serde_json::json!({"id":id,"ok":false,"error":{"code":"unsupported","message":"desktop control unavailable"}}),
+                                    },
                                 }
                             }
                             Ok(_) => serde_json::json!({"id":id,"ok":false,"error":{"code":"unsupported","message":"desktop control unavailable"}}),
