@@ -103,6 +103,54 @@ fn run(name: &str, args: Value, response: Option<Value>) -> (Value, Option<Value
 }
 
 #[test]
+fn email_tools_require_brain_environment() {
+    for enabled in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nova"));
+        command.arg("mcp").env_remove("NOVA_BRAIN_TOKEN");
+        if enabled { command.env("NOVA_BRAIN_TOKEN", "test-token"); }
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+        let out = wait_with_deadline(child);
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let tools = value["result"]["tools"].as_array().unwrap();
+        for name in ["email_accounts", "email_search", "email_read", "email_send", "email_reply"] {
+            assert_eq!(tools.iter().any(|tool| tool["name"] == name), enabled, "{name}");
+        }
+    }
+}
+
+#[test]
+fn email_tools_forward_token_and_validate() {
+    for (name, args, action, extra) in [
+        ("email_accounts", json!({}), "accounts_list", json!({})),
+        ("email_search", json!({"account_id":"a","limit":50}), "search", json!({"folder":"INBOX"})),
+        ("email_read", json!({"account_id":"a","folder":"INBOX","uid":1}), "read", json!({})),
+        ("email_send", json!({"account_id":"a","to":["a@b"],"subject":"hi","body":"hello"}), "send_request", json!({})),
+        ("email_reply", json!({"account_id":"a","folder":"INBOX","uid":1,"body":"hello"}), "reply_request", json!({})),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut line = String::new(); BufReader::new(&socket).read_line(&mut line).unwrap();
+            writeln!(socket, "{}", json!({"id":1,"ok":true,"result":"ok"})).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        });
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nova")).args(["--state-dir", dir.path().to_str().unwrap(), "mcp"]).env("NOVA_BRAIN_TOKEN", "test-token").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+        let out = wait_with_deadline(child); assert_eq!(out.status.code(), Some(0)); assert!(out.stderr.is_empty());
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap(); assert_eq!(value["result"]["structuredContent"], json!({"result":"ok"}));
+        let mut expected = args; expected["id"] = json!(1); expected["op"] = json!("email"); expected["actor"] = json!("mcp"); expected["action"] = json!(action); expected["brain_token"] = json!("test-token");
+        expected.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert_eq!(server.join().unwrap(), expected);
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_nova")).args(["mcp", "--allow-email"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2)); assert!(out.stdout.is_empty());
+}
+
+#[test]
 fn session_tools_forward_gate_and_validate() {
     for (name, args, payload) in [
         ("session_list", json!({"node":"n"}), json!({"sessions":[]})),

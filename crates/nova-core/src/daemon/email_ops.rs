@@ -68,6 +68,25 @@ fn service<F: MailFactory>(factory: &F, email: &EmailStore<'_>, a: &EmailAccount
     Ok(MailService::new(transport, Permissions { read: a.can_read, send: a.can_send, reply: a.can_reply }, &a.address))
 }
 
+/// Operator email access is restricted independently of the caller-supplied actor.
+pub fn operator_forbidden(v: &Value, expected: &str) -> Option<Value> {
+    let supplied = v.get("brain_token").and_then(Value::as_str).unwrap_or("").as_bytes();
+    let expected = expected.as_bytes();
+    let mut difference = supplied.len() ^ expected.len();
+    for (i, byte) in expected.iter().enumerate() {
+        difference |= usize::from(std::hint::black_box(*byte) ^ std::hint::black_box(supplied.get(i).copied().unwrap_or(0)));
+    }
+    if difference != 0 || expected.is_empty() || matches!(v["action"].as_str(), Some("accounts_create" | "accounts_update" | "accounts_delete" | "accounts_test")) {
+        Some(json!({"id":v.get("id"),"ok":false,"error":{"code":"forbidden","message":"El correo solo está disponible para Nova"}}))
+    } else { None }
+}
+
+/// The factory supplies a transport per account, permitting tests to inject a fake.
+pub async fn operator_request<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v: &Value, token: &str, now: i64) -> Value {
+    if let Some(response) = operator_forbidden(v, token) { return response; }
+    request(store, dir, factory, v, "mcp", now).await
+}
+
 /// The factory supplies a transport per account, permitting tests to inject a fake.
 pub async fn request<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v: &Value, actor: &str, now: i64) -> Value {
     let id = v.get("id").cloned().unwrap_or(Value::Null);

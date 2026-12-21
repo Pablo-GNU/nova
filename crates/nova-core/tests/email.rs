@@ -27,6 +27,75 @@ impl nova_core::daemon::email_ops::MailFactory for FakeFactory {
     async fn test_connection(&self, _: &EmailStore<'_>, _: &EmailAccount) -> Result<(), nova_core::daemon::email_ops::MailError> { Ok(()) }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn operator_socket_hides_email_and_rejects_untrusted_requests() {
+    use nova_core::daemon::{email_ops, init, serve::{self, Config}};
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let mut account = input(); account.account.can_send = true;
+    EmailStore::new(&store, &dir).create(&account).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let pending = email_ops::request(&store, &dir, &FakeFactory, &json!({"action":"send_request","account_id":"one","to":["to@example.com"],"subject":"private subject","body":"private message"}), "mcp", now).await;
+    let id = pending["attention_id"].as_i64().unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    async fn request(dir: &std::path::Path, value: Value) -> Value {
+        let mut socket = tokio::net::UnixStream::connect(dir.join("operator.sock")).await.unwrap();
+        socket.write_all(format!("{value}\n").as_bytes()).await.unwrap();
+        let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap(); serde_json::from_str(&line).unwrap()
+    }
+    for actor in ["operator", "mcp", "control", "other"] {
+        for action in ["accounts_list", "search", "read", "send_request", "reply_request", "accounts_create", "accounts_update", "accounts_delete", "accounts_test"] {
+            for token in [None, Some("wrong")] {
+                let mut v = json!({"id":7,"op":"email","actor":actor,"action":action});
+                if let Some(token) = token { v["brain_token"] = json!(token); }
+                assert_eq!(request(&dir, v).await, json!({"id":7,"ok":false,"error":{"code":"forbidden","message":"El correo solo está disponible para Nova"}}));
+            }
+        }
+    }
+    for all in [false, true] {
+        let response = request(&dir, json!({"id":1,"op":"attention","action":"list","all":all})).await;
+        assert_eq!(response["items"], json!([])); assert_eq!(response["counts"]["attention"], 0);
+    }
+    for action in ["resolve", "dismiss"] {
+        let response = request(&dir, json!({"id":1,"op":"attention","action":action,"attention_id":id})).await;
+        assert_eq!(response["error"]["code"], "forbidden");
+    }
+    assert!(store.get_attention(id).unwrap().resolved_at.is_none());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn operator_email_token_gate_and_fake_transport() {
+    use nova_core::daemon::email_ops;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let mut account = input(); account.account.can_send = true;
+    EmailStore::new(&store, dir.path()).create(&account).unwrap();
+    let before = store.list_audit().unwrap().len();
+    for actor in ["operator", "mcp", "control", "other"] {
+        for action in ["accounts_list", "search", "read", "send_request", "reply_request", "accounts_create", "accounts_update", "accounts_delete", "accounts_test"] {
+            for token in [None, Some("wrong")] {
+                let mut v = json!({"id":7,"actor":actor,"action":action,"account_id":"one"});
+                if let Some(token) = token { v["brain_token"] = json!(token); }
+                assert_eq!(email_ops::operator_request(&store, dir.path(), &FakeFactory, &v, "correct", 100).await, json!({"id":7,"ok":false,"error":{"code":"forbidden","message":"El correo solo está disponible para Nova"}}));
+            }
+        }
+        for action in ["accounts_create", "accounts_update", "accounts_delete", "accounts_test"] {
+            let v = json!({"id":7,"actor":actor,"action":action,"brain_token":"correct","account_id":"one"});
+            assert_eq!(email_ops::operator_request(&store, dir.path(), &FakeFactory, &v, "correct", 100).await["error"]["code"], "forbidden");
+        }
+    }
+    assert_eq!(store.list_audit().unwrap().len(), before);
+    assert_eq!(EmailStore::new(&store, dir.path()).list().unwrap(), vec![account.account]);
+    let v = json!({"id":7,"actor":"operator","action":"search","brain_token":"correct","account_id":"one","folder":"INBOX"});
+    assert_eq!(email_ops::operator_request(&store, dir.path(), &FakeFactory, &v, "correct", 100).await, json!({"id":7,"ok":true,"messages":[]}));
+}
+
 #[tokio::test]
 async fn email_requests_require_confirmation_and_mcp_cannot_manage_accounts() {
     use nova_core::daemon::email_ops;

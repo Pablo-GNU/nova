@@ -223,6 +223,7 @@ pub(super) mod server {
         desktop: Arc<Mutex<DesktopState>>,
         schedule_wake: Arc<tokio::sync::Notify>,
         state_dir: std::path::PathBuf,
+        brain_token: String,
     ) {
         match stream.peer_cred() {
             Ok(cred) if same_uid(cred.uid(), rustix::process::geteuid().as_raw()) => {}
@@ -248,16 +249,14 @@ pub(super) mod server {
                 line.len() - usize::from(line.last() == Some(&b'\n')) > MAX_REQUEST_BYTES;
             if !too_large {
                 if let Ok(value) = serde_json::from_slice::<Value>(&line) {
-                    if value
+                    let op = value.get("op").and_then(|op| serde_json::from_value::<Op>(op.clone()).ok());
+                    if op != Some(Op::Email) && value
                         .get("actor")
                         .is_some_and(|actor| !matches!(actor.as_str(), Some("operator" | "mcp")))
                     {
                         let _ = write_json(&mut writer, &serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"invalid","message":"invalid actor"}})).await;
                         break;
                     }
-                    let op = value
-                        .get("op")
-                        .and_then(|op| serde_json::from_value::<Op>(op.clone()).ok());
                     if op == Some(Op::Speech) {
                         speech_request(value, &speech, &mut writer, &mut shutdown).await;
                         break;
@@ -273,7 +272,12 @@ pub(super) mod server {
                         break;
                     }
                     if op == Some(Op::Email) {
+                        if let Some(response) = super::super::email_ops::operator_forbidden(&value, &brain_token) {
+                            let _ = write_json(&mut writer, &response).await;
+                            break;
+                        }
                         let dir = state_dir.clone();
+                        let token = brain_token.clone();
                         let request = value.clone();
                         let handle = tokio::runtime::Handle::current();
                         let response = tokio::task::spawn_blocking(move || {
@@ -281,8 +285,7 @@ pub(super) mod server {
                                 Ok(store) => store,
                                 Err(_) => return serde_json::json!({"id":request.get("id"),"ok":false,"error":{"code":"internal","message":"Almacenamiento no disponible"}}),
                             };
-                            let actor = request.get("actor").and_then(Value::as_str).unwrap_or("operator");
-                            handle.block_on(super::super::email_ops::request(&store, &dir, &super::super::email_ops::NetworkFactory, &request, actor, now()))
+                            handle.block_on(super::super::email_ops::operator_request(&store, &dir, &super::super::email_ops::NetworkFactory, &request, &token, now()))
                         }).await.unwrap_or_else(|_| serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"internal","message":"Operación de correo fallida"}}));
                         if let Some(id) = response["attention_id"].as_i64() {
                             if let Ok(guard) = shared.lock() {
@@ -379,16 +382,27 @@ pub(super) mod server {
                         .as_bool()
                         .ok_or_else(|| storage::Error::InvalidState("invalid all".into()))?,
                 };
-                let result = attention::list(shared, all)?;
-                Ok(
-                    serde_json::json!({"id":id,"ok":true,"items":result["items"],"counts":result["counts"]}),
-                )
+                let mut result = attention::list(shared, all)?;
+                let private = |item: &Value| item["session"].as_str().is_some_and(|s| s.starts_with("nova.email.confirm:"));
+                if let Some(items) = result["items"].as_array_mut() { items.retain(|item| !private(item)); }
+                let guard = shared.lock().map_err(|_| ServiceError { code: "internal".into(), message: "store unavailable".into() })?;
+                let open = guard.0.list_attention(true)?;
+                let count = |kind: &str| open.iter().filter(|item| !item.session.starts_with("nova.email.confirm:") && item.kind == kind).count();
+                let needs_you = count("needs_you"); let failed = count("failed");
+                result["counts"] = serde_json::json!({"needs_you":needs_you,"failed":failed,"finished":count("finished"),"notice":count("notice"),"attention":needs_you+failed});
+                Ok(serde_json::json!({"id":id,"ok":true,"items":result["items"],"counts":result["counts"]}))
             }
             "resolve" | "dismiss" => {
                 let item_id = request
                     .get("attention_id")
                     .and_then(Value::as_i64)
                     .ok_or_else(|| storage::Error::InvalidState("missing attention id".into()))?;
+                {
+                    let guard = shared.lock().map_err(|_| ServiceError { code: "internal".into(), message: "store unavailable".into() })?;
+                    if guard.0.get_attention(item_id).is_ok_and(|item| item.session.starts_with("nova.email.confirm:")) {
+                        return Err(ServiceError { code: "forbidden".into(), message: "El correo solo está disponible para Nova".into() });
+                    }
+                }
                 let note = match request.get("note") {
                     None | Some(Value::Null) => None,
                     Some(v) => Some(
