@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 enum TicketState { Queued, Pending, Granted(String), Denied, Cancelled, TimedOut, Failed { code: String, message: String } }
-struct Slot { state: TicketState, notify: Arc<tokio::sync::Notify> }
+struct Slot { secret: String, state: TicketState, notify: Arc<tokio::sync::Notify> }
 
 pub(crate) struct DesktopState {
     tickets: std::collections::HashMap<u64, Slot>,
@@ -290,7 +290,7 @@ pub(super) async fn desktop_request(request: Value, shared: &Shared, desktop: &A
         let response = match desktop.lock() {
             Ok(state) => {
                 let (pending, sessions) = state.sessions.list();
-                let queue = state.sessions.queue().into_iter().map(|(entry, position)| serde_json::json!({"ticket":entry.ticket,"node":entry.node,"controller":entry.controller,"position":position})).collect::<Vec<_>>();
+                let queue = state.sessions.queue().into_iter().map(|(entry, position)| serde_json::json!({"node":entry.node,"controller":entry.controller,"position":position})).collect::<Vec<_>>();
                 serde_json::json!({"id":id,"ok":true,"pending":pending.into_iter().map(|(node, request_id)| serde_json::json!({"node":node,"request_id":request_id})).collect::<Vec<_>>(),"sessions":sessions.into_iter().map(|(node, session_id)| serde_json::json!({"node":node,"session_id":session_id})).collect::<Vec<_>>(),"queue":queue})
             }
             Err(_) => failure("internal", "desktop state unavailable"),
@@ -299,14 +299,14 @@ pub(super) async fn desktop_request(request: Value, shared: &Shared, desktop: &A
         return;
     }
     if action == "dequeue" {
-        let response = match request["ticket"].as_u64() {
+        let response = match request["ticket"].as_str() {
             None => failure("invalid", "missing ticket"),
             Some(ticket) => match desktop.lock() {
-                Ok(mut state) => match state.sessions.dequeue(ticket) {
-                    Ok(Event::Cancelled { node, .. }) => {
-                        set_ticket(&mut state, ticket, TicketState::Cancelled);
+                Ok(mut state) => match state.tickets.iter().find_map(|(id, slot)| (slot.secret == ticket).then_some(*id)).ok_or(()).and_then(|id| state.sessions.dequeue(id).map_err(|_| ())) {
+                    Ok(Event::Cancelled { node, request_id }) => {
+                        set_ticket(&mut state, request_id, TicketState::Cancelled);
                         desktop_changed(shared, &state);
-                        if let Err(error) = audit_desktop(shared, &request, "dequeue", Some(&node), serde_json::json!({"ticket":ticket})) { eprintln!("desktop dequeue audit: {error}"); }
+                        if let Err(error) = audit_desktop(shared, &request, "dequeue", Some(&node), serde_json::json!({})) { eprintln!("desktop dequeue audit: {error}"); }
                         serde_json::json!({"id":id,"ok":true})
                     }
                     _ => failure("no_request", "request not found"),
@@ -318,36 +318,33 @@ pub(super) async fn desktop_request(request: Value, shared: &Shared, desktop: &A
         return;
     }
     if action == "wait" {
-        let Some(ticket) = request["ticket"].as_u64() else { let _ = write_json(writer, &failure("invalid", "missing ticket")).await; return; };
+        let Some(secret) = request["ticket"].as_str() else { let _ = write_json(writer, &failure("invalid", "missing ticket")).await; return; };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(110);
         loop {
             let (response, notify) = match desktop.lock() {
-                Ok(mut state) => {
-                    if state.tickets.get(&ticket).is_some_and(|slot| matches!(slot.state, TicketState::Granted(_))) {
-                        let slot = state.tickets.remove(&ticket).expect("granted ticket exists");
-                        slot.notify.notify_waiters();
-                        let TicketState::Granted(token) = slot.state else { unreachable!() };
-                        (Some(serde_json::json!({"id":id,"ok":true,"token":token})), None)
-                    } else { match state.tickets.get(&ticket) {
-                        None => (Some(failure("no_request", "request not found")), None),
-                        Some(slot) => {
-                            let response = match &slot.state {
-                                TicketState::Queued | TicketState::Pending => None,
-                                TicketState::Granted(_) => unreachable!(),
-                                TicketState::Denied => Some(failure("denied", "desktop request denied")),
-                                TicketState::Cancelled => Some(failure("cancelled", "desktop request cancelled")),
-                                TicketState::TimedOut => Some(failure("timed_out", "desktop request timed out")),
-                                TicketState::Failed { code, message } => Some(failure(code, message)),
-                            };
-                            let mut notified = Box::pin(slot.notify.clone().notified_owned());
-                            notified.as_mut().enable();
-                            (response, Some(notified))
-                        }
-                    }}
+                Ok(mut state) => match state.tickets.iter().find_map(|(id, slot)| (slot.secret == secret).then_some(*id)) {
+                    None => (Some(failure("no_request", "request not found")), None),
+                    Some(ticket) => {
+                        let slot = &state.tickets[&ticket];
+                        let response = match &slot.state {
+                            TicketState::Queued | TicketState::Pending if tokio::time::Instant::now() < deadline => None,
+                            TicketState::Queued | TicketState::Pending => Some(serde_json::json!({"id":id,"ok":true,"queued":true,"position":state.sessions.queue().iter().find_map(|(entry, pos)| (entry.ticket == ticket).then_some(*pos)).unwrap_or(1)})),
+                            TicketState::Granted(token) => Some(serde_json::json!({"id":id,"ok":true,"token":token})),
+                            TicketState::Denied => Some(failure("denied", "desktop request denied")),
+                            TicketState::Cancelled => Some(failure("cancelled", "desktop request cancelled")),
+                            TicketState::TimedOut => Some(failure("timed_out", "desktop request timed out")),
+                            TicketState::Failed { code, message } => Some(failure(code, message)),
+                        };
+                        let terminal = matches!(slot.state, TicketState::Denied | TicketState::Cancelled | TicketState::TimedOut | TicketState::Failed { .. });
+                        let mut notified = Box::pin(slot.notify.clone().notified_owned()); notified.as_mut().enable();
+                        if terminal { if let Some(slot) = state.tickets.remove(&ticket) { slot.notify.notify_waiters(); } }
+                        (response, Some(notified))
+                    }
                 },
                 Err(_) => (Some(failure("internal", "desktop state unavailable")), None),
             };
             if let Some(response) = response { let _ = write_json(writer, &response).await; return; }
-            if let Some(notify) = notify { tokio::select! { _ = shutdown.changed() => return, _ = notify => {} } }
+            if let Some(notify) = notify { tokio::select! { _ = shutdown.changed() => return, _ = tokio::time::sleep_until(deadline) => {}, _ = notify => {} } }
         }
     }
     if action == "answer" {
@@ -392,9 +389,14 @@ pub(super) async fn desktop_request(request: Value, shared: &Shared, desktop: &A
     let pending = match desktop.lock() {
         Ok(mut state) => match state.sessions.request_or_queue(node, request["controller"].as_str().unwrap_or("operator"), request["actor"].as_str().unwrap_or("operator"), Instant::now()) {
             Ok((ticket, Event::Queued { position, .. })) => {
-                state.tickets.insert(ticket, Slot { state: TicketState::Queued, notify: Arc::new(tokio::sync::Notify::new()) });
+                let mut bytes = [0u8; 16];
+                if getrandom::fill(&mut bytes).is_err() { let _ = state.sessions.dequeue(ticket); Err(failure("internal", "ticket generation failed")) } else {
+                let secret: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                if state.tickets.values().any(|slot| slot.secret == secret) { let _ = state.sessions.dequeue(ticket); Err(failure("internal", "ticket generation failed")) } else {
+                state.tickets.insert(ticket, Slot { secret: secret.clone(), state: TicketState::Queued, notify: Arc::new(tokio::sync::Notify::new()) });
                 if let Err(error) = audit_desktop(shared, &request, "enqueue", Some(node), serde_json::json!({"ticket":ticket,"position":position})) { eprintln!("desktop enqueue audit: {error}"); }
-                Err(serde_json::json!({"id":id,"ok":true,"queued":true,"ticket":ticket,"position":position}))
+                Err(serde_json::json!({"id":id,"ok":true,"queued":true,"ticket":secret,"position":position}))
+                }}
             },
             Ok((request_id, event)) => {
                 let Event::Requested { node, controller_label, .. } = event else { unreachable!() };
@@ -686,7 +688,9 @@ async fn desktop_act(request: &Value, shared: &Shared, desktop: &Arc<Mutex<Deskt
     let kind = request["request"]["type"].as_str().unwrap_or("");
     let session = desktop.lock().map_err(|_| ()).map(|mut state| {
         let token = request["token"].as_str();
-        if kind == "desktop.exec" { state.sessions.authorize_exec(node, token, Instant::now()) } else { state.sessions.authorize(node, token, Instant::now()) }
+        let result = if kind == "desktop.exec" { state.sessions.authorize_exec(node, token, Instant::now()) } else { state.sessions.authorize(node, token, Instant::now()) };
+        if result.is_ok() { state.tickets.retain(|_, slot| !matches!(&slot.state, TicketState::Granted(granted) if Some(granted.as_str()) == token)); }
+        result
     });
     let session = match session {
         Ok(Ok(session)) => session.to_string(),

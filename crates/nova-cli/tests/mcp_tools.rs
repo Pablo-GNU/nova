@@ -277,13 +277,13 @@ fn session_read_rejects_invalid_max() {
 
 #[test]
 fn desktop_queue_and_wait_tools() {
-    let (result, requests) = mutating("desktop_open", json!({"node":"n","purpose":"test"}), "--allow-desktop", vec![vec![json!({"id":1,"ok":true,"queued":true,"ticket":7,"position":1})]]);
+    let (result, requests) = mutating("desktop_open", json!({"node":"n","purpose":"test"}), "--allow-desktop", vec![vec![json!({"id":1,"ok":true,"queued":true,"ticket":"abcdef","position":1})]]);
     assert_eq!(requests.len(), 1);
-    assert_eq!(result["structuredContent"], json!({"queued":true,"ticket":7,"position":1,"message":"en cola, posición 1; llama a desktop_wait con este ticket"}));
-    let (result, requests) = mutating("desktop_wait", json!({"ticket":7}), "--allow-desktop", vec![vec![json!({"id":1,"ok":true,"queued":true})], vec![json!({"id":1,"ok":true,"token":"s"})]]);
+    assert_eq!(result["structuredContent"], json!({"queued":true,"ticket":"abcdef","position":1,"message":"en cola, posición 1; llama a desktop_wait con este ticket"}));
+    let (result, requests) = mutating("desktop_wait", json!({"ticket":"abcdef"}), "--allow-desktop", vec![vec![json!({"id":1,"ok":true,"queued":true})], vec![json!({"id":1,"ok":true,"token":"s"})]]);
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0]["action"], "wait");
-    assert_eq!(requests[0]["ticket"], 7);
+    assert_eq!(requests[0]["ticket"], "abcdef");
     assert_eq!(result["structuredContent"], json!({"token":"s"}));
 }
 

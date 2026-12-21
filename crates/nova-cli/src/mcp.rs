@@ -84,7 +84,7 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
         let strings = json!({"type":"array","items":{"type":"string"}});
         for (name, description, properties, required) in [
             ("desktop_open", "The user confirms on their control app; this call waits up to 2 minutes. Returns a session token needed by every other desktop tool. A purple border shows on the screen while active.", json!({"node":node,"purpose":string}), json!(["node","purpose"])),
-            ("desktop_wait", "Wait for a queued desktop ticket and return its session token.", json!({"ticket":{"type":"integer","minimum":1}}), json!(["ticket"])),
+            ("desktop_wait", "Wait for a queued desktop ticket and return its session token.", json!({"ticket":{"type":"string"}}), json!(["ticket"])),
             ("desktop_screenshot", "Capture the screen as a PNG image.", json!({"node":node,"token":token,"max_dim":{"type":"integer","minimum":1},"display":{"type":"integer","minimum":0}}), json!(["node","token"])),
             ("desktop_click", "Move to coordinates and click; the two actions are not atomic.", json!({"node":node,"token":token,"x":integer,"y":integer,"button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":10}}), json!(["node","token","x","y"])),
             ("desktop_move", "Move the pointer.", json!({"node":node,"token":token,"x":integer,"y":integer}), json!(["node","token","x","y"])),
@@ -457,7 +457,7 @@ fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Va
             continue;
         };
         let valid = match *key {
-            "ticket" => value.as_u64().is_some_and(|v| v > 0),
+            "ticket" => value.as_str().is_some_and(|v| !v.is_empty()),
             "x" | "y" => value.as_i64().is_some_and(|v| i32::try_from(v).is_ok()),
             "display" => value.as_u64().is_some_and(|v| u32::try_from(v).is_ok()),
             "max_dim" | "count" => value.as_u64().is_some_and(|v| v > 0 && u32::try_from(v).is_ok()),
@@ -520,7 +520,7 @@ fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Va
         return Ok(result.get("result").cloned().unwrap_or(json!({"ok":true})));
     }
     match name {
-        "desktop_open" if response["queued"] == true => Ok(json!({"queued":true,"ticket":response["ticket"].as_u64().ok_or("missing ticket")?,"position":response["position"].as_u64().ok_or("missing position")?,"message":format!("en cola, posición {}; llama a desktop_wait con este ticket", response["position"])})),
+        "desktop_open" if response["queued"] == true => Ok(json!({"queued":true,"ticket":response["ticket"].as_str().ok_or("missing ticket")?,"position":response["position"].as_u64().ok_or("missing position")?,"message":format!("en cola, posición {}; llama a desktop_wait con este ticket", response["position"])})),
         "desktop_open" | "desktop_wait" => Ok(json!({"token":response["token"].as_str().ok_or("missing token")?})),
         "desktop_close" => Ok(json!({"closed":true})),
         "desktop_exec" => Ok(json!({"result":response.get("result").ok_or("missing exec result")?,"streams":response.get("streams").ok_or("missing exec streams")?})),
