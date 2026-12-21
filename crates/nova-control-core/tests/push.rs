@@ -42,6 +42,20 @@ async fn fake_core_push_and_presence() {
         let mut session = acceptor.accept(tcp).await.unwrap();
         session.serve_hello(&HelloPolicy::default()).await.unwrap();
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlAttentionList(_))));
+        let Event::Message(desktop_list) = session.next().await.unwrap() else { panic!("expected desktop list") };
+        assert!(matches!(desktop_list.message, Message::ControlDesktopList(_)));
+        let desktop = nova_proto::ControlDesktopChanged { pending: vec![nova_proto::ControlDesktopPending { request_id: 7, node: "n".into(), controller: "Nova".into(), expires_ms: 12345 }], active: vec![] };
+        let mut desktop_updates = client.subscribe_desktop();
+        session.send(&Envelope::new("desktop-list", "core", Some(desktop_list.id), Message::ControlDesktopChanged(desktop.clone()))).await.unwrap();
+        desktop_updates.changed().await.unwrap();
+        assert_eq!(client.desktop_snapshot(), desktop);
+        let (answer, ()) = tokio::join!(client.desktop_answer(7, true), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected desktop answer") };
+            assert_eq!(request.message, Message::ControlDesktopAnswer(nova_proto::ControlDesktopAnswer { request_id: 7, accept: true }));
+            session.send(&Envelope::new("desktop-answer", "core", Some(request.id), Message::ControlDesktopChanged(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![] }))).await.unwrap();
+        });
+        answer.unwrap();
+        assert!(client.desktop_snapshot().pending.is_empty());
         let mut state = client.connection_state();
         while !matches!(*state.borrow_and_update(), ConnState::Connected) { state.changed().await.unwrap(); }
         session.send(&Envelope::new("push", "core", None, Message::ControlChatPush(ControlChatPush { chat_id: "id".into(), kind: ControlChatPushKind::Delta, text: Some("hi".into()), aborted: None, code: None, message: None, origin: ControlChatOrigin::Nova, asks: None }))).await.unwrap();

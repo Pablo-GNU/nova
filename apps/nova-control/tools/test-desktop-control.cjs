@@ -32,5 +32,12 @@ class Element {
   handlers['desktop-changed']({payload:{pending:[],active:[]}});
   assert.equal(elements['desktop-banner'].hidden,true);
   assert.ok(view);
+  const retryElements=Object.fromEntries(ids.map(id=>[id,new Element()]));
+  const retryHandlers={};
+  await mount({getElementById:id=>retryElements[id],createElement:()=>new Element(),addEventListener(){}},
+    {snapshot:async()=>{throw Error('Sin conexión');}}, async(name,cb)=>{retryHandlers[name]=cb;}, {interval:()=>{}});
+  assert.match(retryElements['desktop-status'].textContent,/Sin conexión/);
+  retryHandlers['desktop-changed']({payload:{pending:[],active:[]}});
+  assert.equal(retryElements['desktop-status'].textContent,'');
   console.log('desktop control snapshot and actions passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

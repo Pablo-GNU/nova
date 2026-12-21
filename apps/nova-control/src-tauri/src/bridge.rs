@@ -30,6 +30,21 @@ pub async fn attention_answer(app: tauri::AppHandle, attention_id: i64, value: S
 }
 
 #[tauri::command]
+pub async fn desktop_answer(app: tauri::AppHandle, request_id: u64, accept: bool) -> Result<(), String> {
+    client(&app)?.desktop_answer(request_id, accept).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn desktop_stop(app: tauri::AppHandle, node: Option<String>) -> Result<(), String> {
+    client(&app)?.desktop_stop(node).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn desktop_snapshot(app: tauri::AppHandle) -> Result<Value, String> {
+    Ok(json!(client(&app)?.desktop_snapshot()))
+}
+
+#[tauri::command]
 pub async fn attention_dismiss(app: tauri::AppHandle, attention_id: i64) -> Result<(), String> {
     let dismiss = true;
     client(&app)?.attention_resolve(attention_id, None, dismiss).await.map_err(|e| e.to_string())
@@ -384,6 +399,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             .map_err(|e| e.to_string())?,
     );
     let mut changes = client.subscribe_attention();
+    let mut desktop = client.subscribe_desktop();
     let mut pushes = client.subscribe_chat_push();
     let mut turns = client.subscribe_turns();
     let mut conversations = client.subscribe_conversation();
@@ -392,6 +408,24 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let mut voice = client.subscribe_voice();
     let mut connection = client.connection_state();
     *app.state::<Bridge>().client.lock().unwrap() = Some(client.clone());
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut previous = HashSet::new();
+        loop {
+            let snapshot = desktop.borrow_and_update().clone();
+            #[cfg(desktop)]
+            for request in snapshot.pending.iter().filter(|request| !previous.contains(&request.request_id)) {
+                super::show_main(&handle);
+                let body = format!("{} quiere controlar {}", request.controller, request.node);
+                if let Err(error) = handle.notification().builder().title("Nova").body(&body).show() {
+                    eprintln!("No se pudo mostrar la notificación: {error}");
+                }
+            }
+            previous = snapshot.pending.iter().map(|request| request.request_id).collect::<HashSet<_>>();
+            publish(&handle, "desktop-changed", json!(snapshot));
+            if desktop.changed().await.is_err() { break; }
+        }
+    });
     let handle = app.clone();
     let voice_client = client.clone();
     tauri::async_runtime::spawn(async move {

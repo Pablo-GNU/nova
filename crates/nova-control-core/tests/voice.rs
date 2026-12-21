@@ -52,6 +52,7 @@ async fn voice_roundtrip() {
         assert_eq!(caps.audio_in.unwrap(), AudioIn { codecs: vec!["pcm16".into()], sample_rates: vec![16000], channels: 1, frame_ms: vec![20] });
         assert_eq!(caps.audio_out.unwrap(), AudioOut { codecs: vec!["pcm16".into()], sample_rates: vec![16000], channels: 1 });
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlAttentionList(_))));
+        assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlDesktopList(_))));
         let mut state = client.connection_state();
         while !matches!(*state.borrow_and_update(), ConnState::Connected) { state.changed().await.unwrap(); }
         let (listen, ()) = tokio::join!(client.listen_start(Some(1000)), async {

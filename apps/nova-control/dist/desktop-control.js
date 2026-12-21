@@ -38,7 +38,7 @@
     el('desktop-allow').addEventListener('click',()=>{ const p=snapshot.pending[0]; if(p) void action(()=>transport.answer(p.request_id,true)); });
     el('desktop-reject').addEventListener('click',()=>{ const p=snapshot.pending[0]; if(p) void action(()=>transport.answer(p.request_id,false)); });
     all.addEventListener('click',()=>{ void action(()=>transport.stop(null)); });
-    await listen('desktop-changed',event=>{ revision++; snapshot=event.payload; render(); });
+    await listen('desktop-changed',event=>{ revision++; snapshot=event.payload; status.textContent=''; render(); });
     const before=revision;
     try { const initial=await transport.snapshot(); if(before===revision) { snapshot=initial; render(); } }
     catch(error) { status.textContent=String(error); }
