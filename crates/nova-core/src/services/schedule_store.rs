@@ -98,6 +98,13 @@ impl Store {
         Ok(())
     }
 
+    pub fn append_scheduled_run_note(&self, id: &str, note: &str) -> Result<()> {
+        self.guard_write()?;
+        let n = self.conn.execute("UPDATE scheduled_runs SET error=CASE WHEN error IS NULL OR error='' THEN ?2 ELSE error || char(10) || ?2 END WHERE id=?1 AND status <> 'running'", params![id, note])?;
+        if n == 0 { return Err(missing("scheduled run", id)); }
+        Ok(())
+    }
+
     pub fn list_scheduled_runs(&self, id: &str, limit: usize) -> Result<Vec<ScheduledRun>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         Ok(self.conn.prepare("SELECT * FROM scheduled_runs WHERE task_id=?1 ORDER BY started_at DESC, rowid DESC LIMIT ?2")?.query_map(params![id,limit], run_row)?.collect::<rusqlite::Result<Vec<_>>>()?)

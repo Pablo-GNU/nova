@@ -40,6 +40,10 @@ mod brain_executor_tests {
 
 pub trait Executor: Send + Sync + 'static {
     fn run(&self, task: ScheduledTask) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + '_>>;
+    fn deliver(&self, task: &ScheduledTask, _id: &str, _text: &str) -> Option<String> {
+        task.deliver_voice_device.as_ref().map(|_| "voice: dispositivo no conectado".into())
+    }
+    fn attention_changed(&self, _item: &crate::storage::Attention, _resolved: Vec<i64>) {}
 }
 
 pub trait ScheduledBrain: Send + Sync + 'static {
@@ -161,11 +165,33 @@ impl<E: Executor> Scheduler<E> {
                 executions.spawn(async move {
                     let outcome = executor.run(task.clone()).await;
                     let finished = now.saturating_add(i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX));
-                    let store = store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into()))?;
-                    store.transaction(|store| {
+                    let store_guard = store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into()))?;
+                    let mut attention = None;
+                    let mut resolved = Vec::new();
+                    store_guard.transaction(|store| {
                         match &outcome {
                             Ok(output) => store.finish_scheduled_run(&id, finished, "ok", Some(output), None)?,
                             Err(error) => store.finish_scheduled_run(&id, finished, "failed", None, Some(error))?,
+                        }
+                        if task.deliver_ntfy {
+                            let marker = format!("nova.schedule.task:{}", task.id);
+                            for old in store.list_attention(true)? {
+                                if old.node == "nova" && old.cwd == marker && matches!(old.kind.as_str(), "finished" | "failed") {
+                                    let old = store.resolve_attention(old.id, "cleared", finished)?;
+                                    resolved.push(old.id);
+                                    crate::daemon::serve::audit_attention(store, &old, "core", "attention.resolve", None, finished)?;
+                                }
+                            }
+                            let text = match &outcome { Ok(text) | Err(text) => text };
+                            let item = crate::storage::Attention {
+                                id: 0, node: "nova".into(), session: format!("nova.schedule:{id}"),
+                                kind: if outcome.is_ok() { "finished" } else { "failed" }.into(), title: task.name.clone(),
+                                cwd: marker, detail: Some(text.chars().take(300).collect()), question_id: None, options: None,
+                                since: finished, created_at: finished, updated_at: finished, resolved_at: None, resolution: None,
+                            };
+                            let (item, created) = store.upsert_attention(&item)?;
+                            if created { crate::daemon::serve::audit_attention(store, &item, "core", "attention.create", None, finished)?; }
+                            attention = Some(item);
                         }
                         match store.get_scheduled_task(&task.id) {
                             Ok(mut current) => { current.last_run_at = Some(now); store.update_scheduled_task(&current)?; }
@@ -173,7 +199,15 @@ impl<E: Executor> Scheduler<E> {
                             Err(error) => return Err(error),
                         }
                         Ok(())
-                    })
+                    })?;
+                    drop(store_guard);
+                    if let Some(item) = attention { executor.attention_changed(&item, resolved); }
+                    let text = match &outcome { Ok(text) | Err(text) => text };
+                    if let Some(note) = executor.deliver(&task, &id, text) {
+                        let store = store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into()))?;
+                        store.append_scheduled_run_note(&id, &note)?;
+                    }
+                    Ok::<(), Error>(())
                 });
             }
         }

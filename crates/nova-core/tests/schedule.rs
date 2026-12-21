@@ -78,6 +78,56 @@ async fn scheduler_executes_due_tasks_and_records_outcome() {
 }
 
 #[tokio::test]
+async fn scheduled_ntfy_attention_tracks_latest_run() {
+    use std::sync::{Arc, Mutex};
+    use nova_core::daemon::scheduler::Scheduler;
+    let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    let mut task = sample_task();
+    task.next_run_at = Some(1_700_000_100);
+    store.lock().unwrap().create_scheduled_task(&task).unwrap();
+    let scheduler = Scheduler { store: store.clone(), executor: Arc::new(FakeExecutor) };
+    scheduler.tick(1_700_000_100, false).await.unwrap();
+    let guard = store.lock().unwrap();
+    let run = guard.list_scheduled_runs("one", 1).unwrap().remove(0);
+    let items = guard.list_attention(true).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].session, format!("nova.schedule:{}", run.id));
+    assert_eq!(items[0].kind, "finished");
+    assert_eq!(items[0].detail.as_deref(), Some("done"));
+    drop(guard);
+    let mut task = store.lock().unwrap().get_scheduled_task("one").unwrap();
+    task.name = "fail".into();
+    task.next_run_at = Some(1_700_000_200);
+    store.lock().unwrap().update_scheduled_task(&task).unwrap();
+    scheduler.tick(1_700_000_200, false).await.unwrap();
+    let guard = store.lock().unwrap();
+    let items = guard.list_attention(true).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].kind, "failed");
+    assert_eq!(items[0].detail.as_deref(), Some("failure"));
+    assert_eq!(guard.list_attention(false).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn disconnected_voice_is_recorded_without_losing_outcome() {
+    use std::sync::{Arc, Mutex};
+    use nova_core::daemon::scheduler::Scheduler;
+    let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    let mut task = sample_task();
+    task.deliver_ntfy = false;
+    task.deliver_voice_device = Some("missing".into());
+    task.next_run_at = Some(1_700_000_100);
+    store.lock().unwrap().create_scheduled_task(&task).unwrap();
+    let scheduler = Scheduler { store: store.clone(), executor: Arc::new(FakeExecutor) };
+    scheduler.tick(1_700_000_100, false).await.unwrap();
+    let guard = store.lock().unwrap();
+    let run = guard.list_scheduled_runs("one", 1).unwrap().remove(0);
+    assert_eq!(run.status, "ok");
+    assert_eq!(run.output.as_deref(), Some("done"));
+    assert_eq!(run.error.as_deref(), Some("voice: dispositivo no conectado"));
+}
+
+#[tokio::test]
 async fn scheduler_pass_runs_two_due_tasks_once() {
     use std::sync::{Arc, Mutex};
     use nova_core::daemon::scheduler::Scheduler;

@@ -625,6 +625,7 @@ async fn start_with_hello_policy_and_announcements(
             retry_limit: Duration::from_secs(600),
             ask_timeout: Duration::from_secs(300),
         };
+        let executor = ScheduledDelivery { executor, shared: shared.clone() };
         tasks.spawn(super::scheduler::run(scheduler_store, Arc::new(executor), shutdown.clone()));
         let worker_hub = turns.clone();
         let worker_shared = shared.clone();
@@ -926,6 +927,7 @@ pub(crate) struct ControlEntry {
     pub(crate) revoked: Arc<Notify>,
     desktop_drop_logged: bool,
     lag_test: Arc<LagTest>,
+    schedule_voice: Option<(mpsc::Sender<String>, Arc<std::sync::atomic::AtomicBool>)>,
 }
 
 #[derive(Default)]
@@ -962,6 +964,44 @@ impl Drop for DispatchGuard {
             }
             Err(error) => eprintln!("cancelled dispatch {} lock: {error}", self.id),
         }
+    }
+}
+
+struct ScheduledDelivery<E> { executor: E, shared: Shared }
+impl<E: super::scheduler::Executor> super::scheduler::Executor for ScheduledDelivery<E> {
+    fn run(&self, task: storage::ScheduledTask) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<String, String>> + Send + '_>> {
+        self.executor.run(task)
+    }
+    fn deliver(&self, task: &storage::ScheduledTask, id: &str, text: &str) -> Option<String> {
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if task.deliver_conversation {
+            let event = Envelope::new(format!("schedule-{id}"), "core", None, Message::ControlChatPush(nova_proto::ControlChatPush {
+                chat_id: format!("schedule-{id}"), kind: nova_proto::ControlChatPushKind::Final, text: Some(text.into()), aborted: Some(false), code: None, message: None, origin: nova_proto::ControlChatOrigin::Nova, asks: None,
+            }));
+            for control in guard.7.values() {
+                if let Err(error) = control.sender.try_send(event.clone()) { eprintln!("schedule {id}: control {} push: {error}", control.id); }
+            }
+        }
+        if let Some(device) = &task.deliver_voice_device {
+            match guard.7.get(device) {
+                None => return Some("voice: dispositivo no conectado".into()),
+                Some(control) => match &control.schedule_voice {
+                    Some((sender, enabled)) if enabled.load(std::sync::atomic::Ordering::SeqCst) => {
+                        match sender.try_send(text.into()) {
+                            Ok(()) => (),
+                            Err(mpsc::error::TrySendError::Closed(_)) => return Some("voice: dispositivo no conectado".into()),
+                            Err(mpsc::error::TrySendError::Full(_)) => return Some("voice: cola llena".into()),
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+        None
+    }
+    fn attention_changed(&self, item: &storage::Attention, resolved: Vec<i64>) {
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(item), resolved);
     }
 }
 
@@ -1963,6 +2003,8 @@ async fn control_connection(
     let replaced = Arc::new(Notify::new());
     let revoked = Arc::new(Notify::new());
     let lag_test = Arc::new(LagTest::default());
+    let (schedule_voice_tx, mut schedule_voice_rx) = mpsc::channel::<String>(3);
+    let schedule_voice_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (sender, mut receiver) = mpsc::channel(64);
     let (priority_sender, mut priority_receiver) = mpsc::channel(8);
     let mut pending_speak_end = None;
@@ -1984,6 +2026,7 @@ async fn control_connection(
                 revoked: revoked.clone(),
                 desktop_drop_logged: false,
                 lag_test: lag_test.clone(),
+                schedule_voice: Some((schedule_voice_tx, schedule_voice_enabled.clone())),
             },
         ) {
             old.replaced.notify_one();
@@ -2062,6 +2105,12 @@ async fn control_connection(
             _ = shutdown.changed() => break "shutdown",
             _ = revoked.notified() => break "revoked",
             _ = replaced.notified() => break "replaced",
+            Some(text) = schedule_voice_rx.recv() => {
+                if voice_out {
+                    if speak_queue.len() == 3 { speak_queue.pop_front(); eprintln!("control {id}: dropping oldest queued speech"); }
+                    speak_queue.push_back((0, text.into(), None));
+                }
+            },
             _ = async { if let Some(task) = &mut voice_task { let _ = task.await; } }, if voice_task.is_some() => { voice_task = None; transcription = None; },
             result = async { match &mut probe { Some(task) => task.await.unwrap_or(false), None => false } }, if probe.is_some() => {
                 probe = None;
@@ -2286,6 +2335,7 @@ async fn control_connection(
                                 if let Err(error) = priority_sender.try_send(reply) { eprintln!("control {id}: warning: voice set advisory dropped: {error}"); }
                             } else {
                                 voice_out = set.speak;
+                                schedule_voice_enabled.store(voice_out, std::sync::atomic::Ordering::SeqCst);
                                 if !voice_out { speak_queue.clear(); if let Some((sid, task)) = speak_active.take() { eprintln!("speak {sid}: chunk {}: voice disabled", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort(); if !queue_speak_end(&priority_sender, &mut pending_speak_end, sid, "cancelled") { break "speak end delivery failed"; } } }
                             }
                             continue;
@@ -3739,9 +3789,51 @@ mod tests {
         let (sender, receiver) = mpsc::channel(2);
         let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(),
             DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT,
-            HashMap::from([("test".into(), ControlEntry { id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()) })]),
+            HashMap::from([("test".into(), ControlEntry { id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
         (shared, row, receiver)
+    }
+
+    #[tokio::test]
+    async fn scheduled_delivery_pushes_and_queues_only_for_selected_control() {
+        use crate::daemon::scheduler::{Executor, Scheduler};
+        struct Fake;
+        impl Executor for Fake {
+            fn run(&self, _: storage::ScheduledTask) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<String, String>> + Send + '_>> {
+                Box::pin(async { Ok("resultado".into()) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let (shared, _, mut chat) = announcement_fixture(Store::open(&path).unwrap());
+        let (voice, mut spoken) = mpsc::channel(3);
+        let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        shared.lock().unwrap().7.get_mut("test").unwrap().schedule_voice = Some((voice, enabled.clone()));
+        let store = Arc::new(Mutex::new(Store::open(&path).unwrap()));
+        let mut task = storage::ScheduledTask { id: "scheduled".into(), name: "Tarea".into(), instruction: "hazlo".into(), cron: "* * * * *".into(), enabled: true, deliver_ntfy: true, deliver_voice_device: Some("test".into()), deliver_conversation: true, created_at: 1, updated_at: 1, last_run_at: None, next_run_at: Some(1_700_000_100) };
+        store.lock().unwrap().create_scheduled_task(&task).unwrap();
+        let mut changes = shared.lock().unwrap().8.subscribe();
+        let scheduler = Scheduler { store: store.clone(), executor: Arc::new(ScheduledDelivery { executor: Fake, shared: shared.clone() }) };
+        scheduler.tick(1_700_000_100, false).await.unwrap();
+        let Message::ControlChatPush(push) = chat.recv().await.unwrap().message else { panic!("expected chat push") };
+        assert_eq!(push.text.as_deref(), Some("resultado"));
+        assert_eq!(push.kind, nova_proto::ControlChatPushKind::Final);
+        assert_eq!(push.origin, nova_proto::ControlChatOrigin::Nova);
+        assert_eq!(spoken.recv().await.as_deref(), Some("resultado"));
+        assert_eq!(changes.recv().await.unwrap().item.unwrap().kind, "finished");
+        let run = store.lock().unwrap().list_scheduled_runs("scheduled", 1).unwrap().remove(0);
+        assert_eq!(run.error, None);
+        task = store.lock().unwrap().get_scheduled_task("scheduled").unwrap();
+        task.deliver_ntfy = false;
+        task.deliver_conversation = false;
+        task.deliver_voice_device = Some("absent".into());
+        task.next_run_at = Some(1_700_000_200);
+        store.lock().unwrap().update_scheduled_task(&task).unwrap();
+        scheduler.tick(1_700_000_200, false).await.unwrap();
+        assert!(chat.try_recv().is_err());
+        assert!(spoken.try_recv().is_err());
+        let run = store.lock().unwrap().list_scheduled_runs("scheduled", 1).unwrap().remove(0);
+        assert_eq!(run.error.as_deref(), Some("voice: dispositivo no conectado"));
     }
 
     async fn discover_once(shared: Shared) -> crate::services::announcer::ItemEvent {
@@ -3763,7 +3855,7 @@ mod tests {
         let (sender, mut modern) = mpsc::channel(2);
         shared.lock().unwrap().7.insert("modern".into(), ControlEntry {
             id: "modern".into(), minor: ATTENTION_MODAL_MINOR, sender,
-            replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()),
+            replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None,
         });
         let delivery = Arc::new(AnnouncerDelivery(shared.clone()));
         assert!(delivery.online());
@@ -3873,7 +3965,7 @@ mod tests {
             store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT,
             HashMap::new(), INVENTORY_TIMEOUT,
             HashMap::from([("test".into(), ControlEntry {
-                id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()),
+                id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None,
             })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0,
         )));
@@ -3929,6 +4021,7 @@ mod tests {
                 revoked: Arc::new(Notify::new()),
                 desktop_drop_logged: false,
                 lag_test: Arc::new(LagTest::default()),
+                schedule_voice: None,
             },
         );
         let shared = Arc::new(Mutex::new((
@@ -4025,6 +4118,7 @@ mod tests {
                         revoked: Arc::new(Notify::new()),
                         desktop_drop_logged: false,
                         lag_test: Arc::new(LagTest::default()),
+                        schedule_voice: None,
                     },
                 )
             })
