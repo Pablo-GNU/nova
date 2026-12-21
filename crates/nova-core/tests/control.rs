@@ -4366,7 +4366,9 @@ async fn control_email_accounts_crud_and_privacy() {
     let (tested, _) = call(&mut control, "email-test", Message::ControlEmailTest(ControlEmailId { id:id.clone() })).await;
     assert!(!tested.ok); let error = tested.error.unwrap(); assert_eq!(error.code, "invalid"); assert_eq!(error.message, "No se puede conectar con el servidor");
     let (deleted, changes) = call(&mut control, "email-delete", Message::ControlEmailDelete(ControlEmailId { id:id.clone() })).await;
-    assert!(deleted.ok); assert!(changes.last().unwrap().accounts.is_empty());
+    assert!(deleted.ok, "{:?}", deleted.error);
+    assert!(deleted.error.is_none());
+    assert!(changes.last().unwrap().accounts.is_empty());
     let (list, _) = call(&mut control, "email-list3", Message::ControlEmailAccounts(ControlEmailAccounts {})).await;
     assert!(list.accounts.unwrap().is_empty());
     let audit = store.list_audit().unwrap();

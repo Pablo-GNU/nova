@@ -151,6 +151,48 @@ fn email_tools_forward_token_and_validate() {
 }
 
 #[test]
+fn email_operator_error_and_local_validation() {
+    for (args, response, expected, reaches_operator) in [
+        (json!({"account_id":"a"}), Some(json!({"id":1,"ok":false,"error":{"code":"forbidden","message":"Operación no permitida"}})), "forbidden: Operación no permitida", true),
+        (json!({"account_id":"a","limit":51}), None, "invalid argument: limit", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        let mut line = String::new();
+                        BufReader::new(&socket).read_line(&mut line).unwrap();
+                        writeln!(socket, "{}", response.unwrap()).unwrap();
+                        return Some(serde_json::from_str::<Value>(&line).unwrap());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => return None,
+                }
+            }
+        });
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nova"))
+            .arg("--state-dir").arg(dir.path()).arg("mcp").env("NOVA_BRAIN_TOKEN", "test-token")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"email_search","arguments":args}})).unwrap();
+        let out = wait_with_deadline(child);
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["result"]["isError"], true);
+        assert_eq!(value["result"]["content"][0]["text"], expected);
+        let request = server.join().unwrap();
+        assert_eq!(request.is_some(), reaches_operator);
+        if let Some(request) = request {
+            assert_eq!(request, json!({"id":1,"actor":"mcp","op":"email","action":"search","brain_token":"test-token","account_id":"a","folder":"INBOX"}));
+        }
+    }
+}
+
+#[test]
 fn session_tools_forward_gate_and_validate() {
     for (name, args, payload) in [
         ("session_list", json!({"node":"n"}), json!({"sessions":[]})),

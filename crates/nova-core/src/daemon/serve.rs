@@ -1146,7 +1146,12 @@ fn control_email(shared: &Shared, dir: &std::path::Path, actor: &str, message: &
     let store = match (&guard, &test_store) { (Some(guard), _) => &guard.0, (_, Some(store)) => store, _ => unreachable!() };
     let convert = |mut value: Value| -> Result<nova_proto::EmailAccount, String> {
         let id = value.get("id").and_then(Value::as_str).ok_or("Cuenta de correo inválida")?;
-        value["has_password"] = json!(crate::services::email_store::EmailStore::new(store, dir).has_password(id)?);
+        let has_password = match crate::services::email_store::EmailStore::new(store, dir).has_password(id) {
+            Ok(value) => value,
+            Err(error) if error == "Cuenta de correo no encontrada" => false,
+            Err(error) => return Err(error),
+        };
+        value["has_password"] = json!(has_password);
         serde_json::from_value(value).map_err(|e| e.to_string())
     };
     let response = execute(store);
