@@ -73,9 +73,9 @@ impl Broker {
     }
 
     #[cfg(windows)]
-    pub(crate) fn start(_dir: &Path, node: &str, outbound: mpsc::Sender<Envelope>, online: tokio::sync::watch::Receiver<bool>) -> Result<Self, String> {
+    pub(crate) fn start(dir: &Path, node: &str, outbound: mpsc::Sender<Envelope>, online: tokio::sync::watch::Receiver<bool>) -> Result<Self, String> {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
-        let listener = windows::listen(node.to_owned(), outbound, online, pending.clone())?;
+        let listener = windows::listen(dir, node.to_owned(), outbound, online, pending.clone())?;
         Ok(Self { pending, listener })
     }
 

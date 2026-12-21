@@ -332,7 +332,10 @@ where
     let (tx, mut rx) = mpsc::channel(outbound_capacity);
     let ipc = if let Some(dir) = state_dir {
         #[cfg(any(unix, windows))]
-        { Some(crate::desktop_ipc::Broker::start(dir, &credentials.node_id, tx.clone(), online.subscribe())?) }
+        { match crate::desktop_ipc::Broker::start(dir, &credentials.node_id, tx.clone(), online.subscribe()) {
+            Ok(broker) => Some(broker),
+            Err(error) => { eprintln!("warning: IPC local no disponible: {error}"); None }
+        } }
         #[cfg(not(any(unix, windows)))]
         { let _ = dir; None }
     } else { None };

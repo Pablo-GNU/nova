@@ -2,13 +2,13 @@
 use super::{serve_one, Pending, MAX_CALLS, MAX_REQUEST};
 use nova_proto::Envelope;
 use serde_json::Value;
-use std::{io, mem, os::windows::ffi::OsStringExt, ptr, sync::Arc, time::Duration};
+use std::{io, mem, os::windows::{ffi::{OsStrExt, OsStringExt}, io::AsRawHandle}, path::Path, ptr, sync::Arc, time::Duration};
 use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions}, sync::{mpsc, watch}};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, LocalFree, ERROR_PIPE_BUSY, HANDLE},
     Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER, SECURITY_ATTRIBUTES},
     Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
-    System::{Threading::{GetCurrentProcess, OpenProcessToken}, WindowsProgramming::GetUserNameW},
+    System::{Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION}, WindowsProgramming::GetUserNameW},
 };
 
 struct Token(HANDLE);
@@ -16,23 +16,33 @@ impl Drop for Token { fn drop(&mut self) { unsafe { CloseHandle(self.0); } } }
 struct Local(*mut std::ffi::c_void);
 impl Drop for Local { fn drop(&mut self) { unsafe { LocalFree(self.0); } } }
 
-fn pipe_name() -> Result<String, String> {
+// Win32_System_Pipes is not enabled; this function is exported by kernel32.
+#[link(name = "kernel32")]
+extern "system" { fn GetNamedPipeServerProcessId(pipe: HANDLE, server_process_id: *mut u32) -> i32; }
+
+fn pipe_name(dir: &Path) -> Result<String, String> {
     let mut buffer = vec![0u16; 257];
     let mut size = buffer.len() as u32;
     // SAFETY: buffer is writable for `size` UTF-16 elements; Windows returns a NUL-terminated name.
     if unsafe { GetUserNameW(buffer.as_mut_ptr(), &mut size) } == 0 { return Err(io::Error::last_os_error().to_string()); }
     let name = std::ffi::OsString::from_wide(&buffer[..size.saturating_sub(1) as usize]);
     let name = name.to_str().ok_or("Windows username is not UTF-8")?;
-    Ok(format!(r"\\.\pipe\nova-desktop-{name}"))
+    let canonical = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let bytes: Vec<u8> = canonical.as_os_str().encode_wide().flat_map(u16::to_le_bytes).collect();
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
+    let suffix: String = digest.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!(r"\\.\pipe\nova-desktop-{name}-{suffix}"))
 }
 
-fn current_sid() -> io::Result<String> {
+fn current_sid() -> io::Result<String> { process_sid(unsafe { GetCurrentProcess() }) }
+
+fn process_sid(process: HANDLE) -> io::Result<String> {
     // SAFETY: all Windows output pointers refer to correctly sized, live storage; the token
     // handle and LocalAlloc string are released by guards, and TOKEN_USER's SID is consumed
     // while the aligned token-information buffer is alive.
     unsafe {
         let mut raw = mem::zeroed();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) == 0 { return Err(io::Error::last_os_error()); }
+        if OpenProcessToken(process, TOKEN_QUERY, &mut raw) == 0 { return Err(io::Error::last_os_error()); }
         let token = Token(raw);
         let mut size = 0u32;
         GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut size);
@@ -46,6 +56,23 @@ fn current_sid() -> io::Result<String> {
         let mut length = 0;
         while *sid.add(length) != 0 { length += 1; }
         Ok(String::from_utf16_lossy(std::slice::from_raw_parts(sid, length)))
+    }
+}
+
+fn authenticate_server(client: &tokio::net::windows::named_pipe::NamedPipeClient) -> Result<(), String> {
+    // SAFETY: the connected pipe handle and output pointer remain valid for the call.
+    unsafe {
+        let mut pid = 0;
+        if GetNamedPipeServerProcessId(client.as_raw_handle() as HANDLE, &mut pid) == 0 {
+            return Err(format!("desktop IPC server authentication failed: {}", io::Error::last_os_error()));
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() { return Err(format!("desktop IPC server authentication failed: {}", io::Error::last_os_error())); }
+        let process = Token(process);
+        let server = process_sid(process.0).map_err(|e| format!("desktop IPC server authentication failed: {e}"))?;
+        let current = current_sid().map_err(|e| format!("desktop IPC server authentication failed: {e}"))?;
+        if server != current { return Err("desktop IPC server authentication failed: user SID mismatch".into()); }
+        Ok(())
     }
 }
 
@@ -65,8 +92,8 @@ fn create_pipe(name: &str, first: bool) -> io::Result<NamedPipeServer> {
     }
 }
 
-pub(super) fn listen(node: String, outbound: mpsc::Sender<Envelope>, online: watch::Receiver<bool>, pending: Pending) -> Result<tokio::task::JoinHandle<()>, String> {
-    listen_named(pipe_name()?, node, outbound, online, pending)
+pub(super) fn listen(dir: &Path, node: String, outbound: mpsc::Sender<Envelope>, online: watch::Receiver<bool>, pending: Pending) -> Result<tokio::task::JoinHandle<()>, String> {
+    listen_named(pipe_name(dir)?, node, outbound, online, pending)
 }
 
 fn listen_named(name: String, node: String, outbound: mpsc::Sender<Envelope>, online: watch::Receiver<bool>, pending: Pending) -> Result<tokio::task::JoinHandle<()>, String> {
@@ -86,8 +113,8 @@ fn listen_named(name: String, node: String, outbound: mpsc::Sender<Envelope>, on
 }
 
 /// Send one bounded request to the current user's daemon pipe.
-pub async fn exchange(request: Value, timeout: Duration) -> Result<Value, String> {
-    exchange_named(&pipe_name()?, request, timeout).await
+pub async fn exchange(dir: &Path, request: Value, timeout: Duration) -> Result<Value, String> {
+    exchange_named(&pipe_name(dir)?, request, timeout).await
 }
 
 async fn exchange_named(name: &str, request: Value, timeout: Duration) -> Result<Value, String> {
@@ -99,6 +126,7 @@ async fn exchange_named(name: &str, request: Value, timeout: Duration) -> Result
                 Err(error) => return Err(error.to_string()),
             }
         };
+        authenticate_server(&client)?;
         let mut bytes = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
         client.write_all(&bytes).await.map_err(|e| e.to_string())?;
@@ -115,6 +143,14 @@ mod tests {
     use nova_proto::{Message, NodeDesktopResult};
     use serde_json::json;
     use std::{collections::HashMap, sync::Mutex};
+
+    #[test]
+    fn pipe_names_depend_on_canonical_state_directory() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        assert_eq!(pipe_name(first.path()).unwrap(), pipe_name(&first.path().join(".")).unwrap());
+        assert_ne!(pipe_name(first.path()).unwrap(), pipe_name(second.path()).unwrap());
+    }
 
     #[tokio::test]
     #[ignore = "requires a Windows user session"]

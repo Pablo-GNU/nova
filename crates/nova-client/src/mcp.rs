@@ -178,7 +178,7 @@ fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Va
 #[cfg(unix)]
 fn ipc_call(dir: &Path, caller: &str, op: &str, args: Value) -> Result<Value, String> {
     use std::{io::Read, os::unix::net::UnixStream};
-    let mut stream = UnixStream::connect(dir.join("desktop.sock")).map_err(|e| e.to_string())?;
+    let mut stream = UnixStream::connect(dir.join("desktop.sock")).map_err(|e| format!("IPC local no disponible: {e}"))?;
     configure_stream(&stream, op, &args)?;
     writeln!(stream, "{}", json!({"caller":caller,"op":op,"args":args})).map_err(|e| e.to_string())?;
     let mut line = Vec::new();
@@ -205,10 +205,10 @@ fn parse_response(response: Value) -> Result<Value, String> {
 }
 
 #[cfg(windows)]
-fn ipc_call(_dir: &Path, caller: &str, op: &str, args: Value) -> Result<Value, String> {
+fn ipc_call(dir: &Path, caller: &str, op: &str, args: Value) -> Result<Value, String> {
     let deadline = nova_client::desktop_ipc::call_timeout(op, &args) + std::time::Duration::from_secs(5);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-    let response = runtime.block_on(nova_client::desktop_ipc::windows::exchange(json!({"caller":caller,"op":op,"args":args}), deadline))?;
+    let response = runtime.block_on(nova_client::desktop_ipc::windows::exchange(dir, json!({"caller":caller,"op":op,"args":args}), deadline)).map_err(|e| format!("IPC local no disponible: {e}"))?;
     parse_response(response)
 }
 
