@@ -1,5 +1,7 @@
 //! Platform-neutral desktop session and backend support.
 mod helpers;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
