@@ -276,6 +276,31 @@ fn session_read_rejects_invalid_max() {
 }
 
 #[test]
+fn desktop_input_sanitization() {
+    let (result, requests) = mutating("desktop_open", json!({"node":"n","purpose":format!("  hola\n\u{1b}  mundo {}", "é".repeat(130))}), "--allow-desktop", vec![vec![json!({"id":1,"ok":true,"token":"s"})]]);
+    assert_ne!(result["isError"], true);
+    assert_eq!(requests[0]["controller"], format!("nova — {}", format!("hola mundo {}", "é".repeat(130)).chars().take(120).collect::<String>().trim_end()));
+    for (name, args, key) in [
+        ("desktop_open", json!({"node":"","purpose":"ok"}), "node"),
+        ("desktop_open", json!({"node":"n","purpose":" \n\u{1b} "}), "purpose"),
+        ("desktop_close", json!({"node":"n","token":""}), "token"),
+        ("desktop_key", json!({"node":"n","token":"s","key":""}), "key"),
+        ("desktop_launch", json!({"node":"n","token":"s","program":""}), "program"),
+    ] {
+        let (result, requests) = mutating(name, args, "--allow-desktop", vec![]);
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["content"][0]["text"], format!("invalid argument: {key}"));
+        assert!(requests.is_empty());
+    }
+    for caller in ["", "   "] {
+        let out = Command::new(env!("CARGO_BIN_EXE_nova")).args(["mcp", "--caller", caller]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("caller"));
+    }
+}
+
+#[test]
 fn desktop_caller_and_validation() {
     let (result, requests) = mutating_flags("desktop_open", json!({"node":"n","purpose":"build"}), &["--allow-desktop", "--caller", "gentle-shell linux-1"], vec![vec![json!({"id":1,"ok":true,"token":"s"})]]);
     assert_ne!(result["isError"], true);
@@ -364,6 +389,10 @@ fn desktop_tools_listing() {
             assert_eq!(tools.iter().any(|t| t["name"] == name), enabled, "{name}");
         }
         if enabled {
+            let key = tools.iter().find(|t| t["name"] == "desktop_key").unwrap();
+            assert_eq!(key["inputSchema"]["properties"]["modifiers"]["items"]["enum"], json!(["shift","control","alt","meta"]));
+            let scroll = tools.iter().find(|t| t["name"] == "desktop_scroll").unwrap();
+            for axis in ["x", "y"] { assert!(scroll["inputSchema"]["properties"][axis]["description"].as_str().unwrap().contains("delta")); }
             let description = tools.iter().find(|t| t["name"] == "desktop_open").unwrap()["description"].as_str().unwrap();
             for phrase in ["control app", "2 minutes", "token", "purple border"] { assert!(description.contains(phrase), "{phrase}"); }
         }

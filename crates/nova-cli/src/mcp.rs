@@ -10,6 +10,9 @@ const WRITE_CHUNK: usize = 32 * 1024;
 const OUTPUT_CAP: usize = 256 * 1024;
 const EXEC_TIMEOUT_DEFAULT: u64 = 60;
 const EXEC_TIMEOUT_MAX: u64 = 3600;
+// Allow the 120-second confirmation window plus time for transport and core processing.
+const DESKTOP_CONFIRM_WINDOW_SECS: u64 = 120;
+const DESKTOP_OPEN_READ_TIMEOUT_SECS: u64 = DESKTOP_CONFIRM_WINDOW_SECS + 35;
 
 pub fn serve(
     dir: &Path,
@@ -84,8 +87,8 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
             ("desktop_screenshot", "Capture the screen as a PNG image.", json!({"node":node,"token":token,"max_dim":{"type":"integer","minimum":1},"display":{"type":"integer","minimum":0}}), json!(["node","token"])),
             ("desktop_click", "Move to coordinates and click; the two actions are not atomic.", json!({"node":node,"token":token,"x":integer,"y":integer,"button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1}}), json!(["node","token","x","y"])),
             ("desktop_move", "Move the pointer.", json!({"node":node,"token":token,"x":integer,"y":integer}), json!(["node","token","x","y"])),
-            ("desktop_scroll", "Scroll the pointer by x and y.", json!({"node":node,"token":token,"x":integer,"y":integer}), json!(["node","token","x","y"])),
-            ("desktop_key", "Press a key with optional modifiers.", json!({"node":node,"token":token,"key":string,"modifiers":strings}), json!(["node","token","key"])),
+            ("desktop_scroll", "Scroll the pointer by x and y.", json!({"node":node,"token":token,"x":{"type":"integer","description":"Horizontal scroll delta."},"y":{"type":"integer","description":"Vertical scroll delta."}}), json!(["node","token","x","y"])),
+            ("desktop_key", "Press a key with optional modifiers.", json!({"node":node,"token":token,"key":string,"modifiers":{"type":"array","items":{"type":"string","enum":["shift","control","alt","meta"]}}}), json!(["node","token","key"])),
             ("desktop_type", "Type text.", json!({"node":node,"token":token,"text":string}), json!(["node","token","text"])),
             ("desktop_launch", "Launch a program.", json!({"node":node,"token":token,"program":string,"args":strings}), json!(["node","token","program"])),
             ("desktop_exec", "Execute a command inside the confirmed desktop session.", json!({"node":node,"token":token,"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":EXEC_TIMEOUT_MAX}}), json!(["node","token","argv"])),
@@ -446,6 +449,7 @@ fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Va
             "display" => value.as_u64().is_some_and(|v| u32::try_from(v).is_ok()),
             "max_dim" | "count" => value.as_u64().is_some_and(|v| v > 0 && u32::try_from(v).is_ok()),
             "timeout_secs" => value.as_u64().is_some_and(|v| (1..=EXEC_TIMEOUT_MAX).contains(&v)),
+            "node" | "token" | "key" | "program" => value.as_str().is_some_and(|v| !v.is_empty()),
             "button" => value.as_str().is_some_and(|v| matches!(v, "left" | "middle" | "right")),
             "modifiers" => value.as_array().is_some_and(|a| a.iter().all(|v| v.as_str().is_some_and(|s| matches!(s,"shift" | "control" | "alt" | "meta")))),
             "args" | "argv" => value.as_array().is_some_and(|a| (*key != "argv" || !a.is_empty()) && a.iter().all(Value::is_string)),
@@ -454,8 +458,16 @@ fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Va
         if !valid { return Err(format!("invalid argument: {key}")); }
     }
     let node = &args["node"];
+    let purpose = if name == "desktop_open" {
+        let clean: String = args["purpose"].as_str().unwrap().chars().filter(|c| !c.is_control()).collect();
+        let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+        let clean: String = clean.chars().take(120).collect();
+        let clean = clean.trim_end().to_owned();
+        if clean.is_empty() { return Err("invalid argument: purpose".into()); }
+        clean
+    } else { String::new() };
     let request = match name {
-        "desktop_open" => json!({"id":1,"actor":"mcp","op":"desktop","action":"open","node":node,"controller":format!("{} — {}", caller, args["purpose"].as_str().unwrap())}),
+        "desktop_open" => json!({"id":1,"actor":"mcp","op":"desktop","action":"open","node":node,"controller":format!("{} — {}", caller, purpose)}),
         "desktop_close" => json!({"id":1,"actor":"mcp","op":"desktop","action":"close","node":node,"token":args["token"]}),
         _ => {
             let (kind, payload) = match name {
@@ -472,7 +484,7 @@ fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Va
         },
     };
     let mut operator = super::Operator::connect(dir, &request).map_err(|e| e.to_string())?;
-    if name == "desktop_open" { operator.reader.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(155))).map_err(|e| e.to_string())?; }
+    if name == "desktop_open" { operator.reader.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(DESKTOP_OPEN_READ_TIMEOUT_SECS))).map_err(|e| e.to_string())?; }
     let response = read_operator(&mut operator)?;
     if response["ok"] != true { return Err(if matches!(name, "desktop_open" | "desktop_close") { "desktop request failed" } else { "desktop action failed" }.into()); }
     if name == "desktop_click" {

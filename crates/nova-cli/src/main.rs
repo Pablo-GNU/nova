@@ -25,6 +25,10 @@ macro_rules! stdoutln {
     }};
 }
 
+fn nonempty_caller(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() { Err("caller must not be empty".into()) } else { Ok(value.to_owned()) }
+}
+
 #[derive(Parser)]
 #[command(version, about = "Operate the local nova core")]
 struct Cli {
@@ -56,7 +60,7 @@ enum Command {
         #[arg(long)]
         allow_desktop: bool,
         /// Label identifying the desktop controller
-        #[arg(long, default_value = "nova")]
+        #[arg(long, default_value = "nova", value_parser = nonempty_caller)]
         caller: String,
     },
     /// List or manage attention items
