@@ -13,6 +13,64 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+fn node_desktop_request(id: &str, op: &str, args: serde_json::Value) -> Envelope {
+    Envelope::new(id, "node-b", None, Message::NodeDesktopCall(nova_proto::NodeDesktopCall { call_id: id.into(), caller: "gentle-shell linux-1".into(), op: op.into(), args }))
+}
+
+#[tokio::test]
+async fn node_desktop_open_act_and_transport_rejects_answer() {
+    use serde_json::json;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, mut control, mut target) = session_fixture_screen().await;
+        let mut caller = add_test_node(&tmp, &store, &server, "node-b", nova_proto::PROTOCOL_MINOR, false).await;
+        caller.send(&node_desktop_request("open", "open", json!({"node":"node","controller":"gentle-shell linux-1 — check\ntest","actor":"operator","action":"answer"}))).await.unwrap();
+        let request = loop { if let Event::Message(e) = control.next().await.unwrap() { if let Message::ControlDesktopRequest(r) = e.message { break r; } } };
+        assert_eq!(request.controller, "node:node-b — gentle-shell linux-1 — checktest");
+        caller.send(&node_desktop_request("bad", "answer", json!({"request_id":request.request_id,"accept":true}))).await.unwrap();
+        let rejection = loop { if let Event::Message(e) = caller.next().await.unwrap() { if e.r#ref.as_deref() == Some("bad") { break e; } } };
+        assert!(matches!(rejection.message, Message::Error(ref e) if e.code == nova_proto::ErrorCode::Invalid));
+        let pending = desktop_call(&tmp.path().join("state/operator.sock"), json!({"id":1,"op":"desktop","action":"list"})).await;
+        assert_eq!(pending["pending"][0]["request_id"], request.request_id);
+        assert!(pending["sessions"].as_array().unwrap().is_empty());
+        control.send(&Envelope::new("answer", "control", None, Message::ControlDesktopAnswer(nova_proto::ControlDesktopAnswer { request_id:request.request_id, accept:true }))).await.unwrap();
+        let opened = loop { if let Event::Message(e) = target.next().await.unwrap() { if let Message::DesktopOpen(ref open) = e.message { break (e.id.clone(), open.session.clone()); } } };
+        target.send(&Envelope::new("open-ok", "node", Some(opened.0), Message::DesktopResult(nova_proto::DesktopResult { session:opened.1.clone(), ok:true }))).await.unwrap();
+        let result = loop { if let Event::Message(e) = caller.next().await.unwrap() { if let Message::NodeDesktopResult(r) = e.message { if r.call_id == "open" { break r; } } } };
+        assert!(result.ok);
+        let token = result.result.unwrap()["token"].as_str().unwrap().to_owned();
+        caller.send(&node_desktop_request("act", "act", json!({"node":"node","token":token,"request":{"type":"desktop.type","payload":{"text":"hi"}}}))).await.unwrap();
+        let action = loop { if let Event::Message(e) = target.next().await.unwrap() { if matches!(e.message, Message::DesktopType(_)) { break e; } } };
+        assert!(matches!(&action.message, Message::DesktopType(v) if v.text == "hi" && v.session == opened.1));
+        target.send(&Envelope::new("act-ok", "node", Some(action.id), Message::DesktopResult(nova_proto::DesktopResult { session:opened.1, ok:true }))).await.unwrap();
+        let result = loop { if let Event::Message(e) = caller.next().await.unwrap() { if let Message::NodeDesktopResult(r) = e.message { if r.call_id == "act" { break r; } } } };
+        assert!(result.ok); assert_eq!(result.result.unwrap()["ok"], true);
+        for action in ["desktop.request", "desktop.open", "desktop.act"] { assert!(store.list_audit().unwrap().iter().any(|e| e.action == action && e.actor == "node:node-b")); }
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn node_desktop_concurrency_is_bounded() {
+    use serde_json::json;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, mut control, _target) = session_fixture_screen().await;
+        let mut caller = add_test_node(&tmp, &store, &server, "node-b", nova_proto::PROTOCOL_MINOR, false).await;
+        caller.send(&node_desktop_request("open", "open", json!({"node":"node"}))).await.unwrap();
+        let request = loop { if let Event::Message(e) = control.next().await.unwrap() { if let Message::ControlDesktopRequest(r) = e.message { break r; } } };
+        let path = tmp.path().join("state/operator.sock");
+        let queued = desktop_call(&path, json!({"id":1,"op":"desktop","action":"open","node":"node"})).await;
+        let ticket = queued["ticket"].as_str().unwrap();
+        for id in ["w1", "w2", "w3"] { caller.send(&node_desktop_request(id, "wait", json!({"ticket":ticket}))).await.unwrap(); }
+        caller.send(&node_desktop_request("extra", "wait", json!({"ticket":ticket}))).await.unwrap();
+        let result = loop { if let Event::Message(e) = caller.next().await.unwrap() { if let Message::NodeDesktopResult(r) = e.message { break r; } } };
+        assert_eq!(result.call_id, "extra"); assert!(!result.ok); assert_eq!(result.error.unwrap()["code"], "busy");
+        assert_eq!(desktop_call(&path, json!({"id":2,"op":"desktop","action":"answer","request_id":request.request_id,"accept":false})).await["ok"], true);
+        let result = loop { if let Event::Message(e) = caller.next().await.unwrap() { if let Message::NodeDesktopResult(r) = e.message { if r.call_id == "open" { break r; } } } };
+        assert_eq!(result.error.unwrap()["code"], "denied");
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
 #[tokio::test]
 async fn desktop_queue_promotes_and_wait_reports_denial() {
     use serde_json::json;

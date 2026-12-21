@@ -1444,6 +1444,7 @@ async fn connection(
     });
     let mut pending = VecDeque::new();
     let mut failed = None;
+    let mut desktop_calls: JoinSet<Envelope> = JoinSet::new();
     let reason = loop {
         tokio::select! {
             _ = shutdown.changed() => break "shutdown",
@@ -1465,6 +1466,9 @@ async fn connection(
                         if !matches!(result, Ok(Ok(()))) { break "heartbeat send failed"; }
                     }
                 }
+            },
+            Some(result) = desktop_calls.join_next(), if !desktop_calls.is_empty() => {
+                if let Ok(envelope) = result { pending.push_back(envelope); }
             },
             Some(child) = child_events.recv() => {
                 if let Ok(mut guard) = shared.lock() {
@@ -1524,6 +1528,17 @@ async fn connection(
             },
             event = session.next() => match event {
                 Ok(Event::Message(e)) => {
+                    #[cfg(unix)]
+                    if let Message::NodeDesktopCall(call) = &e.message {
+                        let current = e.node == id && shared.lock().is_ok_and(|guard| own.upgrade().is_some_and(|sender| guard.1.get(&id).is_some_and(|entry| entry.sender.same_channel(&sender))));
+                        if !current { continue; }
+                        if desktop_calls.len() >= 4 {
+                            pending.push_back(node_desktop_reply(&id, call.call_id.clone(), Err(serde_json::json!({"code":"busy","message":"too many desktop calls"}))));
+                        } else {
+                            desktop_calls.spawn(node_desktop_call(id.clone(), call.clone(), shared.clone(), desktop.clone(), shutdown.clone()));
+                        }
+                        continue;
+                    }
                     if let Ok(mut guard) = shared.lock() {
                         let before = if matches!(e.message, Message::AttentionEvent(_)) { guard.0.list_attention(true).ok() } else { None };
                         let Some((result, allowed)) = session_inbound(&guard.0, &guard.1, &own, &id, &e) else { continue };
@@ -1593,6 +1608,7 @@ async fn connection(
             }
         }
     };
+    desktop_calls.shutdown().await;
     eprintln!("node {id}: session closed: {reason}");
     receiver.close();
     let mut unwritten: Vec<_> = failed.into_iter().chain(pending).collect();
@@ -1655,6 +1671,60 @@ async fn connection(
             handoff.notify_one();
         }
     }
+}
+
+#[cfg(unix)]
+fn node_desktop_reply(node: &str, call_id: String, result: Result<serde_json::Value, serde_json::Value>) -> Envelope {
+    let (ok, result, error) = match result { Ok(value) => (true, Some(value), None), Err(error) => (false, None, Some(error)) };
+    Envelope::new(format!("desktop-result-{call_id}"), node, None, Message::NodeDesktopResult(nova_proto::NodeDesktopResult { call_id, ok, result, error }))
+}
+
+#[cfg(unix)]
+async fn node_desktop_call(node: String, call: nova_proto::NodeDesktopCall, shared: Shared, desktop: Arc<Mutex<super::operator::DesktopState>>, mut shutdown: watch::Receiver<bool>) -> Envelope {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let fail = || serde_json::json!({"code":"internal","message":"desktop request interrupted"});
+    let mut args = call.args.as_object().cloned().unwrap_or_default();
+    args.insert("action".into(), call.op.clone().into());
+    args.insert("actor".into(), format!("node:{node}").into());
+    args.insert("id".into(), serde_json::Value::Null);
+    if call.op == "open" {
+        let clean = |text: &str| -> String {
+            let text: String = text.chars().filter(|c| !c.is_control()).collect();
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            text.chars().take(120).collect::<String>().trim_end().to_owned()
+        };
+        let caller = clean(&call.caller);
+        let controller = clean(args.get("controller").and_then(|v| v.as_str()).unwrap_or(""));
+        let label = if controller.is_empty() { caller } else if controller.starts_with(&caller) && !caller.is_empty() { controller } else { format!("{caller} — {controller}") };
+        args.insert("controller".into(), format!("node:{node} — {label}").into());
+    }
+    let result = if let Ok((reader, writer)) = tokio::net::UnixStream::pair() {
+        let (_, mut writer) = writer.into_split();
+        let request = async {
+            super::desktop_ops::desktop_request(serde_json::Value::Object(args), &shared, &desktop, &mut writer, &mut shutdown).await;
+            drop(writer);
+        };
+        let read = async {
+            let mut line = String::new();
+            BufReader::new(reader).read_line(&mut line).await.ok()?;
+            serde_json::from_str::<serde_json::Value>(&line).ok()
+        };
+        let (_, response) = tokio::join!(request, read);
+        match response {
+            Some(mut value) if value["ok"] == true => {
+                if call.op == "act" {
+                    if let Some(streams) = value.get("streams").cloned() { Ok(serde_json::json!({"result":value["result"],"streams":streams})) }
+                    else { Ok(value.get("result").cloned().unwrap_or(serde_json::json!({}))) }
+                } else {
+                    if let Some(object) = value.as_object_mut() { object.remove("id"); object.remove("ok"); }
+                    Ok(value)
+                }
+            }
+            Some(value) => Err(value.get("error").cloned().unwrap_or_else(fail)),
+            None => Err(fail()),
+        }
+    } else { Err(fail()) };
+    node_desktop_reply(&node, call.call_id, result)
 }
 
 fn authorize(_control_id: &str, kind: &str) -> bool {
