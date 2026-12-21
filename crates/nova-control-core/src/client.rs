@@ -305,6 +305,7 @@ pub struct ControlClient {
     state: watch::Receiver<ConnState>,
     attention: broadcast::Sender<AttentionChanged>,
     desktop: watch::Receiver<nova_proto::ControlDesktopChanged>,
+    schedule: watch::Receiver<Vec<nova_proto::ScheduleTask>>,
     chat_push: broadcast::Sender<ChatPush>,
     turns: broadcast::Sender<nova_proto::ControlTurnEvent>,
     conversation: broadcast::Sender<nova_proto::ControlConversationChanged>,
@@ -384,6 +385,7 @@ impl ControlClient {
         let (state_tx, state) = watch::channel(ConnState::Connecting);
         let (attention, _) = broadcast::channel(64);
         let (desktop_tx, desktop) = watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] });
+        let (schedule_tx, schedule) = watch::channel(Vec::new());
         let (chat_push, _) = broadcast::channel(64);
         let (turns, _) = broadcast::channel(64);
         let (conversation, _) = broadcast::channel(64);
@@ -400,7 +402,7 @@ impl ControlClient {
             rx,
             cancel_rx,
             state_tx,
-            (attention.clone(), desktop_tx, chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), brain_model.clone(), presence_rx, voice.clone(), voice_rx, voice_epoch_tx),
+            (attention.clone(), desktop_tx, schedule_tx, chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), brain_model.clone(), presence_rx, voice.clone(), voice_rx, voice_epoch_tx),
         ));
         Ok(Self {
             requests,
@@ -408,6 +410,7 @@ impl ControlClient {
             state,
             attention,
             desktop,
+            schedule,
             chat_push,
             turns,
             conversation,
@@ -799,6 +802,33 @@ impl ControlClient {
             _ => Err(ClientError::Protocol("unexpected desktop reply".into())),
         }
     }
+    /// Observe the latest schedule snapshot, including reconnect synchronization.
+    pub fn subscribe_schedule(&self) -> watch::Receiver<Vec<nova_proto::ScheduleTask>> { self.schedule.clone() }
+    pub fn schedule_snapshot(&self) -> Vec<nova_proto::ScheduleTask> { self.schedule.borrow().clone() }
+    pub async fn schedule_list(&self) -> Result<nova_proto::ControlScheduleResult, ClientError> {
+        self.schedule_request(Message::ControlScheduleList(nova_proto::ControlScheduleList {})).await
+    }
+    pub async fn schedule_upsert(&self, task: nova_proto::Value) -> Result<nova_proto::ControlScheduleResult, ClientError> {
+        self.schedule_request(Message::ControlScheduleUpsert(nova_proto::ControlScheduleUpsert { task })).await
+    }
+    pub async fn schedule_delete(&self, id: &str) -> Result<nova_proto::ControlScheduleResult, ClientError> {
+        self.schedule_request(Message::ControlScheduleDelete(nova_proto::ControlScheduleId { id: id.into() })).await
+    }
+    pub async fn schedule_enable(&self, id: &str, enabled: bool) -> Result<nova_proto::ControlScheduleResult, ClientError> {
+        self.schedule_request(Message::ControlScheduleEnable(nova_proto::ControlScheduleEnable { id: id.into(), enabled })).await
+    }
+    pub async fn schedule_run_now(&self, id: &str) -> Result<nova_proto::ControlScheduleResult, ClientError> {
+        self.schedule_request(Message::ControlScheduleRunNow(nova_proto::ControlScheduleId { id: id.into() })).await
+    }
+    pub async fn schedule_runs(&self, id: &str, limit: Option<u32>) -> Result<nova_proto::ControlScheduleResult, ClientError> {
+        self.schedule_request(Message::ControlScheduleRuns(nova_proto::ControlScheduleRuns { id: id.into(), limit })).await
+    }
+    async fn schedule_request(&self, message: Message) -> Result<nova_proto::ControlScheduleResult, ClientError> {
+        match self.request(message).await? {
+            Message::ControlScheduleResult(result) => Ok(result),
+            _ => Err(ClientError::Protocol("unexpected schedule reply".into())),
+        }
+    }
     /// Subscribe to unsolicited chat events. Lagging receivers miss events and
     /// receive `broadcast::error::RecvError::Lagged`.
     pub fn subscribe_chat_push(&self) -> broadcast::Receiver<ChatPush> {
@@ -1073,6 +1103,7 @@ async fn run(
     channels: (
         broadcast::Sender<AttentionChanged>,
         watch::Sender<nova_proto::ControlDesktopChanged>,
+        watch::Sender<Vec<nova_proto::ScheduleTask>>,
         broadcast::Sender<ChatPush>,
         broadcast::Sender<nova_proto::ControlTurnEvent>,
         broadcast::Sender<nova_proto::ControlConversationChanged>,
@@ -1084,7 +1115,7 @@ async fn run(
         watch::Sender<Option<u64>>,
     ),
 ) {
-    let (attention, desktop, chat_push, turns, conversation, settings, brain_model, mut presence_rx, voice, mut voice_rx, voice_epoch) = channels;
+    let (attention, desktop, schedule, chat_push, turns, conversation, settings, brain_model, mut presence_rx, voice, mut voice_rx, voice_epoch) = channels;
     let mut epoch = 0u64;
     let mut attempt = 0u32;
     loop {
@@ -1125,7 +1156,11 @@ async fn run(
             );
             let desktop_sync_id = match initial_id(next_id(), &state) { Ok(id) => id, Err(_) => return };
             let desktop_sync = Envelope::new(&desktop_sync_id, &hello.node_id, None, Message::ControlDesktopList(nova_proto::ControlDesktopList {}));
-            if session.send(&sync).await.is_ok() && session.send(&desktop_sync).await.is_ok() {
+            let schedule_sync_id = match initial_id(next_id(), &state) { Ok(id) => id, Err(_) => return };
+            let schedule_sync = Envelope::new(&schedule_sync_id, &hello.node_id, None, Message::ControlScheduleList(nova_proto::ControlScheduleList {}));
+            let mut schedule_generation = 0u64;
+            let mut schedule_lists = HashMap::from([(schedule_sync_id.clone(), schedule_generation)]);
+            if session.send(&sync).await.is_ok() && session.send(&desktop_sync).await.is_ok() && session.send(&schedule_sync).await.is_ok() {
                 let Some(next_epoch) = epoch.checked_add(1) else { return; };
                 epoch = next_epoch;
                 voice_epoch.send_replace(Some(epoch));
@@ -1200,6 +1235,7 @@ async fn run(
                             },
                             Some(req) => {
                                 let id = match req.id { Some(id) => id, None => match next_id() { Ok(id) => id, Err(e) => { req.reply.fail(e); continue; } } };
+                                if matches!(req.message, Message::ControlScheduleList(_)) { schedule_lists.insert(id.clone(), schedule_generation); }
                                 let env = Envelope::new(&id, &hello.node_id, None, req.message);
                                 pending.insert(id, req.reply);
                                 if session.send(&env).await.is_err() { break; }
@@ -1214,12 +1250,33 @@ async fn run(
                         },
                         _ = heartbeat.tick() => {
                             pending.retain(|_, reply| matches!(reply, Reply::Chat(_)) || !reply.is_closed());
+                            schedule_lists.retain(|id, _| id == &schedule_sync_id || pending.contains_key(id));
                             let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
                             if session.send_heartbeat(ts).await.is_err() { break; }
                         },
                         event = session.next() => match event {
                             Ok(Event::Message(env)) => {
                                 let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u128::from(u64::MAX)) as u64;
+                                if let Message::ControlScheduleChanged(change) = &env.message {
+                                    if env.r#ref.is_none() && env.refusal().is_none() {
+                                        schedule_generation = schedule_generation.wrapping_add(1);
+                                        schedule.send_replace(change.tasks.clone());
+                                    }
+                                    continue;
+                                }
+                                if let Some(id) = env.r#ref.as_ref() {
+                                    if let Some(generation) = schedule_lists.remove(id) {
+                                        if generation == schedule_generation && env.refusal().is_none() {
+                                            if let Message::ControlScheduleResult(result) = &env.message {
+                                                if result.ok { if let Some(tasks) = &result.tasks {
+                                                    schedule_generation = schedule_generation.wrapping_add(1);
+                                                    schedule.send_replace(tasks.clone());
+                                                } }
+                                            }
+                                        }
+                                        if id == &schedule_sync_id { continue; }
+                                    }
+                                }
                                 if matches!(env.message, Message::ControlDesktopChanged(_)) && env.r#ref.as_ref().is_some_and(|id| id != &desktop_sync_id && Some(id) != desktop_refresh_id.as_ref() && !pending.contains_key(id)) { continue; }
                                 if env.r#ref.as_ref().is_some_and(|id| Some(id) == desktop_refresh_id.as_ref()) { desktop_refresh_id = None; }
                                 if route_desktop(&env, &desktop, now_ms) { continue; }
@@ -1433,7 +1490,7 @@ mod tests {
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
         let (turns, mut events) = broadcast::channel(4);
-        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let mut stream = client.ask_with_turns("hello", None).await;
         let request = rx.recv().await.unwrap();
         let id = request.id.unwrap();
@@ -1455,6 +1512,7 @@ mod tests {
             requests, cancellations, state,
             attention: broadcast::channel(1).0,
             desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1,
+            schedule: watch::channel(vec![]).1,
             chat_push: broadcast::channel(1).0,
             turns: broadcast::channel(1).0,
             conversation: broadcast::channel(1).0,
@@ -1606,7 +1664,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
         let new: nova_proto::Value = r#"{"id":"new"}"#.parse().unwrap();
         let old: nova_proto::Value = r#"{"id":"old","messages":[{"role":"user","text":"hi"},{"role":"assistant","text":"hello"}]}"#.parse().unwrap();
@@ -1639,7 +1697,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let id: nova_proto::Value = r#"{"id":"i"}"#.parse().unwrap();
         let switch: nova_proto::Value = r#"{"id":"i","messages":[]}"#.parse().unwrap();
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();

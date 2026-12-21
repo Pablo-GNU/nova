@@ -53,6 +53,9 @@ async fn voice_roundtrip() {
         assert_eq!(caps.audio_out.unwrap(), AudioOut { codecs: vec!["pcm16".into()], sample_rates: vec![16000], channels: 1 });
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlAttentionList(_))));
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlDesktopList(_))));
+        let Event::Message(schedule_list) = session.next().await.unwrap() else { panic!("expected schedule list") };
+        assert!(matches!(schedule_list.message, Message::ControlScheduleList(_)));
+        session.send(&Envelope::new("schedule", "core", Some(schedule_list.id), Message::ControlScheduleResult(ControlScheduleResult { ok:true, tasks:Some(vec![]), task:None, runs:None, error:None }))).await.unwrap();
         let mut state = client.connection_state();
         while !matches!(*state.borrow_and_update(), ConnState::Connected) { state.changed().await.unwrap(); }
         let (listen, ()) = tokio::join!(client.listen_start(Some(1000)), async {

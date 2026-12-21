@@ -44,6 +44,61 @@ async fn fake_core_push_and_presence() {
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlAttentionList(_))));
         let Event::Message(desktop_list) = session.next().await.unwrap() else { panic!("expected desktop list") };
         assert!(matches!(desktop_list.message, Message::ControlDesktopList(_)));
+        let Event::Message(schedule_list) = session.next().await.unwrap() else { panic!("expected schedule list") };
+        assert!(matches!(schedule_list.message, Message::ControlScheduleList(_)));
+        let task: nova_proto::ScheduleTask = serde_json::from_value(serde_json::json!({"id":"one","name":"News","instruction":"Search","cron":"0 7 * * *","describe_es":"diario","enabled":true,"deliver":{"ntfy":true,"voice_device":null,"conversation":false},"next_run_at":null,"last_run":null})).unwrap();
+        let result = |tasks| nova_proto::ControlScheduleResult { ok:true, tasks:Some(tasks), task:None, runs:None, error:None };
+        let mut schedule_updates = client.subscribe_schedule();
+        session.send(&Envelope::new("schedule-list", "core", Some(schedule_list.id), Message::ControlScheduleResult(result(vec![task.clone()])))).await.unwrap();
+        schedule_updates.changed().await.unwrap();
+        assert_eq!(client.schedule_snapshot(), vec![task.clone()]);
+        let changed = nova_proto::ControlScheduleChanged { tasks: vec![] };
+        session.send(&Envelope::new("schedule-changed", "core", None, Message::ControlScheduleChanged(changed))).await.unwrap();
+        schedule_updates.changed().await.unwrap();
+        assert!(client.schedule_snapshot().is_empty());
+        let (listed, ()) = tokio::join!(client.schedule_list(), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected list") };
+            assert!(matches!(request.message, Message::ControlScheduleList(_)));
+            session.send(&Envelope::new("list", "core", Some(request.id), Message::ControlScheduleResult(result(vec![task.clone()])))).await.unwrap();
+        });
+        assert_eq!(listed.unwrap().tasks.unwrap(), vec![task.clone()]);
+        assert_eq!(client.schedule_snapshot(), vec![task.clone()]);
+        let input = serde_json::json!({"name":"New","instruction":"do","cron":"0 7 * * *"});
+        let empty = nova_proto::ControlScheduleResult { ok:true, tasks:None, task:None, runs:None, error:None };
+        let server = async {
+            for expected in [
+                Message::ControlScheduleUpsert(nova_proto::ControlScheduleUpsert { task:input.clone() }),
+                Message::ControlScheduleDelete(nova_proto::ControlScheduleId { id:"one".into() }),
+                Message::ControlScheduleEnable(nova_proto::ControlScheduleEnable { id:"one".into(), enabled:false }),
+                Message::ControlScheduleRunNow(nova_proto::ControlScheduleId { id:"one".into() }),
+                Message::ControlScheduleRuns(nova_proto::ControlScheduleRuns { id:"one".into(), limit:Some(10) }),
+            ] {
+                let Event::Message(request) = session.next().await.unwrap() else { panic!("expected request") };
+                assert_eq!(request.message, expected);
+                session.send(&Envelope::new("result", "core", Some(request.id), Message::ControlScheduleResult(empty.clone()))).await.unwrap();
+            }
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected rejected delete") };
+            assert!(matches!(request.message, Message::ControlScheduleDelete(_)));
+            let refused = nova_proto::ControlScheduleResult { ok:false, tasks:None, task:None, runs:None, error:Some(nova_proto::ScheduleError { code:"not_found".into(), message:"missing".into() }) };
+            session.send(&Envelope::new("refused", "core", Some(request.id), Message::ControlScheduleResult(refused))).await.unwrap();
+        };
+        let calls = async {
+            assert_eq!(client.schedule_upsert(input.clone()).await.unwrap(), empty);
+            assert_eq!(client.schedule_delete("one").await.unwrap(), empty);
+            assert_eq!(client.schedule_enable("one", false).await.unwrap(), empty);
+            assert_eq!(client.schedule_run_now("one").await.unwrap(), empty);
+            assert_eq!(client.schedule_runs("one", Some(10)).await.unwrap(), empty);
+            let refused = client.schedule_delete("missing").await.unwrap();
+            assert!(!refused.ok); assert_eq!(refused.error.unwrap().code, "not_found");
+        };
+        tokio::join!(server, calls);
+        let (listed, ()) = tokio::join!(client.schedule_list(), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected list") };
+            session.send(&Envelope::new("newer", "core", None, Message::ControlScheduleChanged(nova_proto::ControlScheduleChanged { tasks:vec![] }))).await.unwrap();
+            session.send(&Envelope::new("stale", "core", Some(request.id), Message::ControlScheduleResult(result(vec![task.clone()])))).await.unwrap();
+        });
+        assert!(listed.unwrap().ok);
+        assert!(client.schedule_snapshot().is_empty(), "late list must not overwrite newer push");
         let desktop = nova_proto::ControlDesktopChanged { pending: vec![nova_proto::ControlDesktopPending { request_id: 7, node: "n".into(), controller: "Nova".into(), expires_ms: 12345 }], active: vec![], queue: vec![] };
         let mut desktop_updates = client.subscribe_desktop();
         session.send(&Envelope::new("desktop-list", "core", Some(desktop_list.id), Message::ControlDesktopChanged(desktop.clone()))).await.unwrap();
@@ -108,5 +163,17 @@ async fn fake_core_push_and_presence() {
         assert!(matches!(&cancellation, Event::Message(env) if matches!(env.message, Message::ControlTextCancel(ref c) if c.turn_id == Some(42) && c.r#ref.is_empty()) && env.r#ref.is_none()), "{cancellation:?}");
         client.presence(true).await;
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlPresence(ref p) if p.active)));
+        drop(session);
+        let (tcp, _) = tokio::time::timeout(Duration::from_secs(8), listener.accept()).await.unwrap().unwrap();
+        let mut reconnected = acceptor.accept(tcp).await.unwrap();
+        reconnected.serve_hello(&HelloPolicy::default()).await.unwrap();
+        assert!(matches!(reconnected.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlAttentionList(_))));
+        assert!(matches!(reconnected.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlDesktopList(_))));
+        let Event::Message(request) = reconnected.next().await.unwrap() else { panic!("expected reconnect list") };
+        assert!(matches!(request.message, Message::ControlScheduleList(_)));
+        schedule_updates.borrow_and_update();
+        reconnected.send(&Envelope::new("reconnect-schedule", "core", Some(request.id), Message::ControlScheduleResult(result(vec![task.clone()])))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), schedule_updates.changed()).await.unwrap().unwrap();
+        assert_eq!(client.schedule_snapshot(), vec![task]);
     }).await.unwrap();
 }
