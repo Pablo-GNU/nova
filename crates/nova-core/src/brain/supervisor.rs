@@ -40,6 +40,10 @@ impl BrainSupervisor {
         )
     }
 
+    pub fn start_with_token(env: BrainEnv, shutdown: watch::Receiver<bool>, token: String) -> Self {
+        Self::start_inner(env, shutdown, Duration::from_secs(1), Duration::from_secs(60), Duration::from_secs(300), Some(token))
+    }
+
     pub fn start_with_backoff(
         env: BrainEnv,
         shutdown: watch::Receiver<bool>,
@@ -47,11 +51,15 @@ impl BrainSupervisor {
         max: Duration,
         healthy: Duration,
     ) -> Self {
+        Self::start_inner(env, shutdown, initial, max, healthy, None)
+    }
+
+    fn start_inner(env: BrainEnv, shutdown: watch::Receiver<bool>, initial: Duration, max: Duration, healthy: Duration, token: Option<String>) -> Self {
         let (tx, clients) = watch::channel(None);
         let (status_tx, status) = watch::channel(launcher_status(&env));
         let (fallback, _) = watch::channel(None);
         let restart = Arc::new(Notify::new());
-        tokio::spawn(run(env, shutdown, tx, status_tx, fallback.clone(), restart.clone(), initial, max, healthy));
+        tokio::spawn(run(env, shutdown, tx, status_tx, fallback.clone(), restart.clone(), initial, max, healthy, token));
         Self { clients, status, fallback, restart }
     }
 
@@ -85,6 +93,7 @@ async fn run(
     initial: Duration,
     max: Duration,
     healthy: Duration,
+    token: Option<String>,
 ) {
     if !env.root.is_absolute() {
         match std::env::current_dir() {
@@ -132,7 +141,7 @@ async fn run(
         let mut requested_restart = false;
         let started = Instant::now();
         let spawn_sequence = crate::brain::client::next_spawn_sequence();
-        match spawn(&env, &mut missing_prompt_logged) {
+        match spawn(&env, &mut missing_prompt_logged, token.as_deref()) {
             Ok(mut child) => {
                 let stdin = child.stdin.take().expect("piped stdin");
                 let stdout = child.stdout.take().expect("piped stdout");
@@ -273,20 +282,27 @@ async fn initialize(client: &BrainClient, env: &BrainEnv, fallback: &watch::Send
 fn spawn(
     env: &BrainEnv,
     missing_prompt_logged: &mut bool,
+    token: Option<&str>,
 ) -> std::io::Result<tokio::process::Child> {
     let nova = std::env::current_exe()?.with_file_name("nova");
-    spawn_with_nova(env, missing_prompt_logged, &nova)
+    spawn_with_nova_token(env, missing_prompt_logged, &nova, token)
 }
 
-fn spawn_with_nova(
+#[cfg(test)]
+fn spawn_with_nova(env: &BrainEnv, missing_prompt_logged: &mut bool, nova: &std::path::Path) -> std::io::Result<tokio::process::Child> {
+    spawn_with_nova_token(env, missing_prompt_logged, nova, None)
+}
+
+fn spawn_with_nova_token(
     env: &BrainEnv,
     missing_prompt_logged: &mut bool,
     nova: &std::path::Path,
+    token: Option<&str>,
 ) -> std::io::Result<tokio::process::Child> {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
-    if let Err(error) = super::config::configure(env, nova) {
+    if let Err(error) = super::config::configure_with_token(env, nova, token) {
         eprintln!("brain configuration reconciliation failed: {error}");
     }
     let work = env.root.join("work");
@@ -356,9 +372,11 @@ mod tests {
         let prompt = temp.path().join("brain/system.md");
         fs::write(&prompt, "stale").unwrap();
         let mut logged = false;
-        let mut child = spawn_with_nova(&env, &mut logged, &nova).unwrap();
+        let mut child = spawn_with_nova_token(&env, &mut logged, &nova, Some("fixed-test-token")).unwrap();
         assert!(child.wait().await.unwrap().success());
         let config: serde_json::Value = serde_json::from_slice(&fs::read(&mcp).unwrap()).unwrap();
+        assert_eq!(config["mcpServers"]["nova"]["env"]["NOVA_BRAIN_TOKEN"], "fixed-test-token");
+        assert_eq!(fs::metadata(&mcp).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(config["mcpServers"]["nova"]["args"], serde_json::json!(["--state-dir", temp.path(), "mcp", "--allow-sessions", "--allow-desktop", "--allow-schedule", "--caller", "nova"]));
         assert_eq!(config["mcpServers"]["other"]["command"], "keep");
         assert_eq!(config["extra"], true);
@@ -367,7 +385,7 @@ mod tests {
         assert!(system.contains("5-field cron in Europe/Madrid"));
         assert!(system.contains("describe_es"));
         assert!(system.contains("node_list"));
-        let mut child = spawn_with_nova(&env, &mut logged, &nova).unwrap();
+        let mut child = spawn_with_nova_token(&env, &mut logged, &nova, Some("fixed-test-token")).unwrap();
         assert!(child.wait().await.unwrap().success());
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&mcp).unwrap()).unwrap(), config);
         assert_eq!(fs::read_to_string(prompt).unwrap(), system);

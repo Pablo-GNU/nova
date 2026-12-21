@@ -112,7 +112,52 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
             ("desktop_close", "Close the desktop session.", json!({"node":node,"token":token}), json!(["node","token"])),
         ] { list.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})); }
     }
+    if std::env::var("NOVA_BRAIN_TOKEN").is_ok_and(|s| !s.is_empty()) {
+        let string = json!({"type":"string"});
+        let strings = json!({"type":"array","items":{"type":"string"}});
+        for (name, description, properties, required) in [
+            ("email_accounts", "List email accounts without passwords; usable from scheduled tasks.", json!({}), json!([])),
+            ("email_search", "Search email; usable from scheduled tasks.", json!({"account_id":string,"folder":string,"from":string,"subject":string,"since":string,"unseen":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":50}}), json!(["account_id"])),
+            ("email_read", "Read email; usable from scheduled tasks.", json!({"account_id":string,"folder":string,"uid":{"type":"integer","minimum":1}}), json!(["account_id","folder","uid"])),
+            ("email_send", "Request sending email; waits for the user's confirmation in the app; usable from scheduled tasks.", json!({"account_id":string,"to":strings,"cc":strings,"subject":string,"body":string}), json!(["account_id","to","subject","body"])),
+            ("email_reply", "Request replying to email; waits for the user's confirmation in the app; usable from scheduled tasks.", json!({"account_id":string,"folder":string,"uid":{"type":"integer","minimum":1},"body":string,"reply_all":{"type":"boolean"}}), json!(["account_id","folder","uid","body"])),
+        ] { list.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})); }
+    }
     json!(list)
+}
+
+fn email_call(dir: &Path, name: &str, args: &Value, token: &str) -> Result<Value, String> {
+    let args = args.as_object().ok_or("arguments must be an object")?;
+    let (action, required, optional): (&str, &[&str], &[&str]) = match name {
+        "email_accounts" => ("accounts_list", &[], &[]),
+        "email_search" => ("search", &["account_id"], &["folder", "from", "subject", "since", "unseen", "limit"]),
+        "email_read" => ("read", &["account_id", "folder", "uid"], &[]),
+        "email_send" => ("send_request", &["account_id", "to", "subject", "body"], &["cc"]),
+        "email_reply" => ("reply_request", &["account_id", "folder", "uid", "body"], &["reply_all"]),
+        _ => return Err("unknown tool".into()),
+    };
+    for key in args.keys() { if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) { return Err(format!("unknown argument: {key}")); } }
+    for key in required { if !args.contains_key(*key) { return Err(format!("missing argument: {key}")); } }
+    for (key, value) in args {
+        let valid = match key.as_str() {
+            "uid" => value.as_u64().is_some_and(|v| v > 0 && u32::try_from(v).is_ok()),
+            "limit" => value.as_u64().is_some_and(|v| (1..=50).contains(&v)),
+            "unseen" | "reply_all" => value.is_boolean(),
+            "to" | "cc" => value.as_array().is_some_and(|v| (key != "to" || !v.is_empty()) && v.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))),
+            "body" => value.is_string(),
+            _ => value.as_str().is_some_and(|s| !s.trim().is_empty()),
+        };
+        if !valid { return Err(format!("invalid argument: {key}")); }
+    }
+    let mut request = json!({"id":1,"actor":"mcp","op":"email","action":action,"brain_token":token});
+    for (key, value) in args { request[key] = value.clone(); }
+    if name == "email_search" && !args.contains_key("folder") { request["folder"] = json!("INBOX"); }
+    let mut operator = super::Operator::connect(dir, &request).map_err(|e| e.to_string())?;
+    let mut response = read_operator(&mut operator)?;
+    if response["ok"] != true { return Err("email request failed".into()); }
+    let object = response.as_object_mut().ok_or("invalid operator response")?;
+    object.remove("id"); object.remove("ok");
+    Ok(response)
 }
 
 fn call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
@@ -636,6 +681,7 @@ fn handle(
                     | "attention_list"
                     | "attention_resolve"
                     | "schedule_list" | "schedule_create" | "schedule_update" | "schedule_delete" | "schedule_enable" | "schedule_run_now" | "schedule_runs"
+                    | "email_accounts" | "email_search" | "email_read" | "email_send" | "email_reply"
                     | "desktop_open" | "desktop_wait" | "desktop_close" | "desktop_screenshot"
                     | "desktop_click" | "desktop_move" | "desktop_scroll" | "desktop_key" | "desktop_type" | "desktop_launch" | "desktop_exec"
             ) {
@@ -671,6 +717,11 @@ fn handle(
                         "--allow-sessions"
                     }
                 ))
+            } else if name.starts_with("email_") {
+                match std::env::var("NOVA_BRAIN_TOKEN") {
+                    Ok(token) if !token.is_empty() => email_call(dir, name, args, &token),
+                    _ => Err("tool unavailable".into()),
+                }
             } else if name.starts_with("schedule_") {
                 schedule_call(dir, name, args)
             } else if name.starts_with("desktop_") {

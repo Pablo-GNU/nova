@@ -3,6 +3,7 @@ use std::path::Path;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use crate::{services::{email_store::{EmailAccount, EmailInput, EmailStore}, mail::{MailService, Permissions, PreparedKind, PreparedMessage, SearchQuery}, mail_net::NetworkMailTransport}, storage::{Attention, Error, NewAuditEntry, Store}};
 pub use crate::services::mail::{MailError, MailTransport, MailSummary, RawMail};
 pub use crate::services::mail::SearchQuery as MailSearchQuery;
@@ -66,6 +67,21 @@ fn audit(store: &Store, actor: &str, action: &str, id: &str, body: Option<&str>,
 fn service<F: MailFactory>(factory: &F, email: &EmailStore<'_>, a: &EmailAccount) -> Result<MailService<F::Transport>, Error> {
     let transport = factory.transport(email, a).map_err(mail_error)?;
     Ok(MailService::new(transport, Permissions { read: a.can_read, send: a.can_send, reply: a.can_reply }, &a.address))
+}
+
+/// Operator email access is restricted independently of the caller-supplied actor.
+pub fn operator_forbidden(v: &Value, expected: &str) -> Option<Value> {
+    let supplied = v.get("brain_token").and_then(Value::as_str).unwrap_or("").as_bytes();
+    let expected = expected.as_bytes();
+    if !bool::from(supplied.ct_eq(expected)) || expected.is_empty() || matches!(v["action"].as_str(), Some("accounts_create" | "accounts_update" | "accounts_delete" | "accounts_test")) {
+        Some(json!({"id":v.get("id"),"ok":false,"error":{"code":"forbidden","message":"El correo solo está disponible para Nova"}}))
+    } else { None }
+}
+
+/// The factory supplies a transport per account, permitting tests to inject a fake.
+pub async fn operator_request<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v: &Value, token: &str, now: i64) -> Value {
+    if let Some(response) = operator_forbidden(v, token) { return response; }
+    request(store, dir, factory, v, "mcp", now).await
 }
 
 /// The factory supplies a transport per account, permitting tests to inject a fake.
