@@ -16,6 +16,8 @@ pub fn serve(
     allow_exec: bool,
     allow_write: bool,
     allow_sessions: bool,
+    allow_desktop: bool,
+    caller: &str,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -29,7 +31,7 @@ pub fn serve(
         }
         let response = match serde_json::from_slice::<Value>(&line) {
             Err(_) => Some(error(Value::Null, -32700, "Parse error")),
-            Ok(value) => handle(value, dir, allow_exec, allow_write, allow_sessions),
+            Ok(value) => handle(value, dir, allow_exec, allow_write, allow_sessions, allow_desktop, caller),
         };
         if let Some(response) = response {
             writeln!(output, "{response}").map_err(super::StdoutError)?;
@@ -43,7 +45,7 @@ fn error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool) -> Value {
+fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_desktop: bool) -> Value {
     let node =
         json!({"type":"string","description":"Node ID, including child IDs such as win-desktop/wsl."});
     let path = json!({"type":"string","description":"Path on the node."});
@@ -71,6 +73,24 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool) -> Value {
     }
     if allow_write {
         list.push(json!({"name":"fs_write","description":"Write a file, modifying the node; dispatch is audited.","inputSchema":{"type":"object","properties":{"node":node,"path":path,"content":{"type":"string"},"encoding":{"type":"string","enum":["utf-8","base64"],"default":"utf-8"},"overwrite":{"type":"boolean","default":false}},"required":["node","path","content"],"additionalProperties":false}}));
+    }
+    if allow_desktop {
+        let token = json!({"type":"string","description":"Token returned by desktop_open."});
+        let string = json!({"type":"string"});
+        let integer = json!({"type":"integer"});
+        let strings = json!({"type":"array","items":{"type":"string"}});
+        for (name, description, properties, required) in [
+            ("desktop_open", "The user confirms on their control app; this call waits up to 2 minutes. Returns a session token needed by every other desktop tool. A purple border shows on the screen while active.", json!({"node":node,"purpose":string}), json!(["node","purpose"])),
+            ("desktop_screenshot", "Capture the screen as a PNG image.", json!({"node":node,"token":token,"max_dim":{"type":"integer","minimum":1},"display":{"type":"integer","minimum":0}}), json!(["node","token"])),
+            ("desktop_click", "Move to coordinates and click; the two actions are not atomic.", json!({"node":node,"token":token,"x":integer,"y":integer,"button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1}}), json!(["node","token","x","y"])),
+            ("desktop_move", "Move the pointer.", json!({"node":node,"token":token,"x":integer,"y":integer}), json!(["node","token","x","y"])),
+            ("desktop_scroll", "Scroll the pointer by x and y.", json!({"node":node,"token":token,"x":integer,"y":integer}), json!(["node","token","x","y"])),
+            ("desktop_key", "Press a key with optional modifiers.", json!({"node":node,"token":token,"key":string,"modifiers":strings}), json!(["node","token","key"])),
+            ("desktop_type", "Type text.", json!({"node":node,"token":token,"text":string}), json!(["node","token","text"])),
+            ("desktop_launch", "Launch a program.", json!({"node":node,"token":token,"program":string,"args":strings}), json!(["node","token","program"])),
+            ("desktop_exec", "Execute a command inside the confirmed desktop session.", json!({"node":node,"token":token,"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":EXEC_TIMEOUT_MAX}}), json!(["node","token","argv"])),
+            ("desktop_close", "Close the desktop session.", json!({"node":node,"token":token}), json!(["node","token"])),
+        ] { list.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})); }
     }
     json!(list)
 }
@@ -399,12 +419,85 @@ fn session_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
         .ok_or_else(|| "missing result".into())
 }
 
+fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Value, String> {
+    let args = args.as_object().ok_or("arguments must be an object")?;
+    let (required, optional): (&[&str], &[&str]) = match name {
+        "desktop_open" => (&["node", "purpose"], &[]),
+        "desktop_close" => (&["node", "token"], &[]),
+        "desktop_screenshot" => (&["node", "token"], &["display", "max_dim"]),
+        "desktop_click" => (&["node", "token", "x", "y"], &["button", "count"]),
+        "desktop_move" | "desktop_scroll" => (&["node", "token", "x", "y"], &[]),
+        "desktop_key" => (&["node", "token", "key"], &["modifiers"]),
+        "desktop_type" => (&["node", "token", "text"], &[]),
+        "desktop_launch" => (&["node", "token", "program"], &["args"]),
+        "desktop_exec" => (&["node", "token", "argv"], &["cwd", "timeout_secs"]),
+        _ => return Err("unknown desktop tool".into()),
+    };
+    for key in args.keys() {
+        if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) { return Err(format!("unknown argument: {key}")); }
+    }
+    for key in required.iter().chain(optional) {
+        let Some(value) = args.get(*key) else {
+            if required.contains(key) { return Err(format!("missing argument: {key}")); }
+            continue;
+        };
+        let valid = match *key {
+            "x" | "y" => value.as_i64().is_some_and(|v| i32::try_from(v).is_ok()),
+            "display" => value.as_u64().is_some_and(|v| u32::try_from(v).is_ok()),
+            "max_dim" | "count" => value.as_u64().is_some_and(|v| v > 0 && u32::try_from(v).is_ok()),
+            "timeout_secs" => value.as_u64().is_some_and(|v| (1..=EXEC_TIMEOUT_MAX).contains(&v)),
+            "button" => value.as_str().is_some_and(|v| matches!(v, "left" | "middle" | "right")),
+            "modifiers" => value.as_array().is_some_and(|a| a.iter().all(|v| v.as_str().is_some_and(|s| matches!(s,"shift" | "control" | "alt" | "meta")))),
+            "args" | "argv" => value.as_array().is_some_and(|a| (*key != "argv" || !a.is_empty()) && a.iter().all(Value::is_string)),
+            _ => value.is_string(),
+        };
+        if !valid { return Err(format!("invalid argument: {key}")); }
+    }
+    let node = &args["node"];
+    let request = match name {
+        "desktop_open" => json!({"id":1,"actor":"mcp","op":"desktop","action":"open","node":node,"controller":format!("{} — {}", caller, args["purpose"].as_str().unwrap())}),
+        "desktop_close" => json!({"id":1,"actor":"mcp","op":"desktop","action":"close","node":node,"token":args["token"]}),
+        _ => {
+            let (kind, payload) = match name {
+                "desktop_screenshot" => ("desktop.screenshot", json!({"display":args.get("display").cloned().unwrap_or(json!(0)),"max_dimension":args.get("max_dim").cloned().unwrap_or(Value::Null)})),
+                "desktop_move" | "desktop_click" => ("desktop.pointer.move", json!({"x":args["x"],"y":args["y"]})),
+                "desktop_scroll" => ("desktop.pointer.scroll", json!({"x":args["x"],"y":args["y"]})),
+                "desktop_key" => ("desktop.key", json!({"key":args["key"],"modifiers":args.get("modifiers").cloned().unwrap_or(json!([]))})),
+                "desktop_type" => ("desktop.type", json!({"text":args["text"]})),
+                "desktop_launch" => ("desktop.launch", json!({"program":args["program"],"args":args.get("args").cloned().unwrap_or(json!([]))})),
+                "desktop_exec" => { let argv = args["argv"].as_array().unwrap(); ("desktop.exec", json!({"request":{"command":{"kind":"argv","program":argv[0],"args":&argv[1..]},"cwd":args.get("cwd"),"env":{},"stdin":false,"timeout_secs":args.get("timeout_secs"),"max_output_bytes":null}})) },
+                _ => unreachable!(),
+            };
+            json!({"id":1,"actor":"mcp","op":"desktop","action":"act","node":node,"token":args["token"],"request":{"type":kind,"payload":payload}})
+        },
+    };
+    let mut operator = super::Operator::connect(dir, &request).map_err(|e| e.to_string())?;
+    if name == "desktop_open" { operator.reader.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(155))).map_err(|e| e.to_string())?; }
+    let response = read_operator(&mut operator)?;
+    if response["ok"] != true { return Err(if matches!(name, "desktop_open" | "desktop_close") { "desktop request failed" } else { "desktop action failed" }.into()); }
+    if name == "desktop_click" {
+        let click = json!({"id":1,"actor":"mcp","op":"desktop","action":"act","node":node,"token":args["token"],"request":{"type":"desktop.pointer.click","payload":{"button":args.get("button").cloned().unwrap_or(json!("left")),"count":args.get("count").cloned().unwrap_or(json!(1))}}});
+        let mut operator = super::Operator::connect(dir, &click).map_err(|e| e.to_string())?;
+        let result = read_operator(&mut operator)?;
+        if result["ok"] != true { return Err("desktop click failed".into()); }
+        return Ok(result.get("result").cloned().unwrap_or(json!({"ok":true})));
+    }
+    match name {
+        "desktop_open" => Ok(json!({"token":response["token"].as_str().ok_or("missing token")?})),
+        "desktop_close" => Ok(json!({"closed":true})),
+        "desktop_exec" => Ok(json!({"result":response.get("result").ok_or("missing exec result")?,"streams":response.get("streams").ok_or("missing exec streams")?})),
+        _ => Ok(response.get("result").cloned().ok_or("missing desktop result")?),
+    }
+}
+
 fn handle(
     request: Value,
     dir: &Path,
     allow_exec: bool,
     allow_write: bool,
     allow_sessions: bool,
+    allow_desktop: bool,
+    caller: &str,
 ) -> Option<Value> {
     let id = request.get("id").cloned();
     if !request.is_object()
@@ -423,7 +516,7 @@ fn handle(
             json!({"protocolVersion":"2025-06-18","serverInfo":{"name":"nova","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}})
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools":tools(allow_exec, allow_write, allow_sessions)}),
+        "tools/list" => json!({"tools":tools(allow_exec, allow_write, allow_sessions, allow_desktop)}),
         "tools/call" => {
             let name = request["params"]["name"].as_str().unwrap_or("");
             if !matches!(
@@ -443,6 +536,8 @@ fn handle(
                     | "session_close"
                     | "attention_list"
                     | "attention_resolve"
+                    | "desktop_open" | "desktop_close" | "desktop_screenshot"
+                    | "desktop_click" | "desktop_move" | "desktop_scroll" | "desktop_key" | "desktop_type" | "desktop_launch" | "desktop_exec"
             ) {
                 return Some(error(id, -32602, "Unknown tool"));
             }
@@ -459,6 +554,7 @@ fn handle(
             let result = if (name == "exec" && !allow_exec)
                 || (name == "fs_write" && !allow_write)
                 || (session_mutation && !allow_sessions)
+                || (name.starts_with("desktop_") && !allow_desktop)
             {
                 Err(format!(
                     "tool {name} is disabled; start nova mcp with {}",
@@ -466,10 +562,14 @@ fn handle(
                         "--allow-exec"
                     } else if name == "fs_write" {
                         "--allow-write"
+                    } else if name.starts_with("desktop_") {
+                        "--allow-desktop"
                     } else {
                         "--allow-sessions"
                     }
                 ))
+            } else if name.starts_with("desktop_") {
+                desktop_call(dir, name, args, caller)
             } else if name.starts_with("attention_") {
                 attention_call(dir, name, args)
             } else if name.starts_with("session_") {
@@ -480,6 +580,12 @@ fn handle(
                 call(dir, name, args)
             };
             match result {
+                Ok(data) if name == "desktop_screenshot" => {
+                    match (data["png"].as_str(), data["width"].as_u64(), data["height"].as_u64()) {
+                        (Some(png), Some(width), Some(height)) => json!({"content":[{"type":"image","data":png,"mimeType":"image/png"},{"type":"text","text":format!("{width} × {height}")}]}),
+                        _ => json!({"content":[{"type":"text","text":"invalid screenshot result"}],"isError":true}),
+                    }
+                }
                 Ok(data) => {
                     json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data})
                 }
