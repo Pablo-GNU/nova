@@ -23,6 +23,18 @@ impl Drop for AbortOnDrop {
     }
 }
 
+struct DesktopConnectionGuard(Option<Arc<Handler>>);
+impl DesktopConnectionGuard {
+    fn cleanup(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let handler = self.0.take()?;
+        handler.invalidate_desktop_generation();
+        Some(tokio::task::spawn_blocking(move || handler.disconnect_desktop()))
+    }
+}
+impl Drop for DesktopConnectionGuard {
+    fn drop(&mut self) { let _ = self.cleanup(); }
+}
+
 // Bounded queues keep offline output and incoming work from consuming unlimited memory.
 const QUEUE_CAPACITY: usize = 64;
 
@@ -287,6 +299,10 @@ where
         Some(backend) => Handler::with_desktop_backend(&credentials.node_id, tx, backend),
         None => Handler::new(&credentials.node_id, tx),
     });
+    let screen = {
+        let handler = handler.clone();
+        tokio::task::spawn_blocking(move || handler.screen()).await.map_err(|e| e.to_string())?
+    };
     let hello = Hello {
         node_id: credentials.node_id.clone(),
         client_version: env!("CARGO_PKG_VERSION").into(),
@@ -296,17 +312,22 @@ where
         child_nodes: vec![],
         app: Some("client".into()),
         capabilities: Some(nova_proto::Capabilities {
-            screen: handler.screen(),
+            screen,
             ..Default::default()
         }),
     };
     #[cfg(unix)]
     let attention_minor = Arc::new(std::sync::atomic::AtomicU16::new(0));
-    let (dispatch_tx, mut dispatch_rx) = mpsc::channel::<nova_proto::Envelope>(QUEUE_CAPACITY);
+    let (dispatch_tx, mut dispatch_rx) = mpsc::channel::<(u64, nova_proto::Envelope)>(QUEUE_CAPACITY);
     let dispatcher = handler.clone();
     tokio::spawn(async move {
-        while let Some(envelope) = dispatch_rx.recv().await {
-            dispatcher.handle(envelope).await;
+        while let Some((generation, envelope)) = dispatch_rx.recv().await {
+            if matches!(envelope.message, Message::DesktopScreenshot(_)) {
+                let dispatcher = dispatcher.clone();
+                tokio::spawn(async move { dispatcher.handle_generation(envelope, Some(generation)).await; });
+            } else {
+                dispatcher.handle_generation(envelope, Some(generation)).await;
+            }
         }
     });
     let mut permit = None;
@@ -364,6 +385,10 @@ where
                 _ = tokio::time::sleep(delay) => {},
             }
         };
+        let generation = handler.desktop_generation();
+        let mut desktop_guard = DesktopConnectionGuard(Some(handler.clone()));
+        let connected_at = tokio::time::Instant::now();
+        let shutdown_requested = 'connected: {
         #[cfg(unix)]
         attention_minor.store(
             accepted_minor.min(u16::MAX as u64) as u16,
@@ -374,16 +399,15 @@ where
             handler.clone(),
             attention_minor.clone(),
         )));
-        let connected_at = tokio::time::Instant::now();
         let inventory = tokio::select! {
-            _ = &mut shutdown => return Ok(()),
+            _ = &mut shutdown => break 'connected true,
             report = inventory_provider(handler.clone()) => report,
         };
         let mut inventory_failed_to_send = false;
         match inventory {
             Ok(inventory) => {
                 inventory_failed_to_send = tokio::select! {
-                    _ = &mut shutdown => return Ok(()),
+                    _ = &mut shutdown => break 'connected true,
                     result = session.send(&inventory) => result.is_err(),
                 };
             }
@@ -392,7 +416,7 @@ where
         online.send_replace(true);
         if let Some((_, _, relay)) = child {
             if let Some(inventory) = relay.last_inventory() {
-                inventory_failed_to_send |= tokio::select! { _ = &mut shutdown => return Ok(()), result = session.send(&inventory) => result.is_err() };
+                inventory_failed_to_send |= tokio::select! { _ = &mut shutdown => break 'connected true, result = session.send(&inventory) => result.is_err() };
             }
         }
         let interval = session.heartbeat_interval().unwrap_or(DEFAULT_HEARTBEAT);
@@ -407,7 +431,7 @@ where
                     continue;
                 }
                 let result = tokio::select! {
-                    _ = &mut shutdown => return Ok(()),
+                    _ = &mut shutdown => break 'connected true,
                     result = session.send(&message) => result,
                 };
                 if result.is_err() {
@@ -416,11 +440,11 @@ where
                 }
             }
             tokio::select! {
-                _ = &mut shutdown => return Ok(()),
+                _ = &mut shutdown => break 'connected true,
                 _ = heartbeat.tick() => {
                     let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
                     let result = tokio::select! {
-                        _ = &mut shutdown => return Ok(()),
+                        _ = &mut shutdown => break 'connected true,
                         result = session.send_heartbeat(ts) => result,
                     };
                     if result.is_err() { break; }
@@ -454,7 +478,7 @@ where
                                 if session.send(&reply).await.is_err() { break; }
                             }
                         } else if !matches!(envelope.message, Message::Heartbeat(_)) {
-                            permit.take().expect("dispatcher permit").send(envelope);
+                            permit.take().expect("dispatcher permit").send((generation, envelope));
                         }
                     },
                     Ok(Event::Offline) | Err(_) => break,
@@ -462,8 +486,11 @@ where
                 }
             }
         }
+        false
+        };
         online.send_replace(false);
-        handler.disconnect_desktop();
+        if let Some(cleanup) = desktop_guard.cleanup() { cleanup.await.map_err(|e| e.to_string())?; }
+        if shutdown_requested { return Ok(()); }
         #[cfg(unix)]
         attention_minor.store(0, std::sync::atomic::Ordering::Release);
         if connected_at.elapsed() >= STABLE_SESSION {
@@ -585,17 +612,43 @@ mod tests {
             let open = |id: &str| Envelope::new(id, "core", None, Message::DesktopOpen(nova_proto::DesktopOpen { session: id.into(), controller: "test".into(), purple_border: true }));
             session.send(&open("first")).await.unwrap();
             assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::DesktopResult(ref r) if r.ok)));
+            #[cfg(unix)] {
+                let request = nova_proto::ExecRequest { command: nova_proto::ExecCommand::Shell { line: "printf started; sleep 60".into() }, cwd: None, env: Default::default(), stdin: false, timeout_secs: None, max_output_bytes: None };
+                session.send(&Envelope::new("exec", "core", None, Message::DesktopExec(nova_proto::DesktopExec { session: "first".into(), request }))).await.unwrap();
+                assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::DesktopExecStream(_))));
+            }
             drop(session);
             let (socket, _) = listener.accept().await.unwrap();
             let mut session = acceptor.accept(socket).await.unwrap();
             session.serve_hello(&HelloPolicy::default()).await.unwrap();
             assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::InventoryReport(_))));
+            #[cfg(unix)]
+            assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::DesktopExecResult(ref r) if r.session == "first" && r.result.cancelled)));
             assert_eq!(fake.calls(), vec!["border:true", "release_all", "border:false"]);
             session.send(&open("second")).await.unwrap();
             assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::DesktopResult(ref r) if r.ok)));
             stop.send(()).unwrap();
             client.await.unwrap().unwrap();
+            assert_eq!(fake.calls(), vec!["border:true", "release_all", "border:false", "border:true", "release_all", "border:false"]);
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_queued_desktop_open_is_discarded() {
+        let fake = crate::desktop::Fake::default();
+        let (tx, mut rx) = mpsc::channel(8);
+        let handler = Handler::with_desktop_backend("node", tx, Box::new(fake.clone()));
+        let old = handler.desktop_generation();
+        let queued = Envelope::new("old", "core", None, Message::DesktopOpen(nova_proto::DesktopOpen { session: "old".into(), controller: "test".into(), purple_border: true }));
+        handler.invalidate_desktop_generation();
+        handler.disconnect_desktop();
+        handler.handle_generation(queued, Some(old)).await;
+        assert!(fake.calls().is_empty());
+        assert!(rx.try_recv().is_err());
+        let fresh = Envelope::new("new", "core", None, Message::DesktopOpen(nova_proto::DesktopOpen { session: "new".into(), controller: "test".into(), purple_border: true }));
+        handler.handle_generation(fresh, Some(handler.desktop_generation())).await;
+        assert!(matches!(rx.recv().await.unwrap().message, Message::DesktopResult(r) if r.ok));
+        assert_eq!(fake.calls(), vec!["border:true"]);
     }
 
     #[tokio::test]

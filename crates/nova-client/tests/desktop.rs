@@ -37,6 +37,24 @@ async fn dispatch_all_actions_and_capability() {
 }
 
 #[tokio::test]
+async fn pointer_counts_are_bounded_without_backend_effects() {
+    let (h, fake, mut rx) = setup();
+    send(&h, &mut rx, open("s")).await;
+    for count in [11, u32::MAX] {
+        let msg = Message::DesktopPointerClick(DesktopPointerClick { session: "s".into(), button: DesktopButton::Left, count });
+        assert!(matches!(send(&h, &mut rx, msg).await, Message::Error(e) if e.code == ErrorCode::Invalid));
+    }
+    for (x, y) in [(101, 0), (-101, 0), (0, 101), (0, -101), (i32::MIN, 0), (0, i32::MIN)] {
+        let msg = Message::DesktopPointerScroll(DesktopPointerScroll { session: "s".into(), x, y });
+        assert!(matches!(send(&h, &mut rx, msg).await, Message::Error(e) if e.code == ErrorCode::Invalid));
+    }
+    assert_eq!(fake.calls(), vec!["border:true"]);
+    assert!(matches!(send(&h, &mut rx, Message::DesktopPointerClick(DesktopPointerClick { session: "s".into(), button: DesktopButton::Left, count: 10 })).await, Message::DesktopResult(r) if r.ok));
+    assert!(matches!(send(&h, &mut rx, Message::DesktopPointerScroll(DesktopPointerScroll { session: "s".into(), x: -100, y: 100 })).await, Message::DesktopResult(r) if r.ok));
+    assert_eq!(fake.calls(), vec!["border:true", "click:Left:10", "scroll:-100:100"]);
+}
+
+#[tokio::test]
 async fn close_releases_for_every_reason() {
     for reason in [DesktopCloseReason::Done, DesktopCloseReason::Expired, DesktopCloseReason::EmergencyStop] {
         let (h, fake, mut rx) = setup(); send(&h, &mut rx, open("s")).await;
@@ -88,6 +106,39 @@ async fn active_exec_is_session_tagged_and_existing_exec_is_preserved() {
     assert!(saw_stream);
     h.handle(Envelope::new("ordinary-exec", "node", None, Message::ExecRequest(request))).await;
     loop { let e = rx.recv().await.unwrap(); match e.message { Message::ExecStream(_) => {}, Message::ExecResult(r) => { assert_eq!(r.exit_code, Some(0)); break; }, other => panic!("unexpected {other:?}") } }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn slow_screenshot_does_not_block_close() {
+    use std::time::{Duration, Instant};
+    let (h, fake, mut rx) = setup();
+    assert!(matches!(send(&h, &mut rx, open("s")).await, Message::DesktopResult(r) if r.ok));
+    fake.set_screenshot_delay_ms(1500);
+    let capture_handler = h.clone();
+    let capture = tokio::spawn(async move { capture_handler.handle(Envelope::new("capture", "node", None, Message::DesktopScreenshot(DesktopScreenshot { session: "s".into(), display: 0, max_dimension: None }))).await; });
+    tokio::time::timeout(Duration::from_secs(2), async { while !fake.calls().iter().any(|c| c.starts_with("screenshot:")) { tokio::time::sleep(Duration::from_millis(5)).await; } }).await.unwrap();
+    let start = Instant::now();
+    let close_handler = h.clone();
+    let close = tokio::spawn(async move { close_handler.handle(Envelope::new("close", "node", None, Message::DesktopClose(DesktopClose { session: "s".into(), reason: DesktopCloseReason::EmergencyStop }))).await; });
+    tokio::time::timeout(Duration::from_millis(500), close).await.expect("close blocked by capture").unwrap();
+    assert!(start.elapsed() < Duration::from_millis(500));
+    assert!(matches!(rx.recv().await.unwrap().message, Message::DesktopResult(r) if r.ok));
+    assert_eq!(fake.calls(), vec!["border:true", "screenshot:0:None", "release_all", "border:false"]);
+    capture.await.unwrap();
+}
+
+#[tokio::test]
+async fn slow_capture_does_not_stall_runtime_timer() {
+    use std::time::{Duration, Instant};
+    let (h, fake, mut rx) = setup();
+    send(&h, &mut rx, open("s")).await;
+    fake.set_screenshot_delay_ms(1000);
+    let task = tokio::spawn(async move { h.handle(Envelope::new("capture", "node", None, Message::DesktopScreenshot(DesktopScreenshot { session: "s".into(), display: 0, max_dimension: None }))).await; });
+    while !fake.calls().iter().any(|c| c.starts_with("screenshot:")) { tokio::time::sleep(Duration::from_millis(5)).await; }
+    let start = Instant::now();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(start.elapsed() < Duration::from_millis(300));
+    task.await.unwrap();
 }
 
 #[test]

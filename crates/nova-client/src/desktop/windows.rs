@@ -57,6 +57,7 @@ fn monitors() -> Result<Vec<xcap::Monitor>> {
     Ok(monitors)
 }
 impl DesktopBackend for WindowsBackend {
+    fn capture_backend(&self) -> Box<dyn DesktopBackend> { Box::new(Self::new()) }
     fn screen(&self) -> Option<Screen> {
         let monitors = monitors().ok()?;
         let m = monitors.first()?;
