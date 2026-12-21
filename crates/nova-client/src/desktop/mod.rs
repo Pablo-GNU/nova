@@ -1,4 +1,9 @@
 //! Platform-neutral desktop session and backend support.
+mod helpers;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows;
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{imageops::FilterType, RgbaImage};
 use nova_proto::*;
@@ -33,7 +38,10 @@ impl DesktopBackend for NoScreen {
     fn border(&mut self, _: bool) -> Result<()> { no_screen() }
     fn release_all(&mut self) -> Result<()> { no_screen() }
 }
+#[cfg(not(windows))]
 pub fn default_backend() -> Box<dyn DesktopBackend> { Box::new(NoScreen) }
+#[cfg(windows)]
+pub fn default_backend() -> Box<dyn DesktopBackend> { Box::new(windows::WindowsBackend::new()) }
 
 /// Encode an RGBA capture, reducing both dimensions until it fits the wire cap.
 pub fn encode_screenshot(image: &RgbaImage, max_dim: Option<u32>) -> Result<(Vec<u8>,u32,u32)> {

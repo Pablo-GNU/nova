@@ -1,4 +1,4 @@
-use nova_client::{desktop::{Fake, encode_screenshot}, Handler};
+use nova_client::{desktop::{Fake, NoScreen, encode_screenshot}, Handler};
 use nova_proto::*;
 use std::collections::BTreeMap;
 use tokio::sync::mpsc;
@@ -50,7 +50,7 @@ async fn close_releases_for_every_reason() {
 #[tokio::test]
 async fn no_screen_errors_for_desktop_requests() {
     let (tx, mut rx) = mpsc::channel(64);
-    let h = Handler::new("node", tx);
+    let h = Handler::with_desktop_backend("node", tx, Box::new(NoScreen));
     assert_eq!(h.screen(), None);
     for message in [open("s"), movement("s"), exec("s"), Message::DesktopClose(DesktopClose { session: "s".into(), reason: DesktopCloseReason::EmergencyStop })] {
         assert!(matches!(send(&h, &mut rx, message).await, Message::Error(e) if e.code == ErrorCode::NoScreen));

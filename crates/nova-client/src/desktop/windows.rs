@@ -1,0 +1,203 @@
+//! Windows desktop implementation. All overlay windows belong to the overlay thread.
+use super::{encode_screenshot, helpers::{frame_bars, parse_key, button_index, NamedKey}, DesktopBackend, Result};
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use nova_proto::{DesktopButton, DesktopModifier, ErrorCode, Screen};
+use std::{os::windows::process::CommandExt, process::Command, sync::mpsc, thread};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Graphics::Gdi::{CreateSolidBrush, DeleteObject},
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+    UI::WindowsAndMessaging::*,
+};
+
+fn internal(e: impl std::fmt::Display) -> (ErrorCode, String) { (ErrorCode::Internal, e.to_string()) }
+fn invalid(s: &str) -> (ErrorCode, String) { (ErrorCode::Invalid, s.into()) }
+
+pub(super) struct WindowsBackend {
+    input: Option<Enigo>,
+    held_keys: Vec<Key>,
+    held_buttons: Vec<Button>,
+    overlay: Option<Overlay>,
+}
+impl WindowsBackend {
+    pub(super) fn new() -> Self {
+        Self { input: Enigo::new(&Settings::default()).ok(), held_keys: Vec::new(), held_buttons: Vec::new(), overlay: None }
+    }
+    fn input(&mut self) -> Result<&mut Enigo> { self.input.as_mut().ok_or_else(|| internal("input unavailable")) }
+    fn press_key(&mut self, key: Key) -> Result<()> {
+        self.input()?.key(key, Direction::Press).map_err(internal)?;
+        self.held_keys.push(key);
+        Ok(())
+    }
+    fn release_key(&mut self, key: Key) -> Result<()> {
+        self.input()?.key(key, Direction::Release).map_err(internal)?;
+        if let Some(i) = self.held_keys.iter().rposition(|k| *k == key) { self.held_keys.remove(i); }
+        Ok(())
+    }
+}
+fn key_name(name: &str) -> Result<Key> {
+    let key = match parse_key(name).ok_or_else(|| invalid("invalid key"))? {
+        NamedKey::Enter => Key::Return, NamedKey::Tab => Key::Tab, NamedKey::Escape => Key::Escape,
+        NamedKey::Backspace => Key::Backspace, NamedKey::Delete => Key::Delete, NamedKey::Insert => Key::Insert,
+        NamedKey::Home => Key::Home, NamedKey::End => Key::End, NamedKey::PageUp => Key::PageUp, NamedKey::PageDown => Key::PageDown,
+        NamedKey::Left => Key::LeftArrow, NamedKey::Right => Key::RightArrow, NamedKey::Up => Key::UpArrow, NamedKey::Down => Key::DownArrow,
+        NamedKey::Space => Key::Space, NamedKey::Character(c) => Key::Unicode(c),
+    };
+    Ok(key)
+}
+fn modifier(m: DesktopModifier) -> Result<Key> {
+    match m { DesktopModifier::Shift => Ok(Key::Shift), DesktopModifier::Control => Ok(Key::Control), DesktopModifier::Alt => Ok(Key::Alt), DesktopModifier::Meta => Ok(Key::Meta), DesktopModifier::Unknown => Err(invalid("invalid modifier")) }
+}
+fn button(b: DesktopButton) -> Result<Button> {
+    match button_index(b) { Some(0) => Ok(Button::Left), Some(1) => Ok(Button::Middle), Some(2) => Ok(Button::Right), _ => Err(invalid("invalid button")) }
+}
+fn monitors() -> Result<Vec<xcap::Monitor>> {
+    let mut monitors = xcap::Monitor::all().map_err(internal)?;
+    monitors.sort_by_key(|m| !m.is_primary());
+    Ok(monitors)
+}
+impl DesktopBackend for WindowsBackend {
+    fn screen(&self) -> Option<Screen> {
+        let monitors = monitors().ok()?;
+        let m = monitors.first()?;
+        Some(Screen { width: m.width(), height: m.height(), color: "rgba".into(), fps_max: 30 })
+    }
+    fn screenshot(&mut self, display: u32, max_dim: Option<u32>) -> Result<(Vec<u8>, u32, u32)> {
+        let monitors = monitors()?;
+        let monitor = monitors.get(display as usize).ok_or_else(|| invalid("invalid display"))?;
+        let image = monitor.capture_image().map_err(internal)?;
+        encode_screenshot(&image, max_dim)
+    }
+    fn pointer_move(&mut self, x: i32, y: i32) -> Result<()> { self.input()?.move_mouse(x, y, Coordinate::Abs).map_err(internal) }
+    fn click(&mut self, b: DesktopButton, count: u32) -> Result<()> {
+        let b = button(b)?;
+        for _ in 0..count {
+            self.input()?.button(b, Direction::Press).map_err(internal)?;
+            self.held_buttons.push(b);
+            self.input()?.button(b, Direction::Release).map_err(internal)?;
+            self.held_buttons.pop();
+        }
+        Ok(())
+    }
+    fn scroll(&mut self, x: i32, y: i32) -> Result<()> {
+        if x != 0 { self.input()?.scroll(x, Axis::Horizontal).map_err(internal)?; }
+        if y != 0 { self.input()?.scroll(y, Axis::Vertical).map_err(internal)?; }
+        Ok(())
+    }
+    fn key(&mut self, name: &str, modifiers: &[DesktopModifier]) -> Result<()> {
+        let key = key_name(name)?;
+        let modifiers = modifiers.iter().copied().map(modifier).collect::<Result<Vec<_>>>()?;
+        let result = (|| { for &m in &modifiers { self.press_key(m)?; } self.press_key(key)?; self.release_key(key)?; for &m in modifiers.iter().rev() { self.release_key(m)?; } Ok(()) })();
+        if result.is_err() { let _ = self.release_all(); }
+        result
+    }
+    fn type_text(&mut self, text: &str) -> Result<()> { self.input()?.text(text).map_err(internal) }
+    fn launch(&mut self, program: &str, args: &[String]) -> Result<()> {
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        Command::new(program).args(args).creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP).spawn().map_err(internal)?;
+        Ok(())
+    }
+    fn border(&mut self, show: bool) -> Result<()> {
+        if show && self.overlay.is_none() { self.overlay = Some(Overlay::start()?); }
+        if let Some(overlay) = &self.overlay { overlay.set(show)?; }
+        Ok(())
+    }
+    fn release_all(&mut self) -> Result<()> {
+        let mut failure = None;
+        while let Some(key) = self.held_keys.last().copied() {
+            if let Err(e) = self.release_key(key) { failure.get_or_insert(e); self.held_keys.pop(); }
+        }
+        while let Some(button) = self.held_buttons.pop() {
+            if let Err(e) = self.input().and_then(|i| i.button(button, Direction::Release).map_err(internal)) { failure.get_or_insert(e); }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+impl Drop for WindowsBackend { fn drop(&mut self) { let _ = self.release_all(); } }
+
+const OVERLAY_MESSAGE: u32 = WM_APP + 1;
+type OverlayCommand = (bool, mpsc::Sender<std::result::Result<(), String>>);
+struct Overlay { thread_id: u32, tx: mpsc::Sender<OverlayCommand> }
+impl Overlay {
+    fn start() -> Result<Self> {
+        let (tx, rx) = mpsc::channel::<OverlayCommand>();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            // SAFETY: This thread owns the message queue, registered class, brush and
+            // frame windows; pointers passed to Win32 stay valid for each call and
+            // windows are destroyed before their class and brush are released.
+            unsafe {
+            let mut msg = std::mem::zeroed();
+            // Create the thread message queue before publishing its ID.
+            PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+            let name: Vec<u16> = "NovaDesktopBorder\0".encode_utf16().collect();
+            let instance = GetModuleHandleW(std::ptr::null());
+            let brush = CreateSolidBrush(0x00F65C8B);
+            let class = WNDCLASSW { lpfnWndProc: Some(frame_proc), hInstance: instance, hbrBackground: brush, lpszClassName: name.as_ptr(), ..std::mem::zeroed() };
+            if brush.is_null() || RegisterClassW(&class) == 0 {
+                if !brush.is_null() { DeleteObject(brush); }
+                return;
+            }
+            let _ = ready_tx.send(GetCurrentThreadId());
+            let mut windows: Vec<HWND> = Vec::new();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.message == OVERLAY_MESSAGE {
+                    while let Ok((show, reply)) = rx.try_recv() {
+                        for hwnd in windows.drain(..) { DestroyWindow(hwnd); }
+                        let result = if show { create_frames(&mut windows) } else { Ok(()) };
+                        if result.is_err() { for hwnd in windows.drain(..) { DestroyWindow(hwnd); } }
+                        let _ = reply.send(result);
+                    }
+                } else { TranslateMessage(&msg); DispatchMessageW(&msg); }
+            }
+            for hwnd in windows { DestroyWindow(hwnd); }
+            UnregisterClassW(name.as_ptr(), instance);
+            DeleteObject(brush);
+            }
+        });
+        let thread_id = ready_rx.recv().map_err(internal)?;
+        Ok(Self { thread_id, tx })
+    }
+    fn set(&self, show: bool) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send((show, tx)).map_err(internal)?;
+        // SAFETY: The ID was published by the overlay thread after its message
+        // queue was created; posting contains no pointers or borrowed data.
+        if unsafe { PostThreadMessageW(self.thread_id, OVERLAY_MESSAGE, 0, 0) } == 0 { return Err(internal(std::io::Error::last_os_error())); }
+        rx.recv().map_err(internal)?.map_err(internal)
+    }
+}
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        // SAFETY: Posting WM_QUIT uses the published thread ID and no pointers.
+        unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0); }
+    }
+}
+extern "system" fn frame_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: Windows supplies the callback arguments unchanged for its default window procedure.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+fn create_frames(windows: &mut Vec<HWND>) -> std::result::Result<(), String> {
+    // SAFETY: Called on the overlay thread while its window class is registered.
+    // The UTF-16 class name is NUL-terminated and lives through the Win32 calls;
+    // created handles are retained for destruction by that same thread.
+    unsafe {
+    let name: Vec<u16> = "NovaDesktopBorder\0".encode_utf16().collect();
+    let instance = GetModuleHandleW(std::ptr::null());
+    (|| {
+        for monitor in monitors().map_err(|e| e.1)? {
+            for (x, y, w, h) in frame_bars(monitor.x(), monitor.y(), monitor.width(), monitor.height()) {
+                if w == 0 || h == 0 { continue; }
+                let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, name.as_ptr(), name.as_ptr(), WS_POPUP, x, y, w as i32, h as i32, std::ptr::null_mut(), std::ptr::null_mut(), instance, std::ptr::null());
+                if hwnd.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
+                windows.push(hwnd);
+                if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 { return Err(std::io::Error::last_os_error().to_string()); }
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        if windows.is_empty() { return Err("no monitors".into()); }
+        Ok(())
+    })()
+    }
+}

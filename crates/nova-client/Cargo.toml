@@ -24,6 +24,11 @@ aws-lc-rs = "=1.20.0"
 tokio = { version = "1", features = ["fs", "io-util", "io-std", "rt", "macros", "time", "process", "sync", "signal", "net"] }
 tempfile = "3"
 
+[target.'cfg(windows)'.dependencies]
+enigo = "0.2"
+xcap = "0.0.14"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process", "fs", "system"] }
 
