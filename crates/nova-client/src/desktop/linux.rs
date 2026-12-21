@@ -1,7 +1,7 @@
 //! Linux graphical session discovery helpers.
 use std::{fs, os::unix::fs::FileTypeExt, path::Path};
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SessionEnv {
     display: Option<String>,
     wayland_display: Option<String>,
@@ -49,24 +49,67 @@ fn resolve_session(process: SessionEnv, systemd: SessionEnv, sockets: SessionEnv
     }
 }
 
+fn run_command(command: &mut std::process::Command, timeout: std::time::Duration) -> Option<String> {
+    use std::{io::Read, process::Stdio, time::Instant};
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout.take(1024 * 1024).read_to_end(&mut bytes).map(|_| bytes);
+        let _ = tx.send(result);
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() { return None; }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                return rx.recv_timeout(remaining).ok()?.ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
+            _ => { let _ = child.kill(); let _ = child.wait(); return None; }
+        }
+    }
+}
+
+fn systemd_environment(run: impl FnOnce(&mut std::process::Command, std::time::Duration) -> Option<String>) -> SessionEnv {
+    run(std::process::Command::new("systemctl").args(["--user", "show-environment"]), std::time::Duration::from_secs(2))
+        .map(|output| parse_systemd_environment(&output)).unwrap_or_default()
+}
+
 fn discover_session() -> SessionEnv {
     let nonempty = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
     let process = SessionEnv { display: nonempty("DISPLAY"), wayland_display: nonempty("WAYLAND_DISPLAY"), runtime_dir: nonempty("XDG_RUNTIME_DIR") };
-    let systemd = std::process::Command::new("systemctl").args(["--user", "show-environment"]).output().ok()
-        .filter(|output| output.status.success())
-        .map(|output| parse_systemd_environment(&String::from_utf8_lossy(&output.stdout))).unwrap_or_default();
+    let systemd = systemd_environment(run_command);
     let runtime = process.runtime_dir.as_deref().or(systemd.runtime_dir.as_deref());
     let sockets = scan_sockets(runtime.map(Path::new).unwrap_or_else(|| Path::new("")), Path::new("/tmp/.X11-unix"));
     resolve_session(process, systemd, sockets)
 }
 
-pub(super) struct LinuxBackend { _session: SessionEnv }
+pub(super) struct LinuxBackend {
+    discover: Box<dyn Fn() -> SessionEnv + Send>,
+    cache: std::sync::Mutex<Option<(std::time::Instant, SessionEnv)>>,
+}
 impl LinuxBackend {
-    pub(super) fn new() -> Self { Self::with_session(discover_session()) }
-    fn with_session(session: SessionEnv) -> Self { Self { _session: session } }
+    pub(super) fn new() -> Self { Self::with_discoverer(Box::new(discover_session)) }
+    fn with_discoverer(discover: Box<dyn Fn() -> SessionEnv + Send>) -> Self {
+        Self { discover, cache: std::sync::Mutex::new(None) }
+    }
+    #[cfg(test)]
+    fn with_session(session: SessionEnv) -> Self { Self::with_discoverer(Box::new(move || session.clone())) }
+    fn session(&self) -> SessionEnv {
+        let mut cache = self.cache.lock().unwrap();
+        if let Some((at, session)) = &*cache {
+            if at.elapsed() < std::time::Duration::from_secs(5) { return session.clone(); }
+        }
+        let session = (self.discover)();
+        *cache = Some((std::time::Instant::now(), session.clone()));
+        session
+    }
 }
 impl super::DesktopBackend for LinuxBackend {
-    fn screen(&self) -> Option<nova_proto::Screen> { None }
+    fn screen(&self) -> Option<nova_proto::Screen> { let _session = self.session(); None }
     fn screenshot(&mut self, display: u32, max: Option<u32>) -> super::Result<(Vec<u8>, u32, u32)> { super::NoScreen.screenshot(display, max) }
     fn pointer_move(&mut self, x: i32, y: i32) -> super::Result<()> { super::NoScreen.pointer_move(x, y) }
     fn click(&mut self, button: nova_proto::DesktopButton, count: u32) -> super::Result<()> { super::NoScreen.click(button, count) }
@@ -82,6 +125,45 @@ impl super::DesktopBackend for LinuxBackend {
 mod tests {
     use super::*;
     use std::{fs, os::unix::net::UnixListener};
+
+    #[test]
+    fn systemd_timeout_returns_empty_environment() {
+        let env = systemd_environment(|command, timeout| {
+            assert_eq!(command.get_program(), "systemctl");
+            assert_eq!(command.get_args().collect::<Vec<_>>(), ["--user", "show-environment"]);
+            assert_eq!(timeout, std::time::Duration::from_secs(2));
+            None
+        });
+        assert_eq!(env, SessionEnv::default());
+    }
+
+    #[test]
+    fn command_timeout_kills_hung_probe() {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "exec sleep 5"]);
+        let start = std::time::Instant::now();
+        assert!(run_command(&mut command, std::time::Duration::from_millis(50)).is_none());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn discovery_is_lazy_and_cached() {
+        use super::super::DesktopBackend;
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let backend = LinuxBackend::with_discoverer(Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            SessionEnv::default()
+        }));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(backend.screen().is_none());
+        assert!(backend.screen().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        backend.cache.lock().unwrap().as_mut().unwrap().0 = std::time::Instant::now() - std::time::Duration::from_secs(6);
+        assert!(backend.screen().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 
     #[test]
     fn resolution_prefers_process_then_systemd_then_sockets() {
