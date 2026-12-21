@@ -71,6 +71,20 @@ impl DesktopSessions {
         self.nodes.insert(node.clone(), State::Active { id, hash, last_activity: now });
         Ok(Event::Accepted { node, request_id, session_id: id, token })
     }
+    /// Public snapshots never contain the token or its hash.
+    pub fn list(&self) -> (Vec<(String, RequestId)>, Vec<(String, SessionId)>) {
+        let mut pending = Vec::new();
+        let mut active = Vec::new();
+        for (node, state) in &self.nodes {
+            match state {
+                State::Pending { id, .. } => pending.push((node.clone(), *id)),
+                State::Active { id, .. } => active.push((node.clone(), *id)),
+            }
+        }
+        pending.sort();
+        active.sort();
+        (pending, active)
+    }
     pub fn expire_pending(&mut self, now: Instant) -> Vec<Event> {
         let expired: Vec<_> = self.nodes.iter().filter_map(|(node, state)| match state {
             State::Pending { id, since } if now.saturating_duration_since(*since) > PENDING_LIMIT => Some((node.clone(), *id)), _ => None,

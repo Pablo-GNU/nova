@@ -37,6 +37,83 @@ async fn desktop_open_checks_screen_and_presence() {
 }
 
 #[tokio::test]
+async fn desktop_confirmation_accept_and_deny() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use serde_json::{json, Value};
+    async fn call(path: &std::path::Path, value: Value) -> Value {
+        let mut socket = tokio::net::UnixStream::connect(path).await.unwrap();
+        socket.write_all(format!("{value}\n").as_bytes()).await.unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(3), BufReader::new(socket).read_line(&mut line)).await.unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+    let (tmp, _store, server, _control, mut node) = session_fixture_screen().await;
+    let path = tmp.path().join("state/operator.sock");
+    for accept in [false, true] {
+        let mut socket = tokio::net::UnixStream::connect(&path).await.unwrap();
+        socket.write_all(b"{\"id\":1,\"op\":\"desktop\",\"action\":\"open\",\"node\":\"node\",\"controller\":\"tester\"}\n").await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        assert!(tokio::time::timeout(Duration::from_millis(100), reader.read_line(&mut line)).await.is_err());
+        let list = call(&path, json!({"id":2,"op":"desktop","action":"list"})).await;
+        assert_eq!(list["ok"], true);
+        assert_eq!(list["pending"].as_array().unwrap().len(), 1);
+        let request_id = list["pending"][0]["request_id"].as_u64().unwrap();
+        assert_eq!(list["pending"][0]["node"], "node");
+        assert!(!list.to_string().contains("token"));
+        let answer = call(&path, json!({"id":3,"op":"desktop","action":"answer","request_id":request_id,"accept":accept})).await;
+        assert_eq!(answer["ok"], true);
+        if accept {
+            let Event::Message(envelope) = tokio::time::timeout(Duration::from_secs(3), node.next()).await.unwrap().unwrap() else { panic!("expected desktop.open") };
+            let Message::DesktopOpen(open) = envelope.message else { panic!("expected desktop.open") };
+            node.send(&Envelope::new("reply", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: open.session, ok: true }))).await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line)).await.unwrap().unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["ok"], accept);
+        if accept { assert_eq!(response["token"].as_str().unwrap().len(), 32); } else { assert_eq!(response["error"]["code"], "denied"); }
+        let list = call(&path, json!({"id":4,"op":"desktop","action":"list"})).await;
+        assert!(list["pending"].as_array().unwrap().is_empty());
+        assert_eq!(list["sessions"].as_array().unwrap().len(), usize::from(accept));
+        assert!(!list.to_string().contains("token"));
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_accept_dispatches_open_to_node() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use serde_json::{json, Value};
+    async fn call(path: &std::path::Path, value: Value) -> Value {
+        let mut socket = tokio::net::UnixStream::connect(path).await.unwrap();
+        socket.write_all(format!("{value}\n").as_bytes()).await.unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(3), BufReader::new(socket).read_line(&mut line)).await.unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+    let (tmp, _store, server, _control, mut node) = session_fixture_screen().await;
+    let path = tmp.path().join("state/operator.sock");
+    let mut socket = tokio::net::UnixStream::connect(&path).await.unwrap();
+    socket.write_all(b"{\"id\":1,\"op\":\"desktop\",\"action\":\"open\",\"node\":\"node\",\"controller\":\"tester\"}\n").await.unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
+    assert!(tokio::time::timeout(Duration::from_millis(100), reader.read_line(&mut line)).await.is_err());
+    let list = call(&path, json!({"id":2,"op":"desktop","action":"list"})).await;
+    let request_id = list["pending"][0]["request_id"].as_u64().unwrap();
+    assert_eq!(call(&path, json!({"id":3,"op":"desktop","action":"answer","request_id":request_id,"accept":true})).await["ok"], true);
+    let Event::Message(envelope) = tokio::time::timeout(Duration::from_secs(3), node.next()).await.unwrap().unwrap() else { panic!("expected desktop.open") };
+    let Message::DesktopOpen(open) = envelope.message else { panic!("expected desktop.open") };
+    assert_eq!(open.controller, "tester");
+    assert!(open.purple_border);
+    node.send(&Envelope::new("desktop-reply", "node", Some(envelope.id), Message::DesktopResult(nova_proto::DesktopResult { session: open.session, ok: true }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line)).await.unwrap().unwrap();
+    let response: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["token"].as_str().unwrap().len(), 32);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn desktop_open_rejects_unknown_node() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (tmp, _store, server, _control) = chat_fixture().await;
@@ -3150,6 +3227,16 @@ async fn session_fixture_with_idle(
 async fn session_fixture_with_minor(idle: Duration, minor: u64) -> (
     tempfile::TempDir, Store, serve::ServeHandle, nova_link::Session, nova_link::Session,
 ) {
+    session_fixture_with_screen(idle, minor, false).await
+}
+
+async fn session_fixture_screen() -> (tempfile::TempDir, Store, serve::ServeHandle, nova_link::Session, nova_link::Session) {
+    session_fixture_with_screen(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, true).await
+}
+
+async fn session_fixture_with_screen(idle: Duration, minor: u64, screen: bool) -> (
+    tempfile::TempDir, Store, serve::ServeHandle, nova_link::Session, nova_link::Session,
+) {
     let (tmp, store, server, control) = chat_fixture_with_minor(idle, minor).await;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3206,7 +3293,7 @@ async fn session_fixture_with_minor(idle: Duration, minor: u64) -> (
         child_nodes: vec![],
         protocol_minor: nova_proto::PROTOCOL_MINOR,
         app: None,
-        capabilities: None,
+        capabilities: screen.then(|| Capabilities { screen: Some(Default::default()), ..Default::default() }),
     };
     let (node, _) = dial.connect(&hello, Some(1)).await.unwrap();
     while store.get_node("node").unwrap().status != NodeStatus::Online {
