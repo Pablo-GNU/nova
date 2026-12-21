@@ -1057,7 +1057,11 @@ async fn email_attention_answer(shared: &Shared, dir: &std::path::Path, actor: &
             }
         }
     }
-    result.map(|_| ())
+    match result? {
+        super::email_ops::DeliveryOutcome::Failed(reason) => Err(crate::services::ServiceError { code: "email_failed".into(), message: format!("No se pudo enviar el correo: {reason}") }),
+        super::email_ops::DeliveryOutcome::Unknown(reason) => Err(crate::services::ServiceError { code: "email_unknown".into(), message: format!("No se sabe si el correo se envió: {reason}. Revisa la carpeta Enviados antes de volver a intentarlo.") }),
+        _ => Ok(()),
+    }
 }
 
 fn broadcast_schedule(guard: &SharedState, wake: &Notify) {
