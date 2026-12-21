@@ -11,6 +11,8 @@ function commands(id) {
 const main = JSON.parse(fs.readFileSync(path.join(root, 'capabilities/default.json')));
 const avatar = JSON.parse(fs.readFileSync(path.join(root, 'capabilities/avatar.json')));
 assert(main.permissions.includes('main-commands'));
+assert(main.permissions.includes('deep-link:default'));
+assert(!avatar.permissions.some(permission => permission.startsWith('deep-link:')));
 assert.deepEqual(avatar.windows, ['avatar']);
 assert.deepEqual(avatar.permissions, ['core:event:allow-listen', 'core:window:allow-start-dragging', 'avatar-commands']);
 assert.deepEqual(commands('main-commands').sort(), ['attention_list','attention_answer','attention_dismiss','desktop_answer','desktop_stop','desktop_snapshot','bridge_snapshot','conversation_list','conversation_new','conversation_switch','chat_send','chat_cancel','answer_ask','resolve_ask','presence','settings_get','settings_set_core_alternative','settings_set_widget','settings_set_autostart','settings_set_voice','settings_set_voice_input','settings_set_voice_output','voice_devices','voice_test_tone','voice_test_microphone','persona_get','persona_set','brain_options_get','brain_model_set','voice_listen_start','voice_listen_stop','voice_listen_cancel'].sort());
