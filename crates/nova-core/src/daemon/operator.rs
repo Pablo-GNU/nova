@@ -469,8 +469,8 @@ mod server {
         let request_id = match item.session.strip_prefix("nova.desktop:").and_then(|id| id.parse::<u64>().ok()) { Some(id) => id, None => return Some(Err(invalid("Esta solicitud ya no está pendiente"))) };
         if item.resolved_at.is_some() { return Some(Err(invalid("Esta solicitud ya no está pendiente"))); }
         let accept = match value.trim().to_lowercase().as_str() {
-            "sí" | "si" | "permitir" | "acepto" | "hazlo" | "ok" => true,
-            "no" | "rechazar" | "deniego" => false,
+            "sí" | "si" | "permitir" | "acepto" | "hazlo" | "ok" | "yes" | "y" | "allow" | "accept" => true,
+            "no" | "rechazar" | "deniego" | "n" | "deny" | "reject" => false,
             _ => return Some(Err(invalid("Responde Permitir o Rechazar"))),
         };
         let result = desktop_answer(&serde_json::json!({"actor":actor.as_audit(),"request_id":request_id,"accept":accept}), shared, desktop);

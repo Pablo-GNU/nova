@@ -110,7 +110,7 @@ async fn desktop_stale_attention_is_resolved_on_restart() {
 #[tokio::test]
 async fn desktop_pending_attention_is_resolved_on_denial_stop_and_timeout() {
     use serde_json::json;
-    let (tmp, store, server, mut control, mut node) = session_fixture_screen().await;
+    let (tmp, store, server, mut control, _node) = session_fixture_screen().await;
     let path = tmp.path().join("state/operator.sock");
     server.set_desktop_pending_for_test(Duration::from_millis(400));
     for action in ["deny", "stop", "timeout"] {
@@ -122,13 +122,12 @@ async fn desktop_pending_attention_is_resolved_on_denial_stop_and_timeout() {
         assert_eq!(item.node, "node"); assert_eq!(item.kind, "needs_you"); assert_eq!(item.question_id.as_deref(), Some("nova.desktop.request.v1"));
         let attention_id = item.id;
         if action == "deny" {
-            control.send(&Envelope::new("attention-answer", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id, value: "yes".into() }))).await.unwrap();
+            control.send(&Envelope::new("attention-answer", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id, value: "deny".into() }))).await.unwrap();
             let reply = loop { let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue }; if e.r#ref.as_deref() == Some("attention-answer") { break e; } };
-            assert!(matches!(reply.message, Message::Error(ref e) if e.code == nova_proto::ErrorCode::Invalid));
-            assert!(tokio::time::timeout(Duration::from_millis(50), node.next()).await.is_err());
-            assert_eq!(desktop_call(&path, json!({"id":2,"op":"desktop","action":"answer","request_id":request_id,"accept":false})).await["ok"], true);
+            assert!(matches!(reply.message, Message::ControlAttentionAnswerResult(ref r) if r.ok));
         } else if action == "stop" { assert_eq!(desktop_call(&path, json!({"id":2,"op":"desktop","action":"stop"})).await["ok"], true); }
-        let _ = open.await.unwrap();
+        let result = open.await.unwrap();
+        if action == "deny" { assert_eq!(result["error"]["code"], "denied"); assert!(!desktop_call(&path, json!({"id":3,"op":"desktop","action":"list"})).await["pending"].as_array().unwrap().iter().any(|item| item["request_id"] == request_id)); }
         assert!(store.get_attention(attention_id).unwrap().resolved_at.is_some(), "{action}");
     }
     server.shutdown().await;
@@ -137,7 +136,7 @@ async fn desktop_pending_attention_is_resolved_on_denial_stop_and_timeout() {
 #[tokio::test]
 async fn desktop_attention_answers() {
     use serde_json::json;
-    for (value, accept) in [("Permitir", true), ("Rechazar", false), ("hazlo", true)] {
+    for (value, accept) in [("Permitir", true), ("Rechazar", false), ("hazlo", true), ("yes", true), ("Y", true), ("allow", true), ("accept", true), ("OK", true), ("no", false), ("N", false), ("deny", false), ("reject", false)] {
         let (tmp, store, server, mut control, mut node) = session_fixture_screen().await;
         let path = tmp.path().join("state/operator.sock");
         let open_path = path.clone();
