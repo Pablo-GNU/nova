@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use chrono::NaiveDate;
+use lettre::{message::Mailbox, Message};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailSummary {
@@ -36,6 +37,9 @@ pub struct SearchQuery {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawMail {
     pub summary: MailSummary,
+    pub cc: Vec<String>,
+    pub message_id: Option<String>,
+    pub references: Option<String>,
     pub text: Option<String>,
     pub html: Option<String>,
 }
@@ -83,12 +87,13 @@ pub trait MailTransport: Send + Sync {
 pub struct MailService<T: MailTransport> {
     transport: T,
     permissions: Permissions,
+    account_address: String,
     timeout: Duration,
 }
 
 impl<T: MailTransport> MailService<T> {
-    pub fn new(transport: T, permissions: Permissions) -> Self {
-        Self { transport, permissions, timeout: Duration::from_secs(20) }
+    pub fn new(transport: T, permissions: Permissions, account_address: impl Into<String>) -> Self {
+        Self { transport, permissions, account_address: account_address.into(), timeout: Duration::from_secs(20) }
     }
 
     pub async fn search(&self, folder: &str, q: &SearchQuery, limit: usize) -> Result<Vec<MailSummary>, MailError> {
@@ -109,6 +114,55 @@ impl<T: MailTransport> MailService<T> {
         let MailSummary { uid, from, to, subject, date, unseen, snippet } = raw.summary;
         Ok(MailMessage { uid, from, to, subject, date, unseen, snippet, body: cap_body(body) })
     }
+
+    pub async fn send(&self, account_address: &str, to: &[String], cc: &[String], subject: &str, body: &str) -> Result<(), MailError> {
+        if !self.permissions.send { return Err(MailError::Permission("enviar")); }
+        let mut builder = Message::builder().from(parse_mailbox(account_address)?).subject(subject);
+        for address in to { builder = builder.to(parse_mailbox(address)?); }
+        for address in cc { builder = builder.cc(parse_mailbox(address)?); }
+        let message = builder.body(body.to_owned()).map_err(|_| MailError::Other("No se pudo crear el mensaje".into()))?;
+        tokio::time::timeout(self.timeout, self.transport.send(message.formatted())).await.map_err(|_| MailError::Timeout)?
+    }
+
+    pub async fn reply(&self, folder: &str, uid: u32, body: &str, reply_all: bool) -> Result<(), MailError> {
+        if !self.permissions.reply { return Err(MailError::Permission("responder")); }
+        let raw = tokio::time::timeout(self.timeout, self.transport.fetch(folder, uid)).await.map_err(|_| MailError::Timeout)??;
+        let own = parse_mailbox(&self.account_address)?;
+        let from = parse_mailbox(&raw.summary.from)?;
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(own.email.to_string().to_ascii_lowercase());
+        let mut builder = Message::builder().from(own);
+        if seen.insert(from.email.to_string().to_ascii_lowercase()) { builder = builder.to(from); }
+        if reply_all {
+            for address in &raw.summary.to {
+                let mailbox = parse_mailbox(address)?;
+                if seen.insert(mailbox.email.to_string().to_ascii_lowercase()) { builder = builder.to(mailbox); }
+            }
+            for address in &raw.cc {
+                let mailbox = parse_mailbox(address)?;
+                if seen.insert(mailbox.email.to_string().to_ascii_lowercase()) { builder = builder.cc(mailbox); }
+            }
+        }
+        let subject = &raw.summary.subject;
+        let subject = if subject.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("re:")) { subject.clone() } else { format!("Re: {subject}") };
+        builder = builder.subject(subject);
+        if let Some(id) = raw.message_id {
+            if id.contains(['\r', '\n']) || raw.references.as_ref().is_some_and(|r| r.contains(['\r', '\n'])) {
+                return Err(MailError::Other("Cabeceras de respuesta inválidas".into()));
+            }
+            let references = match raw.references.filter(|r| !r.trim().is_empty()) {
+                Some(previous) => format!("{} {}", previous.trim(), id),
+                None => id.clone(),
+            };
+            builder = builder.in_reply_to(id).references(references);
+        }
+        let message = builder.body(body.to_owned()).map_err(|_| MailError::Other("No se pudo crear el mensaje".into()))?;
+        tokio::time::timeout(self.timeout, self.transport.send(message.formatted())).await.map_err(|_| MailError::Timeout)?
+    }
+}
+
+fn parse_mailbox(address: &str) -> Result<Mailbox, MailError> {
+    address.parse().map_err(|_| MailError::Other("Dirección de correo inválida".into()))
 }
 
 fn cap_body(mut body: String) -> String {
@@ -163,12 +217,13 @@ fn html_to_text(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Mutex};
 
     struct Fake {
         raw: RawMail,
         delay: Duration,
         calls: AtomicUsize,
+        sent: Mutex<Vec<Vec<u8>>>,
     }
 
     impl MailTransport for Fake {
@@ -183,17 +238,23 @@ mod tests {
             tokio::time::sleep(self.delay).await;
             Ok(self.raw.clone())
         }
-        async fn send(&self, _: Vec<u8>) -> Result<(), MailError> { Ok(()) }
+        async fn send(&self, raw: Vec<u8>) -> Result<(), MailError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.sent.lock().unwrap().push(raw);
+            Ok(())
+        }
     }
 
     fn service(text: Option<&str>, html: Option<&str>, read: bool) -> MailService<Fake> {
         MailService::new(Fake {
             raw: RawMail {
                 summary: MailSummary { uid: 1, from: "a".into(), to: vec!["b".into()], subject: "s".into(), date: None, unseen: true, snippet: "preview".into() },
+                cc: vec![], message_id: None, references: None,
                 text: text.map(str::to_owned), html: html.map(str::to_owned),
             },
-            delay: Duration::ZERO, calls: AtomicUsize::new(0),
-        }, Permissions { read, send: false, reply: false })
+            delay: Duration::ZERO, calls: AtomicUsize::new(0), sent: Mutex::new(vec![]),
+        }, Permissions { read, send: false, reply: false }, "me@example.com")
     }
 
     #[tokio::test]
@@ -229,6 +290,73 @@ mod tests {
         assert!(body.len() <= 64 * 1024);
         assert!(body.ends_with("… (recortado)"));
         assert!(input.starts_with(body.strip_suffix("… (recortado)").unwrap()));
+    }
+
+    #[tokio::test]
+    async fn send_and_reply_require_their_permissions() {
+        let svc = service(None, None, false);
+        assert_eq!(svc.send("me@example.com", &["a@example.com".into()], &[], "Subject", "body").await, Err(MailError::Permission("enviar")));
+        assert_eq!(svc.reply("INBOX", 1, "body", true).await, Err(MailError::Permission("responder")));
+        assert_eq!(svc.transport.calls.load(Ordering::SeqCst), 0);
+        assert!(svc.transport.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reply_all_threads_and_deduplicates_recipients() {
+        let mut svc = service(None, None, false);
+        svc.permissions.reply = true;
+        svc.transport.raw.summary.from = "Author <author@example.com>".into();
+        svc.transport.raw.summary.to = vec!["Me <ME@example.com>".into(), "other@example.com".into()];
+        svc.transport.raw.cc = vec!["cc@example.com".into(), "other@example.com".into()];
+        svc.transport.raw.summary.subject = "re: Existing".into();
+        svc.transport.raw.message_id = Some("<original@example.com>".into());
+        svc.transport.raw.references = Some("<older@example.com>".into());
+        svc.reply("INBOX", 1, "reply body", true).await.unwrap();
+        let sent = svc.transport.sent.lock().unwrap();
+        let message = String::from_utf8_lossy(&sent[0]);
+        assert!(message.contains("From: me@example.com\r\n"), "{message}");
+        assert!(message.contains("author@example.com"));
+        assert!(message.contains("other@example.com"));
+        assert!(message.contains("Cc: cc@example.com\r\n"), "{message}");
+        assert!(!message.contains("ME@example.com"));
+        assert_eq!(message.matches("other@example.com").count(), 1);
+        assert!(message.contains("Subject: re: Existing\r\n"));
+        assert!(message.contains("In-Reply-To: <original@example.com>\r\n"));
+        assert!(message.contains("References: <older@example.com> <original@example.com>\r\n"));
+        assert!(message.ends_with("reply body"));
+    }
+
+    #[tokio::test]
+    async fn send_validates_addresses_and_sends_formatted_message() {
+        let mut svc = service(None, None, false);
+        svc.permissions.send = true;
+        let error = svc.send("me@example.com", &["bad address".into()], &[], "Subject", "body").await.unwrap_err();
+        assert_eq!(error.user_message(), "Dirección de correo inválida");
+        assert_eq!(svc.transport.calls.load(Ordering::SeqCst), 0);
+        svc.send("me@example.com", &["to@example.com".into()], &["cc@example.com".into()], "Subject", "body").await.unwrap();
+        let sent = svc.transport.sent.lock().unwrap();
+        let message = String::from_utf8_lossy(&sent[0]);
+        assert!(message.contains("To: to@example.com\r\n"));
+        assert!(message.contains("Cc: cc@example.com\r\n"));
+        assert!(message.contains("Subject: Subject\r\n"));
+        assert!(message.ends_with("body"));
+    }
+
+    #[tokio::test]
+    async fn reply_to_sender_adds_prefix_and_times_out_sending() {
+        let mut svc = service(None, None, false);
+        svc.permissions.reply = true;
+        svc.transport.raw.summary.from = "author@example.com".into();
+        svc.transport.raw.summary.to = vec!["other@example.com".into()];
+        svc.reply("INBOX", 1, "body", false).await.unwrap();
+        let sent = svc.transport.sent.lock().unwrap();
+        let message = String::from_utf8_lossy(&sent[0]);
+        assert!(message.contains("Subject: Re: s\r\n"));
+        assert!(!message.contains("other@example.com"));
+        drop(sent);
+        svc.timeout = Duration::from_millis(50);
+        svc.transport.delay = Duration::from_millis(200);
+        assert_eq!(svc.reply("INBOX", 1, "body", false).await, Err(MailError::Timeout));
     }
 
     #[tokio::test]
