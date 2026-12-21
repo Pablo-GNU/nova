@@ -35,7 +35,7 @@ impl std::fmt::Debug for Event {
 
 enum State {
     Pending { id: RequestId, since: Instant, controller: String },
-    Active { id: SessionId, hash: [u8; 32], since: Instant, last_activity: Instant, controller: String },
+    Active { id: SessionId, hash: [u8; 32], since: Instant, last_activity: Instant, controller: String, running_execs: usize },
 }
 pub struct DesktopSessions { nodes: HashMap<String, State>, next_id: u64, idle_limit: Duration, pending_limit: Duration }
 
@@ -75,12 +75,12 @@ impl DesktopSessions {
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let hash = Sha256::digest(token.as_bytes()).into();
         let id = self.next_id();
-        self.nodes.insert(node.clone(), State::Active { id, hash, since: now, last_activity: now, controller });
+        self.nodes.insert(node.clone(), State::Active { id, hash, since: now, last_activity: now, controller, running_execs: 0 });
         Ok(Event::Accepted { node, request_id, session_id: id, token })
     }
     /// Verify the exact active generation without refreshing its idle deadline.
     pub fn is_active(&self, node: &str, session_id: SessionId, now: Instant) -> bool {
-        matches!(self.nodes.get(node), Some(State::Active { id, last_activity, .. }) if *id == session_id && now.saturating_duration_since(*last_activity) <= self.idle_limit)
+        matches!(self.nodes.get(node), Some(State::Active { id, last_activity, running_execs, .. }) if *id == session_id && (*running_execs > 0 || now.saturating_duration_since(*last_activity) <= self.idle_limit))
     }
     /// Public snapshots never contain the token or its hash.
     pub fn list(&self) -> (Vec<(String, RequestId)>, Vec<(String, SessionId)>) {
@@ -124,7 +124,7 @@ impl DesktopSessions {
     }
     pub fn authorize(&mut self, node: &str, token: Option<&str>, now: Instant) -> Result<SessionId, Error> {
         match self.nodes.get_mut(node) {
-            Some(State::Active { id, hash, last_activity, .. }) if now.saturating_duration_since(*last_activity) <= self.idle_limit => {
+            Some(State::Active { id, hash, last_activity, running_execs, .. }) if *running_execs > 0 || now.saturating_duration_since(*last_activity) <= self.idle_limit => {
                 let token = token.ok_or(Error::Forbidden)?;
                 let candidate: [u8; 32] = Sha256::digest(token.as_bytes()).into();
                 // Black-box each accumulated comparison to avoid optimization into an early exit.
@@ -142,6 +142,16 @@ impl DesktopSessions {
     pub fn authorize_exec(&mut self, node: &str, token: Option<&str>, now: Instant) -> Result<SessionId, Error> {
         self.authorize(node, token, now)
     }
+    pub fn begin_exec(&mut self, node: &str, token: Option<&str>, now: Instant) -> Result<SessionId, Error> {
+        let session = self.authorize(node, token, now)?;
+        if let Some(State::Active { running_execs, .. }) = self.nodes.get_mut(node) { *running_execs += 1; }
+        Ok(session)
+    }
+    pub fn end_exec(&mut self, node: &str, session: SessionId, now: Instant) {
+        if let Some(State::Active { id, running_execs, last_activity, .. }) = self.nodes.get_mut(node) {
+            if *id == session && *running_execs > 0 { *running_execs -= 1; *last_activity = now.max(*last_activity); }
+        }
+    }
     pub fn close(&mut self, node: &str, token: Option<&str>, now: Instant) -> Result<Event, Error> {
         let session_id = self.authorize(node, token, now)?;
         self.nodes.remove(node);
@@ -157,7 +167,7 @@ impl DesktopSessions {
     }
     pub fn expire_idle(&mut self, now: Instant) -> Vec<Event> {
         let expired: Vec<_> = self.nodes.iter().filter_map(|(node, state)| match state {
-            State::Active { id, last_activity, .. } if now.saturating_duration_since(*last_activity) > self.idle_limit => Some((node.clone(), *id)), _ => None,
+            State::Active { id, last_activity, running_execs, .. } if *running_execs == 0 && now.saturating_duration_since(*last_activity) > self.idle_limit => Some((node.clone(), *id)), _ => None,
         }).collect();
         expired.into_iter().map(|(node, session_id)| { self.nodes.remove(&node); Event::Closed { node, session_id, reason: CloseReason::Expired } }).collect()
     }

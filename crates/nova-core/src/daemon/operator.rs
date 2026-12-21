@@ -197,6 +197,19 @@ mod server {
         }
     }
 
+    struct RunningDesktopExec {
+        state: Arc<Mutex<DesktopState>>,
+        node: String,
+        session: u64,
+    }
+    impl Drop for RunningDesktopExec {
+        fn drop(&mut self) {
+            if let Ok(mut state) = self.state.lock() {
+                state.sessions.end_exec(&self.node, self.session, std::time::Instant::now());
+            }
+        }
+    }
+
     struct AcceptedDesktop {
         state: Arc<Mutex<DesktopState>>,
         shared: Shared,
@@ -856,6 +869,14 @@ mod server {
             let _ = write_json(writer, &fail("internal", "desktop audit unavailable")).await;
             return;
         }
+        let _running_exec = if kind == "desktop.exec" {
+            let started = desktop.lock().map_err(|_| ()).and_then(|mut state| state.sessions.begin_exec(node, request["token"].as_str(), Instant::now()).map_err(|_| ()));
+            match started {
+                Ok(generation) if generation.to_string() == session => Some(RunningDesktopExec { state: desktop.clone(), node: node.into(), session: generation }),
+                Ok(generation) => { if let Ok(mut state) = desktop.lock() { state.sessions.end_exec(node, generation, Instant::now()); } let _ = write_json(writer, &fail("no_session", "no active session")).await; return; }
+                Err(_) => { let _ = write_json(writer, &fail("no_session", "no active session")).await; return; }
+            }
+        } else { None };
         let result = tokio::select! { _ = shutdown.changed() => return, result = dispatch(shared, DispatchRequest { task_id:task_id.clone(), node_id:node.into(), kind:kind.into(), request_json:serde_json::to_string(&envelope).expect("serialize envelope"), queue_ttl_secs:None }, envelope, request["actor"].as_str().unwrap_or("operator")) => result };
         let mut subscriber = match result {
             Ok(result) => match result.outcome {
