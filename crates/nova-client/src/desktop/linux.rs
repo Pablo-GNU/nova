@@ -113,6 +113,12 @@ fn discover_session() -> SessionEnv {
     resolve_session(process, systemd, sockets)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CaptureRoute { X11, Wayland, Unsupported }
+fn capture_route(xwayland: bool, has_wayland: bool) -> CaptureRoute {
+    match (xwayland, has_wayland) { (false, _) => CaptureRoute::X11, (true, true) => CaptureRoute::Wayland, (true, false) => CaptureRoute::Unsupported }
+}
+
 pub(super) struct LinuxBackend {
     discover: Box<dyn Fn() -> SessionEnv + Send>,
     cache: std::sync::Mutex<Option<(std::time::Instant, SessionEnv)>>,
@@ -149,7 +155,15 @@ impl super::DesktopBackend for LinuxBackend {
         if let Some(display) = session.display.as_deref() { super::x11::X11::connect(display).ok()?.screen() }
         else if session.wayland_display.is_some() { super::wayland::screen(&session) } else { None }
     }
-    fn screenshot(&mut self, display: u32, max: Option<u32>) -> super::Result<(Vec<u8>, u32, u32)> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { super::wayland::screenshot(&s, display, max) } else { self.x11()?.screenshot(display, max) } }
+    fn screenshot(&mut self, display: u32, max: Option<u32>) -> super::Result<(Vec<u8>, u32, u32)> {
+        let session = self.session();
+        if session.display.is_none() && session.wayland_display.is_some() { return super::wayland::screenshot(&session, display, max); }
+        match capture_route(self.x11()?.is_xwayland(), session.wayland_display.is_some()) {
+            CaptureRoute::X11 => self.x11()?.screenshot(display, max),
+            CaptureRoute::Wayland => super::wayland::screenshot(&session, display, max),
+            CaptureRoute::Unsupported => Err(super::x11::rootless_capture_error()),
+        }
+    }
     fn pointer_move(&mut self, x: i32, y: i32) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { super::wayland::pointer_move(&s, x, y) } else { self.x11()?.pointer_move(x, y) } }
     fn click(&mut self, button: nova_proto::DesktopButton, count: u32) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { super::wayland::click(&s, button, count) } else { self.x11()?.click(button, count) } }
     fn scroll(&mut self, x: i32, y: i32) -> super::Result<()> { let s = self.session(); if s.display.is_none() && s.wayland_display.is_some() { super::wayland::scroll(&s, x, y) } else { self.x11()?.scroll(x, y) } }
@@ -262,6 +276,15 @@ mod tests {
         backend.cache.lock().unwrap().as_mut().unwrap().0 = std::time::Instant::now() - std::time::Duration::from_secs(6);
         assert!(backend.screen().is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn xwayland_capture_routing_and_missing_wayland_error() {
+        assert_eq!(capture_route(false, false), CaptureRoute::X11);
+        assert_eq!(capture_route(false, true), CaptureRoute::X11);
+        assert_eq!(capture_route(true, true), CaptureRoute::Wayland);
+        assert_eq!(capture_route(true, false), CaptureRoute::Unsupported);
+        assert_eq!(super::super::x11::rootless_capture_error(), (nova_proto::ErrorCode::Unsupported, "screen capture not supported on rootless Xwayland".into()));
     }
 
     #[test]

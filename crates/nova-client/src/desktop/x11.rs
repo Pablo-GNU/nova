@@ -5,6 +5,7 @@ use x11rb::{connection::Connection, protocol::{randr::ConnectionExt as _, shape:
 
 fn internal(e: impl std::fmt::Display) -> DesktopError { (ErrorCode::Internal, e.to_string()) }
 fn invalid(e: &str) -> DesktopError { (ErrorCode::Invalid, e.into()) }
+pub(super) fn rootless_capture_error() -> DesktopError { (ErrorCode::Unsupported, "screen capture not supported on rootless Xwayland".into()) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rect { x: i32, y: i32, width: u32, height: u32 }
@@ -25,12 +26,15 @@ pub(super) struct X11 {
     screen: usize,
     windows: Vec<u32>,
     held: Vec<(u8, u8)>,
+    xwayland: bool,
 }
 impl X11 {
     pub(super) fn connect(display: &str) -> Result<Self> {
         let (conn, screen) = RustConnection::connect(Some(display)).map_err(internal)?;
-        Ok(Self { conn, screen, windows: Vec::new(), held: Vec::new() })
+        let xwayland = conn.query_extension(b"XWAYLAND").map_err(internal)?.reply().map_err(internal)?.present;
+        Ok(Self { conn, screen, windows: Vec::new(), held: Vec::new(), xwayland })
     }
+    pub(super) fn is_xwayland(&self) -> bool { self.xwayland }
     fn root(&self) -> &x11rb::protocol::xproto::Screen { &self.conn.setup().roots[self.screen] }
     fn monitors(&self) -> Result<Vec<x11rb::protocol::randr::MonitorInfo>> {
         let mut monitors = self.conn.randr_get_monitors(self.root().root, true).map_err(internal)?.reply().map_err(internal)?.monitors;
@@ -49,6 +53,7 @@ impl X11 {
         Some(Screen { width: m.width, height: m.height, color: "rgba".into(), fps_max: 30 })
     }
     pub(super) fn screenshot(&self, display: u32, max: Option<u32>) -> Result<(Vec<u8>, u32, u32)> {
+        if self.xwayland { return Err(rootless_capture_error()); }
         let monitors = self.capture_rects()?;
         let m = monitors.get(display as usize).ok_or_else(|| invalid("invalid display"))?;
         let reply = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root().root, m.x.try_into().map_err(internal)?, m.y.try_into().map_err(internal)?, m.width.try_into().map_err(internal)?, m.height.try_into().map_err(internal)?, u32::MAX).map_err(internal)?.reply().map_err(internal)?;
@@ -134,11 +139,24 @@ mod tests {
         for m in x11.monitors().unwrap() { eprintln!("monitor: x={} y={} width={} height={}", m.x, m.y, m.width, m.height); }
         let attrs = x11.conn.get_window_attributes(x11.root().root).unwrap().reply().unwrap();
         eprintln!("root map_state={:?} class={:?}", attrs.map_state, attrs.class);
-        for (x,y,w,h) in [(0,0,1,1), (0,0,100,100), (100,100,100,100)] { eprintln!("probe {x},{y} {w}x{h}: {:?}", x11.conn.get_image(ImageFormat::Z_PIXMAP, x11.root().root, x,y,w,h,u32::MAX).unwrap().reply().map(|r| (r.depth, r.data.len()))); }
+        eprintln!("XWAYLAND extension: {}", x11.is_xwayland());
         assert!(x11.screen().is_some());
-        let (png, width, height) = x11.screenshot(0, None).unwrap();
-        assert!(!png.is_empty() && width > 0 && height > 0);
+        let capture = x11.screenshot(0, None);
+        if x11.is_xwayland() {
+            assert_eq!(capture.unwrap_err(), rootless_capture_error());
+            eprintln!("capture: rootless Xwayland typed error");
+        } else {
+            let (png, width, height) = capture.unwrap();
+            assert!(!png.is_empty() && width > 0 && height > 0);
+            eprintln!("capture: {width}x{height}");
+        }
         x11.border(true).unwrap();
+        eprintln!("border shown");
+        std::thread::sleep(std::time::Duration::from_secs(1));
         x11.border(false).unwrap();
+        eprintln!("border hidden");
+        let pointer = x11.conn.query_pointer(x11.root().root).unwrap().reply().unwrap();
+        x11.pointer_move(pointer.root_x.into(), pointer.root_y.into()).unwrap();
+        eprintln!("pointer moved to current position: {},{}", pointer.root_x, pointer.root_y);
     }
 }
