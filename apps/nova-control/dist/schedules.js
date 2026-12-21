@@ -19,6 +19,31 @@
       runs: (id, limit) => invoke('schedule_runs', {id, limit})
     };
   }
+  function presetToCron(preset) {
+    if (preset.kind === 'advanced') {
+      const cron=String(preset.cron || '').trim();
+      if (cron.split(/\s+/).length !== 5) throw new Error('El cron debe tener cinco campos.');
+      return cron;
+    }
+    const match=/^([01]\d|2[0-3]):([0-5]\d)$/.exec(preset.time || '');
+    if (!match) throw new Error('Elige una hora válida.');
+    let day;
+    if (preset.kind === 'daily') day='*';
+    else if (preset.kind === 'weekdays') day='1-5';
+    else if (preset.kind === 'weekly' && Number.isInteger(preset.day) && preset.day >= 0 && preset.day <= 6) day=String(preset.day);
+    else throw new Error('Elige una programación válida.');
+    return `${Number(match[2])} ${Number(match[1])} * * ${day}`;
+  }
+  function cronToPreset(cron) {
+    const original=String(cron || '').trim(), fields=original.split(/\s+/);
+    if (fields.length === 5 && /^\d{1,2}$/.test(fields[0]) && /^\d{1,2}$/.test(fields[1]) && Number(fields[0]) < 60 && Number(fields[1]) < 24 && fields[2] === '*' && fields[3] === '*') {
+      const time=`${fields[1].padStart(2,'0')}:${fields[0].padStart(2,'0')}`;
+      if (fields[4] === '*') return {kind:'daily',time};
+      if (fields[4] === '1-5') return {kind:'weekdays',time};
+      if (/^[0-6]$/.test(fields[4])) return {kind:'weekly',time,day:Number(fields[4])};
+    }
+    return {kind:'advanced',cron:original};
+  }
   async function mount(doc, transport, listen) {
     const el = id => doc.getElementById(id);
     const dialog=el('schedules-dialog'), title=el('schedules-title'), status=el('schedules-status');
@@ -117,5 +142,5 @@
     });
     return {open, openTask};
   }
-  return {client, mount};
+  return {client, mount, presetToCron, cronToPreset};
 });
