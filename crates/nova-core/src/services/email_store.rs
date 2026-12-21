@@ -16,12 +16,16 @@ pub struct EmailInput { pub account: EmailAccount, pub password: Option<String> 
 pub struct EmailStore<'a> { store: &'a Store, dir: &'a Path }
 impl<'a> EmailStore<'a> {
     pub fn new(store: &'a Store, dir: &'a Path) -> Self { Self { store, dir } }
+    fn secrets(&self) -> Result<Secrets, String> {
+        let has_saved_passwords = self.store.conn.query_row("SELECT EXISTS(SELECT 1 FROM email_accounts)", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        Secrets::load_with_saved_passwords(self.dir, has_saved_passwords)
+    }
     pub fn create(&self, input: &EmailInput) -> Result<EmailAccount, String> {
         validate(&input.account)?;
         let password = input.password.as_ref().ok_or("Se requiere una contraseña")?;
         let a = &input.account;
         self.store.guard_write().map_err(|e| e.to_string())?;
-        let sealed = Secrets::load(self.dir)?.seal(password.as_bytes(), a.id.as_bytes())?;
+        let sealed = self.secrets()?.seal(password.as_bytes(), a.id.as_bytes())?;
         self.store.conn.execute("INSERT INTO email_accounts (id,name,address,imap_host,imap_port,imap_tls,smtp_host,smtp_port,smtp_tls,username,password_sealed,can_read,can_send,can_reply,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)", params![a.id,a.name,a.address,a.imap_host,a.imap_port,a.imap_tls,a.smtp_host,a.smtp_port,a.smtp_tls,a.username,sealed,a.can_read,a.can_send,a.can_reply,a.created_at,a.updated_at]).map_err(|e| e.to_string())?;
         self.get(&a.id)
     }
@@ -29,7 +33,7 @@ impl<'a> EmailStore<'a> {
         validate(&input.account)?;
         self.store.guard_write().map_err(|e| e.to_string())?;
         let a = &input.account;
-        let sealed = input.password.as_ref().map(|p| Secrets::load(self.dir)?.seal(p.as_bytes(), a.id.as_bytes())).transpose()?;
+        let sealed = input.password.as_ref().map(|p| self.secrets()?.seal(p.as_bytes(), a.id.as_bytes())).transpose()?;
         let n = self.store.conn.execute("UPDATE email_accounts SET name=?2,address=?3,imap_host=?4,imap_port=?5,imap_tls=?6,smtp_host=?7,smtp_port=?8,smtp_tls=?9,username=?10,password_sealed=COALESCE(?11,password_sealed),can_read=?12,can_send=?13,can_reply=?14,updated_at=?15 WHERE id=?1", params![a.id,a.name,a.address,a.imap_host,a.imap_port,a.imap_tls,a.smtp_host,a.smtp_port,a.smtp_tls,a.username,sealed,a.can_read,a.can_send,a.can_reply,a.updated_at]).map_err(|e| e.to_string())?;
         if n == 0 { return Err("Cuenta de correo no encontrada".into()); }
         self.get(&a.id)
@@ -50,7 +54,7 @@ impl<'a> EmailStore<'a> {
     #[allow(dead_code)] // Used by the mail engine in T3.
     pub(crate) fn credentials(&self, id: &str) -> Result<String, String> {
         let sealed: String = self.store.conn.query_row("SELECT password_sealed FROM email_accounts WHERE id=?1", [id], |r| r.get(0)).optional().map_err(|e| e.to_string())?.ok_or("Cuenta de correo no encontrada")?;
-        String::from_utf8(Secrets::load(self.dir)?.open(&sealed, id.as_bytes())?).map_err(|_| "Contraseña inválida".into())
+        String::from_utf8(self.secrets()?.open(&sealed, id.as_bytes())?).map_err(|_| "Contraseña inválida".into())
     }
 }
 const COLUMNS: &str = "id,name,address,imap_host,imap_port,imap_tls,smtp_host,smtp_port,smtp_tls,username,can_read,can_send,can_reply,created_at,updated_at";
@@ -71,6 +75,25 @@ fn validate(a: &EmailAccount) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_key_with_saved_passwords_is_never_recreated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let email = EmailStore::new(&store, dir.path());
+        let account = EmailAccount { id:"a".into(), name:"n".into(), address:"a@b".into(), imap_host:"h".into(), imap_port:993, imap_tls:"tls".into(), smtp_host:"h".into(), smtp_port:465, smtp_tls:"tls".into(), username:"u".into(), can_read:true, can_send:true, can_reply:true, created_at:1, updated_at:1 };
+        let mut input = EmailInput { account, password:Some("secret".into()) };
+        email.create(&input).unwrap();
+        std::fs::rename(dir.path().join("secrets.key"), dir.path().join("saved.key")).unwrap();
+        let expected = "Falta la clave de cifrado; las contraseñas guardadas no se pueden leer";
+        assert_eq!(email.credentials("a").unwrap_err(), expected);
+        assert!(!dir.path().join("secrets.key").exists());
+        assert_eq!(email.update(&input).unwrap_err(), expected);
+        input.account.id = "b".into();
+        assert_eq!(email.create(&input).unwrap_err(), expected);
+        assert_eq!(email.list().unwrap().len(), 1);
+        assert!(!dir.path().join("secrets.key").exists());
+    }
+
     #[test]
     fn credentials_are_bound_to_account_and_retained() {
         let dir = tempfile::tempdir().unwrap();

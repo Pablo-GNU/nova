@@ -5,14 +5,21 @@ use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, ChaCha20Poly1305, Nonce};
 pub struct Secrets([u8; 32]);
 impl Secrets {
     pub fn load(dir: &Path) -> Result<Self, String> {
+        Self::load_with_saved_passwords(dir, false)
+    }
+    pub(crate) fn load_with_saved_passwords(dir: &Path, has_saved_passwords: bool) -> Result<Self, String> {
         #[cfg(not(unix))]
-        { let _ = dir; return Err("No se pueden verificar los permisos de la clave".into()); }
+        { let _ = (dir, has_saved_passwords); return Err("No se pueden verificar los permisos de la clave".into()); }
         #[cfg(unix)]
         {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             let path = dir.join("secrets.key");
             let mut key = [0u8; 32];
-            let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+            let mut file = if has_saved_passwords {
+                std::fs::File::open(&path).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound {
+                    "Falta la clave de cifrado; las contraseñas guardadas no se pueden leer".to_string()
+                } else { format!("Error abriendo clave: {e}") })?
+            } else { match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
                 Ok(mut file) => {
                     getrandom::fill(&mut key).map_err(|e| format!("Error generando clave: {e}"))?;
                     file.write_all(&key).map_err(|e| format!("Error guardando clave: {e}"))?;
@@ -21,7 +28,7 @@ impl Secrets {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::fs::File::open(&path).map_err(|e| format!("Error abriendo clave: {e}"))?,
                 Err(e) => return Err(format!("Error creando clave: {e}")),
-            };
+            }};
             let meta = file.metadata().map_err(|e| format!("Error comprobando clave: {e}"))?;
             if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
                 return Err("La clave tiene permisos inseguros o no es un archivo normal".into());
