@@ -485,6 +485,7 @@ async fn start_with_hello_policy_and_announcements(
     }
     #[cfg(unix)]
     let operator = super::operator::bind(&config.state_dir.join("operator.sock")).await?;
+    crate::services::attention::resolve_stale_desktop(&store, now())?;
     Runtime::new(&store).reset_all_offline(now())?;
     #[cfg(unix)]
     let pairing = Arc::new(super::operator::PairingState {
@@ -693,6 +694,7 @@ async fn start_with_hello_policy_and_announcements(
         #[cfg(unix)]
         {
             let operator_shared = shared.clone();
+            let operator_desktop = desktop.clone();
             tasks.spawn(super::operator::desktop_expiry_worker(shared.clone(), desktop.clone(), desktop_tick_rx, shutdown.clone()));
             let brain_watch = brain_watch.clone();
             let brain_status = brain_status.clone();
@@ -707,7 +709,7 @@ async fn start_with_hello_policy_and_announcements(
                     tokio::select! {
                         _ = operator_shutdown.changed() => break,
                         result = operator.accept() => match result {
-                            Ok((stream, _)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_status.clone(), brain_override.clone(), speech.clone(), desktop.clone())); },
+                            Ok((stream, _)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_status.clone(), brain_override.clone(), speech.clone(), operator_desktop.clone())); },
                             Err(e) => {
                                 if last_log.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(1)) {
                                     eprintln!("operator accept: {e}");
@@ -789,7 +791,7 @@ async fn start_with_hello_policy_and_announcements(
                     }
                     std::task::Poll::Pending
                 }) => match result {
-                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), (policy.clone(), heartbeat_send_timeout, brain_sources.clone(), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), #[cfg(unix)] desktop.clone(), (policy.clone(), heartbeat_send_timeout, brain_sources.clone(), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
                     Err(e) => {
                         eprintln!("accept: {e}");
                         tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
@@ -867,6 +869,20 @@ type SharedState = (
     mpsc::Sender<crate::services::announcer::ConvEvent>,
 );
 pub(crate) type Shared = Arc<Mutex<SharedState>>;
+
+#[cfg(unix)]
+pub(crate) fn broadcast_desktop(shared: &Shared, message: Message) {
+    let event = Envelope::new("desktop-changed", "core", None, message);
+    if let Ok(guard) = shared.lock() {
+        for control in guard.7.values() {
+            if control.sender.try_send(event.clone()).is_err() {
+                // A stale display must reconnect and resynchronize rather than silently miss a stop.
+                control.replaced.notify_one();
+            }
+        }
+    }
+}
+
 pub(crate) struct ControlEntry {
     id: String,
     minor: u64,
@@ -1270,6 +1286,7 @@ async fn connection(
     mut shutdown: watch::Receiver<bool>,
     mut gate: Option<watch::Receiver<bool>>,
     handoff: Option<Arc<tokio::sync::Notify>>,
+    #[cfg(unix)] desktop: Arc<Mutex<super::operator::DesktopState>>,
     (policy, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, state_dir): (HelloPolicy, Duration, BrainSources, crate::services::turns::TurnHub, Arc<crate::services::speech::SpeechService>, Arc<Mutex<Duration>>, u64, PathBuf),
 ) {
     let setup = async {
@@ -1281,7 +1298,7 @@ async fn connection(
     let peer = session.peer().expect("TLS peer");
     let id = peer.id.clone();
     if peer.role == nova_proto::Role::Control {
-        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps, state_dir).await;
+        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps, state_dir, #[cfg(unix)] desktop).await;
         return;
     }
     let replaced = Arc::new(Notify::new());
@@ -1800,6 +1817,7 @@ async fn control_connection(
     minor: u64,
     caps: Option<nova_proto::Capabilities>,
     _state_dir: PathBuf,
+    #[cfg(unix)] desktop: Arc<Mutex<super::operator::DesktopState>>,
 ) {
     let voice_caps_ok = caps.as_ref().and_then(|c| c.audio_out.as_ref()).is_some_and(|a| a.codecs.iter().any(|c| c == "pcm16") && a.sample_rates.contains(&16000));
     let frame_limit = caps.as_ref().and_then(|c| c.limits.as_ref()).and_then(|l| l.max_frame_bytes).unwrap_or(4096).min(4096) as usize;
@@ -2060,6 +2078,38 @@ async fn control_connection(
             },
             event = session.next() => match event {
                 Ok(Event::Message(envelope)) if !matches!(envelope.message, Message::Heartbeat(_)) => {
+                    #[cfg(unix)]
+                    if matches!(envelope.message, Message::ControlDesktopList(_)) {
+                        let snapshot = desktop.lock().map(|state| state.snapshot());
+                        let message = match snapshot {
+                            Ok(snapshot) => Message::ControlDesktopChanged(snapshot),
+                            Err(_) => Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Internal, message: "desktop state unavailable".into(), r#ref: Some(envelope.id.clone()) }),
+                        };
+                        let reply = Envelope::new("desktop-list", "core", Some(envelope.id), message);
+                        if priority_sender.try_send(reply).is_err() { break "desktop list delivery failed"; }
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    if matches!(envelope.message, Message::ControlDesktopAnswer(_) | Message::ControlDesktopStop(_)) {
+                        let actor = format!("control:{id}");
+                        let result = match &envelope.message {
+                            Message::ControlDesktopAnswer(answer) => super::operator::desktop_answer(&serde_json::json!({"id":envelope.id,"actor":actor,"request_id":answer.request_id,"accept":answer.accept}), &shared, &desktop),
+                            Message::ControlDesktopStop(stop) => super::operator::desktop_stop(&serde_json::json!({"id":envelope.id,"actor":actor,"node":stop.node}), &shared, &desktop, &shutdown),
+                            _ => unreachable!(),
+                        };
+                        let message = if result["ok"] == true {
+                            match desktop.lock() {
+                                Ok(state) => Message::ControlDesktopChanged(state.snapshot()),
+                                Err(_) => Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Internal, message: "desktop state unavailable".into(), r#ref: Some(envelope.id.clone()) }),
+                            }
+                        } else {
+                            let code = match result["error"]["code"].as_str() { Some("no_request") => nova_proto::ErrorCode::NotFound, Some("invalid") => nova_proto::ErrorCode::Invalid, _ => nova_proto::ErrorCode::Internal };
+                            Message::Error(nova_proto::ErrorPayload { code, message: result["error"]["message"].as_str().unwrap_or("desktop operation failed").into(), r#ref: Some(envelope.id.clone()) })
+                        };
+                        let reply = Envelope::new("desktop-result", "core", Some(envelope.id), message);
+                        if priority_sender.try_send(reply).is_err() { break "desktop reply delivery failed"; }
+                        continue;
+                    }
                     if let Message::ControlPresence(presence) = &envelope.message {
                         if envelope.refusal().is_none() {
                             let tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();

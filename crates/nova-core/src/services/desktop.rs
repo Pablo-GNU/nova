@@ -34,8 +34,8 @@ impl std::fmt::Debug for Event {
 }
 
 enum State {
-    Pending { id: RequestId, since: Instant },
-    Active { id: SessionId, hash: [u8; 32], last_activity: Instant },
+    Pending { id: RequestId, since: Instant, controller: String },
+    Active { id: SessionId, hash: [u8; 32], since: Instant, last_activity: Instant, controller: String },
 }
 pub struct DesktopSessions { nodes: HashMap<String, State>, next_id: u64, idle_limit: Duration, pending_limit: Duration }
 
@@ -54,12 +54,13 @@ impl DesktopSessions {
     pub fn request(&mut self, node: &str, controller_label: &str, actor_kind: &str, now: Instant) -> Result<(RequestId, Event), Error> {
         if self.nodes.contains_key(node) { return Err(Error::Busy); }
         let id = self.next_id();
-        self.nodes.insert(node.into(), State::Pending { id, since: now });
-        Ok((id, Event::Requested { node: node.into(), request_id: id, controller_label: controller_label.chars().take(200).collect(), actor_kind: actor_kind.into() }))
+        let controller_label: String = controller_label.chars().take(200).collect();
+        self.nodes.insert(node.into(), State::Pending { id, since: now, controller: controller_label.clone() });
+        Ok((id, Event::Requested { node: node.into(), request_id: id, controller_label, actor_kind: actor_kind.into() }))
     }
     pub fn answer(&mut self, request_id: RequestId, accept: bool, now: Instant) -> Result<Event, Error> {
-        let (node, since) = self.nodes.iter().find_map(|(node, state)| match state {
-            State::Pending { id, since } if *id == request_id => Some((node.clone(), *since)), _ => None,
+        let (node, since, controller) = self.nodes.iter().find_map(|(node, state)| match state {
+            State::Pending { id, since, controller } if *id == request_id => Some((node.clone(), *since, controller.clone())), _ => None,
         }).ok_or(Error::NoRequest)?;
         if now.saturating_duration_since(since) > self.pending_limit {
             self.nodes.remove(&node);
@@ -74,7 +75,7 @@ impl DesktopSessions {
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let hash = Sha256::digest(token.as_bytes()).into();
         let id = self.next_id();
-        self.nodes.insert(node.clone(), State::Active { id, hash, last_activity: now });
+        self.nodes.insert(node.clone(), State::Active { id, hash, since: now, last_activity: now, controller });
         Ok(Event::Accepted { node, request_id, session_id: id, token })
     }
     /// Verify the exact active generation without refreshing its idle deadline.
@@ -95,15 +96,35 @@ impl DesktopSessions {
         active.sort();
         (pending, active)
     }
+    /// Snapshot timestamps are Unix milliseconds, derived from the monotonic deadlines.
+    pub fn snapshot(&self) -> nova_proto::ControlDesktopChanged {
+        let now = Instant::now();
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
+        let stamp = |instant: Instant| -> u64 {
+            if instant >= now { wall.saturating_add(instant.duration_since(now).as_millis().min(u64::MAX as u128) as u64) }
+            else { wall.saturating_sub(now.duration_since(instant).as_millis().min(u64::MAX as u128) as u64) }
+        };
+        let mut pending = Vec::new();
+        let mut active = Vec::new();
+        for (node, state) in &self.nodes {
+            match state {
+                State::Pending { id, since, controller } => pending.push(nova_proto::ControlDesktopPending { request_id: *id, node: node.clone(), controller: controller.clone(), expires_ms: stamp(*since + self.pending_limit) }),
+                State::Active { since, last_activity, controller, .. } => active.push(nova_proto::ControlDesktopActive { node: node.clone(), controller: controller.clone(), since_ms: stamp(*since), idle_expires_ms: stamp(*last_activity + self.idle_limit) }),
+            }
+        }
+        pending.sort_by(|a, b| a.node.cmp(&b.node));
+        active.sort_by(|a, b| a.node.cmp(&b.node));
+        nova_proto::ControlDesktopChanged { pending, active }
+    }
     pub fn expire_pending(&mut self, now: Instant) -> Vec<Event> {
         let expired: Vec<_> = self.nodes.iter().filter_map(|(node, state)| match state {
-            State::Pending { id, since } if now.saturating_duration_since(*since) > self.pending_limit => Some((node.clone(), *id)), _ => None,
+            State::Pending { id, since, .. } if now.saturating_duration_since(*since) > self.pending_limit => Some((node.clone(), *id)), _ => None,
         }).collect();
         expired.into_iter().map(|(node, request_id)| { self.nodes.remove(&node); Event::TimedOut { node, request_id } }).collect()
     }
     pub fn authorize(&mut self, node: &str, token: Option<&str>, now: Instant) -> Result<SessionId, Error> {
         match self.nodes.get_mut(node) {
-            Some(State::Active { id, hash, last_activity }) if now.saturating_duration_since(*last_activity) <= self.idle_limit => {
+            Some(State::Active { id, hash, last_activity, .. }) if now.saturating_duration_since(*last_activity) <= self.idle_limit => {
                 let token = token.ok_or(Error::Forbidden)?;
                 let candidate: [u8; 32] = Sha256::digest(token.as_bytes()).into();
                 // Black-box each accumulated comparison to avoid optimization into an early exit.
