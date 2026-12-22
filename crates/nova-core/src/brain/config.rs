@@ -75,8 +75,8 @@ fn write_mcp(env: &BrainEnv, nova: &Path, token: Option<&str>) -> SetupResult<()
                         let mut current = Vec::new();
                         for server in list.into_iter().filter(|s| s.enabled) {
                             if ["nova", "engram", "nova-desktop"].contains(&server.name.to_ascii_lowercase().replace('_', "-").as_str()) { continue; }
-                            if servers.get(&server.name).is_some_and(|entry| !managed_shape(entry, state)) {
-                                eprintln!("mcp: entrada ajena; se omite");
+                            if servers.get(&server.name).is_some_and(|entry| !previous.contains(&server.name) && !managed_shape(entry, state)) {
+                                eprintln!("mcp: {} ya existe en mcp.json y no lo gestiona Nova; se omite", server.name);
                                 continue;
                             }
                             let description = format!("[Nova] {}", server.description);
@@ -96,7 +96,7 @@ fn write_mcp(env: &BrainEnv, nova: &Path, token: Option<&str>) -> SetupResult<()
                             current.push(server.name.clone());
                             servers.insert(server.name, entry);
                         }
-                        let old: Vec<String> = servers.iter().filter(|(name, entry)| !["nova", "engram"].contains(&name.as_str()) && (previous.contains(name) || managed_shape(entry, state)) && managed_shape(entry, state)).map(|(name, _)| name.clone()).collect();
+                        let old: Vec<String> = servers.iter().filter(|(name, entry)| !["nova", "engram"].contains(&name.as_str()) && (previous.contains(name) || managed_shape(entry, state))).map(|(name, _)| name.clone()).collect();
                         for name in old { if !current.contains(&name) { servers.remove(&name); } }
                         managed = Some(current);
                     }
@@ -113,7 +113,7 @@ fn managed_shape(entry: &serde_json::Value, state: &Path) -> bool {
     if !entry.get("description").and_then(|v| v.as_str()).is_some_and(|s| s.starts_with("[Nova] ")) { return false; }
     if let Some(command) = entry.get("command").and_then(|v| v.as_str()) {
         let args = entry.get("args").and_then(|v| v.as_array());
-        return Path::new(command).file_name().is_some_and(|name| name == "nova-core")
+        return (Path::new(command).file_name().is_some_and(|name| name == "nova-core") || std::env::current_exe().is_ok_and(|exe| exe == Path::new(command)))
             && args.is_some_and(|args| args.len() >= 3 && args[0] == "mcp-run" && args[1] == "--state-dir" && args[2].as_str().is_some_and(|s| Path::new(s) == state));
     }
     entry.get("type").and_then(|v| v.as_str()) == Some("http") && entry.get("url").and_then(|v| v.as_str()).is_some()
@@ -190,6 +190,37 @@ mod mcp_tests {
     }
 
     #[test]
+    fn legacy_ownership_fallback_and_readonly_projection() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, ChaCha20Poly1305, Nonce};
+        let dir = tempfile::tempdir().unwrap(); let env = BrainEnv::new(dir.path());
+        let runtime = env.root.join(".gentle-shell/runtime/engram-test");
+        fs::create_dir_all(&runtime).unwrap(); fs::write(runtime.join("engram"), "").unwrap();
+        let nova = dir.path().join("nova"); fs::write(&nova, "").unwrap();
+        let agent = env.root.join(".gentle-shell/agent"); fs::create_dir_all(&agent).unwrap();
+        let path = agent.join("mcp.json"); let sidecar = agent.join("nova-managed.json");
+        fs::write(&path, r#"{"mcpServers":{"legacy":{"command":"old"},"removed":{"headers":{"secret":"old"}},"foreign":{"command":"keep"}}}"#).unwrap();
+        fs::write(&sidecar, r#"["legacy","removed"]"#).unwrap();
+        let db = Store::open(dir.path().join("core.db")).unwrap(); let store = McpStore::new(&db, dir.path());
+        store.create(&input("one", "legacy")).unwrap(); store.create(&input("foreign", "foreign")).unwrap();
+        let mut remote = input("two", "remote"); remote.kind = "remote".into(); remote.command = None; remote.url = Some("https://example.com".into()); remote.headers.insert("Authorization".into(), Some("header-secret".into())); store.create(&remote).unwrap();
+        let key = fs::read(dir.path().join("secrets.key")).unwrap(); let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap(); let nonce = [0u8; 12];
+        let mut sealed = nonce.to_vec(); sealed.extend(cipher.encrypt(&Nonce::from(nonce), Payload { msg: b"header-secret", aad: b"two:header:Authorization" }).unwrap());
+        let headers = serde_json::json!({"Authorization":{"sealed":STANDARD.encode(sealed)}}).to_string();
+        let raw = rusqlite::Connection::open(dir.path().join("core.db")).unwrap(); raw.execute("UPDATE mcp_servers SET headers_json=?1 WHERE id='two'", [&headers]).unwrap();
+        let read = || -> serde_json::Value { serde_json::from_slice(&fs::read(&path).unwrap()).unwrap() };
+        write_mcp(&env, &nova, None).unwrap(); let first = read();
+        assert_eq!(first["mcpServers"]["legacy"]["description"], "[Nova] description");
+        assert_eq!(first["mcpServers"]["legacy"]["command"], std::env::current_exe().unwrap().to_str().unwrap());
+        assert!(first["mcpServers"].get("removed").is_none()); assert_eq!(first["mcpServers"]["foreign"]["command"], "keep");
+        assert_eq!(first["mcpServers"]["remote"]["headers"]["Authorization"], "header-secret");
+        fs::write(&sidecar, "[]").unwrap(); write_mcp(&env, &nova, None).unwrap();
+        assert_eq!(read()["mcpServers"]["legacy"], first["mcpServers"]["legacy"]);
+        store.delete("one").unwrap(); write_mcp(&env, &nova, None).unwrap();
+        assert!(read()["mcpServers"].get("legacy").is_none());
+    }
+
+    #[test]
     fn reconcile_managed_servers_and_preserve_foreign_entries() {
         let dir = tempfile::tempdir().unwrap();
         let env = BrainEnv::new(dir.path());
@@ -200,7 +231,7 @@ mod mcp_tests {
         let agent = env.root.join(".gentle-shell/agent"); fs::create_dir_all(&agent).unwrap();
         let path = agent.join("mcp.json");
         fs::write(&path, r#"{"mcpServers":{"foreign":{"command":"keep"},"collision":{"command":"foreign"}}}"#).unwrap();
-        fs::write(agent.join("nova-managed.json"), r#"["collision"]"#).unwrap();
+        fs::write(agent.join("nova-managed.json"), r#"[]"#).unwrap();
         let db = Store::open(dir.path().join("core.db")).unwrap();
         let store = McpStore::new(&db, dir.path());
         let mut local = input("one", "local"); store.create(&local).unwrap();
@@ -232,7 +263,7 @@ mod mcp_tests {
                 .env("NOVA_MCP_COLLISION_CHILD", "1").output().unwrap();
             assert!(output.status.success());
             let log = String::from_utf8(output.stderr).unwrap();
-            assert_eq!(log.lines().filter(|line| *line == "mcp: entrada ajena; se omite").count(), 2);
+            assert_eq!(log.lines().filter(|line| *line == "mcp: collision ya existe en mcp.json y no lo gestiona Nova; se omite").count(), 2);
         }
     }
 }

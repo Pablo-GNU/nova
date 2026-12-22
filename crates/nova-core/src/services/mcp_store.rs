@@ -85,19 +85,17 @@ impl<'a> McpStore<'a> {
                     Ok(bytes)=>bytes,
                     Err(_) => {
                         let bytes=secrets.open(&value.sealed,format!("{id}:{field}:{key}").as_bytes())?;
-                        value.sealed=secrets.seal(&bytes,aad.as_bytes())?; migrated=true; bytes
+                        if let Ok(sealed)=secrets.seal(&bytes,aad.as_bytes()) { value.sealed=sealed; migrated=true; } bytes
                     }
                 };
                 Ok((key.clone(),String::from_utf8(bytes).map_err(|_|"Secreto inválido")?))
             }).collect()
         };
         let resolved_env=open("env",&mut env)?; let resolved_headers=open("header",&mut headers)?;
-        if migrated {
-            self.store.guard_write().map_err(|e|e.to_string())?;
-            let new_env=serde_json::to_string(&env).map_err(|e|e.to_string())?;
-            let new_headers=serde_json::to_string(&headers).map_err(|e|e.to_string())?;
-            let changed=self.store.conn.execute("UPDATE mcp_servers SET env_json=?1,headers_json=?2 WHERE id=?3 AND env_json=?4 AND headers_json=?5",params![new_env,new_headers,id,old_env,old_headers]).map_err(|e|e.to_string())?;
-            if changed != 1 { return Err("El servidor MCP cambió durante la migración".into()); }
+        if migrated && self.store.guard_write().is_ok() {
+            if let (Ok(new_env),Ok(new_headers))=(serde_json::to_string(&env),serde_json::to_string(&headers)) {
+                let _=self.store.conn.execute("UPDATE mcp_servers SET env_json=?1,headers_json=?2 WHERE id=?3 AND env_json=?4 AND headers_json=?5",params![new_env,new_headers,id,old_env,old_headers]);
+            }
         }
         Ok(ResolvedMcp { server, env:resolved_env,headers:resolved_headers })
     }

@@ -210,6 +210,9 @@ fn legacy_aad_is_migrated_on_open() {
     let env=serde_json::json!({"TOKEN":{"sealed":seal(b"secret-env",b"one:env:TOKEN")}}).to_string();
     let headers=serde_json::json!({"X-Test":{"sealed":seal(b"header-secret",b"one:header:X-Test")}}).to_string();
     raw.execute("UPDATE mcp_servers SET env_json=?1,headers_json=?2 WHERE id='one'", [&env,&headers]).unwrap();
+    let read_only=Store::open_read_only(&path).unwrap();
+    let resolved=McpStore::new(&read_only,dir.path()).resolved("one").unwrap(); assert_eq!(resolved.env["TOKEN"],"secret-env"); assert_eq!(resolved.headers["X-Test"],"header-secret");
+    let unchanged:(String,String)=raw.query_row("SELECT env_json,headers_json FROM mcp_servers WHERE id='one'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap(); assert_eq!(unchanged, (env.clone(), headers.clone()));
     let resolved=store.resolved("one").unwrap(); assert_eq!(resolved.env["TOKEN"],"secret-env"); assert_eq!(resolved.headers["X-Test"],"header-secret");
     let (env,headers):(String,String)=raw.query_row("SELECT env_json,headers_json FROM mcp_servers WHERE id='one'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
     for (json,key,aad) in [(&env,"TOKEN","3:one|3:env|5:TOKEN"),(&headers,"X-Test","3:one|6:header|6:X-Test")] {
