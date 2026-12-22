@@ -38,9 +38,9 @@ fn input(mcp: &McpStore<'_>, value: &Value, now: i64) -> Result<(McpInput, bool)
     Ok((serde_json::from_value(data).map_err(|_| invalid("Configuración MCP inválida"))?, update))
 }
 
-/// Invoked after successful configuration changes. T3 will connect this to the brain.
-pub fn on_mcp_changed() {
-    // T3: apply when idle
+/// Apply successful configuration changes at the next idle boundary.
+pub(crate) fn on_mcp_changed(turns: &crate::services::turns::TurnHub) {
+    turns.request_settings_restart();
 }
 
 fn local_args(dir: &Path, id: &str) -> Result<Vec<String>, Error> {
@@ -105,6 +105,45 @@ async fn request_inner(store: &Store, dir: &Path, actor: &str, action: &str, pay
 #[cfg(test)]
 mod tests {
     use super::*;
+    async fn restart_case(busy: bool, changes: usize) {
+        use crate::services::turns::TurnHub;
+        use std::sync::Arc;
+        use tokio::sync::{mpsc, watch, Notify};
+        let (clients, client_watch) = watch::channel(None);
+        let restart = Arc::new(Notify::new());
+        let hub = TurnHub::new().with_settings(std::path::PathBuf::new(), restart.clone(), Arc::new(Notify::new()), client_watch);
+        let (stop, shutdown) = watch::channel(false);
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let worker = tokio::spawn({ let hub = hub.clone(); let started = started.clone(); let release = release.clone(); async move {
+            hub.worker(shutdown, move |_, _| { let started = started.clone(); let release = release.clone(); async move { started.notify_one(); release.notified().await; } }).await;
+        }});
+        if busy {
+            let (out, _rx) = mpsc::channel(32);
+            hub.enqueue(1, "chat".into(), nova_proto::ControlTextInput { text: "hello".into(), timeout_secs: None }, "control".into(), out, 8).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), started.notified()).await.unwrap();
+        }
+        for _ in 0..changes { on_mcp_changed(&hub); }
+        if busy {
+            assert!(tokio::time::timeout(Duration::from_millis(100), restart.notified()).await.is_err());
+            release.notify_one();
+        }
+        tokio::time::timeout(Duration::from_secs(2), restart.notified()).await.unwrap();
+        let (brain, _peer) = tokio::io::duplex(8192);
+        let (read, write) = tokio::io::split(brain);
+        clients.send_replace(Some(crate::brain::client::BrainClient::new(read, write)));
+        assert!(tokio::time::timeout(Duration::from_millis(150), restart.notified()).await.is_err(), "duplicate restart");
+        stop.send(true).unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_change_idle_restarts_once() { restart_case(false, 1).await; }
+    #[tokio::test]
+    async fn mcp_change_waits_for_turn() { restart_case(true, 1).await; }
+    #[tokio::test]
+    async fn mcp_changes_coalesce_during_turn() { restart_case(true, 2).await; }
+
     #[test]
     fn local_probe_uses_sandbox_subcommand() {
         assert_eq!(local_args(Path::new("/state dir"), "server-id").unwrap(), ["mcp-run", "--state-dir", "/state dir", "--server", "server-id"]);

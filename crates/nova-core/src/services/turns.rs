@@ -192,6 +192,7 @@ struct Inner {
     running_op: Option<(u64, String)>,
     outboxes: Vec<(mpsc::WeakSender<Envelope>, Weak<Outbox>)>,
     pending_restart: bool,
+    scheduled: usize,
     restarting: Option<RestartWait>,
 }
 
@@ -262,6 +263,16 @@ impl Turn {
     }
 }
 
+pub(crate) struct ScheduledLease { hub: TurnHub }
+impl Drop for ScheduledLease {
+    fn drop(&mut self) {
+        let mut inner = self.hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.scheduled -= 1;
+        self.hub.restart_if_idle(&mut inner);
+        self.hub.wake.notify_one();
+    }
+}
+
 impl TurnHub {
     #[cfg(test)]
     pub fn new() -> Self { Self::with_send_timeout(std::time::Duration::from_secs(10)) }
@@ -270,7 +281,7 @@ impl TurnHub {
     pub fn with_send_timeout(timeout: std::time::Duration) -> Self { Self::with_peers(timeout, Arc::new(Vec::new)) }
 
     pub fn with_peers(_send_timeout: std::time::Duration, peers: PeerSnapshot) -> Self {
-        Self { inner: Arc::new(Mutex::new(Inner { next_id: 1, queue: VecDeque::new(), running: None, running_op: None, outboxes: Vec::new(), pending_restart: false, restarting: None })),  wake: Arc::new(Notify::new()), cancelled_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)), peers, settings: None }
+        Self { inner: Arc::new(Mutex::new(Inner { next_id: 1, queue: VecDeque::new(), running: None, running_op: None, outboxes: Vec::new(), pending_restart: false, scheduled: 0, restarting: None })),  wake: Arc::new(Notify::new()), cancelled_turn: Arc::new(std::sync::atomic::AtomicBool::new(false)), peers, settings: None }
     }
 
     pub fn with_settings(mut self, state: std::path::PathBuf, restart: Arc<Notify>, observed: Arc<Notify>, clients: watch::Receiver<Option<crate::brain::client::BrainClient>>) -> Self {
@@ -286,6 +297,14 @@ impl TurnHub {
         inner.queue.is_empty() && inner.running.is_none() && inner.running_op.is_none() && inner.restarting.is_none()
     }
 
+    /// Reserve the restart gate before attempting an idle-only scheduled ask.
+    pub fn try_scheduled(&self) -> Option<ScheduledLease> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.pending_restart || inner.restarting.is_some() { return None; }
+        inner.scheduled += 1;
+        Some(ScheduledLease { hub: self.clone() })
+    }
+
     pub fn request_settings_restart(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.pending_restart = true;
@@ -294,7 +313,7 @@ impl TurnHub {
     }
 
     fn restart_if_idle(&self, inner: &mut Inner) {
-        if inner.pending_restart && inner.running.is_none() && inner.running_op.is_none() && inner.restarting.is_none() {
+        if inner.pending_restart && inner.running.is_none() && inner.running_op.is_none() && inner.scheduled == 0 && inner.restarting.is_none() {
             inner.pending_restart = false;
             if let Some(settings) = &self.settings {
                 let mut clients = settings.clients.clone();
@@ -501,6 +520,31 @@ impl TurnHub {
 mod tests {
     use super::*;
     fn input() -> ControlTextInput { ControlTextInput { text: "hello".into(), timeout_secs: None } }
+
+    #[tokio::test]
+    async fn settings_restart_waits_for_scheduled_brain_turn() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use std::time::Duration;
+        let (brain, fake) = tokio::io::duplex(8192);
+        let (read, write) = tokio::io::split(brain);
+        let client = crate::brain::client::BrainClient::new(read, write);
+        let (read, mut write) = tokio::io::split(fake);
+        let mut lines = BufReader::new(read).lines();
+        let (_tx, rx) = watch::channel(Some(client.clone()));
+        let restart = Arc::new(Notify::new());
+        let hub = TurnHub::new().with_settings(std::path::PathBuf::new(), restart.clone(), Arc::new(Notify::new()), rx);
+        let lease = hub.try_scheduled().unwrap();
+        let scheduled = tokio::spawn(async move { let _lease = lease; client.try_ask_when_idle("scheduled", Duration::from_secs(2)).await });
+        let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        write.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+        hub.request_settings_restart();
+        assert!(tokio::time::timeout(Duration::from_millis(100), restart.notified()).await.is_err(), "restart interrupted scheduled turn");
+        write.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
+        let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        write.write_all(format!("{}\n", serde_json::json!({"type":"response","id":last["id"],"success":true,"data":{"text":"done"}})).as_bytes()).await.unwrap();
+        scheduled.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), restart.notified()).await.unwrap();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn settings_restart_accepts_new_client_at_equal_spawn_instant() {

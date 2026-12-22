@@ -601,10 +601,10 @@ async fn start_with_hello_policy_and_announcements(
     let handle_brain_override = brain_override.clone();
     let model_transactions = Arc::new(tokio::sync::Semaphore::new(1024));
     let model_panic = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let brain_sources = BrainSources { clients: brain_watch.clone(), client_override: brain_override.clone(), restart: brain_restart.clone(), status: brain_status.clone(), fallback: brain.fallback_handle(), model_transactions: model_transactions.clone(), model_panic: model_panic.clone() };
     let peer_shared = shared.clone();
     let turns = crate::services::turns::TurnHub::with_peers(heartbeat_send_timeout, Arc::new(move || peer_shared.lock().unwrap_or_else(|e| e.into_inner()).7.values().map(|e| (e.id.clone(), e.minor, e.sender.clone(), e.replaced.clone())).collect()))
         .with_settings(config.state_dir.clone(), brain_restart.clone(), brain_restart_observed.clone(), brain_watch.clone());
+    let brain_sources = BrainSources { clients: brain_watch.clone(), client_override: brain_override.clone(), restart: brain_restart.clone(), status: brain_status.clone(), fallback: brain.fallback_handle(), model_transactions: model_transactions.clone(), model_panic: model_panic.clone(), turns: turns.clone() };
     let handle_cancelled_turn = turns.cancelled_turn_flag();
     let next_connection = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let announcement_idle = announcements.idle;
@@ -1085,7 +1085,7 @@ fn control_schedule(shared: &Shared, wake: &Notify, actor: &str, message: &Messa
     Some(result.unwrap_or_else(|error| failure("internal", &error)))
 }
 
-fn control_mcp(shared: &Shared, dir: &std::path::Path, actor: &str, message: &Message, runtime: &tokio::runtime::Handle) -> nova_proto::ControlMcpResult {
+fn control_mcp(shared: &Shared, dir: &std::path::Path, actor: &str, message: &Message, runtime: &tokio::runtime::Handle, turns: &crate::services::turns::TurnHub) -> nova_proto::ControlMcpResult {
     use serde_json::json;
     let failure = |code: &str, message: &str| nova_proto::ControlMcpResult { ok:false, servers:None, server:None, tools:None, error:Some(nova_proto::ScheduleError { code:code.into(), message:message.into() }) };
     let (action, payload, changed, testing) = match message {
@@ -1106,7 +1106,7 @@ fn control_mcp(shared: &Shared, dir: &std::path::Path, actor: &str, message: &Me
     let tools = response.get("tools").cloned().map(serde_json::from_value::<Vec<nova_proto::McpTool>>).transpose();
     let (Ok(servers), Ok(server), Ok(tools)) = (servers, server, tools) else { return failure("internal", "Respuesta MCP inválida") };
     if changed {
-        super::mcp_ops::on_mcp_changed();
+        super::mcp_ops::on_mcp_changed(turns);
         let snapshot = runtime.block_on(super::mcp_ops::request(store, dir, &actor, "list", &json!({})));
         if let Some(Ok(servers)) = snapshot.get("servers").cloned().map(serde_json::from_value::<Vec<nova_proto::McpServer>>) {
             let event = Envelope::new("mcp-changed", "core", None, Message::ControlMcpChanged(nova_proto::ControlMcpChanged { servers }));
@@ -1496,15 +1496,25 @@ struct BrainSources {
     fallback: watch::Sender<Option<(String, String)>>,
     model_transactions: Arc<tokio::sync::Semaphore>,
     model_panic: Arc<std::sync::atomic::AtomicBool>,
+    turns: crate::services::turns::TurnHub,
 }
 
 impl super::scheduler::ScheduledBrain for BrainSources {
     fn ask(&self, message: String, timeout: Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, crate::brain::client::BrainError>> + Send + '_>> {
+        let lease = self.turns.try_scheduled();
         let client = resolve_brain(self);
         Box::pin(async move {
-            let answer = client.ok_or(crate::brain::client::BrainError::Closed)?.try_ask_when_idle(&message, timeout).await?;
-            if answer.aborted { return Err(crate::brain::client::BrainError::Command("ejecución interrumpida".into())); }
-            Ok(answer.text)
+            let lease = lease.ok_or(crate::brain::client::BrainError::Busy)?;
+            let client = client.ok_or(crate::brain::client::BrainError::Closed)?;
+            tokio::spawn(async move {
+                let _lease = lease;
+                let result = client.try_ask_when_idle(&message, timeout).await;
+                // A timed-out or preempted ask can leave the RPC run in progress.
+                while !client.settle(Duration::from_secs(60), false).await {}
+                let answer = result?;
+                if answer.aborted { return Err(crate::brain::client::BrainError::Command("ejecución interrumpida".into())); }
+                Ok(answer.text)
+            }).await.map_err(|_| crate::brain::client::BrainError::Closed)?
         })
     }
 }
@@ -2740,7 +2750,7 @@ async fn control_connection(
                     requests.spawn(async move {
                         if matches!(&envelope.message, Message::ControlMcpList(_) | Message::ControlMcpUpsert(_) | Message::ControlMcpDelete(_) | Message::ControlMcpTest(_)) {
                             let handle = tokio::runtime::Handle::current();
-                            let result = tokio::task::spawn_blocking(move || control_mcp(&shared, &email_dir, &id, &envelope.message, &handle)).await.unwrap_or_else(|_| nova_proto::ControlMcpResult { ok:false, servers:None, server:None, tools:None, error:Some(nova_proto::ScheduleError { code:"internal".into(), message:"Operación MCP fallida".into() }) });
+                            let result = tokio::task::spawn_blocking(move || control_mcp(&shared, &email_dir, &id, &envelope.message, &handle, &turns)).await.unwrap_or_else(|_| nova_proto::ControlMcpResult { ok:false, servers:None, server:None, tools:None, error:Some(nova_proto::ScheduleError { code:"internal".into(), message:"Operación MCP fallida".into() }) });
                             let reply = Envelope::new("mcp-result", "core", Some(request_id), Message::ControlMcpResult(result));
                             drop(guard);
                             drop(permit);
@@ -3844,6 +3854,35 @@ async fn forward_unwritten(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn scheduled_executor_defers_mcp_and_settings_restarts() {
+        use super::*;
+        use crate::daemon::scheduler::ScheduledBrain;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        for mcp in [false, true] {
+            let (brain, fake) = tokio::io::duplex(8192);
+            let (read, write) = tokio::io::split(brain);
+            let client = crate::brain::client::BrainClient::new(read, write);
+            let (read, mut write) = tokio::io::split(fake);
+            let mut lines = BufReader::new(read).lines();
+            let (_tx, clients) = watch::channel(Some(client));
+            let restart = Arc::new(Notify::new());
+            let turns = crate::services::turns::TurnHub::new().with_settings(std::path::PathBuf::new(), restart.clone(), Arc::new(Notify::new()), clients.clone());
+            let sources = BrainSources { clients, client_override: Arc::new(Mutex::new(None)), restart: restart.clone(), status: watch::channel(crate::brain::supervisor::BrainStatus::Ready).1, fallback: watch::channel(None).0, model_transactions: Arc::new(tokio::sync::Semaphore::new(1)), model_panic: Arc::new(std::sync::atomic::AtomicBool::new(false)), turns: turns.clone() };
+            let task = tokio::spawn(async move { sources.ask("scheduled".into(), Duration::from_secs(2)).await });
+            let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            write.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+            if mcp { super::super::mcp_ops::on_mcp_changed(&turns); } else { turns.request_settings_restart(); }
+            assert!(tokio::time::timeout(Duration::from_millis(100), restart.notified()).await.is_err());
+            write.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
+            let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            write.write_all(format!("{}\n", serde_json::json!({"type":"response","id":last["id"],"success":true,"data":{"text":"done"}})).as_bytes()).await.unwrap();
+            assert_eq!(task.await.unwrap().unwrap(), "done");
+            tokio::time::timeout(Duration::from_secs(1), restart.notified()).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(100), restart.notified()).await.is_err());
+        }
+    }
+
     #[test]
     fn withdrawn_question_preserves_outcome_and_other_speech() {
         let mut queue = std::collections::VecDeque::from([(0, "answered".into(), None), (0, "withdrawn".into(), Some(2)), (4, "conversation".into(), None), (0, "other".into(), Some(3))]);
@@ -3951,7 +3990,7 @@ mod tests {
         let (shared, _, _) = announcement_fixture(Store::open_in_memory().unwrap());
         let (brain_tx, brain_rx) = watch::channel(None);
         let (stop, shutdown) = watch::channel(false);
-        (AnnouncerSpeaker { shared, brain: BrainSources { clients: brain_rx, client_override: Arc::new(Mutex::new(None)), restart: Arc::new(Notify::new()), status: watch::channel(crate::brain::supervisor::BrainStatus::NotSetUp).1, fallback: watch::channel(None).0, model_transactions: Arc::new(tokio::sync::Semaphore::new(1024)), model_panic: Arc::new(std::sync::atomic::AtomicBool::new(false)) }, shutdown, brain_wait: wait }, brain_tx, stop)
+        (AnnouncerSpeaker { shared, brain: BrainSources { clients: brain_rx, client_override: Arc::new(Mutex::new(None)), restart: Arc::new(Notify::new()), status: watch::channel(crate::brain::supervisor::BrainStatus::NotSetUp).1, fallback: watch::channel(None).0, model_transactions: Arc::new(tokio::sync::Semaphore::new(1024)), model_panic: Arc::new(std::sync::atomic::AtomicBool::new(false)), turns: crate::services::turns::TurnHub::new() }, shutdown, brain_wait: wait }, brain_tx, stop)
     }
 
     #[tokio::test]
