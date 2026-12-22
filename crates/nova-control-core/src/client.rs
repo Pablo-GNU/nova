@@ -326,7 +326,7 @@ impl OutgoingFile {
 /// Owns the request channel to a single background link task.
 pub struct ControlClient {
     device_id: String,
-    uploads: tokio::sync::Mutex<HashMap<(UploadKey, u8, Option<String>, Option<String>), String>>,
+    uploads: tokio::sync::Mutex<HashMap<TransferKey, UploadSlot>>,
     requests: mpsc::Sender<Request>,
     cancellations: mpsc::Sender<Cancel>,
     state: watch::Receiver<ConnState>,
@@ -1040,12 +1040,24 @@ impl ControlClient {
         let source = path.to_path_buf();
         let (mut file, key, name, hash) = tokio::task::spawn_blocking(move || prepare_upload(source))
             .await.map_err(|e| ClientError::Protocol(e.to_string()))??;
-        let kind = match to.kind { nova_proto::FilePartyKind::Core => 0, nova_proto::FilePartyKind::Node => 1, nova_proto::FilePartyKind::Control => 2 };
-        let transfer_key = (key.clone(), kind, to.id.clone(), dest_path.clone());
-        let mut transfers = self.uploads.lock().await;
-        let id = match transfers.get(&transfer_key) { Some(id) => id.clone(), None => {
-            let id = next_id()?; transfers.insert(transfer_key.clone(), id.clone()); id
-        }};
+        let transfer_key = TransferKey { source: key.clone(), kind: to.kind, party_id: to.id.clone(), dest_path: dest_path.clone() };
+        // Serialize retries of the same transfer without blocking unrelated uploads.
+        let (id, _gate) = loop {
+            let (id, gate) = {
+                let mut transfers = self.uploads.lock().await;
+                if let Some(slot) = transfers.get(&transfer_key) {
+                    (slot.id.clone(), slot.gate.clone())
+                } else {
+                    let id = next_id()?;
+                    let gate = Arc::new(tokio::sync::Mutex::new(()));
+                    transfers.insert(transfer_key.clone(), UploadSlot { id: id.clone(), gate: gate.clone() });
+                    (id, gate)
+                }
+            };
+            let guard = gate.clone().lock_owned().await;
+            let current = self.uploads.lock().await.get(&transfer_key).is_some_and(|slot| Arc::ptr_eq(&slot.gate, &gate));
+            if current { break (id, guard); }
+        };
         self.outgoing.send_modify(|items| {
             let item = OutgoingFile { status: nova_proto::FileStatus { transfer_id:id.clone(), state:"sending".into(), path:None, error:None }, name:Some(name.clone()), to:Some(to.clone()) };
             if let Some(existing) = items.iter_mut().find(|item| item.status.transfer_id == id) { *existing = item; } else { items.push(item); }
@@ -1056,10 +1068,11 @@ impl ControlClient {
             from: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Control, id: Some(self.device_id.clone()) },
             to, path: dest_path, conversation,
         };
+        let mut terminal = false;
         let result = async {
         let mut offset = match self.request(Message::FileOffer(offer)).await? {
             Message::FileAccept(a) if a.transfer_id == id && a.offset <= key.size => a.offset,
-            Message::FileReject(r) if r.transfer_id == id => return Err(ClientError::Core { code: r.code, message: r.message }),
+            Message::FileReject(r) if r.transfer_id == id => { terminal = true; return Err(ClientError::Core { code: r.code, message: r.message }); },
             _ => return Err(ClientError::Protocol("invalid file accept".into())),
         };
         progress(offset, key.size);
@@ -1077,7 +1090,7 @@ impl ControlClient {
             let chunk = nova_proto::FileChunk { transfer_id: id.clone(), offset, data: encode_file_data(&data) };
             match self.request(Message::FileChunk(chunk)).await? {
                 Message::FileAck(ack) if ack.transfer_id == id && ack.offset == end => offset = end,
-                Message::FileReject(r) if r.transfer_id == id => return Err(ClientError::Core { code: r.code, message: r.message }),
+                Message::FileReject(r) if r.transfer_id == id => { terminal = true; return Err(ClientError::Core { code: r.code, message: r.message }); },
                 _ => return Err(ClientError::Protocol("invalid file acknowledgement".into())),
             }
             progress(offset, key.size);
@@ -1087,12 +1100,16 @@ impl ControlClient {
             return Err(ClientError::InvalidInput("file changed during upload".into()));
         }
         match self.request(Message::FileDone(nova_proto::FileDone { transfer_id: id.clone() })).await? {
-            Message::FileResult(result) if result.transfer_id == id && result.ok => { transfers.remove(&transfer_key); Ok(id.clone()) }
-            Message::FileResult(result) if result.transfer_id == id => Err(ClientError::Protocol(result.error.unwrap_or_else(|| "file transfer failed".into()))),
-            Message::FileReject(r) if r.transfer_id == id => Err(ClientError::Core { code: r.code, message: r.message }),
+            Message::FileResult(result) if result.transfer_id == id && result.ok => { terminal = true; Ok(id.clone()) }
+            Message::FileResult(result) if result.transfer_id == id => { terminal = true; Err(ClientError::Protocol(result.error.unwrap_or_else(|| "file transfer failed".into()))) }
+            Message::FileReject(r) if r.transfer_id == id => { terminal = true; Err(ClientError::Core { code: r.code, message: r.message }) },
             _ => Err(ClientError::Protocol("invalid file result".into())),
         }
         }.await;
+        if terminal {
+            let mut transfers = self.uploads.lock().await;
+            if transfers.get(&transfer_key).is_some_and(|slot| slot.id == id) { transfers.remove(&transfer_key); }
+        }
         self.outgoing.send_if_modified(|items| {
             let Some(item) = items.iter_mut().find(|item| item.status.transfer_id == id) else { return false; };
             if item.status.state != "sending" { return false; }
@@ -1162,6 +1179,26 @@ impl ControlClient {
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct UploadKey { path: std::path::PathBuf, size: u64, modified: SystemTime }
+
+#[derive(Clone, PartialEq, Eq)]
+struct TransferKey {
+    source: UploadKey,
+    kind: nova_proto::FilePartyKind,
+    party_id: Option<String>,
+    dest_path: Option<String>,
+}
+
+// FilePartyKind does not implement Hash in the protocol crate.
+impl std::hash::Hash for TransferKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.source.hash(state);
+        std::mem::discriminant(&self.kind).hash(state);
+        self.party_id.hash(state);
+        self.dest_path.hash(state);
+    }
+}
+
+struct UploadSlot { id: String, gate: Arc<tokio::sync::Mutex<()>> }
 
 fn upload_io(error: std::io::Error) -> ClientError { ClientError::InvalidInput(error.to_string()) }
 

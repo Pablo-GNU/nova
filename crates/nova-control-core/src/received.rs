@@ -19,7 +19,7 @@ pub struct ReceivedFile {
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const ORPHAN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-struct Inbound { offer: FileOffer, part: PathBuf, side: PathBuf, received: u64, last_activity: Instant }
+struct Inbound { offer: FileOffer, part: PathBuf, side: PathBuf, file: Option<fs::File>, received: u64, last_activity: Instant }
 
 pub(crate) struct Receiver {
     dir: Option<PathBuf>,
@@ -59,7 +59,7 @@ impl Receiver {
             }
             Message::FileCancel(cancel) => {
                 let error = match self.transfers.remove(&cancel.transfer_id) {
-                    Some(inbound) => cleanup(&inbound).err().map(|e| e.to_string()).unwrap_or_else(|| "cancelado".into()),
+                    Some(mut inbound) => { drop(inbound.file.take()); cleanup(&inbound).err().map(|e| e.to_string()).unwrap_or_else(|| "cancelado".into()) },
                     None => "cancelado".into(),
                 };
                 Message::FileResult(FileResult { transfer_id: cancel.transfer_id, ok: false, path: None, error: Some(error) })
@@ -102,7 +102,7 @@ impl Receiver {
         if chunk.offset != inbound.received || chunk.offset.checked_add(bytes.len() as u64).is_none_or(|n| n > inbound.offer.size) {
             return Err(io::Error::other("invalid offset or size"));
         }
-        let mut file = OpenOptions::new().write(true).open(&inbound.part)?;
+        let file = inbound.file.as_mut().expect("active transfer has an open partial");
         file.seek(SeekFrom::Start(chunk.offset))?;
         if let Err(error) = file.write_all(&bytes) { let _ = file.set_len(chunk.offset); return Err(error); }
         inbound.received += bytes.len() as u64;
@@ -111,7 +111,8 @@ impl Receiver {
     }
 
     fn finish(&mut self, id: &str) -> io::Result<PathBuf> {
-        let inbound = self.transfers.remove(id).ok_or_else(|| io::Error::other("unknown transfer"))?;
+        let mut inbound = self.transfers.remove(id).ok_or_else(|| io::Error::other("unknown transfer"))?;
+        drop(inbound.file.take());
         let mut file = fs::File::open(&inbound.part)?;
         let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
         let mut size = 0u64; let mut buffer = [0u8; 65536];
@@ -152,29 +153,31 @@ fn begin(dir: &Path, offer: FileOffer) -> io::Result<Inbound> {
         Err(error) => return Err(error),
         Ok(_) => (),
     }
-    let received = match fs::read(&side) {
+    let (received, file) = match fs::read(&side) {
         Ok(bytes) => {
             let saved: FileOffer = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
             if saved != offer { return Err(io::Error::other("incompatible partial transfer")); }
             let metadata = fs::symlink_metadata(&part)?;
             if !metadata.file_type().is_file() || metadata.len() > offer.size { return Err(io::Error::other("incompatible partial transfer")); }
-            metadata.len()
+            (metadata.len(), OpenOptions::new().write(true).open(&part)?)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let mut options = OpenOptions::new(); options.write(true).create_new(true);
             #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-            options.open(&part)?;
+            let file = options.open(&part)?;
             let result = (|| {
-                let mut side_file = OpenOptions::new().write(true).create_new(true).open(&side)?;
+                let mut options = OpenOptions::new(); options.write(true).create_new(true);
+                #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+                let mut side_file = options.open(&side)?;
                 serde_json::to_writer(&mut side_file, &offer).map_err(io::Error::other)?;
                 side_file.flush()
             })();
-            if let Err(error) = result { let _ = fs::remove_file(&part); return Err(error); }
-            0
+            if let Err(error) = result { drop(file); let _ = fs::remove_file(&part); return Err(error); }
+            (0, file)
         }
         Err(error) => return Err(error),
     };
-    Ok(Inbound { offer, part, side, received, last_activity: Instant::now() })
+    Ok(Inbound { offer, part, side, file: Some(file), received, last_activity: Instant::now() })
 }
 
 fn cleanup_orphans(dir: &Path) {

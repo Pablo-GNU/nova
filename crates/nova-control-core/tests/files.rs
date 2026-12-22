@@ -123,13 +123,80 @@ async fn retry_identity_includes_destination() {
             }
             assert_ne!(ids[0], ids[1]);
             assert_ne!(ids[0], ids[2]);
-            assert_eq!(ids[0], ids[3]);
+            assert_ne!(ids[0], ids[3]);
         };
         let uploads = async {
             for (id, path) in [("a", None), ("b", None), ("a", Some("/other")), ("a", None)] {
                 let to = nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some(id.into()) };
                 assert!(client.send_file(&source, to, path.map(str::to_owned), None, |_,_| {}).await.is_err());
             }
+        };
+        tokio::join!(server, uploads);
+    }).await.expect("test timed out");
+}
+
+#[tokio::test]
+async fn uploads_are_concurrent_and_failed_result_gets_new_id() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let ca = Ca::generate(now).unwrap();
+        let key = PkiKey::generate().unwrap();
+        let cert = ca.issue_server(&["127.0.0.1".into()], &key, now).unwrap();
+        let tls = nova_pki::server_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+        let acceptor = Acceptor::new(tls, ca.cert_der().to_vec(), Config::new("core"), Arc::new(|_| CertStatus::Valid));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let path = tmp.path().to_owned();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let pairing = tokio::spawn(async move { pair(&path, "127.0.0.1:0".parse().unwrap(), "control", |a| { let _ = tx.send(a); }).await.unwrap() });
+        let announcement = rx.await.unwrap();
+        let mut contact = connect(&announcement.endpoint, None).await.unwrap();
+        let csr = contact.fetch_csr().await.unwrap();
+        let cert = ca.issue_client(&csr, "control", App::Control.role(), now).unwrap();
+        let bundle = Bundle { node_id:"control".into(), role:"control".into(), nonce:contact.hello.nonce.clone(), core_addrs:vec![addr.to_string()], ca_cert:hex(ca.cert_der()), client_cert:hex(&cert.der) };
+        contact.send_bundle(&bundle.sign(&ca).unwrap()).await.unwrap();
+        pairing.await.unwrap();
+        let client = ControlClient::connect(tmp.path()).await.unwrap();
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut session = acceptor.accept(tcp).await.unwrap();
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        for _ in 0..5 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
+        let first = tmp.path().join("first.txt"); let second = tmp.path().join("second.txt");
+        std::fs::write(&first, b"").unwrap(); std::fs::write(&second, b"").unwrap();
+        let to = nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None };
+        let server = async {
+            let Event::Message(a) = session.next().await.unwrap() else { panic!("first offer") };
+            let Event::Message(b) = tokio::time::timeout(Duration::from_secs(3), session.next()).await.expect("second upload blocked by first").unwrap() else { panic!("second offer") };
+            let (a, b) = if matches!(&a.message, Message::FileOffer(o) if o.name == "first.txt") { (a,b) } else { (b,a) };
+            let Message::FileOffer(first_offer) = a.message else { panic!("first offer") };
+            let Message::FileOffer(second_offer) = b.message else { panic!("second offer") };
+            assert_eq!(second_offer.name, "second.txt");
+            session.send(&Envelope::new("reject", "core", Some(a.id), Message::FileReject(nova_proto::FileReject { transfer_id:first_offer.transfer_id, code:"denied".into(), message:"no".into() }))).await.unwrap();
+            let id = second_offer.transfer_id;
+            session.send(&Envelope::new("accept", "core", Some(b.id), Message::FileAccept(nova_proto::FileAccept { transfer_id:id.clone(), offset:0 }))).await.unwrap();
+            let Event::Message(done) = session.next().await.unwrap() else { panic!("done") };
+            assert!(matches!(done.message, Message::FileDone(ref d) if d.transfer_id == id));
+            session.send(&Envelope::new("failed", "core", Some(done.id), Message::FileResult(nova_proto::FileResult { transfer_id:id.clone(), ok:false, path:None, error:Some("failed".into()) }))).await.unwrap();
+            let Event::Message(retry) = session.next().await.unwrap() else { panic!("retry") };
+            let Message::FileOffer(retry_offer) = retry.message else { panic!("retry offer") };
+            assert_ne!(retry_offer.transfer_id, id);
+            session.send(&Envelope::new("reject-retry", "core", Some(retry.id), Message::FileReject(nova_proto::FileReject { transfer_id:retry_offer.transfer_id, code:"denied".into(), message:"no".into() }))).await.unwrap();
+            let Event::Message(first_same) = session.next().await.unwrap() else { panic!("same-key offer") };
+            let Message::FileOffer(first_same_offer) = first_same.message else { panic!("same-key offer") };
+            assert!(tokio::time::timeout(Duration::from_millis(200), session.next()).await.is_err(), "same-key upload was not serialized");
+            session.send(&Envelope::new("reject-same", "core", Some(first_same.id), Message::FileReject(nova_proto::FileReject { transfer_id:first_same_offer.transfer_id.clone(), code:"denied".into(), message:"no".into() }))).await.unwrap();
+            let Event::Message(second_same) = session.next().await.unwrap() else { panic!("second same-key offer") };
+            let Message::FileOffer(second_same_offer) = second_same.message else { panic!("second same-key offer") };
+            assert_ne!(first_same_offer.transfer_id, second_same_offer.transfer_id);
+            session.send(&Envelope::new("reject-same-again", "core", Some(second_same.id), Message::FileReject(nova_proto::FileReject { transfer_id:second_same_offer.transfer_id, code:"denied".into(), message:"no".into() }))).await.unwrap();
+        };
+        let uploads = async {
+            let (a, b) = tokio::join!(client.send_file(&first, to.clone(), None, None, |_,_| {}), client.send_file(&second, to.clone(), None, None, |_,_| {}));
+            assert!(a.is_err()); assert_eq!(b.unwrap_err(), nova_control_core::ClientError::Protocol("failed".into()));
+            assert!(client.send_file(&second, to.clone(), None, None, |_,_| {}).await.is_err());
+            let (a, b) = tokio::join!(client.send_file(&first, to.clone(), None, None, |_,_| {}), client.send_file(&first, to, None, None, |_,_| {}));
+            assert!(a.is_err()); assert!(b.is_err());
         };
         tokio::join!(server, uploads);
     }).await.expect("test timed out");
@@ -805,10 +872,26 @@ async fn receive_resumes_rejects_bad_chunks_and_cancels() {
         let offer = nova_proto::FileOffer { transfer_id:"resume".into(), name:"hello.txt".into(), size:5, sha256:hash, mime:"text/plain".into(), from:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None }, to:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some("control".into()) }, path:None, conversation:None };
         session.send(&Envelope::new("offer1", "core", None, Message::FileOffer(offer.clone()))).await.unwrap();
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::FileAccept(ref a) if a.offset == 0)));
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(files.join(".nova-resume.novapart.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         session.send(&Envelope::new("bad", "core", None, Message::FileChunk(nova_proto::FileChunk { transfer_id:"resume".into(), offset:0, data:"%%%!".into() }))).await.unwrap();
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if env.r#ref.as_deref() == Some("bad") && matches!(env.message, Message::FileReject(_))));
+        #[cfg(unix)] {
+            let part = files.join(".nova-resume.novapart");
+            std::fs::rename(&part, files.join("held-part")).unwrap();
+            std::fs::write(&part, b"decoy").unwrap();
+        }
         session.send(&Envelope::new("first", "core", None, Message::FileChunk(nova_proto::FileChunk { transfer_id:"resume".into(), offset:0, data:"aGU=".into() }))).await.unwrap();
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::FileAck(ref a) if a.offset == 2)));
+        #[cfg(unix)] {
+            let part = files.join(".nova-resume.novapart");
+            assert_eq!(std::fs::read(&part).unwrap(), b"decoy");
+            assert_eq!(std::fs::read(files.join("held-part")).unwrap(), b"he");
+            std::fs::remove_file(&part).unwrap();
+            std::fs::rename(files.join("held-part"), part).unwrap();
+        }
         assert!(std::fs::read_dir(&files).unwrap().any(|e| e.unwrap().path().extension().is_some_and(|e| e == "novapart")));
         drop(session);
         let (tcp, _) = listener.accept().await.unwrap();
