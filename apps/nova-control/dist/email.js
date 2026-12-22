@@ -59,7 +59,7 @@
         }));
         items.append(card);
       }
-      items.append(element('p','Solo Nova, desde el core, puede usar estas cuentas. Cada envío o respuesta te pedirá confirmación.','conversation-caption'));
+      items.append(element('p','Solo Nova, desde el core, puede usar estas cuentas. Enviará, responderá o borrará solo cuando tú se lo pidas.','conversation-caption'));
     }
     function updatePreset() {
       const gmail=preset.value==='gmail';

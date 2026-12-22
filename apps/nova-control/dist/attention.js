@@ -9,7 +9,8 @@
   function create(transport, onChange = () => {}) {
     let items = new Map(), open = false, error = '', errors = new Map(), message = '', busy = new Set(), revision = 0, refreshId = 0;
     function state() { return {items:[...items.values()], count:items.size, open, error, errors:new Map(errors), message, busy:new Set(busy)}; }
-    function itemError(e) { const text=String(e), offline=/core error "offline": node (.+?) is offline/.exec(text); return offline ? `El equipo ${offline[1]} no está conectado; no se pudo enviar tu respuesta.` : text; }
+    function itemError(e, action) { const text=String(e), offline=/core error "offline": node (.+?) is offline/.exec(text); return offline ? `El equipo ${offline[1]} no está conectado; no se pudo ${action === 'dismiss' ? 'descartar el aviso' : 'enviar tu respuesta'}.` : text; }
+    function reportItemError(id, e, action) { const text = itemError(e, action); if (items.has(id)) errors.set(id, text); else error = text; }
     function notify() { onChange(state()); }
     async function refresh() {
       const start = revision, id = ++refreshId;
@@ -18,7 +19,7 @@
         if (id !== refreshId) return;
         if (start !== revision) return refresh();
         items = new Map((list.items || []).filter(visible).map(item => [item.id,item]));
-        error = ''; errors.clear(); notify();
+        error = ''; for (const id of errors.keys()) if (!items.has(id)) errors.delete(id); notify();
       } catch (e) { if (id === refreshId) { error = String(e); notify(); } }
     }
     function changed(value) {
@@ -35,7 +36,7 @@
     }
     async function answer(id, value) {
       if (items.get(id)?.kind !== 'needs_you' || busy.has(id)) return;
-      busy.add(id); error = ''; errors.delete(id); message = ''; notify();
+      busy.add(id); error = ''; message = ''; notify();
       try {
         await transport.answer(id, value);
         revision++; items.delete(id); errors.delete(id); message = 'Notificación respondida.';
@@ -43,17 +44,17 @@
         if (/that question was answered or replaced; read the session/i.test(String(e))) {
           await refresh();
           message = 'Esa pregunta ya cambió; te muestro la actual.';
-        } else if (items.has(id)) errors.set(id, itemError(e));
+        } else reportItemError(id, e, 'answer');
       }
       finally { busy.delete(id); notify(); }
     }
     async function dismiss(id) {
       if (!items.has(id) || !informational(items.get(id)) || busy.has(id)) return;
-      busy.add(id); error = ''; errors.delete(id); message = ''; notify();
+      busy.add(id); error = ''; message = ''; notify();
       try {
         await transport.dismiss(id);
         revision++; items.delete(id); errors.delete(id); message = 'Notificación vista.';
-      } catch (e) { if (items.has(id)) errors.set(id, itemError(e)); }
+      } catch (e) { reportItemError(id, e, 'dismiss'); }
       finally { busy.delete(id); notify(); }
     }
     return {state, refresh, changed, answer, dismiss, open(){open=true;notify();void refresh();}, close(){open=false;notify();}};

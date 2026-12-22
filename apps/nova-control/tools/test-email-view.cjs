@@ -31,6 +31,7 @@ const transport={list:async()=>({ok:true,accounts:[account]}),upsert:async value
  await view.open();
  const text=all(field('items')).map(n=>n.textContent).join(' ');
  for(const value of ['Principal','a@gmail.com','Leer','Responder']) assert.match(text,new RegExp(value));
+ assert.ok(all(field('items')).some(node=>node.className==='conversation-caption' && node.textContent==='Solo Nova, desde el core, puede usar estas cuentas. Enviará, responderá o borrará solo cuando tú se lo pidas.'));
  button('Añadir cuenta').handlers.click();
  assert.equal(field('read').checked,true); assert.equal(field('send').checked,false); assert.equal(field('delete').checked,false);
  field('delete').checked=true;
