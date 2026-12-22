@@ -2906,6 +2906,20 @@ async fn control_connection(
                             let _ = sender.send(reply).await;
                             return;
                         }
+                        if matches!(&envelope.message, Message::ControlFilesTargets(_)) {
+                            let message = if let Some(code) = envelope.refusal() {
+                                Message::Error(nova_proto::ErrorPayload { code, message:"Solicitud inválida".into(), r#ref:Some(request_id.clone()) })
+                            } else {
+                                match super::file_targets::targets(&shared, &id) {
+                                    Ok(result) => Message::ControlFilesTargetsResult(result),
+                                    Err(_) => Message::Error(nova_proto::ErrorPayload { code:nova_proto::ErrorCode::Internal, message:"No se pudieron leer los destinos".into(), r#ref:Some(request_id.clone()) }),
+                                }
+                            };
+                            let reply = Envelope::new("files-targets-result", "core", Some(request_id), message);
+                            drop(guard); drop(permit);
+                            let _ = sender.send(reply).await;
+                            return;
+                        }
                         if matches!(&envelope.message, Message::ControlMcpList(_) | Message::ControlMcpUpsert(_) | Message::ControlMcpDelete(_) | Message::ControlMcpTest(_)) {
                             let handle = tokio::runtime::Handle::current();
                             let result = tokio::task::spawn_blocking(move || control_mcp(&shared, &email_dir, &id, &envelope.message, &handle, &turns)).await.unwrap_or_else(|_| nova_proto::ControlMcpResult { ok:false, servers:None, server:None, tools:None, error:Some(nova_proto::ScheduleError { code:"internal".into(), message:"Operación MCP fallida".into() }) });

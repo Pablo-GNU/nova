@@ -28,7 +28,7 @@ function create({conversation, changed}) {
   });
   async function upload(entry, conversationId) {
     try {
-      entry.id = await window.__TAURI__.core.invoke('file_send', {path:entry.path, toKind:'core', toId:null, destPath:null, conversation:conversationId, uploadId:entry.uploadId});
+      entry.id = await window.__TAURI__.core.invoke('file_send', {token:entry.token, toKind:'core', toId:null, destPath:null, conversation:conversationId, uploadId:entry.uploadId});
       entry.progress = 100;
     } catch (error) {
       const detail = String(error);
@@ -41,13 +41,12 @@ function create({conversation, changed}) {
     choosing = true; render();
     try {
       await listening;
-      const selected = await window.__TAURI__.dialog.open({multiple:true});
-      const paths = selected == null ? [] : Array.isArray(selected) ? selected : [selected];
+      const selected = await window.__TAURI__.core.invoke('files_pick');
       const available = 4 - entries.length;
-      status.textContent = paths.length > available ? 'Puedes adjuntar hasta 4 archivos.' : '';
+      status.textContent = selected.length > available ? 'Puedes adjuntar hasta 4 archivos.' : '';
       const conversationId = conversation();
-      for (const path of paths.slice(0, available)) {
-        const entry = {path, name:path.split(/[\\/]/).pop(), uploadId:window.crypto.randomUUID(), progress:0, id:null, error:''};
+      for (const file of selected.slice(0, available)) {
+        const entry = {token:file.token, name:file.name, uploadId:window.crypto.randomUUID(), progress:0, id:null, error:''};
         entries.push(entry); render(); void upload(entry, conversationId);
       }
     } catch (error) { status.textContent = `No se pudo abrir el selector: ${String(error)}`; }

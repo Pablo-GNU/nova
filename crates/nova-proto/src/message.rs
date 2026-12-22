@@ -129,6 +129,8 @@ messages! {
     ControlTranscript(ControlTranscript) = "control.transcript" ["stream_id", "text", "final", "provider"],
     ControlSpeakStart(ControlSpeakStart) = "control.speak.start" ["turn_id", "stream_id", "codec", "sample_rate", "text"],
     ControlSpeakEnd(ControlSpeakEnd) = "control.speak.end" ["stream_id", "reason"],
+    ControlFilesTargets(ControlFilesTargets) = "control.files.targets" [],
+    ControlFilesTargetsResult(ControlFilesTargetsResult) = "control.files.targets.result" ["nodes", "controls"],
     ControlMcpList(ControlMcpList) = "control.mcp.list" [],
     ControlMcpUpsert(ControlMcpUpsert) = "control.mcp.upsert" ["server"],
     ControlMcpDelete(ControlMcpId) = "control.mcp.delete" ["id"],
@@ -776,6 +778,13 @@ pub struct ControlSpeakEnd {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlFilesTargets {}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileTarget { pub id: String, pub online: bool }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlFilesTargetsResult { pub nodes: Vec<FileTarget>, pub controls: Vec<FileTarget> }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlMcpList {}

@@ -306,10 +306,76 @@ pub struct ClientConfig {
     pub files_dir: Option<std::path::PathBuf>,
 }
 
+/// An outgoing transfer and the metadata supplied at upload time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutgoingFile {
+    pub status: nova_proto::FileStatus,
+    pub name: Option<String>,
+    pub to: Option<nova_proto::FileParty>,
+}
+
+impl OutgoingFile {
+    pub fn as_json(&self) -> nova_proto::Value {
+        let mut value = serde_json::to_value(&self.status).expect("file status serializes");
+        value["name"] = serde_json::json!(self.name);
+        value["to"] = serde_json::json!(self.to);
+        value
+    }
+}
+
+const OUTGOING_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+
+struct OutgoingState {
+    tx: watch::Sender<Vec<OutgoingFile>>,
+    terminal_since: std::sync::Mutex<HashMap<String, tokio::time::Instant>>,
+}
+
+impl OutgoingState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { tx: watch::channel(Vec::new()).0, terminal_since: std::sync::Mutex::new(HashMap::new()) })
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Vec<OutgoingFile>) -> bool) {
+        let mut times = self.terminal_since.lock().unwrap_or_else(|error| error.into_inner());
+        let now = tokio::time::Instant::now();
+        self.tx.send_if_modified(|items| {
+            let before = items.len();
+            items.retain(|item| !times.get(&item.status.transfer_id).is_some_and(|time| now.duration_since(*time) > OUTGOING_RETENTION));
+            let mut changed = before != items.len();
+            changed |= change(items);
+            times.retain(|id, _| items.iter().any(|item| &item.status.transfer_id == id && terminal_file_state(&item.status.state)));
+            for item in items.iter().filter(|item| terminal_file_state(&item.status.state)) {
+                times.entry(item.status.transfer_id.clone()).or_insert(now);
+            }
+            changed
+        });
+    }
+
+    fn prune(&self) { self.update(|_| false); }
+}
+
+fn terminal_file_state(state: &str) -> bool {
+    matches!(state, "delivered" | "failed" | "cancelled" | "expired")
+}
+
+struct OutgoingGuard { outgoing: Arc<OutgoingState>, id: String, armed: bool }
+impl Drop for OutgoingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.outgoing.update(|items| {
+                let Some(item) = items.iter_mut().find(|item| item.status.transfer_id == self.id && item.status.state == "sending") else { return false; };
+                item.status.state = "failed".into();
+                item.status.error = Some("Envío interrumpido".into());
+                true
+            });
+        }
+    }
+}
+
 /// Owns the request channel to a single background link task.
 pub struct ControlClient {
     device_id: String,
-    uploads: tokio::sync::Mutex<HashMap<UploadKey, String>>,
+    uploads: tokio::sync::Mutex<HashMap<TransferKey, UploadSlot>>,
     requests: mpsc::Sender<Request>,
     cancellations: mpsc::Sender<Cancel>,
     state: watch::Receiver<ConnState>,
@@ -318,7 +384,7 @@ pub struct ControlClient {
     schedule: watch::Receiver<Vec<nova_proto::ScheduleTask>>,
     email: watch::Receiver<Vec<nova_proto::EmailAccount>>,
     mcp: watch::Receiver<Vec<nova_proto::McpServer>>,
-    outgoing: watch::Receiver<Vec<nova_proto::FileStatus>>,
+    outgoing: Arc<OutgoingState>,
     received_files: watch::Receiver<Vec<crate::ReceivedFile>>,
     chat_push: broadcast::Sender<ChatPush>,
     turns: broadcast::Sender<nova_proto::ControlTurnEvent>,
@@ -408,9 +474,19 @@ impl ControlClient {
         let (schedule_tx, schedule) = watch::channel(Vec::new());
         let (email_tx, email) = watch::channel(Vec::new());
         let (mcp_tx, mcp) = watch::channel(Vec::new());
-        let (outgoing_tx, outgoing) = watch::channel(Vec::new());
+        let outgoing = OutgoingState::new();
+        let outgoing_weak = Arc::downgrade(&outgoing);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let Some(outgoing) = outgoing_weak.upgrade() else { break };
+                outgoing.prune();
+            }
+        });
         let (received_tx, received_files) = watch::channel(Vec::new());
-        let receiver = Arc::new(std::sync::Mutex::new(crate::received::Receiver::new(config.files_dir, received_tx)));
+        let receiver = start_file_receiver(crate::received::Receiver::new(config.files_dir, received_tx));
         let (chat_push, _) = broadcast::channel(64);
         let (turns, _) = broadcast::channel(64);
         let (conversation, _) = broadcast::channel(64);
@@ -428,7 +504,7 @@ impl ControlClient {
             cancel_rx,
             state_tx,
             receiver,
-            (attention.clone(), desktop_tx, schedule_tx, email_tx, mcp_tx, outgoing_tx, chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), brain_model.clone(), presence_rx, voice.clone(), voice_rx, voice_epoch_tx),
+            (attention.clone(), desktop_tx, schedule_tx, email_tx, mcp_tx, outgoing.clone(), chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), brain_model.clone(), presence_rx, voice.clone(), voice_rx, voice_epoch_tx),
         ));
         Ok(Self {
             device_id,
@@ -844,13 +920,21 @@ impl ControlClient {
             _ => Err(ClientError::Protocol("unexpected desktop reply".into())),
         }
     }
+    /// List file destinations visible to this control.
+    pub async fn file_targets(&self) -> Result<nova_proto::ControlFilesTargetsResult, ClientError> {
+        match self.request(Message::ControlFilesTargets(nova_proto::ControlFilesTargets {})).await? {
+            Message::ControlFilesTargetsResult(result) => Ok(result),
+            _ => Err(ClientError::Protocol("unexpected file targets reply".into())),
+        }
+    }
+
     /// Observe files verified and received during this client session.
     pub fn subscribe_received_files(&self) -> watch::Receiver<Vec<crate::ReceivedFile>> { self.received_files.clone() }
     pub fn received_files_snapshot(&self) -> Vec<crate::ReceivedFile> { self.received_files.borrow().clone() }
 
     /// Observe the latest status of each outgoing transfer.
-    pub fn subscribe_outgoing(&self) -> watch::Receiver<Vec<nova_proto::FileStatus>> { self.outgoing.clone() }
-    pub fn outgoing_snapshot(&self) -> Vec<nova_proto::FileStatus> { self.outgoing.borrow().clone() }
+    pub fn subscribe_outgoing(&self) -> watch::Receiver<Vec<OutgoingFile>> { self.outgoing.prune(); self.outgoing.tx.subscribe() }
+    pub fn outgoing_snapshot(&self) -> Vec<OutgoingFile> { self.outgoing.prune(); self.outgoing.tx.borrow().clone() }
     /// Observe MCP servers, refreshed on connect and on changes.
     pub fn subscribe_mcp(&self) -> watch::Receiver<Vec<nova_proto::McpServer>> { self.mcp.clone() }
     pub fn mcp_snapshot(&self) -> Vec<nova_proto::McpServer> { self.mcp.borrow().clone() }
@@ -1015,19 +1099,41 @@ impl ControlClient {
         let source = path.to_path_buf();
         let (mut file, key, name, hash) = tokio::task::spawn_blocking(move || prepare_upload(source))
             .await.map_err(|e| ClientError::Protocol(e.to_string()))??;
-        let mut transfers = self.uploads.lock().await;
-        let id = match transfers.get(&key) { Some(id) => id.clone(), None => {
-            let id = next_id()?; transfers.insert(key.clone(), id.clone()); id
-        }};
+        let transfer_key = TransferKey { source: key.clone(), kind: to.kind, party_id: to.id.clone(), dest_path: dest_path.clone() };
+        // Serialize retries of the same transfer without blocking unrelated uploads.
+        let (id, _gate) = loop {
+            let (id, gate) = {
+                let mut transfers = self.uploads.lock().await;
+                if let Some(slot) = transfers.get(&transfer_key) {
+                    (slot.id.clone(), slot.gate.clone())
+                } else {
+                    let id = next_id()?;
+                    let gate = Arc::new(tokio::sync::Mutex::new(()));
+                    transfers.insert(transfer_key.clone(), UploadSlot { id: id.clone(), gate: gate.clone() });
+                    (id, gate)
+                }
+            };
+            let guard = gate.clone().lock_owned().await;
+            let current = self.uploads.lock().await.get(&transfer_key).is_some_and(|slot| Arc::ptr_eq(&slot.gate, &gate));
+            if current { break (id, guard); }
+        };
+        self.outgoing.update(|items| {
+            let item = OutgoingFile { status: nova_proto::FileStatus { transfer_id:id.clone(), state:"sending".into(), path:None, error:None }, name:Some(name.clone()), to:Some(to.clone()) };
+            if let Some(existing) = items.iter_mut().find(|item| item.status.transfer_id == id) { *existing = item; } else { items.push(item); }
+            true
+        });
+        let mut guard = OutgoingGuard { outgoing: self.outgoing.clone(), id: id.clone(), armed: true };
         let offer = nova_proto::FileOffer {
             transfer_id: id.clone(), name, size: key.size, sha256: hash,
             mime: upload_mime(path).into(),
             from: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Control, id: Some(self.device_id.clone()) },
             to, path: dest_path, conversation,
         };
+        let mut terminal = false;
+        let result = async {
         let mut offset = match self.request(Message::FileOffer(offer)).await? {
             Message::FileAccept(a) if a.transfer_id == id && a.offset <= key.size => a.offset,
-            Message::FileReject(r) if r.transfer_id == id => return Err(ClientError::Core { code: r.code, message: r.message }),
+            Message::FileReject(r) if r.transfer_id == id => { terminal = true; return Err(ClientError::Core { code: r.code, message: r.message }); },
             _ => return Err(ClientError::Protocol("invalid file accept".into())),
         };
         progress(offset, key.size);
@@ -1045,7 +1151,7 @@ impl ControlClient {
             let chunk = nova_proto::FileChunk { transfer_id: id.clone(), offset, data: encode_file_data(&data) };
             match self.request(Message::FileChunk(chunk)).await? {
                 Message::FileAck(ack) if ack.transfer_id == id && ack.offset == end => offset = end,
-                Message::FileReject(r) if r.transfer_id == id => return Err(ClientError::Core { code: r.code, message: r.message }),
+                Message::FileReject(r) if r.transfer_id == id => { terminal = true; return Err(ClientError::Core { code: r.code, message: r.message }); },
                 _ => return Err(ClientError::Protocol("invalid file acknowledgement".into())),
             }
             progress(offset, key.size);
@@ -1055,11 +1161,27 @@ impl ControlClient {
             return Err(ClientError::InvalidInput("file changed during upload".into()));
         }
         match self.request(Message::FileDone(nova_proto::FileDone { transfer_id: id.clone() })).await? {
-            Message::FileResult(result) if result.transfer_id == id && result.ok => { transfers.remove(&key); Ok(id) }
-            Message::FileResult(result) if result.transfer_id == id => Err(ClientError::Protocol(result.error.unwrap_or_else(|| "file transfer failed".into()))),
-            Message::FileReject(r) if r.transfer_id == id => Err(ClientError::Core { code: r.code, message: r.message }),
+            Message::FileResult(result) if result.transfer_id == id && result.ok => { terminal = true; Ok(id.clone()) }
+            Message::FileResult(result) if result.transfer_id == id => { terminal = true; Err(ClientError::Protocol(result.error.unwrap_or_else(|| "file transfer failed".into()))) }
+            Message::FileReject(r) if r.transfer_id == id => { terminal = true; Err(ClientError::Core { code: r.code, message: r.message }) },
             _ => Err(ClientError::Protocol("invalid file result".into())),
         }
+        }.await;
+        if terminal {
+            let mut transfers = self.uploads.lock().await;
+            if transfers.get(&transfer_key).is_some_and(|slot| slot.id == id) { transfers.remove(&transfer_key); }
+        }
+        self.outgoing.update(|items| {
+            let Some(item) = items.iter_mut().find(|item| item.status.transfer_id == id) else { return false; };
+            if item.status.state != "sending" { return false; }
+            match &result {
+                Ok(_) => item.status.state = "pending".into(),
+                Err(error) => { item.status.state = "failed".into(); item.status.error = Some(error.to_string()); }
+            }
+            true
+        });
+        guard.armed = false;
+        result
     }
 
     async fn request(&self, message: Message) -> Result<Message, ClientError> {
@@ -1119,6 +1241,26 @@ impl ControlClient {
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct UploadKey { path: std::path::PathBuf, size: u64, modified: SystemTime }
+
+#[derive(Clone, PartialEq, Eq)]
+struct TransferKey {
+    source: UploadKey,
+    kind: nova_proto::FilePartyKind,
+    party_id: Option<String>,
+    dest_path: Option<String>,
+}
+
+// FilePartyKind does not implement Hash in the protocol crate.
+impl std::hash::Hash for TransferKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.source.hash(state);
+        std::mem::discriminant(&self.kind).hash(state);
+        self.party_id.hash(state);
+        self.dest_path.hash(state);
+    }
+}
+
+struct UploadSlot { id: String, gate: Arc<tokio::sync::Mutex<()>> }
 
 fn upload_io(error: std::io::Error) -> ClientError { ClientError::InvalidInput(error.to_string()) }
 
@@ -1300,6 +1442,60 @@ impl Drop for ChatGuard {
     }
 }
 
+#[derive(Debug)]
+enum FileWork {
+    Message(String, Message, mpsc::UnboundedSender<(String, Message)>),
+    EvictIdle,
+}
+
+// One blocking worker owns the receiver across reconnects, preserving arrival order
+// without sharing a potentially poisoned mutex between independently spawned jobs.
+fn start_file_receiver(mut receiver: crate::received::Receiver) -> mpsc::Sender<FileWork> {
+    let worker = start_file_worker(move |message| match message {
+        Some(message) => Some(receiver.dispatch(message)),
+        None => { receiver.evict_idle(); None }
+    });
+    let weak = worker.downgrade();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let Some(worker) = weak.upgrade() else { break };
+            if worker.send(FileWork::EvictIdle).await.is_err() { break; }
+        }
+    });
+    worker
+}
+
+fn start_file_worker(mut dispatch: impl FnMut(Option<Message>) -> Option<Message> + Send + 'static) -> mpsc::Sender<FileWork> {
+    let (tx, mut rx) = mpsc::channel::<FileWork>(32);
+    tokio::task::spawn_blocking(move || {
+        while let Some(work) = rx.blocking_recv() {
+            let (reference, message, replies) = match work {
+                FileWork::Message(reference, message, replies) => (reference, message, replies),
+                FileWork::EvictIdle => { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(None))); continue; }
+            };
+            let id = match &message {
+                Message::FileOffer(m) => m.transfer_id.clone(),
+                Message::FileChunk(m) => m.transfer_id.clone(),
+                Message::FileDone(m) => m.transfer_id.clone(),
+                Message::FileCancel(m) => m.transfer_id.clone(),
+                _ => continue,
+            };
+            let reply = file_dispatch_catching(id, || dispatch(Some(message)).expect("file dispatch returned no reply"));
+            let _ = replies.send((reference, reply));
+        }
+    });
+    tx
+}
+
+fn file_dispatch_catching(id: String, dispatch: impl FnOnce() -> Message) -> Message {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(dispatch)).unwrap_or_else(|_| {
+        Message::FileReject(nova_proto::FileReject { transfer_id: id, code: "Internal".into(), message: "file handler failed".into() })
+    })
+}
+
 async fn run(
     _identity: PairingClient,
     dialers: Vec<Dialer>,
@@ -1307,14 +1503,14 @@ async fn run(
     mut rx: mpsc::Receiver<Request>,
     mut cancel_rx: mpsc::Receiver<Cancel>,
     state: watch::Sender<ConnState>,
-    receiver: Arc<std::sync::Mutex<crate::received::Receiver>>,
+    receiver: mpsc::Sender<FileWork>,
     channels: (
         broadcast::Sender<AttentionChanged>,
         watch::Sender<nova_proto::ControlDesktopChanged>,
         watch::Sender<Vec<nova_proto::ScheduleTask>>,
         watch::Sender<Vec<nova_proto::EmailAccount>>,
         watch::Sender<Vec<nova_proto::McpServer>>,
-        watch::Sender<Vec<nova_proto::FileStatus>>,
+        Arc<OutgoingState>,
         broadcast::Sender<ChatPush>,
         broadcast::Sender<nova_proto::ControlTurnEvent>,
         broadcast::Sender<nova_proto::ControlConversationChanged>,
@@ -1355,7 +1551,8 @@ async fn run(
             let mut unmatched_errors = 0u64;
             let mut unmatched_last_log: Option<tokio::time::Instant> = None;
             let mut speak_stream = None;
-            let (file_reply_tx, mut file_reply_rx) = mpsc::channel::<(String, Message)>(32);
+            // Replies must not block the worker while the request queue is full.
+            let (file_reply_tx, mut file_reply_rx) = mpsc::unbounded_channel::<(String, Message)>();
             let sync_id = match initial_id(next_id(), &state) {
                 Ok(id) => id,
                 Err(_) => return,
@@ -1486,26 +1683,20 @@ async fn run(
                             Ok(Event::Message(env)) => {
                                 let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u128::from(u64::MAX)) as u64;
                                 if env.r#ref.is_none() && matches!(env.message, Message::FileOffer(_) | Message::FileChunk(_) | Message::FileDone(_) | Message::FileCancel(_)) {
-                                    let receiver = receiver.clone();
-                                    let replies = file_reply_tx.clone();
-                                    tokio::spawn(async move {
-                                        let reference = env.id;
-                                        let result = tokio::task::spawn_blocking(move || receiver.lock().expect("file receiver mutex poisoned").dispatch(env.message)).await;
-                                        if let Ok(message) = result { let _ = replies.send((reference, message)).await; }
-                                    });
+                                    if receiver.send(FileWork::Message(env.id, env.message, file_reply_tx.clone())).await.is_err() { break; }
                                     continue;
                                 }
                                 if let Message::FileStatus(status) = &env.message {
                                     if env.r#ref.is_none() && env.refusal().is_none() {
-                                        outgoing.send_if_modified(|items| {
-                                            if let Some(item) = items.iter_mut().find(|item| item.transfer_id == status.transfer_id) {
-                                                if *item == *status { return false; }
-                                                *item = status.clone();
-                                            } else { items.push(status.clone()); }
+                                        outgoing.update(|items| {
+                                            if let Some(item) = items.iter_mut().find(|item| item.status.transfer_id == status.transfer_id) {
+                                                if item.status == *status { return false; }
+                                                item.status = status.clone();
+                                            } else { items.push(OutgoingFile { status:status.clone(), name:None, to:None }); }
                                             true
                                         });
                                     }
-                                    continue;
+                                    if env.r#ref.is_none() { continue; }
                                 }
                                 if let Message::ControlMcpChanged(change) = &env.message {
                                     if env.r#ref.is_none() && env.refusal().is_none() {
@@ -1650,6 +1841,27 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn file_worker_recovers_after_handler_panic() {
+        let mut calls = 0;
+        let worker = start_file_worker(move |message| {
+            calls += 1;
+            if calls == 1 { panic!("handler panic"); }
+            message
+        });
+        let (replies, mut rx) = mpsc::unbounded_channel();
+        for id in ["first", "second"] {
+            let message = Message::FileDone(nova_proto::FileDone { transfer_id: id.into() });
+            worker.send(FileWork::Message(id.into(), message, replies.clone())).await.unwrap();
+        }
+        let (reference, reply) = rx.recv().await.unwrap();
+        assert_eq!(reference, "first");
+        assert!(matches!(reply, Message::FileReject(r) if r.transfer_id == "first" && r.code == "Internal" && r.message == "file handler failed"));
+        let (reference, reply) = rx.recv().await.unwrap();
+        assert_eq!(reference, "second");
+        assert!(matches!(reply, Message::FileDone(done) if done.transfer_id == "second"));
+    }
+
+    #[tokio::test]
     async fn desktop_pushes_keep_snapshot_and_ignore_invalid_or_correlated_requests() {
         let (tx, mut rx) = watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] });
         let request = nova_proto::ControlDesktopRequest { request_id: 7, node: "n".into(), controller: "Nova".into() };
@@ -1780,7 +1992,7 @@ mod tests {
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
         let (turns, mut events) = broadcast::channel(4);
-        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, mcp: watch::channel(vec![]).1, outgoing: watch::channel(vec![]).1, received_files: watch::channel(vec![]).1, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, mcp: watch::channel(vec![]).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let mut stream = client.ask_with_turns("hello", None).await;
         let request = rx.recv().await.unwrap();
         let id = request.id.unwrap();
@@ -1806,7 +2018,7 @@ mod tests {
             schedule: watch::channel(vec![]).1,
             email: watch::channel(vec![]).1,
             mcp: watch::channel(vec![]).1,
-            outgoing: watch::channel(vec![]).1,
+            outgoing: OutgoingState::new(),
             received_files: watch::channel(vec![]).1,
             chat_push: broadcast::channel(1).0,
             turns: broadcast::channel(1).0,
@@ -1973,7 +2185,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, outgoing: watch::channel(vec![]).1, received_files: watch::channel(vec![]).1 };
+        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1 };
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
         let new: nova_proto::Value = r#"{"id":"new"}"#.parse().unwrap();
         let old: nova_proto::Value = r#"{"id":"old","messages":[{"role":"user","text":"hi"},{"role":"assistant","text":"hello"}]}"#.parse().unwrap();
@@ -2006,7 +2218,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, outgoing: watch::channel(vec![]).1, received_files: watch::channel(vec![]).1 };
+        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1 };
         let id: nova_proto::Value = r#"{"id":"i"}"#.parse().unwrap();
         let switch: nova_proto::Value = r#"{"id":"i","messages":[]}"#.parse().unwrap();
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
