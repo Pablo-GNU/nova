@@ -4260,24 +4260,10 @@ async fn control_email_delivery_failure_is_reported() {
     let account = email_ops::request(&store, &dir, &NetworkFactory, &json!({"action":"accounts_create","name":"Mail","address":"a@b","imap_host":"127.0.0.1","imap_port":1,"imap_tls":"tls","smtp_host":"127.0.0.1","smtp_port":1,"smtp_tls":"tls","username":"a","password":"secret","can_send":true}), "control:test", now).await;
     assert_eq!(account["ok"], true, "{account}");
     let pending = email_ops::request(&store, &dir, &NetworkFactory, &json!({"action":"send_request","account_id":account["account"]["id"],"to":["to@example.com"],"subject":"Hello","body":"Body"}), "mcp", now).await;
-    assert_eq!(pending["ok"], true, "{pending}");
-    let attention_id = pending["attention_id"].as_i64().unwrap();
-    control.send(&Envelope::new("email-answer", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id, value:"Enviar".into() }))).await.unwrap();
-    let (mut reply, mut changed) = (false, false);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !reply || !changed {
-            if let Event::Message(e) = control.next().await.unwrap() {
-                if e.r#ref.as_deref() == Some("email-answer") {
-                    assert!(matches!(e.message, Message::Error(ref error) if error.message.starts_with("No se")), "{:?}", e.message);
-                    reply = true;
-                } else if let Message::ControlAttentionChanged(event) = e.message {
-                    if event.resolved_ids.contains(&attention_id) { assert_eq!(event.counts.failed, 1); changed = true; }
-                }
-            }
-        }
-    }).await.unwrap();
-    assert!(store.get_attention(attention_id).unwrap().resolved_at.is_some());
-    assert!(store.list_attention(true).unwrap().iter().any(|item| item.session == format!("nova.email.result:{}", pending["outbox_id"].as_str().unwrap())));
+    assert_eq!(pending["ok"], false, "{pending}");
+    assert!(pending["error"]["message"].as_str().unwrap().starts_with("No se"));
+    assert!(store.list_attention(true).unwrap().is_empty());
+    let _ = &mut control;
     server.shutdown().await;
 }
 

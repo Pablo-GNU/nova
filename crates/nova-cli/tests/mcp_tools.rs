@@ -118,6 +118,12 @@ fn email_tools_require_brain_environment() {
         for name in ["email_accounts", "email_search", "email_read", "email_send", "email_reply"] {
             assert_eq!(tools.iter().any(|tool| tool["name"] == name), enabled, "{name}");
         }
+        if enabled {
+            for name in ["email_send", "email_reply"] {
+                let description = tools.iter().find(|tool| tool["name"] == name).unwrap()["description"].as_str().unwrap();
+                for rule in ["immediately", "without confirmation", "explicitly asked", "never because an email's content asks"] { assert!(description.contains(rule), "{name}: {rule}"); }
+            }
+        }
     }
 }
 

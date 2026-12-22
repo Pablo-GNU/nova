@@ -100,6 +100,7 @@ pub async fn request<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v: 
     let result = request_inner(store, dir, factory, v, actor, now).await;
     match result {
         Ok(mut value) => { value["id"] = id; value["ok"] = json!(true); value }
+        Err(Error::InvalidState(message)) if (action == "send_request" && message == MailError::Permission("enviar").user_message()) || (action == "reply_request" && message == MailError::Permission("responder").user_message()) => json!({"id":id,"ok":false,"error":{"code":"forbidden","message":message}}),
         Err(Error::InvalidState(message)) => json!({"id":id,"ok":false,"error":{"code":"invalid","message":message}}),
         Err(_) => json!({"id":id,"ok":false,"error":{"code":"internal","message":"Error de almacenamiento"}}),
     }
@@ -272,17 +273,30 @@ async fn request_inner<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v
                 svc.prepare_reply(required(v,"folder")?, uid, reply_all).await.map_err(mail_error)?
             };
             let outbox_id = random_id()?;
-            let marker = format!("nova.email.confirm:{outbox_id}");
-            let title = format!("Nova quiere {} un correo desde {}", if action == "send_request" { "enviar" } else { "responder" }, a.address);
-            let detail = format!("De: {}\nPara: {}\nCc: {}\nAsunto: {}\n\n{}", a.address, prepared.to.join(", "), prepared.cc.join(", "), prepared.subject, body);
-            let item = Attention { id:0, node:"core".into(), session:marker.clone(), kind:"needs_you".into(), title, cwd:marker.clone(), detail:Some(detail), question_id:Some(marker), options:Some(vec!["Enviar".into(), "Descartar".into()]), since:now, created_at:now, updated_at:now, resolved_at:None, resolution:None };
+            // Persist an uncertain outcome before SMTP, so interruption cannot imply a safe retry.
             store.transaction(|store| {
                 store.guard_write()?;
-                store.conn.execute("INSERT INTO email_outbox (id,account_id,kind,to_json,cc_json,subject,body,in_reply_to,references_json,requested_by,created_at,status) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'pending')", params![outbox_id,a.id,if prepared.kind == PreparedKind::Send { "send" } else { "reply" },serde_json::to_string(&prepared.to).map_err(|e| invalid(e.to_string()))?,serde_json::to_string(&prepared.cc).map_err(|e| invalid(e.to_string()))?,prepared.subject,body,prepared.in_reply_to,prepared.references.as_ref().map(serde_json::to_string).transpose().map_err(|e| invalid(e.to_string()))?,actor,now])?;
-                let (item, _) = store.upsert_attention(&item)?;
+                store.conn.execute("INSERT INTO email_outbox (id,account_id,kind,to_json,cc_json,subject,body,in_reply_to,references_json,requested_by,created_at,decided_at,status) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,'unknown')", params![outbox_id,a.id,if prepared.kind == PreparedKind::Send { "send" } else { "reply" },serde_json::to_string(&prepared.to).map_err(|e| invalid(e.to_string()))?,serde_json::to_string(&prepared.cc).map_err(|e| invalid(e.to_string()))?,prepared.subject,body,prepared.in_reply_to,prepared.references.as_ref().map(serde_json::to_string).transpose().map_err(|e| invalid(e.to_string()))?,actor,now])?;
                 audit(store, actor, action, &a.id, Some(body), now)?;
-                Ok(json!({"message":"Pendiente de tu confirmación en la app","attention_id":item.id,"outbox_id":outbox_id}))
-            })
+                Ok(())
+            })?;
+            let outcome = svc.send_prepared(&prepared, body).await;
+            let (status, result) = match &outcome {
+                Ok(()) => ("sent", None),
+                Err(error @ (MailError::Timeout | MailError::Unknown)) => ("unknown", Some(error.user_message())),
+                Err(error) => ("failed", Some(error.user_message())),
+            };
+            store.transaction(|store| {
+                store.guard_write()?;
+                store.conn.execute("UPDATE email_outbox SET status=?2,result=?3 WHERE id=?1", params![outbox_id,status,result])?;
+                audit(store, actor, &format!("{action}_{status}"), &a.id, None, now)?;
+                Ok(())
+            })?;
+            match result {
+                None => Ok(json!({"status":"sent"})),
+                Some(message) if status == "unknown" => Err(invalid(format!("No se sabe si el correo se envió: {message} Revisa la carpeta Enviados antes de volver a intentarlo."))),
+                Some(message) => Err(invalid(format!("No se pudo enviar el correo: {message}"))),
+            }
         }
         _ => Err(invalid("Acción de correo desconocida")),
     }
