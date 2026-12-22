@@ -106,6 +106,12 @@ fn validate(i:&McpInput,dir:&Path)->Result<(),String> {
     for key in i.env.keys() { let mut b=key.bytes(); if !matches!(b.next(),Some(b'A'..=b'Z' | b'_')) || !b.all(|c|c.is_ascii_uppercase() || c.is_ascii_digit() || c==b'_') {return Err("Nombre de variable inválido".into());} }
     if i.args.iter().map(String::as_str).chain(i.env.values().chain(i.headers.values()).filter_map(|x|x.as_deref())).any(|v|v.contains("${") || v.starts_with('!')) { return Err("No se permiten expansiones (${…} o !comando)".into()); }
     let state=normalized_path(dir)?;
-    for bind in &i.binds { let path=Path::new(&bind.path); if !path.is_absolute() || normalized_path(path)?.starts_with(&state) {return Err("Ruta de carpeta inválida".into());} }
+    for bind in &i.binds {
+        let path=Path::new(&bind.path);
+        if !path.is_absolute() { return Err("Ruta de carpeta inválida".into()); }
+        let path=normalized_path(path)?;
+        if state.starts_with(&path) { return Err("Esa carpeta contiene el estado del core".into()); }
+        if path.starts_with(&state) { return Err("Ruta de carpeta inválida".into()); }
+    }
     Ok(())
 }

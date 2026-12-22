@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use nova_core::storage::{Store, McpStore, McpInput, Bind};
 
 fn input() -> McpInput {
-    McpInput { id:"one".into(), name:"my-server".into(), kind:"local".into(), description:"test".into(), enabled:true, command:Some("tool".into()), args:vec!["arg".into()], url:None, env:BTreeMap::from([("TOKEN".into(),Some("secret-env".into()))]), headers:BTreeMap::new(), network:true, binds:vec![Bind { path:"/tmp".into(), writable:false }], created_at:1, updated_at:2 }
+    McpInput { id:"one".into(), name:"my-server".into(), kind:"local".into(), description:"test".into(), enabled:true, command:Some("tool".into()), args:vec!["arg".into()], url:None, env:BTreeMap::from([("TOKEN".into(),Some("secret-env".into()))]), headers:BTreeMap::new(), network:true, binds:vec![Bind { path:"/usr".into(), writable:false }], created_at:1, updated_at:2 }
 }
 #[test]
 fn roundtrip_and_update() {
@@ -105,6 +105,13 @@ fn invalid_env_keys_are_rejected() {
 #[test]
 fn relative_bind_is_rejected() {
     rejects(|i,_| i.binds[0].path="relative/path".into(), "Ruta de carpeta inválida");
+}
+#[test]
+fn bind_containing_state_dir_is_rejected_without_writes() {
+    for path in ["/", "/tmp"] {
+        rejects(|i,_| i.binds[0].path=path.into(), "Esa carpeta contiene el estado del core");
+    }
+    rejects(|i,dir| i.binds[0].path=dir.to_string_lossy().into(), "Esa carpeta contiene el estado del core");
 }
 #[test]
 fn bind_inside_state_dir_is_rejected() {
