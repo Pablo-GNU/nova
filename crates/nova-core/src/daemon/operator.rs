@@ -18,6 +18,7 @@ pub enum Op {
     Desktop,
     Schedule,
     Email,
+    File,
     Inventory,
     Session,
     Attention,
@@ -250,7 +251,7 @@ pub(super) mod server {
             if !too_large {
                 if let Ok(value) = serde_json::from_slice::<Value>(&line) {
                     let op = value.get("op").and_then(|op| serde_json::from_value::<Op>(op.clone()).ok());
-                    if op != Some(Op::Email) && value
+                    if !matches!(op, Some(Op::Email | Op::File)) && value
                         .get("actor")
                         .is_some_and(|actor| !matches!(actor.as_str(), Some("operator" | "mcp")))
                     {
@@ -269,6 +270,14 @@ pub(super) mod server {
                             .or_else(|| brain.borrow().clone());
                         let status = *brain_status.borrow();
                         brain_ask(value, &shared, &mut writer, &mut shutdown, client, status).await;
+                        break;
+                    }
+                    if op == Some(Op::File) {
+                        if let Some(response) = super::super::email_ops::operator_forbidden(&value, &brain_token) {
+                            let _ = write_json(&mut writer, &response).await;
+                        } else {
+                            let _ = write_json(&mut writer, &serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"unsupported","message":"Operación de archivo no disponible"}})).await;
+                        }
                         break;
                     }
                     if op == Some(Op::Email) {

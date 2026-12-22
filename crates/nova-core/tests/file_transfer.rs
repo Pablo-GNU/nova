@@ -100,6 +100,28 @@ async fn control_delivery(online: bool) {
     server.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn operator_file_send_rejects_missing_and_wrong_token() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, _store, server, _control) = fixture().await;
+    for actor in ["operator", "mcp", "control", "other"] {
+        for token in [None, Some("wrong")] {
+            let mut request = serde_json::json!({"id":7,"op":"file","actor":actor,"action":"send","to":"control","path":"x"});
+            if let Some(token) = token { request["brain_token"] = token.into(); }
+            let mut socket = tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+            socket.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+            let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(response, serde_json::json!({"id":7,"ok":false,"error":{"code":"forbidden","message":"El correo solo está disponible para Nova"}}));
+        }
+    }
+    let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    let count: i64 = db.query_row("SELECT count(*) FROM file_transfers", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 0);
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn delivers_control_upload_to_online_control() { control_delivery(true).await; }
 #[tokio::test]
