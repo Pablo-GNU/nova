@@ -7,6 +7,29 @@ fn envelope(kind: &str, payload: Value) -> Envelope {
 }
 
 #[test]
+fn mcp_wire_round_trips() {
+    let server = json!({"id":"s","name":"Server","kind":"remote","description":"","enabled":true,"command":null,"args":[],"url":"https://example.com","env":[{"name":"TOKEN","has_value":true}],"headers":[],"network":true,"binds":[],"created_at":1,"updated_at":2});
+    for (kind, payload) in [
+        ("control.mcp.list", json!({})),
+        ("control.mcp.upsert", json!({"server":{"name":"Server"}})),
+        ("control.mcp.delete", json!({"id":"s"})),
+        ("control.mcp.test", json!({"id":"s"})),
+        ("control.mcp.result", json!({"ok":true,"servers":[server.clone()]})),
+        ("control.mcp.result", json!({"ok":true,"server":server.clone()})),
+        ("control.mcp.result", json!({"ok":true,"tools":[{"name":"tool","description":"desc"}]})),
+        ("control.mcp.result", json!({"ok":false,"error":{"code":"invalid","message":"bad"}})),
+        ("control.mcp.changed", json!({"servers":[server]})),
+    ] {
+        let e = envelope(kind, payload.clone());
+        assert!(!matches!(e.message, Message::Unknown(_)), "{kind}");
+        assert_eq!(e.refusal(), None, "{kind}");
+        let encoded = encode_frame(&e).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap()["payload"], payload, "{kind}");
+        assert_eq!(decode_frame(&encoded).unwrap(), e);
+    }
+}
+
+#[test]
 fn email_wire_round_trips() {
     let account = json!({"id":"a","name":"Mail","address":"a@b","imap_host":"imap","imap_port":993,"imap_tls":"tls","smtp_host":"smtp","smtp_port":465,"smtp_tls":"tls","username":"a","has_password":true,"can_read":true,"can_send":false,"can_reply":true,"can_delete":true});
     let mut legacy = account.clone();

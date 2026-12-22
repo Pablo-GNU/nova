@@ -1085,6 +1085,37 @@ fn control_schedule(shared: &Shared, wake: &Notify, actor: &str, message: &Messa
     Some(result.unwrap_or_else(|error| failure("internal", &error)))
 }
 
+fn control_mcp(shared: &Shared, dir: &std::path::Path, actor: &str, message: &Message, runtime: &tokio::runtime::Handle) -> nova_proto::ControlMcpResult {
+    use serde_json::json;
+    let failure = |code: &str, message: &str| nova_proto::ControlMcpResult { ok:false, servers:None, server:None, tools:None, error:Some(nova_proto::ScheduleError { code:code.into(), message:message.into() }) };
+    let (action, payload, changed, testing) = match message {
+        Message::ControlMcpList(_) => ("list", json!({}), false, false),
+        Message::ControlMcpUpsert(v) => ("upsert", v.server.clone(), true, false),
+        Message::ControlMcpDelete(v) => ("delete", json!({"id":v.id}), true, false),
+        Message::ControlMcpTest(v) => ("test", json!({"id":v.id}), false, true),
+        _ => return failure("internal", "Operación MCP desconocida"),
+    };
+    let actor = format!("control:{actor}");
+    let guard = if testing { None } else { match shared.lock() { Ok(guard) => Some(guard), Err(_) => return failure("internal", "Almacenamiento no disponible") } };
+    let test_store = if testing { match Store::open(dir.join("core.db")) { Ok(store) => Some(store), Err(_) => return failure("internal", "Almacenamiento no disponible") } } else { None };
+    let store = match (&guard, &test_store) { (Some(guard), _) => &guard.0, (_, Some(store)) => store, _ => unreachable!() };
+    let response = runtime.block_on(super::mcp_ops::request(store, dir, &actor, action, &payload));
+    if response["ok"] != true { return failure(response["error"]["code"].as_str().unwrap_or("internal"), response["error"]["message"].as_str().unwrap_or("Operación MCP fallida")); }
+    let servers = response.get("servers").cloned().map(serde_json::from_value::<Vec<nova_proto::McpServer>>).transpose();
+    let server = response.get("server").cloned().map(serde_json::from_value::<nova_proto::McpServer>).transpose();
+    let tools = response.get("tools").cloned().map(serde_json::from_value::<Vec<nova_proto::McpTool>>).transpose();
+    let (Ok(servers), Ok(server), Ok(tools)) = (servers, server, tools) else { return failure("internal", "Respuesta MCP inválida") };
+    if changed {
+        super::mcp_ops::on_mcp_changed();
+        let snapshot = runtime.block_on(super::mcp_ops::request(store, dir, &actor, "list", &json!({})));
+        if let Some(Ok(servers)) = snapshot.get("servers").cloned().map(serde_json::from_value::<Vec<nova_proto::McpServer>>) {
+            let event = Envelope::new("mcp-changed", "core", None, Message::ControlMcpChanged(nova_proto::ControlMcpChanged { servers }));
+            if let Some(guard) = &guard { for control in guard.7.values() { if let Err(error) = control.sender.try_send(event.clone()) { eprintln!("control {}: MCP change dropped: {error}", control.id); } } }
+        }
+    }
+    nova_proto::ControlMcpResult { ok:true, servers, server, tools, error:None }
+}
+
 fn control_email(shared: &Shared, dir: &std::path::Path, actor: &str, message: &Message, runtime: &tokio::runtime::Handle) -> nova_proto::ControlEmailResult {
     use serde_json::{json, Value};
     let failure = |code: &str, message: &str| nova_proto::ControlEmailResult { ok:false, accounts:None, account:None, test:None, error:Some(nova_proto::ScheduleError { code:code.into(), message:message.into() }) };
@@ -2707,6 +2738,15 @@ async fn control_connection(
                         continue;
                     }
                     requests.spawn(async move {
+                        if matches!(&envelope.message, Message::ControlMcpList(_) | Message::ControlMcpUpsert(_) | Message::ControlMcpDelete(_) | Message::ControlMcpTest(_)) {
+                            let handle = tokio::runtime::Handle::current();
+                            let result = tokio::task::spawn_blocking(move || control_mcp(&shared, &email_dir, &id, &envelope.message, &handle)).await.unwrap_or_else(|_| nova_proto::ControlMcpResult { ok:false, servers:None, server:None, tools:None, error:Some(nova_proto::ScheduleError { code:"internal".into(), message:"Operación MCP fallida".into() }) });
+                            let reply = Envelope::new("mcp-result", "core", Some(request_id), Message::ControlMcpResult(result));
+                            drop(guard);
+                            drop(permit);
+                            let _ = sender.send(reply).await;
+                            return;
+                        }
                         if matches!(&envelope.message, Message::ControlEmailAccounts(_) | Message::ControlEmailUpsert(_) | Message::ControlEmailDelete(_) | Message::ControlEmailTest(_)) {
                             let handle = tokio::runtime::Handle::current();
                             let result = tokio::task::spawn_blocking(move || control_email(&shared, &email_dir, &id, &envelope.message, &handle)).await.unwrap_or_else(|_| nova_proto::ControlEmailResult { ok:false, accounts:None, account:None, test:None, error:Some(nova_proto::ScheduleError { code:"internal".into(), message:"Operación de correo fallida".into() }) });

@@ -129,6 +129,12 @@ messages! {
     ControlTranscript(ControlTranscript) = "control.transcript" ["stream_id", "text", "final", "provider"],
     ControlSpeakStart(ControlSpeakStart) = "control.speak.start" ["turn_id", "stream_id", "codec", "sample_rate", "text"],
     ControlSpeakEnd(ControlSpeakEnd) = "control.speak.end" ["stream_id", "reason"],
+    ControlMcpList(ControlMcpList) = "control.mcp.list" [],
+    ControlMcpUpsert(ControlMcpUpsert) = "control.mcp.upsert" ["server"],
+    ControlMcpDelete(ControlMcpId) = "control.mcp.delete" ["id"],
+    ControlMcpTest(ControlMcpId) = "control.mcp.test" ["id"],
+    ControlMcpResult(ControlMcpResult) = "control.mcp.result" ["ok", "servers", "server", "tools", "error"],
+    ControlMcpChanged(ControlMcpChanged) = "control.mcp.changed" ["servers"],
     ControlEmailAccounts(ControlEmailAccounts) = "control.email.accounts" [],
     ControlEmailUpsert(ControlEmailUpsert) = "control.email.upsert" ["account"],
     ControlEmailDelete(ControlEmailId) = "control.email.delete" ["id"],
@@ -679,6 +685,40 @@ pub struct ControlSpeakEnd {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlMcpList {}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlMcpUpsert { pub server: Value }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlMcpId { pub id: String }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpSecretView { pub name: String, pub has_value: bool }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpBind { pub path: String, pub writable: bool }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpServer {
+    pub id: String, pub name: String, pub kind: String, pub description: String, pub enabled: bool,
+    pub command: Option<String>, pub args: Vec<String>, pub url: Option<String>,
+    pub env: Vec<McpSecretView>, pub headers: Vec<McpSecretView>, pub network: bool,
+    pub binds: Vec<McpBind>, pub created_at: i64, pub updated_at: i64,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpTool { pub name: String, pub description: String }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlMcpResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub servers: Option<Vec<McpServer>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<McpServer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<McpTool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ScheduleError>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlMcpChanged { pub servers: Vec<McpServer> }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlEmailAccounts {}

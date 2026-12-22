@@ -45,6 +45,26 @@ pub async fn desktop_stop(app: tauri::AppHandle, node: Option<String>) -> Result
 }
 
 #[tauri::command]
+pub async fn mcp_list(app: tauri::AppHandle) -> Result<Value, String> {
+    Ok(json!(client(&app)?.mcp_list().await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
+pub async fn mcp_upsert(app: tauri::AppHandle, server: Value) -> Result<Value, String> {
+    Ok(json!(client(&app)?.mcp_upsert(server).await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
+pub async fn mcp_delete(app: tauri::AppHandle, id: String) -> Result<Value, String> {
+    Ok(json!(client(&app)?.mcp_delete(&id).await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
+pub async fn mcp_test(app: tauri::AppHandle, id: String) -> Result<Value, String> {
+    Ok(json!(client(&app)?.mcp_test(&id).await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
 pub async fn email_accounts(app: tauri::AppHandle) -> Result<Value, String> {
     Ok(json!(client(&app)?.email_accounts().await.map_err(|e| e.to_string())?))
 }
@@ -465,6 +485,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let mut desktop = client.subscribe_desktop();
     let mut schedule = client.subscribe_schedule();
     let mut email = client.subscribe_email();
+    let mut mcp = client.subscribe_mcp();
     let mut pushes = client.subscribe_chat_push();
     let mut turns = client.subscribe_turns();
     let mut conversations = client.subscribe_conversation();
@@ -497,6 +518,14 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             let snapshot = email.borrow_and_update().clone();
             publish(&handle, "email-changed", json!(snapshot));
             if email.changed().await.is_err() { break; }
+        }
+    });
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let snapshot = mcp.borrow_and_update().clone();
+            publish(&handle, "mcp-changed", json!(snapshot));
+            if mcp.changed().await.is_err() { break; }
         }
     });
     let handle = app.clone();

@@ -48,6 +48,55 @@ async fn fake_core_push_and_presence() {
         assert!(matches!(schedule_list.message, Message::ControlScheduleList(_)));
         let Event::Message(email_list) = session.next().await.unwrap() else { panic!("expected email list") };
         assert!(matches!(email_list.message, Message::ControlEmailAccounts(_)));
+        let Event::Message(mcp_list) = session.next().await.unwrap() else { panic!("expected MCP list") };
+        assert!(matches!(mcp_list.message, Message::ControlMcpList(_)));
+        let mcp_server: nova_proto::McpServer = serde_json::from_value(serde_json::json!({"id":"m1","name":"MCP","kind":"remote","description":"","enabled":true,"command":null,"args":[],"url":"https://example.com","env":[],"headers":[{"name":"Authorization","has_value":true}],"network":true,"binds":[],"created_at":1,"updated_at":2})).unwrap();
+        let mcp_result = |servers| nova_proto::ControlMcpResult { ok:true, servers:Some(servers), server:None, tools:None, error:None };
+        let mut mcp_updates = client.subscribe_mcp();
+        assert!(client.mcp_snapshot().is_empty());
+        session.send(&Envelope::new("mcp-list", "core", Some(mcp_list.id), Message::ControlMcpResult(mcp_result(vec![mcp_server.clone()])))).await.unwrap();
+        mcp_updates.changed().await.unwrap();
+        assert_eq!(client.mcp_snapshot(), vec![mcp_server.clone()]);
+        session.send(&Envelope::new("mcp-change", "core", None, Message::ControlMcpChanged(nova_proto::ControlMcpChanged { servers:vec![] }))).await.unwrap();
+        mcp_updates.changed().await.unwrap();
+        assert!(client.mcp_snapshot().is_empty());
+        let (listed, ()) = tokio::join!(client.mcp_list(), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected MCP list") };
+            assert!(matches!(request.message, Message::ControlMcpList(_)));
+            session.send(&Envelope::new("mcp-result", "core", Some(request.id), Message::ControlMcpResult(mcp_result(vec![mcp_server.clone()])))).await.unwrap();
+        });
+        assert_eq!(listed.unwrap().servers.unwrap(), vec![mcp_server.clone()]);
+        assert_eq!(client.mcp_snapshot(), vec![mcp_server.clone()]);
+        let mcp_input = serde_json::json!({"name":"New","headers":{"Authorization":"secret"}});
+        let mcp_empty = nova_proto::ControlMcpResult { ok:true, servers:None, server:None, tools:None, error:None };
+        let mcp_test_result = nova_proto::ControlMcpResult { tools:Some(vec![nova_proto::McpTool { name:"tool".into(), description:"description".into() }]), ..mcp_empty.clone() };
+        let mcp_refused = nova_proto::ControlMcpResult { ok:false, error:Some(nova_proto::ScheduleError { code:"invalid".into(), message:"missing".into() }), ..mcp_empty.clone() };
+        let server = async {
+            for (expected, response) in [
+                (Message::ControlMcpUpsert(nova_proto::ControlMcpUpsert { server:mcp_input.clone() }), mcp_empty.clone()),
+                (Message::ControlMcpDelete(nova_proto::ControlMcpId { id:"m1".into() }), mcp_empty.clone()),
+                (Message::ControlMcpTest(nova_proto::ControlMcpId { id:"m1".into() }), mcp_test_result.clone()),
+                (Message::ControlMcpDelete(nova_proto::ControlMcpId { id:"missing".into() }), mcp_refused.clone()),
+            ] {
+                let Event::Message(request) = session.next().await.unwrap() else { panic!("expected MCP request") };
+                assert_eq!(request.message, expected);
+                session.send(&Envelope::new("mcp-result", "core", Some(request.id), Message::ControlMcpResult(response))).await.unwrap();
+            }
+        };
+        let calls = async {
+            assert_eq!(client.mcp_upsert(mcp_input.clone()).await.unwrap(), mcp_empty);
+            assert_eq!(client.mcp_delete("m1").await.unwrap(), mcp_empty);
+            assert_eq!(client.mcp_test("m1").await.unwrap(), mcp_test_result);
+            assert_eq!(client.mcp_delete("missing").await.unwrap(), mcp_refused);
+        };
+        tokio::join!(server, calls);
+        let (listed, ()) = tokio::join!(client.mcp_list(), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected MCP list") };
+            session.send(&Envelope::new("mcp-new", "core", None, Message::ControlMcpChanged(nova_proto::ControlMcpChanged { servers:vec![] }))).await.unwrap();
+            session.send(&Envelope::new("mcp-stale", "core", Some(request.id), Message::ControlMcpResult(mcp_result(vec![mcp_server.clone()])))).await.unwrap();
+        });
+        assert!(listed.unwrap().ok);
+        assert!(client.mcp_snapshot().is_empty(), "late list must not overwrite newer MCP push");
         let account: nova_proto::EmailAccount = serde_json::from_value(serde_json::json!({"id":"a","name":"Mail","address":"a@b","imap_host":"imap","imap_port":993,"imap_tls":"tls","smtp_host":"smtp","smtp_port":465,"smtp_tls":"tls","username":"a","has_password":true,"can_read":true,"can_send":false,"can_reply":true})).unwrap();
         let email_result = |accounts| nova_proto::ControlEmailResult { ok:true, accounts:Some(accounts), account:None, test:None, error:None };
         let mut email_updates = client.subscribe_email();
@@ -213,6 +262,12 @@ async fn fake_core_push_and_presence() {
         assert!(matches!(request.message, Message::ControlScheduleList(_)));
         let Event::Message(email_request) = reconnected.next().await.unwrap() else { panic!("expected reconnect email list") };
         assert!(matches!(email_request.message, Message::ControlEmailAccounts(_)));
+        let Event::Message(mcp_request) = reconnected.next().await.unwrap() else { panic!("expected reconnect MCP list") };
+        assert!(matches!(mcp_request.message, Message::ControlMcpList(_)));
+        mcp_updates.borrow_and_update();
+        reconnected.send(&Envelope::new("reconnect-mcp", "core", Some(mcp_request.id), Message::ControlMcpResult(mcp_result(vec![mcp_server.clone()])))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), mcp_updates.changed()).await.unwrap().unwrap();
+        assert_eq!(client.mcp_snapshot(), vec![mcp_server]);
         email_updates.borrow_and_update();
         reconnected.send(&Envelope::new("reconnect-email", "core", Some(email_request.id), Message::ControlEmailResult(email_result(vec![account.clone()])))).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), email_updates.changed()).await.unwrap().unwrap();
