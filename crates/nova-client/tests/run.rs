@@ -45,6 +45,73 @@ async fn fixture(status: CertStatus) -> (TcpListener, Acceptor, BoundCredentials
 }
 
 #[tokio::test]
+async fn stalled_gss_does_not_stop_core_reads() {
+    use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener};
+    let dir = tempfile::tempdir().unwrap();
+    let listener = UnixListener::bind(dir.path().join("server.sock")).unwrap();
+    std::env::set_var("GENTLE_SHELL_SERVER_DIR", dir.path());
+    let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(1);
+    let gss = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let tx = request_tx.clone();
+            connections.spawn(async move {
+                lines.next_line().await.unwrap().unwrap();
+                write.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+                let request: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                match request["type"].as_str() {
+                    Some("list") => {
+                        write.write_all(b"{\"type\":\"sessions\",\"sessions\":[]}\n").await.unwrap();
+                        while let Some(line) = lines.next_line().await.unwrap() {
+                            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                            assert_eq!(request["type"], "list");
+                            write.write_all(b"{\"type\":\"sessions\",\"sessions\":[]}\n").await.unwrap();
+                        }
+                    }
+                    Some("open") => {
+                        tx.send(()).await.unwrap();
+                        std::future::pending::<()>().await;
+                    }
+                    other => panic!("unexpected first GSS request: {other:?}"),
+                }
+            });
+        }
+    });
+    let (listener, acceptor, credentials) = fixture(CertStatus::Valid).await;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let client = tokio::spawn(nova_client::run::serve(credentials, Config::new("node"), async { let _ = stopped.await; }));
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut session = acceptor.accept(socket).await.unwrap();
+    session.serve_hello(&HelloPolicy { heartbeat_interval_secs: Some(1), ..HelloPolicy::default() }).await.unwrap();
+    assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::InventoryReport(_))));
+    session.send(&Envelope::new("first", "core", None, Message::SessionOpen(nova_proto::SessionOpen { cwd: "/tmp".into(), title: None, prompt: None }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), request_rx.recv()).await.unwrap().unwrap();
+    for i in 0..70 {
+        session.send(&Envelope::new(format!("request-{i}"), "core", None, Message::SessionList(nova_proto::SessionList {}))).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let mut busy = false;
+        let mut heartbeat = false;
+        while !busy || !heartbeat {
+            if let Event::Message(e) = session.next().await.unwrap() {
+                match e.message {
+                    Message::Error(error) if error.code == nova_proto::ErrorCode::Busy => busy = true,
+                    Message::Heartbeat(_) => heartbeat = true,
+                    _ => {}
+                }
+            }
+        }
+    }).await.expect("core link stopped reading or heartbeating while GSS stalled");
+    stop.send(()).unwrap();
+    client.await.unwrap().unwrap();
+    gss.abort();
+    std::env::remove_var("GENTLE_SHELL_SERVER_DIR");
+}
+
+#[tokio::test]
 async fn bracketed_ipv6_address_connects() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let listener = match TcpListener::bind("[::1]:0").await {
