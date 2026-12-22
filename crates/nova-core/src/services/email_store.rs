@@ -17,8 +17,7 @@ pub struct EmailStore<'a> { store: &'a Store, dir: &'a Path }
 impl<'a> EmailStore<'a> {
     pub fn new(store: &'a Store, dir: &'a Path) -> Self { Self { store, dir } }
     fn secrets(&self) -> Result<Secrets, String> {
-        let has_saved_passwords = self.store.conn.query_row("SELECT EXISTS(SELECT 1 FROM email_accounts)", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-        Secrets::load_with_saved_passwords(self.dir, has_saved_passwords)
+        Secrets::load_for_store(self.dir, self.store)
     }
     pub fn create(&self, input: &EmailInput) -> Result<EmailAccount, String> {
         validate(&input.account)?;

@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -66,6 +66,15 @@ const MIGRATIONS: &[&str] = &[
         result TEXT NULL, decided_at INTEGER NULL
      );",
     "ALTER TABLE email_accounts ADD COLUMN can_delete INTEGER NOT NULL DEFAULT 0;",
+    "CREATE TABLE mcp_servers (
+        id TEXT NOT NULL PRIMARY KEY, name TEXT UNIQUE NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('local','remote')), description TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1, command TEXT, args_json TEXT NOT NULL DEFAULT '[]',
+        url TEXT, env_json TEXT NOT NULL DEFAULT '{}', headers_json TEXT NOT NULL DEFAULT '{}',
+        network INTEGER NOT NULL DEFAULT 1, binds_json TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER, updated_at INTEGER
+    );
+    CREATE UNIQUE INDEX mcp_servers_normalized_name ON mcp_servers(lower(replace(name,'_','-')));",
 ];
 
 const MIGRATION_1: &str = "
@@ -220,6 +229,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 pub use crate::services::schedule_store::{ScheduledRun, ScheduledTask};
 pub use crate::services::email_store::{EmailAccount, EmailInput, EmailStore};
+pub use crate::services::mcp_store::{Bind, McpInput, McpServer, McpStore, ResolvedMcp, SecretView};
 
 macro_rules! text_enum {
     ($(#[$m:meta])* $name:ident { $($var:ident => $s:literal),+ $(,)? }) => {

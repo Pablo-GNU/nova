@@ -1,0 +1,111 @@
+use std::{collections::BTreeMap, path::{Path, PathBuf, Component}};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use crate::storage::Store;
+use super::secrets::Secrets;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bind { pub path: String, pub writable: bool }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SecretView { pub name: String, pub has_value: bool }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McpServer {
+    pub id:String, pub name:String, pub kind:String, pub description:String, pub enabled:bool,
+    pub command:Option<String>, pub args:Vec<String>, pub url:Option<String>,
+    pub env:Vec<SecretView>, pub headers:Vec<SecretView>, pub network:bool, pub binds:Vec<Bind>,
+    pub created_at:i64, pub updated_at:i64,
+}
+#[derive(Clone, Deserialize)]
+pub struct McpInput {
+    pub id:String, pub name:String, pub kind:String, pub description:String, pub enabled:bool,
+    pub command:Option<String>, pub args:Vec<String>, pub url:Option<String>,
+    pub env:BTreeMap<String, Option<String>>, pub headers:BTreeMap<String, Option<String>>,
+    pub network:bool, pub binds:Vec<Bind>, pub created_at:i64, pub updated_at:i64,
+}
+pub struct ResolvedMcp { pub server:McpServer, pub env:BTreeMap<String,String>, pub headers:BTreeMap<String,String> }
+#[derive(Serialize, Deserialize)]
+struct Sealed { sealed:String }
+type SealedMap = BTreeMap<String, Sealed>;
+pub struct McpStore<'a> { store:&'a Store, dir:&'a Path }
+impl<'a> McpStore<'a> {
+    pub fn new(store:&'a Store, dir:&'a Path) -> Self { Self { store, dir } }
+    fn raw(&self, id:&str) -> Result<(McpServer, SealedMap, SealedMap), String> {
+        let values = self.store.conn.query_row("SELECT id,name,kind,description,enabled,command,args_json,url,env_json,headers_json,network,binds_json,created_at,updated_at FROM mcp_servers WHERE id=?1", [id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,bool>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,String>(8)?,r.get::<_,String>(9)?,r.get::<_,bool>(10)?,r.get::<_,String>(11)?,r.get::<_,i64>(12)?,r.get::<_,i64>(13)?))).optional().map_err(|e| e.to_string())?.ok_or("Servidor MCP no encontrado")?;
+        let env:SealedMap=serde_json::from_str(&values.8).map_err(|e| e.to_string())?;
+        let headers:SealedMap=serde_json::from_str(&values.9).map_err(|e| e.to_string())?;
+        let view=|m:&SealedMap| m.keys().map(|name| SecretView { name:name.clone(), has_value:true }).collect();
+        let server=McpServer { id:values.0,name:values.1,kind:values.2,description:values.3,enabled:values.4,command:values.5,args:serde_json::from_str(&values.6).map_err(|e| e.to_string())?,url:values.7,env:view(&env),headers:view(&headers),network:values.10,binds:serde_json::from_str(&values.11).map_err(|e| e.to_string())?,created_at:values.12,updated_at:values.13 };
+        Ok((server,env,headers))
+    }
+    pub fn get(&self,id:&str)->Result<McpServer,String> { Ok(self.raw(id)?.0) }
+    pub fn list(&self)->Result<Vec<McpServer>,String> {
+        let mut stmt=self.store.conn.prepare("SELECT id FROM mcp_servers ORDER BY id").map_err(|e| e.to_string())?;
+        let ids=stmt.query_map([],|r| r.get::<_,String>(0)).map_err(|e| e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+        ids.iter().map(|id|self.get(id)).collect()
+    }
+    pub fn create(&self,input:&McpInput)->Result<McpServer,String> { self.save(input,false) }
+    pub fn update(&self,input:&McpInput)->Result<McpServer,String> { self.save(input,true) }
+    fn save(&self,i:&McpInput,update:bool)->Result<McpServer,String> {
+        validate(i,self.dir)?;
+        self.store.guard_write().map_err(|e| e.to_string())?;
+        let (old_env,old_headers)=if update { let (_,e,h)=self.raw(&i.id)?; (e,h) } else { (SealedMap::new(),SealedMap::new()) };
+        let changes=i.env.values().chain(i.headers.values()).any(|v| matches!(v,Some(s) if !s.is_empty()));
+        let secrets=if changes { Some(Secrets::load_for_store(self.dir,self.store)?) } else { None };
+        let env=merge(&i.id,"env",&i.env,old_env,secrets.as_ref())?;
+        let headers=merge(&i.id,"header",&i.headers,old_headers,secrets.as_ref())?;
+        let args=serde_json::to_string(&i.args).map_err(|e| e.to_string())?;
+        let env=serde_json::to_string(&env).map_err(|e| e.to_string())?;
+        let headers=serde_json::to_string(&headers).map_err(|e| e.to_string())?;
+        let binds=serde_json::to_string(&i.binds).map_err(|e| e.to_string())?;
+        let sql=if update { "UPDATE mcp_servers SET name=?2,kind=?3,description=?4,enabled=?5,command=?6,args_json=?7,url=?8,env_json=?9,headers_json=?10,network=?11,binds_json=?12,updated_at=?14 WHERE id=?1 AND ?13 IS NOT NULL" } else { "INSERT INTO mcp_servers(id,name,kind,description,enabled,command,args_json,url,env_json,headers_json,network,binds_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)" };
+        self.store.conn.execute(sql,params![i.id,i.name,i.kind,i.description,i.enabled,i.command,args,i.url,env,headers,i.network,binds,i.created_at,i.updated_at]).map_err(|e| { let msg=e.to_string(); if msg.contains("mcp_servers_normalized_name") || msg.contains("mcp_servers.name") { "Ya existe un servidor con ese nombre".into() } else { msg } })?;
+        self.get(&i.id)
+    }
+    pub fn delete(&self,id:&str)->Result<(),String> { self.store.guard_write().map_err(|e|e.to_string())?; if self.store.conn.execute("DELETE FROM mcp_servers WHERE id=?1",[id]).map_err(|e|e.to_string())? == 0 { return Err("Servidor MCP no encontrado".into()); } Ok(()) }
+    pub fn resolved(&self,id:&str)->Result<ResolvedMcp,String> {
+        let (server,env,headers)=self.raw(id)?;
+        if env.is_empty() && headers.is_empty() { return Ok(ResolvedMcp { server,env:BTreeMap::new(),headers:BTreeMap::new() }); }
+        let secrets=Secrets::load_for_store(self.dir,self.store)?;
+        let open=|field:&str, map:SealedMap| -> Result<BTreeMap<String,String>,String> { map.into_iter().map(|(key,value)| { let aad=format!("{id}:{field}:{key}"); let bytes=secrets.open(&value.sealed,aad.as_bytes())?; Ok((key,String::from_utf8(bytes).map_err(|_|"Secreto inválido")?)) }).collect() };
+        Ok(ResolvedMcp { server, env:open("env",env)?,headers:open("header",headers)? })
+    }
+}
+fn merge(id:&str,field:&str,inputs:&BTreeMap<String,Option<String>>,mut old:SealedMap,secrets:Option<&Secrets>)->Result<SealedMap,String> {
+    for (name,value) in inputs { match value { None=>{}, Some(value) if value.is_empty()=>{old.remove(name);}, Some(value)=>{ let aad=format!("{id}:{field}:{name}"); let sealed=secrets.ok_or("Falta la clave")?.seal(value.as_bytes(),aad.as_bytes())?; old.insert(name.clone(),Sealed { sealed }); } } } Ok(old)
+}
+fn normalized_path(path:&Path)->Result<PathBuf,String> {
+    let mut p=PathBuf::new();
+    for c in path.components() { match c { Component::RootDir=>p.push("/"), Component::Normal(x)=>{p.push(x); if p.exists() { p=std::fs::canonicalize(&p).map_err(|_|"Ruta de carpeta inválida")?; }}, Component::ParentDir=>{p.pop();}, _=>{} } } Ok(p)
+}
+fn valid_remote_url(url:&str)->bool {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') { return false; }
+    let (secure, rest)=if let Some(s)=url.strip_prefix("https://") {(true,s)} else if let Some(s)=url.strip_prefix("http://") {(false,s)} else {return false};
+    let authority=rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') { return false; }
+    let (host, port)=if let Some(rest)=authority.strip_prefix('[') {
+        let Some((host,tail))=rest.split_once(']') else {return false};
+        if host.parse::<std::net::Ipv6Addr>().is_err() {return false;}
+        let port=if tail.is_empty() {None} else if let Some(port)=tail.strip_prefix(':') {Some(port)} else {return false};
+        (host,port)
+    } else {
+        let (host,port)=authority.split_once(':').map_or((authority,None),|(h,p)|(h,Some(p)));
+        if host.is_empty() || !host.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'-' || c==b'.') {return false;}
+        (host,port)
+    };
+    if let Some(port)=port { if port.is_empty() || !port.bytes().all(|c|c.is_ascii_digit()) || port.parse::<u16>().is_err() {return false;} }
+    secure || host.eq_ignore_ascii_case("localhost")
+}
+fn validate(i:&McpInput,dir:&Path)->Result<(),String> {
+    if i.name.is_empty() || i.name.len()>40 || !i.name.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'-' || c==b'_') { return Err("Nombre inválido: usa letras, números, - o _".into()); }
+    if ["nova","engram","nova-desktop"].contains(&i.name.to_ascii_lowercase().replace('_',"-").as_str()) { return Err("Ese nombre está reservado".into()); }
+    match i.kind.as_str() {
+        "local" => { let cmd=i.command.as_deref().unwrap_or(""); if cmd.is_empty() || cmd.chars().any(char::is_whitespace) || (!Path::new(cmd).is_absolute() && cmd.contains('/')) || i.url.is_some() { return Err("Comando local inválido".into()); } },
+        "remote" => { if i.command.is_some() || !valid_remote_url(i.url.as_deref().unwrap_or("")) { return Err("URL remota inválida".into()); } },
+        _=>return Err("Tipo de servidor inválido".into()),
+    }
+    for key in i.env.keys() { let mut b=key.bytes(); if !matches!(b.next(),Some(b'A'..=b'Z' | b'_')) || !b.all(|c|c.is_ascii_uppercase() || c.is_ascii_digit() || c==b'_') {return Err("Nombre de variable inválido".into());} }
+    if i.args.iter().map(String::as_str).chain(i.env.values().chain(i.headers.values()).filter_map(|x|x.as_deref())).any(|v|v.contains("${") || v.starts_with('!')) { return Err("No se permiten expansiones (${…} o !comando)".into()); }
+    let state=normalized_path(dir)?;
+    for bind in &i.binds { let path=Path::new(&bind.path); if !path.is_absolute() || normalized_path(path)?.starts_with(&state) {return Err("Ruta de carpeta inválida".into());} }
+    Ok(())
+}

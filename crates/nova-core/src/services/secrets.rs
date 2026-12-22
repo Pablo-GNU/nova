@@ -4,6 +4,10 @@ use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, ChaCha20Poly1305, Nonce};
 
 pub struct Secrets([u8; 32]);
 impl Secrets {
+    pub(crate) fn load_for_store(dir: &Path, store: &crate::storage::Store) -> Result<Self, String> {
+        let saved: bool = store.conn.query_row("SELECT EXISTS(SELECT 1 FROM email_accounts) OR EXISTS(SELECT 1 FROM mcp_servers WHERE env_json <> '{}' OR headers_json <> '{}')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        Self::load_with_saved_passwords(dir, saved)
+    }
     pub fn load(dir: &Path) -> Result<Self, String> {
         Self::load_with_saved_passwords(dir, false)
     }
