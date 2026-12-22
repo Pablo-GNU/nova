@@ -75,7 +75,59 @@ fn endpoint(url: &str) -> Result<Endpoint,ProbeError> {
     if path.contains(['\r','\n',' ']) { return Err(invalid("URL")); }
     Ok(Endpoint { host, authority: authority.into(), port, path, tls })
 }
+// SSE events may span HTTP chunks and contain multiple data fields.
+#[derive(Default)]
+struct SseDecoder { line: Vec<u8>, event: String, size: usize }
+impl SseDecoder {
+    fn feed(&mut self, data: &[u8], id: u64) -> Result<Option<Value>, ProbeError> {
+        self.size = self.size.checked_add(data.len()).ok_or_else(|| invalid("respuesta demasiado grande"))?;
+        if self.size > 4 * 1024 * 1024 { return Err(invalid("respuesta demasiado grande")); }
+        for &byte in data {
+            if byte != b'\n' { self.line.push(byte); continue; }
+            if self.line.last() == Some(&b'\r') { self.line.pop(); }
+            let line = std::str::from_utf8(&self.line).map_err(|_| invalid("SSE"))?;
+            if line.is_empty() {
+                if !self.event.is_empty() {
+                    if let Ok(value) = serde_json::from_str::<Value>(&self.event) {
+                        if value.get("id").and_then(Value::as_u64) == Some(id) { return Ok(Some(value)); }
+                    }
+                    self.event.clear();
+                }
+            } else if let Some(value) = line.strip_prefix("data:") {
+                if !self.event.is_empty() { self.event.push('\n'); }
+                self.event.push_str(value.strip_prefix(' ').unwrap_or(value));
+            }
+            self.line.clear();
+        }
+        Ok(None)
+    }
+}
+async fn read_sse(r: &mut BufReader<Box<dyn Io>>, chunked: bool, length: Option<usize>, id: u64) -> Result<Value, ProbeError> {
+    let mut decoder = SseDecoder::default(); let mut remaining = length.unwrap_or(usize::MAX); let mut line = String::new(); let mut buf = [0; 4096];
+    loop {
+        let mut part = if chunked {
+            line.clear();
+            if r.read_line(&mut line).await.map_err(|_| invalid("chunk HTTP"))? == 0 { return Err(invalid("chunk HTTP")); }
+            let n = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""),16).map_err(|_| invalid("chunk HTTP"))?;
+            if n == 0 { return Err(invalid("SSE")); }
+            n
+        } else { remaining };
+        if part == 0 { return Err(invalid("SSE")); }
+        while part > 0 {
+            let cap = part.min(buf.len());
+            let n = r.read(&mut buf[..cap]).await.map_err(|_| invalid("HTTP"))?;
+            if n == 0 { return Err(invalid("SSE")); }
+            if let Some(v) = decoder.feed(&buf[..n], id)? { return Ok(v); }
+            part -= n;
+            if !chunked { remaining -= n; }
+            if !chunked && length.is_none() { break; }
+        }
+        if chunked { let mut end = [0;2]; r.read_exact(&mut end).await.map_err(|_| invalid("chunk HTTP"))?; if end != *b"\r\n" { return Err(invalid("chunk HTTP")); } }
+        else if remaining == 0 { return Err(invalid("SSE")); }
+    }
+}
 async fn http_request(ep: &Endpoint, headers: &[(String,String)], session: &mut Option<String>, body: Value, expect: bool) -> Result<Option<Value>,ProbeError> {
+    let expected_id = body.get("id").and_then(Value::as_u64);
     let tcp = TcpStream::connect((ep.host.as_str(),ep.port)).await.map_err(|_| ProbeError("No se pudo iniciar el servidor: conexión".into()))?;
     let mut stream: Box<dyn Io> = if ep.tls {
         let provider = rustls::crypto::ring::default_provider();
@@ -93,11 +145,13 @@ async fn http_request(ep: &Endpoint, headers: &[(String,String)], session: &mut 
     let mut content_type = String::new(); let mut length = None; let mut chunked = false;
     loop { line.clear(); if r.read_line(&mut line).await.map_err(|_| invalid("HTTP"))? == 0 { return Err(invalid("HTTP")); } if line == "\r\n" { break; } let (k,v) = line.trim_end().split_once(':').ok_or_else(|| invalid("cabecera HTTP"))?; let v = v.trim(); if k.eq_ignore_ascii_case("content-type") { content_type = v.to_ascii_lowercase(); } if k.eq_ignore_ascii_case("content-length") { length = Some(v.parse::<usize>().map_err(|_| invalid("longitud HTTP"))?); } if k.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked") { chunked = true; } if k.eq_ignore_ascii_case("mcp-session-id") { if v.contains(['\r','\n']) { return Err(invalid("sesión HTTP")); } *session = Some(v.to_owned()); } }
     if !(200..300).contains(&status) { return Err(ProbeError(format!("HTTP {status}"))); } if !expect { return Ok(None); }
+    if content_type.starts_with("text/event-stream") {
+        return Ok(Some(read_sse(&mut r, chunked, length, expected_id.ok_or_else(|| invalid("JSON-RPC"))?).await?));
+    }
     let mut data = Vec::new();
     if chunked { loop { line.clear(); r.read_line(&mut line).await.map_err(|_| invalid("chunk HTTP"))?; let n = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""),16).map_err(|_| invalid("chunk HTTP"))?; if n == 0 { break; } if data.len()+n > 4*1024*1024 { return Err(invalid("respuesta demasiado grande")); } let start = data.len(); data.resize(start+n,0); r.read_exact(&mut data[start..]).await.map_err(|_| invalid("chunk HTTP"))?; let mut end=[0;2]; r.read_exact(&mut end).await.map_err(|_| invalid("chunk HTTP"))?; if end != *b"\r\n" { return Err(invalid("chunk HTTP")); } } }
     else if let Some(n) = length { if n > 4*1024*1024 { return Err(invalid("respuesta demasiado grande")); } data.resize(n,0); r.read_exact(&mut data).await.map_err(|_| invalid("HTTP"))?; }
     else { r.take(4*1024*1024+1).read_to_end(&mut data).await.map_err(|_| invalid("HTTP"))?; if data.len()>4*1024*1024 { return Err(invalid("respuesta demasiado grande")); } }
-    if content_type.starts_with("text/event-stream") { let s = std::str::from_utf8(&data).map_err(|_| invalid("SSE"))?; for l in s.lines() { if let Some(v) = l.strip_prefix("data:") { if let Ok(v) = serde_json::from_str::<Value>(v.trim()) { if v.get("id").is_some() { return Ok(Some(v)); } } } } return Err(invalid("SSE")); }
     Ok(Some(serde_json::from_slice(&data).map_err(|_| invalid("JSON"))?))
 }
 pub async fn probe_http(url: &str, headers: &[(String,String)], timeout: Duration) -> Result<Vec<ProbeTool>, ProbeError> {

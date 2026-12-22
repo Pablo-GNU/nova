@@ -24,9 +24,81 @@ for line in sys.stdin:
 #[tokio::test]
 async fn stdio_exit_and_timeout() {
     let err = probe_stdio("python3", &["-c".into(), "import sys; print('gone',file=sys.stderr)".into()], &[], Duration::from_secs(2)).await.unwrap_err();
-    assert!(err.to_string().contains("El servidor terminó: gone"), "{err}");
+    assert_eq!(err.to_string(), "El servidor terminó: gone");
     let err = probe_stdio("python3", &["-c".into(), "import time; time.sleep(10)".into()], &[], Duration::from_millis(150)).await.unwrap_err();
     assert_eq!(err.to_string(), "El servidor no respondió a tiempo");
+}
+
+#[tokio::test]
+async fn timeout_kills_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("pid");
+    let script = "import os,sys,time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(10)";
+    let err = probe_stdio("python3", &["-c".into(), script.into(), pid_path.to_string_lossy().into_owned()], &[], Duration::from_millis(300)).await.unwrap_err();
+    assert_eq!(err.to_string(), "El servidor no respondió a tiempo");
+    let pid = std::fs::read_to_string(pid_path).unwrap();
+    let proc_path = format!("/proc/{}", pid.trim());
+    tokio::time::timeout(Duration::from_secs(2), async { while std::path::Path::new(&proc_path).exists() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.expect("child still exists");
+}
+
+#[tokio::test]
+async fn tool_cap_and_secret_errors() {
+    for (count, success) in [(500, true), (501, false)] {
+        let script = format!(r#"import sys,json
+for line in sys.stdin:
+ r=json.loads(line)
+ if r['method']=='initialize': result={{}}
+ elif r['method']=='tools/list': result={{'tools':[{{'name':str(i)}} for i in range({count})]}}
+ else: continue
+ print(json.dumps({{'jsonrpc':'2.0','id':r['id'],'result':result}}),flush=True)
+"#);
+        let response = probe_stdio("python3", &["-c".into(), script], &[], Duration::from_secs(2)).await;
+        if success { assert_eq!(response.unwrap().len(), 500); } else { assert_eq!(response.unwrap_err().to_string(), "Respuesta inválida del servidor: demasiadas herramientas"); }
+    }
+    let secret = "env-secret-987";
+    let err = probe_stdio("python3", &["-c".into(), "import os,sys; print('failure '+os.environ['PROBE_SECRET'],file=sys.stderr)".into()], &[("PROBE_SECRET".into(),secret.into())], Duration::from_secs(2)).await.unwrap_err().to_string();
+    assert_eq!(err, "El servidor terminó: failure [redactado]");
+    assert!(!err.contains(secret));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap(); let mut b=[0;4096]; let n=socket.read(&mut b).await.unwrap();
+        let request=String::from_utf8_lossy(&b[..n]); assert!(request.contains("header-secret-654"));
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"failure header-secret-654"}}"#;
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+    });
+    let err = probe_http(&format!("http://{addr}/"), &[("Authorization".into(), "header-secret-654".into())], Duration::from_secs(2)).await.unwrap_err().to_string();
+    assert_eq!(err,"Error del servidor: -1 failure [redactado]"); assert!(!err.contains("header-secret-654")); server.await.unwrap();
+}
+
+#[tokio::test]
+async fn sse_open_stream_matching_id_with_http_framing() {
+    for framing in ["chunked", "length"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr=listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for step in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap(); let mut data=Vec::new();
+                loop { let mut buf=[0;4096]; let n=socket.read(&mut buf).await.unwrap(); assert!(n>0); data.extend_from_slice(&buf[..n]);
+                    if let Some(pos)=data.windows(4).position(|w| w==b"\r\n\r\n") {
+                        let head=String::from_utf8_lossy(&data[..pos]).to_lowercase();
+                        let len:usize=head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v|v.trim().parse().unwrap())).unwrap();
+                        if data.len()<pos+4+len {continue;}
+                        let request:serde_json::Value=serde_json::from_slice(&data[pos+4..pos+4+len]).unwrap();
+                        if step==1 { socket.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").await.unwrap(); break; }
+                        let result=if step==0 {serde_json::json!({})} else {serde_json::json!({"tools":[{"name":"ok"}]})};
+                        let event=format!("data: {{\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{{}}}}\n\ndata: {}\n\n",serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}));
+                        if framing=="chunked" {
+                            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+                            for part in event.as_bytes().chunks(7) { socket.write_all(format!("{:x}\r\n",part.len()).as_bytes()).await.unwrap(); socket.write_all(part).await.unwrap(); socket.write_all(b"\r\n").await.unwrap(); }
+                        } else { socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{event}",event.len()+100).as_bytes()).await.unwrap(); }
+                        // The client must close this response instead of waiting for EOF or the remaining body.
+                        let mut byte=[0;1]; let closed=tokio::time::timeout(Duration::from_millis(700),socket.read(&mut byte)).await.expect("client waited for stream end").unwrap(); assert_eq!(closed,0); break;
+                    }
+                }
+            }
+        });
+        let tools=tokio::time::timeout(Duration::from_secs(1),probe_http(&format!("http://{addr}/"),&[],Duration::from_secs(4))).await.expect("probe waited for SSE end").unwrap();
+        assert_eq!(tools[0].name,"ok"); server.await.unwrap();
+    }
 }
 
 #[tokio::test]
