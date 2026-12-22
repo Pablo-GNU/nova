@@ -50,6 +50,61 @@ async fn connect_node(tmp: &tempfile::TempDir, store: &Store, server: &serve::Se
     dial.connect(&hello, Some(1)).await.unwrap().0
 }
 
+async fn connect_control_b(tmp: &tempfile::TempDir, store: &Store, server: &serve::ServeHandle) -> nova_link::Session {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let ca = Ca::load(&tmp.path().join("state/ca")).unwrap();
+    let key = PkiKey::generate().unwrap();
+    let cert = ca.issue_client(&key.csr_der().unwrap(), "control-b", nova_pki::Role::Control, now).unwrap();
+    store.insert_node(&Node { id:"control-b".into(), display_name:"control-b".into(), parent_id:None, os:"linux".into(), user:"u".into(), host:"h".into(), fingerprint:key.spki_fingerprint(), role:Role::Control, status:NodeStatus::Offline, bound_at:now, last_seen:None, client_version:None, inventory_json:None }).unwrap();
+    store.insert_certificate(&Certificate { serial:cert.serial.clone(), node_id:"control-b".into(), role:Role::Control, fingerprint:key.spki_fingerprint(), bundle_sent_at:Some(now), not_before:cert.not_before, not_after:cert.not_after, revoked_at:None, revoke_reason:None }).unwrap();
+    let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+    let dial = Dialer::new(server.local_addr.to_string(), "127.0.0.1", Arc::new(tls), nova_link::Config::new("control-b"));
+    let hello = Hello { node_id:"control-b".into(), client_version:"1".into(), protocol_version:1, os:"linux".into(), child_nodes:vec![], protocol_minor:PROTOCOL_MINOR, app:Some("control".into()), capabilities:Some(Capabilities { audio_out: Some(Default::default()), ..Default::default() }) };
+    dial.connect(&hello, Some(1)).await.unwrap().0
+}
+
+async fn control_delivery(online: bool) {
+    let (tmp, store, server, mut sender) = fixture().await;
+    let mut receiver = if online { Some(connect_control_b(&tmp, &store, &server).await) } else { None };
+    let data: Vec<u8> = (0..600*1024).map(|i| (i % 251) as u8).collect();
+    let mut o = offer("control-delivery", &data);
+    o.to = FileParty { kind:FilePartyKind::Control, id:Some("control-b".into()) };
+    assert!(matches!(call(&mut sender,"offer-b",Message::FileOffer(o)).await,Message::FileAccept(_)));
+    for (i, chunk) in data.chunks(MAX_FILE_CHUNK_SIZE).enumerate() {
+        assert!(matches!(call(&mut sender,&format!("upload-b-{i}"),Message::FileChunk(FileChunk { transfer_id:"control-delivery".into(),offset:(i*MAX_FILE_CHUNK_SIZE) as u64,data:STANDARD.encode(chunk) })).await,Message::FileAck(_)));
+    }
+    assert!(matches!(call(&mut sender,"finish-b",Message::FileDone(FileDone { transfer_id:"control-delivery".into() })).await,Message::FileResult(FileResult { ok:true,.. })));
+    let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    if !online {
+        tokio::time::timeout(Duration::from_secs(5), async { loop { let row:(String,Option<String>)=db.query_row("SELECT state,error FROM file_transfers WHERE id='control-delivery'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap(); if row == ("received".into(),Some("offline".into())) { break; } tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+        receiver = Some(connect_control_b(&tmp, &store, &server).await);
+    }
+    let mut receiver = receiver.unwrap();
+    let mut bytes = Vec::new(); let mut chunks = 0;
+    loop {
+        let envelope = match tokio::time::timeout(Duration::from_secs(5),receiver.next()).await.unwrap().unwrap() { Event::Message(e) => e, _ => continue };
+        let reply = match envelope.message {
+            Message::FileOffer(o) => Message::FileAccept(FileAccept { transfer_id:o.transfer_id, offset:0 }),
+            Message::FileChunk(c) => { assert_eq!(c.offset,bytes.len() as u64); bytes.extend(STANDARD.decode(&c.data).unwrap()); chunks+=1; Message::FileAck(FileAck { transfer_id:c.transfer_id,offset:bytes.len() as u64 }) },
+            Message::FileDone(d) => Message::FileResult(FileResult { transfer_id:d.transfer_id,ok:true,path:Some("/inbox/test.pdf".into()),error:None }),
+            _ => continue,
+        };
+        let done=matches!(reply,Message::FileResult(_));
+        receiver.send(&Envelope::new("b-reply","control-b",Some(envelope.id),reply)).await.unwrap();
+        if done { break; }
+    }
+    assert_eq!(chunks,3); assert_eq!(bytes,data);
+    loop { if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(5),sender.next()).await.unwrap().unwrap() { if let Message::FileStatus(s)=e.message { assert_eq!(s.transfer_id,"control-delivery"); assert_eq!(s.state,"delivered"); break; } } }
+    let state:String=db.query_row("SELECT state FROM file_transfers WHERE id='control-delivery'",[],|r|r.get(0)).unwrap(); assert_eq!(state,"delivered");
+    assert!(!tmp.path().join("state/files/control-delivery.part").exists());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn delivers_control_upload_to_online_control() { control_delivery(true).await; }
+#[tokio::test]
+async fn delivers_control_upload_when_control_connects() { control_delivery(false).await; }
+
 async fn node_delivery(reject: Option<&'static str>) {
     let (tmp, store, server, mut control) = fixture().await;
     let mut node = connect_node(&tmp, &store, &server).await;

@@ -660,9 +660,13 @@ async fn start_with_hello_policy_and_announcements(
                             if let Err(error) = store.expire(now(), 86400) { eprintln!("file expiry: {error}"); }
                             match store.pending_deliveries(now()) { Ok(pending) => pending, Err(error) => { eprintln!("file retry: {error}"); Vec::new() } }
                         } else { Vec::new() };
-                        for transfer in pending.into_iter().filter(|t| t.offer.to.kind == nova_proto::FilePartyKind::Node) {
+                        for transfer in pending {
                             let shared = file_shared.clone(); let dir = file_dir.clone();
-                            tokio::spawn(async move { let _ = super::file_ops::deliver_to_node(&shared, &dir, &transfer.offer.transfer_id).await; });
+                            tokio::spawn(async move { match transfer.offer.to.kind {
+                                nova_proto::FilePartyKind::Node => { let _ = super::file_ops::deliver_to_node(&shared, &dir, &transfer.offer.transfer_id).await; },
+                                nova_proto::FilePartyKind::Control => { let _ = super::file_ops::deliver_to_control(&shared, &dir, &transfer.offer.transfer_id).await; },
+                                _ => (),
+                            } });
                         }
                     }
                 }
@@ -1006,7 +1010,8 @@ pub(crate) fn broadcast_desktop(shared: &Shared, message: Message) {
 pub(crate) struct ControlEntry {
     id: String,
     minor: u64,
-    sender: mpsc::Sender<Envelope>,
+    pub(crate) sender: mpsc::Sender<Envelope>,
+    pub(crate) file_replies: HashMap<String, tokio::sync::oneshot::Sender<Envelope>>,
     replaced: Arc<Notify>,
     pub(crate) revoked: Arc<Notify>,
     desktop_drop_logged: bool,
@@ -1165,10 +1170,14 @@ fn file_request(shared: &Shared, dir: &std::path::Path, sender: nova_proto::File
     });
     if let (Message::FileDone(done), Message::FileResult(response)) = (message, &reply) {
         if response.ok {
-            let is_node = shared.lock().ok().and_then(|guard| crate::services::file_store::FileStore::new(&guard.0, dir).get(&done.transfer_id).ok()).is_some_and(|t| t.offer.to.kind == nova_proto::FilePartyKind::Node);
-            if is_node {
+            let destination = shared.lock().ok().and_then(|guard| crate::services::file_store::FileStore::new(&guard.0, dir).get(&done.transfer_id).ok()).map(|t| t.offer.to.kind);
+            if let Some(kind) = destination {
                 let shared = shared.clone(); let dir = dir.to_owned(); let id = done.transfer_id.clone();
-                tokio::spawn(async move { let _ = super::file_ops::deliver_to_node(&shared, &dir, &id).await; });
+                tokio::spawn(async move { match kind {
+                    nova_proto::FilePartyKind::Node => { let _ = super::file_ops::deliver_to_node(&shared, &dir, &id).await; },
+                    nova_proto::FilePartyKind::Control => { let _ = super::file_ops::deliver_to_control(&shared, &dir, &id).await; },
+                    _ => (),
+                } });
             }
         }
     }
@@ -2358,6 +2367,7 @@ async fn control_connection(
                 id: id.clone(),
                 minor,
                 sender: sender.clone(),
+                file_replies: HashMap::new(),
                 replaced: replaced.clone(),
                 revoked: revoked.clone(),
                 desktop_drop_logged: false,
@@ -2367,6 +2377,11 @@ async fn control_connection(
         ) {
             old.replaced.notify_one();
         }
+    }
+    let pending = shared.lock().ok().and_then(|guard| crate::services::file_store::FileStore::new(&guard.0, &state_dir).pending_deliveries(now()).ok()).unwrap_or_default();
+    for transfer in pending.into_iter().filter(|t| t.offer.to.kind == nova_proto::FilePartyKind::Control && t.offer.to.id.as_deref() == Some(id.as_str())) {
+        let shared = shared.clone(); let dir = state_dir.clone();
+        tokio::spawn(async move { let _ = super::file_ops::deliver_to_control(&shared, &dir, &transfer.offer.transfer_id).await; });
     }
     let mut heartbeat = session.heartbeat_interval().map(|interval| {
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
@@ -2603,6 +2618,14 @@ async fn control_connection(
             },
             event = session.next() => match event {
                 Ok(Event::Message(envelope)) if !matches!(envelope.message, Message::Heartbeat(_)) => {
+                    if matches!(envelope.message, Message::FileAccept(_) | Message::FileAck(_) | Message::FileResult(_) | Message::FileReject(_)) && envelope.node == id {
+                        let pending = shared.lock().ok().and_then(|mut guard| {
+                            let entry = guard.7.get_mut(&id)?;
+                            if !entry.sender.same_channel(&sender) { return None; }
+                            entry.file_replies.remove(envelope.r#ref.as_ref()?)
+                        });
+                        if let Some(pending) = pending { let _ = pending.send(envelope); continue; }
+                    }
                     #[cfg(unix)]
                     if matches!(envelope.message, Message::ControlDesktopList(_)) {
                         let snapshot = desktop.lock().map(|state| state.snapshot());
@@ -4290,7 +4313,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel(2);
         let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(),
             DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT,
-            HashMap::from([("test".into(), ControlEntry { id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None })]),
+            HashMap::from([("test".into(), ControlEntry { id: "test".into(), minor: 8, sender, file_replies: HashMap::new(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
         (shared, row, receiver)
     }
@@ -4394,7 +4417,7 @@ mod tests {
         let (shared, _, mut legacy) = announcement_fixture(Store::open_in_memory().unwrap());
         let (sender, mut modern) = mpsc::channel(2);
         shared.lock().unwrap().7.insert("modern".into(), ControlEntry {
-            id: "modern".into(), minor: ATTENTION_MODAL_MINOR, sender,
+            id: "modern".into(), minor: ATTENTION_MODAL_MINOR, sender, file_replies: HashMap::new(),
             replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None,
         });
         let delivery = Arc::new(AnnouncerDelivery(shared.clone()));
@@ -4505,7 +4528,7 @@ mod tests {
             store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT,
             HashMap::new(), INVENTORY_TIMEOUT,
             HashMap::from([("test".into(), ControlEntry {
-                id: "test".into(), minor: 8, sender, replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None,
+                id: "test".into(), minor: 8, sender, file_replies: HashMap::new(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None,
             })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0,
         )));
@@ -4556,7 +4579,7 @@ mod tests {
             "slow".into(),
             ControlEntry {
                 id: "slow".into(), minor: 8,
-                sender,
+                sender, file_replies: HashMap::new(),
                 replaced: Arc::new(Notify::new()),
                 revoked: Arc::new(Notify::new()),
                 desktop_drop_logged: false,
@@ -4653,7 +4676,7 @@ mod tests {
                     id.into(),
                     ControlEntry {
                         id: id.into(), minor: 8,
-                        sender,
+                        sender, file_replies: HashMap::new(),
                         replaced: Arc::new(Notify::new()),
                         revoked: Arc::new(Notify::new()),
                         desktop_drop_logged: false,
