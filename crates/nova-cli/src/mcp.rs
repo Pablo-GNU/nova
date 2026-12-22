@@ -153,7 +153,17 @@ fn file_call(dir: &Path, name: &str, args: &Value, token: &str) -> Result<Value,
     for (key, value) in args { request[key] = value.clone(); }
     let mut operator = super::Operator::connect(dir, &request).map_err(|e| e.to_string())?;
     let mut response = read_operator(&mut operator)?;
-    if response["ok"] != true { return Err("file request failed".into()); }
+    if response["ok"] != true {
+        let errors = response["errors"].as_array().into_iter().flatten().filter_map(|entry| {
+            let message = entry["error"].as_str()?;
+            Some((entry["to"].as_str(), message))
+        }).collect::<Vec<_>>();
+        return Err(match errors.as_slice() {
+            [(_, message)] => (*message).to_owned(),
+            [] => "file request failed".into(),
+            _ => errors.iter().map(|(to, message)| match to { Some(to) => format!("{to}: {message}"), None => (*message).to_owned() }).collect::<Vec<_>>().join("; "),
+        });
+    }
     let object = response.as_object_mut().ok_or("invalid operator response")?;
     object.remove("id"); object.remove("ok");
     Ok(response)

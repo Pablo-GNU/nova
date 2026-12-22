@@ -67,15 +67,10 @@ fn run(name: &str, args: Value, response: Option<Value>) -> (Value, Option<Value
             Some(serde_json::from_str(&line).unwrap())
         })
     });
-    let mut child = Command::new(env!("CARGO_BIN_EXE_nova"))
-        .arg("--state-dir")
-        .arg(dir.path())
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nova"));
+    command.arg("--state-dir").arg(dir.path()).arg("mcp");
+    if name.starts_with("file_") { command.env("NOVA_BRAIN_TOKEN", "test-token"); }
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let params = if args.is_null() {
         json!({"name":name})
     } else {
@@ -119,6 +114,25 @@ fn file_tools_require_brain_environment() {
             assert_eq!(tools.iter().any(|tool| tool["name"] == name), enabled, "{name}");
         }
     }
+}
+
+#[test]
+fn file_tool_missing_argument_and_operator_error() {
+    let (missing, request) = run("file_send", json!({"to":"control"}), None);
+    assert_eq!(missing["isError"], true);
+    assert_eq!(missing["content"][0]["text"], "missing argument: path");
+    assert!(request.is_none());
+    let args = json!({"to":"control","path":"doc.pdf"});
+    let (failed, request) = run("file_send", args.clone(), Some(json!({"id":1,"ok":false,"transfers":[],"errors":[{"to":"control:a","error":"Demasiados envíos de Nova en curso"}]})));
+    assert_eq!(failed["isError"], true);
+    assert_eq!(failed["content"][0]["text"], "Demasiados envíos de Nova en curso");
+    assert_eq!(request.unwrap(), json!({"id":1,"actor":"mcp","op":"file","action":"send","brain_token":"test-token","to":"control","path":"doc.pdf"}));
+    let (structured, _) = run("file_send", args.clone(), Some(json!({"id":1,"ok":false,"error":{"code":"invalid","message":"Ruta inválida"}})));
+    assert_eq!(structured["isError"], true); assert_eq!(structured["content"][0]["text"], "invalid: Ruta inválida");
+    let (multiple, _) = run("file_send", args.clone(), Some(json!({"id":1,"ok":false,"transfers":[],"errors":[{"to":"control:a","error":"primero"},{"to":"control:b","error":"segundo"}]})));
+    assert_eq!(multiple["isError"], true); assert_eq!(multiple["content"][0]["text"], "control:a: primero; control:b: segundo");
+    let (success, _) = run("file_send", args, Some(json!({"id":1,"ok":true,"transfers":[{"transfer_id":"x","to":"control:a"}],"errors":[]})));
+    assert_eq!(success["structuredContent"], json!({"transfers":[{"transfer_id":"x","to":"control:a"}],"errors":[]}));
 }
 
 #[test]

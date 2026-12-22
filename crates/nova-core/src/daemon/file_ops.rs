@@ -81,7 +81,6 @@ pub(crate) async fn operator_send(shared: &Shared, state_dir: &Path, value: &ser
             Ok(Ok(id)) => id,
             outcome => {
                 let error=match outcome { Ok(Err(error)) => error, Err(_) => "No se pudo preparar el archivo".into(), Ok(Ok(_)) => unreachable!() };
-                if destination != "control" { return fail(&error); }
                 errors.push(json!({"to":label,"error":error})); continue;
             }
         };
@@ -91,7 +90,7 @@ pub(crate) async fn operator_send(shared: &Shared, state_dir: &Path, value: &ser
             match kind { FilePartyKind::Control => { let _=deliver_to_control(&shared,&state_dir,&transfer_id).await; }, FilePartyKind::Node => { let _=deliver_to_node(&shared,&state_dir,&transfer_id).await; }, FilePartyKind::Core => () }
         });
     }
-    json!({"id":id,"ok":true,"transfers":transfers,"errors":errors})
+    json!({"id":id,"ok":!transfers.is_empty(),"transfers":transfers,"errors":errors})
 }
 
 struct PendingControl { shared: Shared, control: String, id: String, sender: tokio::sync::mpsc::Sender<Envelope> }

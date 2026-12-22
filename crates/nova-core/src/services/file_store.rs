@@ -78,12 +78,19 @@ impl<'a> FileStore<'a> {
         #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
         options.open(&path).map_err(|e| e.to_string())?;
         let result = self.store.transaction(|db| {
+            if o.from.kind == FilePartyKind::Core {
+                let active: i64 = db.conn.query_row("SELECT count(*) FROM file_transfers WHERE from_kind='core' AND state IN ('receiving','received','delivering')", [], |r|r.get(0))?;
+                if active >= 8 { return Ok(false); }
+            }
             db.conn.execute("INSERT INTO file_transfers (id,from_kind,from_id,to_kind,to_id,name,size,sha256,mime,path,conversation,received,state,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,'receiving',?12,?12)", params![o.transfer_id,kind(o.from.kind),o.from.id,kind(o.to.kind),o.to.id,o.name,o.size,o.sha256,o.mime,o.path,o.conversation,now()])?;
             db.append_audit(&NewAuditEntry { ts:now(), actor:format!("{}:{}",kind(o.from.kind),o.from.id.as_deref().unwrap_or("")), action:"file.offer".into(), target_node:None, params_json:serde_json::json!({"name":o.name,"size":o.size,"sha256_prefix":&o.sha256[..12],"from":o.from,"to":o.to}).to_string(), outcome:"accepted".into() })?;
-            Ok(())
+            Ok(true)
         });
-        if let Err(e) = result { let _ = fs::remove_file(path); return Err(e.to_string()); }
-        Ok(0)
+        match result {
+            Ok(true) => Ok(0),
+            Ok(false) => { let _ = fs::remove_file(path); Err("Demasiados envíos de Nova en curso".into()) },
+            Err(e) => { let _ = fs::remove_file(path); Err(e.to_string()) },
+        }
     }
     pub fn chunk(&self, id: &str, offset: u64, data: &str) -> Result<u64, String> {
         let t=self.get(id)?; if t.state != "receiving" { return Err("La transferencia no está recibiendo".into()); }
@@ -428,12 +435,36 @@ mod tests {
         std::fs::write(s.path_of("old").unwrap(),b"leftover").unwrap(); s.cleanup_terminal(100+86400).unwrap(); assert!(!s.path_of("old").unwrap().exists()); assert!(s.path_of("new").unwrap().exists());
     }
     #[test]
-    fn core_sends_are_not_subject_to_sender_limit() {
+    fn core_sends_are_capped_at_eight_active() {
         let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());
         let work=d.path().join("work"); std::fs::create_dir(&work).unwrap(); let path=work.join("test.txt"); std::fs::write(&path,b"x").unwrap();
         let to=FileParty { kind:FilePartyKind::Control,id:Some("control".into()) };
-        let mut ids=Vec::new(); for _ in 0..6 { ids.push(s.stage_local(&path,&work,to.clone(),None).unwrap()); }
-        assert_eq!(ids.len(),6); for id in ids { assert_eq!(s.get(&id).unwrap().state,"received"); }
+        let mut ids=Vec::new(); for _ in 0..8 { ids.push(s.stage_local(&path,&work,to.clone(),None).unwrap()); }
+        assert_eq!(s.stage_local(&path,&work,to.clone(),None).unwrap_err(),"Demasiados envíos de Nova en curso");
+        assert_eq!(s.pending_deliveries(now()).unwrap().len(),8);
+        assert_eq!(std::fs::read_dir(d.path().join("files")).unwrap().count(),8);
+        s.cancel(&ids[0]).unwrap();
+        let replacement=s.stage_local(&path,&work,to,None).unwrap();
+        assert_eq!(s.get(&replacement).unwrap().state,"received");
+    }
+    #[test]
+    fn core_send_limit_is_atomic_across_connections() {
+        let d=tempfile::tempdir().unwrap();
+        let db_path=d.path().join("core.db"); drop(Store::open(&db_path).unwrap());
+        let work=d.path().join("work"); std::fs::create_dir(&work).unwrap(); let path=work.join("test.txt"); std::fs::write(&path,b"x").unwrap();
+        let barrier=std::sync::Arc::new(std::sync::Barrier::new(12));
+        let threads:Vec<_>=(0..12).map(|_| {
+            let dir=d.path().to_owned(); let work=work.clone(); let path=path.clone(); let db_path=db_path.clone(); let barrier=barrier.clone();
+            std::thread::spawn(move || {
+                let db=Store::open(db_path).unwrap(); let s=FileStore::new(&db,&dir);
+                barrier.wait();
+                s.stage_local(&path,&work,FileParty { kind:FilePartyKind::Control,id:Some("control".into()) },None)
+            })
+        }).collect();
+        let results:Vec<_>=threads.into_iter().map(|t|t.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|r|r.is_ok()).count(),8,"{results:?}");
+        assert!(results.iter().filter_map(|r|r.as_ref().err()).all(|e|e=="Demasiados envíos de Nova en curso"),"{results:?}");
+        assert_eq!(std::fs::read_dir(d.path().join("files")).unwrap().count(),8);
     }
     #[test]
     fn sender_limit_counts_active_and_allows_resume_and_other_sender() {
