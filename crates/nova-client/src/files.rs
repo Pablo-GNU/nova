@@ -1,4 +1,7 @@
+use base64::{engine::general_purpose::STANDARD, Engine};
+use nova_proto::{ErrorCode, FileAccept, FileAck, FileReject, FileResult, Message};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use sha2::{Digest, Sha256};
 use std::{fs::{self, OpenOptions}, io::{self, Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, time::{Duration, SystemTime}};
 
@@ -33,6 +36,37 @@ fn suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string(); name.push(suffix); PathBuf::from(name)
 }
 
+fn write_sidecar(side: &Path, meta: &Metadata) -> io::Result<()> {
+    let tmp = suffix(side, ".tmp");
+    fs::write(&tmp, serde_json::to_vec(meta).map_err(io::Error::other)?)?;
+    fs::rename(tmp, side)
+}
+
+fn publish_with(part: &Path, target: &Path, link: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<PathBuf> {
+    loop {
+        let candidate = unique(target);
+        match link(part, &candidate) {
+            Ok(()) => { fs::remove_file(part)?; return Ok(candidate); }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied) => {
+                loop {
+                    let candidate = unique(target);
+                    match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                        Ok(file) => {
+                            drop(file);
+                            if let Err(e) = fs::rename(part, &candidate) { let _ = fs::remove_file(&candidate); return Err(e); }
+                            return Ok(candidate);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Metadata { transfer_id: String, size: u64, sha256: String, received: u64 }
 #[derive(Default)]
@@ -55,7 +89,7 @@ impl Inbound {
                 #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
                 opts.open(&part)?;
                 let m = Metadata { transfer_id: transfer_id.into(), size, sha256: sha256.into(), received: 0 };
-                if let Err(e) = fs::write(&side, serde_json::to_vec(&m).map_err(io::Error::other)?) { let _ = fs::remove_file(&part); return Err(e); }
+                if let Err(e) = write_sidecar(&side, &m) { let _ = fs::remove_file(&part); return Err(e); }
                 m
             }
             Err(e) => return Err(e),
@@ -69,7 +103,7 @@ impl Inbound {
         f.seek(SeekFrom::Start(offset))?;
         if let Err(e) = f.write_all(bytes) { let _ = f.set_len(offset); return Err(e); }
         m.received += bytes.len() as u64;
-        if let Err(e) = fs::write(suffix(&self.target, ".novapart.json"), serde_json::to_vec(&m).map_err(io::Error::other)?) {
+        if let Err(e) = write_sidecar(&suffix(&self.target, ".novapart.json"), m) {
             m.received = offset; let _ = f.set_len(offset); return Err(e);
         }
         Ok(m.received)
@@ -83,15 +117,8 @@ impl Inbound {
             self.cancel()?; return Err(io::Error::other("El archivo llegó dañado"));
         }
         drop(f);
-        let final_path = loop {
-            let candidate = unique(&self.target);
-            match fs::hard_link(&part, &candidate) {
-                Ok(()) => break candidate,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        };
-        fs::remove_file(&part)?; fs::remove_file(suffix(&self.target, ".novapart.json"))?; self.meta = None; Ok(final_path)
+        let final_path = publish_with(&part, &self.target, |from, to| fs::hard_link(from, to))?;
+        fs::remove_file(suffix(&self.target, ".novapart.json"))?; self.meta = None; Ok(final_path)
     }
     pub(crate) fn cancel(&mut self) -> io::Result<()> {
         for path in [suffix(&self.target, ".novapart"), suffix(&self.target, ".novapart.json")] {
@@ -100,6 +127,60 @@ impl Inbound {
         self.meta = None; Ok(())
     }
 }
+
+pub(crate) struct Handler { transfers: HashMap<String, Inbound>, default: Option<PathBuf> }
+impl Handler {
+    pub(crate) fn new() -> Self {
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).or_else(|| if cfg!(windows) { std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()) } else { None });
+        let default = home.map(|h| default_dir(Path::new(&h), cfg!(windows)));
+        if let Some(dir) = &default { clean_stale(dir, Duration::from_secs(24 * 60 * 60)); }
+        Self { transfers: HashMap::new(), default }
+    }
+    pub(crate) fn dispatch(&mut self, message: Message) -> Result<Message, (ErrorCode, String)> {
+        let invalid = |s: String| (ErrorCode::Invalid, s);
+        match message {
+            Message::FileOffer(o) => {
+                let reject = |code: &str, message: String| Message::FileReject(FileReject { transfer_id: o.transfer_id.clone(), code: code.into(), message });
+                if let Some(existing) = self.transfers.get(&o.transfer_id) {
+                    let m = existing.meta.as_ref().expect("active transfer");
+                    let same_target = self.default.as_deref().map_or_else(|| o.path.as_deref().and_then(|p| resolve_target(Some(p), &o.name, Path::new("")).ok()), |dir| resolve_target(o.path.as_deref(), &o.name, dir).ok());
+                    if same_target.as_deref() == Some(existing.target.as_path()) && m.size == o.size && m.sha256.eq_ignore_ascii_case(&o.sha256) {
+                        return Ok(Message::FileAccept(FileAccept { transfer_id: o.transfer_id, offset: m.received }));
+                    }
+                    return Ok(reject("Busy", "transfer already active".into()));
+                }
+                if self.transfers.len() >= 4 { return Ok(reject("Busy", "too many transfers".into())); }
+                if !nova_proto::valid_file_size(o.size) || !nova_proto::valid_file_sha256(&o.sha256) || o.transfer_id.is_empty() { return Ok(reject("Invalid", "invalid offer".into())); }
+                let default = match &self.default { Some(dir) => dir.as_path(), None if o.path.is_some() => Path::new(""), None => return Ok(reject("Invalid", "home directory unavailable".into())) };
+                let target = match resolve_target(o.path.as_deref(), &o.name, default) { Ok(target) => target, Err(e) => return Ok(reject("Invalid", e)) };
+                let mut inbound = Inbound::default();
+                match inbound.begin(&o.transfer_id, o.size, &o.sha256, &target) {
+                    Ok(offset) => { self.transfers.insert(o.transfer_id.clone(), inbound); Ok(Message::FileAccept(FileAccept { transfer_id: o.transfer_id, offset })) }
+                    Err(e) => Ok(reject("Invalid", e.to_string())),
+                }
+            }
+            Message::FileChunk(c) => {
+                let bytes = STANDARD.decode(&c.data).map_err(|e| invalid(e.to_string()))?;
+                if !nova_proto::valid_file_chunk_size(bytes.len()) { return Err(invalid("chunk too large".into())); }
+                let inbound = self.transfers.get_mut(&c.transfer_id).ok_or_else(|| invalid("unknown transfer".into()))?;
+                let offset = inbound.chunk(c.offset, &bytes).map_err(crate::io_error)?;
+                Ok(Message::FileAck(FileAck { transfer_id: c.transfer_id, offset }))
+            }
+            Message::FileDone(d) => {
+                let result = match self.transfers.remove(&d.transfer_id) { Some(mut inbound) => inbound.finish(), None => Err(io::Error::other("unknown transfer")) };
+                let (ok, path, error) = match result { Ok(path) => (true, Some(path.to_string_lossy().into_owned()), None), Err(e) => (false, None, Some(e.to_string())) };
+                Ok(Message::FileResult(FileResult { transfer_id: d.transfer_id, ok, path, error }))
+            }
+            Message::FileCancel(c) => {
+                if let Some(mut inbound) = self.transfers.remove(&c.transfer_id) { inbound.cancel().map_err(crate::io_error)?; }
+                Ok(Message::FileResult(FileResult { transfer_id: c.transfer_id, ok: false, path: None, error: Some("cancelado".into()) }))
+            }
+            _ => Err((ErrorCode::Unsupported, "unsupported request".into())),
+        }
+    }
+}
+
+pub(crate) fn is_file(message: &Message) -> bool { matches!(message, Message::FileOffer(_) | Message::FileChunk(_) | Message::FileDone(_) | Message::FileCancel(_)) }
 
 pub(crate) fn clean_stale(dir: &Path, max_age: Duration) {
     let Ok(entries) = fs::read_dir(dir) else { return; };
@@ -116,6 +197,24 @@ mod tests {
     use std::{fs, time::Duration};
     use tempfile::tempdir;
     const HASH: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    #[test]
+    fn fallback_reserves_unique_name() {
+        let t = tempdir().unwrap(); let target = t.path().join("file.txt"); let part = t.path().join("part");
+        fs::write(&target, b"existing").unwrap(); fs::write(&part, b"new").unwrap();
+        let path = publish_with(&part, &target, |_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied))).unwrap();
+        assert_eq!(path, t.path().join("file (1).txt")); assert_eq!(fs::read(path).unwrap(), b"new"); assert_eq!(fs::read(target).unwrap(), b"existing"); assert!(!part.exists());
+    }
+    #[test]
+    fn sidecar_update_failure_preserves_metadata_and_partial() {
+        let t = tempdir().unwrap(); let target = t.path().join("file");
+        let mut r = Inbound::default(); r.begin("id", 5, HASH, &target).unwrap();
+        let side = suffix(&target, ".novapart.json");
+        let before = fs::read(&side).unwrap();
+        fs::create_dir(suffix(&side, ".tmp")).unwrap();
+        assert!(r.chunk(0, b"he").is_err());
+        assert_eq!(fs::read(&side).unwrap(), before);
+        assert_eq!(fs::metadata(suffix(&target, ".novapart")).unwrap().len(), 0);
+    }
     #[test]
     fn paths() {
         let t = tempdir().unwrap();

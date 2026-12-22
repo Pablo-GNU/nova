@@ -37,6 +37,7 @@ pub struct Handler {
     running: Running,
     node: String,
     transfers: Transfers,
+    files: Arc<Mutex<files::Handler>>,
     idle: Duration,
     limits: NodeLimits,
     critical_attention: Arc<Mutex<VecDeque<String>>>,
@@ -56,6 +57,7 @@ impl Handler {
             running: Arc::new(Mutex::new(HashMap::new())),
             node: node.into(),
             transfers: Arc::new(Mutex::new(HashMap::new())),
+            files: Arc::new(Mutex::new(files::Handler::new())),
             critical_attention: Arc::new(Mutex::new(VecDeque::new())),
             desktop: Arc::new(Mutex::new(desktop::DesktopSessions::new(desktop::default_backend()))),
             desktop_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -161,7 +163,12 @@ impl Handler {
         if self.handle_exec(&reference, &envelope).await {
             return;
         }
-        let result = if sessions::is_session(&envelope.message) {
+        let result = if files::is_file(&envelope.message) {
+            let files = self.files.clone();
+            tokio::task::spawn_blocking(move || files.lock().expect("file mutex poisoned").dispatch(envelope.message))
+                .await.map_err(|e| (ErrorCode::Internal, e.to_string()))
+                .and_then(|result| result).map(|message| vec![message])
+        } else if sessions::is_session(&envelope.message) {
             sessions::dispatch(envelope.message)
                 .await
                 .map(|message| vec![message])
