@@ -30,6 +30,11 @@ impl<'a> FileStore<'a> {
         self.store.conn.execute("INSERT INTO file_fetches (id,node_id,to_kind,to_id,dest_path) VALUES (?1,?2,?3,?4,?5)", params![transfer_id,node_id,kind(to.kind),to.id,dest_path]).map_err(|e| e.to_string())?;
         Ok(())
     }
+    pub(crate) fn unregister_fetch(&self, transfer_id: &str) -> Result<(), String> {
+        self.store.guard_write().map_err(|e| e.to_string())?;
+        self.store.conn.execute("DELETE FROM file_fetches WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM file_transfers WHERE id=?1)", [transfer_id]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
     pub fn offer(&self, o: &FileOffer, sender: FileParty) -> Result<u64, String> {
         self.path_of(&o.transfer_id)?;
         if !valid_file_size(o.size) || !valid_file_name(&o.name) || !valid_file_sha256(&o.sha256) || !valid_file_party(&o.from) || !valid_file_party(&o.to) || o.from != sender { return Err("Metadatos de archivo inválidos".into()); }
@@ -56,7 +61,7 @@ impl<'a> FileStore<'a> {
         }
         self.store.guard_write().map_err(|e| e.to_string())?;
         let active: i64 = self.store.conn.query_row("SELECT count(*) FROM file_transfers WHERE from_kind=?1 AND from_id IS ?2 AND state IN ('receiving','received','delivering')", params![kind(o.from.kind),o.from.id], |r|r.get(0)).map_err(|e|e.to_string())?;
-        if active >= 4 { return Err("Demasiados archivos en curso".into()); }
+        if o.from.kind != FilePartyKind::Core && active >= 4 { return Err("Demasiados archivos en curso".into()); }
         let dir = self.dir.join("files");
         #[cfg(unix)] {
             use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -184,12 +189,20 @@ impl<'a> FileStore<'a> {
         Ok(id)
     }
     pub fn take_attachment(&self, transfer_id: &str, control_id: &str, conversation: &str, work_dir: &Path) -> Result<Attachment, String> {
-        self.take_attachment_inner(transfer_id, control_id, conversation, work_dir).map_err(|_| "Adjunto no válido".into())
+        let sender=FileParty { kind:FilePartyKind::Control,id:Some(control_id.into()) };
+        self.take_attachment_inner(transfer_id, &sender, conversation, work_dir).map_err(|_| "Adjunto no válido".into())
     }
-    fn take_attachment_inner(&self, transfer_id: &str, control_id: &str, conversation: &str, work_dir: &Path) -> Result<Attachment, String> {
+    pub(crate) fn take_fetched_attachment(&self, transfer_id: &str, work_dir: &Path) -> Result<Option<Attachment>, String> {
+        let t=self.get(transfer_id)?;
+        if t.offer.to.kind != FilePartyKind::Core || t.offer.from.kind != FilePartyKind::Node { return Ok(None); }
+        let registered: bool=self.store.conn.query_row("SELECT EXISTS(SELECT 1 FROM file_fetches WHERE id=?1 AND node_id=?2 AND to_kind='core')",params![transfer_id,t.offer.from.id],|r|r.get(0)).map_err(|e|e.to_string())?;
+        if !registered { return Ok(None); }
+        self.take_attachment_inner(transfer_id, &t.offer.from, "inbox", work_dir).map(Some)
+    }
+    fn take_attachment_inner(&self, transfer_id: &str, sender: &FileParty, conversation: &str, work_dir: &Path) -> Result<Attachment, String> {
         if conversation.is_empty() || conversation.len()>128 || conversation=="." || conversation==".." || !conversation.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'|b'.')) { return Err("conversation".into()); }
         let t=self.get(transfer_id)?;
-        if t.state != "received" || t.offer.to.kind != FilePartyKind::Core || t.offer.from.kind != FilePartyKind::Control || t.offer.from.id.as_deref() != Some(control_id) || !valid_file_name(&t.offer.name) { return Err("transfer".into()); }
+        if t.state != "received" || t.offer.to.kind != FilePartyKind::Core || &t.offer.from != sender || !valid_file_name(&t.offer.name) { return Err("transfer".into()); }
         self.store.guard_write().map_err(|e|e.to_string())?;
         let source=self.path_of(transfer_id)?;
         let image_b64=if matches!(t.offer.mime.as_str(),"image/png"|"image/jpeg"|"image/gif"|"image/webp") && t.offer.size <= 5*1024*1024 { Some(STANDARD.encode(fs::read(&source).map_err(|e|e.to_string())?)) } else { None };
@@ -375,6 +388,14 @@ mod tests {
         let expired=s.expire(100+86400,86400).unwrap(); assert_eq!(expired.len(),1); assert_eq!(expired[0].offer.transfer_id,"receiving"); assert_eq!(expired[0].state,"expired");
         assert_eq!(s.get("delivering").unwrap().state,"delivering"); assert!(s.path_of("delivering").unwrap().exists());
         std::fs::write(s.path_of("old").unwrap(),b"leftover").unwrap(); s.cleanup_terminal(100+86400).unwrap(); assert!(!s.path_of("old").unwrap().exists()); assert!(s.path_of("new").unwrap().exists());
+    }
+    #[test]
+    fn core_sends_are_not_subject_to_sender_limit() {
+        let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());
+        let work=d.path().join("work"); std::fs::create_dir(&work).unwrap(); let path=work.join("test.txt"); std::fs::write(&path,b"x").unwrap();
+        let to=FileParty { kind:FilePartyKind::Control,id:Some("control".into()) };
+        let mut ids=Vec::new(); for _ in 0..6 { ids.push(s.stage_local(&path,&work,to.clone(),None).unwrap()); }
+        assert_eq!(ids.len(),6); for id in ids { assert_eq!(s.get(&id).unwrap().state,"received"); }
     }
     #[test]
     fn sender_limit_counts_active_and_allows_resume_and_other_sender() {

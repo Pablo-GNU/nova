@@ -159,7 +159,7 @@ async fn operator_sends_workspace_file_to_control() {
                 Message::FileDone(d)=>Message::FileResult(FileResult { transfer_id:d.transfer_id,ok:true,path:Some("/inbox/doc.pdf".into()),error:None }),
                 _=>continue,
             };
-            let done=matches!(reply,Message::FileResult(_)); control.send(&Envelope::new("reply","control",Some(envelope.id),reply)).await.unwrap(); if done { return bytes; }
+            let done=matches!(reply,Message::FileResult(_)); control.send(&Envelope::new("reply","control",Some(envelope.id),reply)).await.unwrap(); if done { return (bytes, control); }
         }
     });
     let mut socket=tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
@@ -167,9 +167,44 @@ async fn operator_sends_workspace_file_to_control() {
     socket.write_all(format!("{request}\n").as_bytes()).await.unwrap(); let mut line=String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
     let response:serde_json::Value=serde_json::from_str(&line).unwrap(); assert_eq!(response["ok"],true,"{response}");
     let transfers=response["transfers"].as_array().unwrap(); assert_eq!(transfers.len(),1); assert_eq!(transfers[0]["to"],"control:control");
-    let id=transfers[0]["transfer_id"].as_str().unwrap(); assert_eq!(receiver.await.unwrap(),b"hello");
+    let id=transfers[0]["transfer_id"].as_str().unwrap(); let (received,mut control)=receiver.await.unwrap(); assert_eq!(received,b"hello");
     let db=rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
     tokio::time::timeout(Duration::from_secs(5),async { loop { let state:String=db.query_row("SELECT state FROM file_transfers WHERE id=?1",[id],|r|r.get(0)).unwrap(); if state=="delivered" { break; } tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+    let mut node=connect_node(&tmp,&_store,&server).await;
+    let mut socket=tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+    let request=serde_json::json!({"id":8,"op":"file","actor":"mcp","action":"fetch","node":"node","path":"/source/doc.pdf","to":"nova","brain_token":token});
+    socket.write_all(format!("{request}\n").as_bytes()).await.unwrap(); let mut line=String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+    let response:serde_json::Value=serde_json::from_str(&line).unwrap(); assert_eq!(response["ok"],true,"{response}");
+    let transfers=response["transfers"].as_array().unwrap(); assert_eq!(transfers.len(),1); assert_eq!(transfers[0]["to"],"nova");
+    let id=transfers[0]["transfer_id"].as_str().unwrap().to_owned();
+    let fetch=loop { if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(5),node.next()).await.unwrap().unwrap() { if let Message::FileFetch(f)=e.message { break f; } } };
+    assert_eq!(fetch.transfer_id,id); assert_eq!(fetch.path,"/source/doc.pdf"); assert_eq!(fetch.to,FileParty { kind:FilePartyKind::Core,id:None }); assert_eq!(fetch.dest_path,None);
+    let data=b"fetched"; let mut upload=offer(&id,data); upload.from=FileParty { kind:FilePartyKind::Node,id:Some("node".into()) };
+    assert!(matches!(call_as(&mut node,"node","fetch-offer",Message::FileOffer(upload)).await,Message::FileAccept(_)));
+    assert!(matches!(call_as(&mut node,"node","fetch-chunk",Message::FileChunk(FileChunk { transfer_id:id.clone(),offset:0,data:STANDARD.encode(data) })).await,Message::FileAck(_)));
+    assert!(matches!(call_as(&mut node,"node","fetch-done",Message::FileDone(FileDone { transfer_id:id.clone() })).await,Message::FileResult(FileResult { ok:true,.. })));
+    assert_eq!(std::fs::read(work.join("attachments/inbox/test.pdf")).unwrap(),data);
+    let state:String=db.query_row("SELECT state FROM file_transfers WHERE id=?1",[&id],|r|r.get(0)).unwrap(); assert_eq!(state,"delivered");
+    let mut control_b=connect_control_b(&tmp,&_store,&server).await;
+    assert!(matches!(call_as(&mut control_b,"control-b","ready-b",Message::ControlAttentionList(ControlAttentionList { all:None })).await,Message::ControlAttentionListResult(_)));
+    let mut socket=tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+    let request=serde_json::json!({"id":9,"op":"file","actor":"mcp","action":"fetch","node":"node","path":"/source/doc.pdf","to":"control","brain_token":token});
+    socket.write_all(format!("{request}\n").as_bytes()).await.unwrap(); let mut line=String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+    let response:serde_json::Value=serde_json::from_str(&line).unwrap(); assert_eq!(response["ok"],true,"{response}"); assert_eq!(response["errors"],serde_json::json!([]));
+    let transfers=response["transfers"].as_array().unwrap(); assert_eq!(transfers.len(),2); assert_eq!(transfers[0]["to"],"control:control"); assert_eq!(transfers[1]["to"],"control:control-b");
+    for entry in transfers { let fetched=loop { if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(5),node.next()).await.unwrap().unwrap() { if let Message::FileFetch(f)=e.message { break f; } } }; assert_eq!(fetched.transfer_id,entry["transfer_id"].as_str().unwrap()); assert_eq!(fetched.to.id.as_deref(),entry["to"].as_str().unwrap().strip_prefix("control:")); }
+    let mut socket=tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+    let request=serde_json::json!({"id":10,"op":"file","actor":"mcp","action":"send","to":"control","path":"missing.pdf","brain_token":token});
+    socket.write_all(format!("{request}\n").as_bytes()).await.unwrap(); let mut line=String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+    let response:serde_json::Value=serde_json::from_str(&line).unwrap(); assert_eq!(response["ok"],true); assert_eq!(response["transfers"],serde_json::json!([]));
+    let errors=response["errors"].as_array().unwrap(); assert_eq!(errors.len(),2); assert_eq!(errors[0]["to"],"control:control"); assert_eq!(errors[1]["to"],"control:control-b"); assert!(errors.iter().all(|e|e["error"].as_str().is_some_and(|s|!s.is_empty())));
+    let count_before:i64=db.query_row("SELECT count(*) FROM file_fetches",[],|r|r.get(0)).unwrap();
+    let mut socket=tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+    let request=serde_json::json!({"id":11,"op":"file","actor":"mcp","action":"fetch","node":"missing","path":"/source/doc.pdf","to":"nova","brain_token":token});
+    socket.write_all(format!("{request}\n").as_bytes()).await.unwrap(); let mut line=String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+    let response:serde_json::Value=serde_json::from_str(&line).unwrap(); assert_eq!(response["transfers"],serde_json::json!([])); assert_eq!(response["errors"].as_array().unwrap().len(),1);
+    let count_after:i64=db.query_row("SELECT count(*) FROM file_fetches",[],|r|r.get(0)).unwrap(); assert_eq!(count_after,count_before);
+    let _=&mut control;
     server.shutdown().await;
 }
 

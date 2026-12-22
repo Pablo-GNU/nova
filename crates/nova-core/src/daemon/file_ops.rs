@@ -23,12 +23,16 @@ pub(crate) async fn operator_send(shared: &Shared, state_dir: &Path, value: &ser
     use serde_json::json;
     let id = value.get("id").cloned().unwrap_or_default();
     let fail = |message: &str| json!({"id":id,"ok":false,"error":{"code":"invalid","message":message}});
-    if value["action"] != "send" { return fail("Operación de archivo no disponible"); }
+    let fetch = match value["action"].as_str() { Some("send") => false, Some("fetch") => true, _ => return fail("Operación de archivo no disponible") };
     let Some(path) = value["path"].as_str().filter(|s| !s.is_empty()) else { return fail("Ruta inválida"); };
-    if Path::new(path).is_absolute() { return fail("Ruta fuera del espacio de Nova"); }
+    if !fetch && Path::new(path).is_absolute() { return fail("Ruta fuera del espacio de Nova"); }
+    if fetch && !nova_proto::valid_file_path(path) { return fail("Ruta inválida"); }
+    let node = if fetch { match value["node"].as_str().filter(|s| !s.is_empty()) { Some(node) => node, None => return fail("Nodo inválido") } } else { "" };
     let dest_path = match value.get("dest_path") { None => None, Some(serde_json::Value::String(s)) => Some(s.clone()), _ => return fail("Ruta de destino inválida") };
     let Some(destination) = value["to"].as_str() else { return fail("Destino inválido"); };
-    let destinations: Vec<FileParty> = if destination == "control" {
+    let destinations: Vec<FileParty> = if fetch && destination == "nova" {
+        vec![FileParty { kind:FilePartyKind::Core,id:None }]
+    } else if destination == "control" {
         let guard = match shared.lock() { Ok(guard) => guard, Err(_) => return fail("Almacenamiento no disponible") };
         let mut ids: Vec<_> = guard.7.iter().filter(|(_, entry)| !entry.sender.is_closed()).map(|(id,_)| id.clone()).collect(); ids.sort();
         ids.into_iter().map(|id| FileParty { kind:FilePartyKind::Control,id:Some(id) }).collect()
@@ -41,21 +45,52 @@ pub(crate) async fn operator_send(shared: &Shared, state_dir: &Path, value: &ser
     let work = state_dir.join("brain/root/work");
     let path = work.join(path);
     let mut transfers = Vec::new();
+    let mut errors = Vec::new();
     for to in destinations {
+        let label = match to.kind { FilePartyKind::Core => "nova".to_owned(), FilePartyKind::Control => format!("control:{}",to.id.as_deref().unwrap_or("")), FilePartyKind::Node => format!("node:{}",to.id.as_deref().unwrap_or("")) };
+        if fetch {
+            let mut random=[0u8;16];
+            if getrandom::fill(&mut random).is_err() { errors.push(json!({"to":label,"error":"No se pudo generar el identificador"})); continue; }
+            let transfer_id: String=random.iter().map(|b|format!("{b:02x}")).collect();
+            let registered = match shared.lock() { Ok(guard) => FileStore::new(&guard.0,state_dir).register_fetch(&transfer_id,node,&to,dest_path.as_deref()), Err(_) => Err("Almacenamiento no disponible".into()) };
+            if let Err(error)=registered { errors.push(json!({"to":label,"error":error})); continue; }
+            let message=Message::FileFetch(nova_proto::FileFetch { transfer_id:transfer_id.clone(),path:value["path"].as_str().unwrap().into(),to:to.clone(),dest_path:dest_path.clone() });
+            let envelope=Envelope::new(transfer_id.clone(),node,None,message);
+            let dispatch_request=DispatchRequest { task_id:transfer_id.clone(),node_id:node.into(),kind:"file.fetch".into(),request_json:serde_json::to_string(&envelope).expect("serialize file fetch"),queue_ttl_secs:None };
+            match dispatch(shared,dispatch_request,envelope,"core").await {
+                Ok(result) if matches!(result.outcome,Dispatch::Deliver(_)) => {
+                    if let Some(mut subscriber)=result.subscriber { tokio::spawn(async move { let _=tokio::time::timeout(Duration::from_secs(30),subscriber.recv()).await; }); }
+                    transfers.push(json!({"transfer_id":transfer_id,"to":label}));
+                },
+                outcome => {
+                    let mut error=match outcome { Ok(_) => "offline".to_owned(), Err(error) => error.to_string() };
+                    let cleanup=match shared.lock() { Ok(guard) => FileStore::new(&guard.0,state_dir).unregister_fetch(&transfer_id), Err(_) => Err("Almacenamiento no disponible".into()) };
+                    if let Err(cleanup)=cleanup { error=format!("{error}; no se pudo retirar la autorización: {cleanup}"); }
+                    errors.push(json!({"to":label,"error":error}));
+                },
+            }
+            continue;
+        }
         let dir = state_dir.to_path_buf(); let work = work.clone(); let path = path.clone(); let target = to.clone(); let dest = dest_path.clone();
         let staged = tokio::task::spawn_blocking(move || {
             let store = crate::storage::Store::open(dir.join("core.db")).map_err(|e| e.to_string())?;
             FileStore::new(&store, &dir).stage_local(&path, &work, target, dest)
         }).await;
-        let transfer_id = match staged { Ok(Ok(id)) => id, Ok(Err(error)) => return fail(&error), Err(_) => return fail("No se pudo preparar el archivo") };
-        let label = format!("{}:{}",if to.kind == FilePartyKind::Control { "control" } else { "node" },to.id.as_deref().unwrap_or(""));
+        let transfer_id = match staged {
+            Ok(Ok(id)) => id,
+            outcome => {
+                let error=match outcome { Ok(Err(error)) => error, Err(_) => "No se pudo preparar el archivo".into(), Ok(Ok(_)) => unreachable!() };
+                if destination != "control" { return fail(&error); }
+                errors.push(json!({"to":label,"error":error})); continue;
+            }
+        };
         transfers.push(json!({"transfer_id":transfer_id,"to":label}));
         let shared=shared.clone(); let state_dir=state_dir.to_path_buf(); let kind=to.kind;
         tokio::spawn(async move {
             match kind { FilePartyKind::Control => { let _=deliver_to_control(&shared,&state_dir,&transfer_id).await; }, FilePartyKind::Node => { let _=deliver_to_node(&shared,&state_dir,&transfer_id).await; }, FilePartyKind::Core => () }
         });
     }
-    json!({"id":id,"ok":true,"transfers":transfers})
+    json!({"id":id,"ok":true,"transfers":transfers,"errors":errors})
 }
 
 struct PendingControl { shared: Shared, control: String, id: String, sender: tokio::sync::mpsc::Sender<Envelope> }

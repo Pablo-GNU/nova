@@ -1145,7 +1145,9 @@ fn file_request(shared: &Shared, dir: &std::path::Path, sender: nova_proto::File
             // file_request itself runs in spawn_blocking at both call sites.
             let valid = crate::services::file_store::FileStore::verify_done(dir, &transfer)?;
             let guard = shared.lock().map_err(|_| "Almacenamiento no disponible".to_string())?;
-            return Ok(result(&v.transfer_id, crate::services::file_store::FileStore::new(&guard.0, dir).finish_done(&transfer, valid).err()));
+            let store = crate::services::file_store::FileStore::new(&guard.0, dir);
+            let done = store.finish_done(&transfer, valid).and_then(|_| store.take_fetched_attachment(&v.transfer_id, &dir.join("brain/root/work")).map(|_| ()));
+            return Ok(result(&v.transfer_id, done.err()));
         }
         let guard = shared.lock().map_err(|_| "Almacenamiento no disponible".to_string())?;
         let store = crate::services::file_store::FileStore::new(&guard.0, dir);
