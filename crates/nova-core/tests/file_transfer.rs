@@ -212,7 +212,7 @@ static PREVIEW_SUCCESS_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic
 static PREVIEW_FAILURE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 fn preview_success(input: &std::path::Path, work: &std::path::Path, timeout: Duration) -> Result<std::path::PathBuf, String> {
     PREVIEW_SUCCESS_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(input.file_name().unwrap(), "report.docx");
+    assert_eq!(input.file_name().unwrap(), "input.docx");
     assert_eq!(std::fs::read(input).unwrap(), b"office document");
     assert_eq!(timeout, Duration::from_secs(60));
     let dir = work.join("fake-conversion");

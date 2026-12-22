@@ -175,15 +175,18 @@ fn prepare_preview(state_dir: &Path, offer: &nova_proto::FileOffer) -> Result<St
     #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
     builder.create(&input_dir).map_err(|e| e.to_string())?;
     let _input_guard = PreviewDir(input_dir.clone());
-    let input = input_dir.join(&offer.name);
+    let extension = Path::new(&offer.name).extension().and_then(|s| s.to_str()).ok_or("invalid preview name")?;
+    let input = input_dir.join(format!("input.{extension}"));
     std::fs::copy(source, &input).map_err(|e| e.to_string())?;
+    let output_dir = work.join(format!("output-{suffix}"));
+    builder.create(&output_dir).map_err(|e| e.to_string())?;
+    let _output_guard = PreviewDir(output_dir.clone());
     let converter = office_preview::delivery_converter(&work);
-    let pdf = converter(&input, &work, Duration::from_secs(60))?;
+    let pdf = converter(&input, &output_dir, Duration::from_secs(60))?;
     let parent = pdf.parent().ok_or("invalid preview path")?;
-    let canonical_work = std::fs::canonicalize(&work).map_err(|e| e.to_string())?;
+    let canonical_work = std::fs::canonicalize(&output_dir).map_err(|e| e.to_string())?;
     let canonical_parent = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
     if canonical_parent.parent() != Some(canonical_work.as_path()) { return Err("invalid preview path".into()); }
-    let _pdf_guard = PreviewDir(canonical_parent);
     let stem = Path::new(&offer.name).file_stem().and_then(|s| s.to_str()).ok_or("invalid preview name")?;
     let name = format!("{stem}.vista-previa.pdf");
     store.stage_core_preview(&pdf, &work, offer.to.clone(), &id, &name)
@@ -202,7 +205,8 @@ async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kin
         let dir = state_dir.to_path_buf(); let original = offer.clone();
         match tokio::task::spawn_blocking(move || prepare_preview(&dir, &original)).await {
             Ok(Ok(id)) => Some(id),
-            _ => { eprintln!("office preview failed"); None }
+            Ok(Err(err)) => { eprintln!("office preview failed: {err}"); None },
+            Err(err) => { eprintln!("office preview failed: {err}"); None }
         }
     } else { None };
     let result: Result<String, DeliveryError> = async {
