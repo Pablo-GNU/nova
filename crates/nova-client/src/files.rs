@@ -3,7 +3,7 @@ use nova_proto::{ErrorCode, FileAccept, FileAck, FileReject, FileResult, Message
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use sha2::{Digest, Sha256};
-use std::{fs::{self, OpenOptions}, io::{self, Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, time::{Duration, SystemTime}};
+use std::{fs::{self, OpenOptions}, io::{self, Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
 
 pub(crate) fn default_dir(home: &Path, windows: bool) -> PathBuf {
     if windows { home.join("Documents").join("Nova").join("Recibidos") } else { home.join("Nova").join("Recibidos") }
@@ -69,22 +69,35 @@ fn publish_with(part: &Path, target: &Path, link: impl Fn(&Path, &Path) -> io::R
 
 #[derive(Serialize, Deserialize)]
 struct Metadata { transfer_id: String, size: u64, sha256: String, received: u64 }
-#[derive(Default)]
-pub(crate) struct Inbound { target: PathBuf, meta: Option<Metadata> }
+pub(crate) struct Inbound { target: PathBuf, meta: Option<Metadata>, last_activity: Instant }
+impl Default for Inbound {
+    fn default() -> Self { Self { target: PathBuf::new(), meta: None, last_activity: Instant::now() } }
+}
 impl Inbound {
     pub(crate) fn begin(&mut self, transfer_id: &str, size: u64, sha256: &str, target: &Path) -> io::Result<u64> {
         if self.meta.is_some() { return Err(io::Error::other("transfer already active")); }
         if let Some(parent) = target.parent() { fs::create_dir_all(parent)?; }
         let part = suffix(target, ".novapart"); let side = suffix(target, ".novapart.json");
-        let meta = match fs::read(&side) {
+        let existing = match fs::read(&side) {
             Ok(bytes) => {
                 let m: Metadata = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-                if m.transfer_id != transfer_id || m.size != size || !m.sha256.eq_ignore_ascii_case(sha256) || m.received > size || fs::metadata(&part)?.len() != m.received {
-                    return Err(io::Error::other("incompatible partial transfer"));
+                if m.transfer_id != transfer_id || m.size != size || !m.sha256.eq_ignore_ascii_case(sha256) {
+                    fs::remove_file(&part)?;
+                    fs::remove_file(&side)?;
+                    None
+                } else {
+                    if m.received > size || fs::metadata(&part)?.len() != m.received {
+                        return Err(io::Error::other("incompatible partial transfer"));
+                    }
+                    Some(m)
                 }
-                m
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let meta = match existing {
+            Some(m) => m,
+            None => {
                 let mut opts = OpenOptions::new(); opts.write(true).create_new(true);
                 #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
                 opts.open(&part)?;
@@ -92,7 +105,6 @@ impl Inbound {
                 if let Err(e) = write_sidecar(&side, &m) { let _ = fs::remove_file(&part); return Err(e); }
                 m
             }
-            Err(e) => return Err(e),
         };
         let received = meta.received; self.target = target.to_path_buf(); self.meta = Some(meta); Ok(received)
     }
@@ -140,12 +152,15 @@ impl Handler {
         let invalid = |s: String| (ErrorCode::Invalid, s);
         match message {
             Message::FileOffer(o) => {
+                self.transfers.retain(|_, transfer| transfer.last_activity.elapsed() < Duration::from_secs(10 * 60));
                 let reject = |code: &str, message: String| Message::FileReject(FileReject { transfer_id: o.transfer_id.clone(), code: code.into(), message });
                 if let Some(existing) = self.transfers.get(&o.transfer_id) {
                     let m = existing.meta.as_ref().expect("active transfer");
                     let same_target = self.default.as_deref().map_or_else(|| o.path.as_deref().and_then(|p| resolve_target(Some(p), &o.name, Path::new("")).ok()), |dir| resolve_target(o.path.as_deref(), &o.name, dir).ok());
                     if same_target.as_deref() == Some(existing.target.as_path()) && m.size == o.size && m.sha256.eq_ignore_ascii_case(&o.sha256) {
-                        return Ok(Message::FileAccept(FileAccept { transfer_id: o.transfer_id, offset: m.received }));
+                        let offset = m.received;
+                        self.transfers.get_mut(&o.transfer_id).expect("active transfer").last_activity = Instant::now();
+                        return Ok(Message::FileAccept(FileAccept { transfer_id: o.transfer_id, offset }));
                     }
                     return Ok(reject("Busy", "transfer already active".into()));
                 }
@@ -153,6 +168,7 @@ impl Handler {
                 if !nova_proto::valid_file_size(o.size) || !nova_proto::valid_file_sha256(&o.sha256) || o.transfer_id.is_empty() { return Ok(reject("Invalid", "invalid offer".into())); }
                 let default = match &self.default { Some(dir) => dir.as_path(), None if o.path.is_some() => Path::new(""), None => return Ok(reject("Invalid", "home directory unavailable".into())) };
                 let target = match resolve_target(o.path.as_deref(), &o.name, default) { Ok(target) => target, Err(e) => return Ok(reject("Invalid", e)) };
+                if self.transfers.values().any(|inbound| inbound.target == target) { return Ok(reject("Busy", "transfer already active".into())); }
                 let mut inbound = Inbound::default();
                 match inbound.begin(&o.transfer_id, o.size, &o.sha256, &target) {
                     Ok(offset) => { self.transfers.insert(o.transfer_id.clone(), inbound); Ok(Message::FileAccept(FileAccept { transfer_id: o.transfer_id, offset })) }
@@ -164,6 +180,7 @@ impl Handler {
                 if !nova_proto::valid_file_chunk_size(bytes.len()) { return Err(invalid("chunk too large".into())); }
                 let inbound = self.transfers.get_mut(&c.transfer_id).ok_or_else(|| invalid("unknown transfer".into()))?;
                 let offset = inbound.chunk(c.offset, &bytes).map_err(crate::io_error)?;
+                inbound.last_activity = Instant::now();
                 Ok(Message::FileAck(FileAck { transfer_id: c.transfer_id, offset }))
             }
             Message::FileDone(d) => {
@@ -180,17 +197,22 @@ impl Handler {
     }
 }
 
+struct ReplyGuard<'a> { handler: &'a crate::Handler, id: String }
+impl Drop for ReplyGuard<'_> {
+    fn drop(&mut self) { self.handler.file_replies.lock().expect("file replies mutex poisoned").remove(&self.id); }
+}
+
 async fn request(handler: &crate::Handler, message: Message) -> Result<Message, String> {
     let mut envelope = handler.reply("", message);
     envelope.r#ref = None;
     let id = envelope.id.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     handler.file_replies.lock().expect("file replies mutex poisoned").insert(id.clone(), tx);
+    let _guard = ReplyGuard { handler, id };
     let result = tokio::time::timeout(Duration::from_secs(30), async {
         handler.outbound.send(envelope).await.map_err(|_| "Conexión cerrada".to_string())?;
         rx.await.map_err(|_| "Conexión cerrada".to_string())
     }).await.unwrap_or_else(|_| Err("Tiempo de espera agotado".into()));
-    handler.file_replies.lock().expect("file replies mutex poisoned").remove(&id);
     result
 }
 
@@ -248,6 +270,7 @@ async fn send_file_inner(handler: &crate::Handler, fetch: nova_proto::FileFetch)
         Message::FileReject(r) if r.transfer_id == id => return Err(r.message),
         _ => return Err("Respuesta de archivo inválida".into()),
     };
+    let result: Result<FileResult, String> = async {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let mut file = tokio::fs::File::from_std(file);
     file.seek(SeekFrom::Start(offset)).await.map_err(|e| e.to_string())?;
@@ -266,6 +289,14 @@ async fn send_file_inner(handler: &crate::Handler, fetch: nova_proto::FileFetch)
         Message::FileResult(result) if result.transfer_id == id => Ok(result),
         _ => Err("Respuesta de archivo inválida".into()),
     }
+    }.await;
+    if result.as_ref().map_or(true, |r| !r.ok) {
+        let reason = result.as_ref().err().cloned().or_else(|| result.as_ref().ok().and_then(|r| r.error.clone())).unwrap_or_else(|| "cancelado".into());
+        let mut envelope = handler.reply("", Message::FileCancel(nova_proto::FileCancel { transfer_id: id, reason }));
+        envelope.r#ref = None;
+        let _ = handler.outbound.send(envelope).await;
+    }
+    result
 }
 
 pub(crate) fn is_file(message: &Message) -> bool { matches!(message, Message::FileOffer(_) | Message::FileChunk(_) | Message::FileDone(_) | Message::FileCancel(_)) }
@@ -285,6 +316,68 @@ mod tests {
     use std::{fs, time::Duration};
     use tempfile::tempdir;
     const HASH: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    #[test]
+    fn stale_partial_is_replaced_but_active_target_is_protected() {
+        let t = tempdir().unwrap(); let target = t.path().join("file");
+        let mut old = Inbound::default(); old.begin("old", 5, HASH, &target).unwrap();
+        old.chunk(0, b"he").unwrap(); drop(old);
+        let mut fresh = Inbound::default();
+        assert_eq!(fresh.begin("new", 5, HASH, &target).unwrap(), 0);
+        assert_eq!(fs::read(suffix(&target, ".novapart")).unwrap(), b"");
+        fresh.cancel().unwrap();
+
+        let mut handler = Handler { transfers: HashMap::new(), default: Some(t.path().to_path_buf()) };
+        let make_offer = |id: &str| Message::FileOffer(nova_proto::FileOffer { transfer_id: id.into(), name: "file".into(), size: 5, sha256: HASH.into(), mime: "text/plain".into(), from: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Core, id: None }, to: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Node, id: None }, path: None, conversation: None });
+        assert!(matches!(handler.dispatch(make_offer("active")).unwrap(), Message::FileAccept(_)));
+        assert!(matches!(handler.dispatch(make_offer("other")).unwrap(), Message::FileReject(_)));
+        assert!(matches!(handler.dispatch(make_offer("active")).unwrap(), Message::FileAccept(_)));
+    }
+    #[test]
+    fn idle_offers_free_slots_and_keep_partial_for_resume() {
+        let t = tempdir().unwrap();
+        let mut handler = Handler { transfers: HashMap::new(), default: Some(t.path().to_path_buf()) };
+        let offer = |id: &str| Message::FileOffer(nova_proto::FileOffer { transfer_id: id.into(), name: id.into(), size: 5, sha256: HASH.into(), mime: "text/plain".into(), from: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Core, id: None }, to: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Node, id: None }, path: None, conversation: None });
+        for id in ["a", "b", "c", "d"] { assert!(matches!(handler.dispatch(offer(id)).unwrap(), Message::FileAccept(_))); }
+        handler.transfers.get_mut("a").unwrap().chunk(0, b"he").unwrap();
+        handler.transfers.get_mut("a").unwrap().last_activity = Instant::now() - Duration::from_secs(601);
+        assert!(matches!(handler.dispatch(offer("e")).unwrap(), Message::FileAccept(_)));
+        assert_eq!(fs::read(t.path().join("a.novapart")).unwrap(), b"he");
+        handler.transfers.remove("b");
+        assert!(matches!(handler.dispatch(offer("a")).unwrap(), Message::FileAccept(a) if a.offset == 2));
+    }
+    #[tokio::test]
+    async fn sender_cancels_after_accepted_transfer_fails() {
+        let t = tempdir().unwrap(); let path = t.path().join("source"); fs::write(&path, b"hello").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        let handler = crate::Handler::new("node", tx);
+        let fetch = nova_proto::FileFetch { transfer_id: "id".into(), path: path.to_string_lossy().into_owned(), to: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Core, id: None }, dest_path: None };
+        let worker = { let handler = handler.clone(); tokio::spawn(async move { send_file(&handler, fetch).await }) };
+        let offer = rx.recv().await.unwrap(); assert!(matches!(offer.message, Message::FileOffer(_)));
+        handler.file_replies.lock().unwrap().remove(&offer.id).unwrap().send(Message::FileAccept(FileAccept { transfer_id: "id".into(), offset: 0 })).unwrap();
+        let chunk = rx.recv().await.unwrap(); assert!(matches!(chunk.message, Message::FileChunk(_)));
+        handler.file_replies.lock().unwrap().remove(&chunk.id).unwrap().send(Message::FileReject(FileReject { transfer_id: "id".into(), code: "Invalid".into(), message: "failure".into() })).unwrap();
+        let cancel = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(cancel.message, Message::FileCancel(ref c) if c.transfer_id == "id"));
+        let result = worker.await.unwrap(); assert!(!result.ok); assert_eq!(result.error.as_deref(), Some("failure"));
+    }
+    #[tokio::test]
+    async fn outbound_cancel_stops_pending_fetch() {
+        let t = tempdir().unwrap(); let path = t.path().join("source"); fs::write(&path, b"hello").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        let handler = crate::Handler::new("node", tx);
+        let fetch = nova_proto::FileFetch { transfer_id: "id".into(), path: path.to_string_lossy().into_owned(), to: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Core, id: None }, dest_path: None };
+        handler.handle(nova_proto::Envelope::new("fetch", "core", None, Message::FileFetch(fetch))).await;
+        let offer = rx.recv().await.unwrap(); assert!(matches!(offer.message, Message::FileOffer(_)));
+        handler.handle(nova_proto::Envelope::new("cancel", "core", None, Message::FileCancel(nova_proto::FileCancel { transfer_id: "id".into(), reason: "stop".into() }))).await;
+        let mut saw_cancel = false; let mut saw_fetch = false;
+        for _ in 0..2 {
+            let response = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+            if response.r#ref.as_deref() == Some("cancel") { saw_cancel = matches!(response.message, Message::FileResult(ref r) if !r.ok); }
+            if response.r#ref.as_deref() == Some("fetch") { saw_fetch = matches!(response.message, Message::FileResult(ref r) if !r.ok); }
+        }
+        assert!(saw_cancel && saw_fetch);
+        assert!(handler.file_replies.lock().unwrap().is_empty());
+    }
     #[test]
     fn fallback_reserves_unique_name() {
         let t = tempdir().unwrap(); let target = t.path().join("file.txt"); let part = t.path().join("part");

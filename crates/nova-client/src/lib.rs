@@ -39,6 +39,7 @@ pub struct Handler {
     transfers: Transfers,
     files: Arc<Mutex<files::Handler>>,
     file_replies: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Message>>>>,
+    file_sends: Arc<Mutex<HashMap<String, Option<tokio::sync::oneshot::Sender<()>>>>>,
     idle: Duration,
     limits: NodeLimits,
     critical_attention: Arc<Mutex<VecDeque<String>>>,
@@ -60,6 +61,7 @@ impl Handler {
             transfers: Arc::new(Mutex::new(HashMap::new())),
             files: Arc::new(Mutex::new(files::Handler::new())),
             file_replies: Arc::new(Mutex::new(HashMap::new())),
+            file_sends: Arc::new(Mutex::new(HashMap::new())),
             critical_attention: Arc::new(Mutex::new(VecDeque::new())),
             desktop: Arc::new(Mutex::new(desktop::DesktopSessions::new(desktop::default_backend()))),
             desktop_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -114,12 +116,30 @@ impl Handler {
             return;
         }
         if let Message::FileFetch(fetch) = envelope.message.clone() {
+            let id = fetch.transfer_id.clone();
+            let (cancel, cancelled) = tokio::sync::oneshot::channel();
+            let inserted = {
+                let mut sends = self.file_sends.lock().expect("file sends mutex poisoned");
+                if sends.contains_key(&id) { false } else { sends.insert(id.clone(), Some(cancel)); true }
+            };
+            if !inserted {
+                let result = nova_proto::FileResult { transfer_id: id, ok: false, path: None, error: Some("transfer already active".into()) };
+                let _ = self.outbound.send(self.reply(&reference, Message::FileResult(result))).await;
+                return;
+            }
             let handler = self.clone();
             tokio::spawn(async move {
-                let result = files::send_file(&handler, fetch).await;
+                let result = tokio::select! {
+                    result = files::send_file(&handler, fetch) => result,
+                    _ = cancelled => nova_proto::FileResult { transfer_id: id.clone(), ok: false, path: None, error: Some("cancelado".into()) },
+                };
+                handler.file_sends.lock().expect("file sends mutex poisoned").remove(&id);
                 let _ = handler.outbound.send(handler.reply(&reference, Message::FileResult(result))).await;
             });
             return;
+        }
+        if let Message::FileCancel(cancel) = &envelope.message {
+            if let Some(sender) = self.file_sends.lock().expect("file sends mutex poisoned").get_mut(&cancel.transfer_id).and_then(Option::take) { let _ = sender.send(()); }
         }
         if desktop::is_desktop(&envelope.message) {
             let capture_permit = if matches!(envelope.message, Message::DesktopScreenshot(_)) {
