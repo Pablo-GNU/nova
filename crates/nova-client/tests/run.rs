@@ -50,20 +50,33 @@ async fn stalled_gss_does_not_stop_core_reads() {
     let dir = tempfile::tempdir().unwrap();
     let listener = UnixListener::bind(dir.path().join("server.sock")).unwrap();
     std::env::set_var("GENTLE_SHELL_SERVER_DIR", dir.path());
-    let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+    let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(1);
     let gss = tokio::spawn(async move {
-        let mut request_tx = Some(request_tx);
+        let mut connections = tokio::task::JoinSet::new();
         loop {
             let (socket, _) = listener.accept().await.unwrap();
             let (read, mut write) = socket.into_split();
             let mut lines = BufReader::new(read).lines();
-            let tx = request_tx.take();
-            tokio::spawn(async move {
+            let tx = request_tx.clone();
+            connections.spawn(async move {
                 lines.next_line().await.unwrap().unwrap();
                 write.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
-                lines.next_line().await.unwrap().unwrap();
-                if let Some(tx) = tx { let _ = tx.send(()); }
-                std::future::pending::<()>().await;
+                let request: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                match request["type"].as_str() {
+                    Some("list") => {
+                        write.write_all(b"{\"type\":\"sessions\",\"sessions\":[]}\n").await.unwrap();
+                        while let Some(line) = lines.next_line().await.unwrap() {
+                            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                            assert_eq!(request["type"], "list");
+                            write.write_all(b"{\"type\":\"sessions\",\"sessions\":[]}\n").await.unwrap();
+                        }
+                    }
+                    Some("open") => {
+                        tx.send(()).await.unwrap();
+                        std::future::pending::<()>().await;
+                    }
+                    other => panic!("unexpected first GSS request: {other:?}"),
+                }
             });
         }
     });
@@ -74,8 +87,8 @@ async fn stalled_gss_does_not_stop_core_reads() {
     let mut session = acceptor.accept(socket).await.unwrap();
     session.serve_hello(&HelloPolicy { heartbeat_interval_secs: Some(1), ..HelloPolicy::default() }).await.unwrap();
     assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::InventoryReport(_))));
-    session.send(&Envelope::new("first", "core", None, Message::SessionList(nova_proto::SessionList {}))).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), request_rx).await.unwrap().unwrap();
+    session.send(&Envelope::new("first", "core", None, Message::SessionOpen(nova_proto::SessionOpen { cwd: "/tmp".into(), title: None, prompt: None }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), request_rx.recv()).await.unwrap().unwrap();
     for i in 0..70 {
         session.send(&Envelope::new(format!("request-{i}"), "core", None, Message::SessionList(nova_proto::SessionList {}))).await.unwrap();
     }
