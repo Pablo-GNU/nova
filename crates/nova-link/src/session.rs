@@ -103,6 +103,8 @@ impl Ids {
 #[derive(PartialEq)]
 enum Class {
     Common,
+    /// File traffic travels in either direction on a core-to-peer session.
+    FileRelay,
     /// Reports a node sends to core.
     NodeReport,
     /// Requests core sends to a node.
@@ -118,6 +120,7 @@ enum Class {
 /// [`Message::Unknown`] carrying `fs.list` is an `fs.list` as far as the ACL is concerned.
 fn classify(t: &str) -> Class {
     match t {
+        "file.offer" | "file.accept" | "file.reject" | "file.chunk" | "file.ack" | "file.done" | "file.result" | "file.cancel" => Class::FileRelay,
         "control.mcp.list" | "control.mcp.upsert" | "control.mcp.delete" | "control.mcp.test" => Class::ControlRequest,
         "control.mcp.result" | "control.mcp.changed" => Class::ControlPush,
         "control.email.accounts" | "control.email.upsert" | "control.email.delete" | "control.email.test" => Class::ControlRequest,
@@ -165,7 +168,7 @@ fn classify(t: &str) -> Class {
 /// accepted from a peer, and core never sends a request (or a node kind) to a control.
 fn inbound_allowed(role: Role, c: &Class) -> bool {
     match c {
-        Class::Common | Class::Other => true,
+        Class::Common | Class::FileRelay | Class::Other => true,
         Class::NodeReport => role == Role::Node,
         Class::NodeRequest | Class::ControlPush => false,
         Class::ControlOnly | Class::ControlRequest => role == Role::Control,
@@ -176,7 +179,7 @@ fn inbound_allowed(role: Role, c: &Class) -> bool {
 /// common kinds), a control takes control kinds; neither takes the other's, nor node reports.
 fn dialer_inbound_allowed(local: Role, c: &Class) -> bool {
     match c {
-        Class::Common | Class::Other => true,
+        Class::Common | Class::FileRelay | Class::Other => true,
         Class::NodeRequest => local == Role::Node,
         Class::ControlOnly | Class::ControlPush => local == Role::Control,
         Class::NodeReport | Class::ControlRequest => false,
@@ -185,7 +188,7 @@ fn dialer_inbound_allowed(local: Role, c: &Class) -> bool {
 
 fn outbound_allowed(role: Role, c: &Class) -> bool {
     match c {
-        Class::Common | Class::Other => true,
+        Class::Common | Class::FileRelay | Class::Other => true,
         Class::NodeReport | Class::NodeRequest => role == Role::Node,
         Class::ControlOnly | Class::ControlPush => role == Role::Control,
         Class::ControlRequest => false,
@@ -816,6 +819,19 @@ mod tests {
             &classify("control.text.cancel")
         ));
         assert!(classify("future.kind") == Class::Other);
+    }
+
+    #[test]
+    fn file_relay_acl_both_roles_and_directions() {
+        for kind in ["file.offer", "file.accept", "file.reject", "file.chunk", "file.ack", "file.done", "file.result", "file.cancel"] {
+            let class = classify(kind);
+            assert!(class == Class::FileRelay, "{kind}");
+            for role in [Role::Node, Role::Control] {
+                assert!(inbound_allowed(role, &class), "{kind}");
+                assert!(dialer_inbound_allowed(role, &class), "{kind}");
+                assert!(outbound_allowed(role, &class), "{kind}");
+            }
+        }
     }
 
     #[test]

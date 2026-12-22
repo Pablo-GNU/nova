@@ -212,7 +212,80 @@ messages! {
     ControlDesktopList(ControlDesktopList) = "control.desktop.list" [],
     ControlDesktopDequeue(ControlDesktopDequeue) = "control.desktop.dequeue" ["queue_id"],
     ControlDesktopChanged(ControlDesktopChanged) = "control.desktop.changed" ["pending", "active", "queue"],
+    FileOffer(FileOffer) = "file.offer" ["transfer_id", "name", "size", "sha256", "mime", "from", "to", "path", "conversation"],
+    FileAccept(FileAccept) = "file.accept" ["transfer_id", "offset"],
+    FileReject(FileReject) = "file.reject" ["transfer_id", "code", "message"],
+    FileChunk(FileChunk) = "file.chunk" ["transfer_id", "offset", "data"],
+    FileAck(FileAck) = "file.ack" ["transfer_id", "offset"],
+    FileDone(FileDone) = "file.done" ["transfer_id"],
+    FileResult(FileResult) = "file.result" ["transfer_id", "ok", "path", "error"],
+    FileCancel(FileCancel) = "file.cancel" ["transfer_id", "reason"],
     Error(ErrorPayload) = "error" ["code", "message", "ref"],
+}
+
+/// A party addressed through the core relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilePartyKind { Core, Node, Control }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileParty {
+    pub kind: FilePartyKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileOffer {
+    pub transfer_id: String, pub name: String, pub size: u64, pub sha256: String,
+    pub mime: String, pub from: FileParty, pub to: FileParty,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileAccept { pub transfer_id: String, pub offset: u64 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileReject { pub transfer_id: String, pub code: String, pub message: String }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileChunk { pub transfer_id: String, pub offset: u64, pub data: String }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileAck { pub transfer_id: String, pub offset: u64 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileDone { pub transfer_id: String }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileResult {
+    pub transfer_id: String, pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileCancel { pub transfer_id: String, pub reason: String }
+
+/// Transfer limits and lexical validation, independent of the host OS.
+pub const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
+pub const MAX_FILE_CHUNK_SIZE: usize = 256 * 1024;
+pub fn valid_file_size(size: u64) -> bool { size <= MAX_FILE_SIZE }
+pub fn valid_file_chunk_size(size: usize) -> bool { size <= MAX_FILE_CHUNK_SIZE }
+pub fn valid_file_sha256(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+pub fn valid_file_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name.len() <= 255 && !name.contains("..")
+        && !name.contains(['/', '\\', '\0'])
+}
+pub fn valid_file_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    let absolute = path.starts_with('/') || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\');
+    absolute && path.len() <= 4096 && !path.contains('\0')
+        && !path.split(['/', '\\']).any(|part| part == "..")
+}
+pub fn valid_file_party(party: &FileParty) -> bool {
+    match party.kind {
+        FilePartyKind::Core => party.id.as_ref().is_none_or(|id| !id.is_empty()),
+        FilePartyKind::Node | FilePartyKind::Control => party.id.as_ref().is_some_and(|id| !id.is_empty()),
+    }
 }
 
 fn is_zero(n: &u64) -> bool {
