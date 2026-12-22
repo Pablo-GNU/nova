@@ -13,6 +13,7 @@ fn file_messages_round_trip() {
         ("file.done", json!({"transfer_id":"t"})),
         ("file.result", json!({"transfer_id":"t","ok":true,"path":"/tmp/a","error":null})),
         ("file.cancel", json!({"transfer_id":"t","reason":"stop"})),
+        ("file.status", json!({"transfer_id":"t","state":"received","path":null,"error":null})),
     ];
     for (kind, payload) in cases {
         let wire = json!({"v":1,"id":"id","node":"n","type":kind,"payload":payload}).to_string();

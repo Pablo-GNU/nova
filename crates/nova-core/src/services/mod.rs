@@ -8,6 +8,7 @@ pub mod brain;
 pub mod conversation;
 pub mod desktop;
 pub mod email_store;
+pub mod file_store;
 pub mod mcp_store;
 pub mod mcp_sandbox;
 pub mod mail;

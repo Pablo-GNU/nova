@@ -1085,6 +1085,38 @@ fn control_schedule(shared: &Shared, wake: &Notify, actor: &str, message: &Messa
     Some(result.unwrap_or_else(|error| failure("internal", &error)))
 }
 
+fn file_request(shared: &Shared, dir: &std::path::Path, sender: nova_proto::FileParty, message: &Message) -> Message {
+    use nova_proto::{FileAccept, FileAck, FileReject, FileResult};
+    let reject = |id: &str, error: String| Message::FileReject(FileReject { transfer_id:id.into(), code:"invalid".into(), message:error });
+    let result = |id: &str, error: Option<String>| Message::FileResult(FileResult { transfer_id:id.into(), ok:error.is_none(), path:None, error });
+    let operation = || -> Result<Message, String> {
+        let guard = shared.lock().map_err(|_| "Almacenamiento no disponible".to_string())?;
+        let store = crate::services::file_store::FileStore::new(&guard.0, dir);
+        let owner = |id: &str| -> Result<(), String> {
+            if store.get(id)?.offer.from != sender { return Err("Transferencia no autorizada".into()); }
+            Ok(())
+        };
+        Ok(match message {
+            Message::FileOffer(v) => match store.offer(v, sender.clone()) { Ok(offset) => Message::FileAccept(FileAccept { transfer_id:v.transfer_id.clone(), offset }), Err(e) => reject(&v.transfer_id, e) },
+            Message::FileChunk(v) => match owner(&v.transfer_id).and_then(|_| store.chunk(&v.transfer_id, v.offset, &v.data)) { Ok(offset) => Message::FileAck(FileAck { transfer_id:v.transfer_id.clone(), offset }), Err(e) => reject(&v.transfer_id, e) },
+            Message::FileDone(v) => result(&v.transfer_id, owner(&v.transfer_id).and_then(|_| store.done(&v.transfer_id)).err()),
+            Message::FileCancel(v) => result(&v.transfer_id, Some(match owner(&v.transfer_id).and_then(|_| store.cancel(&v.transfer_id)) { Ok(()) => "cancelado".into(), Err(e) => e })),
+            _ => unreachable!(),
+        })
+    };
+    operation().unwrap_or_else(|e| match message {
+        Message::FileOffer(v) => reject(&v.transfer_id, e),
+        Message::FileChunk(v) => reject(&v.transfer_id, e),
+        Message::FileDone(v) => result(&v.transfer_id, Some(e)),
+        Message::FileCancel(v) => result(&v.transfer_id, Some(e)),
+        _ => unreachable!(),
+    })
+}
+
+fn is_file_request(message: &Message) -> bool {
+    matches!(message, Message::FileOffer(_) | Message::FileChunk(_) | Message::FileDone(_) | Message::FileCancel(_))
+}
+
 fn control_mcp(shared: &Shared, dir: &std::path::Path, actor: &str, message: &Message, runtime: &tokio::runtime::Handle, turns: &crate::services::turns::TurnHub) -> nova_proto::ControlMcpResult {
     use serde_json::json;
     let failure = |code: &str, message: &str| nova_proto::ControlMcpResult { ok:false, servers:None, server:None, tools:None, error:Some(nova_proto::ScheduleError { code:code.into(), message:message.into() }) };
@@ -1829,6 +1861,17 @@ async fn connection(
             },
             event = session.next() => match event {
                 Ok(Event::Message(e)) => {
+                    if is_file_request(&e.message) {
+                        let current = e.node == id && shared.lock().is_ok_and(|guard| own.upgrade().is_some_and(|sender| guard.1.get(&id).is_some_and(|entry| entry.sender.same_channel(&sender))));
+                        if !current { continue; }
+                        let request_id = e.id.clone();
+                        let shared = shared.clone(); let dir = state_dir.clone(); let peer_id = id.clone();
+                        let message = e.message;
+                        let reply = tokio::task::spawn_blocking(move || file_request(&shared, &dir, nova_proto::FileParty { kind:nova_proto::FilePartyKind::Node, id:Some(peer_id) }, &message)).await;
+                        let message = reply.unwrap_or_else(|_| Message::Error(nova_proto::ErrorPayload { code:nova_proto::ErrorCode::Internal, message:"Operación de archivo interrumpida".into(), r#ref:Some(request_id.clone()) }));
+                        pending.push_back(Envelope::new(format!("file-{request_id}"), "core", Some(request_id), message));
+                        continue;
+                    }
                     #[cfg(unix)]
                     if let Message::NodeDesktopCall(call) = &e.message {
                         let current = e.node == id && shared.lock().is_ok_and(|guard| own.upgrade().is_some_and(|sender| guard.1.get(&id).is_some_and(|entry| entry.sender.same_channel(&sender))));
@@ -2762,6 +2805,15 @@ async fn control_connection(
                         continue;
                     }
                     requests.spawn(async move {
+                        if is_file_request(&envelope.message) {
+                            let reply_id = request_id.clone();
+                            let result = tokio::task::spawn_blocking(move || file_request(&shared, &email_dir, nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some(id) }, &envelope.message)).await;
+                            let message = result.unwrap_or_else(|_| Message::Error(nova_proto::ErrorPayload { code:nova_proto::ErrorCode::Internal, message:"Operación de archivo interrumpida".into(), r#ref:Some(reply_id) }));
+                            let reply = Envelope::new("file-result", "core", Some(request_id), message);
+                            drop(guard); drop(permit);
+                            let _ = sender.send(reply).await;
+                            return;
+                        }
                         if matches!(&envelope.message, Message::ControlMcpList(_) | Message::ControlMcpUpsert(_) | Message::ControlMcpDelete(_) | Message::ControlMcpTest(_)) {
                             let handle = tokio::runtime::Handle::current();
                             let result = tokio::task::spawn_blocking(move || control_mcp(&shared, &email_dir, &id, &envelope.message, &handle, &turns)).await.unwrap_or_else(|_| nova_proto::ControlMcpResult { ok:false, servers:None, server:None, tools:None, error:Some(nova_proto::ScheduleError { code:"internal".into(), message:"Operación MCP fallida".into() }) });

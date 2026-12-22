@@ -212,10 +212,24 @@ fn email_outbox_migration_has_expected_columns_and_constraints() {
 }
 
 #[test]
+fn file_transfers_schema_has_expected_columns_and_constraints() {
+    let (_dir, path) = file_db();
+    drop(Store::open(&path).unwrap());
+    let db = Connection::open(path).unwrap();
+    let mut statement = db.prepare("PRAGMA table_info(file_transfers)").unwrap();
+    let columns = statement.query_map([], |row| row.get::<_, String>(1)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(columns, ["id", "from_kind", "from_id", "to_kind", "to_id", "name", "size", "sha256", "mime", "path", "conversation", "received", "state", "error", "created_at", "updated_at"]);
+    let insert = "INSERT INTO file_transfers(id,from_kind,to_kind,name,size,sha256,mime,state,created_at,updated_at) VALUES (?1,'control','core','n',1,'hash','mime',?2,1,1)";
+    assert!(db.execute(insert, ["bad", "invalid"]).is_err());
+    assert_eq!(db.execute(insert, ["ok", "receiving"]).unwrap(), 1);
+    assert_eq!(db.query_row("SELECT received FROM file_transfers WHERE id='ok'", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[test]
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 12);
+    assert_eq!(SCHEMA_VERSION, 13);
 }
 
 #[test]
