@@ -52,14 +52,21 @@ impl Handler {
     pub fn new(node: &str, outbound: mpsc::Sender<Envelope>) -> Self {
         Self::with_idle_timeout(node, IDLE, outbound)
     }
+    /// Construct a handler with an explicit default directory for received files.
+    pub fn with_file_default_dir(node: &str, outbound: mpsc::Sender<Envelope>, dir: std::path::PathBuf) -> Self {
+        Self::with_files(node, IDLE, outbound, files::Handler::with_default(Some(dir)))
+    }
     /// Configure transfer expiry; Tokio's clock can be controlled in tests.
     pub fn with_idle_timeout(node: &str, idle: Duration, outbound: mpsc::Sender<Envelope>) -> Self {
+        Self::with_files(node, idle, outbound, files::Handler::new())
+    }
+    fn with_files(node: &str, idle: Duration, outbound: mpsc::Sender<Envelope>, files: files::Handler) -> Self {
         Self {
             outbound,
             running: Arc::new(Mutex::new(HashMap::new())),
             node: node.into(),
             transfers: Arc::new(Mutex::new(HashMap::new())),
-            files: Arc::new(Mutex::new(files::Handler::new())),
+            files: Arc::new(Mutex::new(files)),
             file_replies: Arc::new(Mutex::new(HashMap::new())),
             file_sends: Arc::new(Mutex::new(HashMap::new())),
             critical_attention: Arc::new(Mutex::new(VecDeque::new())),
@@ -118,12 +125,14 @@ impl Handler {
         if let Message::FileFetch(fetch) = envelope.message.clone() {
             let id = fetch.transfer_id.clone();
             let (cancel, cancelled) = tokio::sync::oneshot::channel();
-            let inserted = {
+            let rejected = {
                 let mut sends = self.file_sends.lock().expect("file sends mutex poisoned");
-                if sends.contains_key(&id) { false } else { sends.insert(id.clone(), Some(cancel)); true }
+                if sends.contains_key(&id) { Some("transfer already active") }
+                else if sends.len() >= 2 { Some("Demasiados envíos en curso") }
+                else { sends.insert(id.clone(), Some(cancel)); None }
             };
-            if !inserted {
-                let result = nova_proto::FileResult { transfer_id: id, ok: false, path: None, error: Some("transfer already active".into()) };
+            if let Some(error) = rejected {
+                let result = nova_proto::FileResult { transfer_id: id, ok: false, path: None, error: Some(error.into()) };
                 let _ = self.outbound.send(self.reply(&reference, Message::FileResult(result))).await;
                 return;
             }
@@ -199,7 +208,22 @@ impl Handler {
         }
         let result = if files::is_file(&envelope.message) {
             let files = self.files.clone();
-            tokio::task::spawn_blocking(move || files.lock().expect("file mutex poisoned").dispatch(envelope.message))
+            tokio::task::spawn_blocking(move || {
+                if let Message::FileDone(done) = envelope.message {
+                    let inbound = files.lock().expect("file mutex poisoned").take_for_finish(&done.transfer_id);
+                    let result = match inbound {
+                        Some(mut inbound) => {
+                            let result = inbound.finish();
+                            files.lock().expect("file mutex poisoned").finished(&done.transfer_id);
+                            result
+                        }
+                        None => Err(io::Error::other("unknown transfer")),
+                    };
+                    Ok(files::Handler::finish_result(done.transfer_id, result))
+                } else {
+                    files.lock().expect("file mutex poisoned").dispatch(envelope.message)
+                }
+            })
                 .await.map_err(|e| (ErrorCode::Internal, e.to_string()))
                 .and_then(|result| result).map(|message| vec![message])
         } else if sessions::is_session(&envelope.message) {

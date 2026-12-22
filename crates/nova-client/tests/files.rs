@@ -13,6 +13,20 @@ fn offer(id: &str, path: Option<String>) -> Message {
 }
 
 #[tokio::test]
+async fn explicit_default_directory_is_used() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+    let handler = nova_client::Handler::with_file_default_dir("node", tx, tmp.path().to_path_buf());
+    handler.handle(Envelope::new("offer", "core", None, offer("default", None))).await;
+    assert!(matches!(rx.recv().await.unwrap().message, Message::FileAccept(ref a) if a.offset == 0));
+    handler.handle(Envelope::new("chunk", "core", None, Message::FileChunk(nova_proto::FileChunk { transfer_id: "default".into(), offset: 0, data: STANDARD.encode(b"hello") }))).await;
+    assert!(matches!(rx.recv().await.unwrap().message, Message::FileAck(ref a) if a.offset == 5));
+    handler.handle(Envelope::new("done", "core", None, Message::FileDone(nova_proto::FileDone { transfer_id: "default".into() }))).await;
+    assert!(matches!(rx.recv().await.unwrap().message, Message::FileResult(ref r) if r.ok && r.path.as_deref() == tmp.path().join("default.txt").to_str()));
+    assert_eq!(std::fs::read(tmp.path().join("default.txt")).unwrap(), b"hello");
+}
+
+#[tokio::test]
 async fn sends_requested_files() {
     use nova_proto::{FileFetch, FileAccept, FileAck, FileResult};
     use sha2::{Digest, Sha256};
@@ -73,7 +87,6 @@ async fn sends_requested_files() {
 async fn receives_and_rejects_files() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let tmp = tempfile::tempdir().unwrap();
-        std::env::set_var("HOME", tmp.path());
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
         let ca = Ca::generate(now).unwrap();
         let server_key = PkiKey::generate().unwrap();
@@ -91,7 +104,7 @@ async fn receives_and_rejects_files() {
         session.serve_hello(&HelloPolicy::default()).await.unwrap();
         assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::InventoryReport(_))));
         let explicit = tmp.path().join("explicit.txt");
-        for (id, path, data, expected) in [("explicit", Some(explicit.to_string_lossy().into_owned()), b"hello".as_slice(), Some(explicit.clone())), ("default", None, b"hello".as_slice(), Some(tmp.path().join("Nova/Recibidos/default.txt"))), ("bad", None, b"xxxxx".as_slice(), None)] {
+        for (id, path, data, expected) in [("explicit", Some(explicit.to_string_lossy().into_owned()), b"hello".as_slice(), Some(explicit.clone())), ("default", Some(tmp.path().to_string_lossy().into_owned()), b"hello".as_slice(), Some(tmp.path().join("default.txt"))), ("bad", Some(tmp.path().to_string_lossy().into_owned()), b"xxxxx".as_slice(), None)] {
             let request = format!("{id}-offer");
             session.send(&Envelope::new(&request, "core", None, offer(id, path))).await.unwrap();
             let Event::Message(reply) = session.next().await.unwrap() else { panic!("no offer response") };
@@ -122,11 +135,11 @@ async fn receives_and_rejects_files() {
             assert_eq!(reply.r#ref.as_deref(), Some(request.as_str()));
             let Message::FileResult(result) = reply.message else { panic!("wrong result") };
             if let Some(path) = expected { assert!(result.ok); assert_eq!(result.path.as_deref(), path.to_str()); assert_eq!(std::fs::read(path).unwrap(), b"hello"); }
-            else { assert!(!result.ok); assert_eq!(result.error.as_deref(), Some("El archivo llegó dañado")); assert!(!tmp.path().join("Nova/Recibidos/bad.txt").exists()); }
+            else { assert!(!result.ok); assert_eq!(result.error.as_deref(), Some("El archivo llegó dañado")); assert!(!tmp.path().join("bad.txt").exists()); }
         }
         for i in 0..5 {
             let id = format!("pending{i}");
-            session.send(&Envelope::new(&id, "core", None, offer(&id, None))).await.unwrap();
+            session.send(&Envelope::new(&id, "core", None, offer(&id, Some(tmp.path().to_string_lossy().into_owned())))).await.unwrap();
             let Event::Message(reply) = session.next().await.unwrap() else { panic!("no response") };
             assert_eq!(reply.r#ref.as_deref(), Some(id.as_str()));
             if i < 4 { assert!(matches!(reply.message, Message::FileAccept(_))); }
@@ -136,7 +149,7 @@ async fn receives_and_rejects_files() {
         let Event::Message(reply) = session.next().await.unwrap() else { panic!("no cancel result") };
         assert_eq!(reply.r#ref.as_deref(), Some("cancel"));
         assert!(matches!(reply.message, Message::FileResult(ref r) if !r.ok && r.error.as_deref() == Some("cancelado")));
-        assert!(!tmp.path().join("Nova/Recibidos/pending0.txt.novapart").exists());
+        assert!(!tmp.path().join("pending0.txt.novapart").exists());
         session.send(&Envelope::new("fs-preserve", "core", None, Message::FsList(nova_proto::FsList { path: tmp.path().to_string_lossy().into_owned() }))).await.unwrap();
         let Event::Message(reply) = session.next().await.unwrap() else { panic!("no fs result") };
         assert_eq!(reply.r#ref.as_deref(), Some("fs-preserve"));
