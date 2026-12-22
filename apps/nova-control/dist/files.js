@@ -8,11 +8,12 @@
   }
 })(typeof window === 'undefined' ? null : window, function () {
   'use strict';
-  async function mount(doc, tauri, dropdown) {
+  async function mount(doc, tauri, dropdown, options = {}) {
     const el = id => doc.getElementById('files-' + id);
     const {invoke} = tauri.core, {listen} = tauri.event;
     const destination = dropdown.create(el('destination'));
-    let received = [], outgoing = [], targets = {nodes:[], controls:[]}, selectedPath = null;
+    let received = [], outgoing = [], targets = {nodes:[], controls:[]}, selectedPath = null, viewed = null, deleting = false;
+    const confirmDelete = options.confirm || (message => window.confirm(message));
     let revisionReceived = 0, revisionOutgoing = 0, requestReceived = 0, requestOutgoing = 0, sequence = 0, uploading = null;
     const item = (tag, text, cls) => { const node=({section:()=>doc.createElement('section'),strong:()=>doc.createElement('strong'),p:()=>doc.createElement('p'),span:()=>doc.createElement('span')})[tag](); node.textContent=text; if (cls) node.className=cls; return node; };
     function party(value) { return !value ? 'Desconocido' : value.kind === 'core' ? 'Nova' : value.id || 'Desconocido'; }
@@ -21,7 +22,9 @@
       for (const file of received.filter(f=>! /\.vista-previa\.pdf$/i.test(f.name)).slice().sort((a,b)=>(b.received_at || b.mtime || 0)-(a.received_at || a.mtime || 0))) {
         const row=item('section','','files-card');
         const date=Number(file.received_at || file.mtime || 0);
-        row.append(item('strong',file.name), item('p',`${Number(file.size || 0).toLocaleString('es-ES')} bytes · De: ${party(file.from)} · ${date ? new Date(date * 1000).toLocaleString('es-ES') : 'Sin fecha'}`));
+        const open = doc.createElement('button'); open.type='button'; open.className='comic-button files-file'; open.textContent=file.name;
+        open.addEventListener('click',()=>openViewer(file));
+        row.append(open, item('p',`${Number(file.size || 0).toLocaleString('es-ES')} bytes · De: ${party(file.from)} · ${date ? new Date(date * 1000).toLocaleString('es-ES') : 'Sin fecha'}`));
         el('received').append(row);
       }
       el('outgoing').replaceChildren();
@@ -35,6 +38,40 @@
         if (file.error) row.append(item('p',file.error));
         el('outgoing').append(row);
       }
+    }
+    function previewFor(file) {
+      const stem=file.name.replace(/\.[^.]*$/, '');
+      const dir=path=>path.slice(0, Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1);
+      return received.find(other=>other.path !== file.path && dir(other.path) === dir(file.path) && other.name === `${stem}.vista-previa.pdf`);
+    }
+    function openViewer(file) {
+      if (deleting) return;
+      viewed=file; el('viewer-title').textContent=file.name; el('viewer-status').textContent='';
+      const content=el('viewer-content'); content.replaceChildren();
+      const ext=(/\.([^.]+)$/.exec(file.name)?.[1] || '').toLowerCase();
+      const office=['doc','docx','xls','xlsx','ppt','pptx','odt','ods','odp','rtf'].includes(ext);
+      const preview=office ? previewFor(file) : null;
+      if (office && !preview) content.append(item('p','Vista previa no disponible'));
+      else if (office || ext==='pdf') {
+        const frame=doc.createElement('iframe'); frame.src=tauri.core.convertFileSrc((preview || file).path); frame.title=`Vista previa de ${file.name}`; content.append(frame);
+      } else if ((file.mime || '').startsWith('image/') || ['png','jpg','jpeg','gif','webp','bmp','svg','avif'].includes(ext)) {
+        const image=doc.createElement('img'); image.src=tauri.core.convertFileSrc(file.path); image.alt=file.name; content.append(image);
+      } else content.append(item('p','📄','files-icon'));
+      el('viewer').hidden=false;
+    }
+    async function deleteViewed() {
+      if (!viewed || deleting || !confirmDelete(`¿Borrar ${viewed.name} de este dispositivo?`)) return;
+      const file=viewed, preview=previewFor(file); deleting=true;
+      el('viewer-delete').disabled=true; el('viewer-open').disabled=true; el('viewer-status').textContent='';
+      let removed=false;
+      try {
+        await invoke('file_delete',{path:file.path}); removed=true;
+        if (preview) await invoke('file_delete',{path:preview.path});
+        el('viewer').hidden=true; viewed=null;
+      } catch (error) {
+        if (removed) { el('viewer').hidden=true; viewed=null; el('status').textContent=`No se pudo borrar la vista previa: ${String(error)}`; }
+        else el('viewer-status').textContent=String(error);
+      } finally { deleting=false; el('viewer-delete').disabled=false; el('viewer-open').disabled=false; refresh(); }
     }
     async function refreshOne(kind) {
       const isReceived=kind==='received', id=isReceived ? ++requestReceived : ++requestOutgoing;
@@ -88,12 +125,15 @@
     el('open').addEventListener('click',()=>view.open()); el('close').addEventListener('click',()=>view.close());
     el('choose').addEventListener('click',()=>{ void choose(); }); el('form').addEventListener('submit',event=>{ void send(event); });
     el('cancel').addEventListener('click',()=>{ if (!uploading) { el('form').hidden=true; selectedPath=null; } });
-    doc.addEventListener('keydown',event=>{ if (event.key==='Escape' && !el('dialog').hidden) { event.preventDefault(); view.close(); } });
+    el('viewer-close').addEventListener('click',()=>{ if (!deleting) { el('viewer').hidden=true; viewed=null; } });
+    el('viewer-open').addEventListener('click',()=>{ if (viewed && !deleting) tauri.opener.openPath(viewed.path).catch(error=>{ el('viewer-status').textContent=String(error); }); });
+    el('viewer-delete').addEventListener('click',()=>{ void deleteViewed(); });
+    doc.addEventListener('keydown',event=>{ if (event.key==='Escape' && !el('viewer').hidden) { event.preventDefault(); if (!deleting) { el('viewer').hidden=true; viewed=null; } } else if (event.key==='Escape' && !el('dialog').hidden) { event.preventDefault(); view.close(); } });
     doc.addEventListener('visibilitychange',()=>{ if (!doc.hidden) refresh(); });
     await listen('files-received-changed',event=>{ revisionReceived++; received=Array.isArray(event.payload)?event.payload:[]; render(); });
     await listen('files-outgoing-changed',event=>{ revisionOutgoing++; outgoing=Array.isArray(event.payload)?event.payload:[]; render(); });
     await listen('file-progress',event=>{ const p=event.payload || {}; if (uploading && p.upload_id===uploading.id) { uploading.percent=p.total ? Math.min(100,Math.floor(p.sent * 100 / p.total)) : 0; el('status').textContent=`Enviando ${uploading.percent}%`; render(); } });
-    const view={open(){el('dialog').hidden=false;refresh();},close(){el('dialog').hidden=true;}};
+    const view={open(){el('dialog').hidden=false;refresh();},close(){if (deleting) return; el('viewer').hidden=true; viewed=null; el('dialog').hidden=true;}};
     render(); refresh(); return view;
   }
   return {mount};

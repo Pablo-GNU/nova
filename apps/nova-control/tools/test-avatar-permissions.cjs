@@ -34,7 +34,7 @@ assert.deepEqual(commands('main-commands').sort(), names(handlers, /(?:bridge|vo
 for (const [page, cap, label] of [['index', main, 'main'], ['avatar', avatar, 'avatar']]) {
   const scripts = names(read(`../dist/${page}.html`), /script [^>]*src="([^"]+)"/g);
   const js = scripts.map(file => read(`../dist/${file}`)).join('\n');
-  assert.deepEqual(commands(`${label}-commands`).filter(command => label !== 'main' || !files.filter(file => !['file_send', 'files_targets'].includes(file)).includes(command)).sort(), names(js, /(?:invoke|change|voiceCommand)\(['"](\w+)['"]/g));
+  assert.deepEqual(commands(`${label}-commands`).filter(command => label !== 'main' || !files.filter(file => !['file_send', 'file_delete', 'files_targets'].includes(file)).includes(command)).sort(), names(js, /(?:invoke|change|voiceCommand)\(['"](\w+)['"]/g));
   assert.deepEqual(cap.windows, [label]);
   assert(!cap.webviews && !cap.remote);
 }
