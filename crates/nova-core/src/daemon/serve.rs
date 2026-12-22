@@ -707,6 +707,7 @@ async fn start_with_hello_policy_and_announcements(
         let worker_hub = turns.clone();
         let worker_shared = shared.clone();
         let worker_brain = brain_sources.clone();
+        let worker_state_dir = config.state_dir.clone();
         let mut worker_shutdown = shutdown.clone();
         tasks.spawn(async move {
             let mut delay = Duration::from_millis(50);
@@ -719,6 +720,7 @@ async fn start_with_hello_policy_and_announcements(
                 let restart_observed = brain_restart_observed.clone();
                 let shared = worker_shared.clone();
                 let brain = worker_brain.clone();
+                let state_dir = worker_state_dir.clone();
                 let brain_settle = brain_settle.clone();
                 let foreign_run_wait = foreign_run_wait.clone();
                 let shutdown = worker_shutdown.clone();
@@ -734,6 +736,7 @@ async fn start_with_hello_policy_and_announcements(
                     hub.worker_with_ops(shutdown, move |turn, cancel| {
                         let shared = shared.clone();
                         let brain = brain.clone();
+                        let state_dir = state_dir.clone();
                         let brain_settle = brain_settle.clone();
                         let cancelled_turn = cancelled_turn.clone();
                         let restart_observed = restart_observed.clone();
@@ -747,7 +750,7 @@ async fn start_with_hello_policy_and_announcements(
                             let conv_tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
                             let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;
                             let mut guard = AskGuard(Some(conv_tx));
-                            control_chat(&shared, &turn.actor_id, &turn.request_id, &turn.input, client, status, &turn.sender, turn.turn_id, cancel).await;
+                            control_chat(&shared, &state_dir, &turn.actor_id, &turn.request_id, &turn.input, client, status, &turn.sender, turn.turn_id, cancel).await;
                             guard.finish().await;
                         }
                     }, move |op| {
@@ -3035,6 +3038,7 @@ async fn control_connection(
 
 async fn control_chat(
     shared: &Shared,
+    state_dir: &std::path::Path,
     id: &str,
     request_id: &str,
     input: &nova_proto::ControlTextInput,
@@ -3053,17 +3057,6 @@ async fn control_chat(
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
     let mut cancel_tx = Some(cancel_tx);
     let actor = Actor::Control(id.into());
-    let ask = brain::ask(
-        shared,
-        client,
-        status,
-        &actor,
-        &input.text,
-        input.timeout_secs,
-        events,
-        cancel_rx,
-    );
-    tokio::pin!(ask);
     let send = |kind, text, tool, aborted, code, message| {
         Envelope::new(
             format!("reply-{request_id}"),
@@ -3081,6 +3074,33 @@ async fn control_chat(
             }),
         )
     };
+    let mut message = input.text.clone();
+    let mut images = Vec::new();
+    if !input.attachments.is_empty() {
+        let invalid = || { let _ = sender.send(send(ControlTextReplyKind::Error, None, None, None, Some("invalid".into()), Some("Adjunto no válido".into()))); };
+        let valid = shared.lock().ok().is_some_and(|guard| {
+            let files = crate::services::file_store::FileStore::new(&guard.0, state_dir);
+            let mut ids = std::collections::HashSet::new();
+            input.attachments.iter().all(|attachment| ids.insert(attachment) && files.get(attachment).is_ok_and(|t| t.state == "received" && t.offer.to.kind == nova_proto::FilePartyKind::Core && t.offer.from.kind == nova_proto::FilePartyKind::Control && t.offer.from.id.as_deref() == Some(id)))
+        });
+        if !valid { invalid(); return; }
+        let Some(brain_client) = client.as_ref() else { invalid(); return; };
+        let state = match brain_client.command(serde_json::json!({"type":"get_state"})).await { Ok(state) => state, Err(_) => { invalid(); return; } };
+        let conversation = state["sessionId"].as_str().filter(|s| !s.is_empty()).unwrap_or("inbox");
+        let attachments = shared.lock().ok().and_then(|guard| {
+            let files = crate::services::file_store::FileStore::new(&guard.0, state_dir);
+            input.attachments.iter().map(|attachment| files.take_attachment(attachment, id, conversation, &state_dir.join("brain/root/work"))).collect::<Result<Vec<_>,_>>().ok()
+        });
+        let Some(attachments) = attachments else { invalid(); return; };
+        let mut descriptions = Vec::new();
+        for attachment in attachments {
+            descriptions.push(format!("{} ({}, {})", attachment.rel_path, attachment.mime, attachment.size));
+            if images.len() < 4 { if let Some(data) = attachment.image_b64 { images.push((attachment.mime, data)); } }
+        }
+        message.push_str(&format!("\n\n[Adjuntos: {}]",descriptions.join(", ")));
+    }
+    let ask = brain::ask_with_images(shared, client, status, &actor, &message, images, input.timeout_secs, events, cancel_rx);
+    tokio::pin!(ask);
     if *cancel.borrow() { let _ = cancel_tx.take().unwrap().send(()); }
     let result = loop {
         tokio::select! {

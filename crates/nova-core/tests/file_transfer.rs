@@ -134,6 +134,48 @@ async fn busy_node_delivery_retries() { node_delivery(Some("busy")).await; }
 async fn offline_node_rejection_retries() { node_delivery(Some("offline")).await; }
 
 #[tokio::test]
+async fn control_chat_delivers_attachment_and_rejects_foreign_upload() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut control)=fixture().await;
+    let work=tmp.path().join("state/brain/root/work"); std::fs::create_dir_all(&work).unwrap();
+    let (stream, peer)=tokio::io::duplex(8192); let (r,w)=tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(r,w));
+    let (prompt_tx,prompt_rx)=tokio::sync::oneshot::channel();
+    let fake=tokio::spawn(async move {
+        let (r,mut w)=tokio::io::split(peer); let mut lines=BufReader::new(r).lines(); let mut prompt_tx=Some(prompt_tx);
+        while let Some(line)=lines.next_line().await.unwrap() {
+            let cmd:serde_json::Value=serde_json::from_str(&line).unwrap();
+            let data=match cmd["type"].as_str().unwrap() {
+                "get_state" => serde_json::json!({"sessionId":"session01"}),
+                "prompt" => { prompt_tx.take().unwrap().send(cmd.clone()).unwrap(); serde_json::json!({"disposition":"handled"}) },
+                "get_last_assistant_text" => serde_json::json!({"text":"ok"}),
+                other => panic!("unexpected command {other}"),
+            };
+            w.write_all(format!("{}\n",serde_json::json!({"type":"response","id":cmd["id"],"success":true,"data":data})).as_bytes()).await.unwrap();
+        }
+    });
+    let data=b"png data"; let mut image=offer("image",data); image.name="test.png".into(); image.mime="image/png".into();
+    assert!(matches!(call(&mut control,"image-offer",Message::FileOffer(image)).await,Message::FileAccept(_)));
+    assert!(matches!(call(&mut control,"image-chunk",Message::FileChunk(FileChunk { transfer_id:"image".into(),offset:0,data:STANDARD.encode(data) })).await,Message::FileAck(_)));
+    assert!(matches!(call(&mut control,"image-done",Message::FileDone(FileDone { transfer_id:"image".into() })).await,Message::FileResult(FileResult { ok:true,.. })));
+    control.send(&Envelope::new("chat-image","control",None,Message::ControlTextInput(ControlTextInput { text:"hello".into(),timeout_secs:None,attachments:vec!["image".into()] }))).await.unwrap();
+    let prompt=tokio::time::timeout(Duration::from_secs(5),prompt_rx).await.unwrap().unwrap();
+    assert_eq!(prompt["message"],"hello\n\n[Adjuntos: attachments/session01/test.png (image/png, 8)]");
+    assert_eq!(prompt["images"],serde_json::json!([{"type":"image","data":STANDARD.encode(data),"mimeType":"image/png"}]));
+    assert_eq!(std::fs::read(work.join("attachments/session01/test.png")).unwrap(),data);
+    let db=rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    let state:String=db.query_row("SELECT state FROM file_transfers WHERE id='image'",[],|r|r.get(0)).unwrap(); assert_eq!(state,"delivered");
+    let mut node=connect_node(&tmp,&store,&server).await; let mut foreign=offer("foreign",data); foreign.from=FileParty { kind:FilePartyKind::Node,id:Some("node".into()) };
+    assert!(matches!(call_as(&mut node,"node","foreign-offer",Message::FileOffer(foreign)).await,Message::FileAccept(_)));
+    assert!(matches!(call_as(&mut node,"node","foreign-chunk",Message::FileChunk(FileChunk { transfer_id:"foreign".into(),offset:0,data:STANDARD.encode(data) })).await,Message::FileAck(_)));
+    assert!(matches!(call_as(&mut node,"node","foreign-done",Message::FileDone(FileDone { transfer_id:"foreign".into() })).await,Message::FileResult(FileResult { ok:true,.. })));
+    control.send(&Envelope::new("chat-foreign","control",None,Message::ControlTextInput(ControlTextInput { text:"hello".into(),timeout_secs:None,attachments:vec!["foreign".into()] }))).await.unwrap();
+    loop { if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(5),control.next()).await.unwrap().unwrap() { if e.r#ref.as_deref()==Some("chat-foreign") { if let Message::ControlTextReply(reply)=e.message { if reply.kind==ControlTextReplyKind::Error { assert_eq!(reply.message.as_deref(),Some("Adjunto no válido")); break; } } } } }
+    let state:String=db.query_row("SELECT state FROM file_transfers WHERE id='foreign'",[],|r|r.get(0)).unwrap(); assert_eq!(state,"received");
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
 async fn upload_and_rejections() {
     let (tmp, _store, server, mut link) = fixture().await;
     let data = vec![42; 600 * 1024];
