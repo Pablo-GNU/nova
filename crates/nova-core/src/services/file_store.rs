@@ -1,0 +1,125 @@
+use crate::storage::{NewAuditEntry, Store};
+use nova_proto::{FileOffer, FileParty, FilePartyKind, valid_file_size, valid_file_name, valid_file_sha256, valid_file_path, valid_file_party, valid_file_chunk_size, MAX_FILE_CHUNK_SIZE};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use rusqlite::{params, OptionalExtension};
+use sha2::{Digest, Sha256};
+use std::{fs::{self, OpenOptions}, io::{Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
+
+pub struct FileStore<'a> { store: &'a Store, dir: &'a Path }
+#[derive(Debug)]
+pub struct Transfer { pub offer: FileOffer, pub received: u64, pub state: String }
+fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64 }
+fn kind(k: FilePartyKind) -> &'static str { match k { FilePartyKind::Core => "core", FilePartyKind::Node => "node", FilePartyKind::Control => "control" } }
+fn party(k: String, id: Option<String>) -> rusqlite::Result<FileParty> {
+    let kind = match k.as_str() { "core" => FilePartyKind::Core, "node" => FilePartyKind::Node, "control" => FilePartyKind::Control, _ => return Err(rusqlite::Error::InvalidQuery) };
+    Ok(FileParty { kind, id })
+}
+impl<'a> FileStore<'a> {
+    pub fn new(store: &'a Store, dir: &'a Path) -> Self { Self { store, dir } }
+    pub fn offer(&self, o: &FileOffer, sender: FileParty) -> Result<u64, String> {
+        self.path_of(&o.transfer_id)?;
+        if !valid_file_size(o.size) || !valid_file_name(&o.name) || !valid_file_sha256(&o.sha256) || !valid_file_party(&o.from) || !valid_file_party(&o.to) || o.path.as_deref().is_some_and(|p| !valid_file_path(p)) || o.from != sender { return Err("Metadatos de archivo inválidos".into()); }
+        if let Some(t) = self.find(&o.transfer_id)? {
+            if t.offer != *o { return Err("El identificador ya tiene otros metadatos".into()); }
+            if t.state != "receiving" { return Err("La transferencia no está recibiendo".into()); }
+            return Ok(t.received);
+        }
+        self.store.guard_write().map_err(|e| e.to_string())?;
+        let dir = self.dir.join("files");
+        #[cfg(unix)] {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e| e.to_string())?;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+            let disk = rustix::fs::statvfs(&dir).map_err(|e| e.to_string())?;
+            if disk.f_bavail.saturating_mul(disk.f_frsize) < o.size { return Err("No hay espacio suficiente en el servidor".into()); }
+        }
+        #[cfg(not(unix))] { fs::create_dir_all(&dir).map_err(|e| e.to_string())?; /* TODO: free-space check on non-Unix platforms. */ }
+        let path = self.path_of(&o.transfer_id)?;
+        let mut options = OpenOptions::new(); options.write(true).create_new(true);
+        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+        options.open(&path).map_err(|e| e.to_string())?;
+        let result = self.store.transaction(|db| {
+            db.conn.execute("INSERT INTO file_transfers (id,from_kind,from_id,to_kind,to_id,name,size,sha256,mime,path,conversation,received,state,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,'receiving',?12,?12)", params![o.transfer_id,kind(o.from.kind),o.from.id,kind(o.to.kind),o.to.id,o.name,o.size,o.sha256,o.mime,o.path,o.conversation,now()])?;
+            db.append_audit(&NewAuditEntry { ts:now(), actor:format!("{}:{}",kind(o.from.kind),o.from.id.as_deref().unwrap_or("")), action:"file.offer".into(), target_node:None, params_json:serde_json::json!({"name":o.name,"size":o.size,"sha256_prefix":&o.sha256[..12],"from":o.from,"to":o.to}).to_string(), outcome:"accepted".into() })?;
+            Ok(())
+        });
+        if let Err(e) = result { let _ = fs::remove_file(path); return Err(e.to_string()); }
+        Ok(0)
+    }
+    pub fn chunk(&self, id: &str, offset: u64, data: &str) -> Result<u64, String> {
+        let t=self.get(id)?; if t.state != "receiving" { return Err("La transferencia no está recibiendo".into()); }
+        if offset != t.received { return Err(format!("Se esperaba el offset {}",t.received)); }
+        if data.len() > ((MAX_FILE_CHUNK_SIZE + 2) / 3) * 4 { return Err("Bloque demasiado grande".into()); }
+        let bytes=STANDARD.decode(data).map_err(|_| "Base64 inválido".to_string())?;
+        if !valid_file_chunk_size(bytes.len()) || offset + bytes.len() as u64 > t.offer.size { return Err("Bloque demasiado grande".into()); }
+        self.store.guard_write().map_err(|e| e.to_string())?;
+        let mut file=OpenOptions::new().write(true).open(self.path_of(id)?).map_err(|e| e.to_string())?;
+        let len=file.metadata().map_err(|e| e.to_string())?.len(); if len < offset { return Err("Archivo incompleto".into()); } if len > offset { file.set_len(offset).map_err(|e| e.to_string())?; }
+        file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?; file.write_all(&bytes).map_err(|e| e.to_string())?;
+        let new=offset + bytes.len() as u64;
+        if offset / (4*1024*1024) != new / (4*1024*1024) { file.sync_all().map_err(|e| e.to_string())?; }
+        self.store.conn.execute("UPDATE file_transfers SET received=?2, updated_at=?3 WHERE id=?1",params![id,new,now()]).map_err(|e| e.to_string())?; Ok(new)
+    }
+    pub fn done(&self, id: &str) -> Result<(), String> {
+        let t=self.get(id)?; if t.state != "receiving" { return Err("La transferencia no está recibiendo".into()); }
+        self.store.guard_write().map_err(|e| e.to_string())?;
+        let path=self.path_of(id)?; let mut f=OpenOptions::new().read(true).write(true).open(&path).map_err(|e| e.to_string())?; f.sync_all().map_err(|e| e.to_string())?;
+        let mut h=Sha256::new(); let mut size=0u64; let mut buf=[0u8;65536]; loop { let n=f.read(&mut buf).map_err(|e| e.to_string())?; if n==0 { break; } size+=n as u64; h.update(&buf[..n]); }
+        if size != t.offer.size || size != t.received || !format!("{:x}",h.finalize()).eq_ignore_ascii_case(&t.offer.sha256) {
+            self.store.conn.execute("UPDATE file_transfers SET state='failed',error=?2,updated_at=?3 WHERE id=?1",params![id,"El archivo llegó dañado",now()]).map_err(|e| e.to_string())?;
+            drop(f); fs::remove_file(path).map_err(|e| e.to_string())?; return Err("El archivo llegó dañado".into());
+        }
+        self.store.conn.execute("UPDATE file_transfers SET state='received',updated_at=?2 WHERE id=?1",params![id,now()]).map_err(|e| e.to_string())?; Ok(())
+    }
+    pub fn cancel(&self, id: &str) -> Result<(), String> {
+        let t=self.get(id)?; if !["receiving","received"].contains(&t.state.as_str()) { return Err("La transferencia no se puede cancelar".into()); }
+        self.store.guard_write().map_err(|e| e.to_string())?;
+        fs::remove_file(self.path_of(id)?).map_err(|e| e.to_string())?;
+        self.store.conn.execute("UPDATE file_transfers SET state='cancelled',updated_at=?2 WHERE id=?1",params![id,now()]).map_err(|e| e.to_string())?; Ok(())
+    }
+    fn find(&self, id: &str) -> Result<Option<Transfer>, String> {
+        self.path_of(id)?;
+        self.store.conn.query_row("SELECT id,name,size,sha256,mime,from_kind,from_id,to_kind,to_id,path,conversation,received,state FROM file_transfers WHERE id=?1",[id],|r| Ok(Transfer { offer:FileOffer { transfer_id:r.get(0)?,name:r.get(1)?,size:r.get(2)?,sha256:r.get(3)?,mime:r.get(4)?,from:party(r.get(5)?,r.get(6)?)?,to:party(r.get(7)?,r.get(8)?)?,path:r.get(9)?,conversation:r.get(10)? }, received:r.get(11)?,state:r.get(12)? })).optional().map_err(|e| e.to_string())
+    }
+    pub fn get(&self, id: &str) -> Result<Transfer, String> { self.find(id)?.ok_or_else(|| "Transferencia no encontrada".into()) }
+    pub fn path_of(&self, id: &str) -> Result<PathBuf, String> {
+        if id.is_empty() || id.len()>128 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') { return Err("Identificador inválido".into()); }
+        Ok(self.dir.join("files").join(format!("{id}.part")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nova_proto::{FilePartyKind, MAX_FILE_SIZE, MAX_FILE_CHUNK_SIZE};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+    fn offer(data: &[u8]) -> FileOffer {
+        FileOffer { transfer_id:"transfer-1".into(), name:"doc.pdf".into(), size:data.len() as u64, sha256:format!("{:x}", Sha256::digest(data)), mime:"application/pdf".into(), from:FileParty { kind:FilePartyKind::Control, id:Some("sender".into()) }, to:FileParty { kind:FilePartyKind::Core, id:None }, path:None, conversation:None }
+    }
+    #[test]
+    fn upload_resume_and_audit() {
+        let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path()); let bytes=b"private content to never audit"; let o=offer(bytes);
+        assert_eq!(s.offer(&o,o.from.clone()).unwrap(),0);
+        assert_eq!(s.chunk(&o.transfer_id,0,&STANDARD.encode(&bytes[..5])).unwrap(),5);
+        assert_eq!(s.offer(&o,o.from.clone()).unwrap(),5);
+        assert_eq!(s.chunk(&o.transfer_id,5,&STANDARD.encode(&bytes[5..])).unwrap(),bytes.len() as u64);
+        s.done(&o.transfer_id).unwrap(); assert_eq!(s.get(&o.transfer_id).unwrap().state,"received"); assert_eq!(std::fs::read(s.path_of(&o.transfer_id).unwrap()).unwrap(),bytes);
+        let audit=format!("{:?}",db.list_audit().unwrap()); assert!(!audit.contains("private content")); assert!(audit.contains("doc.pdf")); assert!(audit.contains(&o.sha256[..12])); assert!(audit.contains("sender"));
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(d.path().join("files")).unwrap().permissions().mode() & 0o777,0o700); assert_eq!(std::fs::metadata(s.path_of(&o.transfer_id).unwrap()).unwrap().permissions().mode() & 0o777,0o600); }
+    }
+    #[test]
+    fn corrupted_and_cancelled() {
+        let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path()); let o=offer(b"good"); s.offer(&o,o.from.clone()).unwrap(); s.chunk(&o.transfer_id,0,&STANDARD.encode(b"evil")).unwrap(); assert_eq!(s.done(&o.transfer_id).unwrap_err(),"El archivo llegó dañado"); assert_eq!(s.get(&o.transfer_id).unwrap().state,"failed"); assert!(!s.path_of(&o.transfer_id).unwrap().exists());
+        let mut o=offer(b"hello"); o.transfer_id="another".into(); s.offer(&o,o.from.clone()).unwrap(); s.cancel(&o.transfer_id).unwrap(); assert_eq!(s.get(&o.transfer_id).unwrap().state,"cancelled"); assert!(!s.path_of(&o.transfer_id).unwrap().exists());
+    }
+    #[test]
+    fn rejects_invalid_requests_without_mutation() {
+        let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path()); let o=offer(b"abcdef");
+        let mut invalid=o.clone(); invalid.size=MAX_FILE_SIZE+1; assert!(s.offer(&invalid,o.from.clone()).is_err()); assert!(s.get(&o.transfer_id).is_err());
+        let other=FileParty { kind:FilePartyKind::Control, id:Some("spoof".into()) }; assert!(s.offer(&o,other).is_err()); assert!(s.get(&o.transfer_id).is_err());
+        s.offer(&o,o.from.clone()).unwrap(); let mut different=o.clone(); different.name="other".into(); assert!(s.offer(&different,o.from.clone()).is_err());
+        assert!(s.chunk(&o.transfer_id,4,&STANDARD.encode(b"x")).unwrap_err().contains('0')); assert!(s.chunk(&o.transfer_id,0,"not base64!").is_err()); assert!(s.chunk(&o.transfer_id,0,&STANDARD.encode(vec![0; MAX_FILE_CHUNK_SIZE+1])).is_err());
+        assert_eq!(s.get(&o.transfer_id).unwrap().received,0); assert_eq!(std::fs::metadata(s.path_of(&o.transfer_id).unwrap()).unwrap().len(),0);
+    }
+}
