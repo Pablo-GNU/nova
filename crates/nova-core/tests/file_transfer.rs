@@ -177,6 +177,9 @@ async fn node_sender_is_authenticated_and_cannot_modify_control_upload() {
     assert!(matches!(call_as(&mut node, "node", "node-done", Message::FileDone(FileDone { transfer_id:"node-upload".into() })).await, Message::FileResult(FileResult { ok:true, .. })));
     let mut cancel_offer = offer("node-cancel", data); cancel_offer.from = FileParty { kind:FilePartyKind::Node, id:Some("node".into()) };
     assert!(matches!(call_as(&mut node, "node", "cancel-offer", Message::FileOffer(cancel_offer)).await, Message::FileAccept(_)));
-    assert!(matches!(call_as(&mut node, "node", "cancel", Message::FileCancel(FileCancel { transfer_id:"node-cancel".into(), reason:"stop".into() })).await, Message::FileResult(FileResult { ok:false, error:Some(ref e), .. }) if e == "cancelado"));
+    assert!(matches!(call_as(&mut node, "node", "cancel", Message::FileCancel(FileCancel { transfer_id:"node-cancel".into(), reason:"stop".into() })).await, Message::FileResult(FileResult { ok:true, error:None, path:None, .. })));
+    let state: String = db.query_row("SELECT state FROM file_transfers WHERE id='node-cancel'", [], |r|r.get(0)).unwrap();
+    assert_eq!(state, "cancelled");
+    assert!(!tmp.path().join("state/files/node-cancel.part").exists());
     server.shutdown().await;
 }

@@ -1127,6 +1127,18 @@ fn file_request(shared: &Shared, dir: &std::path::Path, sender: nova_proto::File
     let reject = |id: &str, error: String| Message::FileReject(FileReject { transfer_id:id.into(), code:if error == crate::services::file_store::FORBIDDEN_OFFER { "forbidden" } else { "invalid" }.into(), message:error });
     let result = |id: &str, error: Option<String>| Message::FileResult(FileResult { transfer_id:id.into(), ok:error.is_none(), path:None, error });
     let operation = || -> Result<Message, String> {
+        if let Message::FileDone(v) = message {
+            let transfer = {
+                let guard = shared.lock().map_err(|_| "Almacenamiento no disponible".to_string())?;
+                let store = crate::services::file_store::FileStore::new(&guard.0, dir);
+                if store.get(&v.transfer_id)?.offer.from != sender { return Err("Transferencia no autorizada".into()); }
+                store.prepare_done(&v.transfer_id)?
+            };
+            // file_request itself runs in spawn_blocking at both call sites.
+            let valid = crate::services::file_store::FileStore::verify_done(dir, &transfer)?;
+            let guard = shared.lock().map_err(|_| "Almacenamiento no disponible".to_string())?;
+            return Ok(result(&v.transfer_id, crate::services::file_store::FileStore::new(&guard.0, dir).finish_done(&transfer, valid).err()));
+        }
         let guard = shared.lock().map_err(|_| "Almacenamiento no disponible".to_string())?;
         let store = crate::services::file_store::FileStore::new(&guard.0, dir);
         let owner = |id: &str| -> Result<(), String> {
@@ -1136,8 +1148,8 @@ fn file_request(shared: &Shared, dir: &std::path::Path, sender: nova_proto::File
         Ok(match message {
             Message::FileOffer(v) => match store.offer(v, sender.clone()) { Ok(offset) => Message::FileAccept(FileAccept { transfer_id:v.transfer_id.clone(), offset }), Err(e) => reject(&v.transfer_id, e) },
             Message::FileChunk(v) => match owner(&v.transfer_id).and_then(|_| store.chunk(&v.transfer_id, v.offset, &v.data)) { Ok(offset) => Message::FileAck(FileAck { transfer_id:v.transfer_id.clone(), offset }), Err(e) => reject(&v.transfer_id, e) },
-            Message::FileDone(v) => result(&v.transfer_id, owner(&v.transfer_id).and_then(|_| store.done(&v.transfer_id)).err()),
-            Message::FileCancel(v) => result(&v.transfer_id, Some(match owner(&v.transfer_id).and_then(|_| store.cancel(&v.transfer_id)) { Ok(()) => "cancelado".into(), Err(e) => e })),
+            Message::FileDone(_) => unreachable!(),
+            Message::FileCancel(v) => result(&v.transfer_id, owner(&v.transfer_id).and_then(|_| store.cancel(&v.transfer_id)).err()),
             _ => unreachable!(),
         })
     };
@@ -3982,6 +3994,32 @@ async fn forward_unwritten(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_store_done_verifies_without_shared_lock() {
+        use super::*;
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use sha2::{Digest, Sha256};
+        use nova_proto::{FileOffer, FileParty, FilePartyKind, FileChunk, FileDone};
+        let dir = tempfile::tempdir().unwrap();
+        let shared: Shared = Arc::new(Mutex::new((Store::open_in_memory().unwrap(), HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT, HashMap::new(), tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
+        let sender = FileParty { kind:FilePartyKind::Control, id:Some("sender".into()) };
+        let offer = FileOffer { transfer_id:"lock-test".into(), name:"test".into(), size:4, sha256:format!("{:x}",Sha256::digest(b"data")), mime:"text/plain".into(), from:sender.clone(), to:FileParty { kind:FilePartyKind::Core, id:None }, path:None, conversation:None };
+        assert!(matches!(file_request(&shared,dir.path(),sender.clone(),&Message::FileOffer(offer)),Message::FileAccept(_)));
+        assert!(matches!(file_request(&shared,dir.path(),sender.clone(),&Message::FileChunk(FileChunk { transfer_id:"lock-test".into(), offset:0, data:STANDARD.encode(b"data") })),Message::FileAck(_)));
+        let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = observed.clone(); let weak = Arc::downgrade(&shared);
+        *crate::services::file_store::VERIFY_HOOK.lock().unwrap() = Some(Box::new(move |id| { if id == "lock-test" { seen.store(weak.upgrade().unwrap().try_lock().is_ok(), std::sync::atomic::Ordering::SeqCst); } }));
+        let result = file_request(&shared,dir.path(),sender,&Message::FileDone(FileDone { transfer_id:"lock-test".into() }));
+        *crate::services::file_store::VERIFY_HOOK.lock().unwrap() = None;
+        assert!(matches!(result,Message::FileResult(nova_proto::FileResult { ok:true, .. })));
+        assert!(observed.load(std::sync::atomic::Ordering::SeqCst), "shared lock held during verification");
+
+        let store_guard=shared.lock().unwrap();
+        let store=crate::services::file_store::FileStore::new(&store_guard.0,dir.path());
+        let snapshot=store.get("lock-test").unwrap();
+        assert_eq!(snapshot.state,"received");
+        drop(store_guard);
+    }
     async fn scheduled_wedged_restart(cancel: bool) {
         use super::*;
         use crate::daemon::scheduler::ScheduledBrain;
