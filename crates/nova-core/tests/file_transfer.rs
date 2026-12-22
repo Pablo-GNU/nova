@@ -1,0 +1,96 @@
+use nova_core::{daemon::{init, serve::{self, Config}}, storage::{Certificate, Node, NodeStatus, Role, Store}};
+use nova_link::{Dialer, Event};
+use nova_pki::{Ca, PkiKey};
+use nova_proto::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
+use std::{sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
+
+async fn fixture() -> (tempfile::TempDir, Store, serve::ServeHandle, nova_link::Session) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let ca = Ca::load(&dir.join("ca")).unwrap();
+    let key = PkiKey::generate().unwrap();
+    let cert = ca.issue_client(&key.csr_der().unwrap(), "control", nova_pki::Role::Control, now).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    store.insert_node(&Node { id:"control".into(), display_name:"control".into(), parent_id:None, os:"linux".into(), user:"u".into(), host:"h".into(), fingerprint:key.spki_fingerprint(), role:Role::Control, status:NodeStatus::Offline, bound_at:now, last_seen:None, client_version:None, inventory_json:None }).unwrap();
+    store.insert_certificate(&Certificate { serial:cert.serial.clone(), node_id:"control".into(), role:Role::Control, fingerprint:key.spki_fingerprint(), bundle_sent_at:Some(now), not_before:cert.not_before, not_after:cert.not_after, revoked_at:None, revoke_reason:None }).unwrap();
+    let server = serve::start_with_announcement_config(Config { state_dir:dir, listen:"127.0.0.1:0".parse().unwrap() }, serve::AnnouncementConfig { idle:Duration::from_secs(3600) }).await.unwrap();
+    let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+    let dial = Dialer::new(server.local_addr.to_string(), "127.0.0.1", Arc::new(tls), nova_link::Config::new("control"));
+    let hello = Hello { node_id:"control".into(), client_version:"1".into(), protocol_version:1, os:"linux".into(), child_nodes:vec![], protocol_minor:PROTOCOL_MINOR, app:Some("control".into()), capabilities:Some(Capabilities { audio_out: Some(Default::default()), ..Default::default() }) };
+    let (mut client, _) = dial.connect(&hello, Some(1)).await.unwrap();
+    client.send(&Envelope::new("fixture-presence", "control", None, Message::ControlPresence(ControlPresence { active:true }))).await.unwrap();
+    client.send(&Envelope::new("fixture-ready", "control", None, Message::ControlAttentionList(ControlAttentionList { all:None }))).await.unwrap();
+    loop { if let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(5), client.next()).await.unwrap().unwrap() { if reply.r#ref.as_deref() == Some("fixture-ready") { break; } } }
+    (tmp, store, server, client)
+}
+async fn call(link: &mut nova_link::Session, id: &str, message: Message) -> Message {
+    call_as(link, "control", id, message).await
+}
+async fn call_as(link: &mut nova_link::Session, peer: &str, id: &str, message: Message) -> Message {
+    link.send(&Envelope::new(id, peer, None, message)).await.unwrap();
+    loop { if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(5), link.next()).await.unwrap().unwrap() { if e.r#ref.as_deref() == Some(id) { return e.message; } } }
+}
+fn offer(id: &str, data: &[u8]) -> FileOffer {
+    FileOffer { transfer_id:id.into(), name:"test.pdf".into(), size:data.len() as u64, sha256:format!("{:x}", Sha256::digest(data)), mime:"application/pdf".into(), from:FileParty { kind:FilePartyKind::Control, id:Some("control".into()) }, to:FileParty { kind:FilePartyKind::Core, id:None }, path:None, conversation:None }
+}
+#[tokio::test]
+async fn upload_and_rejections() {
+    let (tmp, _store, server, mut link) = fixture().await;
+    let data = vec![42; 600 * 1024];
+    let mut spoof = offer("spoof", &data); spoof.from.id = Some("other".into());
+    assert!(matches!(call(&mut link, "spoof", Message::FileOffer(spoof)).await, Message::FileReject(_)));
+    let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    let count: i64 = db.query_row("SELECT count(*) FROM file_transfers WHERE id='spoof'", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 0);
+    assert!(matches!(call(&mut link, "offer", Message::FileOffer(offer("upload", &data))).await, Message::FileAccept(FileAccept { offset:0, .. })));
+    let wrong = call(&mut link, "wrong", Message::FileChunk(FileChunk { transfer_id:"upload".into(), offset:1, data:STANDARD.encode(b"x") })).await;
+    assert!(matches!(wrong, Message::FileReject(ref r) if r.message.contains("offset 0")));
+    let received: i64 = db.query_row("SELECT received FROM file_transfers WHERE id='upload'", [], |r| r.get(0)).unwrap();
+    assert_eq!(received, 0);
+    for (i, chunk) in data.chunks(MAX_FILE_CHUNK_SIZE).enumerate() {
+        let reply = call(&mut link, &format!("chunk-{i}"), Message::FileChunk(FileChunk { transfer_id:"upload".into(), offset:(i * MAX_FILE_CHUNK_SIZE) as u64, data:STANDARD.encode(chunk) })).await;
+        assert!(matches!(reply, Message::FileAck(FileAck { offset, .. }) if offset == (i * MAX_FILE_CHUNK_SIZE + chunk.len()) as u64));
+    }
+    assert!(matches!(call(&mut link, "done", Message::FileDone(FileDone { transfer_id:"upload".into() })).await, Message::FileResult(FileResult { ok:true, .. })));
+    let state: String = db.query_row("SELECT state FROM file_transfers WHERE id='upload'", [], |r| r.get(0)).unwrap();
+    assert_eq!(state, "received");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn node_sender_is_authenticated_and_cannot_modify_control_upload() {
+    let (tmp, store, server, mut control) = fixture().await;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let ca = Ca::load(&tmp.path().join("state/ca")).unwrap();
+    let key = PkiKey::generate().unwrap();
+    let cert = ca.issue_client(&key.csr_der().unwrap(), "node", nova_pki::Role::Node, now).unwrap();
+    store.insert_node(&Node { id:"node".into(), display_name:"node".into(), parent_id:None, os:"linux".into(), user:"u".into(), host:"h".into(), fingerprint:key.spki_fingerprint(), role:Role::Node, status:NodeStatus::Offline, bound_at:now, last_seen:None, client_version:None, inventory_json:None }).unwrap();
+    store.insert_certificate(&Certificate { serial:cert.serial.clone(), node_id:"node".into(), role:Role::Node, fingerprint:key.spki_fingerprint(), bundle_sent_at:Some(now), not_before:cert.not_before, not_after:cert.not_after, revoked_at:None, revoke_reason:None }).unwrap();
+    let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+    let dial = Dialer::new(server.local_addr.to_string(), "127.0.0.1", Arc::new(tls), nova_link::Config::new("node"));
+    let hello = Hello { node_id:"node".into(), client_version:"1".into(), protocol_version:1, os:"linux".into(), child_nodes:vec![], protocol_minor:PROTOCOL_MINOR, app:None, capabilities:None };
+    let (mut node, _) = dial.connect(&hello, Some(1)).await.unwrap();
+    let data = b"hello";
+    assert!(matches!(call(&mut control, "control-offer", Message::FileOffer(offer("control-upload", data))).await, Message::FileAccept(_)));
+    let reply = call_as(&mut node, "node", "foreign-chunk", Message::FileChunk(FileChunk { transfer_id:"control-upload".into(), offset:0, data:STANDARD.encode(data) })).await;
+    assert!(matches!(reply, Message::FileReject(_)));
+    let reply = call_as(&mut node, "node", "foreign-done", Message::FileDone(FileDone { transfer_id:"control-upload".into() })).await;
+    assert!(matches!(reply, Message::FileResult(FileResult { ok:false, .. })));
+    let reply = call_as(&mut node, "node", "foreign-cancel", Message::FileCancel(FileCancel { transfer_id:"control-upload".into(), reason:"stop".into() })).await;
+    assert!(matches!(reply, Message::FileResult(FileResult { ok:false, error:Some(ref e), .. }) if e != "cancelado"));
+    let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    let row: (i64, String) = db.query_row("SELECT received,state FROM file_transfers WHERE id='control-upload'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(row, (0, "receiving".into()));
+    let mut node_offer = offer("node-upload", data); node_offer.from = FileParty { kind:FilePartyKind::Node, id:Some("node".into()) };
+    assert!(matches!(call_as(&mut node, "node", "node-offer", Message::FileOffer(node_offer)).await, Message::FileAccept(_)));
+    assert!(matches!(call_as(&mut node, "node", "node-chunk", Message::FileChunk(FileChunk { transfer_id:"node-upload".into(), offset:0, data:STANDARD.encode(data) })).await, Message::FileAck(FileAck { offset:5, .. })));
+    assert!(matches!(call_as(&mut node, "node", "node-done", Message::FileDone(FileDone { transfer_id:"node-upload".into() })).await, Message::FileResult(FileResult { ok:true, .. })));
+    let mut cancel_offer = offer("node-cancel", data); cancel_offer.from = FileParty { kind:FilePartyKind::Node, id:Some("node".into()) };
+    assert!(matches!(call_as(&mut node, "node", "cancel-offer", Message::FileOffer(cancel_offer)).await, Message::FileAccept(_)));
+    assert!(matches!(call_as(&mut node, "node", "cancel", Message::FileCancel(FileCancel { transfer_id:"node-cancel".into(), reason:"stop".into() })).await, Message::FileResult(FileResult { ok:false, error:Some(ref e), .. }) if e == "cancelado"));
+    server.shutdown().await;
+}

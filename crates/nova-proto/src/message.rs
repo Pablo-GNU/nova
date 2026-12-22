@@ -220,6 +220,7 @@ messages! {
     FileDone(FileDone) = "file.done" ["transfer_id"],
     FileResult(FileResult) = "file.result" ["transfer_id", "ok", "path", "error"],
     FileCancel(FileCancel) = "file.cancel" ["transfer_id", "reason"],
+    FileStatus(FileStatus) = "file.status" ["transfer_id", "state", "path", "error"],
     Error(ErrorPayload) = "error" ["code", "message", "ref"],
 }
 
@@ -262,6 +263,14 @@ pub struct FileResult {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileCancel { pub transfer_id: String, pub reason: String }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileStatus {
+    pub transfer_id: String, pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
 
 /// Transfer limits and lexical validation, independent of the host OS.
 pub const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;

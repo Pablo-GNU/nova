@@ -120,7 +120,7 @@ enum Class {
 /// [`Message::Unknown`] carrying `fs.list` is an `fs.list` as far as the ACL is concerned.
 fn classify(t: &str) -> Class {
     match t {
-        "file.offer" | "file.accept" | "file.reject" | "file.chunk" | "file.ack" | "file.done" | "file.result" | "file.cancel" => Class::FileRelay,
+        "file.offer" | "file.accept" | "file.reject" | "file.chunk" | "file.ack" | "file.done" | "file.result" | "file.cancel" | "file.status" => Class::FileRelay,
         "control.mcp.list" | "control.mcp.upsert" | "control.mcp.delete" | "control.mcp.test" => Class::ControlRequest,
         "control.mcp.result" | "control.mcp.changed" => Class::ControlPush,
         "control.email.accounts" | "control.email.upsert" | "control.email.delete" | "control.email.test" => Class::ControlRequest,
@@ -823,7 +823,7 @@ mod tests {
 
     #[test]
     fn file_relay_acl_both_roles_and_directions() {
-        for kind in ["file.offer", "file.accept", "file.reject", "file.chunk", "file.ack", "file.done", "file.result", "file.cancel"] {
+        for kind in ["file.offer", "file.accept", "file.reject", "file.chunk", "file.ack", "file.done", "file.result", "file.cancel", "file.status"] {
             let class = classify(kind);
             assert!(class == Class::FileRelay, "{kind}");
             for role in [Role::Node, Role::Control] {
