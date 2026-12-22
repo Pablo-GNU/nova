@@ -7,8 +7,9 @@
   const informational = item => item.kind === 'finished' || item.kind === 'failed';
   const visible = item => item.resolved_at == null && (item.kind === 'needs_you' || informational(item));
   function create(transport, onChange = () => {}) {
-    let items = new Map(), open = false, error = '', message = '', busy = new Set(), revision = 0, refreshId = 0;
-    function state() { return {items:[...items.values()], count:items.size, open, error, message, busy:new Set(busy)}; }
+    let items = new Map(), open = false, error = '', errors = new Map(), message = '', busy = new Set(), revision = 0, refreshId = 0;
+    function state() { return {items:[...items.values()], count:items.size, open, error, errors:new Map(errors), message, busy:new Set(busy)}; }
+    function itemError(e) { const text=String(e), offline=/core error "offline": node (.+?) is offline/.exec(text); return offline ? `El equipo ${offline[1]} no está conectado; no se pudo enviar tu respuesta.` : text; }
     function notify() { onChange(state()); }
     async function refresh() {
       const start = revision, id = ++refreshId;
@@ -17,7 +18,7 @@
         if (id !== refreshId) return;
         if (start !== revision) return refresh();
         items = new Map((list.items || []).filter(visible).map(item => [item.id,item]));
-        error = ''; notify();
+        error = ''; errors.clear(); notify();
       } catch (e) { if (id === refreshId) { error = String(e); notify(); } }
     }
     function changed(value) {
@@ -27,31 +28,32 @@
         else items.set(value.item.id, value.item);
       }
       for (const id of value.resolved_ids || []) items.delete(id);
+      for (const id of errors.keys()) if (!items.has(id)) errors.delete(id);
       notify();
       if ((!value.item && !(value.resolved_ids || []).length) ||
           (Number.isSafeInteger(value.counts?.attention) && value.counts.attention !== items.size)) void refresh();
     }
     async function answer(id, value) {
       if (items.get(id)?.kind !== 'needs_you' || busy.has(id)) return;
-      busy.add(id); error = ''; message = ''; notify();
+      busy.add(id); error = ''; errors.delete(id); message = ''; notify();
       try {
         await transport.answer(id, value);
-        revision++; items.delete(id); message = 'Notificación respondida.';
+        revision++; items.delete(id); errors.delete(id); message = 'Notificación respondida.';
       } catch (e) {
         if (/that question was answered or replaced; read the session/i.test(String(e))) {
           await refresh();
           message = 'Esa pregunta ya cambió; te muestro la actual.';
-        } else error = String(e);
+        } else if (items.has(id)) errors.set(id, itemError(e));
       }
       finally { busy.delete(id); notify(); }
     }
     async function dismiss(id) {
       if (!items.has(id) || !informational(items.get(id)) || busy.has(id)) return;
-      busy.add(id); error = ''; message = ''; notify();
+      busy.add(id); error = ''; errors.delete(id); message = ''; notify();
       try {
         await transport.dismiss(id);
-        revision++; items.delete(id); message = 'Notificación vista.';
-      } catch (e) { error = String(e); }
+        revision++; items.delete(id); errors.delete(id); message = 'Notificación vista.';
+      } catch (e) { if (items.has(id)) errors.set(id, itemError(e)); }
       finally { busy.delete(id); notify(); }
     }
     return {state, refresh, changed, answer, dismiss, open(){open=true;notify();void refresh();}, close(){open=false;notify();}};
@@ -106,6 +108,7 @@
             form.addEventListener('submit', event => { event.preventDefault(); if (input.value.trim()) void view.answer(item.id, input.value.trim()); }); row.append(form);
           }
         }
+        if (state.errors.has(item.id)) { const notice=doc.createElement('p'); notice.textContent=state.errors.get(item.id); notice.setAttribute('role','alert'); row.append(notice); }
         list.append(row);
         if (state.open && targetId !== null && item.id === targetId) {
           row.scrollIntoView({block:'center'});

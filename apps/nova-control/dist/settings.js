@@ -2,7 +2,7 @@
 function create({invoke}) {
   const el = id => document.getElementById(`settings-${id}`);
   const openButton = el('open'), dialog = el('dialog'), closeButton = el('close');
-  const tabNames = ['general', 'voice', 'schedules', 'mail'];
+  const tabNames = ['general', 'brain', 'voice', 'schedules', 'mail'];
   const tabs = tabNames.map(name => el(`tab-${name}`));
   const panels = tabNames.map(name => el(`panel-${name}`));
   const hasTabs = tabs.every(Boolean) && panels.every(Boolean);

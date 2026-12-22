@@ -18,6 +18,12 @@ assert.match(css, /\.platform-mobile[^\n]*#attention-badge[^\n]*min-width:\s*44p
   assert.equal(stale.state().error, '');
   snapshot = []; stale.open(); await new Promise(resolve=>setImmediate(resolve));
   assert.equal(stale.state().count, 0);
+  const offline = create({list:async()=>({items:[item,{...item,id:8}]}), answer:async()=>{throw 'core error "offline": node laptop is offline';}});
+  await offline.refresh(); await offline.answer(7,'yes');
+  assert.equal(offline.state().errors.get(7),'El equipo laptop no está conectado; no se pudo enviar tu respuesta.');
+  assert.equal(offline.state().errors.has(8),false);
+  offline.changed({resolved_ids:[7]}); assert.equal(offline.state().errors.has(7),false);
+  await offline.refresh(); await offline.answer(7,'yes'); await offline.refresh(); assert.equal(offline.state().errors.size,0);
   let reject = true, calls = [];
   const view = create({list: async () => ({items:[item]}), answer: async (id, value) => { calls.push([id,value]); if (reject) throw Error('failed'); }});
   await view.refresh();
@@ -25,7 +31,7 @@ assert.match(css, /\.platform-mobile[^\n]*#attention-badge[^\n]*min-width:\s*44p
   view.open(); assert.equal(view.state().open, true);
   view.close(); assert.equal(view.state().open, false); assert.deepEqual(calls, []);
   view.open(); await view.answer(7, 'yes');
-  assert.equal(view.state().count, 1); assert.match(view.state().error, /failed/);
+  assert.equal(view.state().count, 1); assert.match(view.state().errors.get(7), /failed/);
   reject = false; await view.answer(7, 'yes');
   assert.equal(view.state().count, 0); assert.match(view.state().message, /respondida/i);
   assert.deepEqual(calls, [[7,'yes'], [7,'yes']]);
@@ -65,7 +71,7 @@ assert.match(css, /\.platform-mobile[^\n]*#attention-badge[^\n]*min-width:\s*44p
   elements['attention-badge'].handlers.click();
   let row=elements['attention-items'].children[0];
   row.children[2].handlers.click(); await new Promise(resolve=>setImmediate(resolve));
-  assert.match(elements['attention-status'].textContent,/refused/); assert.equal(mounted.state().count,1);
+  assert.equal(elements['attention-status'].textContent,''); assert.match(elements['attention-items'].children[0].children.at(-1).textContent,/refused/); assert.equal(mounted.state().count,1);
   fails=false; row=elements['attention-items'].children[0]; row.children[2].handlers.click(); await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(sent,[[7,'yes'],[7,'yes']]); assert.equal(mounted.state().count,0);
   handlers['attention-changed']({payload:{item:{id:8,kind:'needs_you',node:'n',session:'s',detail:'free'}}});
@@ -77,7 +83,7 @@ assert.match(css, /\.platform-mobile[^\n]*#attention-badge[^\n]*min-width:\s*44p
   assert.equal(freeInput.value,'answer'); assert.equal(doc.activeElement,freeInput,'focus survives another notification'); assert.deepEqual([freeInput.selectionStart,freeInput.selectionEnd,freeInput.selectionDirection],[1,4,'forward']);
   fails=true; freeForm.handlers.submit({preventDefault(){}}); await new Promise(resolve=>setImmediate(resolve));
   freeForm=elements['attention-items'].children[0].children[2]; freeInput=freeForm.querySelector('input');
-  assert.equal(freeInput.value,'answer'); assert.equal(doc.activeElement,freeInput,'focus survives refusal'); assert.deepEqual([freeInput.selectionStart,freeInput.selectionEnd,freeInput.selectionDirection],[1,4,'forward']); assert.match(elements['attention-status'].textContent,/refused/);
+  assert.equal(freeInput.value,'answer'); assert.equal(doc.activeElement,freeInput,'focus survives refusal'); assert.deepEqual([freeInput.selectionStart,freeInput.selectionEnd,freeInput.selectionDirection],[1,4,'forward']); assert.equal(elements['attention-status'].textContent,''); assert.match(elements['attention-items'].children[0].children.at(-1).textContent,/refused/); assert.ok(!elements['attention-items'].children[1].children.some(child=>/refused/.test(child.textContent)));
   fails=false; freeForm.handlers.submit({preventDefault(){}}); await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(sent.at(-1),[8,'answer']);
   handlers['attention-changed']({payload:{resolved_ids:[9]}});
