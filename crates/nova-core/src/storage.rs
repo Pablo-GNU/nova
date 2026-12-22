@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -75,6 +75,14 @@ const MIGRATIONS: &[&str] = &[
         created_at INTEGER, updated_at INTEGER
     );
     CREATE UNIQUE INDEX mcp_servers_normalized_name ON mcp_servers(lower(replace(name,'_','-')));",
+    "CREATE TABLE file_transfers (
+        id TEXT NOT NULL PRIMARY KEY, from_kind TEXT NOT NULL, from_id TEXT,
+        to_kind TEXT NOT NULL, to_id TEXT, name TEXT NOT NULL, size INTEGER NOT NULL,
+        sha256 TEXT NOT NULL, mime TEXT NOT NULL, path TEXT, conversation TEXT,
+        received INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL CHECK(state IN ('receiving','received','delivering','delivered','failed','expired','cancelled')),
+        error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    );",
 ];
 
 const MIGRATION_1: &str = "
