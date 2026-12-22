@@ -73,9 +73,9 @@ fn write_mcp(env: &BrainEnv, nova: &Path, token: Option<&str>) -> SetupResult<()
                             Err(_) => { eprintln!("mcp: no se puede leer el archivo de seguimiento"); break 'reconcile; }
                         };
                         let mut current = Vec::new();
-                        for server in list.into_iter().filter(|s| s.enabled) {
+                        for server in list.iter().filter(|s| s.enabled) {
                             if ["nova", "engram", "nova-desktop"].contains(&server.name.to_ascii_lowercase().replace('_', "-").as_str()) { continue; }
-                            if servers.get(&server.name).is_some_and(|entry| !previous.contains(&server.name) && !managed_shape(entry, state)) {
+                            if servers.get(&server.name).is_some_and(|entry| !owned_entry(entry, state, previous.contains(&server.name), Some(server))) {
                                 eprintln!("mcp: {} ya existe en mcp.json y no lo gestiona Nova; se omite", server.name);
                                 continue;
                             }
@@ -85,18 +85,18 @@ fn write_mcp(env: &BrainEnv, nova: &Path, token: Option<&str>) -> SetupResult<()
                                 let command = if sibling.is_file() { Ok(sibling) } else { std::env::current_exe() };
                                 match command {
                                     Ok(command) => serde_json::json!({"command": command, "args": ["mcp-run", "--state-dir", state, "--server", server.id], "exposure": "deferred", "description": description}),
-                                    Err(_) => { eprintln!("mcp: no se puede determinar el ejecutable"); current.push(server.name); continue; }
+                                    Err(_) => { eprintln!("mcp: no se puede determinar el ejecutable"); current.push(server.name.clone()); continue; }
                                 }
                             } else if server.kind == "remote" {
                                 match store.resolved(&server.id) {
                                     Ok(resolved) => serde_json::json!({"type": "http", "url": server.url, "headers": resolved.headers, "exposure": "deferred", "description": description}),
-                                    Err(_) => { eprintln!("mcp: no se puede resolver el servidor"); current.push(server.name); continue; }
+                                    Err(_) => { eprintln!("mcp: no se puede resolver el servidor"); current.push(server.name.clone()); continue; }
                                 }
-                            } else { eprintln!("mcp: tipo de servidor inválido"); current.push(server.name); continue; };
+                            } else { eprintln!("mcp: tipo de servidor inválido"); current.push(server.name.clone()); continue; };
                             current.push(server.name.clone());
-                            servers.insert(server.name, entry);
+                            servers.insert(server.name.clone(), entry);
                         }
-                        let old: Vec<String> = servers.iter().filter(|(name, entry)| !["nova", "engram"].contains(&name.as_str()) && (previous.contains(name) || managed_shape(entry, state))).map(|(name, _)| name.clone()).collect();
+                        let old: Vec<String> = servers.iter().filter(|(name, entry)| !["nova", "engram"].contains(&name.as_str()) && owned_entry(entry, state, previous.contains(name), list.iter().find(|server| server.name == **name))).map(|(name, _)| name.clone()).collect();
                         for name in old { if !current.contains(&name) { servers.remove(&name); } }
                         managed = Some(current);
                     }
@@ -109,14 +109,12 @@ fn write_mcp(env: &BrainEnv, nova: &Path, token: Option<&str>) -> SetupResult<()
     Ok(())
 }
 
-fn managed_shape(entry: &serde_json::Value, state: &Path) -> bool {
-    if !entry.get("description").and_then(|v| v.as_str()).is_some_and(|s| s.starts_with("[Nova] ")) { return false; }
-    if let Some(command) = entry.get("command").and_then(|v| v.as_str()) {
-        let args = entry.get("args").and_then(|v| v.as_array());
-        return (Path::new(command).file_name().is_some_and(|name| name == "nova-core") || std::env::current_exe().is_ok_and(|exe| exe == Path::new(command)))
-            && args.is_some_and(|args| args.len() >= 3 && args[0] == "mcp-run" && args[1] == "--state-dir" && args[2].as_str().is_some_and(|s| Path::new(s) == state));
-    }
-    entry.get("type").and_then(|v| v.as_str()) == Some("http") && entry.get("url").and_then(|v| v.as_str()).is_some()
+fn owned_entry(entry: &serde_json::Value, state: &Path, listed: bool, server: Option<&crate::storage::McpServer>) -> bool {
+    if entry.get("description").and_then(|v| v.as_str()).is_some_and(|s| s.starts_with("[Nova] ")) { return true; }
+    if !listed { return false; }
+    let local = entry.get("args").and_then(|v| v.as_array()).is_some_and(|args| args.len() >= 3 && args[0] == "mcp-run" && args[1] == "--state-dir" && args[2].as_str().is_some_and(|s| Path::new(s) == state));
+    let remote = server.is_some_and(|s| s.kind == "remote" && s.url.is_some() && entry.get("type").and_then(|v| v.as_str()) == Some("http") && entry.get("url").and_then(|v| v.as_str()) == s.url.as_deref());
+    local || remote
 }
 
 fn atomic_write(path: &Path, value: &impl serde::Serialize) -> SetupResult<()> {
@@ -199,7 +197,7 @@ mod mcp_tests {
         let nova = dir.path().join("nova"); fs::write(&nova, "").unwrap();
         let agent = env.root.join(".gentle-shell/agent"); fs::create_dir_all(&agent).unwrap();
         let path = agent.join("mcp.json"); let sidecar = agent.join("nova-managed.json");
-        fs::write(&path, r#"{"mcpServers":{"legacy":{"command":"old"},"removed":{"headers":{"secret":"old"}},"foreign":{"command":"keep"}}}"#).unwrap();
+        fs::write(&path, serde_json::to_vec(&serde_json::json!({"mcpServers":{"legacy":{"command":"old", "args":["mcp-run", "--state-dir", dir.path()]},"removed":{"description":"[Nova] removed"},"foreign":{"command":"keep"}}})).unwrap()).unwrap();
         fs::write(&sidecar, r#"["legacy","removed"]"#).unwrap();
         let db = Store::open(dir.path().join("core.db")).unwrap(); let store = McpStore::new(&db, dir.path());
         store.create(&input("one", "legacy")).unwrap(); store.create(&input("foreign", "foreign")).unwrap();
@@ -231,7 +229,7 @@ mod mcp_tests {
         let agent = env.root.join(".gentle-shell/agent"); fs::create_dir_all(&agent).unwrap();
         let path = agent.join("mcp.json");
         fs::write(&path, r#"{"mcpServers":{"foreign":{"command":"keep"},"collision":{"command":"foreign"}}}"#).unwrap();
-        fs::write(agent.join("nova-managed.json"), r#"[]"#).unwrap();
+        fs::write(agent.join("nova-managed.json"), r#"["collision"]"#).unwrap();
         let db = Store::open(dir.path().join("core.db")).unwrap();
         let store = McpStore::new(&db, dir.path());
         let mut local = input("one", "local"); store.create(&local).unwrap();

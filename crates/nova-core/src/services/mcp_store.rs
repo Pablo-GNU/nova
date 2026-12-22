@@ -72,7 +72,9 @@ impl<'a> McpStore<'a> {
     }
     pub fn delete(&self,id:&str)->Result<(),String> { self.store.guard_write().map_err(|e|e.to_string())?; if self.store.conn.execute("DELETE FROM mcp_servers WHERE id=?1",[id]).map_err(|e|e.to_string())? == 0 { return Err("Servidor MCP no encontrado".into()); } Ok(()) }
     pub fn resolved(&self,id:&str)->Result<ResolvedMcp,String> {
-        let (server,mut env,mut headers)=self.raw(id)?;
+        self.resolve_snapshot(id, self.raw(id)?, true)
+    }
+    fn resolve_snapshot(&self,id:&str,(server,mut env,mut headers):(McpServer,SealedMap,SealedMap),retry:bool)->Result<ResolvedMcp,String> {
         if env.is_empty() && headers.is_empty() { return Ok(ResolvedMcp { server,env:BTreeMap::new(),headers:BTreeMap::new() }); }
         let secrets=Secrets::load_for_store(self.dir,self.store)?;
         let old_env=serde_json::to_string(&env).map_err(|e|e.to_string())?;
@@ -94,10 +96,45 @@ impl<'a> McpStore<'a> {
         let resolved_env=open("env",&mut env)?; let resolved_headers=open("header",&mut headers)?;
         if migrated && self.store.guard_write().is_ok() {
             if let (Ok(new_env),Ok(new_headers))=(serde_json::to_string(&env),serde_json::to_string(&headers)) {
-                let _=self.store.conn.execute("UPDATE mcp_servers SET env_json=?1,headers_json=?2 WHERE id=?3 AND env_json=?4 AND headers_json=?5",params![new_env,new_headers,id,old_env,old_headers]);
+                let changed=match self.store.conn.execute("UPDATE mcp_servers SET env_json=?1,headers_json=?2 WHERE id=?3 AND env_json=?4 AND headers_json=?5",params![new_env,new_headers,id,old_env,old_headers]) {
+                    Ok(changed)=>changed,
+                    Err(rusqlite::Error::SqliteFailure(error,_)) if error.code == rusqlite::ErrorCode::ReadOnly => return Ok(ResolvedMcp { server, env:resolved_env,headers:resolved_headers }),
+                    Err(error)=>return Err(error.to_string()),
+                };
+                if changed == 0 {
+                    if retry { return self.resolve_snapshot(id, self.raw(id)?, false); }
+                    return Err("El servidor MCP cambió durante la resolución".into());
+                }
             }
         }
         Ok(ResolvedMcp { server, env:resolved_env,headers:resolved_headers })
+    }
+}
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, ChaCha20Poly1305, Nonce};
+
+    #[test]
+    fn stale_migration_snapshot_resolves_current_values_or_not_found() {
+        let dir=tempfile::tempdir().unwrap();
+        let db=Store::open_in_memory().unwrap();
+        let store=McpStore::new(&db,dir.path());
+        let mut input=McpInput { id:"one".into(),name:"one".into(),kind:"local".into(),description:String::new(),enabled:true,command:Some("tool".into()),args:vec![],url:None,env:BTreeMap::from([("TOKEN".into(),Some("old".into()))]),headers:BTreeMap::new(),network:true,binds:vec![],created_at:1,updated_at:1 };
+        store.create(&input).unwrap();
+        let key=std::fs::read(dir.path().join("secrets.key")).unwrap();
+        let cipher=ChaCha20Poly1305::new_from_slice(&key).unwrap();
+        let nonce=[0u8;12]; let mut sealed=nonce.to_vec();
+        sealed.extend(cipher.encrypt(&Nonce::from(nonce),Payload { msg:b"old",aad:b"one:env:TOKEN" }).unwrap());
+        let legacy=serde_json::json!({"TOKEN":{"sealed":STANDARD.encode(sealed)}}).to_string();
+        db.conn.execute("UPDATE mcp_servers SET env_json=?1 WHERE id='one'",[&legacy]).unwrap();
+        let stale=store.raw("one").unwrap();
+        input.env.insert("TOKEN".into(),Some("new".into())); store.update(&input).unwrap();
+        assert_eq!(store.resolve_snapshot("one",stale,true).unwrap().env["TOKEN"],"new");
+        db.conn.execute("UPDATE mcp_servers SET env_json=?1 WHERE id='one'",[&legacy]).unwrap();
+        let stale=store.raw("one").unwrap(); store.delete("one").unwrap();
+        assert!(matches!(store.resolve_snapshot("one",stale,true),Err(e) if e == "Servidor MCP no encontrado"));
     }
 }
 fn secret_aad(id:&str,field:&str,key:&str)->String { format!("{}:{id}|{}:{field}|{}:{key}",id.len(),field.len(),key.len()) }
