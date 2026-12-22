@@ -11,14 +11,21 @@ function commands(id) {
 const schedules = ['schedule_list', 'schedule_upsert', 'schedule_delete', 'schedule_enable', 'schedule_run_now', 'schedule_runs'];
 const email = ['email_accounts', 'email_upsert', 'email_delete', 'email_test'];
 const mcp = ['mcp_list', 'mcp_upsert', 'mcp_delete', 'mcp_test'];
+const files = ['file_send', 'files_received', 'files_outgoing', 'file_delete'];
 const main = JSON.parse(fs.readFileSync(path.join(root, 'capabilities/default.json')));
 const avatar = JSON.parse(fs.readFileSync(path.join(root, 'capabilities/avatar.json')));
 assert(main.permissions.includes('main-commands'));
 assert(main.permissions.includes('deep-link:default'));
+assert(main.permissions.includes('dialog:allow-open'));
+assert(main.permissions.some(p => p.identifier === 'opener:allow-open-path' && JSON.stringify(p.allow) === JSON.stringify([{path:'$APPDATA/files/**'}, {path:'$APPLOCALDATA/files/**'}])));
+const config = JSON.parse(fs.readFileSync(path.join(root, 'tauri.conf.json')));
+assert(config.app.security.csp.includes('frame-src asset: http://asset.localhost'));
+assert(config.app.security.csp.includes("object-src 'none'"));
+assert.deepEqual(config.app.security.assetProtocol, {enable:true, scope:['$APPDATA/files/**', '$APPLOCALDATA/files/**']});
 assert(!avatar.permissions.some(permission => permission.startsWith('deep-link:')));
 assert.deepEqual(avatar.windows, ['avatar']);
 assert.deepEqual(avatar.permissions, ['core:event:allow-listen', 'core:window:allow-start-dragging', 'avatar-commands']);
-assert.deepEqual(commands('main-commands').sort(), ['attention_list','attention_answer','attention_dismiss','desktop_answer','desktop_dequeue','desktop_stop','desktop_snapshot','bridge_snapshot','conversation_list','conversation_new','conversation_switch','chat_send','chat_cancel','answer_ask','resolve_ask','presence','settings_get','settings_set_core_alternative','settings_set_widget','settings_set_autostart','settings_set_voice','settings_set_voice_input','settings_set_voice_output','voice_devices','voice_test_tone','voice_test_microphone','persona_get','persona_set','brain_options_get','brain_model_set','voice_listen_start','voice_listen_stop','voice_listen_cancel', ...schedules, ...email, ...mcp].sort());
+assert.deepEqual(commands('main-commands').sort(), ['attention_list','attention_answer','attention_dismiss','desktop_answer','desktop_dequeue','desktop_stop','desktop_snapshot','bridge_snapshot','conversation_list','conversation_new','conversation_switch','chat_send','chat_cancel','answer_ask','resolve_ask','presence','settings_get','settings_set_core_alternative','settings_set_widget','settings_set_autostart','settings_set_voice','settings_set_voice_input','settings_set_voice_output','voice_devices','voice_test_tone','voice_test_microphone','persona_get','persona_set','brain_options_get','brain_model_set','voice_listen_start','voice_listen_stop','voice_listen_cancel', ...schedules, ...email, ...mcp, ...files].sort());
 assert.deepEqual(commands('avatar-commands').sort(), ['attention_list','attention_answer','attention_dismiss','bridge_snapshot','chat_send','answer_ask','resolve_ask','avatar_resize','avatar_open_main'].sort());
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const names = (source, pattern) => [...new Set([...source.matchAll(pattern)].map(m => m[1]))].sort();
@@ -27,7 +34,7 @@ assert.deepEqual(commands('main-commands').sort(), names(handlers, /(?:bridge|vo
 for (const [page, cap, label] of [['index', main, 'main'], ['avatar', avatar, 'avatar']]) {
   const scripts = names(read(`../dist/${page}.html`), /script [^>]*src="([^"]+)"/g);
   const js = scripts.map(file => read(`../dist/${file}`)).join('\n');
-  assert.deepEqual(commands(`${label}-commands`).sort(), names(js, /(?:invoke|change|voiceCommand)\(['"](\w+)['"]/g));
+  assert.deepEqual(commands(`${label}-commands`).filter(command => label !== 'main' || !files.filter(file => file !== 'file_send').includes(command)).sort(), names(js, /(?:invoke|change|voiceCommand)\(['"](\w+)['"]/g));
   assert.deepEqual(cap.windows, [label]);
   assert(!cap.webviews && !cap.remote);
 }

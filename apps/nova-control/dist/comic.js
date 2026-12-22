@@ -269,7 +269,7 @@ function refreshAsks() {
   chip.textContent = `⚑ ${count}`;
   chip.setAttribute('aria-label', `${count} preguntas pendientes`);
 }
-function addHistory({who, text, asks, onAnswer, followAfterLayout = false}) {
+function addHistory({who, text, attachments = [], asks, onAnswer, followAfterLayout = false}) {
   requireFrame();
   const item = document.createElement('div');
   item.className = 'history-item' + (who === 'user' ? ' user-history' : '');
@@ -286,6 +286,15 @@ function addHistory({who, text, asks, onAnswer, followAfterLayout = false}) {
   if (who === 'user') span.textContent = text;
   else span.innerHTML = renderMarkdown(text);
   item.append(svg, span);
+  if (who === 'user' && attachments.length) {
+    const list = document.createElement('span'); list.className = 'message-attachments';
+    for (const attachment of attachments) {
+      const chip = document.createElement('span'); chip.className = 'message-attachment';
+      chip.textContent = typeof attachment === 'string' ? attachment : attachment.name;
+      list.append(chip);
+    }
+    item.append(list);
+  }
   history.append(item);
   if (asks && asks.length) attachAsks(item, asks, onAnswer);
   relayout();

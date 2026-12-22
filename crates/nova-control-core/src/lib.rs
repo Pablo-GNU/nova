@@ -7,9 +7,11 @@ pub const VOICE_SAMPLE_RATE: u32 = 16_000;
 pub const VOICE_MAX_SECONDS: u32 = 30;
 
 mod client;
+mod received;
+pub use received::ReceivedFile;
 pub use client::{
     Answer, AttentionChanged, AttentionList, ChatEvent, ChatPush, ChatReply, ClientError, ConnState,
-    ControlClient, VoiceCommandKind, VoiceEvent, ordered_core_addresses,
+    ClientConfig, ControlClient, VoiceCommandKind, VoiceEvent, ordered_core_addresses,
 };
 
 use nova_pair::{Announcement, Announcer, App, ClientInfo, PairError, PairingClient, State};
