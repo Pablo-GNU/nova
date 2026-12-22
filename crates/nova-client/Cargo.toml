@@ -23,6 +23,7 @@ serde = { version = "1", features = ["derive"] }
 aws-lc-rs = "=1.20.0"
 tokio = { version = "1", features = ["fs", "io-util", "io-std", "rt", "macros", "time", "process", "sync", "signal", "net"] }
 tempfile = "3"
+sha2 = "=0.10.9"
 
 [target.'cfg(windows)'.dependencies]
 enigo = "0.2"

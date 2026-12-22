@@ -5,6 +5,7 @@ pub mod child;
 pub mod desktop;
 pub mod desktop_ipc;
 mod exec;
+mod files;
 mod fs;
 pub mod gss;
 pub mod inventory;
@@ -36,6 +37,8 @@ pub struct Handler {
     running: Running,
     node: String,
     transfers: Transfers,
+    files: Arc<Mutex<files::Handler>>,
+    file_replies: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Message>>>>,
     idle: Duration,
     limits: NodeLimits,
     critical_attention: Arc<Mutex<VecDeque<String>>>,
@@ -55,6 +58,8 @@ impl Handler {
             running: Arc::new(Mutex::new(HashMap::new())),
             node: node.into(),
             transfers: Arc::new(Mutex::new(HashMap::new())),
+            files: Arc::new(Mutex::new(files::Handler::new())),
+            file_replies: Arc::new(Mutex::new(HashMap::new())),
             critical_attention: Arc::new(Mutex::new(VecDeque::new())),
             desktop: Arc::new(Mutex::new(desktop::DesktopSessions::new(desktop::default_backend()))),
             desktop_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -90,6 +95,10 @@ impl Handler {
 
     async fn handle_generation(&self, envelope: Envelope, generation: Option<u64>) {
         let reference = envelope.id.clone();
+        if let Some(id) = &envelope.r#ref {
+            let waiter = self.file_replies.lock().expect("file replies mutex poisoned").remove(id);
+            if let Some(waiter) = waiter { let _ = waiter.send(envelope.message); return; }
+        }
         if let Some(code) = envelope.refusal() {
             let _ = self
                 .outbound
@@ -102,6 +111,14 @@ impl Handler {
                 && error.code == ErrorCode::Unsupported {
                 eprintln!("core refused critical attention update (unsupported critical field)");
             }
+            return;
+        }
+        if let Message::FileFetch(fetch) = envelope.message.clone() {
+            let handler = self.clone();
+            tokio::spawn(async move {
+                let result = files::send_file(&handler, fetch).await;
+                let _ = handler.outbound.send(handler.reply(&reference, Message::FileResult(result))).await;
+            });
             return;
         }
         if desktop::is_desktop(&envelope.message) {
@@ -160,7 +177,12 @@ impl Handler {
         if self.handle_exec(&reference, &envelope).await {
             return;
         }
-        let result = if sessions::is_session(&envelope.message) {
+        let result = if files::is_file(&envelope.message) {
+            let files = self.files.clone();
+            tokio::task::spawn_blocking(move || files.lock().expect("file mutex poisoned").dispatch(envelope.message))
+                .await.map_err(|e| (ErrorCode::Internal, e.to_string()))
+                .and_then(|result| result).map(|message| vec![message])
+        } else if sessions::is_session(&envelope.message) {
             sessions::dispatch(envelope.message)
                 .await
                 .map(|message| vec![message])

@@ -39,7 +39,7 @@ impl Drop for DesktopConnectionGuard {
 const QUEUE_CAPACITY: usize = 64;
 
 fn child_terminal(env: &nova_proto::Envelope) -> bool {
-    matches!(env.message, Message::ExecResult(_) | Message::Error(_))
+    matches!(env.message, Message::ExecResult(_) | Message::Error(_) | Message::FileAccept(_) | Message::FileReject(_) | Message::FileAck(_) | Message::FileResult(_))
         || matches!(&env.message, Message::FsResult(result) if result.last)
 }
 

@@ -5,6 +5,7 @@ use serde_json::json;
 fn file_messages_round_trip() {
     let party = json!({"kind":"node", "id":"n"});
     let cases = [
+        ("file.fetch", json!({"transfer_id":"t","path":"/tmp/a.pdf","to":{"kind":"core"},"dest_path":"/tmp/b.pdf"})),
         ("file.offer", json!({"transfer_id":"t","name":"a.pdf","size":3,"sha256":"a".repeat(64),"mime":"application/pdf","from":party,"to":{"kind":"core"},"path":null,"conversation":null})),
         ("file.accept", json!({"transfer_id":"t","offset":2})),
         ("file.reject", json!({"transfer_id":"t","code":"no","message":"no"})),

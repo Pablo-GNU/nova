@@ -133,6 +133,10 @@ impl ChildRelay {
                 | Message::FsRead(_)
                 | Message::FsWrite(_)
                 | Message::FsMkdir(_)
+                | Message::FileOffer(_)
+                | Message::FileChunk(_)
+                | Message::FileDone(_)
+                | Message::FileCancel(_)
         ) {
             state.in_flight.insert(env.id.clone());
         }
@@ -337,7 +341,7 @@ async fn supervise(
                                 if matches!(env.message, Message::InventoryReport(_)) {
                                     state.inventory = Some(env.clone());
                                 }
-                                if matches!(env.message, Message::ExecResult(_) | Message::Error(_))
+                                if matches!(env.message, Message::ExecResult(_) | Message::Error(_) | Message::FileAccept(_) | Message::FileReject(_) | Message::FileAck(_) | Message::FileResult(_))
                                     || matches!(&env.message, Message::FsResult(result) if result.last)
                                 {
                                     if let Some(reference) = &env.r#ref {

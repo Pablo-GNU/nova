@@ -145,7 +145,7 @@ fn classify(t: &str) -> Class {
         | "session.answer.verified.result"
         | "session.close.result"
         | "attention.event" => Class::NodeReport,
-        "node.desktop.result" | "desktop.open" | "desktop.close" | "desktop.screenshot" | "desktop.pointer.move"
+        "file.fetch" | "node.desktop.result" | "desktop.open" | "desktop.close" | "desktop.screenshot" | "desktop.pointer.move"
         | "desktop.pointer.click" | "desktop.pointer.scroll" | "desktop.key" | "desktop.type"
         | "desktop.launch" | "desktop.exec"
         | "inventory.request" | "exec.request" | "exec.stdin" | "exec.cancel" | "fs.list"
@@ -831,6 +831,17 @@ mod tests {
                 assert!(dialer_inbound_allowed(role, &class), "{kind}");
                 assert!(outbound_allowed(role, &class), "{kind}");
             }
+        }
+    }
+
+    #[test]
+    fn file_fetch_is_core_to_node_only() {
+        let class = classify("file.fetch");
+        assert!(class == Class::NodeRequest);
+        for role in [Role::Node, Role::Control] {
+            assert!(!inbound_allowed(role, &class));
+            assert_eq!(dialer_inbound_allowed(role, &class), role == Role::Node);
+            assert_eq!(outbound_allowed(role, &class), role == Role::Node);
         }
     }
 
