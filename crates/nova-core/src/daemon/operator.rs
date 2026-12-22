@@ -382,14 +382,7 @@ pub(super) mod server {
                         .as_bool()
                         .ok_or_else(|| storage::Error::InvalidState("invalid all".into()))?,
                 };
-                let mut result = attention::list(shared, all)?;
-                let private = |item: &Value| item["session"].as_str().is_some_and(|s| s.starts_with("nova.email.confirm:"));
-                if let Some(items) = result["items"].as_array_mut() { items.retain(|item| !private(item)); }
-                let guard = shared.lock().map_err(|_| ServiceError { code: "internal".into(), message: "store unavailable".into() })?;
-                let open = guard.0.list_attention(true)?;
-                let count = |kind: &str| open.iter().filter(|item| !item.session.starts_with("nova.email.confirm:") && item.kind == kind).count();
-                let needs_you = count("needs_you"); let failed = count("failed");
-                result["counts"] = serde_json::json!({"needs_you":needs_you,"failed":failed,"finished":count("finished"),"notice":count("notice"),"attention":needs_you+failed});
+                let result = attention::list(shared, all)?;
                 Ok(serde_json::json!({"id":id,"ok":true,"items":result["items"],"counts":result["counts"]}))
             }
             "resolve" | "dismiss" => {
@@ -397,12 +390,6 @@ pub(super) mod server {
                     .get("attention_id")
                     .and_then(Value::as_i64)
                     .ok_or_else(|| storage::Error::InvalidState("missing attention id".into()))?;
-                {
-                    let guard = shared.lock().map_err(|_| ServiceError { code: "internal".into(), message: "store unavailable".into() })?;
-                    if guard.0.get_attention(item_id).is_ok_and(|item| item.session.starts_with("nova.email.confirm:")) {
-                        return Err(ServiceError { code: "forbidden".into(), message: "El correo solo está disponible para Nova".into() });
-                    }
-                }
                 let note = match request.get("note") {
                     None | Some(Value::Null) => None,
                     Some(v) => Some(

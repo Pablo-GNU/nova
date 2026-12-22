@@ -663,11 +663,6 @@ async fn start_with_hello_policy_and_announcements(
                             Ok(_) => (),
                             Err(error) => eprintln!("schedule confirmation expiry: {error}"),
                         }
-                        match super::email_ops::expire_confirmations(&guard.0, now()) {
-                            Ok(expired) if !expired.is_empty() => crate::services::attention::broadcast_change(&guard.0, &guard.8, None, expired),
-                            Ok(_) => (),
-                            Err(error) => eprintln!("email confirmation expiry: {error}"),
-                        }
                     }
                 }
             }
@@ -1032,36 +1027,6 @@ fn schedule_attention_answer(shared: &Shared, wake: &Notify, actor: &crate::serv
     let result = super::schedule_ops::answer_confirmation(&guard.0, wake, id, value, &actor.as_audit(), now()).map_err(crate::services::ServiceError::from);
     if result.is_ok() { crate::services::attention::broadcast_change(&guard.0, &guard.8, None, vec![id]); }
     Some(result)
-}
-
-fn is_email_attention(shared: &Shared, id: i64) -> bool {
-    shared.lock().ok().and_then(|guard| guard.0.get_attention(id).ok()).is_some_and(|item| item.kind == "needs_you" && item.session.starts_with("nova.email.confirm:"))
-}
-
-async fn email_attention_answer(shared: &Shared, dir: &std::path::Path, actor: &crate::services::Actor, id: i64, value: &str) -> Result<(), crate::services::ServiceError> {
-    let dir = dir.to_owned();
-    let actor = actor.as_audit();
-    let value = value.to_owned();
-    let handle = tokio::runtime::Handle::current();
-    let result = tokio::task::spawn_blocking(move || {
-        let store = Store::open(dir.join("core.db"))?;
-        handle.block_on(super::email_ops::answer_confirmation(&store, &dir, &super::email_ops::NetworkFactory, id, &value, &actor, now()))
-    }).await.map_err(|_| crate::services::ServiceError { code:"internal".into(), message:"Error de correo".into() })?.map_err(crate::services::ServiceError::from);
-    if let Ok(guard) = shared.lock() {
-        if let Ok(item) = guard.0.get_attention(id) {
-            if item.resolved_at.is_some() {
-                let result_item = if matches!(&result, Ok(super::email_ops::DeliveryOutcome::Failed(_) | super::email_ops::DeliveryOutcome::Unknown(_))) {
-                    item.session.strip_prefix("nova.email.confirm:").and_then(|outbox| guard.0.open_attention("core", &format!("nova.email.result:{outbox}"), "failed").ok().flatten())
-                } else { None };
-                crate::services::attention::broadcast_change(&guard.0, &guard.8, result_item.as_ref(), vec![id]);
-            }
-        }
-    }
-    match result? {
-        super::email_ops::DeliveryOutcome::Failed(reason) => Err(crate::services::ServiceError { code: "email_failed".into(), message: format!("No se pudo enviar el correo: {reason}") }),
-        super::email_ops::DeliveryOutcome::Unknown(reason) => Err(crate::services::ServiceError { code: "email_unknown".into(), message: format!("No se sabe si el correo se envió: {reason}. Revisa la carpeta Enviados antes de volver a intentarlo.") }),
-        _ => Ok(()),
-    }
 }
 
 fn broadcast_schedule(guard: &SharedState, wake: &Notify) {
@@ -2427,9 +2392,7 @@ async fn control_connection(
                                 let desktop_result = super::operator::desktop_attention_answer(&shared, &desktop, &actor, attention_id, &value);
                                 #[cfg(not(unix))]
                                 let desktop_result: Option<Result<(), crate::services::ServiceError>> = None;
-                                let result = if is_email_attention(&shared, attention_id) {
-                                    Some(email_attention_answer(&shared, &state_dir, &actor, attention_id, &value).await)
-                                } else { schedule_attention_answer(&shared, &schedule_wake, &actor, attention_id, &value).or(desktop_result) };
+                                let result = schedule_attention_answer(&shared, &schedule_wake, &actor, attention_id, &value).or(desktop_result);
                                 let confirmed = match result { Some(result) => result.is_ok(), None => crate::services::attention::answer(&shared, &actor, attention_id, value).await.is_ok() };
                                 let _ = tx.send((generation, confirmed)).await;
                             });
@@ -2512,21 +2475,6 @@ async fn control_connection(
                         let reply = Envelope::new("desktop-result", "core", Some(envelope.id), message);
                         if priority_sender.try_send(reply).is_err() { break "desktop reply delivery failed"; }
                         continue;
-                    }
-                    if let Message::ControlAttentionAnswer(answer) = &envelope.message {
-                        if authorize(&id, envelope.message.type_name()) && envelope.refusal().is_none() && is_email_attention(&shared, answer.attention_id) {
-                            let shared = shared.clone(); let dir = state_dir.clone(); let actor = crate::services::Actor::Control(id.clone());
-                            let attention_id = answer.attention_id; let value = answer.value.clone(); let request_id = envelope.id.clone(); let sender = priority_sender.clone();
-                            requests.spawn(async move {
-                                let result = email_attention_answer(&shared, &dir, &actor, attention_id, &value).await;
-                                let message = match result {
-                                    Ok(()) => Message::ControlAttentionAnswerResult(nova_proto::SessionAnswerResult { ok:true }),
-                                    Err(error) => Message::Error(nova_proto::ErrorPayload { code:serde_json::from_value(serde_json::Value::String(error.code)).unwrap_or(nova_proto::ErrorCode::Internal), message:error.message, r#ref:Some(request_id.clone()) }),
-                                };
-                                let _ = sender.send(Envelope::new("attention-result", "core", Some(request_id), message)).await;
-                            });
-                            continue;
-                        }
                     }
                     if let Message::ControlAttentionAnswer(answer) = &envelope.message {
                         if authorize(&id, envelope.message.type_name()) && envelope.refusal().is_none() {

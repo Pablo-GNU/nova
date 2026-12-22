@@ -31,7 +31,7 @@ impl nova_core::daemon::email_ops::MailFactory for FakeFactory {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn operator_socket_hides_email_and_rejects_untrusted_requests() {
+async fn operator_socket_lists_attention_and_rejects_untrusted_email_requests() {
     use nova_core::daemon::{email_ops, init, serve::{self, Config}};
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -43,7 +43,6 @@ async fn operator_socket_hides_email_and_rejects_untrusted_requests() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let pending = nova_core::storage::Attention { id: 0, node: "core".into(), session: "nova.email.confirm:legacy".into(), kind: "needs_you".into(), title: "private".into(), cwd: "nova.email.confirm:legacy".into(), detail: Some("private message".into()), question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None };
     let (pending, _) = store.upsert_attention(&pending).unwrap();
-    let id = pending.id;
     let visible = nova_core::storage::Attention { id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "normal".into(), cwd: "/".into(), detail: Some("ordinary detail".into()), question_id: None, options: None, since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None };
     let (visible, _) = store.upsert_attention(&visible).unwrap();
     let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
@@ -63,14 +62,12 @@ async fn operator_socket_hides_email_and_rejects_untrusted_requests() {
     }
     for all in [false, true] {
         let response = request(&dir, json!({"id":1,"op":"attention","action":"list","all":all})).await;
-        assert_eq!(response["items"], json!([visible]));
-        assert_eq!(response["counts"], json!({"needs_you":1,"failed":0,"finished":0,"notice":0,"attention":1}));
+        let items = response["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.contains(&json!(visible)));
+        assert!(items.contains(&json!(pending)));
+        assert_eq!(response["counts"], json!({"needs_you":2,"failed":0,"finished":0,"notice":0,"attention":2}));
     }
-    for action in ["resolve", "dismiss"] {
-        let response = request(&dir, json!({"id":1,"op":"attention","action":action,"attention_id":id})).await;
-        assert_eq!(response["error"]["code"], "forbidden");
-    }
-    assert!(store.get_attention(id).unwrap().resolved_at.is_none());
     server.shutdown().await;
 }
 
