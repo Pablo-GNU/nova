@@ -62,11 +62,11 @@ async fn file_status_updates_outgoing() {
         let first = FileStatus { transfer_id: "one".into(), state: "pending".into(), path: None, error: None };
         session.send(&Envelope::new("status", "core", None, Message::FileStatus(first.clone()))).await.unwrap();
         updates.changed().await.unwrap();
-        assert_eq!(client.outgoing_snapshot(), vec![first]);
+        assert_eq!(client.outgoing_snapshot()[0].status, first);
         let second = FileStatus { transfer_id: "one".into(), state: "delivered".into(), path: Some("/saved".into()), error: None };
         session.send(&Envelope::new("status2", "core", None, Message::FileStatus(second.clone()))).await.unwrap();
         updates.changed().await.unwrap();
-        assert_eq!(client.outgoing_snapshot(), vec![second]);
+        assert_eq!(client.outgoing_snapshot()[0].status, second);
     }).await.expect("test timed out");
 }
 
@@ -116,6 +116,11 @@ async fn upload_600k_in_acknowledged_chunks() {
         let server = async {
             let Event::Message(env) = session.next().await.unwrap() else { panic!("offer expected") };
             let Message::FileOffer(offer) = env.message else { panic!("offer expected") };
+            let snapshot: Vec<_> = client.outgoing_snapshot().iter().map(|item| item.as_json()).collect();
+            assert_eq!(snapshot[0]["transfer_id"], offer.transfer_id);
+            assert_eq!(snapshot[0]["name"], "document.PDF");
+            assert_eq!(snapshot[0]["to"], serde_json::json!({"kind":"core"}));
+            assert_eq!(snapshot[0]["state"], "sending");
             assert_eq!(offer.name, "document.PDF"); assert_eq!(offer.size, 600 * 1024); assert_eq!(offer.mime, "application/pdf");
             let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &vec![0u8; 600 * 1024]);
             let expected: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
@@ -141,6 +146,15 @@ async fn upload_600k_in_acknowledged_chunks() {
         let upload = client.send_file(&source, to.clone(), Some("/dest".into()), Some("conversation".into()), |done,total| progress.lock().unwrap().push((done,total)));
         let (result, id) = tokio::join!(upload, server);
         assert_eq!(result.unwrap(), id);
+        let mut changes = client.subscribe_outgoing();
+        session.send(&Envelope::new("status", "core", None, Message::FileStatus(FileStatus { transfer_id:id.clone(), state:"delivered".into(), path:Some("/saved".into()), error:None }))).await.unwrap();
+        changes.changed().await.unwrap();
+        let snapshot: Vec<_> = client.outgoing_snapshot().iter().map(|item| item.as_json()).collect();
+        assert_eq!(snapshot[0]["transfer_id"], id);
+        assert_eq!(snapshot[0]["name"], "document.PDF");
+        assert_eq!(snapshot[0]["to"], serde_json::json!({"kind":"core"}));
+        assert_eq!(snapshot[0]["state"], "delivered");
+        assert_eq!(snapshot[0]["path"], "/saved");
         let updates = progress.lock().unwrap(); assert_eq!(updates.last(), Some(&(600 * 1024, 600 * 1024)));
         assert!(updates.iter().all(|(done,total)| *done <= *total && *total == 600 * 1024));
     }).await.expect("test timed out");

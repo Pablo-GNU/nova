@@ -137,7 +137,7 @@ pub fn files_received(app: tauri::AppHandle) -> Result<Value, String> { received
 
 #[tauri::command]
 pub fn files_outgoing(app: tauri::AppHandle) -> Result<Value, String> {
-    Ok(json!(client(&app)?.outgoing_snapshot()))
+    Ok(json!(client(&app)?.outgoing_snapshot().iter().map(|item| item.as_json()).collect::<Vec<_>>()))
 }
 
 #[tauri::command]
@@ -594,7 +594,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
-            publish(&handle, "files-outgoing-changed", json!(outgoing.borrow_and_update().clone()));
+            publish(&handle, "files-outgoing-changed", json!(outgoing.borrow_and_update().iter().map(|item| item.as_json()).collect::<Vec<_>>()));
             if outgoing.changed().await.is_err() { break; }
         }
     });
