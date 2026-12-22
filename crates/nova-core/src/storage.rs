@@ -230,6 +230,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub use crate::services::schedule_store::{ScheduledRun, ScheduledTask};
 pub use crate::services::email_store::{EmailAccount, EmailInput, EmailStore};
 pub use crate::services::mcp_store::{Bind, McpInput, McpServer, McpStore, ResolvedMcp, SecretView};
+pub use crate::services::mcp_sandbox::bwrap_args;
 
 macro_rules! text_enum {
     ($(#[$m:meta])* $name:ident { $($var:ident => $s:literal),+ $(,)? }) => {
@@ -539,6 +540,18 @@ impl Store {
         let warning = restrict_file_mode(path)?;
         let mut store = Self::init(Connection::open(path)?)?;
         store.warnings.extend(warning);
+        Ok(store)
+    }
+
+    /// Open an existing, current-schema database without creating or migrating it.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let store = Store { conn, warnings: Vec::new(), depth: Cell::new(0) };
+        let version = store.schema_version()?;
+        if version != SCHEMA_VERSION {
+            return Err(Error::InvalidState(format!("database schema version {version} does not match {SCHEMA_VERSION}")));
+        }
         Ok(store)
     }
 

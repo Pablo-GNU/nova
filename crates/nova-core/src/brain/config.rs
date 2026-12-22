@@ -14,9 +14,7 @@ pub fn configure_with_token(env: &BrainEnv, nova: &Path, token: Option<&str>) ->
 }
 
 fn write_mcp(env: &BrainEnv, nova: &Path, token: Option<&str>) -> SetupResult<()> {
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::{fs, io::Write};
+    use std::fs;
     let runtime = env.root.join(".gentle-shell/runtime");
     let mut engrams = Vec::new();
     for entry in fs::read_dir(&runtime)
@@ -56,16 +54,110 @@ fn write_mcp(env: &BrainEnv, nova: &Path, token: Option<&str>) -> SetupResult<()
     servers.insert("nova".into(), serde_json::json!({"command": nova, "args": ["--state-dir", state, "mcp", "--allow-sessions", "--allow-desktop", "--allow-schedule", "--caller", "nova"], "exposure": "direct", "description": "nova nodes, sessions and confirmed desktop control (general exec/write disabled)"}));
     if let Some(token) = token { servers["nova"]["env"] = serde_json::json!({"NOVA_BRAIN_TOKEN":token}); }
     servers.insert("engram".into(), serde_json::json!({"command": engrams[0], "args": ["mcp"], "env": {"ENGRAM_DATA_DIR": env.root.join(".engram-brain")}, "exposure": "direct"}));
-    let temp = dir.join(format!(".mcp.json.{}.tmp", std::process::id()));
+    let sidecar = dir.join("nova-managed.json");
+    let mut managed = None;
+    if state.join("core.db").exists() {
+        let db = crate::storage::Store::open_read_only(state.join("core.db"))?;
+        let store = crate::storage::McpStore::new(&db, state);
+        let previous: Vec<String> = match fs::read(&sidecar) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut current = Vec::new();
+        for server in store.list()?.into_iter().filter(|s| s.enabled) {
+            if ["nova", "engram", "nova-desktop"].contains(&server.name.to_ascii_lowercase().replace('_', "-").as_str()) { continue; }
+            if servers.contains_key(&server.name) && !previous.contains(&server.name) {
+                eprintln!("mcp: {} ya existe en mcp.json y no lo gestiona Nova; se omite", server.name);
+                continue;
+            }
+            let entry = if server.kind == "local" {
+                serde_json::json!({"command": std::env::current_exe()?, "args": ["mcp-run", "--state-dir", state, "--server", server.id], "exposure": "deferred", "description": server.description})
+            } else if server.kind == "remote" {
+                let resolved = store.resolved(&server.id)?;
+                serde_json::json!({"type": "http", "url": server.url, "headers": resolved.headers, "exposure": "deferred", "description": server.description})
+            } else { return Err("Tipo de servidor inválido".into()); };
+            current.push(server.name.clone());
+            servers.insert(server.name, entry);
+        }
+        for old in previous {
+            if !current.contains(&old) && !["nova", "engram"].contains(&old.as_str()) { servers.remove(&old); }
+        }
+        managed = Some(current);
+    }
+    atomic_write(&path, &config)?;
+    if let Some(managed) = managed { atomic_write(&sidecar, &managed)?; }
+    Ok(())
+}
+
+fn atomic_write(path: &Path, value: &impl serde::Serialize) -> SetupResult<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::{fs, io::Write};
+    let dir = path.parent().ok_or("file has no parent")?;
+    let temp = dir.join(format!(".{}.{}.tmp", path.file_name().ok_or("file has no name")?.to_string_lossy(), std::process::id()));
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     opts.mode(0o600);
     let mut file = opts.open(&temp)?;
-    serde_json::to_writer_pretty(&mut file, &config)?;
+    serde_json::to_writer_pretty(&mut file, value)?;
     file.write_all(b"\n")?;
     file.sync_all()?;
     fs::rename(temp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+    use crate::storage::{McpInput, McpStore, Store};
+    use std::{collections::BTreeMap, fs};
+
+    fn input(id: &str, name: &str) -> McpInput {
+        McpInput { id: id.into(), name: name.into(), kind: "local".into(), description: "description".into(), enabled: true, command: Some("/usr/bin/env".into()), args: vec![], url: None, env: BTreeMap::from([("TOKEN".into(), Some("local-secret".into()))]), headers: BTreeMap::new(), network: true, binds: vec![], created_at: 1, updated_at: 1 }
+    }
+
+    #[test]
+    fn reconcile_managed_servers_and_preserve_foreign_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(dir.path());
+        let runtime = env.root.join(".gentle-shell/runtime/engram-test");
+        fs::create_dir_all(&runtime).unwrap(); fs::write(runtime.join("engram"), "").unwrap();
+        let nova = dir.path().join("nova"); fs::write(&nova, "").unwrap();
+        let agent = env.root.join(".gentle-shell/agent"); fs::create_dir_all(&agent).unwrap();
+        let path = agent.join("mcp.json");
+        fs::write(&path, r#"{"mcpServers":{"foreign":{"command":"keep"},"collision":{"command":"foreign"}}}"#).unwrap();
+        let db = Store::open(dir.path().join("core.db")).unwrap();
+        let store = McpStore::new(&db, dir.path());
+        let mut local = input("one", "local"); store.create(&local).unwrap();
+        let mut remote = input("two", "remote"); remote.kind = "remote".into(); remote.command = None; remote.url = Some("https://example.com/mcp".into()); remote.headers.insert("Authorization".into(), Some("header-secret".into())); store.create(&remote).unwrap();
+        store.create(&input("three", "collision")).unwrap();
+        write_mcp(&env, &nova, None).unwrap();
+        let read = || -> serde_json::Value { serde_json::from_slice(&fs::read(&path).unwrap()).unwrap() };
+        let config = read();
+        assert_eq!(config["mcpServers"]["collision"]["command"], "foreign");
+        assert_eq!(config["mcpServers"]["foreign"]["command"], "keep");
+        assert_eq!(config["mcpServers"]["local"]["args"], serde_json::json!(["mcp-run", "--state-dir", dir.path(), "--server", "one"]));
+        assert_eq!(config["mcpServers"]["local"]["exposure"], "deferred");
+        assert!(!config["mcpServers"]["local"].to_string().contains("local-secret"));
+        assert!(config["mcpServers"]["local"].get("env").is_none());
+        assert_eq!(config["mcpServers"]["remote"]["headers"]["Authorization"], "header-secret");
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600); }
+        local.name = "renamed".into(); local.env.clear(); store.update(&local).unwrap(); store.delete("two").unwrap();
+        write_mcp(&env, &nova, None).unwrap();
+        let config = read();
+        assert!(config["mcpServers"].get("local").is_none()); assert!(config["mcpServers"].get("remote").is_none());
+        assert!(config["mcpServers"].get("renamed").is_some());
+        assert_eq!(config["mcpServers"]["collision"]["command"], "foreign"); assert_eq!(config["mcpServers"]["foreign"]["command"], "keep");
+        if std::env::var_os("NOVA_MCP_COLLISION_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "brain::config::mcp_tests::reconcile_managed_servers_and_preserve_foreign_entries", "--nocapture"])
+                .env("NOVA_MCP_COLLISION_CHILD", "1").output().unwrap();
+            assert!(output.status.success());
+            let log = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(log.lines().filter(|line| *line == "mcp: collision ya existe en mcp.json y no lo gestiona Nova; se omite").count(), 2);
+        }
+    }
 }
 

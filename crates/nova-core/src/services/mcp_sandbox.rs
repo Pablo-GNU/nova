@@ -1,0 +1,57 @@
+use std::path::Path;
+use super::mcp_store::McpServer;
+
+pub fn bwrap_args(server: &McpServer, data_dir: &Path) -> Vec<String> {
+    assert_eq!(data_dir.file_name().and_then(|s| s.to_str()), Some(server.id.as_str()));
+    assert_eq!(data_dir.parent().and_then(Path::file_name).and_then(|s| s.to_str()), Some("mcp"));
+    let mut args: Vec<String> = vec!["--unshare-all".into()];
+    if server.network { args.push("--share-net".into()); }
+    args.extend(["--die-with-parent", "--new-session", "--ro-bind", "/usr", "/usr"].map(str::to_string));
+    for (path, target) in [("/bin", "usr/bin"), ("/lib", "usr/lib"), ("/lib64", "usr/lib64"), ("/sbin", "usr/sbin")] {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() { args.extend(["--symlink", target, path].map(str::to_string)); }
+            else { args.extend(["--ro-bind", path, path].map(str::to_string)); }
+        }
+    }
+    for path in ["/etc/ssl", "/etc/ca-certificates", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/passwd", "/etc/group", "/etc/localtime"] {
+        args.extend(["--ro-bind-try", path, path].map(str::to_string));
+    }
+    args.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind"].map(str::to_string));
+    args.push(data_dir.to_string_lossy().into_owned());
+    args.extend(["/home/mcp", "--chdir", "/home/mcp"].map(str::to_string));
+    for bind in &server.binds { args.extend([if bind.writable { "--bind" } else { "--ro-bind" }, &bind.path, &bind.path].map(str::to_string)); }
+    args.push("--".into());
+    args.push(server.command.clone().expect("local server command"));
+    args.extend(server.args.iter().cloned());
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{Bind, McpServer};
+    use std::path::Path;
+
+    fn server(network: bool) -> McpServer {
+        McpServer { id: "one".into(), name: "example".into(), kind: "local".into(), description: String::new(), enabled: true, command: Some("/usr/bin/env".into()), args: vec!["arg".into()], url: None, env: vec![], headers: vec![], network, binds: vec![Bind { path: "/opt/example".into(), writable: false }, Bind { path: "/srv/example".into(), writable: true }], created_at: 0, updated_at: 0 }
+    }
+
+    #[test]
+    fn isolation_network_and_binds() {
+        for network in [true, false] {
+            let args = bwrap_args(&server(network), Path::new("/state/mcp/one"));
+            assert_eq!(args.contains(&"--share-net".to_string()), network);
+            for flag in ["--unshare-all", "--die-with-parent", "--new-session", "--proc", "--dev", "--tmpfs"] { assert!(args.contains(&flag.to_string())); }
+            assert!(args.windows(3).any(|x| x == ["--ro-bind", "/opt/example", "/opt/example"]));
+            assert!(args.windows(3).any(|x| x == ["--bind", "/srv/example", "/srv/example"]));
+            assert!(args.windows(3).any(|x| x == ["--bind", "/state/mcp/one", "/home/mcp"]));
+            assert!(!args.iter().any(|x| x == "/state"));
+            let split = args.iter().position(|x| x == "--").unwrap();
+            assert_eq!(&args[split+1..], ["/usr/bin/env", "arg"]);
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn rejects_wrong_data_directory() { bwrap_args(&server(false), Path::new("/state/mcp/other")); }
+}

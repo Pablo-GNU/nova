@@ -38,6 +38,10 @@ impl<'a> McpStore<'a> {
         Ok((server,env,headers))
     }
     pub fn get(&self,id:&str)->Result<McpServer,String> { Ok(self.raw(id)?.0) }
+    pub fn validate_sandbox(&self, server: &McpServer) -> Result<(), String> {
+        if server.id.is_empty() || !server.id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') { return Err("ID de servidor inválido".into()); }
+        validate_binds(&server.binds, self.dir)
+    }
     pub fn list(&self)->Result<Vec<McpServer>,String> {
         let mut stmt=self.store.conn.prepare("SELECT id FROM mcp_servers ORDER BY id").map_err(|e| e.to_string())?;
         let ids=stmt.query_map([],|r| r.get::<_,String>(0)).map_err(|e| e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
@@ -105,8 +109,11 @@ fn validate(i:&McpInput,dir:&Path)->Result<(),String> {
     }
     for key in i.env.keys() { let mut b=key.bytes(); if !matches!(b.next(),Some(b'A'..=b'Z' | b'_')) || !b.all(|c|c.is_ascii_uppercase() || c.is_ascii_digit() || c==b'_') {return Err("Nombre de variable inválido".into());} }
     if i.args.iter().map(String::as_str).chain(i.env.values().chain(i.headers.values()).filter_map(|x|x.as_deref())).any(|v|v.contains("${") || v.starts_with('!')) { return Err("No se permiten expansiones (${…} o !comando)".into()); }
+    validate_binds(&i.binds, dir)
+}
+fn validate_binds(binds: &[Bind], dir: &Path) -> Result<(), String> {
     let state=normalized_path(dir)?;
-    for bind in &i.binds {
+    for bind in binds {
         let path=Path::new(&bind.path);
         if !path.is_absolute() { return Err("Ruta de carpeta inválida".into()); }
         let path=normalized_path(path)?;

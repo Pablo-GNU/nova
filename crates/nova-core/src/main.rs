@@ -15,6 +15,15 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Run an enabled local MCP server in its sandbox
+    McpRun {
+        /// Initialized core state directory
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// Server identifier
+        #[arg(long)]
+        server: String,
+    },
     /// Manage the private Gentle Shell brain
     Brain {
         /// State directory (default: $XDG_STATE_HOME/nova-core or ~/.local/state/nova-core)
@@ -87,9 +96,44 @@ mod listen_tests {
     }
 }
 
+fn run_mcp(state: &std::path::Path, id: &str) -> Result<i32, Box<dyn std::error::Error>> {
+    use nova_core::storage::{bwrap_args, McpStore, Store};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    let state = std::fs::canonicalize(state)?;
+    let db = Store::open_read_only(state.join("core.db"))?;
+    let store = McpStore::new(&db, &state);
+    let server = store.get(id)?;
+    if !server.enabled || server.kind != "local" { return Err("Servidor MCP no está habilitado o no es local".into()); }
+    store.validate_sandbox(&server)?;
+    for path in ["/usr", "/bin", "/lib", "/lib64", "/sbin", "/etc/ssl", "/etc/ca-certificates", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/passwd", "/etc/group", "/etc/localtime"] {
+        if let Ok(path) = std::fs::canonicalize(path) { if state.starts_with(path) { return Err("El estado del core está dentro de una carpeta del sandbox".into()); } }
+    }
+    let resolved = store.resolved(id)?;
+    let parent = state.join("mcp");
+    std::fs::create_dir_all(&parent)?;
+    if std::fs::symlink_metadata(&parent)?.file_type().is_symlink() || std::fs::canonicalize(&parent)? != parent { return Err("Directorio MCP inválido".into()); }
+    let data = parent.join(id);
+    std::fs::create_dir_all(&data)?;
+    if std::fs::symlink_metadata(&data)?.file_type().is_symlink() || std::fs::canonicalize(&data)? != data { return Err("Directorio MCP inválido".into()); }
+    #[cfg(unix)]
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))?;
+    let status = std::process::Command::new("/usr/bin/bwrap")
+        .args(bwrap_args(&server, &data)).env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin").env("HOME", "/home/mcp").env("LANG", "C.UTF-8")
+        .envs(&resolved.env).status().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "bwrap no está instalado".to_string() } else { e.to_string() })?;
+    #[cfg(unix)]
+    { use std::os::unix::process::ExitStatusExt; Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(1))) }
+    #[cfg(not(unix))]
+    { Ok(status.code().unwrap_or(1)) }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (state_dir, name) = match Cli::parse().command {
         Command::Init { state_dir, name } => (state_dir, name),
+        Command::McpRun { state_dir, server } => {
+            std::process::exit(run_mcp(&state_dir, &server)?);
+        }
         Command::Brain { state_dir, args } => {
             let dir = state_dir
                 .or_else(nova_core::daemon::default_state_dir)
