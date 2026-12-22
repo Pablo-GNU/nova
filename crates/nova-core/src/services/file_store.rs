@@ -261,7 +261,7 @@ impl<'a> FileStore<'a> {
     pub fn expire(&self, timestamp: i64, max_age: i64) -> Result<Vec<Transfer>, String> {
         if max_age < 0 { return Err("Edad máxima inválida".into()); }
         self.store.guard_write().map_err(|e|e.to_string())?;
-        let mut stmt=self.store.conn.prepare("SELECT id FROM file_transfers WHERE state IN ('receiving','received') AND updated_at <= ?1 ORDER BY updated_at,id").map_err(|e|e.to_string())?;
+        let mut stmt=self.store.conn.prepare("SELECT id FROM file_transfers WHERE (state='receiving' AND updated_at <= ?1) OR (state='received' AND created_at <= ?1) ORDER BY updated_at,id").map_err(|e|e.to_string())?;
         let ids=stmt.query_map([timestamp.saturating_sub(max_age)],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
         let mut expired=Vec::new(); for id in ids { let mut t=self.get(&id)?; self.terminal(&t,"expired","expirado",timestamp,None)?; t.state="expired".into(); expired.push(t); } Ok(expired)
     }
@@ -349,9 +349,37 @@ mod tests {
     #[test]
     fn file_fetches_exist_in_migrated_schema() {
         let db=Store::open_in_memory().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 13);
+        assert_eq!(db.schema_version().unwrap(), 14);
         let count: i64=db.conn.query_row("SELECT count(*) FROM file_fetches", [], |r|r.get(0)).unwrap();
         assert_eq!(count,0);
+    }
+    #[test]
+    fn v13_fetch_migration_supports_missing_and_existing_table() {
+        for existing in [false, true] {
+            let d=tempfile::tempdir().unwrap(); let path=d.path().join("core.db");
+            drop(Store::open(&path).unwrap());
+            let raw=rusqlite::Connection::open(&path).unwrap();
+            if existing { raw.execute("INSERT INTO file_fetches VALUES ('keep','source','core',NULL,NULL)",[]).unwrap(); }
+            else { raw.execute("DROP TABLE file_fetches",[]).unwrap(); }
+            raw.pragma_update(None,"user_version",13).unwrap(); drop(raw);
+            let db=Store::open(&path).unwrap(); assert_eq!(db.schema_version().unwrap(),14);
+            let s=FileStore::new(&db,d.path()); let mut o=offer(b"x");
+            o.from=FileParty { kind:FilePartyKind::Node, id:Some("source".into()) };
+            s.register_fetch(&o.transfer_id,"source",&o.to,None).unwrap();
+            assert_eq!(s.offer(&o,o.from.clone()).unwrap(),0);
+            if existing { assert_eq!(db.conn.query_row("SELECT count(*) FROM file_fetches WHERE id='keep'",[],|r|r.get::<_,i64>(0)).unwrap(),1); }
+        }
+    }
+    #[test]
+    fn received_expiry_ignores_delivery_retries_but_receiving_uses_idle_time() {
+        let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());
+        received_file(&s,"retry",b"x"); let mut uploading=offer(b"xx"); uploading.transfer_id="uploading".into(); s.offer(&uploading,uploading.from.clone()).unwrap();
+        let timestamp=now(); db.conn.execute("UPDATE file_transfers SET created_at=?1,updated_at=?1 WHERE id IN ('retry','uploading')",[timestamp-86400]).unwrap();
+        for _ in 0..2 { s.begin_delivery("retry").unwrap(); s.delivery_failed("retry","offline").unwrap(); }
+        s.chunk("uploading",0,&STANDARD.encode(b"x")).unwrap();
+        let expired=s.expire(timestamp,86400).unwrap(); assert_eq!(expired.len(),1); assert_eq!(expired[0].offer.transfer_id,"retry");
+        assert_eq!(s.get("retry").unwrap().state,"expired"); assert!(!s.path_of("retry").unwrap().exists());
+        assert_eq!(s.get("uploading").unwrap().state,"receiving"); assert_eq!(s.get("uploading").unwrap().received,1); assert!(s.path_of("uploading").unwrap().exists());
     }
     #[test]
     fn registered_fetch_requires_exact_sender_destination_and_path() {
@@ -390,7 +418,7 @@ mod tests {
     fn expiry_and_terminal_cleanup() {
         let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());
         received_file(&s,"old",b"old"); received_file(&s,"new",b"new");
-        db.conn.execute("UPDATE file_transfers SET created_at=100,updated_at=100 WHERE id='old'",[]).unwrap(); db.conn.execute("UPDATE file_transfers SET created_at=100,updated_at=101 WHERE id='new'",[]).unwrap();
+        db.conn.execute("UPDATE file_transfers SET created_at=100,updated_at=100 WHERE id='old'",[]).unwrap(); db.conn.execute("UPDATE file_transfers SET created_at=101,updated_at=101 WHERE id='new'",[]).unwrap();
         let expired=s.expire(100+86400,86400).unwrap(); assert_eq!(expired.len(),1); assert_eq!(expired[0].offer.transfer_id,"old"); assert_eq!(expired[0].state,"expired"); assert!(!s.path_of("old").unwrap().exists()); assert_eq!(s.get("new").unwrap().state,"received");
         let mut receiving=offer(b"waiting"); receiving.transfer_id="receiving".into(); s.offer(&receiving,receiving.from.clone()).unwrap();
         received_file(&s,"delivering",b"sending"); s.begin_delivery("delivering").unwrap();
