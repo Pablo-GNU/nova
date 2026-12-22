@@ -7,7 +7,7 @@ fn input() -> EmailInput {
         id: "one".into(), name: "Principal".into(), address: "a@example.com".into(),
         imap_host: "imap.example.com".into(), imap_port: 993, imap_tls: "tls".into(),
         smtp_host: "smtp.example.com".into(), smtp_port: 587, smtp_tls: "starttls".into(),
-        username: "a".into(), can_read: true, can_send: false, can_reply: true,
+        username: "a".into(), can_read: true, can_send: false, can_reply: true, can_delete: false,
         created_at: 1, updated_at: 1,
     }, password: Some("private-password".into()) }
 }

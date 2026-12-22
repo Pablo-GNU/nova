@@ -326,7 +326,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::storage::Store::open_in_memory().unwrap();
         let store = EmailStore::new(&db, dir.path());
-        let account = EmailAccount { id: "x".into(), name: "x".into(), address: "a@example.com".into(), imap_host: "host".into(), imap_port: 993, imap_tls: "tls".into(), smtp_host: "host".into(), smtp_port: 465, smtp_tls: "tls".into(), username: "u".into(), can_read: true, can_send: true, can_reply: true, created_at: 0, updated_at: 0 };
+        let account = EmailAccount { id: "x".into(), name: "x".into(), address: "a@example.com".into(), imap_host: "host".into(), imap_port: 993, imap_tls: "tls".into(), smtp_host: "host".into(), smtp_port: 465, smtp_tls: "tls".into(), username: "u".into(), can_read: true, can_send: true, can_reply: true, can_delete: false, created_at: 0, updated_at: 0 };
         store.create(&EmailInput { account: account.clone(), password: Some("password".into()) }).unwrap();
         std::fs::rename(dir.path().join("secrets.key"), dir.path().join("saved.key")).unwrap();
         let error = NetworkMailTransport::from_store(&store, account).err().unwrap();
@@ -335,7 +335,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_plaintext_modes_before_connecting() {
-        let account = EmailAccount { id: "x".into(), name: "x".into(), address: "a@example.com".into(), imap_host: "invalid".into(), imap_port: 143, imap_tls: "plain".into(), smtp_host: "invalid".into(), smtp_port: 25, smtp_tls: "plain".into(), username: "u".into(), can_read: true, can_send: true, can_reply: true, created_at: 0, updated_at: 0 };
+        let account = EmailAccount { id: "x".into(), name: "x".into(), address: "a@example.com".into(), imap_host: "invalid".into(), imap_port: 143, imap_tls: "plain".into(), smtp_host: "invalid".into(), smtp_port: 25, smtp_tls: "plain".into(), username: "u".into(), can_read: true, can_send: true, can_reply: true, can_delete: false, created_at: 0, updated_at: 0 };
         let transport = NetworkMailTransport { account, password: String::new() };
         assert!(matches!(transport.smtp(), Err(MailError::Tls)));
         assert!(matches!(transport.imap().await, Err(MailError::Tls)));
@@ -349,7 +349,7 @@ mod tests {
             id: "live".into(), name: "live".into(), address: env("NOVA_MAIL_TEST_ADDRESS"),
             imap_host: env("NOVA_MAIL_TEST_IMAP_HOST"), imap_port: env("NOVA_MAIL_TEST_IMAP_PORT").parse().unwrap(), imap_tls: env("NOVA_MAIL_TEST_IMAP_TLS"),
             smtp_host: env("NOVA_MAIL_TEST_SMTP_HOST"), smtp_port: env("NOVA_MAIL_TEST_SMTP_PORT").parse().unwrap(), smtp_tls: env("NOVA_MAIL_TEST_SMTP_TLS"),
-            username: env("NOVA_MAIL_TEST_USER"), can_read: true, can_send: true, can_reply: true, created_at: 0, updated_at: 0,
+            username: env("NOVA_MAIL_TEST_USER"), can_read: true, can_send: true, can_reply: true, can_delete: false, created_at: 0, updated_at: 0,
         };
         let transport = NetworkMailTransport { account, password: env("NOVA_MAIL_TEST_PASSWORD") };
         assert!(transport.test_connection().await.is_ok());

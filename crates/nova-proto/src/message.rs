@@ -693,6 +693,7 @@ pub struct EmailAccount {
     pub smtp_host: String, pub smtp_port: u32, pub smtp_tls: String,
     pub username: String, pub has_password: bool,
     pub can_read: bool, pub can_send: bool, pub can_reply: bool,
+    #[serde(default)] pub can_delete: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlEmailResult {

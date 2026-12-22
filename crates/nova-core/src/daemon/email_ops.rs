@@ -44,12 +44,12 @@ fn strings(v: &Value, key: &str, required_field: bool) -> Result<Vec<String>, Er
     }
 }
 fn account_input(v: &Value, previous: Option<EmailAccount>, now: i64) -> Result<EmailInput, Error> {
-    let mut a = match previous.clone() { Some(a) => a, None => EmailAccount { id: random_id()?, name: String::new(), address: String::new(), imap_host: String::new(), imap_port: 0, imap_tls: String::new(), smtp_host: String::new(), smtp_port: 0, smtp_tls: String::new(), username: String::new(), can_read: false, can_send: false, can_reply: false, created_at: now, updated_at: now } };
+    let mut a = match previous.clone() { Some(a) => a, None => EmailAccount { id: random_id()?, name: String::new(), address: String::new(), imap_host: String::new(), imap_port: 0, imap_tls: String::new(), smtp_host: String::new(), smtp_port: 0, smtp_tls: String::new(), username: String::new(), can_read: false, can_send: false, can_reply: false, can_delete: false, created_at: now, updated_at: now } };
     macro_rules! text { ($field:ident) => { if v.get(stringify!($field)).is_some() { a.$field = required(v, stringify!($field))?.into(); } }; }
     macro_rules! boolean { ($field:ident) => { if let Some(value) = v.get(stringify!($field)) { a.$field = value.as_bool().ok_or_else(|| invalid(concat!(stringify!($field), " inválido")))?; } }; }
     macro_rules! port { ($field:ident) => { if let Some(value) = v.get(stringify!($field)) { a.$field = value.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| invalid("Puerto inválido"))?; } }; }
     text!(name); text!(address); text!(imap_host); text!(imap_tls); text!(smtp_host); text!(smtp_tls); text!(username);
-    boolean!(can_read); boolean!(can_send); boolean!(can_reply); port!(imap_port); port!(smtp_port);
+    boolean!(can_read); boolean!(can_send); boolean!(can_reply); boolean!(can_delete); port!(imap_port); port!(smtp_port);
     a.updated_at = now;
     let password = match v.get("password") { None | Some(Value::Null) => None, Some(Value::String(s)) if s.is_empty() => None, Some(Value::String(s)) => Some(s.clone()), _ => return Err(invalid("Contraseña inválida")) };
     if previous.is_none() && password.is_none() { return Err(invalid("Falta la contraseña de aplicación.")); }

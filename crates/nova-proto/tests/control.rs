@@ -8,7 +8,10 @@ fn envelope(kind: &str, payload: Value) -> Envelope {
 
 #[test]
 fn email_wire_round_trips() {
-    let account = json!({"id":"a","name":"Mail","address":"a@b","imap_host":"imap","imap_port":993,"imap_tls":"tls","smtp_host":"smtp","smtp_port":465,"smtp_tls":"tls","username":"a","has_password":true,"can_read":true,"can_send":false,"can_reply":true});
+    let account = json!({"id":"a","name":"Mail","address":"a@b","imap_host":"imap","imap_port":993,"imap_tls":"tls","smtp_host":"smtp","smtp_port":465,"smtp_tls":"tls","username":"a","has_password":true,"can_read":true,"can_send":false,"can_reply":true,"can_delete":true});
+    let mut legacy = account.clone();
+    legacy.as_object_mut().unwrap().remove("can_delete");
+    assert!(!serde_json::from_value::<EmailAccount>(legacy).unwrap().can_delete);
     for (kind, payload) in [
         ("control.email.accounts", json!({})),
         ("control.email.upsert", json!({"account":{"name":"Mail","password":"secret"}})),

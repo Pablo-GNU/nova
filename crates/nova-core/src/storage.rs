@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -65,6 +65,7 @@ const MIGRATIONS: &[&str] = &[
         status TEXT NOT NULL CHECK(status IN ('pending','sent','rejected','expired','failed','unknown')),
         result TEXT NULL, decided_at INTEGER NULL
      );",
+    "ALTER TABLE email_accounts ADD COLUMN can_delete INTEGER NOT NULL DEFAULT 0;",
 ];
 
 const MIGRATION_1: &str = "
