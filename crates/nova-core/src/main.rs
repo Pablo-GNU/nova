@@ -118,6 +118,7 @@ fn run_mcp(state: &std::path::Path, id: &str) -> Result<i32, Box<dyn std::error:
     if std::fs::symlink_metadata(&data)?.file_type().is_symlink() || std::fs::canonicalize(&data)? != data { return Err("Directorio MCP inválido".into()); }
     #[cfg(unix)]
     std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))?;
+    server.validate_binds_for_launch(&state)?;
     let status = std::process::Command::new("/usr/bin/bwrap")
         .args(bwrap_args(&server, &data)?).env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin").env("HOME", "/home/mcp").env("LANG", "C.UTF-8")

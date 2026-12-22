@@ -30,6 +30,33 @@ fn launcher_isolates_environment_and_home() {
     assert_eq!(proof.stdout, b"data-directory-proof");
 }
 
+#[cfg(unix)]
+#[test]
+fn launcher_rejects_bind_replaced_with_state_symlink() {
+    use nova_core::storage::Bind;
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let bind = dir.path().join("bind");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::create_dir(&bind).unwrap();
+    let db = Store::open(state.join("core.db")).unwrap();
+    let store = McpStore::new(&db, &state);
+    let mut server = input();
+    server.binds.push(Bind { path: bind.to_str().unwrap().into(), writable: false });
+    store.create(&server).unwrap();
+    std::fs::rename(&bind, dir.path().join("original-bind")).unwrap();
+    symlink(&state, &bind).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_nova-core")).args(["mcp-run", "--state-dir"]).arg(&state).args(["--server", "one"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "Esa carpeta contiene el estado del core\n");
+    assert!(!state.join("mcp").exists());
+    assert_eq!(store.get("one").unwrap().binds, server.binds);
+}
+
 #[test]
 fn launcher_rejects_disabled_or_remote_server() {
     let dir = tempfile::tempdir().unwrap();
