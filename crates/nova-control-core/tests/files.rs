@@ -67,6 +67,73 @@ async fn file_status_updates_outgoing() {
         session.send(&Envelope::new("status2", "core", None, Message::FileStatus(second.clone()))).await.unwrap();
         updates.changed().await.unwrap();
         assert_eq!(client.outgoing_snapshot()[0].status, second);
+        let server = async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected targets request") };
+            assert!(matches!(request.message, Message::ControlFilesTargets(_)));
+            let status = FileStatus { transfer_id:"referenced".into(), state:"failed".into(), path:None, error:Some("failure".into()) };
+            session.send(&Envelope::new("status-reply", "core", Some(request.id), Message::FileStatus(status))).await.unwrap();
+        };
+        let call = async { tokio::time::timeout(Duration::from_secs(2), client.file_targets()).await.expect("referenced status was swallowed") };
+        let (result, ()) = tokio::join!(call, server);
+        assert_eq!(result.unwrap_err(), nova_control_core::ClientError::Protocol("unexpected file targets reply".into()));
+        assert_eq!(client.outgoing_snapshot()[0].status, second);
+        assert_eq!(client.outgoing_snapshot().len(), 1);
+    }).await.expect("test timed out");
+}
+
+#[tokio::test]
+async fn dropped_upload_is_failed_and_old_terminal_statuses_are_pruned() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let ca = Ca::generate(now).unwrap();
+        let key = PkiKey::generate().unwrap();
+        let cert = ca.issue_server(&["127.0.0.1".into()], &key, now).unwrap();
+        let tls = nova_pki::server_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+        let acceptor = Acceptor::new(tls, ca.cert_der().to_vec(), Config::new("core"), Arc::new(|_| CertStatus::Valid));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let path = tmp.path().to_owned();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let pairing = tokio::spawn(async move { pair(&path, "127.0.0.1:0".parse().unwrap(), "control", |a| { let _ = tx.send(a); }).await.unwrap() });
+        let announcement = rx.await.unwrap();
+        let mut contact = connect(&announcement.endpoint, None).await.unwrap();
+        let csr = contact.fetch_csr().await.unwrap();
+        let cert = ca.issue_client(&csr, "control", App::Control.role(), now).unwrap();
+        let bundle = Bundle { node_id:"control".into(), role:"control".into(), nonce:contact.hello.nonce.clone(), core_addrs:vec![addr.to_string()], ca_cert:hex(ca.cert_der()), client_cert:hex(&cert.der) };
+        contact.send_bundle(&bundle.sign(&ca).unwrap()).await.unwrap(); pairing.await.unwrap();
+        let client = ControlClient::connect(tmp.path()).await.unwrap();
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut session = acceptor.accept(tcp).await.unwrap();
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        for _ in 0..5 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
+        let source = tmp.path().join("abandoned.txt"); std::fs::write(&source, b"hello").unwrap();
+        let to = nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None };
+        let id = {
+            let upload = client.send_file(&source, to, None, None, |_,_| {});
+            tokio::pin!(upload);
+            let event = tokio::select! { result = &mut upload => panic!("upload ended early: {result:?}"), event = session.next() => event.unwrap() };
+            let Event::Message(env) = event else { panic!("expected offer") };
+            let Message::FileOffer(offer) = env.message else { panic!("expected offer") };
+            assert_eq!(client.outgoing_snapshot()[0].status.state, "sending");
+            offer.transfer_id
+        };
+        let snapshot = client.outgoing_snapshot();
+        assert_eq!(snapshot[0].status.transfer_id, id);
+        assert_eq!(snapshot[0].status.state, "failed");
+        assert_eq!(snapshot[0].status.error.as_deref(), Some("Envío interrumpido"));
+        let mut updates = client.subscribe_outgoing();
+        for (id, state) in [("delivered", "delivered"), ("pending", "pending"), ("active", "sending")] {
+            session.send(&Envelope::new(id, "core", None, Message::FileStatus(FileStatus { transfer_id:id.into(), state:state.into(), path:None, error:None }))).await.unwrap();
+            updates.changed().await.unwrap();
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(24 * 60 * 60 + 1)).await;
+        let snapshot = client.outgoing_snapshot();
+        assert_eq!(snapshot.len(), 2);
+        assert!(snapshot.iter().any(|entry| entry.status.transfer_id == "pending"));
+        assert!(snapshot.iter().any(|entry| entry.status.transfer_id == "active"));
+        tokio::time::resume();
     }).await.expect("test timed out");
 }
 
