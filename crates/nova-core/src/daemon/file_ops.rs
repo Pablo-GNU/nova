@@ -18,6 +18,46 @@ async fn request(shared: &Shared, node: &str, message: Message) -> Result<Messag
     }
 }
 
+pub(crate) async fn operator_send(shared: &Shared, state_dir: &Path, value: &serde_json::Value) -> serde_json::Value {
+    use nova_proto::FileParty;
+    use serde_json::json;
+    let id = value.get("id").cloned().unwrap_or_default();
+    let fail = |message: &str| json!({"id":id,"ok":false,"error":{"code":"invalid","message":message}});
+    if value["action"] != "send" { return fail("Operación de archivo no disponible"); }
+    let Some(path) = value["path"].as_str().filter(|s| !s.is_empty()) else { return fail("Ruta inválida"); };
+    if Path::new(path).is_absolute() { return fail("Ruta fuera del espacio de Nova"); }
+    let dest_path = match value.get("dest_path") { None => None, Some(serde_json::Value::String(s)) => Some(s.clone()), _ => return fail("Ruta de destino inválida") };
+    let Some(destination) = value["to"].as_str() else { return fail("Destino inválido"); };
+    let destinations: Vec<FileParty> = if destination == "control" {
+        let guard = match shared.lock() { Ok(guard) => guard, Err(_) => return fail("Almacenamiento no disponible") };
+        let mut ids: Vec<_> = guard.7.iter().filter(|(_, entry)| !entry.sender.is_closed()).map(|(id,_)| id.clone()).collect(); ids.sort();
+        ids.into_iter().map(|id| FileParty { kind:FilePartyKind::Control,id:Some(id) }).collect()
+    } else if let Some(id) = destination.strip_prefix("control:").filter(|s| !s.is_empty()) {
+        vec![FileParty { kind:FilePartyKind::Control,id:Some(id.into()) }]
+    } else if let Some(id) = destination.strip_prefix("node:").filter(|s| !s.is_empty()) {
+        vec![FileParty { kind:FilePartyKind::Node,id:Some(id.into()) }]
+    } else { return fail("Destino inválido"); };
+    if destinations.is_empty() { return fail("No hay controles conectados"); }
+    let work = state_dir.join("brain/root/work");
+    let path = work.join(path);
+    let mut transfers = Vec::new();
+    for to in destinations {
+        let dir = state_dir.to_path_buf(); let work = work.clone(); let path = path.clone(); let target = to.clone(); let dest = dest_path.clone();
+        let staged = tokio::task::spawn_blocking(move || {
+            let store = crate::storage::Store::open(dir.join("core.db")).map_err(|e| e.to_string())?;
+            FileStore::new(&store, &dir).stage_local(&path, &work, target, dest)
+        }).await;
+        let transfer_id = match staged { Ok(Ok(id)) => id, Ok(Err(error)) => return fail(&error), Err(_) => return fail("No se pudo preparar el archivo") };
+        let label = format!("{}:{}",if to.kind == FilePartyKind::Control { "control" } else { "node" },to.id.as_deref().unwrap_or(""));
+        transfers.push(json!({"transfer_id":transfer_id,"to":label}));
+        let shared=shared.clone(); let state_dir=state_dir.to_path_buf(); let kind=to.kind;
+        tokio::spawn(async move {
+            match kind { FilePartyKind::Control => { let _=deliver_to_control(&shared,&state_dir,&transfer_id).await; }, FilePartyKind::Node => { let _=deliver_to_node(&shared,&state_dir,&transfer_id).await; }, FilePartyKind::Core => () }
+        });
+    }
+    json!({"id":id,"ok":true,"transfers":transfers})
+}
+
 struct PendingControl { shared: Shared, control: String, id: String, sender: tokio::sync::mpsc::Sender<Envelope> }
 impl Drop for PendingControl {
     fn drop(&mut self) {

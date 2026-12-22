@@ -157,6 +157,32 @@ impl<'a> FileStore<'a> {
         }).map_err(|e|e.to_string())?;
         match fs::remove_file(self.path_of(&t.offer.transfer_id)?) { Ok(()) => Ok(()), Err(e) if e.kind()==std::io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e.to_string()) }
     }
+    pub fn stage_local(&self, path: &Path, work_dir: &Path, to: FileParty, dest_path: Option<String>) -> Result<String, String> {
+        let work = fs::canonicalize(work_dir).map_err(|e| e.to_string())?;
+        let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
+        if !path.starts_with(&work) { return Err("Ruta fuera del espacio de Nova".into()); }
+        let mut options = OpenOptions::new(); options.read(true);
+        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32); }
+        let file = options.open(&path).map_err(|e| e.to_string())?;
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        if !metadata.is_file() || !valid_file_size(metadata.len()) { return Err("Archivo inválido o demasiado grande".into()); }
+        let mut bytes = Vec::new();
+        file.take(nova_proto::MAX_FILE_SIZE + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if !valid_file_size(bytes.len() as u64) { return Err("Archivo inválido o demasiado grande".into()); }
+        let name = path.file_name().and_then(|n| n.to_str()).ok_or("Nombre de archivo inválido")?.to_owned();
+        let mut random = [0u8; 16]; getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+        let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let from = FileParty { kind:FilePartyKind::Core, id:None };
+        let offer = FileOffer { transfer_id:id.clone(), name, size:bytes.len() as u64, sha256:format!("{:x}",Sha256::digest(&bytes)), mime:"application/octet-stream".into(), from:from.clone(), to, path:dest_path, conversation:None };
+        self.offer(&offer, from)?;
+        for (i, chunk) in bytes.chunks(MAX_FILE_CHUNK_SIZE).enumerate() {
+            if let Err(error) = self.chunk(&id, (i * MAX_FILE_CHUNK_SIZE) as u64, &STANDARD.encode(chunk)) {
+                let _ = self.cancel(&id); return Err(error);
+            }
+        }
+        if let Err(error) = self.done(&id) { let _ = self.cancel(&id); return Err(error); }
+        Ok(id)
+    }
     pub fn take_attachment(&self, transfer_id: &str, control_id: &str, conversation: &str, work_dir: &Path) -> Result<Attachment, String> {
         self.take_attachment_inner(transfer_id, control_id, conversation, work_dir).map_err(|_| "Adjunto no válido".into())
     }
@@ -247,6 +273,23 @@ mod tests {
         s.offer(&o,o.from.clone()).unwrap();
         for (i, chunk) in data.chunks(MAX_FILE_CHUNK_SIZE).enumerate() { s.chunk(id,(i*MAX_FILE_CHUNK_SIZE) as u64,&STANDARD.encode(chunk)).unwrap(); }
         s.done(id).unwrap(); o
+    }
+    #[test]
+    fn stage_local_enforces_workspace_and_size() {
+        let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());
+        let work=d.path().join("work"); std::fs::create_dir(&work).unwrap();
+        let outside=d.path().join("outside.pdf"); std::fs::write(&outside,b"outside").unwrap();
+        let inside=work.join("inside.pdf"); std::fs::write(&inside,b"inside").unwrap();
+        let to=FileParty { kind:FilePartyKind::Control,id:Some("control".into()) };
+        assert_eq!(s.stage_local(&outside,&work,to.clone(),None).unwrap_err(),"Ruta fuera del espacio de Nova");
+        #[cfg(unix)] { let link=work.join("escape.pdf"); std::os::unix::fs::symlink(&outside,&link).unwrap(); assert_eq!(s.stage_local(&link,&work,to.clone(),None).unwrap_err(),"Ruta fuera del espacio de Nova"); }
+        let big=work.join("big.pdf"); std::fs::File::create(&big).unwrap().set_len(MAX_FILE_SIZE+1).unwrap();
+        assert!(s.stage_local(&big,&work,to.clone(),None).is_err());
+        assert!(s.stage_local(&work,&work,to.clone(),None).is_err());
+        let id=s.stage_local(&inside,&work,to.clone(),None).unwrap();
+        let transfer=s.get(&id).unwrap(); assert_eq!(transfer.state,"received"); assert_eq!(transfer.offer.from,FileParty { kind:FilePartyKind::Core,id:None }); assert_eq!(transfer.offer.to,to);
+        assert_eq!(transfer.offer.sha256,format!("{:x}",Sha256::digest(b"inside"))); assert_eq!(std::fs::read(s.path_of(&id).unwrap()).unwrap(),b"inside");
+        assert!(format!("{:?}",db.list_audit().unwrap()).contains("inside.pdf"));
     }
     #[test]
     fn attachment_delivery_validates_and_preserves_existing_files() {

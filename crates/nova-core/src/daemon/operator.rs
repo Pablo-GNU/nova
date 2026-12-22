@@ -273,10 +273,12 @@ pub(super) mod server {
                         break;
                     }
                     if op == Some(Op::File) {
-                        if let Some(response) = super::super::email_ops::operator_forbidden(&value, &brain_token) {
+                        if let Some(mut response) = super::super::email_ops::operator_forbidden(&value, &brain_token) {
+                            response["error"]["message"] = serde_json::json!("Los archivos solo están disponibles para Nova");
                             let _ = write_json(&mut writer, &response).await;
                         } else {
-                            let _ = write_json(&mut writer, &serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"unsupported","message":"Operación de archivo no disponible"}})).await;
+                            let response = super::super::file_ops::operator_send(&shared, &state_dir, &value).await;
+                            let _ = write_json(&mut writer, &response).await;
                         }
                         break;
                     }

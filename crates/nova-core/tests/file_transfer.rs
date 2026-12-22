@@ -11,6 +11,14 @@ async fn fixture() -> (tempfile::TempDir, Store, serve::ServeHandle, nova_link::
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    #[cfg(unix)] if std::env::var_os("NOVA_FILE_SEND_TEST_CHILD").is_some() {
+        use std::os::unix::fs::PermissionsExt;
+        let env = nova_core::brain::BrainEnv::new(&dir);
+        std::fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+        std::fs::write(env.launcher(), "#!/bin/sh\nwhile IFS= read -r line; do :; done\n").unwrap();
+        std::fs::set_permissions(env.launcher(),std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runtime=env.root.join(".gentle-shell/runtime/engram-test"); std::fs::create_dir_all(&runtime).unwrap(); std::fs::write(runtime.join("engram"), "").unwrap();
+    }
     let ca = Ca::load(&dir.join("ca")).unwrap();
     let key = PkiKey::generate().unwrap();
     let cert = ca.issue_client(&key.csr_der().unwrap(), "control", nova_pki::Role::Control, now).unwrap();
@@ -113,12 +121,55 @@ async fn operator_file_send_rejects_missing_and_wrong_token() {
             socket.write_all(format!("{request}\n").as_bytes()).await.unwrap();
             let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
             let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(response, serde_json::json!({"id":7,"ok":false,"error":{"code":"forbidden","message":"El correo solo está disponible para Nova"}}));
+            assert_eq!(response, serde_json::json!({"id":7,"ok":false,"error":{"code":"forbidden","message":"Los archivos solo están disponibles para Nova"}}));
         }
     }
     let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
     let count: i64 = db.query_row("SELECT count(*) FROM file_transfers", [], |r| r.get(0)).unwrap();
     assert_eq!(count, 0);
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn operator_sends_workspace_file_to_control() {
+    use tokio::io::{AsyncBufReadExt,AsyncWriteExt,BufReader};
+    const CHILD: &str = "NOVA_FILE_SEND_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let tmp=tempfile::tempdir().unwrap();
+        let executable=tmp.path().join("file-test"); std::fs::copy(std::env::current_exe().unwrap(),&executable).unwrap();
+        std::fs::write(tmp.path().join("nova"),"placeholder").unwrap();
+        let out=std::process::Command::new(executable).args(["--exact","operator_sends_workspace_file_to_control","--nocapture"]).env(CHILD,"1").output().unwrap();
+        assert!(out.status.success(),"stdout: {}\nstderr: {}",String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr)); return;
+    }
+    let (tmp,_store,server,mut control)=fixture().await;
+    let work=tmp.path().join("state/brain/root/work"); std::fs::create_dir_all(&work).unwrap(); std::fs::write(work.join("doc.pdf"),b"hello").unwrap();
+    let config=tmp.path().join("state/brain/root/.gentle-shell/agent/mcp.json");
+    let token=tokio::time::timeout(Duration::from_secs(10),async { loop {
+        if let Ok(bytes)=std::fs::read(&config) { if let Ok(v)=serde_json::from_slice::<serde_json::Value>(&bytes) { if let Some(token)=v["mcpServers"]["nova"]["env"]["NOVA_BRAIN_TOKEN"].as_str() { break token.to_owned(); } } }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }}).await.unwrap();
+    let receiver=tokio::spawn(async move {
+        let mut bytes=Vec::new();
+        loop {
+            let envelope=match tokio::time::timeout(Duration::from_secs(5),control.next()).await.unwrap().unwrap() { Event::Message(e)=>e,_=>continue };
+            let reply=match envelope.message {
+                Message::FileOffer(o)=>{ assert_eq!(o.from.kind,FilePartyKind::Core); Message::FileAccept(FileAccept { transfer_id:o.transfer_id,offset:0 }) },
+                Message::FileChunk(c)=>{ bytes.extend(STANDARD.decode(&c.data).unwrap()); Message::FileAck(FileAck { transfer_id:c.transfer_id,offset:bytes.len() as u64 }) },
+                Message::FileDone(d)=>Message::FileResult(FileResult { transfer_id:d.transfer_id,ok:true,path:Some("/inbox/doc.pdf".into()),error:None }),
+                _=>continue,
+            };
+            let done=matches!(reply,Message::FileResult(_)); control.send(&Envelope::new("reply","control",Some(envelope.id),reply)).await.unwrap(); if done { return bytes; }
+        }
+    });
+    let mut socket=tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+    let request=serde_json::json!({"id":7,"op":"file","actor":"mcp","action":"send","to":"control","path":"doc.pdf","brain_token":token});
+    socket.write_all(format!("{request}\n").as_bytes()).await.unwrap(); let mut line=String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+    let response:serde_json::Value=serde_json::from_str(&line).unwrap(); assert_eq!(response["ok"],true,"{response}");
+    let transfers=response["transfers"].as_array().unwrap(); assert_eq!(transfers.len(),1); assert_eq!(transfers[0]["to"],"control:control");
+    let id=transfers[0]["transfer_id"].as_str().unwrap(); assert_eq!(receiver.await.unwrap(),b"hello");
+    let db=rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    tokio::time::timeout(Duration::from_secs(5),async { loop { let state:String=db.query_row("SELECT state FROM file_transfers WHERE id=?1",[id],|r|r.get(0)).unwrap(); if state=="delivered" { break; } tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
     server.shutdown().await;
 }
 
