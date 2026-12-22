@@ -77,6 +77,53 @@ impl<'a> FileStore<'a> {
         fs::remove_file(self.path_of(id)?).map_err(|e| e.to_string())?;
         self.store.conn.execute("UPDATE file_transfers SET state='cancelled',updated_at=?2 WHERE id=?1",params![id,now()]).map_err(|e| e.to_string())?; Ok(())
     }
+    pub fn pending_deliveries(&self, _now: i64) -> Result<Vec<Transfer>, String> {
+        let mut stmt=self.store.conn.prepare("SELECT id FROM file_transfers WHERE state='received' AND to_kind != 'core' ORDER BY created_at,id").map_err(|e|e.to_string())?;
+        let ids=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+        ids.iter().map(|id|self.get(id)).collect()
+    }
+    pub fn begin_delivery(&self, id: &str) -> Result<(), String> {
+        let t=self.get(id)?; if t.state != "received" || t.offer.to.kind == FilePartyKind::Core { return Err("La transferencia no se puede entregar".into()); }
+        self.store.guard_write().map_err(|e|e.to_string())?;
+        self.store.conn.execute("UPDATE file_transfers SET state='delivering',error=NULL,updated_at=?2 WHERE id=?1",params![id,now()]).map_err(|e|e.to_string())?; Ok(())
+    }
+    pub fn delivery_chunk(&self, id: &str, offset: u64) -> Result<(Vec<u8>, bool), String> {
+        let t=self.get(id)?; if t.state != "delivering" || offset >= t.offer.size { return Err("Offset o estado de entrega inválido".into()); }
+        let mut f=OpenOptions::new().read(true).open(self.path_of(id)?).map_err(|e|e.to_string())?;
+        f.seek(SeekFrom::Start(offset)).map_err(|e|e.to_string())?;
+        let len=(t.offer.size-offset).min(MAX_FILE_CHUNK_SIZE as u64) as usize; let mut bytes=vec![0;len]; f.read_exact(&mut bytes).map_err(|e|e.to_string())?;
+        Ok((bytes,offset+len as u64==t.offer.size))
+    }
+    fn terminal(&self, t: &Transfer, state: &str, outcome: &str, timestamp: i64, dest_path: Option<&str>) -> Result<(), String> {
+        self.store.transaction(|db| {
+            db.conn.execute("UPDATE file_transfers SET state=?2,updated_at=?3 WHERE id=?1",params![t.offer.transfer_id,state,timestamp])?;
+            db.append_audit(&NewAuditEntry { ts:timestamp, actor:format!("{}:{}",kind(t.offer.from.kind),t.offer.from.id.as_deref().unwrap_or("")), action:format!("file.{state}"), target_node:None, params_json:serde_json::json!({"name":t.offer.name,"size":t.offer.size,"sha256_prefix":&t.offer.sha256[..12],"from":t.offer.from,"to":t.offer.to,"dest_path":dest_path}).to_string(), outcome:outcome.into() })?;
+            Ok(())
+        }).map_err(|e|e.to_string())?;
+        match fs::remove_file(self.path_of(&t.offer.transfer_id)?) { Ok(()) => Ok(()), Err(e) if e.kind()==std::io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e.to_string()) }
+    }
+    pub fn delivered(&self, id: &str, dest_path: &str) -> Result<(), String> {
+        let t=self.get(id)?; if t.state != "delivering" { return Err("La transferencia no se está entregando".into()); }
+        self.store.guard_write().map_err(|e|e.to_string())?; self.terminal(&t,"delivered","entregado",now(),Some(dest_path))
+    }
+    pub fn delivery_failed(&self, id: &str, error: &str) -> Result<(), String> {
+        let t=self.get(id)?; if t.state != "delivering" { return Err("La transferencia no se está entregando".into()); }
+        self.store.guard_write().map_err(|e|e.to_string())?;
+        self.store.conn.execute("UPDATE file_transfers SET state='received',error=?2,updated_at=?3 WHERE id=?1",params![id,error,now()]).map_err(|e|e.to_string())?; Ok(())
+    }
+    pub fn expire(&self, timestamp: i64, max_age: i64) -> Result<Vec<Transfer>, String> {
+        if max_age < 0 { return Err("Edad máxima inválida".into()); }
+        self.store.guard_write().map_err(|e|e.to_string())?;
+        let mut stmt=self.store.conn.prepare("SELECT id FROM file_transfers WHERE state IN ('receiving','received','delivering') AND created_at <= ?1 ORDER BY created_at,id").map_err(|e|e.to_string())?;
+        let ids=stmt.query_map([timestamp.saturating_sub(max_age)],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+        let mut expired=Vec::new(); for id in ids { let mut t=self.get(&id)?; self.terminal(&t,"expired","expirado",timestamp,None)?; t.state="expired".into(); expired.push(t); } Ok(expired)
+    }
+    pub fn cleanup_terminal(&self, _now: i64) -> Result<(), String> {
+        self.store.guard_write().map_err(|e|e.to_string())?;
+        let mut stmt=self.store.conn.prepare("SELECT id FROM file_transfers WHERE state IN ('failed','cancelled','expired','delivered')").map_err(|e|e.to_string())?;
+        let ids=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+        for id in ids { match fs::remove_file(self.path_of(&id)?) { Ok(()) => (), Err(e) if e.kind()==std::io::ErrorKind::NotFound => (), Err(e) => return Err(e.to_string()) } } Ok(())
+    }
     fn find(&self, id: &str) -> Result<Option<Transfer>, String> {
         self.path_of(id)?;
         self.store.conn.query_row("SELECT id,name,size,sha256,mime,from_kind,from_id,to_kind,to_id,path,conversation,received,state FROM file_transfers WHERE id=?1",[id],|r| Ok(Transfer { offer:FileOffer { transfer_id:r.get(0)?,name:r.get(1)?,size:r.get(2)?,sha256:r.get(3)?,mime:r.get(4)?,from:party(r.get(5)?,r.get(6)?)?,to:party(r.get(7)?,r.get(8)?)?,path:r.get(9)?,conversation:r.get(10)? }, received:r.get(11)?,state:r.get(12)? })).optional().map_err(|e| e.to_string())
@@ -96,6 +143,35 @@ mod tests {
     use sha2::{Digest, Sha256};
     fn offer(data: &[u8]) -> FileOffer {
         FileOffer { transfer_id:"transfer-1".into(), name:"doc.pdf".into(), size:data.len() as u64, sha256:format!("{:x}", Sha256::digest(data)), mime:"application/pdf".into(), from:FileParty { kind:FilePartyKind::Control, id:Some("sender".into()) }, to:FileParty { kind:FilePartyKind::Core, id:None }, path:None, conversation:None }
+    }
+    fn received_file(s: &FileStore<'_>, id: &str, data: &[u8]) -> FileOffer {
+        let mut o=offer(data); o.transfer_id=id.into(); o.to=FileParty { kind:FilePartyKind::Node, id:Some("dest".into()) };
+        s.offer(&o,o.from.clone()).unwrap();
+        for (i, chunk) in data.chunks(MAX_FILE_CHUNK_SIZE).enumerate() { s.chunk(id,(i*MAX_FILE_CHUNK_SIZE) as u64,&STANDARD.encode(chunk)).unwrap(); }
+        s.done(id).unwrap(); o
+    }
+    #[test]
+    fn delivery_chunks_retry_and_completion() {
+        let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());
+        let data=vec![42; 600*1024]; let o=received_file(&s,"delivery",&data);
+        assert_eq!(s.pending_deliveries(now()).unwrap().len(),1);
+        s.begin_delivery(&o.transfer_id).unwrap();
+        let mut assembled=Vec::new(); for i in 0..3 { let (chunk,last)=s.delivery_chunk(&o.transfer_id,(i*MAX_FILE_CHUNK_SIZE) as u64).unwrap(); assert_eq!(last,i==2); assembled.extend(chunk); } assert_eq!(assembled,data);
+        s.delivery_failed(&o.transfer_id,"offline").unwrap(); assert_eq!(s.get(&o.transfer_id).unwrap().state,"received");
+        let error:String=db.conn.query_row("SELECT error FROM file_transfers WHERE id=?1",[&o.transfer_id],|r|r.get(0)).unwrap(); assert_eq!(error,"offline");
+        s.begin_delivery(&o.transfer_id).unwrap(); s.delivered(&o.transfer_id,"/destination/doc.pdf").unwrap(); assert_eq!(s.get(&o.transfer_id).unwrap().state,"delivered"); assert!(!s.path_of(&o.transfer_id).unwrap().exists()); assert!(format!("{:?}",db.list_audit().unwrap()).contains("entregado"));
+    }
+    #[test]
+    fn expiry_and_terminal_cleanup() {
+        let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());
+        received_file(&s,"old",b"old"); received_file(&s,"new",b"new");
+        db.conn.execute("UPDATE file_transfers SET created_at=100 WHERE id='old'",[]).unwrap(); db.conn.execute("UPDATE file_transfers SET created_at=101 WHERE id='new'",[]).unwrap();
+        let expired=s.expire(100+86400,86400).unwrap(); assert_eq!(expired.len(),1); assert_eq!(expired[0].offer.transfer_id,"old"); assert_eq!(expired[0].state,"expired"); assert!(!s.path_of("old").unwrap().exists()); assert_eq!(s.get("new").unwrap().state,"received");
+        let mut receiving=offer(b"waiting"); receiving.transfer_id="receiving".into(); s.offer(&receiving,receiving.from.clone()).unwrap();
+        received_file(&s,"delivering",b"sending"); s.begin_delivery("delivering").unwrap();
+        db.conn.execute("UPDATE file_transfers SET created_at=100 WHERE id IN ('receiving','delivering')",[]).unwrap();
+        let expired=s.expire(100+86400,86400).unwrap(); assert_eq!(expired.len(),2); assert!(expired.iter().all(|t|t.state=="expired"));
+        std::fs::write(s.path_of("old").unwrap(),b"leftover").unwrap(); s.cleanup_terminal(100+86400).unwrap(); assert!(!s.path_of("old").unwrap().exists()); assert!(s.path_of("new").unwrap().exists());
     }
     #[test]
     fn upload_resume_and_audit() {
