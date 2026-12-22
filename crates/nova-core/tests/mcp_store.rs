@@ -108,9 +108,8 @@ fn relative_bind_is_rejected() {
 }
 #[test]
 fn bind_containing_state_dir_is_rejected_without_writes() {
-    for path in ["/", "/tmp"] {
-        rejects(|i,_| i.binds[0].path=path.into(), "Esa carpeta contiene el estado del core");
-    }
+    rejects(|i,_| i.binds[0].path="/".into(), "Esa carpeta contiene el estado del core");
+    rejects(|i,dir| i.binds[0].path=dir.parent().unwrap().to_string_lossy().into(), "Esa carpeta contiene el estado del core");
     rejects(|i,dir| i.binds[0].path=dir.to_string_lossy().into(), "Esa carpeta contiene el estado del core");
 }
 #[test]
@@ -161,6 +160,76 @@ fn missing_shared_key_never_recreated_in_either_direction() {
         assert_eq!(mcp.list().unwrap().len(),usize::from(mcp_first)); assert_eq!(email.list().unwrap().len(),usize::from(!mcp_first));
     }
 }
+#[test]
+fn strict_headers_controls_and_ids() {
+    for key in ["", "bad name", "bad:header", "á", "Host", "content-length", "CONTENT-TYPE", "accept", "Connection", "Transfer-Encoding", "mCp-SeSsIoN-iD"] {
+        rejects(|i,_| {i.headers.insert(key.into(),Some("value".into()));}, &format!("Cabecera no permitida: {key}"));
+    }
+    for id in ["", "bad/id", "á", &"a".repeat(65)] { rejects(|i,_| i.id=id.into(), "Identificador inválido"); }
+    for value in ["x\r", "x\n", "x\u{7f}", "x\u{1}"] {
+        for field in ["env", "header", "arg", "command", "url"] {
+            rejects(|i,_| match field {
+                "env" => {i.env.insert("VALUE".into(),Some(value.into()));},
+                "header" => {i.headers.insert("X-Test".into(),Some(value.into()));},
+                "arg" => i.args.push(value.into()),
+                "command" => i.command=Some(value.into()),
+                _ => {i.kind="remote".into(); i.command=None; i.url=Some(format!("https://example.com/{value}"));},
+            }, "No se permiten caracteres de control");
+        }
+    }
+    let dir=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let store=McpStore::new(&db,dir.path());
+    let mut i=input(); i.id="a_9-Z".into(); i.kind="remote".into(); i.command=None; i.url=Some("https://example.com/mcp".into());
+    i.headers.insert("!#$%&'*+.^_`|~0-9A-Za-z".into(),Some("ok".into()));
+    assert_eq!(store.create(&i).unwrap().url, i.url);
+}
+
+#[test]
+fn missing_update_and_rename_collision_leave_data_unchanged() {
+    let dir=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let store=McpStore::new(&db,dir.path());
+    let first=input(); store.create(&first).unwrap();
+    let mut second=input(); second.id="two".into(); second.name="another".into(); store.create(&second).unwrap();
+    let before=serde_json::to_value(store.list().unwrap()).unwrap();
+    let mut missing=first.clone(); missing.id="missing".into(); assert_eq!(store.update(&missing).unwrap_err(),"Servidor MCP no encontrado");
+    second.name="MY_SERVER".into(); assert_eq!(store.update(&second).unwrap_err(),"Ya existe un servidor con ese nombre");
+    assert_eq!(serde_json::to_value(store.list().unwrap()).unwrap(),before);
+    assert_eq!(store.resolved("one").unwrap().env["TOKEN"],"secret-env");
+}
+
+#[test]
+fn legacy_aad_is_migrated_on_open() {
+    use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, ChaCha20Poly1305, Nonce};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::os::unix::fs::PermissionsExt;
+    let dir=tempfile::tempdir().unwrap(); let key=[7u8;32]; let key_path=dir.path().join("secrets.key");
+    std::fs::write(&key_path,key).unwrap(); std::fs::set_permissions(&key_path,std::fs::Permissions::from_mode(0o600)).unwrap();
+    let cipher=ChaCha20Poly1305::new((&key).into());
+    let seal=|plaintext:&[u8],aad:&[u8]| {let nonce=[0u8;12]; let mut out=nonce.to_vec(); out.extend(cipher.encrypt(&Nonce::from(nonce),Payload{msg:plaintext,aad}).unwrap()); STANDARD.encode(out)};
+    let path=dir.path().join("core.db"); let db=Store::open(&path).unwrap(); let store=McpStore::new(&db,dir.path());
+    let mut i=input(); i.headers.insert("X-Test".into(),Some("header-secret".into())); store.create(&i).unwrap();
+    let raw=rusqlite::Connection::open(&path).unwrap();
+    let env=serde_json::json!({"TOKEN":{"sealed":seal(b"secret-env",b"one:env:TOKEN")}}).to_string();
+    let headers=serde_json::json!({"X-Test":{"sealed":seal(b"header-secret",b"one:header:X-Test")}}).to_string();
+    raw.execute("UPDATE mcp_servers SET env_json=?1,headers_json=?2 WHERE id='one'", [&env,&headers]).unwrap();
+    let resolved=store.resolved("one").unwrap(); assert_eq!(resolved.env["TOKEN"],"secret-env"); assert_eq!(resolved.headers["X-Test"],"header-secret");
+    let (env,headers):(String,String)=raw.query_row("SELECT env_json,headers_json FROM mcp_servers WHERE id='one'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    for (json,key,aad) in [(&env,"TOKEN","3:one|3:env|5:TOKEN"),(&headers,"X-Test","3:one|6:header|6:X-Test")] {
+        let value:serde_json::Value=serde_json::from_str(json).unwrap(); let sealed=value[key]["sealed"].as_str().unwrap();
+        let bytes=STANDARD.decode(sealed).unwrap(); assert!(cipher.decrypt(&Nonce::try_from(&bytes[..12]).unwrap(),Payload{msg:&bytes[12..],aad:aad.as_bytes()}).is_ok());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_revalidates_binds_after_symlink_changes() {
+    use std::os::unix::fs::symlink;
+    let root=tempfile::tempdir().unwrap(); let state=root.path().join("state"); std::fs::create_dir(&state).unwrap();
+    let db=Store::open_in_memory().unwrap(); let store=McpStore::new(&db,&state);
+    let mut i=input(); let path=root.path().join("grant"); i.binds[0].path=path.to_string_lossy().into();
+    let server=store.create(&i).unwrap(); assert!(server.validate_binds_for_launch(&state).is_ok());
+    symlink(&state,&path).unwrap();
+    assert_eq!(server.validate_binds_for_launch(&state).unwrap_err(),"Esa carpeta contiene el estado del core");
+}
+
 #[test]
 fn remote_headers_roundtrip() {
     let dir=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=McpStore::new(&db,dir.path()); let mut i=input(); i.kind="remote".into(); i.command=None; i.url=Some("http://localhost:3000/mcp".into()); i.headers.insert("Authorization".into(),Some("secret-header".into())); s.create(&i).unwrap(); assert_eq!(s.resolved("one").unwrap().headers["Authorization"],"secret-header"); assert!(!serde_json::to_string(&s.get("one").unwrap()).unwrap().contains("secret-header"));

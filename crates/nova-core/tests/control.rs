@@ -4357,7 +4357,7 @@ async fn control_mcp_crud_privacy_and_remote_test() {
     let (_tmp, store, server, mut control, _node) = session_fixture().await;
     let (empty, _) = call(&mut control, "mcp-empty", Message::ControlMcpList(ControlMcpList {})).await;
     assert!(empty.ok && empty.servers.unwrap().is_empty());
-    let local = json!({"name":"local","kind":"local","command":"tool","env":{"TOKEN":"env-secret"}});
+    let local = json!({"name":"local","kind":"local","command":"tool","env":{"TOKEN":"env-secret"},"headers":{"X-Secret":"header-secret"}});
     let (created, changes) = call(&mut control, "mcp-create", Message::ControlMcpUpsert(ControlMcpUpsert { server: local })).await;
     assert!(created.ok, "{:?}", created.error);
     assert!(!serde_json::to_string(&created).unwrap().contains("env-secret"));
@@ -4367,6 +4367,11 @@ async fn control_mcp_crud_privacy_and_remote_test() {
     assert!(updated.ok, "{:?}", updated.error);
     let local = updated.server.unwrap(); assert_eq!(local.description, "updated"); assert!(local.env[0].has_value);
     assert_eq!(changes.last().unwrap().servers, vec![local.clone()]);
+    let (updated, _) = call(&mut control, "mcp-update-omitted", Message::ControlMcpUpsert(ControlMcpUpsert { server: json!({"id":local.id,"description":"omitted"}) })).await;
+    assert!(updated.ok, "{:?}", updated.error);
+    let local = updated.server.unwrap();
+    let resolved = nova_core::storage::McpStore::new(&store, &_tmp.path().join("state")).resolved(&local.id).unwrap();
+    assert_eq!(resolved.env["TOKEN"], "env-secret"); assert_eq!(resolved.headers["X-Secret"], "header-secret");
     let (listed, _) = call(&mut control, "mcp-list", Message::ControlMcpList(ControlMcpList {})).await;
     assert!(listed.ok); assert!(!serde_json::to_string(&listed).unwrap().contains("env-secret")); assert_eq!(listed.servers.unwrap(), vec![local.clone()]);
     let audit_before = store.list_audit().unwrap().len();
