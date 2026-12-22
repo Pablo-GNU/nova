@@ -14,7 +14,7 @@
   view.catch(error => console.warn('No se pudieron cargar las notificaciones', error));
   if (!widget) {
     const deepLink = window.__TAURI__.deepLink;
-    if (deepLink) window.DeepLinkRouter.start({listen: deepLink.onOpenUrl, current: deepLink.getCurrent, view, schedules:window.schedulesView})
+    if (deepLink) window.DeepLinkRouter.start({listen: deepLink.onOpenUrl, current: deepLink.getCurrent, view, schedules:window.schedulesView, files:window.filesView})
       .catch(error => console.warn('No se pudo registrar el enlace de notificaciones', error));
   }
 })();

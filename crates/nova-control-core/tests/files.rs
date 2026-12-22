@@ -71,6 +71,71 @@ async fn file_status_updates_outgoing() {
 }
 
 #[tokio::test]
+async fn retry_identity_includes_destination() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let ca = Ca::generate(now).unwrap();
+        let key = PkiKey::generate().unwrap();
+        let cert = ca.issue_server(&["127.0.0.1".into()], &key, now).unwrap();
+        let tls = nova_pki::server_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+        let acceptor = Acceptor::new(tls, ca.cert_der().to_vec(), Config::new("core"), Arc::new(|_| CertStatus::Valid));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let path = tmp.path().to_owned();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let pairing = tokio::spawn(async move {
+            pair(&path, "127.0.0.1:0".parse().unwrap(), "control", |a| { let _ = tx.send(a); }).await.unwrap()
+        });
+        let announcement = rx.await.unwrap();
+        let mut contact = connect(&announcement.endpoint, None).await.unwrap();
+        let csr = contact.fetch_csr().await.unwrap();
+        let cert = ca.issue_client(&csr, "control", App::Control.role(), now).unwrap();
+        let bundle = Bundle { node_id: "control".into(), role: "control".into(), nonce: contact.hello.nonce.clone(), core_addrs: vec![addr.to_string()], ca_cert: hex(ca.cert_der()), client_cert: hex(&cert.der) };
+        contact.send_bundle(&bundle.sign(&ca).unwrap()).await.unwrap();
+        pairing.await.unwrap();
+        let client = ControlClient::connect(tmp.path()).await.unwrap();
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut session = acceptor.accept(tcp).await.unwrap();
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlAttentionList(_))));
+        let Event::Message(desktop_list) = session.next().await.unwrap() else { panic!("expected desktop list") };
+        assert!(matches!(desktop_list.message, Message::ControlDesktopList(_)));
+        let Event::Message(schedule_list) = session.next().await.unwrap() else { panic!("expected schedule list") };
+        assert!(matches!(schedule_list.message, Message::ControlScheduleList(_)));
+        let Event::Message(email_list) = session.next().await.unwrap() else { panic!("expected email list") };
+        assert!(matches!(email_list.message, Message::ControlEmailAccounts(_)));
+        let Event::Message(mcp_list) = session.next().await.unwrap() else { panic!("expected MCP list") };
+        assert!(matches!(mcp_list.message, Message::ControlMcpList(_)));
+
+
+        let source = tmp.path().join("same.txt");
+        std::fs::write(&source, b"hello").unwrap();
+        let server = async {
+            let mut ids = Vec::new();
+            for expected in [("a", None), ("b", None), ("a", Some("/other")), ("a", None)] {
+                let Event::Message(env) = session.next().await.unwrap() else { panic!("offer expected") };
+                let Message::FileOffer(offer) = env.message else { panic!("offer expected") };
+                assert_eq!(offer.to.id.as_deref(), Some(expected.0));
+                assert_eq!(offer.path.as_deref(), expected.1);
+                ids.push(offer.transfer_id.clone());
+                session.send(&Envelope::new("reject", "core", Some(env.id), Message::FileReject(nova_proto::FileReject { transfer_id:offer.transfer_id, code:"denied".into(), message:"no".into() }))).await.unwrap();
+            }
+            assert_ne!(ids[0], ids[1]);
+            assert_ne!(ids[0], ids[2]);
+            assert_eq!(ids[0], ids[3]);
+        };
+        let uploads = async {
+            for (id, path) in [("a", None), ("b", None), ("a", Some("/other")), ("a", None)] {
+                let to = nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some(id.into()) };
+                assert!(client.send_file(&source, to, path.map(str::to_owned), None, |_,_| {}).await.is_err());
+            }
+        };
+        tokio::join!(server, uploads);
+    }).await.expect("test timed out");
+}
+
+#[tokio::test]
 async fn upload_600k_in_acknowledged_chunks() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let tmp = tempfile::tempdir().unwrap();

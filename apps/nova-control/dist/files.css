@@ -1,0 +1,3 @@
+#files-open{cursor:pointer;background:#ffb653;color:#160f20;border:3px solid #160f20;padding:5px 9px;font-weight:700}
+#files-form[hidden],#files-path-row[hidden]{display:none}
+#files-form{display:block}#files-form label{display:block;margin:8px 0}#files-form input{display:block;width:100%;margin-top:5px}.files-chip{display:inline-block;border:2px solid var(--ink);background:var(--accent);padding:3px 7px;box-shadow:2px 2px 0 var(--ink)}

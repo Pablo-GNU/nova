@@ -326,7 +326,7 @@ impl OutgoingFile {
 /// Owns the request channel to a single background link task.
 pub struct ControlClient {
     device_id: String,
-    uploads: tokio::sync::Mutex<HashMap<UploadKey, String>>,
+    uploads: tokio::sync::Mutex<HashMap<(UploadKey, u8, Option<String>, Option<String>), String>>,
     requests: mpsc::Sender<Request>,
     cancellations: mpsc::Sender<Cancel>,
     state: watch::Receiver<ConnState>,
@@ -1040,9 +1040,11 @@ impl ControlClient {
         let source = path.to_path_buf();
         let (mut file, key, name, hash) = tokio::task::spawn_blocking(move || prepare_upload(source))
             .await.map_err(|e| ClientError::Protocol(e.to_string()))??;
+        let kind = match to.kind { nova_proto::FilePartyKind::Core => 0, nova_proto::FilePartyKind::Node => 1, nova_proto::FilePartyKind::Control => 2 };
+        let transfer_key = (key.clone(), kind, to.id.clone(), dest_path.clone());
         let mut transfers = self.uploads.lock().await;
-        let id = match transfers.get(&key) { Some(id) => id.clone(), None => {
-            let id = next_id()?; transfers.insert(key.clone(), id.clone()); id
+        let id = match transfers.get(&transfer_key) { Some(id) => id.clone(), None => {
+            let id = next_id()?; transfers.insert(transfer_key.clone(), id.clone()); id
         }};
         self.outgoing.send_modify(|items| {
             let item = OutgoingFile { status: nova_proto::FileStatus { transfer_id:id.clone(), state:"sending".into(), path:None, error:None }, name:Some(name.clone()), to:Some(to.clone()) };
@@ -1085,7 +1087,7 @@ impl ControlClient {
             return Err(ClientError::InvalidInput("file changed during upload".into()));
         }
         match self.request(Message::FileDone(nova_proto::FileDone { transfer_id: id.clone() })).await? {
-            Message::FileResult(result) if result.transfer_id == id && result.ok => { transfers.remove(&key); Ok(id.clone()) }
+            Message::FileResult(result) if result.transfer_id == id && result.ok => { transfers.remove(&transfer_key); Ok(id.clone()) }
             Message::FileResult(result) if result.transfer_id == id => Err(ClientError::Protocol(result.error.unwrap_or_else(|| "file transfer failed".into()))),
             Message::FileReject(r) if r.transfer_id == id => Err(ClientError::Core { code: r.code, message: r.message }),
             _ => Err(ClientError::Protocol("invalid file result".into())),
