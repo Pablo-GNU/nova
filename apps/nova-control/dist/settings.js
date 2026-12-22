@@ -2,7 +2,7 @@
 function create({invoke}) {
   const el = id => document.getElementById(`settings-${id}`);
   const openButton = el('open'), dialog = el('dialog'), closeButton = el('close');
-  const tabNames = ['general', 'brain', 'voice', 'schedules', 'mail'];
+  const tabNames = ['general', 'brain', 'voice', 'schedules', 'mail', 'mcp'];
   const tabs = tabNames.map(name => el(`tab-${name}`));
   const panels = tabNames.map(name => el(`panel-${name}`));
   const hasTabs = tabs.every(Boolean) && panels.every(Boolean);
@@ -20,6 +20,7 @@ function create({invoke}) {
     if (focus) tabs[tabNames.indexOf(name)].focus();
     if (load && name === 'schedules' && window.schedulesView) void window.schedulesView.then(view => view.open());
     if (load && name === 'mail' && window.emailView) void window.emailView.then(view => view.open());
+    if (load && name === 'mcp' && window.mcpView) void window.mcpView.then(view => view.open());
   }
   if (hasTabs) {
     tabs.forEach((tab, index) => {

@@ -9,14 +9,15 @@ assert.doesNotMatch(html, /id="schedules-open"/);
 assert.doesNotMatch(panel('general'), /settings-persona|settings-brain-model/);
 assert.match(panel('brain'), /settings-persona/);
 assert.match(panel('brain'), /settings-brain-model/);
-assert.match(html, /settings-tab-general[\s\S]*settings-tab-brain[\s\S]*settings-tab-voice[\s\S]*settings-tab-schedules[\s\S]*settings-tab-mail/);
+assert.match(html, /settings-tab-general[\s\S]*settings-tab-brain[\s\S]*settings-tab-voice[\s\S]*settings-tab-schedules[\s\S]*settings-tab-mail[\s\S]*settings-tab-mcp/);
 assert.match(panel('general'), /settings-core-alternative/);
 assert.match(panel('voice'), /settings-test-tone/);
 assert.match(panel('voice'), /settings-test-microphone/);
 assert.match(panel('schedules'), /schedules-dialog/);
 assert.match(panel('mail'), /id="email-form"/);
+assert.match(panel('mcp'), /id="mcp-form"/);
 assert.match(html, /role="tablist"/);
-for (const name of ['general','brain','voice','schedules','mail']) {
+for (const name of ['general','brain','voice','schedules','mail','mcp']) {
  assert.match(html, new RegExp(`id="settings-tab-${name}" role="tab" aria-controls="settings-panel-${name}"`));
  assert.match(html, new RegExp(`id="settings-panel-${name}" role="tabpanel" aria-labelledby="settings-tab-${name}"`));
 }
@@ -30,13 +31,13 @@ class Element {
   appendChild(node) { this.children.push(node); }
   focus() { document.activeElement=this; }
 }
-const names=['general','brain','voice','schedules','mail'];
+const names=['general','brain','voice','schedules','mail','mcp'];
 const ids=['open','dialog','close','widget','voice','autostart','status','core-alternative','core-alternative-save','input','output','refresh-devices','test-tone','tone-diagnostic','test-microphone','microphone-diagnostic','brain-model','brain-level','brain-apply','brain-status','persona-gentleman','persona-neutral','persona-error',...names.flatMap(n=>[`tab-${n}`,`panel-${n}`])];
 const nodes=Object.fromEntries(ids.map(id=>[`settings-${id}`,new Element()]));
 nodes['settings-dialog'].hidden=true;
 const document={getElementById:id=>nodes[id],createElement:()=>new Element(),addEventListener(){},activeElement:nodes['settings-open']};
-let saved=null, opens=0;
-const window={localStorage:{getItem:()=>saved,setItem:(_,v)=>{saved=v;}},ComicDropdown:{create(node){node.trigger=node;node.close=()=>{};return node;}},schedulesView:Promise.resolve({open:()=>{opens++;}})};
+let saved=null, opens=0, mcpOpens=0;
+const window={localStorage:{getItem:()=>saved,setItem:(_,v)=>{saved=v;}},ComicDropdown:{create(node){node.trigger=node;node.close=()=>{};return node;}},schedulesView:Promise.resolve({open:()=>{opens++;}}),mcpView:Promise.resolve({open:()=>{mcpOpens++;}})};
 vm.runInNewContext(fs.readFileSync(path.join(dist,'settings.js'),'utf8'),{window,document,String});
 (async()=>{
  const settings=window.Settings.create({invoke:async name=> name==='settings_get'?{widget:false,autostart:{state:'disabled'}}:name==='persona_get'?'gentleman':name==='voice_devices'?{inputs:[],outputs:[],missing_notice:''}:null});
@@ -49,7 +50,10 @@ vm.runInNewContext(fs.readFileSync(path.join(dist,'settings.js'),'utf8'),{window
  assert.equal(document.activeElement,nodes['settings-tab-schedules']); assert.equal(nodes['settings-tab-schedules']['aria-selected'],'true');
  await Promise.resolve(); assert.equal(opens,1);
  await settings.openTab('mail'); assert.equal(nodes['settings-panel-mail'].hidden,false); assert.equal(saved,'mail');
+ nodes['settings-tab-mail'].handlers.keydown({key:'ArrowRight',preventDefault(){}});
+ assert.equal(document.activeElement,nodes['settings-tab-mcp']); assert.equal(nodes['settings-panel-mcp'].hidden,false); assert.equal(saved,'mcp');
+ await Promise.resolve(); assert.equal(mcpOpens,1);
  window.Settings.create({invoke:async()=>null});
- assert.equal(nodes['settings-panel-mail'].hidden,false, 'last tab is restored');
+ assert.equal(nodes['settings-panel-mcp'].hidden,false, 'last tab is restored');
  console.log('settings tabs, keyboard, storage and schedule navigation passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});
