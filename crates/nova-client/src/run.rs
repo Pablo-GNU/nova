@@ -374,7 +374,6 @@ where
             }
         }
     });
-    let mut permit = None;
     let mut pending: Option<nova_proto::Envelope> = None;
     tokio::pin!(shutdown);
     let mut attempts = 0u32;
@@ -509,11 +508,8 @@ where
                         break;
                     }
                 },
-                reserved = dispatch_tx.clone().reserve_owned(), if permit.is_none() => {
-                    permit = Some(reserved.map_err(|_| "dispatcher stopped")?);
-                },
                 // nova-link retains partial reads when next() is cancelled.
-                event = session.next(), if permit.is_some() => match event {
+                event = session.next() => match event {
                     Ok(Event::Message(envelope)) => {
                         if let Some((id, name, relay)) = child.filter(|(id, _, _)| envelope.node == *id) {
                             if let Err(error) = relay.send(&envelope).await {
@@ -527,7 +523,14 @@ where
                         } else if let Message::NodeDesktopResult(result) = &envelope.message {
                             if let Some(ipc) = &ipc { ipc.deliver(result.clone()); }
                         } else if !matches!(envelope.message, Message::Heartbeat(_)) {
-                            permit.take().expect("dispatcher permit").send((generation, envelope));
+                            match dispatch_tx.try_send((generation, envelope)) {
+                                Ok(()) => {},
+                                Err(mpsc::error::TrySendError::Closed(_)) => return Err("dispatcher stopped".into()),
+                                Err(mpsc::error::TrySendError::Full((_, envelope))) => {
+                                    let reply = handler.error(&envelope.id, nova_proto::ErrorCode::Busy, "client is busy");
+                                    if session.send(&reply).await.is_err() { break; }
+                                }
+                            }
                         }
                     },
                     Ok(Event::Offline) | Err(_) => break,
