@@ -121,6 +121,8 @@ enum Class {
 fn classify(t: &str) -> Class {
     match t {
         "file.offer" | "file.accept" | "file.reject" | "file.chunk" | "file.ack" | "file.done" | "file.result" | "file.cancel" | "file.status" => Class::FileRelay,
+        "control.files.targets" => Class::ControlRequest,
+        "control.files.targets.result" => Class::ControlPush,
         "control.mcp.list" | "control.mcp.upsert" | "control.mcp.delete" | "control.mcp.test" => Class::ControlRequest,
         "control.mcp.result" | "control.mcp.changed" => Class::ControlPush,
         "control.email.accounts" | "control.email.upsert" | "control.email.delete" | "control.email.test" => Class::ControlRequest,
@@ -866,7 +868,7 @@ mod tests {
     fn control_v1_types_are_restricted_to_control_roles() {
         for kind in Message::KNOWN_TYPES
             .iter()
-            .filter(|kind| kind.starts_with("control.") && !kind.starts_with("control.schedule.") && !kind.starts_with("control.email.") && !kind.starts_with("control.mcp.") && !matches!(**kind, "control.desktop.request" | "control.desktop.changed" | "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed" | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript" | "control.speak.start" | "control.speak.end"))
+            .filter(|kind| kind.starts_with("control.") && !kind.starts_with("control.schedule.") && !kind.starts_with("control.email.") && !kind.starts_with("control.mcp.") && !kind.starts_with("control.files.") && !matches!(**kind, "control.desktop.request" | "control.desktop.changed" | "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed" | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript" | "control.speak.start" | "control.speak.end"))
         {
             let class = classify(kind);
             assert!(class == Class::ControlOnly, "{kind}");
@@ -962,6 +964,8 @@ mod tests {
     #[test]
     fn email_direction_and_roles() {
         for (new, old) in [
+            ("control.files.targets", "control.mcp.list"),
+            ("control.files.targets.result", "control.mcp.result"),
             ("control.mcp.list", "control.schedule.list"),
             ("control.mcp.upsert", "control.schedule.upsert"),
             ("control.mcp.delete", "control.schedule.delete"),

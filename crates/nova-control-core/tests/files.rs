@@ -47,6 +47,16 @@ async fn file_status_updates_outgoing() {
         let Event::Message(mcp_list) = session.next().await.unwrap() else { panic!("expected MCP list") };
         assert!(matches!(mcp_list.message, Message::ControlMcpList(_)));
 
+        let target_call = client.file_targets();
+        let server = async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected targets request") };
+            assert!(matches!(request.message, Message::ControlFilesTargets(_)));
+            let result = nova_proto::ControlFilesTargetsResult { nodes:vec![nova_proto::FileTarget { id:"node".into(), online:true }], controls:vec![] };
+            session.send(&Envelope::new("targets-result", "core", Some(request.id), Message::ControlFilesTargetsResult(result.clone()))).await.unwrap();
+            result
+        };
+        let (actual, expected) = tokio::join!(target_call, server);
+        assert_eq!(actual.unwrap(), expected);
         let mut updates = client.subscribe_outgoing();
         assert!(client.outgoing_snapshot().is_empty());
         let first = FileStatus { transfer_id: "one".into(), state: "pending".into(), path: None, error: None };

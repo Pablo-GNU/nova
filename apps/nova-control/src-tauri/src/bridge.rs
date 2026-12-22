@@ -128,6 +128,11 @@ pub async fn file_send(app: tauri::AppHandle, path: String, to_kind: String, to_
 }
 
 #[tauri::command]
+pub async fn files_targets(app: tauri::AppHandle) -> Result<Value, String> {
+    Ok(json!(client(&app)?.file_targets().await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
 pub fn files_received(app: tauri::AppHandle) -> Result<Value, String> { received_snapshot(&app) }
 
 #[tauri::command]

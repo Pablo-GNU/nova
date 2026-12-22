@@ -844,6 +844,14 @@ impl ControlClient {
             _ => Err(ClientError::Protocol("unexpected desktop reply".into())),
         }
     }
+    /// List file destinations visible to this control.
+    pub async fn file_targets(&self) -> Result<nova_proto::ControlFilesTargetsResult, ClientError> {
+        match self.request(Message::ControlFilesTargets(nova_proto::ControlFilesTargets {})).await? {
+            Message::ControlFilesTargetsResult(result) => Ok(result),
+            _ => Err(ClientError::Protocol("unexpected file targets reply".into())),
+        }
+    }
+
     /// Observe files verified and received during this client session.
     pub fn subscribe_received_files(&self) -> watch::Receiver<Vec<crate::ReceivedFile>> { self.received_files.clone() }
     pub fn received_files_snapshot(&self) -> Vec<crate::ReceivedFile> { self.received_files.borrow().clone() }
