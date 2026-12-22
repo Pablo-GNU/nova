@@ -5,6 +5,7 @@ pub mod child;
 pub mod desktop;
 pub mod desktop_ipc;
 mod exec;
+mod files;
 mod fs;
 pub mod gss;
 pub mod inventory;
