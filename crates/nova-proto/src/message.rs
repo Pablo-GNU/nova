@@ -212,6 +212,7 @@ messages! {
     ControlDesktopList(ControlDesktopList) = "control.desktop.list" [],
     ControlDesktopDequeue(ControlDesktopDequeue) = "control.desktop.dequeue" ["queue_id"],
     ControlDesktopChanged(ControlDesktopChanged) = "control.desktop.changed" ["pending", "active", "queue"],
+    FileFetch(FileFetch) = "file.fetch" ["transfer_id", "path", "to", "dest_path"],
     FileOffer(FileOffer) = "file.offer" ["transfer_id", "name", "size", "sha256", "mime", "from", "to", "path", "conversation"],
     FileAccept(FileAccept) = "file.accept" ["transfer_id", "offset"],
     FileReject(FileReject) = "file.reject" ["transfer_id", "code", "message"],
@@ -233,6 +234,14 @@ pub struct FileParty {
     pub kind: FilePartyKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileFetch {
+    pub transfer_id: String,
+    pub path: String,
+    pub to: FileParty,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dest_path: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileOffer {

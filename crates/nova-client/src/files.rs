@@ -180,6 +180,94 @@ impl Handler {
     }
 }
 
+async fn request(handler: &crate::Handler, message: Message) -> Result<Message, String> {
+    let mut envelope = handler.reply("", message);
+    envelope.r#ref = None;
+    let id = envelope.id.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    handler.file_replies.lock().expect("file replies mutex poisoned").insert(id.clone(), tx);
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        handler.outbound.send(envelope).await.map_err(|_| "Conexión cerrada".to_string())?;
+        rx.await.map_err(|_| "Conexión cerrada".to_string())
+    }).await.unwrap_or_else(|_| Err("Tiempo de espera agotado".into()));
+    handler.file_replies.lock().expect("file replies mutex poisoned").remove(&id);
+    result
+}
+
+fn mime(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "pdf" => "application/pdf", "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp",
+        "txt" => "text/plain", "csv" => "text/csv", "json" => "application/json",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "doc" => "application/msword", "xls" => "application/vnd.ms-excel", "ppt" => "application/vnd.ms-powerpoint", "zip" => "application/zip", "mp4" => "video/mp4", "mp3" => "audio/mpeg", _ => "application/octet-stream",
+    }
+}
+
+pub(crate) async fn send_file(handler: &crate::Handler, fetch: nova_proto::FileFetch) -> FileResult {
+    let transfer_id = fetch.transfer_id.clone();
+    let result = send_file_inner(handler, fetch).await;
+    match result {
+        Ok(result) => result,
+        Err(error) => FileResult { transfer_id, ok: false, path: None, error: Some(error) },
+    }
+}
+
+async fn send_file_inner(handler: &crate::Handler, fetch: nova_proto::FileFetch) -> Result<FileResult, String> {
+    if !nova_proto::valid_file_path(&fetch.path) || !Path::new(&fetch.path).is_absolute() { return Err("Ruta inválida".into()); }
+    let source = fetch.path.clone();
+    let (file, size, hash, name, mime) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let path = Path::new(&source);
+        let metadata = fs::metadata(path).map_err(|e| if e.kind() == io::ErrorKind::NotFound { "No existe el archivo".to_string() } else { e.to_string() })?;
+        if metadata.is_dir() { return Err("Es una carpeta".into()); }
+        if !metadata.is_file() { return Err("No es un archivo regular".into()); }
+        if !nova_proto::valid_file_size(metadata.len()) { return Err("El archivo supera 100 MB".into()); }
+        let mut file = fs::File::open(path).map_err(|e| if e.kind() == io::ErrorKind::NotFound { "No existe el archivo".to_string() } else { e.to_string() })?;
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        if metadata.is_dir() { return Err("Es una carpeta".into()); }
+        if !metadata.is_file() { return Err("No es un archivo regular".into()); }
+        if !nova_proto::valid_file_size(metadata.len()) { return Err("El archivo supera 100 MB".into()); }
+        let mut hasher = Sha256::new();
+        let mut size = 0u64;
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 { break; }
+            size += n as u64;
+            if !nova_proto::valid_file_size(size) { return Err("El archivo supera 100 MB".into()); }
+            hasher.update(&buf[..n]);
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).ok_or("Nombre de archivo inválido")?.to_string();
+        if !nova_proto::valid_file_name(&name) { return Err("Nombre de archivo inválido".into()); }
+        let hash = format!("{:x}", hasher.finalize());
+        Ok((file, size, hash, name, mime(path)))
+    }).await.map_err(|e| e.to_string())??;
+    let id = fetch.transfer_id;
+    let offer = nova_proto::FileOffer { transfer_id: id.clone(), name, size, sha256: hash, mime: mime.into(), from: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Node, id: Some(handler.node.clone()) }, to: fetch.to, path: fetch.dest_path, conversation: None };
+    let mut offset = match request(handler, Message::FileOffer(offer)).await? {
+        Message::FileAccept(a) if a.transfer_id == id && a.offset <= size => a.offset,
+        Message::FileReject(r) if r.transfer_id == id => return Err(r.message),
+        _ => return Err("Respuesta de archivo inválida".into()),
+    };
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = tokio::fs::File::from_std(file);
+    file.seek(SeekFrom::Start(offset)).await.map_err(|e| e.to_string())?;
+    while offset < size {
+        let end = (offset + nova_proto::MAX_FILE_CHUNK_SIZE as u64).min(size);
+        let mut data = vec![0; (end - offset) as usize];
+        file.read_exact(&mut data).await.map_err(|e| e.to_string())?;
+        let chunk = nova_proto::FileChunk { transfer_id: id.clone(), offset, data: STANDARD.encode(&data) };
+        match request(handler, Message::FileChunk(chunk)).await? {
+            Message::FileAck(a) if a.transfer_id == id && a.offset == end => offset = end,
+            Message::FileReject(r) if r.transfer_id == id => return Err(r.message),
+            _ => return Err("Respuesta de archivo inválida".into()),
+        }
+    }
+    match request(handler, Message::FileDone(nova_proto::FileDone { transfer_id: id.clone() })).await? {
+        Message::FileResult(result) if result.transfer_id == id => Ok(result),
+        _ => Err("Respuesta de archivo inválida".into()),
+    }
+}
+
 pub(crate) fn is_file(message: &Message) -> bool { matches!(message, Message::FileOffer(_) | Message::FileChunk(_) | Message::FileDone(_) | Message::FileCancel(_)) }
 
 pub(crate) fn clean_stale(dir: &Path, max_age: Duration) {

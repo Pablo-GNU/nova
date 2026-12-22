@@ -13,6 +13,63 @@ fn offer(id: &str, path: Option<String>) -> Message {
 }
 
 #[tokio::test]
+async fn sends_requested_files() {
+    use nova_proto::{FileFetch, FileAccept, FileAck, FileResult};
+    use sha2::{Digest, Sha256};
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = vec![42u8; 600 * 1024];
+        let path = tmp.path().join("source.pdf");
+        std::fs::write(&path, &data).unwrap();
+        let large = tmp.path().join("large");
+        std::fs::File::create(&large).unwrap().set_len(100 * 1024 * 1024 + 1).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let ca = Ca::generate(now).unwrap();
+        let server_key = PkiKey::generate().unwrap();
+        let server = ca.issue_server(&["127.0.0.1".into()], &server_key, now).unwrap();
+        let tls = nova_pki::server_config(ca.cert_der(), vec![server.der.into()], &server_key).unwrap();
+        let acceptor = Acceptor::new(tls, ca.cert_der().to_vec(), Config::new("core"), Arc::new(|_| CertStatus::Valid));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let key = Arc::new(PkiKey::generate().unwrap());
+        let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
+        let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let client = tokio::spawn(nova_client::run::serve(credentials, Config::new("node"), async { let _ = stopped.await; }));
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut session = acceptor.accept(socket).await.unwrap();
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        assert!(matches!(session.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::InventoryReport(_))));
+        for (id, offset) in [("whole", 0u64), ("resume", 100u64)] {
+            let fetch = FileFetch { transfer_id: id.into(), path: path.to_string_lossy().into(), to: FileParty { kind: FilePartyKind::Core, id: None }, dest_path: Some("/tmp/dest.pdf".into()) };
+            session.send(&Envelope::new(id, "core", None, Message::FileFetch(fetch))).await.unwrap();
+            let Event::Message(offer) = session.next().await.unwrap() else { panic!("offer") };
+            let Message::FileOffer(ref o) = offer.message else { panic!("unexpected {:?}", offer.message) };
+            assert_eq!(o.transfer_id, id); assert_eq!(o.size, data.len() as u64); assert_eq!(o.sha256, format!("{:x}", Sha256::digest(&data))); assert_eq!(o.name, "source.pdf"); assert_eq!(o.mime, "application/pdf"); assert_eq!(o.path.as_deref(), Some("/tmp/dest.pdf")); assert_eq!(o.from, FileParty { kind: FilePartyKind::Node, id: Some("node".into()) });
+            session.send(&Envelope::new(format!("{id}-accept"), "core", Some(offer.id), Message::FileAccept(FileAccept { transfer_id: id.into(), offset }))).await.unwrap();
+            let mut cursor = offset as usize; let mut chunks = 0;
+            loop {
+                let Event::Message(e) = session.next().await.unwrap() else { panic!("chunk or done") };
+                match e.message {
+                    Message::FileChunk(c) => { let bytes = STANDARD.decode(c.data).unwrap(); assert_eq!(c.offset, cursor as u64); assert_eq!(bytes, data[cursor..cursor + bytes.len()]); cursor += bytes.len(); chunks += 1; session.send(&Envelope::new(format!("ack-{chunks}"), "core", Some(e.id), Message::FileAck(FileAck { transfer_id: id.into(), offset: cursor as u64 }))).await.unwrap(); }
+                    Message::FileDone(d) => { assert_eq!(d.transfer_id, id); assert_eq!(cursor, data.len()); assert_eq!(chunks, 3); session.send(&Envelope::new("result", "core", Some(e.id), Message::FileResult(FileResult { transfer_id: id.into(), ok: true, path: Some("/tmp/dest.pdf".into()), error: None }))).await.unwrap(); break; }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            let Event::Message(result) = session.next().await.unwrap() else { panic!("fetch result") };
+            assert_eq!(result.r#ref.as_deref(), Some(id)); assert!(matches!(result.message, Message::FileResult(r) if r.ok && r.path.as_deref() == Some("/tmp/dest.pdf")));
+        }
+        for (id, path, expected) in [("missing", tmp.path().join("missing"), Some("No existe el archivo")), ("directory", tmp.path().to_path_buf(), Some("Es una carpeta")), ("large", large, Some("El archivo supera 100 MB")), ("relative", "relative".into(), None)] {
+            let fetch = FileFetch { transfer_id: id.into(), path: path.to_string_lossy().into(), to: FileParty { kind: FilePartyKind::Core, id: None }, dest_path: None };
+            session.send(&Envelope::new(id, "core", None, Message::FileFetch(fetch))).await.unwrap();
+            let Event::Message(e) = session.next().await.unwrap() else { panic!("error result") };
+            assert_eq!(e.r#ref.as_deref(), Some(id));
+            let Message::FileResult(r) = e.message else { panic!("wrong error") }; assert!(!r.ok); if let Some(expected) = expected { assert_eq!(r.error.as_deref(), Some(expected)); }
+        }
+        stop.send(()).unwrap(); client.await.unwrap().unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn receives_and_rejects_files() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let tmp = tempfile::tempdir().unwrap();
