@@ -1119,7 +1119,7 @@ fn control_schedule(shared: &Shared, wake: &Notify, actor: &str, message: &Messa
 
 fn file_request(shared: &Shared, dir: &std::path::Path, sender: nova_proto::FileParty, message: &Message) -> Message {
     use nova_proto::{FileAccept, FileAck, FileReject, FileResult};
-    let reject = |id: &str, error: String| Message::FileReject(FileReject { transfer_id:id.into(), code:"invalid".into(), message:error });
+    let reject = |id: &str, error: String| Message::FileReject(FileReject { transfer_id:id.into(), code:if error == crate::services::file_store::FORBIDDEN_OFFER { "forbidden" } else { "invalid" }.into(), message:error });
     let result = |id: &str, error: Option<String>| Message::FileResult(FileResult { transfer_id:id.into(), ok:error.is_none(), path:None, error });
     let operation = || -> Result<Message, String> {
         let guard = shared.lock().map_err(|_| "Almacenamiento no disponible".to_string())?;

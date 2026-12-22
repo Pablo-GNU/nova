@@ -90,6 +90,34 @@ async fn node_delivery(reject: bool) {
 }
 
 #[tokio::test]
+async fn node_destination_policy() {
+    let (tmp, store, server, mut control) = fixture().await;
+    let mut node = connect_node(&tmp, &store, &server).await;
+    let mut o = offer("node-forbidden", b"x");
+    o.from = FileParty { kind:FilePartyKind::Node, id:Some("node".into()) };
+    o.to = FileParty { kind:FilePartyKind::Node, id:Some("other".into()) };
+    o.path = Some("/tmp/chosen".into());
+    assert!(matches!(call_as(&mut node, "node", "forbidden", Message::FileOffer(o.clone())).await, Message::FileReject(r) if r.code == "forbidden" && r.message == "Ese equipo no puede enviar archivos a ese destino"));
+    let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    let count: i64 = db.query_row("SELECT count(*) FROM file_transfers WHERE id='node-forbidden'", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 0);
+    o.transfer_id = "node-core".into(); o.to = FileParty { kind:FilePartyKind::Core, id:None };
+    assert!(matches!(call_as(&mut node, "node", "core", Message::FileOffer(o.clone())).await, Message::FileAccept(_)));
+    let path: Option<String> = db.query_row("SELECT path FROM file_transfers WHERE id='node-core'", [], |r| r.get(0)).unwrap();
+    assert_eq!(path, None);
+    assert!(matches!(call_as(&mut node, "node", "core-resume", Message::FileOffer(o.clone())).await, Message::FileAccept(_)));
+    o.transfer_id = "node-control".into(); o.to = FileParty { kind:FilePartyKind::Control, id:Some("control".into()) };
+    assert!(matches!(call_as(&mut node, "node", "control", Message::FileOffer(o.clone())).await, Message::FileAccept(_)));
+    let path: Option<String> = db.query_row("SELECT path FROM file_transfers WHERE id='node-control'", [], |r| r.get(0)).unwrap();
+    assert_eq!(path, None);
+    o.transfer_id = "control-node-path".into(); o.from = FileParty { kind:FilePartyKind::Control, id:Some("control".into()) }; o.to = FileParty { kind:FilePartyKind::Node, id:Some("node".into()) };
+    assert!(matches!(call(&mut control, "control-node", Message::FileOffer(o)).await, Message::FileAccept(_)));
+    let path: Option<String> = db.query_row("SELECT path FROM file_transfers WHERE id='control-node-path'", [], |r| r.get(0)).unwrap();
+    assert_eq!(path.as_deref(), Some("/tmp/chosen"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn delivers_control_upload_to_node() { node_delivery(false).await; }
 
 #[tokio::test]

@@ -14,11 +14,35 @@ fn party(k: String, id: Option<String>) -> rusqlite::Result<FileParty> {
     let kind = match k.as_str() { "core" => FilePartyKind::Core, "node" => FilePartyKind::Node, "control" => FilePartyKind::Control, _ => return Err(rusqlite::Error::InvalidQuery) };
     Ok(FileParty { kind, id })
 }
+pub const FORBIDDEN_OFFER: &str = "Ese equipo no puede enviar archivos a ese destino";
 impl<'a> FileStore<'a> {
     pub fn new(store: &'a Store, dir: &'a Path) -> Self { Self { store, dir } }
+    pub fn register_fetch(&self, transfer_id: &str, node_id: &str, to: &FileParty, dest_path: Option<&str>) -> Result<(), String> {
+        self.path_of(transfer_id)?;
+        let from = FileParty { kind:FilePartyKind::Node, id:Some(node_id.into()) };
+        if !valid_file_party(&from) || !valid_file_party(to) || dest_path.is_some_and(|p| !valid_file_path(p)) { return Err("Metadatos de archivo inválidos".into()); }
+        self.store.guard_write().map_err(|e| e.to_string())?;
+        if self.find(transfer_id)?.is_some() { return Err("El identificador ya tiene otros metadatos".into()); }
+        self.store.conn.execute_batch("CREATE TABLE IF NOT EXISTS file_fetches (id TEXT PRIMARY KEY, node_id TEXT NOT NULL, to_kind TEXT NOT NULL, to_id TEXT, dest_path TEXT)").map_err(|e| e.to_string())?;
+        self.store.conn.execute("INSERT INTO file_fetches (id,node_id,to_kind,to_id,dest_path) VALUES (?1,?2,?3,?4,?5)", params![transfer_id,node_id,kind(to.kind),to.id,dest_path]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
     pub fn offer(&self, o: &FileOffer, sender: FileParty) -> Result<u64, String> {
         self.path_of(&o.transfer_id)?;
-        if !valid_file_size(o.size) || !valid_file_name(&o.name) || !valid_file_sha256(&o.sha256) || !valid_file_party(&o.from) || !valid_file_party(&o.to) || o.path.as_deref().is_some_and(|p| !valid_file_path(p)) || o.from != sender { return Err("Metadatos de archivo inválidos".into()); }
+        if !valid_file_size(o.size) || !valid_file_name(&o.name) || !valid_file_sha256(&o.sha256) || !valid_file_party(&o.from) || !valid_file_party(&o.to) || o.from != sender { return Err("Metadatos de archivo inválidos".into()); }
+        let mut normalized = o.clone();
+        if sender.kind == FilePartyKind::Node {
+            let exists: bool = self.store.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_fetches')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+            let fetch: Option<(String, String, Option<String>, Option<String>)> = if exists {
+                self.store.conn.query_row("SELECT node_id,to_kind,to_id,dest_path FROM file_fetches WHERE id=?1", [&o.transfer_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|e| e.to_string())?
+            } else { None };
+            if let Some((node, to_kind, to_id, path)) = fetch {
+                if sender.id.as_deref() != Some(&node) || kind(o.to.kind) != to_kind || o.to.id != to_id || o.path != path { return Err(FORBIDDEN_OFFER.into()); }
+            } else if o.to.kind == FilePartyKind::Node { return Err(FORBIDDEN_OFFER.into()); }
+            else { normalized.path = None; }
+        }
+        let o = &normalized;
+        if o.path.as_deref().is_some_and(|p| !valid_file_path(p)) { return Err("Metadatos de archivo inválidos".into()); }
         if let Some(t) = self.find(&o.transfer_id)? {
             if t.offer != *o { return Err("El identificador ya tiene otros metadatos".into()); }
             if t.state != "receiving" { return Err("La transferencia no está recibiendo".into()); }
@@ -149,6 +173,19 @@ mod tests {
         s.offer(&o,o.from.clone()).unwrap();
         for (i, chunk) in data.chunks(MAX_FILE_CHUNK_SIZE).enumerate() { s.chunk(id,(i*MAX_FILE_CHUNK_SIZE) as u64,&STANDARD.encode(chunk)).unwrap(); }
         s.done(id).unwrap(); o
+    }
+    #[test]
+    fn registered_fetch_requires_exact_sender_destination_and_path() {
+        let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());
+        let mut o=offer(b"x"); o.from=FileParty { kind:FilePartyKind::Node, id:Some("source".into()) }; o.to=FileParty { kind:FilePartyKind::Node, id:Some("dest".into()) }; o.path=Some("/tmp/right".into());
+        s.register_fetch(&o.transfer_id,"source",&o.to,o.path.as_deref()).unwrap();
+        assert!(s.register_fetch(&o.transfer_id,"other",&o.to,None).is_err());
+        let mut bad=o.clone(); bad.path=Some("/tmp/wrong".into()); assert_eq!(s.offer(&bad,bad.from.clone()).unwrap_err(),FORBIDDEN_OFFER);
+        bad=o.clone(); bad.to.id=Some("other".into()); assert_eq!(s.offer(&bad,bad.from.clone()).unwrap_err(),FORBIDDEN_OFFER);
+        bad=o.clone(); bad.from.id=Some("other".into()); assert_eq!(s.offer(&bad,bad.from.clone()).unwrap_err(),FORBIDDEN_OFFER);
+        assert!(s.get(&o.transfer_id).is_err()); assert!(!s.path_of(&o.transfer_id).unwrap().exists());
+        assert_eq!(s.offer(&o,o.from.clone()).unwrap(),0); assert_eq!(s.get(&o.transfer_id).unwrap().offer,o);
+        assert_eq!(s.offer(&o,o.from.clone()).unwrap(),0);
     }
     #[test]
     fn delivery_chunks_retry_and_completion() {
