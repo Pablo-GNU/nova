@@ -106,6 +106,11 @@ pub struct Dispatched {
 }
 
 impl ServeHandle {
+    #[doc(hidden)]
+    pub fn set_office_converter_for_test(&self, work: PathBuf, converter: Option<fn(&std::path::Path, &std::path::Path, Duration) -> Result<PathBuf, String>>) {
+        crate::services::office_preview::set_converter_for_test(work, converter);
+    }
+
     /// Return the current supervised brain client, if one is running.
     pub fn brain(&self) -> Option<crate::brain::client::BrainClient> {
         self.brain.client()

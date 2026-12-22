@@ -1,7 +1,8 @@
 use std::{path::Path, time::Duration};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use nova_proto::{Envelope, FileChunk, FileDone, FilePartyKind, Message};
-use crate::{runtime::{Dispatch, DispatchRequest}, services::file_store::FileStore};
+use crate::{runtime::{Dispatch, DispatchRequest}, services::{file_store::FileStore, office_preview}};
+use sha2::{Digest, Sha256};
 use super::serve::{dispatch, Shared};
 
 async fn request(shared: &Shared, node: &str, message: Message) -> Result<Message, String> {
@@ -156,6 +157,38 @@ pub(crate) async fn deliver_to_control(shared: &Shared, state_dir: &Path, transf
     result
 }
 
+struct PreviewDir(std::path::PathBuf);
+impl Drop for PreviewDir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+fn prepare_preview(state_dir: &Path, offer: &nova_proto::FileOffer) -> Result<String, String> {
+    let id = format!("preview-{:x}", Sha256::digest(offer.transfer_id.as_bytes()));
+    let db = crate::storage::Store::open(state_dir.join("core.db")).map_err(|e| e.to_string())?;
+    let store = FileStore::new(&db, state_dir);
+    match store.get(&id) { Ok(_) => return Ok(id), Err(e) if e == "Transferencia no encontrada" => (), Err(e) => return Err(e) }
+    let source = store.path_of(&offer.transfer_id)?;
+    let work = state_dir.join("files/preview-work");
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let mut random = [0u8; 16]; getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+    let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let input_dir = work.join(format!("input-{suffix}"));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
+    builder.create(&input_dir).map_err(|e| e.to_string())?;
+    let _input_guard = PreviewDir(input_dir.clone());
+    let input = input_dir.join(&offer.name);
+    std::fs::copy(source, &input).map_err(|e| e.to_string())?;
+    let converter = office_preview::delivery_converter(&work);
+    let pdf = converter(&input, &work, Duration::from_secs(60))?;
+    let parent = pdf.parent().ok_or("invalid preview path")?;
+    let canonical_work = std::fs::canonicalize(&work).map_err(|e| e.to_string())?;
+    let canonical_parent = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
+    if canonical_parent.parent() != Some(canonical_work.as_path()) { return Err("invalid preview path".into()); }
+    let _pdf_guard = PreviewDir(canonical_parent);
+    let stem = Path::new(&offer.name).file_stem().and_then(|s| s.to_str()).ok_or("invalid preview name")?;
+    let name = format!("{stem}.vista-previa.pdf");
+    store.stage_core_preview(&pdf, &work, offer.to.clone(), &id, &name)
+}
+
 async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kind: FilePartyKind) -> Result<String, String> {
     let offer = {
         let guard = shared.lock().map_err(|_| "storage unavailable".to_string())?;
@@ -165,6 +198,13 @@ async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kin
         store.begin_delivery(transfer_id)?;
         transfer.offer
     };
+    let preview = if kind == FilePartyKind::Control && office_preview::needs_preview(&offer.name, &offer.mime) {
+        let dir = state_dir.to_path_buf(); let original = offer.clone();
+        match tokio::task::spawn_blocking(move || prepare_preview(&dir, &original)).await {
+            Ok(Ok(id)) => Some(id),
+            _ => { eprintln!("office preview failed"); None }
+        }
+    } else { None };
     let result: Result<String, DeliveryError> = async {
         let node = offer.to.id.as_deref().ok_or("missing node")?;
         let mut offset = match delivery_request(shared, node, kind, Message::FileOffer(offer.clone())).await? {
@@ -191,6 +231,7 @@ async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kin
             _ => Err("invalid file result".into()),
         }
     }.await;
+    let delivered = {
     let guard = shared.lock().map_err(|_| "storage unavailable".to_string())?;
     let store = FileStore::new(&guard.0, state_dir);
     match result { Ok(path) => {
@@ -206,4 +247,11 @@ async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kin
         if error.permanent { store.delivery_rejected(transfer_id, &error.message)?; } else { store.delivery_failed(transfer_id, &error.message)?; }
         Err(error.message)
     } }
+    };
+    if delivered.is_ok() {
+        if let Some(id) = preview {
+            let _ = Box::pin(deliver_inner(shared, state_dir, &id, FilePartyKind::Control)).await;
+        }
+    }
+    delivered
 }

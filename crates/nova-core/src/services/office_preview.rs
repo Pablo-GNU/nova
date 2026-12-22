@@ -8,6 +8,22 @@ const FAILED: &str = "No se pudo convertir el documento";
 const TIMED_OUT: &str = "La vista previa tardó demasiado";
 const MAX_PDF: u64 = 50 * 1024 * 1024;
 
+/// Conversion override scoped to a work directory, for integration tests.
+#[doc(hidden)]
+pub type PreviewConverter = fn(&Path, &Path, Duration) -> Result<PathBuf, String>;
+#[doc(hidden)]
+pub fn set_converter_for_test(work: PathBuf, converter: Option<PreviewConverter>) {
+    let mut overrides = converter_overrides().lock().unwrap();
+    if let Some(converter) = converter { overrides.insert(work, converter); } else { overrides.remove(&work); }
+}
+fn converter_overrides() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, PreviewConverter>> {
+    static OVERRIDES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, PreviewConverter>>> = std::sync::OnceLock::new();
+    OVERRIDES.get_or_init(Default::default)
+}
+pub(crate) fn delivery_converter(work: &Path) -> PreviewConverter {
+    converter_overrides().lock().unwrap().get(work).copied().unwrap_or(convert_to_pdf)
+}
+
 pub fn needs_preview(name: &str, mime: &str) -> bool {
     let extension = Path::new(name).extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     let mime = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();

@@ -208,6 +208,65 @@ async fn operator_sends_workspace_file_to_control() {
     server.shutdown().await;
 }
 
+static PREVIEW_SUCCESS_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PREVIEW_FAILURE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn preview_success(input: &std::path::Path, work: &std::path::Path, timeout: Duration) -> Result<std::path::PathBuf, String> {
+    PREVIEW_SUCCESS_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(input.file_name().unwrap(), "report.docx");
+    assert_eq!(std::fs::read(input).unwrap(), b"office document");
+    assert_eq!(timeout, Duration::from_secs(60));
+    let dir = work.join("fake-conversion");
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("report.pdf");
+    std::fs::write(&pdf, b"%PDF-test").unwrap();
+    Ok(pdf)
+}
+fn preview_failure(_: &std::path::Path, _: &std::path::Path, _: Duration) -> Result<std::path::PathBuf, String> {
+    PREVIEW_FAILURE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Err("conversion failed".into())
+}
+
+async fn office_control_delivery(success: bool) {
+    let (tmp, store, server, mut sender) = fixture().await;
+    let work = tmp.path().join("state/files/preview-work");
+    server.set_office_converter_for_test(work.clone(), Some(if success { preview_success } else { preview_failure }));
+    let mut receiver = connect_control_b(&tmp, &store, &server).await;
+    let data = b"office document";
+    let mut o = offer("office-original", data);
+    o.name = "report.docx".into();
+    o.mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document".into();
+    o.to = FileParty { kind:FilePartyKind::Control, id:Some("control-b".into()) };
+    assert!(matches!(call(&mut sender,"office-offer",Message::FileOffer(o)).await,Message::FileAccept(_)));
+    assert!(matches!(call(&mut sender,"office-chunk",Message::FileChunk(FileChunk { transfer_id:"office-original".into(),offset:0,data:STANDARD.encode(data) })).await,Message::FileAck(_)));
+    assert!(matches!(call(&mut sender,"office-done",Message::FileDone(FileDone { transfer_id:"office-original".into() })).await,Message::FileResult(FileResult { ok:true,.. })));
+    let mut received = Vec::new();
+    let mut current: Option<(FileOffer, Vec<u8>)> = None;
+    loop {
+        let event = match tokio::time::timeout(Duration::from_secs(3),receiver.next()).await { Ok(Ok(e)) => e, _ => break };
+        let Event::Message(envelope) = event else { continue };
+        let reply = match envelope.message {
+            Message::FileOffer(o) => { let id=o.transfer_id.clone(); assert!(current.replace((o,Vec::new())).is_none()); Message::FileAccept(FileAccept { transfer_id:id,offset:0 }) },
+            Message::FileChunk(c) => { let (_, bytes)=current.as_mut().unwrap(); assert_eq!(c.offset,bytes.len() as u64); bytes.extend(STANDARD.decode(&c.data).unwrap()); Message::FileAck(FileAck { transfer_id:c.transfer_id,offset:bytes.len() as u64 }) },
+            Message::FileDone(d) => { let item=current.take().unwrap(); assert_eq!(d.transfer_id,item.0.transfer_id); received.push(item); Message::FileResult(FileResult { transfer_id:d.transfer_id,ok:true,path:Some("/inbox/file".into()),error:None }) },
+            _ => continue,
+        };
+        receiver.send(&Envelope::new("b-reply","control-b",Some(envelope.id),reply)).await.unwrap();
+    }
+    received.sort_by(|a,b| a.0.name.cmp(&b.0.name));
+    assert_eq!(received.len(), if success { 2 } else { 1 });
+    let calls = if success { &PREVIEW_SUCCESS_CALLS } else { &PREVIEW_FAILURE_CALLS };
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(received[0].0.name,"report.docx"); assert_eq!(received[0].1,data);
+    if success { assert_eq!(received[1].0.name,"report.vista-previa.pdf"); assert_eq!(received[1].0.mime,"application/pdf"); assert_eq!(received[1].1,b"%PDF-test"); }
+    if work.exists() { assert_eq!(std::fs::read_dir(&work).unwrap().count(),0); }
+    server.set_office_converter_for_test(work,None);
+    server.shutdown().await;
+}
+#[tokio::test]
+async fn office_preview_delivered_to_control() { office_control_delivery(true).await; }
+#[tokio::test]
+async fn office_preview_failure_still_delivers_original() { office_control_delivery(false).await; }
+
 #[tokio::test]
 async fn delivers_control_upload_to_online_control() { control_delivery(true).await; }
 #[tokio::test]

@@ -163,6 +163,12 @@ impl<'a> FileStore<'a> {
         match fs::remove_file(self.path_of(&t.offer.transfer_id)?) { Ok(()) => Ok(()), Err(e) if e.kind()==std::io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e.to_string()) }
     }
     pub fn stage_local(&self, path: &Path, work_dir: &Path, to: FileParty, dest_path: Option<String>) -> Result<String, String> {
+        self.stage_file(path, work_dir, to, dest_path, None)
+    }
+    pub(crate) fn stage_core_preview(&self, path: &Path, work_dir: &Path, to: FileParty, id: &str, name: &str) -> Result<String, String> {
+        self.stage_file(path, work_dir, to, None, Some((id, name)))
+    }
+    fn stage_file(&self, path: &Path, work_dir: &Path, to: FileParty, dest_path: Option<String>, preview: Option<(&str, &str)>) -> Result<String, String> {
         let work = fs::canonicalize(work_dir).map_err(|e| e.to_string())?;
         let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
         if !path.starts_with(&work) { return Err("Ruta fuera del espacio de Nova".into()); }
@@ -174,11 +180,15 @@ impl<'a> FileStore<'a> {
         let mut bytes = Vec::new();
         file.take(nova_proto::MAX_FILE_SIZE + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         if !valid_file_size(bytes.len() as u64) { return Err("Archivo inválido o demasiado grande".into()); }
-        let name = path.file_name().and_then(|n| n.to_str()).ok_or("Nombre de archivo inválido")?.to_owned();
-        let mut random = [0u8; 16]; getrandom::fill(&mut random).map_err(|e| e.to_string())?;
-        let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let (id, name, mime) = if let Some((id, name)) = preview {
+            (id.to_owned(), name.to_owned(), "application/pdf")
+        } else {
+            let name = path.file_name().and_then(|n| n.to_str()).ok_or("Nombre de archivo inválido")?.to_owned();
+            let mut random = [0u8; 16]; getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+            (random.iter().map(|b| format!("{b:02x}")).collect(), name, "application/octet-stream")
+        };
         let from = FileParty { kind:FilePartyKind::Core, id:None };
-        let offer = FileOffer { transfer_id:id.clone(), name, size:bytes.len() as u64, sha256:format!("{:x}",Sha256::digest(&bytes)), mime:"application/octet-stream".into(), from:from.clone(), to, path:dest_path, conversation:None };
+        let offer = FileOffer { transfer_id:id.clone(), name, size:bytes.len() as u64, sha256:format!("{:x}",Sha256::digest(&bytes)), mime:mime.into(), from:from.clone(), to, path:dest_path, conversation:None };
         self.offer(&offer, from)?;
         for (i, chunk) in bytes.chunks(MAX_FILE_CHUNK_SIZE).enumerate() {
             if let Err(error) = self.chunk(&id, (i * MAX_FILE_CHUNK_SIZE) as u64, &STANDARD.encode(chunk)) {
