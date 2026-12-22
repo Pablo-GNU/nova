@@ -427,7 +427,7 @@ impl ControlClient {
         let (mcp_tx, mcp) = watch::channel(Vec::new());
         let (outgoing, _) = watch::channel(Vec::new());
         let (received_tx, received_files) = watch::channel(Vec::new());
-        let receiver = Arc::new(std::sync::Mutex::new(crate::received::Receiver::new(config.files_dir, received_tx)));
+        let receiver = start_file_receiver(crate::received::Receiver::new(config.files_dir, received_tx));
         let (chat_push, _) = broadcast::channel(64);
         let (turns, _) = broadcast::channel(64);
         let (conversation, _) = broadcast::channel(64);
@@ -1343,6 +1343,38 @@ impl Drop for ChatGuard {
     }
 }
 
+type FileWork = (String, Message, mpsc::UnboundedSender<(String, Message)>);
+
+// One blocking worker owns the receiver across reconnects, preserving arrival order
+// without sharing a potentially poisoned mutex between independently spawned jobs.
+fn start_file_receiver(mut receiver: crate::received::Receiver) -> mpsc::Sender<FileWork> {
+    start_file_worker(move |message| receiver.dispatch(message))
+}
+
+fn start_file_worker(mut dispatch: impl FnMut(Message) -> Message + Send + 'static) -> mpsc::Sender<FileWork> {
+    let (tx, mut rx) = mpsc::channel::<FileWork>(32);
+    tokio::task::spawn_blocking(move || {
+        while let Some((reference, message, replies)) = rx.blocking_recv() {
+            let id = match &message {
+                Message::FileOffer(m) => m.transfer_id.clone(),
+                Message::FileChunk(m) => m.transfer_id.clone(),
+                Message::FileDone(m) => m.transfer_id.clone(),
+                Message::FileCancel(m) => m.transfer_id.clone(),
+                _ => continue,
+            };
+            let reply = file_dispatch_catching(id, || dispatch(message));
+            let _ = replies.send((reference, reply));
+        }
+    });
+    tx
+}
+
+fn file_dispatch_catching(id: String, dispatch: impl FnOnce() -> Message) -> Message {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(dispatch)).unwrap_or_else(|_| {
+        Message::FileReject(nova_proto::FileReject { transfer_id: id, code: "Internal".into(), message: "file handler failed".into() })
+    })
+}
+
 async fn run(
     _identity: PairingClient,
     dialers: Vec<Dialer>,
@@ -1350,7 +1382,7 @@ async fn run(
     mut rx: mpsc::Receiver<Request>,
     mut cancel_rx: mpsc::Receiver<Cancel>,
     state: watch::Sender<ConnState>,
-    receiver: Arc<std::sync::Mutex<crate::received::Receiver>>,
+    receiver: mpsc::Sender<FileWork>,
     channels: (
         broadcast::Sender<AttentionChanged>,
         watch::Sender<nova_proto::ControlDesktopChanged>,
@@ -1398,7 +1430,8 @@ async fn run(
             let mut unmatched_errors = 0u64;
             let mut unmatched_last_log: Option<tokio::time::Instant> = None;
             let mut speak_stream = None;
-            let (file_reply_tx, mut file_reply_rx) = mpsc::channel::<(String, Message)>(32);
+            // Replies must not block the worker while the request queue is full.
+            let (file_reply_tx, mut file_reply_rx) = mpsc::unbounded_channel::<(String, Message)>();
             let sync_id = match initial_id(next_id(), &state) {
                 Ok(id) => id,
                 Err(_) => return,
@@ -1529,13 +1562,7 @@ async fn run(
                             Ok(Event::Message(env)) => {
                                 let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u128::from(u64::MAX)) as u64;
                                 if env.r#ref.is_none() && matches!(env.message, Message::FileOffer(_) | Message::FileChunk(_) | Message::FileDone(_) | Message::FileCancel(_)) {
-                                    let receiver = receiver.clone();
-                                    let replies = file_reply_tx.clone();
-                                    tokio::spawn(async move {
-                                        let reference = env.id;
-                                        let result = tokio::task::spawn_blocking(move || receiver.lock().expect("file receiver mutex poisoned").dispatch(env.message)).await;
-                                        if let Ok(message) = result { let _ = replies.send((reference, message)).await; }
-                                    });
+                                    if receiver.send((env.id, env.message, file_reply_tx.clone())).await.is_err() { break; }
                                     continue;
                                 }
                                 if let Message::FileStatus(status) = &env.message {
@@ -1691,6 +1718,27 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn file_worker_recovers_after_handler_panic() {
+        let mut calls = 0;
+        let worker = start_file_worker(move |message| {
+            calls += 1;
+            if calls == 1 { panic!("handler panic"); }
+            message
+        });
+        let (replies, mut rx) = mpsc::unbounded_channel();
+        for id in ["first", "second"] {
+            let message = Message::FileDone(nova_proto::FileDone { transfer_id: id.into() });
+            worker.send((id.into(), message, replies.clone())).await.unwrap();
+        }
+        let (reference, reply) = rx.recv().await.unwrap();
+        assert_eq!(reference, "first");
+        assert!(matches!(reply, Message::FileReject(r) if r.transfer_id == "first" && r.code == "Internal" && r.message == "file handler failed"));
+        let (reference, reply) = rx.recv().await.unwrap();
+        assert_eq!(reference, "second");
+        assert!(matches!(reply, Message::FileDone(done) if done.transfer_id == "second"));
+    }
 
     #[tokio::test]
     async fn desktop_pushes_keep_snapshot_and_ignore_invalid_or_correlated_requests() {

@@ -444,6 +444,56 @@ async fn upload_nonzero_bytes_and_failed_result() {
     }).await.expect("test timed out");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn receive_pipelined_chunk_then_done_in_order() {
+    tokio::time::timeout(Duration::from_secs(90), async {
+      for _ in 0..20 {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let ca = Ca::generate(now).unwrap();
+        let key = PkiKey::generate().unwrap();
+        let cert = ca.issue_server(&["127.0.0.1".into()], &key, now).unwrap();
+        let tls = nova_pki::server_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+        let acceptor = Acceptor::new(tls, ca.cert_der().to_vec(), Config::new("core"), Arc::new(|_| CertStatus::Valid));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let path = tmp.path().to_owned();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let pairing = tokio::spawn(async move { pair(&path, "127.0.0.1:0".parse().unwrap(), "control", |a| { let _ = tx.send(a); }).await.unwrap() });
+        let announcement = rx.await.unwrap();
+        let mut contact = connect(&announcement.endpoint, None).await.unwrap();
+        let csr = contact.fetch_csr().await.unwrap();
+        let cert = ca.issue_client(&csr, "control", App::Control.role(), now).unwrap();
+        let bundle = Bundle { node_id: "control".into(), role: "control".into(), nonce: contact.hello.nonce.clone(), core_addrs: vec![addr.to_string()], ca_cert: hex(ca.cert_der()), client_cert: hex(&cert.der) };
+        contact.send_bundle(&bundle.sign(&ca).unwrap()).await.unwrap();
+        pairing.await.unwrap();
+        let files = tmp.path().join("inbox");
+        let client = ControlClient::connect_with_config(tmp.path(), nova_control_core::ClientConfig { files_dir: Some(files.clone()), ..Default::default() }).await.unwrap();
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut session = acceptor.accept(tcp).await.unwrap();
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        for _ in 0..5 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
+        let data = vec![0u8; 256 * 1024];
+        let hash: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &data).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let offer = nova_proto::FileOffer { transfer_id:"pipeline".into(), name:"pipeline.bin".into(), size:data.len() as u64, sha256:hash, mime:"application/octet-stream".into(), from:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None }, to:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some("control".into()) }, path:None, conversation:None };
+        session.send(&Envelope::new("offer", "core", None, Message::FileOffer(offer))).await.unwrap();
+        assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::FileAccept(ref a) if a.offset == 0)));
+        let mut encoded = "A".repeat(data.len() / 3 * 4);
+        encoded.push_str("AA==");
+        session.send(&Envelope::new("chunk", "core", None, Message::FileChunk(nova_proto::FileChunk { transfer_id:"pipeline".into(), offset:0, data:encoded }))).await.unwrap();
+        session.send(&Envelope::new("done", "core", None, Message::FileDone(nova_proto::FileDone { transfer_id:"pipeline".into() }))).await.unwrap();
+        let Event::Message(ack) = session.next().await.unwrap() else { panic!("expected acknowledgement") };
+        assert_eq!(ack.r#ref.as_deref(), Some("chunk"));
+        assert!(matches!(ack.message, Message::FileAck(ref ack) if ack.offset == data.len() as u64));
+        let Event::Message(result) = session.next().await.unwrap() else { panic!("expected result") };
+        assert_eq!(result.r#ref.as_deref(), Some("done"));
+        assert!(matches!(result.message, Message::FileResult(ref result) if result.ok && result.path.as_deref() == files.join("pipeline.bin").to_str()));
+        assert_eq!(std::fs::read(files.join("pipeline.bin")).unwrap(), data);
+        assert_eq!(client.received_files_snapshot().len(), 1);
+      }
+    }).await.expect("test timed out");
+}
+
 #[tokio::test]
 async fn receive_files_verify_and_preserve_existing() {
     tokio::time::timeout(Duration::from_secs(30), async {
