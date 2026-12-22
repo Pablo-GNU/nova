@@ -15,6 +15,11 @@ pub struct McpServer {
     pub env:Vec<SecretView>, pub headers:Vec<SecretView>, pub network:bool, pub binds:Vec<Bind>,
     pub created_at:i64, pub updated_at:i64,
 }
+impl McpServer {
+    pub fn validate_binds_for_launch(&self, state_dir: &Path) -> Result<(), String> {
+        validate_binds(&self.binds, state_dir)
+    }
+}
 #[derive(Clone, Deserialize)]
 pub struct McpInput {
     pub id:String, pub name:String, pub kind:String, pub description:String, pub enabled:bool,
@@ -40,7 +45,7 @@ impl<'a> McpStore<'a> {
     pub fn get(&self,id:&str)->Result<McpServer,String> { Ok(self.raw(id)?.0) }
     pub fn validate_sandbox(&self, server: &McpServer) -> Result<(), String> {
         if server.id.is_empty() || !server.id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') { return Err("ID de servidor inválido".into()); }
-        validate_binds(&server.binds, self.dir)
+        server.validate_binds_for_launch(self.dir)
     }
     pub fn list(&self)->Result<Vec<McpServer>,String> {
         let mut stmt=self.store.conn.prepare("SELECT id FROM mcp_servers ORDER BY id").map_err(|e| e.to_string())?;
@@ -67,15 +72,39 @@ impl<'a> McpStore<'a> {
     }
     pub fn delete(&self,id:&str)->Result<(),String> { self.store.guard_write().map_err(|e|e.to_string())?; if self.store.conn.execute("DELETE FROM mcp_servers WHERE id=?1",[id]).map_err(|e|e.to_string())? == 0 { return Err("Servidor MCP no encontrado".into()); } Ok(()) }
     pub fn resolved(&self,id:&str)->Result<ResolvedMcp,String> {
-        let (server,env,headers)=self.raw(id)?;
+        let (server,mut env,mut headers)=self.raw(id)?;
         if env.is_empty() && headers.is_empty() { return Ok(ResolvedMcp { server,env:BTreeMap::new(),headers:BTreeMap::new() }); }
         let secrets=Secrets::load_for_store(self.dir,self.store)?;
-        let open=|field:&str, map:SealedMap| -> Result<BTreeMap<String,String>,String> { map.into_iter().map(|(key,value)| { let aad=format!("{id}:{field}:{key}"); let bytes=secrets.open(&value.sealed,aad.as_bytes())?; Ok((key,String::from_utf8(bytes).map_err(|_|"Secreto inválido")?)) }).collect() };
-        Ok(ResolvedMcp { server, env:open("env",env)?,headers:open("header",headers)? })
+        let old_env=serde_json::to_string(&env).map_err(|e|e.to_string())?;
+        let old_headers=serde_json::to_string(&headers).map_err(|e|e.to_string())?;
+        let mut migrated=false;
+        let mut open=|field:&str, map:&mut SealedMap| -> Result<BTreeMap<String,String>,String> {
+            map.iter_mut().map(|(key,value)| {
+                let aad=secret_aad(id,field,key);
+                let bytes=match secrets.open(&value.sealed,aad.as_bytes()) {
+                    Ok(bytes)=>bytes,
+                    Err(_) => {
+                        let bytes=secrets.open(&value.sealed,format!("{id}:{field}:{key}").as_bytes())?;
+                        value.sealed=secrets.seal(&bytes,aad.as_bytes())?; migrated=true; bytes
+                    }
+                };
+                Ok((key.clone(),String::from_utf8(bytes).map_err(|_|"Secreto inválido")?))
+            }).collect()
+        };
+        let resolved_env=open("env",&mut env)?; let resolved_headers=open("header",&mut headers)?;
+        if migrated {
+            self.store.guard_write().map_err(|e|e.to_string())?;
+            let new_env=serde_json::to_string(&env).map_err(|e|e.to_string())?;
+            let new_headers=serde_json::to_string(&headers).map_err(|e|e.to_string())?;
+            let changed=self.store.conn.execute("UPDATE mcp_servers SET env_json=?1,headers_json=?2 WHERE id=?3 AND env_json=?4 AND headers_json=?5",params![new_env,new_headers,id,old_env,old_headers]).map_err(|e|e.to_string())?;
+            if changed != 1 { return Err("El servidor MCP cambió durante la migración".into()); }
+        }
+        Ok(ResolvedMcp { server, env:resolved_env,headers:resolved_headers })
     }
 }
+fn secret_aad(id:&str,field:&str,key:&str)->String { format!("{}:{id}|{}:{field}|{}:{key}",id.len(),field.len(),key.len()) }
 fn merge(id:&str,field:&str,inputs:&BTreeMap<String,Option<String>>,mut old:SealedMap,secrets:Option<&Secrets>)->Result<SealedMap,String> {
-    for (name,value) in inputs { match value { None=>{}, Some(value) if value.is_empty()=>{old.remove(name);}, Some(value)=>{ let aad=format!("{id}:{field}:{name}"); let sealed=secrets.ok_or("Falta la clave")?.seal(value.as_bytes(),aad.as_bytes())?; old.insert(name.clone(),Sealed { sealed }); } } } Ok(old)
+    for (name,value) in inputs { match value { None=>{}, Some(value) if value.is_empty()=>{old.remove(name);}, Some(value)=>{ let aad=secret_aad(id,field,name); let sealed=secrets.ok_or("Falta la clave")?.seal(value.as_bytes(),aad.as_bytes())?; old.insert(name.clone(),Sealed { sealed }); } } } Ok(old)
 }
 fn normalized_path(path:&Path)->Result<PathBuf,String> {
     let mut p=PathBuf::new();
@@ -100,6 +129,13 @@ fn valid_remote_url(url:&str)->bool {
     secure || host.eq_ignore_ascii_case("localhost")
 }
 fn validate(i:&McpInput,dir:&Path)->Result<(),String> {
+    if i.id.is_empty() || i.id.len()>64 || !i.id.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'-' || c==b'_') { return Err("Identificador inválido".into()); }
+    if i.args.iter().map(String::as_str).chain(i.env.values().chain(i.headers.values()).filter_map(|x|x.as_deref())).chain(i.command.as_deref()).chain(i.url.as_deref()).any(|v|v.chars().any(char::is_control)) { return Err("No se permiten caracteres de control".into()); }
+    for key in i.headers.keys() {
+        let token=!key.is_empty() && key.bytes().all(|c|c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c));
+        let reserved=["host","content-length","content-type","accept","connection","transfer-encoding","mcp-session-id"].iter().any(|name|key.eq_ignore_ascii_case(name));
+        if !token || reserved { return Err(format!("Cabecera no permitida: {key}")); }
+    }
     if i.name.is_empty() || i.name.len()>40 || !i.name.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'-' || c==b'_') { return Err("Nombre inválido: usa letras, números, - o _".into()); }
     if ["nova","engram","nova-desktop"].contains(&i.name.to_ascii_lowercase().replace('_',"-").as_str()) { return Err("Ese nombre está reservado".into()); }
     match i.kind.as_str() {
