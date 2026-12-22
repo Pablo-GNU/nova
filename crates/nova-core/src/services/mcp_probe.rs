@@ -12,7 +12,9 @@ impl fmt::Display for ProbeError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> 
 impl std::error::Error for ProbeError {}
 fn invalid(s: &str) -> ProbeError { ProbeError(format!("Respuesta inválida del servidor: {s}")) }
 fn redact(mut error: ProbeError, secrets: &[(String,String)]) -> ProbeError {
-    for (_, value) in secrets { if !value.is_empty() { error.0 = error.0.replace(value, "[redactado]"); } } error
+    let mut values: Vec<&str> = secrets.iter().map(|(_, v)| v.as_str()).filter(|v| v.len() >= 4).collect();
+    values.sort_unstable_by_key(|v| std::cmp::Reverse(v.len()));
+    for value in values { error.0 = error.0.replace(value, "[redactado]"); } error
 }
 fn result(v: Value, id: u64) -> Result<Value, ProbeError> {
     if v.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || v.get("id").and_then(Value::as_u64) != Some(id) { return Err(invalid("JSON-RPC")); }
@@ -34,31 +36,66 @@ fn init() -> Value { json!({"jsonrpc":"2.0","id":1,"method":"initialize","params
 fn notification() -> Value { json!({"jsonrpc":"2.0","method":"notifications/initialized"}) }
 fn list(id: u64, cursor: &Option<String>) -> Value { let mut v = json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":{}}); if let Some(c) = cursor { v["params"]["cursor"] = json!(c); } v }
 
+async fn bounded_line<R: AsyncBufReadExt + Unpin>(r: &mut R, limit: usize, error: &str) -> Result<Vec<u8>, ProbeError> {
+    let mut line = Vec::new();
+    loop {
+        let buf = r.fill_buf().await.map_err(|_| invalid("lectura"))?;
+        if buf.is_empty() { return Ok(line); }
+        let n = buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |i| i + 1);
+        if line.len().checked_add(n).filter(|&n| n <= limit).is_none() { return Err(invalid(error)); }
+        let done = buf[n-1] == b'\n';
+        line.extend_from_slice(&buf[..n]); r.consume(n);
+        if done { return Ok(line); }
+    }
+}
+
+#[cfg(unix)]
+struct ProcessGroup(rustix::process::Pid);
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) { let _ = rustix::process::kill_process_group(self.0, rustix::process::Signal::KILL); }
+}
+
 pub async fn probe_stdio(program: &str, args: &[String], env: &[(String,String)], timeout: Duration) -> Result<Vec<ProbeTool>, ProbeError> {
     let run = async {
-        let mut child = Command::new(program).args(args).envs(env.iter().map(|(k,v)| (k,v))).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().map_err(|e| ProbeError(format!("No se pudo iniciar el servidor: {e}")))?;
+        let mut command = Command::new(program);
+        command.args(args).envs(env.iter().map(|(k,v)| (k,v))).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command.spawn().map_err(|e| ProbeError(format!("No se pudo iniciar el servidor: {e}")))?;
+        #[cfg(unix)]
+        let group = ProcessGroup(rustix::process::Pid::from_raw(child.id().unwrap() as i32).unwrap());
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut stderr = child.stderr.take().unwrap();
         let tail = Arc::new(std::sync::Mutex::new(Vec::<u8>::new())); let tail_task = tail.clone();
         let reader = tokio::spawn(async move { let mut buf = [0;1024]; while let Ok(n) = stderr.read(&mut buf).await { if n == 0 { break; } let mut t = tail_task.lock().unwrap(); t.extend_from_slice(&buf[..n]); let excess = t.len().saturating_sub(4096); t.drain(..excess); } });
         async fn send(w: &mut tokio::process::ChildStdin, v: Value) -> std::io::Result<()> { w.write_all(format!("{v}\n").as_bytes()).await }
-        async fn receive(r: &mut BufReader<tokio::process::ChildStdout>, id: u64) -> Result<Value, ProbeError> {
-            loop { let mut line = String::new(); if r.read_line(&mut line).await.map_err(|_| invalid("lectura"))? == 0 { return Err(ProbeError("EOF".into())); }
-                let v: Value = serde_json::from_str(&line).map_err(|_| invalid("JSON"))?;
-                if v.get("id").is_none() { continue; } return result(v,id);
+        async fn receive(r: &mut BufReader<tokio::process::ChildStdout>, w: &mut tokio::process::ChildStdin, id: u64) -> Result<Value, ProbeError> {
+            loop { let line = bounded_line(r, 4*1024*1024, "mensaje demasiado grande").await?; if line.is_empty() { return Err(ProbeError("EOF".into())); }
+                let v: Value = serde_json::from_slice(&line).map_err(|_| invalid("JSON"))?;
+                if let Some(method) = v.get("method") {
+                    if method.as_str() == Some("ping") { if let Some(request_id) = v.get("id") { send(w, json!({"jsonrpc":"2.0","id":request_id,"result":{}})).await.map_err(|_| ProbeError("EOF".into()))?; } }
+                    continue;
+                }
+                if v.get("id").and_then(Value::as_u64) != Some(id) { continue; } return result(v,id);
             }
         }
         let outcome = async {
             send(&mut stdin, init()).await.map_err(|_| ProbeError("EOF".into()))?;
-            receive(&mut stdout, 1).await?;
+            receive(&mut stdout, &mut stdin, 1).await?;
             send(&mut stdin, notification()).await.map_err(|_| ProbeError("EOF".into()))?;
             let mut tools = Vec::new(); let mut cursor = None; let mut seen = HashSet::new(); let mut id = 2;
-            loop { send(&mut stdin, list(id, &cursor)).await.map_err(|_| ProbeError("EOF".into()))?; let p = receive(&mut stdout,id).await?; cursor = page(p,&mut tools)?; match &cursor { None => break, Some(c) if !seen.insert(c.clone()) => return Err(invalid("cursor repetido")), _ => {} } id += 1; }
+            loop { send(&mut stdin, list(id, &cursor)).await.map_err(|_| ProbeError("EOF".into()))?; let p = receive(&mut stdout, &mut stdin,id).await?; cursor = page(p,&mut tools)?; match &cursor { None => break, Some(c) if !seen.insert(c.clone()) => return Err(invalid("cursor repetido")), _ => {} } id += 1; }
             Ok(tools)
         }.await;
-        if matches!(&outcome, Err(e) if e.0 == "EOF") { let _ = child.wait().await; let _ = reader.await; return Err(ProbeError(format!("El servidor terminó: {}", String::from_utf8_lossy(&tail.lock().unwrap()).trim()))); }
-        let _ = child.kill().await; reader.abort(); outcome
+        if outcome.is_ok() { drop(stdin); let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await; }
+        if matches!(&outcome, Err(e) if e.0 == "EOF") { let _ = child.wait().await; }
+        #[cfg(unix)]
+        drop(group);
+        let _ = child.kill().await;
+        if matches!(&outcome, Err(e) if e.0 == "EOF") { let _ = reader.await; return Err(ProbeError(format!("El servidor terminó: {}", String::from_utf8_lossy(&tail.lock().unwrap()).trim()))); }
+        reader.abort(); outcome
     };
     tokio::time::timeout(timeout, run).await.unwrap_or_else(|_| Err(ProbeError("El servidor no respondió a tiempo".into()))).map_err(|e| redact(e,env))
 }
@@ -110,6 +147,7 @@ async fn read_sse(r: &mut BufReader<Box<dyn Io>>, chunked: bool, length: Option<
             if r.read_line(&mut line).await.map_err(|_| invalid("chunk HTTP"))? == 0 { return Err(invalid("chunk HTTP")); }
             let n = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""),16).map_err(|_| invalid("chunk HTTP"))?;
             if n == 0 { return Err(invalid("SSE")); }
+            if decoder.size.checked_add(n).filter(|&size| size <= 4*1024*1024).is_none() { return Err(invalid("respuesta demasiado grande")); }
             n
         } else { remaining };
         if part == 0 { return Err(invalid("SSE")); }
@@ -128,6 +166,7 @@ async fn read_sse(r: &mut BufReader<Box<dyn Io>>, chunked: bool, length: Option<
 }
 async fn http_request(ep: &Endpoint, headers: &[(String,String)], session: &mut Option<String>, body: Value, expect: bool) -> Result<Option<Value>,ProbeError> {
     let expected_id = body.get("id").and_then(Value::as_u64);
+    for (name, _) in headers { if ["host", "content-length", "content-type", "accept", "connection", "transfer-encoding", "mcp-session-id"].iter().any(|reserved| name.eq_ignore_ascii_case(reserved)) { return Err(ProbeError("Cabecera no permitida".into())); } }
     let tcp = TcpStream::connect((ep.host.as_str(),ep.port)).await.map_err(|_| ProbeError("No se pudo iniciar el servidor: conexión".into()))?;
     let mut stream: Box<dyn Io> = if ep.tls {
         let provider = rustls::crypto::ring::default_provider();
@@ -140,16 +179,17 @@ async fn http_request(ep: &Endpoint, headers: &[(String,String)], session: &mut 
     for (k,v) in headers { if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) || v.contains(['\r','\n']) { return Err(invalid("cabecera")); } request.push_str(&format!("{k}: {v}\r\n")); }
     if let Some(s) = session.as_ref() { request.push_str(&format!("Mcp-Session-Id: {s}\r\n")); }
     request.push_str("\r\n"); request.push_str(&body); stream.write_all(request.as_bytes()).await.map_err(|_| invalid("escritura HTTP"))?;
-    let mut r = BufReader::new(stream); let mut line = String::new(); r.read_line(&mut line).await.map_err(|_| invalid("HTTP"))?;
+    let mut r = BufReader::new(stream); let mut line = String::from_utf8(bounded_line(&mut r, 8192, "cabecera HTTP demasiado grande").await?).map_err(|_| invalid("HTTP"))?;
     let status: u16 = line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| invalid("HTTP"))?;
     let mut content_type = String::new(); let mut length = None; let mut chunked = false;
-    loop { line.clear(); if r.read_line(&mut line).await.map_err(|_| invalid("HTTP"))? == 0 { return Err(invalid("HTTP")); } if line == "\r\n" { break; } let (k,v) = line.trim_end().split_once(':').ok_or_else(|| invalid("cabecera HTTP"))?; let v = v.trim(); if k.eq_ignore_ascii_case("content-type") { content_type = v.to_ascii_lowercase(); } if k.eq_ignore_ascii_case("content-length") { length = Some(v.parse::<usize>().map_err(|_| invalid("longitud HTTP"))?); } if k.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked") { chunked = true; } if k.eq_ignore_ascii_case("mcp-session-id") { if v.contains(['\r','\n']) { return Err(invalid("sesión HTTP")); } *session = Some(v.to_owned()); } }
+    let mut header_count = 0;
+    loop { line = String::from_utf8(bounded_line(&mut r, 8192, "cabecera HTTP demasiado grande").await?).map_err(|_| invalid("HTTP"))?; if line.is_empty() { return Err(invalid("HTTP")); } if line == "\r\n" { break; } header_count += 1; if header_count > 100 { return Err(invalid("demasiadas cabeceras HTTP")); } let (k,v) = line.trim_end().split_once(':').ok_or_else(|| invalid("cabecera HTTP"))?; let v = v.trim(); if k.eq_ignore_ascii_case("content-type") { content_type = v.to_ascii_lowercase(); } if k.eq_ignore_ascii_case("content-length") { length = Some(v.parse::<usize>().map_err(|_| invalid("longitud HTTP"))?); } if k.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked") { chunked = true; } if k.eq_ignore_ascii_case("mcp-session-id") { if v.contains(['\r','\n']) { return Err(invalid("sesión HTTP")); } *session = Some(v.to_owned()); } }
     if !(200..300).contains(&status) { return Err(ProbeError(format!("HTTP {status}"))); } if !expect { return Ok(None); }
     if content_type.starts_with("text/event-stream") {
         return Ok(Some(read_sse(&mut r, chunked, length, expected_id.ok_or_else(|| invalid("JSON-RPC"))?).await?));
     }
     let mut data = Vec::new();
-    if chunked { loop { line.clear(); r.read_line(&mut line).await.map_err(|_| invalid("chunk HTTP"))?; let n = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""),16).map_err(|_| invalid("chunk HTTP"))?; if n == 0 { break; } if data.len()+n > 4*1024*1024 { return Err(invalid("respuesta demasiado grande")); } let start = data.len(); data.resize(start+n,0); r.read_exact(&mut data[start..]).await.map_err(|_| invalid("chunk HTTP"))?; let mut end=[0;2]; r.read_exact(&mut end).await.map_err(|_| invalid("chunk HTTP"))?; if end != *b"\r\n" { return Err(invalid("chunk HTTP")); } } }
+    if chunked { loop { line.clear(); r.read_line(&mut line).await.map_err(|_| invalid("chunk HTTP"))?; let n = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""),16).map_err(|_| invalid("chunk HTTP"))?; if n == 0 { break; } let end_size = data.len().checked_add(n).filter(|&size| size <= 4*1024*1024).ok_or_else(|| invalid("respuesta demasiado grande"))?; let start = data.len(); data.resize(end_size,0); r.read_exact(&mut data[start..]).await.map_err(|_| invalid("chunk HTTP"))?; let mut end=[0;2]; r.read_exact(&mut end).await.map_err(|_| invalid("chunk HTTP"))?; if end != *b"\r\n" { return Err(invalid("chunk HTTP")); } } }
     else if let Some(n) = length { if n > 4*1024*1024 { return Err(invalid("respuesta demasiado grande")); } data.resize(n,0); r.read_exact(&mut data).await.map_err(|_| invalid("HTTP"))?; }
     else { r.take(4*1024*1024+1).read_to_end(&mut data).await.map_err(|_| invalid("HTTP"))?; if data.len()>4*1024*1024 { return Err(invalid("respuesta demasiado grande")); } }
     Ok(Some(serde_json::from_slice(&data).map_err(|_| invalid("JSON"))?))

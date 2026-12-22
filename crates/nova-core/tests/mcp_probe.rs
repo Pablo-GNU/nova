@@ -5,8 +5,54 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+fn python_available() -> bool {
+    let available = std::process::Command::new("python3").arg("--version").output().is_ok();
+    if !available { eprintln!("skipping: python3 is unavailable"); }
+    available
+}
+
+#[tokio::test]
+async fn stdio_ignores_requests_and_other_ids() {
+    if !python_available() { return; }
+    let script = r#"import json,sys
+r=json.loads(input())
+print(json.dumps({'jsonrpc':'2.0','id':99,'result':{}}),flush=True)
+print(json.dumps({'jsonrpc':'2.0','id':42,'method':'ping'}),flush=True)
+assert json.loads(input()) == {'jsonrpc':'2.0','id':42,'result':{}}
+print(json.dumps({'jsonrpc':'2.0','id':1,'result':{}}),flush=True)
+for line in sys.stdin:
+ r=json.loads(line)
+ if r.get('method')=='tools/list': print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':{'tools':[]}}),flush=True)
+"#;
+    assert!(probe_stdio("python3", &["-c".into(),script.into()], &[], Duration::from_secs(2)).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stdio_line_limit() {
+    if !python_available() { return; }
+    let script = "import sys; sys.stdin.readline(); print('x'*(4*1024*1024+1),flush=True)";
+    let error = probe_stdio("python3", &["-c".into(),script.into()], &[], Duration::from_secs(3)).await.unwrap_err();
+    assert_eq!(error.to_string(), "Respuesta inválida del servidor: mensaje demasiado grande");
+}
+
+#[tokio::test]
+async fn reserved_headers_are_rejected() {
+    for name in ["Host", "Content-Length", "Content-Type", "Accept", "Connection", "Transfer-Encoding", "Mcp-Session-Id"] {
+        let error = probe_http("http://127.0.0.1:1/", &[(name.to_ascii_lowercase(),"value".into())], Duration::from_secs(1)).await.unwrap_err();
+        assert_eq!(error.to_string(), "Cabecera no permitida");
+    }
+}
+
+#[tokio::test]
+async fn overlapping_and_short_secrets() {
+    if !python_available() { return; }
+    let error = probe_stdio("python3", &["-c".into(),"import sys; print('abcdef abc xyz',file=sys.stderr)".into()], &[("A".into(),"abcd".into()),("B".into(),"abcdef".into()),("C".into(),"xyz".into())], Duration::from_secs(2)).await.unwrap_err();
+    assert_eq!(error.to_string(), "El servidor terminó: [redactado] abc xyz");
+}
+
 #[tokio::test]
 async fn stdio_pagination() {
+    if !python_available() { return; }
     let script = r#"import sys,json
 for line in sys.stdin:
  r=json.loads(line); m=r['method']
@@ -23,14 +69,17 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn stdio_exit_and_timeout() {
+    if !python_available() { return; }
     let err = probe_stdio("python3", &["-c".into(), "import sys; print('gone',file=sys.stderr)".into()], &[], Duration::from_secs(2)).await.unwrap_err();
     assert_eq!(err.to_string(), "El servidor terminó: gone");
     let err = probe_stdio("python3", &["-c".into(), "import time; time.sleep(10)".into()], &[], Duration::from_millis(150)).await.unwrap_err();
     assert_eq!(err.to_string(), "El servidor no respondió a tiempo");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn timeout_kills_child() {
+    if !python_available() { return; }
     let dir = tempfile::tempdir().unwrap();
     let pid_path = dir.path().join("pid");
     let script = "import os,sys,time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(10)";
@@ -43,6 +92,7 @@ async fn timeout_kills_child() {
 
 #[tokio::test]
 async fn tool_cap_and_secret_errors() {
+    if !python_available() { return; }
     for (count, success) in [(500, true), (501, false)] {
         let script = format!(r#"import sys,json
 for line in sys.stdin:
@@ -68,6 +118,37 @@ for line in sys.stdin:
     });
     let err = probe_http(&format!("http://{addr}/"), &[("Authorization".into(), "header-secret-654".into())], Duration::from_secs(2)).await.unwrap_err().to_string();
     assert_eq!(err,"Error del servidor: -1 failure [redactado]"); assert!(!err.contains("header-secret-654")); server.await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stdio_kills_grandchild() {
+    if !python_available() { return; }
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("pid");
+    let script = r#"import json,sys
+for line in sys.stdin:
+ r=json.loads(line); method=r.get('method')
+ if method=='initialize': result={}
+ elif method=='tools/list': result={'tools':[]}
+ else: continue
+ print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
+"#;
+    let shell = format!("sleep 30 & echo $! > \"$1\"; exec python3 -c \"$2\"");
+    probe_stdio("sh", &["-c".into(),shell,"sh".into(),pid_path.to_string_lossy().into_owned(),script.into()], &[], Duration::from_secs(3)).await.unwrap();
+    let pid = std::fs::read_to_string(pid_path).unwrap();
+    let stat = format!("/proc/{}/stat",pid.trim());
+    tokio::time::timeout(Duration::from_secs(2), async { loop { match std::fs::read_to_string(&stat) { Err(_) => break, Ok(s) if s.split_whitespace().nth(2) == Some("Z") => break, _ => tokio::time::sleep(Duration::from_millis(10)).await } } }).await.expect("grandchild still running");
+}
+
+#[tokio::test]
+async fn http_limits() {
+    for response in [format!("HTTP/1.1 200 {}\r\n\r\n", "x".repeat(8192)), format!("HTTP/1.1 200 OK\r\nX: {}\r\n\r\n", "x".repeat(8192)), format!("HTTP/1.1 200 OK\r\n{}\r\n", "X: a\r\n".repeat(101)), "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n".into()] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { let (mut socket, _) = listener.accept().await.unwrap(); let mut b=[0;4096]; let _ = socket.read(&mut b).await; socket.write_all(response.as_bytes()).await.unwrap(); });
+        let error = probe_http(&format!("http://{addr}/"), &[], Duration::from_secs(2)).await.unwrap_err();
+        assert!(error.to_string().contains("demasiad"), "{error}"); server.await.unwrap();
+    }
 }
 
 #[tokio::test]
