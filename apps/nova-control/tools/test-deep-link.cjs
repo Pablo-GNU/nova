@@ -1,6 +1,9 @@
 const assert = require('node:assert/strict');
 const router = require('../dist/deep-link.js');
 (async () => {
+  assert.deepEqual(router.parse('nova://files'), {kind:'files'});
+  assert.deepEqual(router.parse('nova://files/'), {kind:'files'});
+  for (const url of ['nova://files/1','nova://files?x=1','nova://files#x','nova://user@files','nova://files//']) assert.equal(router.parse(url), null, url);
   assert.deepEqual(router.parse('nova://notifications'), {id:null});
   assert.deepEqual(router.parse('nova://notifications/42'), {id:42});
   assert.deepEqual(router.parse('nova://schedules'), {kind:'schedules',id:null});
@@ -10,7 +13,12 @@ const router = require('../dist/deep-link.js');
   let callback, calls=[];
   const view={open:id=>calls.push(id)};
   const scheduleCalls=[], schedules={open:()=>scheduleCalls.push(null),openRun:id=>scheduleCalls.push(id)};
-  const route=await router.start({listen:async cb=>{callback=cb;}, current:async()=>['nova://notifications/42'], view:Promise.resolve(view), schedules:Promise.resolve(schedules)});
+  let filesCalls=0;
+  const files={open:()=>{filesCalls++;}};
+  const route=await router.start({listen:async cb=>{callback=cb;}, current:async()=>['nova://notifications/42','nova://files'], view:Promise.resolve(view), schedules:Promise.resolve(schedules), files:Promise.resolve(files)});
+  assert.equal(filesCalls, 1);
+  await callback(['nova://files/']);
+  assert.equal(filesCalls, 2);
   assert.deepEqual(calls,[42]);
   await callback(['nova://notifications','nova://other']);
   assert.deepEqual(calls,[42,null]);
