@@ -307,6 +307,7 @@ pub struct ControlClient {
     desktop: watch::Receiver<nova_proto::ControlDesktopChanged>,
     schedule: watch::Receiver<Vec<nova_proto::ScheduleTask>>,
     email: watch::Receiver<Vec<nova_proto::EmailAccount>>,
+    mcp: watch::Receiver<Vec<nova_proto::McpServer>>,
     chat_push: broadcast::Sender<ChatPush>,
     turns: broadcast::Sender<nova_proto::ControlTurnEvent>,
     conversation: broadcast::Sender<nova_proto::ControlConversationChanged>,
@@ -388,6 +389,7 @@ impl ControlClient {
         let (desktop_tx, desktop) = watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] });
         let (schedule_tx, schedule) = watch::channel(Vec::new());
         let (email_tx, email) = watch::channel(Vec::new());
+        let (mcp_tx, mcp) = watch::channel(Vec::new());
         let (chat_push, _) = broadcast::channel(64);
         let (turns, _) = broadcast::channel(64);
         let (conversation, _) = broadcast::channel(64);
@@ -404,7 +406,7 @@ impl ControlClient {
             rx,
             cancel_rx,
             state_tx,
-            (attention.clone(), desktop_tx, schedule_tx, email_tx, chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), brain_model.clone(), presence_rx, voice.clone(), voice_rx, voice_epoch_tx),
+            (attention.clone(), desktop_tx, schedule_tx, email_tx, mcp_tx, chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), brain_model.clone(), presence_rx, voice.clone(), voice_rx, voice_epoch_tx),
         ));
         Ok(Self {
             requests,
@@ -414,6 +416,7 @@ impl ControlClient {
             desktop,
             schedule,
             email,
+            mcp,
             chat_push,
             turns,
             conversation,
@@ -805,6 +808,27 @@ impl ControlClient {
             _ => Err(ClientError::Protocol("unexpected desktop reply".into())),
         }
     }
+    /// Observe MCP servers, refreshed on connect and on changes.
+    pub fn subscribe_mcp(&self) -> watch::Receiver<Vec<nova_proto::McpServer>> { self.mcp.clone() }
+    pub fn mcp_snapshot(&self) -> Vec<nova_proto::McpServer> { self.mcp.borrow().clone() }
+    pub async fn mcp_list(&self) -> Result<nova_proto::ControlMcpResult, ClientError> {
+        self.mcp_request(Message::ControlMcpList(nova_proto::ControlMcpList {})).await
+    }
+    pub async fn mcp_upsert(&self, server: nova_proto::Value) -> Result<nova_proto::ControlMcpResult, ClientError> {
+        self.mcp_request(Message::ControlMcpUpsert(nova_proto::ControlMcpUpsert { server })).await
+    }
+    pub async fn mcp_delete(&self, id: &str) -> Result<nova_proto::ControlMcpResult, ClientError> {
+        self.mcp_request(Message::ControlMcpDelete(nova_proto::ControlMcpId { id:id.into() })).await
+    }
+    pub async fn mcp_test(&self, id: &str) -> Result<nova_proto::ControlMcpResult, ClientError> {
+        self.mcp_request(Message::ControlMcpTest(nova_proto::ControlMcpId { id:id.into() })).await
+    }
+    async fn mcp_request(&self, message: Message) -> Result<nova_proto::ControlMcpResult, ClientError> {
+        match self.request(message).await? {
+            Message::ControlMcpResult(result) => Ok(result),
+            _ => Err(ClientError::Protocol("unexpected MCP reply".into())),
+        }
+    }
     /// Observe email accounts, refreshed on connect and on changes.
     pub fn subscribe_email(&self) -> watch::Receiver<Vec<nova_proto::EmailAccount>> { self.email.clone() }
     pub fn email_snapshot(&self) -> Vec<nova_proto::EmailAccount> { self.email.borrow().clone() }
@@ -1129,6 +1153,7 @@ async fn run(
         watch::Sender<nova_proto::ControlDesktopChanged>,
         watch::Sender<Vec<nova_proto::ScheduleTask>>,
         watch::Sender<Vec<nova_proto::EmailAccount>>,
+        watch::Sender<Vec<nova_proto::McpServer>>,
         broadcast::Sender<ChatPush>,
         broadcast::Sender<nova_proto::ControlTurnEvent>,
         broadcast::Sender<nova_proto::ControlConversationChanged>,
@@ -1140,7 +1165,7 @@ async fn run(
         watch::Sender<Option<u64>>,
     ),
 ) {
-    let (attention, desktop, schedule, email, chat_push, turns, conversation, settings, brain_model, mut presence_rx, voice, mut voice_rx, voice_epoch) = channels;
+    let (attention, desktop, schedule, email, mcp, chat_push, turns, conversation, settings, brain_model, mut presence_rx, voice, mut voice_rx, voice_epoch) = channels;
     let mut epoch = 0u64;
     let mut attempt = 0u32;
     loop {
@@ -1189,7 +1214,11 @@ async fn run(
             let email_sync = Envelope::new(&email_sync_id, &hello.node_id, None, Message::ControlEmailAccounts(nova_proto::ControlEmailAccounts {}));
             let mut email_generation = 0u64;
             let mut email_lists = HashMap::from([(email_sync_id.clone(), email_generation)]);
-            if session.send(&sync).await.is_ok() && session.send(&desktop_sync).await.is_ok() && session.send(&schedule_sync).await.is_ok() && session.send(&email_sync).await.is_ok() {
+            let mcp_sync_id = match initial_id(next_id(), &state) { Ok(id) => id, Err(_) => return };
+            let mcp_sync = Envelope::new(&mcp_sync_id, &hello.node_id, None, Message::ControlMcpList(nova_proto::ControlMcpList {}));
+            let mut mcp_generation = 0u64;
+            let mut mcp_lists = HashMap::from([(mcp_sync_id.clone(), mcp_generation)]);
+            if session.send(&sync).await.is_ok() && session.send(&desktop_sync).await.is_ok() && session.send(&schedule_sync).await.is_ok() && session.send(&email_sync).await.is_ok() && session.send(&mcp_sync).await.is_ok() {
                 let Some(next_epoch) = epoch.checked_add(1) else { return; };
                 epoch = next_epoch;
                 voice_epoch.send_replace(Some(epoch));
@@ -1266,6 +1295,7 @@ async fn run(
                                 let id = match req.id { Some(id) => id, None => match next_id() { Ok(id) => id, Err(e) => { req.reply.fail(e); continue; } } };
                                 if matches!(req.message, Message::ControlScheduleList(_)) { schedule_lists.insert(id.clone(), schedule_generation); }
                                 if matches!(req.message, Message::ControlEmailAccounts(_)) { email_lists.insert(id.clone(), email_generation); }
+                                if matches!(req.message, Message::ControlMcpList(_)) { mcp_lists.insert(id.clone(), mcp_generation); }
                                 let env = Envelope::new(&id, &hello.node_id, None, req.message);
                                 pending.insert(id, req.reply);
                                 if session.send(&env).await.is_err() { break; }
@@ -1282,12 +1312,33 @@ async fn run(
                             pending.retain(|_, reply| matches!(reply, Reply::Chat(_)) || !reply.is_closed());
                             schedule_lists.retain(|id, _| id == &schedule_sync_id || pending.contains_key(id));
                             email_lists.retain(|id, _| id == &email_sync_id || pending.contains_key(id));
+                            mcp_lists.retain(|id, _| id == &mcp_sync_id || pending.contains_key(id));
                             let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
                             if session.send_heartbeat(ts).await.is_err() { break; }
                         },
                         event = session.next() => match event {
                             Ok(Event::Message(env)) => {
                                 let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u128::from(u64::MAX)) as u64;
+                                if let Message::ControlMcpChanged(change) = &env.message {
+                                    if env.r#ref.is_none() && env.refusal().is_none() {
+                                        mcp_generation = mcp_generation.wrapping_add(1);
+                                        mcp.send_replace(change.servers.clone());
+                                    }
+                                    continue;
+                                }
+                                if let Some(id) = env.r#ref.as_ref() {
+                                    if let Some(generation) = mcp_lists.remove(id) {
+                                        if generation == mcp_generation && env.refusal().is_none() {
+                                            if let Message::ControlMcpResult(result) = &env.message {
+                                                if result.ok { if let Some(servers) = &result.servers {
+                                                    mcp_generation = mcp_generation.wrapping_add(1);
+                                                    mcp.send_replace(servers.clone());
+                                                } }
+                                            }
+                                        }
+                                        if id == &mcp_sync_id { continue; }
+                                    }
+                                }
                                 if let Message::ControlEmailChanged(change) = &env.message {
                                     if env.r#ref.is_none() && env.refusal().is_none() {
                                         email_generation = email_generation.wrapping_add(1);
@@ -1541,7 +1592,7 @@ mod tests {
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
         let (turns, mut events) = broadcast::channel(4);
-        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, mcp: watch::channel(vec![]).1, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let mut stream = client.ask_with_turns("hello", None).await;
         let request = rx.recv().await.unwrap();
         let id = request.id.unwrap();
@@ -1565,6 +1616,7 @@ mod tests {
             desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1,
             schedule: watch::channel(vec![]).1,
             email: watch::channel(vec![]).1,
+            mcp: watch::channel(vec![]).1,
             chat_push: broadcast::channel(1).0,
             turns: broadcast::channel(1).0,
             conversation: broadcast::channel(1).0,
@@ -1716,7 +1768,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1 };
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
         let new: nova_proto::Value = r#"{"id":"new"}"#.parse().unwrap();
         let old: nova_proto::Value = r#"{"id":"old","messages":[{"role":"user","text":"hi"},{"role":"assistant","text":"hello"}]}"#.parse().unwrap();
@@ -1749,7 +1801,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1 };
         let id: nova_proto::Value = r#"{"id":"i"}"#.parse().unwrap();
         let switch: nova_proto::Value = r#"{"id":"i","messages":[]}"#.parse().unwrap();
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
