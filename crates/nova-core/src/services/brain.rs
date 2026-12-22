@@ -80,6 +80,7 @@ pub async fn ask(
     } else if let Some(client) = client {
         let ask = client.ask_with_events(
             message,
+            Vec::new(),
             std::time::Duration::from_secs(timeout),
             move |event| {
                 let event = match event["type"].as_str() {

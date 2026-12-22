@@ -2579,7 +2579,7 @@ async fn control_connection(
                     if sender.send(transcript).await.is_err() { return; }
                     if !text.is_empty() {
                         let request_id = format!("voice-{stream_id}");
-                        let input = nova_proto::ControlTextInput { text, timeout_secs: None };
+                        let input = nova_proto::ControlTextInput { attachments: Vec::new(), text, timeout_secs: None };
                         if let Err(error) = turns.enqueue(conn, request_id.clone(), input, id.clone(), sender.clone(), minor) {
                             eprintln!("control {id}: voice enqueue failed: {}: {}", error.code, error.message);
                             let code = serde_json::from_value(serde_json::Value::String(error.code)).unwrap_or(nova_proto::ErrorCode::Internal);

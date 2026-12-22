@@ -4522,7 +4522,7 @@ async fn pending_non_chat_id_rejects_chat_and_non_chat_duplicates() {
     let list = || Envelope::new("same", "control", None, Message::ControlSessionList(nova_proto::ControlSessionList { node: "node".into() }));
     control.send(&list()).await.unwrap();
     let Event::Message(request) = node.next().await.unwrap() else { panic!("expected node request") };
-    for duplicate in [list(), Envelope::new("same", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "hello".into(), timeout_secs: None }))] {
+    for duplicate in [list(), Envelope::new("same", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(), text: "hello".into(), timeout_secs: None }))] {
         control.send(&duplicate).await.unwrap();
         let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(2), control.next()).await.unwrap().unwrap() else { panic!("expected duplicate rejection") };
         assert_eq!(reply.r#ref.as_deref(), Some("same"));
@@ -4973,7 +4973,7 @@ async fn attention_remains_available_and_chat_cancellation_is_audited() {
                 format!("ask-{i}"),
                 "control",
                 None,
-                Message::ControlTextInput(nova_proto::ControlTextInput {
+                Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(),
                     text: "wait".into(),
                     timeout_secs: None,
                 }),
@@ -5066,7 +5066,7 @@ async fn disconnected_control_chat_is_audited() {
             "chat",
             "control",
             None,
-            Message::ControlTextInput(nova_proto::ControlTextInput {
+            Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(),
                 text: "hello".into(),
                 timeout_secs: None,
             }),
@@ -5182,7 +5182,7 @@ async fn control_brain_list_and_switch_roundtrip() {
         }
         ids.sort(); ids.dedup(); assert_eq!(ids.len(), 12);
         assert!(tokio::time::timeout(Duration::from_millis(100), lines.next_line()).await.is_err(), "listing uses inventory, not RPC");
-        peer.send(&Envelope::new("held-switch-turn", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "held-switch-turn".into(), timeout_secs: None }))).await.unwrap();
+        peer.send(&Envelope::new("held-switch-turn", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(), text: "held-switch-turn".into(), timeout_secs: None }))).await.unwrap();
         let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(prompt["type"], "prompt");
         w.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
@@ -6377,7 +6377,7 @@ async fn proactive_attention_waits_for_inflight_chat() {
             "chat",
             "control",
             None,
-            Message::ControlTextInput(nova_proto::ControlTextInput {
+            Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(),
                 text: "hello".into(),
                 timeout_secs: None,
             }),
@@ -6454,7 +6454,7 @@ async fn control_chat_streams_and_does_not_block_attention() {
             let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             w.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"hello"}})).as_bytes()).await.unwrap();
         });
-        client.send(&Envelope::new("chat", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "hello".into(), timeout_secs: None }))).await.unwrap();
+        client.send(&Envelope::new("chat", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(), text: "hello".into(), timeout_secs: None }))).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), started_rx).await.unwrap().unwrap();
         for (kind, text, tool) in [(nova_proto::ControlTextReplyKind::Tool, None, Some("search")), (nova_proto::ControlTextReplyKind::Delta, Some("hel"), None)] {
             let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected reply") };
@@ -6497,7 +6497,7 @@ async fn queued_chats_report_fifo_positions() {
         w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
         std::future::pending::<()>().await;
     });
-    client.send(&Envelope::new("first", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "first".into(), timeout_secs: None }))).await.unwrap();
+    client.send(&Envelope::new("first", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(), text: "first".into(), timeout_secs: None }))).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         let mut queued = false;
         loop {
@@ -6513,7 +6513,7 @@ async fn queued_chats_report_fifo_positions() {
             }
         }
     }).await.expect("first chat must be queued before starting");
-    client.send(&Envelope::new("second", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "second".into(), timeout_secs: None }))).await.unwrap();
+    client.send(&Envelope::new("second", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(), text: "second".into(), timeout_secs: None }))).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if let Event::Message(envelope) = client.next().await.unwrap() {
@@ -6531,7 +6531,7 @@ async fn queued_chats_report_fifo_positions() {
 }
 
 async fn send_turn(client: &mut nova_link::Session, id: &str, timeout_secs: Option<u64>) {
-    client.send(&Envelope::new(id, "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: id.into(), timeout_secs }))).await.unwrap();
+    client.send(&Envelope::new(id, "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(), text: id.into(), timeout_secs }))).await.unwrap();
 }
 
 async fn turn_event(client: &mut nova_link::Session, kind: nova_proto::ControlTurnEventKind) -> nova_proto::ControlTurnEvent {
@@ -6705,7 +6705,7 @@ async fn shared_streams_and_fifo_reach_both_controls() {
         let u = turn_event(client, User).await; assert_eq!((u.turn_id, u.origin.as_str(), u.text.as_deref()), (1, "control", Some("first")));
         let s = turn_event(client, Started).await; assert_eq!((s.turn_id, s.origin.as_str()), (1, "control"));
     }
-    b.send(&Envelope::new("second", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "second".into(), timeout_secs: None }))).await.unwrap();
+    b.send(&Envelope::new("second", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(), text: "second".into(), timeout_secs: None }))).await.unwrap();
     for client in [&mut a, &mut b] {
         let q = turn_event(client, Queued).await; assert_eq!((q.turn_id, q.origin.as_str()), (2, "control-b"));
         let u = turn_event(client, User).await; assert_eq!((u.turn_id, u.origin.as_str(), u.text.as_deref()), (2, "control-b", Some("second")));
@@ -7161,7 +7161,7 @@ async fn cross_connection_fifo_and_cancellation_identity() {
     send_turn(&mut a, "a-turn", None).await;
     assert_eq!(turn_event(&mut a, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
     assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
-    b.send(&Envelope::new("b-turn", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "b-turn".into(), timeout_secs: None }))).await.unwrap();
+    b.send(&Envelope::new("b-turn", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(), text: "b-turn".into(), timeout_secs: None }))).await.unwrap();
     assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Queued).await.turn_id, 2);
     b.send(&Envelope::new("legacy", "control-b", None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: "a-turn".into(), turn_id: None }))).await.unwrap();
     assert!(tokio::time::timeout(serve::TURN_CANCEL_GRACE + Duration::from_secs(1), next_reply(&mut a)).await.is_err());
@@ -7219,7 +7219,7 @@ async fn cancelled_turn_settles_before_next_prompt_deadline() {
     send_turn(&mut a, "first", None).await;
     assert_eq!(turn_event(&mut a, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
     assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
-    b.send(&Envelope::new("second", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "second".into(), timeout_secs: Some(1) }))).await.unwrap();
+    b.send(&Envelope::new("second", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(), text: "second".into(), timeout_secs: Some(1) }))).await.unwrap();
     assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Queued).await.turn_id, 2);
     a.send(&Envelope::new("cancel", "control", None, Message::ControlTextCancel(nova_proto::ControlTextCancel { r#ref: String::new(), turn_id: Some(1) }))).await.unwrap();
     let mut delta = false;
@@ -7260,7 +7260,7 @@ async fn disconnected_control_does_not_hold_other_control_turn() {
     send_turn(&mut a, "a-turn", None).await;
     assert_eq!(turn_event(&mut a, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
     assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Started).await.turn_id, 1);
-    b.send(&Envelope::new("b-turn", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "b-turn".into(), timeout_secs: None }))).await.unwrap();
+    b.send(&Envelope::new("b-turn", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(), text: "b-turn".into(), timeout_secs: None }))).await.unwrap();
     assert_eq!(turn_event(&mut b, nova_proto::ControlTurnEventKind::Queued).await.turn_id, 2);
     drop(a);
     assert_eq!(tokio::time::timeout(serve::TURN_CANCEL_GRACE + Duration::from_secs(2), turn_event(&mut b, nova_proto::ControlTurnEventKind::Started)).await.expect("second connection must start within cancellation bound").turn_id, 2);
@@ -7270,7 +7270,7 @@ async fn disconnected_control_does_not_hold_other_control_turn() {
 #[tokio::test]
 async fn node_cannot_submit_control_text_input() {
     let (_tmp, _store, server, _control, mut node) = session_fixture().await;
-    node.send(&Envelope::new("unauthorized-chat", "node", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "forbidden".into(), timeout_secs: None }))).await.unwrap();
+    node.send(&Envelope::new("unauthorized-chat", "node", None, Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(), text: "forbidden".into(), timeout_secs: None }))).await.unwrap();
     let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), node.next()).await.unwrap().unwrap() else { panic!("expected refusal") };
     assert_eq!(reply.r#ref.as_deref(), Some("unauthorized-chat"));
     assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unauthorized, .. })));
@@ -7427,7 +7427,7 @@ async fn busy_reply_survives_saturated_outbound_channel() {
                 format!("slow-{i}"),
                 "control",
                 None,
-                Message::ControlTextInput(nova_proto::ControlTextInput {
+                Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(),
                     text: "slow".into(),
                     timeout_secs: None,
                 }),
@@ -7441,7 +7441,7 @@ async fn busy_reply_survives_saturated_outbound_channel() {
         .unwrap();
     // One of the initial four is running; add 29 to reach MAX_QUEUED_TURNS (32).
     for i in 4..33 {
-        client.send(&Envelope::new(format!("slow-{i}"), "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "slow".into(), timeout_secs: None }))).await.unwrap();
+        client.send(&Envelope::new(format!("slow-{i}"), "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(), text: "slow".into(), timeout_secs: None }))).await.unwrap();
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
     client
@@ -7449,7 +7449,7 @@ async fn busy_reply_survives_saturated_outbound_channel() {
             "fifth",
             "control",
             None,
-            Message::ControlTextInput(nova_proto::ControlTextInput {
+            Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(),
                 text: "slow".into(),
                 timeout_secs: None,
             }),
@@ -7497,7 +7497,7 @@ async fn control_chat_reports_errors() {
             for event in [json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}), json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"model failed"}}), json!({"type":"agent_settled","aborted":false})] { w.write_all(format!("{event}\n").as_bytes()).await.unwrap(); }
             tokio::time::sleep(Duration::from_millis(100)).await;
         });
-        client.send(&Envelope::new("error", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "hello".into(), timeout_secs: None }))).await.unwrap();
+        client.send(&Envelope::new("error", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(), text: "hello".into(), timeout_secs: None }))).await.unwrap();
         let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected error") };
         assert_eq!(reply.r#ref.as_deref(), Some("error"));
         let Message::ControlTextReply(reply) = reply.message else { panic!("expected text error") };
@@ -7505,7 +7505,7 @@ async fn control_chat_reports_errors() {
         assert_eq!(reply.kind, nova_proto::ControlTextReplyKind::Error);
         assert_eq!(reply.code.as_deref(), Some("model"));
         assert_eq!(reply.message.as_deref(), Some("model failed"));
-        client.send(&Envelope::new("oversized", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { text: "x".repeat(48 * 1024 + 1), timeout_secs: None }))).await.unwrap();
+        client.send(&Envelope::new("oversized", "control", None, Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(), text: "x".repeat(48 * 1024 + 1), timeout_secs: None }))).await.unwrap();
         let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected invalid") };
         assert_eq!(reply.r#ref.as_deref(), Some("oversized"));
         assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Invalid, .. })));

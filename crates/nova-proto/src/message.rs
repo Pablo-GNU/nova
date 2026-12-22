@@ -1023,6 +1023,23 @@ pub struct ControlTextInput {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
+}
+#[cfg(test)]
+mod control_input_attachment_tests {
+    use super::ControlTextInput;
+    use serde_json::json;
+
+    #[test]
+    fn attachment_ids_round_trip_and_old_inputs_remain_compatible() {
+        let old = json!({"text":"hello"});
+        let input: ControlTextInput = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(input).unwrap(), old);
+        let with_files = json!({"text":"hello", "attachments":["upload-1", "upload-2"]});
+        let input: ControlTextInput = serde_json::from_value(with_files.clone()).unwrap();
+        assert_eq!(serde_json::to_value(input).unwrap(), with_files);
+    }
 }
 /// Optional control activity signal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
