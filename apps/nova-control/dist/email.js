@@ -20,6 +20,8 @@
   async function mount(doc, transport, listen, options = {}) {
     const field = id => doc.getElementById('email-' + id);
     const items=field('items'), status=field('status'), form=field('form');
+    const preset=(options.dropdown || window.ComicDropdown).create(field('preset'));
+    for (const [value,label] of [['gmail','Gmail'],['other','Otro']]) { const option=doc.createElement('option'); option.value=value; option.textContent=label; preset.appendChild(option); }
     const confirmDelete=options.confirm || (message => window.confirm(message));
     let accounts=[], editing=false, editId=null, revision=0;
     const element=(tag,text,className) => {
@@ -42,7 +44,7 @@
       for (const account of accounts) {
         const card=element('section',undefined,'schedule-card');
         card.append(element('strong',account.name),element('p',account.address));
-        for (const [key,label] of [['can_read','Leer'],['can_send','Enviar'],['can_reply','Responder']]) {
+        for (const [key,label] of [['can_read','Leer'],['can_send','Enviar'],['can_reply','Responder'],['can_delete','Borrar']]) {
           if (account[key]) card.append(element('span',label,'schedule-chip'));
         }
         card.append(button('Editar',()=>openForm(account)));
@@ -60,7 +62,7 @@
       items.append(element('p','Solo Nova, desde el core, puede usar estas cuentas. Cada envío o respuesta te pedirá confirmación.','conversation-caption'));
     }
     function updatePreset() {
-      const gmail=field('preset').value==='gmail';
+      const gmail=preset.value==='gmail';
       field('manual').hidden=gmail; field('gmail-help').hidden=!gmail;
       if (gmail) {
         field('imap-host').value='imap.gmail.com'; field('imap-port').value='993';
@@ -72,20 +74,20 @@
       editing=true; editId=account?.id || null; status.textContent=''; items.hidden=true; form.hidden=false;
       field('name').value=account?.name || ''; field('address').value=account?.address || '';
       const gmail=!account || (account.imap_host==='imap.gmail.com' && account.imap_port===993 && account.smtp_host==='smtp.gmail.com' && account.smtp_port===465 && account.username===account.address && account.imap_tls==='tls' && account.smtp_tls==='tls');
-      field('preset').value=gmail ? 'gmail' : 'other';
+      preset.value=gmail ? 'gmail' : 'other';
       field('imap-host').value=account?.imap_host || ''; field('imap-port').value=String(account?.imap_port || '');
       field('smtp-host').value=account?.smtp_host || ''; field('smtp-port').value=String(account?.smtp_port || '');
       field('username').value=account?.username || ''; field('password').value='';
       field('password').placeholder=account?.has_password ? 'Guardada — déjala vacía para mantenerla' : '';
-      field('read').checked=account ? !!account.can_read : true; field('send').checked=!!account?.can_send; field('reply').checked=!!account?.can_reply;
+      field('read').checked=account ? !!account.can_read : true; field('send').checked=!!account?.can_send; field('reply').checked=!!account?.can_reply; field('delete').checked=!!account?.can_delete;
       updatePreset();
     }
-    field('preset').addEventListener('change',updatePreset);
-    field('address').addEventListener('input',()=>{ if (field('preset').value==='gmail') updatePreset(); });
+    preset.addEventListener('change',updatePreset);
+    field('address').addEventListener('input',()=>{ if (preset.value==='gmail') updatePreset(); });
     field('cancel').addEventListener('click',()=>{ field('password').value=''; editing=false; status.textContent=''; render(); });
     form.addEventListener('submit',async event=>{
       event.preventDefault();
-      const account={...(editId ? {id:editId} : {}),name:field('name').value.trim(),address:field('address').value.trim(),imap_host:field('imap-host').value.trim(),imap_port:Number(field('imap-port').value),imap_tls:'tls',smtp_host:field('smtp-host').value.trim(),smtp_port:Number(field('smtp-port').value),smtp_tls:'tls',username:field('username').value.trim(),can_read:field('read').checked,can_send:field('send').checked,can_reply:field('reply').checked};
+      const account={...(editId ? {id:editId} : {}),name:field('name').value.trim(),address:field('address').value.trim(),imap_host:field('imap-host').value.trim(),imap_port:Number(field('imap-port').value),imap_tls:'tls',smtp_host:field('smtp-host').value.trim(),smtp_port:Number(field('smtp-port').value),smtp_tls:'tls',username:field('username').value.trim(),can_read:field('read').checked,can_send:field('send').checked,can_reply:field('reply').checked,can_delete:field('delete').checked};
       if (field('password').value) account.password=field('password').value;
       field('password').value='';
       field('save').disabled=true;
