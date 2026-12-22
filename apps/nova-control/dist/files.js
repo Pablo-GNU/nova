@@ -19,7 +19,7 @@
     function party(value) { return !value ? 'Desconocido' : value.kind === 'core' ? 'Nova' : value.id || 'Desconocido'; }
     function render() {
       el('received').replaceChildren();
-      for (const file of received.filter(f=>! /\.vista-previa\.pdf$/i.test(f.name)).slice().sort((a,b)=>(b.received_at || b.mtime || 0)-(a.received_at || a.mtime || 0))) {
+      for (const file of received.filter(f=>!(f.from?.kind === 'core' && /\.vista-previa\.pdf$/i.test(f.name))).slice().sort((a,b)=>(b.received_at || b.mtime || 0)-(a.received_at || a.mtime || 0))) {
         const row=item('section','','files-card');
         const date=Number(file.received_at || file.mtime || 0);
         const open = doc.createElement('button'); open.type='button'; open.className='comic-button files-file'; open.textContent=file.name;
@@ -42,7 +42,7 @@
     function previewFor(file) {
       const stem=file.name.replace(/\.[^.]*$/, '');
       const dir=path=>path.slice(0, Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1);
-      return received.find(other=>other.path !== file.path && dir(other.path) === dir(file.path) && other.name === `${stem}.vista-previa.pdf`);
+      return received.find(other=>other.path !== file.path && dir(other.path) === dir(file.path) && other.from?.kind === 'core' && other.name === `${stem}.vista-previa.pdf`);
     }
     function openViewer(file) {
       if (deleting) return;
@@ -51,10 +51,11 @@
       const ext=(/\.([^.]+)$/.exec(file.name)?.[1] || '').toLowerCase();
       const office=['doc','docx','xls','xlsx','ppt','pptx','odt','ods','odp','rtf'].includes(ext);
       const preview=office ? previewFor(file) : null;
-      if (office && !preview) content.append(item('p','Vista previa no disponible'));
-      else if (office || ext==='pdf') {
-        const frame=doc.createElement('iframe'); frame.src=tauri.core.convertFileSrc((preview || file).path); frame.title=`Vista previa de ${file.name}`; content.append(frame);
-      } else if ((file.mime || '').startsWith('image/') || ['png','jpg','jpeg','gif','webp','bmp','svg','avif'].includes(ext)) {
+      const pdf=office ? preview : file;
+      if (office && (!preview || preview.mime !== 'application/pdf' || !/\.pdf$/i.test(preview.name))) content.append(item('p','Vista previa no disponible'));
+      else if (pdf && /\.pdf$/i.test(pdf.name) && pdf.mime === 'application/pdf') {
+        const frame=doc.createElement('iframe'); frame.setAttribute('sandbox',''); frame.src=tauri.core.convertFileSrc(pdf.path); frame.title=`Vista previa de ${file.name}`; content.append(frame);
+      } else if (['image/png','image/jpeg','image/gif','image/webp'].includes(file.mime)) {
         const image=doc.createElement('img'); image.src=tauri.core.convertFileSrc(file.path); image.alt=file.name; content.append(image);
       } else content.append(item('p','📄','files-icon'));
       el('viewer').hidden=false;
@@ -90,11 +91,12 @@
     async function choose() {
       try {
         el('status').textContent='';
-        const path=await tauri.dialog.open({multiple:false,directory:false});
-        if (typeof path !== 'string' || !path) return;
+        const picked=await invoke('files_pick');
+        const file=picked[0];
+        if (!file) return;
         const result=await invoke('files_targets');
         targets={nodes:Array.isArray(result.nodes)?result.nodes:[],controls:Array.isArray(result.controls)?result.controls:[]};
-        selectedPath=path; el('selected').textContent=path.split(/[\\/]/).pop();
+        selectedPath=file; el('selected').textContent=file.name;
         destination.replaceChildren(); option('core','Nova');
         for (const node of targets.nodes) option('node:'+node.id,node.id+(node.online?'':' (desconectado)'));
         option('controls','Mis otros dispositivos'); destination.value='core';
@@ -111,10 +113,10 @@
       const failures=[];
       for (const recipient of recipients) {
         const uploadId=`files-${Date.now()}-${++sequence}`;
-        uploading={id:uploadId,name:selectedPath.split(/[\\/]/).pop(),to:recipient,percent:0}; el('status').textContent='Enviando 0%'; render();
+        uploading={id:uploadId,name:selectedPath.name,to:recipient,percent:0}; el('status').textContent='Enviando 0%'; render();
         try {
           const snapshot=recipient.kind==='core' ? await invoke('bridge_snapshot') : null;
-          await invoke('file_send',{uploadId,path:selectedPath,toKind:recipient.kind,toId:recipient.id,destPath:node ? (el('path').value.trim() || null) : null,conversation:snapshot?.conversation_id || null});
+          await invoke('file_send',{uploadId,token:selectedPath.token,toKind:recipient.kind,toId:recipient.id,destPath:node ? (el('path').value.trim() || null) : null,conversation:snapshot?.conversation_id || null});
         } catch (error) { failures.push(`${recipient.id || 'Nova'}: ${String(error)}`); }
       }
       uploading=null; render(); el('submit').disabled=false; el('choose').disabled=false;
@@ -126,7 +128,7 @@
     el('choose').addEventListener('click',()=>{ void choose(); }); el('form').addEventListener('submit',event=>{ void send(event); });
     el('cancel').addEventListener('click',()=>{ if (!uploading) { el('form').hidden=true; selectedPath=null; } });
     el('viewer-close').addEventListener('click',()=>{ if (!deleting) { el('viewer').hidden=true; viewed=null; } });
-    el('viewer-open').addEventListener('click',()=>{ if (viewed && !deleting) tauri.opener.openPath(viewed.path).catch(error=>{ el('viewer-status').textContent=String(error); }); });
+    el('viewer-open').addEventListener('click',()=>{ if (!viewed || deleting) return; const ext=(/\.([^.]+)$/.exec(viewed.name)?.[1] || '').toLowerCase(); if (['exe','msi','bat','cmd','com','ps1','vbs','js','jse','wsf','lnk','scr','sh','app','dmg','pkg','jar','reg','hta'].includes(ext) && !confirmDelete('Este tipo de archivo puede ejecutar programas. ¿Abrirlo de todos modos?')) return; tauri.opener.openPath(viewed.path).catch(error=>{ el('viewer-status').textContent=String(error); }); });
     el('viewer-delete').addEventListener('click',()=>{ void deleteViewed(); });
     doc.addEventListener('keydown',event=>{ if (event.key==='Escape' && !el('viewer').hidden) { event.preventDefault(); if (!deleting) { el('viewer').hidden=true; viewed=null; } } else if (event.key==='Escape' && !el('dialog').hidden) { event.preventDefault(); view.close(); } });
     doc.addEventListener('visibilitychange',()=>{ if (!doc.hidden) refresh(); });

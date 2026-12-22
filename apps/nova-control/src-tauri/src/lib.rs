@@ -341,6 +341,7 @@ pub fn run() {
             bridge::email_upsert,
             bridge::email_delete,
             bridge::email_test,
+            bridge::files_pick,
             bridge::file_send,
             bridge::files_received,
             bridge::files_targets,

@@ -12,6 +12,7 @@ use std::{
 };
 use tauri::{Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_dialog::DialogExt;
 
 #[tauri::command]
 pub async fn attention_list(app: tauri::AppHandle) -> Result<Value, String> {
@@ -105,11 +106,19 @@ fn received_snapshot(app: &tauri::AppHandle) -> Result<Value, String> {
     let snapshot = client(app).map(|c| c.received_files_snapshot()).unwrap_or_default();
     let mut files = Vec::new();
     for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".nova-") && (name.ends_with(".novapart") || name.ends_with(".novapart.json")) { continue; }
-        let meta = entry.metadata().map_err(|e| e.to_string())?;
-        if !entry.file_type().map_err(|e| e.to_string())?.is_file() { continue; }
+        if is_partial_name(&name) { continue; }
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        if !meta.is_file() { continue; }
         let path = entry.path();
         let saved = snapshot.iter().find(|f| f.path == path);
         let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or_default();
@@ -120,9 +129,27 @@ fn received_snapshot(app: &tauri::AppHandle) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn file_send(app: tauri::AppHandle, path: String, to_kind: String, to_id: Option<String>, dest_path: Option<String>, conversation: Option<String>, upload_id: String) -> Result<String, String> {
+pub async fn files_pick(app: tauri::AppHandle) -> Result<Value, String> {
+    let picked = app.dialog().file().blocking_pick_files().unwrap_or_default();
+    let state = app.state::<Bridge>();
+    let mut result = Vec::new();
+    for file in picked {
+        let path = file.into_path().map_err(|e| e.to_string())?;
+        let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+        if !meta.is_file() { continue; }
+        let name = path.file_name().ok_or("Nombre de archivo inválido")?.to_string_lossy().into_owned();
+        let token = state.next_file.fetch_add(1, Ordering::Relaxed).to_string();
+        state.picked_files.lock().unwrap().insert(token.clone(), path);
+        result.push(json!({"token":token,"name":name,"size":meta.len()}));
+    }
+    Ok(json!(result))
+}
+
+#[tauri::command]
+pub async fn file_send(app: tauri::AppHandle, token: Option<String>, to_kind: String, to_id: Option<String>, dest_path: Option<String>, conversation: Option<String>, upload_id: String) -> Result<String, String> {
+    let path = token.and_then(|token| app.state::<Bridge>().picked_files.lock().unwrap().get(&token).cloned()).ok_or("Elige el archivo de nuevo")?;
     let to = serde_json::from_value(json!({"kind":to_kind, "id":to_id})).map_err(|e| format!("Destino inválido: {e}"))?;
-    client(&app)?.send_file(std::path::Path::new(&path), to, dest_path, conversation, |sent, total| {
+    client(&app)?.send_file(&path, to, dest_path, conversation, |sent, total| {
         let _ = app.emit("file-progress", json!({"upload_id":upload_id, "sent":sent, "total":total}));
     }).await.map_err(|e| e.to_string())
 }
@@ -140,13 +167,22 @@ pub fn files_outgoing(app: tauri::AppHandle) -> Result<Value, String> {
     Ok(json!(client(&app)?.outgoing_snapshot().iter().map(|item| item.as_json()).collect::<Vec<_>>()))
 }
 
+fn is_partial_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.ends_with(".novapart") || name.ends_with(".novapart.json")
+}
+
 #[tauri::command]
 pub fn file_delete(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    if std::path::Path::new(&path).file_name().is_some_and(|name| is_partial_name(&name.to_string_lossy())) { return Err("No se puede borrar una transferencia parcial".into()); }
     let root = files_dir(&app)?.canonicalize().map_err(|e| e.to_string())?;
     let target = std::path::Path::new(&path).canonicalize().map_err(|e| e.to_string())?;
-    if !target.starts_with(&root) || !target.is_file() { return Err("Ruta fuera del directorio de archivos".into()); }
+    if !target.starts_with(&root) || !target.is_file() || target.file_name().is_some_and(|name| is_partial_name(&name.to_string_lossy())) { return Err("Ruta fuera del directorio de archivos".into()); }
     std::fs::remove_file(target).map_err(|e| e.to_string())?;
-    publish(&app, "files-received-changed", received_snapshot(&app)?);
+    match received_snapshot(&app) {
+        Ok(snapshot) => publish(&app, "files-received-changed", snapshot),
+        Err(error) => eprintln!("No se pudieron leer los archivos recibidos: {error}"),
+    }
     Ok(())
 }
 
@@ -249,6 +285,8 @@ pub struct Bridge {
     client: Mutex<Option<Arc<ControlClient>>>,
     chats: Mutex<Chats>,
     next_chat: AtomicU64,
+    next_file: AtomicU64,
+    picked_files: Mutex<HashMap<String, PathBuf>>,
     presence: Mutex<(Instant, Option<u64>)>,
     pairing_foreground: tokio::sync::Notify,
 }
@@ -420,6 +458,8 @@ impl Default for Bridge {
             client: Mutex::new(None),
             chats: Mutex::new(Chats::default()),
             next_chat: AtomicU64::new(1),
+            next_file: AtomicU64::new(1),
+            picked_files: Mutex::new(HashMap::new()),
             presence: Mutex::new((Instant::now(), None)),
             pairing_foreground: tokio::sync::Notify::new(),
         }
