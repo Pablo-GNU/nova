@@ -20,6 +20,27 @@ mod scheduled_tests {
     use tokio::io::{AsyncReadExt, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     #[tokio::test]
+    async fn prompt_images_are_included_only_when_present() {
+        let (stream, peer) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(stream);
+        let client = BrainClient::new(reader, writer);
+        let peer = tokio::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(peer);
+            let mut lines = BufReader::new(reader).lines();
+            for expected in [None, Some(json!([{"type":"image","data":"aGk=","mimeType":"image/png"}]))] {
+                let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(prompt.get("images"), expected.as_ref());
+                writer.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"handled"}})).as_bytes()).await.unwrap();
+                let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                writer.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"ok"}})).as_bytes()).await.unwrap();
+            }
+        });
+        client.ask_with_events("hello", Vec::new(), Duration::from_secs(2), |_| {}).await.unwrap();
+        client.ask_with_events("hello", vec![("image/png".into(), "aGk=".into())], Duration::from_secs(2), |_| {}).await.unwrap();
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn scheduled_turn_is_visible_in_active_conversation_history() {
         let (stream, peer) = tokio::io::duplex(8192);
         let (reader, writer) = tokio::io::split(stream);
@@ -702,24 +723,25 @@ impl BrainClient {
     }
 
     pub async fn try_ask_when_idle(&self, message: &str, timeout: Duration) -> Result<AskOutcome, BrainError> {
-        self.ask_inner(message, timeout, |_| {}, true).await
+        self.ask_inner(message, Vec::new(), timeout, |_| {}, true).await
     }
 
     pub async fn ask(&self, message: &str, timeout: Duration) -> Result<AskOutcome, BrainError> {
-        self.ask_with_events(message, timeout, |_| {}).await
+        self.ask_with_events(message, Vec::new(), timeout, |_| {}).await
     }
 
     pub async fn ask_with_events<F: FnMut(&Value)>(
         &self,
         message: &str,
+        images: Vec<(String, String)>,
         timeout: Duration,
         on_event: F,
     ) -> Result<AskOutcome, BrainError> {
-        self.ask_inner(message, timeout, on_event, false).await
+        self.ask_inner(message, images, timeout, on_event, false).await
     }
 
     async fn ask_inner<F: FnMut(&Value)>(
-        &self, message: &str, timeout: Duration, mut on_event: F, idle_only: bool,
+        &self, message: &str, images: Vec<(String, String)>, timeout: Duration, mut on_event: F, idle_only: bool,
     ) -> Result<AskOutcome, BrainError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut preempt = None;
@@ -779,9 +801,11 @@ impl BrainClient {
         let mut events = self.subscribe();
         let mut abort = AbortGuard(if idle_only { None } else { Some(self.lines.clone()) });
         let operation = async {
-            let disposition = self
-                .command(json!({"type":"prompt", "message":message}))
-                .await?;
+            let mut prompt = json!({"type":"prompt", "message":message});
+            if !images.is_empty() {
+                prompt["images"] = Value::Array(images.into_iter().map(|(mime, data)| json!({"type":"image", "data":data, "mimeType":mime})).collect());
+            }
+            let disposition = self.command(prompt).await?;
             let mut outcome = AskOutcome {
                 text: String::new(),
                 aborted: false,

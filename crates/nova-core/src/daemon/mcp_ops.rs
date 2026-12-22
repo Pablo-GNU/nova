@@ -120,7 +120,7 @@ mod tests {
         }});
         if busy {
             let (out, _rx) = mpsc::channel(32);
-            hub.enqueue(1, "chat".into(), nova_proto::ControlTextInput { text: "hello".into(), timeout_secs: None }, "control".into(), out, 8).unwrap();
+            hub.enqueue(1, "chat".into(), nova_proto::ControlTextInput { attachments: Vec::new(), text: "hello".into(), timeout_secs: None }, "control".into(), out, 8).unwrap();
             tokio::time::timeout(Duration::from_secs(2), started.notified()).await.unwrap();
         }
         for _ in 0..changes { on_mcp_changed(&hub); }

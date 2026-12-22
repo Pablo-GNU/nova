@@ -103,6 +103,25 @@ fn run(name: &str, args: Value, response: Option<Value>) -> (Value, Option<Value
 }
 
 #[test]
+fn file_tools_require_brain_environment() {
+    for enabled in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nova"));
+        command.arg("mcp").env_remove("NOVA_BRAIN_TOKEN");
+        if enabled { command.env("NOVA_BRAIN_TOKEN", "test-token"); }
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+        let out = wait_with_deadline(child);
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let tools = value["result"]["tools"].as_array().unwrap();
+        for name in ["file_send", "file_fetch"] {
+            assert_eq!(tools.iter().any(|tool| tool["name"] == name), enabled, "{name}");
+        }
+    }
+}
+
+#[test]
 fn email_tools_require_brain_environment() {
     for enabled in [false, true] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_nova"));

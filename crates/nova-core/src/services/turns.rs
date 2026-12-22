@@ -519,7 +519,7 @@ impl TurnHub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn input() -> ControlTextInput { ControlTextInput { text: "hello".into(), timeout_secs: None } }
+    fn input() -> ControlTextInput { ControlTextInput { attachments: Vec::new(), text: "hello".into(), timeout_secs: None } }
 
     #[tokio::test]
     async fn settings_restart_waits_for_scheduled_brain_turn() {

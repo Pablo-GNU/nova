@@ -63,6 +63,20 @@ pub async fn ask(
     events: tokio::sync::mpsc::UnboundedSender<BrainEvent>,
     cancel: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<BrainAnswer, ServiceError> {
+    ask_with_images(shared, client, status, actor, message, Vec::new(), timeout_secs, events, cancel).await
+}
+
+pub async fn ask_with_images(
+    shared: &Shared,
+    client: Option<BrainClient>,
+    status: BrainStatus,
+    actor: &Actor,
+    message: &str,
+    images: Vec<(String, String)>,
+    timeout_secs: Option<u64>,
+    events: tokio::sync::mpsc::UnboundedSender<BrainEvent>,
+    cancel: tokio::sync::oneshot::Receiver<()>,
+) -> Result<BrainAnswer, ServiceError> {
     use crate::{brain::client::BrainError, daemon::serve::now, storage::NewAuditEntry};
     use sha2::{Digest, Sha256};
     let error = |code: &str, message: String| ServiceError {
@@ -80,6 +94,7 @@ pub async fn ask(
     } else if let Some(client) = client {
         let ask = client.ask_with_events(
             message,
+            images,
             std::time::Duration::from_secs(timeout),
             move |event| {
                 let event = match event["type"].as_str() {

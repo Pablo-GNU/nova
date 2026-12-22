@@ -8,6 +8,8 @@ use std::{fs::{self, OpenOptions}, io::{Read, Seek, SeekFrom, Write}, path::{Pat
 pub struct FileStore<'a> { store: &'a Store, dir: &'a Path }
 #[derive(Debug)]
 pub struct Transfer { pub offer: FileOffer, pub received: u64, pub state: String }
+#[derive(Debug)]
+pub struct Attachment { pub rel_path: String, pub mime: String, pub size: u64, pub image_b64: Option<String> }
 fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64 }
 fn kind(k: FilePartyKind) -> &'static str { match k { FilePartyKind::Core => "core", FilePartyKind::Node => "node", FilePartyKind::Control => "control" } }
 fn party(k: String, id: Option<String>) -> rusqlite::Result<FileParty> {
@@ -155,6 +157,43 @@ impl<'a> FileStore<'a> {
         }).map_err(|e|e.to_string())?;
         match fs::remove_file(self.path_of(&t.offer.transfer_id)?) { Ok(()) => Ok(()), Err(e) if e.kind()==std::io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e.to_string()) }
     }
+    pub fn take_attachment(&self, transfer_id: &str, control_id: &str, conversation: &str, work_dir: &Path) -> Result<Attachment, String> {
+        self.take_attachment_inner(transfer_id, control_id, conversation, work_dir).map_err(|_| "Adjunto no válido".into())
+    }
+    fn take_attachment_inner(&self, transfer_id: &str, control_id: &str, conversation: &str, work_dir: &Path) -> Result<Attachment, String> {
+        if conversation.is_empty() || conversation.len()>128 || conversation=="." || conversation==".." || !conversation.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'|b'.')) { return Err("conversation".into()); }
+        let t=self.get(transfer_id)?;
+        if t.state != "received" || t.offer.to.kind != FilePartyKind::Core || t.offer.from.kind != FilePartyKind::Control || t.offer.from.id.as_deref() != Some(control_id) || !valid_file_name(&t.offer.name) { return Err("transfer".into()); }
+        self.store.guard_write().map_err(|e|e.to_string())?;
+        let source=self.path_of(transfer_id)?;
+        let image_b64=if matches!(t.offer.mime.as_str(),"image/png"|"image/jpeg"|"image/gif"|"image/webp") && t.offer.size <= 5*1024*1024 { Some(STANDARD.encode(fs::read(&source).map_err(|e|e.to_string())?)) } else { None };
+        let mut dir=work_dir.to_path_buf();
+        for component in ["attachments",conversation] {
+            dir.push(component);
+            let mut builder=fs::DirBuilder::new();
+            #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
+            match builder.create(&dir) { Ok(()) => (), Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => (), Err(e) => return Err(e.to_string()) }
+            let meta=fs::symlink_metadata(&dir).map_err(|e|e.to_string())?;
+            if !meta.file_type().is_dir() || meta.file_type().is_symlink() { return Err("directory".into()); }
+            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&dir,fs::Permissions::from_mode(0o700)).map_err(|e|e.to_string())?; }
+        }
+        let name=Path::new(&t.offer.name);
+        let stem=name.file_stem().and_then(|s|s.to_str()).ok_or("name")?;
+        let ext=name.extension().and_then(|s|s.to_str());
+        for n in 0u32.. {
+            let filename=if n==0 { t.offer.name.clone() } else { format!("{} ({}){}",stem,n,ext.map(|e|format!(".{e}")).unwrap_or_default()) };
+            let dest=dir.join(&filename);
+            match fs::hard_link(&source,&dest) {
+                Ok(()) => {
+                    self.terminal(&t,"delivered","entregado",now(),Some(&dest.to_string_lossy()))?;
+                    return Ok(Attachment { rel_path:format!("attachments/{conversation}/{filename}"),mime:t.offer.mime,size:t.offer.size,image_b64 });
+                },
+                Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("name".into())
+    }
     pub fn delivered(&self, id: &str, dest_path: &str) -> Result<(), String> {
         let t=self.get(id)?; if t.state != "delivering" { return Err("La transferencia no se está entregando".into()); }
         self.store.guard_write().map_err(|e|e.to_string())?; self.terminal(&t,"delivered","entregado",now(),Some(dest_path))
@@ -208,6 +247,38 @@ mod tests {
         s.offer(&o,o.from.clone()).unwrap();
         for (i, chunk) in data.chunks(MAX_FILE_CHUNK_SIZE).enumerate() { s.chunk(id,(i*MAX_FILE_CHUNK_SIZE) as u64,&STANDARD.encode(chunk)).unwrap(); }
         s.done(id).unwrap(); o
+    }
+    #[test]
+    fn attachment_delivery_validates_and_preserves_existing_files() {
+        let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());
+        let work=d.path().join("work"); let bytes=b"png data"; let mut o=offer(bytes); o.name="image.png".into(); o.mime="image/png".into();
+        s.offer(&o,o.from.clone()).unwrap(); s.chunk(&o.transfer_id,0,&STANDARD.encode(bytes)).unwrap();
+        assert_eq!(s.take_attachment(&o.transfer_id,"sender","conversation",&work).unwrap_err(),"Adjunto no válido");
+        s.done(&o.transfer_id).unwrap();
+        assert_eq!(s.take_attachment(&o.transfer_id,"foreign","conversation",&work).unwrap_err(),"Adjunto no válido");
+        assert_eq!(s.take_attachment(&o.transfer_id,"sender","../escape",&work).unwrap_err(),"Adjunto no válido");
+        assert_eq!(s.get(&o.transfer_id).unwrap().state,"received"); assert!(s.path_of(&o.transfer_id).unwrap().exists());
+        let dir=work.join("attachments/conversation"); std::fs::create_dir_all(&dir).unwrap(); std::fs::write(dir.join("image.png"),b"existing").unwrap();
+        let a=s.take_attachment(&o.transfer_id,"sender","conversation",&work).unwrap();
+        assert_eq!(a.rel_path,"attachments/conversation/image (1).png"); assert_eq!(a.mime,"image/png"); assert_eq!(a.size,bytes.len() as u64); assert_eq!(a.image_b64.as_deref(),Some(STANDARD.encode(bytes).as_str()));
+        assert_eq!(std::fs::read(dir.join("image.png")).unwrap(),b"existing"); assert_eq!(std::fs::read(work.join(&a.rel_path)).unwrap(),bytes);
+        assert_eq!(s.get(&o.transfer_id).unwrap().state,"delivered"); assert!(!s.path_of(&o.transfer_id).unwrap().exists());
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,0o700); }
+        assert_eq!(s.take_attachment(&o.transfer_id,"sender","conversation",&work).unwrap_err(),"Adjunto no válido");
+    }
+    #[test]
+    fn attachment_image_types_and_size_limit() {
+        let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());
+        let work=d.path().join("work"); std::fs::create_dir(&work).unwrap();
+        for (index,mime,size,encoded) in [(0,"image/png",1,true),(1,"image/jpeg",1,true),(2,"image/gif",1,true),(3,"image/webp",1,true),(4,"image/png",5*1024*1024,true),(5,"image/png",5*1024*1024+1,false),(6,"application/pdf",1,false)] {
+            let data=vec![42;size]; let mut o=offer(&data); o.transfer_id=format!("image-{index}"); o.name=format!("image-{index}"); o.mime=mime.into();
+            s.offer(&o,o.from.clone()).unwrap(); for (i,chunk) in data.chunks(MAX_FILE_CHUNK_SIZE).enumerate() { s.chunk(&o.transfer_id,(i*MAX_FILE_CHUNK_SIZE) as u64,&STANDARD.encode(chunk)).unwrap(); } s.done(&o.transfer_id).unwrap();
+            let result=s.take_attachment(&o.transfer_id,"sender","inbox",&work).unwrap();
+            assert_eq!(result.image_b64.as_deref(),if encoded { Some(STANDARD.encode(&data)) } else { None }.as_deref());
+            assert_eq!(std::fs::read(work.join(result.rel_path)).unwrap(),data);
+        }
+        let mut foreign=offer(b"x"); foreign.transfer_id="other-destination".into(); foreign.to=FileParty { kind:FilePartyKind::Node,id:Some("dest".into()) }; s.offer(&foreign,foreign.from.clone()).unwrap(); s.chunk(&foreign.transfer_id,0,&STANDARD.encode(b"x")).unwrap(); s.done(&foreign.transfer_id).unwrap();
+        assert_eq!(s.take_attachment(&foreign.transfer_id,"sender","inbox",&work).unwrap_err(),"Adjunto no válido"); assert_eq!(s.get(&foreign.transfer_id).unwrap().state,"received");
     }
     #[test]
     fn file_fetches_exist_in_migrated_schema() {

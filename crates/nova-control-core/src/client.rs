@@ -505,7 +505,7 @@ impl ControlClient {
         } else {
             let request = Request {
                 id: Some(id),
-                message: Message::ControlTextInput(nova_proto::ControlTextInput {
+                message: Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(),
                     text: text.into(),
                     timeout_secs,
                 }),
