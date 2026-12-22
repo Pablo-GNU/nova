@@ -14,7 +14,7 @@ pub fn bwrap_args(server: &McpServer, data_dir: &Path) -> Result<Vec<String>, St
             else { args.extend(["--ro-bind", path, path].map(str::to_string)); }
         }
     }
-    for path in ["/etc/ssl", "/etc/ca-certificates", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/passwd", "/etc/group", "/etc/localtime"] {
+    for path in ["/etc/ld.so.cache", "/etc/ssl", "/etc/ca-certificates", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/passwd", "/etc/group", "/etc/localtime"] {
         args.extend(["--ro-bind-try", path, path].map(str::to_string));
     }
     args.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind"].map(str::to_string));
@@ -43,6 +43,7 @@ mod tests {
             let args = bwrap_args(&server(network), Path::new("/state/mcp/one")).unwrap();
             assert_eq!(args.contains(&"--share-net".to_string()), network);
             for flag in ["--unshare-all", "--die-with-parent", "--new-session", "--proc", "--dev", "--tmpfs"] { assert!(args.contains(&flag.to_string())); }
+            assert!(args.windows(3).any(|x| x == ["--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache"]));
             assert!(args.windows(3).any(|x| x == ["--ro-bind", "/opt/example", "/opt/example"]));
             assert!(args.windows(3).any(|x| x == ["--bind", "/srv/example", "/srv/example"]));
             assert!(args.windows(3).any(|x| x == ["--bind", "/state/mcp/one", "/home/mcp"]));

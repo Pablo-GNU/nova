@@ -11,6 +11,7 @@ pub mod email_store;
 pub mod file_store;
 pub mod mcp_store;
 pub mod mcp_sandbox;
+pub mod office_preview;
 pub mod mail;
 pub mod mail_net;
 pub mod mcp_probe;
