@@ -300,6 +300,8 @@ struct Request {
 
 /// Owns the request channel to a single background link task.
 pub struct ControlClient {
+    device_id: String,
+    uploads: tokio::sync::Mutex<HashMap<UploadKey, String>>,
     requests: mpsc::Sender<Request>,
     cancellations: mpsc::Sender<Cancel>,
     state: watch::Receiver<ConnState>,
@@ -366,6 +368,7 @@ impl ControlClient {
         if dialers.is_empty() {
             return Err(ClientError::Protocol("no valid core address".into()));
         }
+        let device_id = creds.node_id.clone();
         let hello = Hello {
             node_id: creds.node_id,
             client_version: env!("CARGO_PKG_VERSION").into(),
@@ -411,6 +414,8 @@ impl ControlClient {
             (attention.clone(), desktop_tx, schedule_tx, email_tx, mcp_tx, outgoing_tx, chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), brain_model.clone(), presence_rx, voice.clone(), voice_rx, voice_epoch_tx),
         ));
         Ok(Self {
+            device_id,
+            uploads: tokio::sync::Mutex::new(HashMap::new()),
             requests,
             cancellations,
             state,
@@ -970,6 +975,61 @@ impl ControlClient {
         }
     }
 
+    /// Send a file, retaining its transfer ID across a disconnected retry.
+    pub async fn send_file(&self, path: &Path, to: nova_proto::FileParty, dest_path: Option<String>, conversation: Option<String>, progress: impl Fn(u64, u64)) -> Result<String, ClientError> {
+        if !nova_proto::valid_file_party(&to) || dest_path.as_deref().is_some_and(|p| !nova_proto::valid_file_path(p)) {
+            return Err(ClientError::InvalidInput("invalid file destination".into()));
+        }
+        let source = path.to_path_buf();
+        let (mut file, key, name, hash) = tokio::task::spawn_blocking(move || prepare_upload(source))
+            .await.map_err(|e| ClientError::Protocol(e.to_string()))??;
+        let mut transfers = self.uploads.lock().await;
+        let id = match transfers.get(&key) { Some(id) => id.clone(), None => {
+            let id = next_id()?; transfers.insert(key.clone(), id.clone()); id
+        }};
+        let offer = nova_proto::FileOffer {
+            transfer_id: id.clone(), name, size: key.size, sha256: hash,
+            mime: upload_mime(path).into(),
+            from: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Control, id: Some(self.device_id.clone()) },
+            to, path: dest_path, conversation,
+        };
+        let mut offset = match self.request(Message::FileOffer(offer)).await? {
+            Message::FileAccept(a) if a.transfer_id == id && a.offset <= key.size => a.offset,
+            Message::FileReject(r) if r.transfer_id == id => return Err(ClientError::Core { code: r.code, message: r.message }),
+            _ => return Err(ClientError::Protocol("invalid file accept".into())),
+        };
+        progress(offset, key.size);
+        while offset < key.size {
+            let end = (offset + nova_proto::MAX_FILE_CHUNK_SIZE as u64).min(key.size);
+            let start = offset;
+            let (returned_file, data) = tokio::task::spawn_blocking(move || -> Result<_, ClientError> {
+                use std::io::{Read, Seek, SeekFrom};
+                file.seek(SeekFrom::Start(start)).map_err(upload_io)?;
+                let mut data = vec![0; (end - start) as usize];
+                file.read_exact(&mut data).map_err(upload_io)?;
+                Ok((file, data))
+            }).await.map_err(|e| ClientError::Protocol(e.to_string()))??;
+            file = returned_file;
+            let chunk = nova_proto::FileChunk { transfer_id: id.clone(), offset, data: encode_file_data(&data) };
+            match self.request(Message::FileChunk(chunk)).await? {
+                Message::FileAck(ack) if ack.transfer_id == id && ack.offset == end => offset = end,
+                Message::FileReject(r) if r.transfer_id == id => return Err(ClientError::Core { code: r.code, message: r.message }),
+                _ => return Err(ClientError::Protocol("invalid file acknowledgement".into())),
+            }
+            progress(offset, key.size);
+        }
+        let metadata = file.metadata().map_err(upload_io)?;
+        if metadata.len() != key.size || metadata.modified().map_err(upload_io)? != key.modified {
+            return Err(ClientError::InvalidInput("file changed during upload".into()));
+        }
+        match self.request(Message::FileDone(nova_proto::FileDone { transfer_id: id.clone() })).await? {
+            Message::FileResult(result) if result.transfer_id == id && result.ok => { transfers.remove(&key); Ok(id) }
+            Message::FileResult(result) if result.transfer_id == id => Err(ClientError::Protocol(result.error.unwrap_or_else(|| "file transfer failed".into()))),
+            Message::FileReject(r) if r.transfer_id == id => Err(ClientError::Core { code: r.code, message: r.message }),
+            _ => Err(ClientError::Protocol("invalid file result".into())),
+        }
+    }
+
     async fn request(&self, message: Message) -> Result<Message, ClientError> {
         if !matches!(*self.state.borrow(), ConnState::Connected) {
             return Err(ClientError::Offline);
@@ -1022,6 +1082,67 @@ impl ControlClient {
             .await?,
         )
     }
+}
+
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct UploadKey { path: std::path::PathBuf, size: u64, modified: SystemTime }
+
+fn upload_io(error: std::io::Error) -> ClientError { ClientError::InvalidInput(error.to_string()) }
+
+fn prepare_upload(path: std::path::PathBuf) -> Result<(std::fs::File, UploadKey, String, String), ClientError> {
+    use std::io::Read;
+    let name = path.file_name().and_then(|n| n.to_str()).filter(|n| nova_proto::valid_file_name(n))
+        .ok_or_else(|| ClientError::InvalidInput("invalid file name".into()))?.to_owned();
+    let mut file = std::fs::File::open(&path).map_err(upload_io)?;
+    let metadata = file.metadata().map_err(upload_io)?;
+    if !metadata.is_file() || !nova_proto::valid_file_size(metadata.len()) {
+        return Err(ClientError::InvalidInput("file must be regular and at most 100 MiB".into()));
+    }
+    let key = UploadKey { path, size: metadata.len(), modified: metadata.modified().map_err(upload_io)? };
+    let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    let mut count = 0u64; let mut buffer = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buffer).map_err(upload_io)?;
+        if n == 0 { break; }
+        count += n as u64;
+        if count > key.size { return Err(ClientError::InvalidInput("file changed during hashing".into())); }
+        digest.update(&buffer[..n]);
+    }
+    let after = file.metadata().map_err(upload_io)?;
+    if count != key.size || after.len() != key.size || after.modified().map_err(upload_io)? != key.modified {
+        return Err(ClientError::InvalidInput("file changed during hashing".into()));
+    }
+    let hash = digest.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    Ok((file, key, name, hash))
+}
+
+fn upload_mime(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "pdf" => "application/pdf", "png" => "image/png", "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif", "webp" => "image/webp", "txt" => "text/plain", "csv" => "text/csv", "json" => "application/json",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "doc" => "application/msword", "xls" => "application/vnd.ms-excel", "ppt" => "application/vnd.ms-powerpoint",
+        "odt" => "application/vnd.oasis.opendocument.text", "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation", "zip" => "application/zip", "mp4" => "video/mp4",
+        "mp3" => "audio/mpeg", _ => "application/octet-stream",
+    }
+}
+
+// File chunks use standard padded base64 on the JSON wire.
+fn encode_file_data(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let a = chunk[0]; let b = *chunk.get(1).unwrap_or(&0); let c = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(a >> 2) as usize] as char);
+        out.push(TABLE[(((a & 3) << 4) | (b >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[(((b & 15) << 2) | (c >> 6)) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(c & 63) as usize] as char } else { '=' });
+    }
+    out
 }
 
 fn voice_frames(stream_id: u32, seq: u32, pcm: &[i16], last: bool) -> Result<(Vec<nova_proto::Frame>, u32), ClientError> {
@@ -1611,7 +1732,7 @@ mod tests {
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
         let (turns, mut events) = broadcast::channel(4);
-        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, mcp: watch::channel(vec![]).1, outgoing: watch::channel(vec![]).1, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, mcp: watch::channel(vec![]).1, outgoing: watch::channel(vec![]).1, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let mut stream = client.ask_with_turns("hello", None).await;
         let request = rx.recv().await.unwrap();
         let id = request.id.unwrap();
@@ -1630,6 +1751,7 @@ mod tests {
         let (cancellations, cancel_rx) = mpsc::channel(4);
         let (_, state) = watch::channel(ConnState::Connected);
         let client = ControlClient {
+            device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()),
             requests, cancellations, state,
             attention: broadcast::channel(1).0,
             desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1,
@@ -1788,7 +1910,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, outgoing: watch::channel(vec![]).1 };
+        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, outgoing: watch::channel(vec![]).1 };
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
         let new: nova_proto::Value = r#"{"id":"new"}"#.parse().unwrap();
         let old: nova_proto::Value = r#"{"id":"old","messages":[{"role":"user","text":"hi"},{"role":"assistant","text":"hello"}]}"#.parse().unwrap();
@@ -1821,7 +1943,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, outgoing: watch::channel(vec![]).1 };
+        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, outgoing: watch::channel(vec![]).1 };
         let id: nova_proto::Value = r#"{"id":"i"}"#.parse().unwrap();
         let switch: nova_proto::Value = r#"{"id":"i","messages":[]}"#.parse().unwrap();
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
