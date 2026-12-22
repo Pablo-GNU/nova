@@ -145,16 +145,36 @@ impl DeliveryError {
     }
 }
 
-pub(crate) async fn deliver_to_node(shared: &Shared, state_dir: &Path, transfer_id: &str) -> Result<String, String> {
-    let result = deliver_inner(shared, state_dir, transfer_id, FilePartyKind::Node).await;
-    if result.is_err() { eprintln!("file delivery failed"); }
-    result
+type DeliveryKey = (std::path::PathBuf, String);
+fn in_flight() -> &'static std::sync::Mutex<std::collections::HashSet<DeliveryKey>> {
+    static IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<DeliveryKey>>> = std::sync::OnceLock::new();
+    IN_FLIGHT.get_or_init(Default::default)
+}
+struct DeliveryGuard(DeliveryKey);
+impl Drop for DeliveryGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = in_flight().lock() { active.remove(&self.0); }
+    }
 }
 
-pub(crate) async fn deliver_to_control(shared: &Shared, state_dir: &Path, transfer_id: &str) -> Result<String, String> {
-    let result = deliver_inner(shared, state_dir, transfer_id, FilePartyKind::Control).await;
-    if result.is_err() { eprintln!("file delivery failed"); }
-    result
+async fn deliver(shared: &Shared, state_dir: &Path, transfer_id: &str, kind: FilePartyKind) -> Result<Option<String>, String> {
+    let key = (state_dir.to_path_buf(), transfer_id.to_owned());
+    {
+        let mut active = in_flight().lock().map_err(|_| "delivery tracking unavailable".to_string())?;
+        if !active.insert(key.clone()) { return Ok(None); }
+    }
+    let _guard = DeliveryGuard(key);
+    let result = deliver_inner(shared, state_dir, transfer_id, kind).await;
+    if let Err(err) = &result { eprintln!("files: entrega {transfer_id} falló: {err}"); }
+    result.map(Some)
+}
+
+pub(crate) async fn deliver_to_node(shared: &Shared, state_dir: &Path, transfer_id: &str) -> Result<Option<String>, String> {
+    deliver(shared, state_dir, transfer_id, FilePartyKind::Node).await
+}
+
+pub(crate) async fn deliver_to_control(shared: &Shared, state_dir: &Path, transfer_id: &str) -> Result<Option<String>, String> {
+    deliver(shared, state_dir, transfer_id, FilePartyKind::Control).await
 }
 
 struct PreviewDir(std::path::PathBuf);
@@ -164,7 +184,12 @@ fn prepare_preview(state_dir: &Path, offer: &nova_proto::FileOffer) -> Result<St
     let id = format!("preview-{:x}", Sha256::digest(offer.transfer_id.as_bytes()));
     let db = crate::storage::Store::open(state_dir.join("core.db")).map_err(|e| e.to_string())?;
     let store = FileStore::new(&db, state_dir);
-    match store.get(&id) { Ok(_) => return Ok(id), Err(e) if e == "Transferencia no encontrada" => (), Err(e) => return Err(e) }
+    match store.get(&id) {
+        Ok(existing) if existing.offer.from.kind == FilePartyKind::Core && existing.offer.mime == "application/pdf" && existing.offer.name.ends_with(".vista-previa.pdf") => return Ok(id),
+        Ok(_) => return Err("invalid existing preview".into()),
+        Err(e) if e == "Transferencia no encontrada" => (),
+        Err(e) => return Err(e),
+    }
     let source = store.path_of(&offer.transfer_id)?;
     let work = state_dir.join("files/preview-work");
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
@@ -190,6 +215,45 @@ fn prepare_preview(state_dir: &Path, offer: &nova_proto::FileOffer) -> Result<St
     let stem = Path::new(&offer.name).file_stem().and_then(|s| s.to_str()).ok_or("invalid preview name")?;
     let name = format!("{stem}.vista-previa.pdf");
     store.stage_core_preview(&pdf, &work, offer.to.clone(), &id, &name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nova_proto::{FileOffer, FileParty};
+
+    #[test]
+    fn file_store_preview_does_not_reuse_foreign_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Store::open(dir.path().join("core.db")).unwrap();
+        let store = FileStore::new(&db, dir.path());
+        let sender = FileParty { kind: FilePartyKind::Control, id: Some("sender".into()) };
+        let recipient = FileParty { kind: FilePartyKind::Control, id: Some("recipient".into()) };
+        let original = FileOffer { transfer_id:"original".into(), name:"report.docx".into(), size:1, sha256:format!("{:x}", Sha256::digest(b"x")), mime:"application/msword".into(), from:sender.clone(), to:recipient, path:None, conversation:None };
+        let core = FileParty { kind: FilePartyKind::Core, id: None };
+        for (index, from, name, mime, reusable) in [
+            (0, sender, "foreign.vista-previa.pdf", "application/pdf", false),
+            (1, core.clone(), "wrong.vista-previa.pdf", "text/plain", false),
+            (2, core.clone(), "wrong.pdf", "application/pdf", false),
+            (3, core, "valid.vista-previa.pdf", "application/pdf", true),
+        ] {
+            let mut original = original.clone();
+            original.transfer_id = format!("original-{index}");
+            let mut existing = original.clone();
+            existing.transfer_id = format!("preview-{:x}", Sha256::digest(original.transfer_id.as_bytes()));
+            existing.from = from.clone(); existing.name = name.into(); existing.mime = mime.into();
+            store.offer(&existing, from).unwrap();
+            store.chunk(&existing.transfer_id, 0, &STANDARD.encode(b"x")).unwrap();
+            store.done(&existing.transfer_id).unwrap();
+            let preview = prepare_preview(dir.path(), &original);
+            if reusable { assert_eq!(preview.unwrap(), existing.transfer_id); }
+            else { assert!(preview.is_err()); }
+            let after = store.get(&existing.transfer_id).unwrap();
+            assert_eq!(after.offer, existing);
+            assert_eq!(after.state, "received");
+            assert_eq!(std::fs::read(store.path_of(&existing.transfer_id).unwrap()).unwrap(), b"x");
+        }
+    }
 }
 
 async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kind: FilePartyKind) -> Result<String, String> {
@@ -254,7 +318,7 @@ async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kin
     };
     if delivered.is_ok() {
         if let Some(id) = preview {
-            let _ = Box::pin(deliver_inner(shared, state_dir, &id, FilePartyKind::Control)).await;
+            let _ = Box::pin(deliver_to_control(shared, state_dir, &id)).await;
         }
     }
     delivered

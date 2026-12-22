@@ -4045,8 +4045,8 @@ async fn forward_unwritten(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn file_store_done_verifies_without_shared_lock() {
+    #[tokio::test]
+    async fn file_store_done_verifies_without_shared_lock() {
         use super::*;
         use base64::{Engine, engine::general_purpose::STANDARD};
         use sha2::{Digest, Sha256};
@@ -4071,6 +4071,61 @@ mod tests {
         assert_eq!(snapshot.state,"received");
         drop(store_guard);
     }
+    #[tokio::test]
+    async fn file_store_concurrent_delivery_triggers_deliver_once() {
+        use super::*;
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use sha2::{Digest, Sha256};
+        use nova_proto::{FileOffer, FileParty, FilePartyKind, FileAccept, FileAck, FileResult};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::open_in_memory().unwrap();
+        let store = crate::services::file_store::FileStore::new(&db, dir.path());
+        let from = FileParty { kind:FilePartyKind::Control, id:Some("sender".into()) };
+        let to = FileParty { kind:FilePartyKind::Control, id:Some("test".into()) };
+        let offer = FileOffer { transfer_id:"concurrent".into(), name:"test.txt".into(), size:1, sha256:format!("{:x}",Sha256::digest(b"x")), mime:"text/plain".into(), from:from.clone(), to, path:None, conversation:None };
+        store.offer(&offer, from).unwrap(); store.chunk("concurrent",0,&STANDARD.encode(b"x")).unwrap(); store.done("concurrent").unwrap();
+        let (sender, mut receiver) = mpsc::channel(8);
+        let shared: Shared = Arc::new(Mutex::new((db, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT,
+            HashMap::from([("test".into(), ControlEntry { id:"test".into(), minor:8, sender, file_replies:HashMap::new(), replaced:Arc::new(Notify::new()), revoked:Arc::new(Notify::new()), desktop_drop_logged:false, lag_test:Arc::new(LagTest::default()), schedule_voice:None })]), tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
+        let first = tokio::spawn({ let shared=shared.clone(); let dir=dir.path().to_owned(); async move { super::super::file_ops::deliver_to_control(&shared,&dir,"concurrent").await } });
+        let first_offer = receiver.recv().await.unwrap();
+        assert_eq!(super::super::file_ops::deliver_to_control(&shared,dir.path(),"concurrent").await.unwrap(), None);
+        assert!(receiver.try_recv().is_err());
+        let reply = |request: Envelope, message: Message| {
+            let response = Envelope::new("reply", "test", Some(request.id.clone()), message);
+            shared.lock().unwrap().7.get_mut("test").unwrap().file_replies.remove(&request.id).unwrap().send(response).unwrap();
+        };
+        reply(first_offer, Message::FileAccept(FileAccept { transfer_id:"concurrent".into(), offset:0 }));
+        let chunk = receiver.recv().await.unwrap();
+        assert!(matches!(chunk.message, Message::FileChunk(_)));
+        reply(chunk, Message::FileAck(FileAck { transfer_id:"concurrent".into(), offset:1 }));
+        let done = receiver.recv().await.unwrap();
+        assert!(matches!(done.message, Message::FileDone(_)));
+        reply(done, Message::FileResult(FileResult { transfer_id:"concurrent".into(), ok:true, path:Some("/inbox/test.txt".into()), error:None }));
+        assert_eq!(first.await.unwrap().unwrap().as_deref(), Some("/inbox/test.txt"));
+        assert!(receiver.try_recv().is_err());
+        assert!(super::super::file_ops::deliver_to_control(&shared,dir.path(),"concurrent").await.is_err(), "completed delivery must release its in-flight guard");
+        assert_eq!(crate::services::file_store::FileStore::new(&shared.lock().unwrap().0,dir.path()).get("concurrent").unwrap().state,"delivered");
+    }
+
+    #[tokio::test]
+    async fn file_store_delivery_failure_logs_id_and_error() {
+        use super::*;
+        const CHILD: &str = "NOVA_DELIVERY_LOG_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "daemon::serve::tests::file_store_delivery_failure_logs_id_and_error", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains("files: entrega missing falló: Transferencia no encontrada"), "{stderr}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let shared: Shared = Arc::new(Mutex::new((Store::open_in_memory().unwrap(), HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT, HashMap::new(), tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
+        assert!(super::super::file_ops::deliver_to_control(&shared,dir.path(),"missing").await.is_err());
+    }
+
     async fn scheduled_wedged_restart(cancel: bool) {
         use super::*;
         use crate::daemon::scheduler::ScheduledBrain;
