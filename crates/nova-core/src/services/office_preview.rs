@@ -31,7 +31,7 @@ fn bwrap_args(temp: &Path, soffice: &Path, name: &str) -> Vec<String> {
             args.extend(if meta.file_type().is_symlink() { ["--symlink", target, path] } else { ["--ro-bind", path, path] }.map(str::to_string));
         }
     }
-    for path in ["/etc/fonts", "/etc/ssl", "/etc/ca-certificates", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/passwd", "/etc/group", "/etc/localtime"] {
+    for path in ["/etc/fonts", "/etc/ld.so.cache", "/etc/libreoffice", "/etc/ssl", "/etc/ca-certificates", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/passwd", "/etc/group", "/etc/localtime"] {
         args.extend(["--ro-bind-try", path, path].map(str::to_string));
     }
     args.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind"].map(str::to_string));
@@ -100,6 +100,9 @@ mod tests {
         let args = bwrap_args(Path::new("/tmp/private"), Path::new("/usr/bin/soffice"), "file.docx");
         assert!(!args.iter().any(|a| a == "--share-net"));
         assert!(args.contains(&"--unshare-all".into()));
+        for path in ["/etc/fonts", "/etc/ld.so.cache", "/etc/libreoffice"] {
+            assert!(args.windows(3).any(|x| x == ["--ro-bind-try", path, path]), "missing {path}");
+        }
         let binds: Vec<_> = args.windows(3).filter(|a| a[0] == "--bind").collect();
         assert_eq!(binds.len(), 1);
         assert_eq!(binds[0], ["--bind", "/tmp/private", "/work"]);
