@@ -1,9 +1,10 @@
 use std::path::Path;
 use super::mcp_store::McpServer;
 
-pub fn bwrap_args(server: &McpServer, data_dir: &Path) -> Vec<String> {
-    assert_eq!(data_dir.file_name().and_then(|s| s.to_str()), Some(server.id.as_str()));
-    assert_eq!(data_dir.parent().and_then(Path::file_name).and_then(|s| s.to_str()), Some("mcp"));
+pub fn bwrap_args(server: &McpServer, data_dir: &Path) -> Result<Vec<String>, String> {
+    if data_dir.file_name().and_then(|s| s.to_str()) != Some(server.id.as_str()) || data_dir.parent().and_then(Path::file_name).and_then(|s| s.to_str()) != Some("mcp") {
+        return Err("Directorio MCP inválido".into());
+    }
     let mut args: Vec<String> = vec!["--unshare-all".into()];
     if server.network { args.push("--share-net".into()); }
     args.extend(["--die-with-parent", "--new-session", "--ro-bind", "/usr", "/usr"].map(str::to_string));
@@ -21,9 +22,9 @@ pub fn bwrap_args(server: &McpServer, data_dir: &Path) -> Vec<String> {
     args.extend(["/home/mcp", "--chdir", "/home/mcp"].map(str::to_string));
     for bind in &server.binds { args.extend([if bind.writable { "--bind" } else { "--ro-bind" }, &bind.path, &bind.path].map(str::to_string)); }
     args.push("--".into());
-    args.push(server.command.clone().expect("local server command"));
+    args.push(server.command.clone().ok_or("Falta el comando del servidor MCP")?);
     args.extend(server.args.iter().cloned());
-    args
+    Ok(args)
 }
 
 #[cfg(test)]
@@ -39,7 +40,7 @@ mod tests {
     #[test]
     fn isolation_network_and_binds() {
         for network in [true, false] {
-            let args = bwrap_args(&server(network), Path::new("/state/mcp/one"));
+            let args = bwrap_args(&server(network), Path::new("/state/mcp/one")).unwrap();
             assert_eq!(args.contains(&"--share-net".to_string()), network);
             for flag in ["--unshare-all", "--die-with-parent", "--new-session", "--proc", "--dev", "--tmpfs"] { assert!(args.contains(&flag.to_string())); }
             assert!(args.windows(3).any(|x| x == ["--ro-bind", "/opt/example", "/opt/example"]));
@@ -52,6 +53,12 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
-    fn rejects_wrong_data_directory() { bwrap_args(&server(false), Path::new("/state/mcp/other")); }
+    fn rejects_wrong_data_directory() { assert!(bwrap_args(&server(false), Path::new("/state/mcp/other")).is_err()); }
+
+    #[test]
+    fn rejects_missing_command() {
+        let mut server = server(false);
+        server.command = None;
+        assert!(bwrap_args(&server, Path::new("/state/mcp/one")).is_err());
+    }
 }

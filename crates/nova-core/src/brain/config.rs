@@ -57,37 +57,66 @@ fn write_mcp(env: &BrainEnv, nova: &Path, token: Option<&str>) -> SetupResult<()
     let sidecar = dir.join("nova-managed.json");
     let mut managed = None;
     if state.join("core.db").exists() {
-        let db = crate::storage::Store::open_read_only(state.join("core.db"))?;
-        let store = crate::storage::McpStore::new(&db, state);
-        let previous: Vec<String> = match fs::read(&sidecar) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e.into()),
-        };
-        let mut current = Vec::new();
-        for server in store.list()?.into_iter().filter(|s| s.enabled) {
-            if ["nova", "engram", "nova-desktop"].contains(&server.name.to_ascii_lowercase().replace('_', "-").as_str()) { continue; }
-            if servers.contains_key(&server.name) && !previous.contains(&server.name) {
-                eprintln!("mcp: {} ya existe en mcp.json y no lo gestiona Nova; se omite", server.name);
-                continue;
+        match crate::storage::Store::open_read_only(state.join("core.db")) {
+            Err(_) => eprintln!("mcp: no se puede abrir el almacén; se conservan las entradas"),
+            Ok(db) => {
+                let store = crate::storage::McpStore::new(&db, state);
+                match store.list() {
+                    Err(_) => eprintln!("mcp: no se puede leer el almacén; se conservan las entradas"),
+                    Ok(list) => 'reconcile: {
+                        let previous: Vec<String> = match fs::read(&sidecar) {
+                            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                                Ok(names) => names,
+                                Err(_) => { eprintln!("mcp: archivo de seguimiento inválido"); break 'reconcile; }
+                            },
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                            Err(_) => { eprintln!("mcp: no se puede leer el archivo de seguimiento"); break 'reconcile; }
+                        };
+                        let mut current = Vec::new();
+                        for server in list.into_iter().filter(|s| s.enabled) {
+                            if ["nova", "engram", "nova-desktop"].contains(&server.name.to_ascii_lowercase().replace('_', "-").as_str()) { continue; }
+                            if servers.get(&server.name).is_some_and(|entry| !managed_shape(entry, state)) {
+                                eprintln!("mcp: entrada ajena; se omite");
+                                continue;
+                            }
+                            let description = format!("[Nova] {}", server.description);
+                            let entry = if server.kind == "local" {
+                                let sibling = nova.with_file_name("nova-core");
+                                let command = if sibling.is_file() { Ok(sibling) } else { std::env::current_exe() };
+                                match command {
+                                    Ok(command) => serde_json::json!({"command": command, "args": ["mcp-run", "--state-dir", state, "--server", server.id], "exposure": "deferred", "description": description}),
+                                    Err(_) => { eprintln!("mcp: no se puede determinar el ejecutable"); current.push(server.name); continue; }
+                                }
+                            } else if server.kind == "remote" {
+                                match store.resolved(&server.id) {
+                                    Ok(resolved) => serde_json::json!({"type": "http", "url": server.url, "headers": resolved.headers, "exposure": "deferred", "description": description}),
+                                    Err(_) => { eprintln!("mcp: no se puede resolver el servidor"); current.push(server.name); continue; }
+                                }
+                            } else { eprintln!("mcp: tipo de servidor inválido"); current.push(server.name); continue; };
+                            current.push(server.name.clone());
+                            servers.insert(server.name, entry);
+                        }
+                        let old: Vec<String> = servers.iter().filter(|(name, entry)| !["nova", "engram"].contains(&name.as_str()) && (previous.contains(name) || managed_shape(entry, state)) && managed_shape(entry, state)).map(|(name, _)| name.clone()).collect();
+                        for name in old { if !current.contains(&name) { servers.remove(&name); } }
+                        managed = Some(current);
+                    }
+                }
             }
-            let entry = if server.kind == "local" {
-                serde_json::json!({"command": std::env::current_exe()?, "args": ["mcp-run", "--state-dir", state, "--server", server.id], "exposure": "deferred", "description": server.description})
-            } else if server.kind == "remote" {
-                let resolved = store.resolved(&server.id)?;
-                serde_json::json!({"type": "http", "url": server.url, "headers": resolved.headers, "exposure": "deferred", "description": server.description})
-            } else { return Err("Tipo de servidor inválido".into()); };
-            current.push(server.name.clone());
-            servers.insert(server.name, entry);
         }
-        for old in previous {
-            if !current.contains(&old) && !["nova", "engram"].contains(&old.as_str()) { servers.remove(&old); }
-        }
-        managed = Some(current);
     }
     atomic_write(&path, &config)?;
     if let Some(managed) = managed { atomic_write(&sidecar, &managed)?; }
     Ok(())
+}
+
+fn managed_shape(entry: &serde_json::Value, state: &Path) -> bool {
+    if !entry.get("description").and_then(|v| v.as_str()).is_some_and(|s| s.starts_with("[Nova] ")) { return false; }
+    if let Some(command) = entry.get("command").and_then(|v| v.as_str()) {
+        let args = entry.get("args").and_then(|v| v.as_array());
+        return Path::new(command).file_name().is_some_and(|name| name == "nova-core")
+            && args.is_some_and(|args| args.len() >= 3 && args[0] == "mcp-run" && args[1] == "--state-dir" && args[2].as_str().is_some_and(|s| Path::new(s) == state));
+    }
+    entry.get("type").and_then(|v| v.as_str()) == Some("http") && entry.get("url").and_then(|v| v.as_str()).is_some()
 }
 
 fn atomic_write(path: &Path, value: &impl serde::Serialize) -> SetupResult<()> {
@@ -119,15 +148,59 @@ mod mcp_tests {
     }
 
     #[test]
+    fn failures_and_stale_sidecar_do_not_block_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(dir.path());
+        let runtime = env.root.join(".gentle-shell/runtime/engram-test");
+        fs::create_dir_all(&runtime).unwrap(); fs::write(runtime.join("engram"), "").unwrap();
+        let nova = dir.path().join("nova"); fs::write(&nova, "").unwrap();
+        fs::write(dir.path().join("nova-core"), "").unwrap();
+        let agent = env.root.join(".gentle-shell/agent"); fs::create_dir_all(&agent).unwrap();
+        let path = agent.join("mcp.json"); let sidecar = agent.join("nova-managed.json");
+        let db = Store::open(dir.path().join("core.db")).unwrap();
+        let store = McpStore::new(&db, dir.path());
+        store.create(&input("one", "good")).unwrap();
+        let mut bad = input("two", "bad"); bad.kind = "remote".into(); bad.command = None; bad.url = Some("https://example.com".into()); bad.env.clear(); bad.headers.insert("Authorization".into(), Some("secret".into())); store.create(&bad).unwrap();
+        let raw = rusqlite::Connection::open(dir.path().join("core.db")).unwrap();
+        raw.execute("UPDATE mcp_servers SET headers_json=?1 WHERE id='two'", [r#"{"Authorization":{"sealed":"invalid"}}"#]).unwrap();
+        write_mcp(&env, &nova, None).unwrap();
+        let read = || -> serde_json::Value { serde_json::from_slice(&fs::read(&path).unwrap()).unwrap() };
+        let config = read();
+        assert!(config["mcpServers"].get("nova").is_some()); assert!(config["mcpServers"].get("engram").is_some());
+        assert!(config["mcpServers"].get("good").is_some()); assert!(config["mcpServers"].get("bad").is_none());
+        fs::write(&sidecar, "not json").unwrap();
+        store.delete("one").unwrap();
+        write_mcp(&env, &nova, None).unwrap();
+        assert_eq!(read()["mcpServers"]["good"], config["mcpServers"]["good"]);
+        assert_eq!(fs::read_to_string(&sidecar).unwrap(), "not json");
+        fs::write(&sidecar, "[]").unwrap();
+        write_mcp(&env, &nova, None).unwrap();
+        assert!(read()["mcpServers"].get("good").is_none());
+        let mut existing = read();
+        existing["mcpServers"]["retained"] = serde_json::json!({"type":"http", "url":"https://example.com", "description":"[Nova] retained"});
+        existing["mcpServers"]["nova"] = serde_json::json!({"command":"old"});
+        fs::write(&path, serde_json::to_vec(&existing).unwrap()).unwrap();
+        let retained = existing["mcpServers"]["retained"].clone();
+        raw.pragma_update(None, "user_version", 11).unwrap();
+        write_mcp(&env, &nova, None).unwrap();
+        let after = read();
+        assert_eq!(after["mcpServers"]["retained"], retained);
+        assert_eq!(after["mcpServers"]["nova"]["command"], nova.to_str().unwrap());
+        assert!(after["mcpServers"].get("engram").is_some());
+    }
+
+    #[test]
     fn reconcile_managed_servers_and_preserve_foreign_entries() {
         let dir = tempfile::tempdir().unwrap();
         let env = BrainEnv::new(dir.path());
         let runtime = env.root.join(".gentle-shell/runtime/engram-test");
         fs::create_dir_all(&runtime).unwrap(); fs::write(runtime.join("engram"), "").unwrap();
         let nova = dir.path().join("nova"); fs::write(&nova, "").unwrap();
+        let core = dir.path().join("nova-core"); fs::write(&core, "").unwrap();
         let agent = env.root.join(".gentle-shell/agent"); fs::create_dir_all(&agent).unwrap();
         let path = agent.join("mcp.json");
         fs::write(&path, r#"{"mcpServers":{"foreign":{"command":"keep"},"collision":{"command":"foreign"}}}"#).unwrap();
+        fs::write(agent.join("nova-managed.json"), r#"["collision"]"#).unwrap();
         let db = Store::open(dir.path().join("core.db")).unwrap();
         let store = McpStore::new(&db, dir.path());
         let mut local = input("one", "local"); store.create(&local).unwrap();
@@ -139,6 +212,9 @@ mod mcp_tests {
         assert_eq!(config["mcpServers"]["collision"]["command"], "foreign");
         assert_eq!(config["mcpServers"]["foreign"]["command"], "keep");
         assert_eq!(config["mcpServers"]["local"]["args"], serde_json::json!(["mcp-run", "--state-dir", dir.path(), "--server", "one"]));
+        assert_eq!(config["mcpServers"]["local"]["command"], core.to_str().unwrap());
+        assert_eq!(config["mcpServers"]["local"]["description"], "[Nova] description");
+        assert_eq!(config["mcpServers"]["remote"]["description"], "[Nova] description");
         assert_eq!(config["mcpServers"]["local"]["exposure"], "deferred");
         assert!(!config["mcpServers"]["local"].to_string().contains("local-secret"));
         assert!(config["mcpServers"]["local"].get("env").is_none());
@@ -156,7 +232,7 @@ mod mcp_tests {
                 .env("NOVA_MCP_COLLISION_CHILD", "1").output().unwrap();
             assert!(output.status.success());
             let log = String::from_utf8(output.stderr).unwrap();
-            assert_eq!(log.lines().filter(|line| *line == "mcp: collision ya existe en mcp.json y no lo gestiona Nova; se omite").count(), 2);
+            assert_eq!(log.lines().filter(|line| *line == "mcp: entrada ajena; se omite").count(), 2);
         }
     }
 }

@@ -119,7 +119,7 @@ fn run_mcp(state: &std::path::Path, id: &str) -> Result<i32, Box<dyn std::error:
     #[cfg(unix)]
     std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))?;
     let status = std::process::Command::new("/usr/bin/bwrap")
-        .args(bwrap_args(&server, &data)).env_clear()
+        .args(bwrap_args(&server, &data)?).env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin").env("HOME", "/home/mcp").env("LANG", "C.UTF-8")
         .envs(&resolved.env).status().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "bwrap no está instalado".to_string() } else { e.to_string() })?;
     #[cfg(unix)]
