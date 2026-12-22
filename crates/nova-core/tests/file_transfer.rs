@@ -50,7 +50,7 @@ async fn connect_node(tmp: &tempfile::TempDir, store: &Store, server: &serve::Se
     dial.connect(&hello, Some(1)).await.unwrap().0
 }
 
-async fn node_delivery(reject: bool) {
+async fn node_delivery(reject: Option<&'static str>) {
     let (tmp, store, server, mut control) = fixture().await;
     let mut node = connect_node(&tmp, &store, &server).await;
     let receiver = tokio::spawn(async move {
@@ -58,13 +58,13 @@ async fn node_delivery(reject: bool) {
         loop {
             let envelope = match tokio::time::timeout(Duration::from_secs(5), node.next()).await.unwrap().unwrap() { Event::Message(e) => e, _ => continue };
             let reply = match envelope.message {
-                Message::FileOffer(o) if reject => Message::FileReject(FileReject { transfer_id:o.transfer_id, code:"rejected".into(), message:"no".into() }),
+                Message::FileOffer(o) if reject.is_some() => Message::FileReject(FileReject { transfer_id:o.transfer_id, code:reject.unwrap().into(), message:"no".into() }),
                 Message::FileOffer(o) => Message::FileAccept(FileAccept { transfer_id:o.transfer_id, offset:0 }),
                 Message::FileChunk(c) => { let bytes = STANDARD.decode(&c.data).unwrap(); assert_eq!(c.offset as usize, chunks.iter().map(Vec::len).sum::<usize>()); let offset = c.offset + bytes.len() as u64; chunks.push(bytes); Message::FileAck(FileAck { transfer_id:c.transfer_id, offset }) },
                 Message::FileDone(d) => Message::FileResult(FileResult { transfer_id:d.transfer_id, ok:true, path:Some("/destination/test.pdf".into()), error:None }),
                 _ => continue,
             };
-            let done = reject || matches!(reply, Message::FileResult(_));
+            let done = reject.is_some() || matches!(reply, Message::FileResult(_));
             node.send(&Envelope::new("node-reply", "node", Some(envelope.id), reply)).await.unwrap();
             if done { return chunks; }
         }
@@ -77,12 +77,16 @@ async fn node_delivery(reject: bool) {
     }
     assert!(matches!(call(&mut control, "finish-node", Message::FileDone(FileDone { transfer_id:"node-delivery".into() })).await, Message::FileResult(FileResult { ok:true, .. })));
     let chunks = receiver.await.unwrap();
-    if !reject { assert_eq!(chunks.len(), 3); assert_eq!(chunks.concat(), data); }
+    if reject.is_none() { assert_eq!(chunks.len(), 3); assert_eq!(chunks.concat(), data); }
     let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
-    let expected = if reject { "received" } else { "delivered" };
+    let expected = match reject { None => "delivered", Some("busy" | "offline") => "received", Some(_) => "failed" };
     tokio::time::timeout(Duration::from_secs(5), async { loop { let state: String = db.query_row("SELECT state FROM file_transfers WHERE id='node-delivery'", [], |r| r.get(0)).unwrap(); if state == expected { break; } tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
-    assert_eq!(tmp.path().join("state/files/node-delivery.part").exists(), reject);
-    if !reject {
+    assert_eq!(tmp.path().join("state/files/node-delivery.part").exists(), matches!(reject, Some("busy" | "offline")));
+    if reject.is_some() {
+        let error: String = db.query_row("SELECT error FROM file_transfers WHERE id='node-delivery'", [], |r|r.get(0)).unwrap();
+        assert_eq!(error, "no");
+    }
+    if reject.is_none() {
         let persisted: i64 = db.query_row("SELECT count(*) FROM tasks WHERE kind='file.chunk' AND instr(request_json, ?1) > 0", [STANDARD.encode(&data[..MAX_FILE_CHUNK_SIZE])], |r| r.get(0)).unwrap();
         assert_eq!(persisted, 0, "delivered file content must not remain in task records");
     }
@@ -118,10 +122,16 @@ async fn node_destination_policy() {
 }
 
 #[tokio::test]
-async fn delivers_control_upload_to_node() { node_delivery(false).await; }
+async fn delivers_control_upload_to_node() { node_delivery(None).await; }
 
 #[tokio::test]
-async fn rejected_node_delivery_returns_to_received() { node_delivery(true).await; }
+async fn permanently_rejected_node_delivery_fails() { node_delivery(Some("rejected")).await; }
+
+#[tokio::test]
+async fn busy_node_delivery_retries() { node_delivery(Some("busy")).await; }
+
+#[tokio::test]
+async fn offline_node_rejection_retries() { node_delivery(Some("offline")).await; }
 
 #[tokio::test]
 async fn upload_and_rejections() {

@@ -44,16 +44,26 @@ impl<'a> FileStore<'a> {
         if let Some(t) = self.find(&o.transfer_id)? {
             if t.offer != *o { return Err("El identificador ya tiene otros metadatos".into()); }
             if t.state != "receiving" { return Err("La transferencia no está recibiendo".into()); }
+            let length=fs::metadata(self.path_of(&o.transfer_id)?).map_err(|e|e.to_string())?.len();
+            if length < t.received {
+                self.store.guard_write().map_err(|e|e.to_string())?;
+                self.store.conn.execute("UPDATE file_transfers SET received=?2,updated_at=?3 WHERE id=?1",params![o.transfer_id,length,now()]).map_err(|e|e.to_string())?;
+                return Ok(length);
+            }
             return Ok(t.received);
         }
         self.store.guard_write().map_err(|e| e.to_string())?;
+        let active: i64 = self.store.conn.query_row("SELECT count(*) FROM file_transfers WHERE from_kind=?1 AND from_id IS ?2 AND state IN ('receiving','received','delivering')", params![kind(o.from.kind),o.from.id], |r|r.get(0)).map_err(|e|e.to_string())?;
+        if active >= 4 { return Err("Demasiados archivos en curso".into()); }
         let dir = self.dir.join("files");
         #[cfg(unix)] {
             use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
             fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e| e.to_string())?;
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
             let disk = rustix::fs::statvfs(&dir).map_err(|e| e.to_string())?;
-            if disk.f_bavail.saturating_mul(disk.f_frsize) < o.size { return Err("No hay espacio suficiente en el servidor".into()); }
+            let remaining: u64 = self.store.conn.query_row("SELECT COALESCE(SUM(MAX(size-received,0)),0) FROM file_transfers WHERE state IN ('receiving','received','delivering')", [], |r|r.get(0)).map_err(|e|e.to_string())?;
+            let required = remaining.saturating_add(o.size).saturating_add(1024*1024*1024);
+            if disk.f_bavail.saturating_mul(disk.f_frsize) < required { return Err("No hay espacio suficiente en el servidor".into()); }
         }
         #[cfg(not(unix))] { fs::create_dir_all(&dir).map_err(|e| e.to_string())?; /* TODO: free-space check on non-Unix platforms. */ }
         let path = self.path_of(&o.transfer_id)?;
@@ -154,6 +164,12 @@ impl<'a> FileStore<'a> {
         self.store.guard_write().map_err(|e|e.to_string())?;
         self.store.conn.execute("UPDATE file_transfers SET state='received',error=?2,updated_at=?3 WHERE id=?1",params![id,error,now()]).map_err(|e|e.to_string())?; Ok(())
     }
+    pub fn delivery_rejected(&self, id: &str, error: &str) -> Result<(), String> {
+        let t=self.get(id)?; if t.state != "delivering" { return Err("La transferencia no se está entregando".into()); }
+        self.store.guard_write().map_err(|e|e.to_string())?;
+        self.store.conn.execute("UPDATE file_transfers SET error=?2 WHERE id=?1",params![id,error]).map_err(|e|e.to_string())?;
+        self.terminal(&t,"failed","rechazado",now(),None)
+    }
     pub fn expire(&self, timestamp: i64, max_age: i64) -> Result<Vec<Transfer>, String> {
         if max_age < 0 { return Err("Edad máxima inválida".into()); }
         self.store.guard_write().map_err(|e|e.to_string())?;
@@ -245,6 +261,42 @@ mod tests {
         let expired=s.expire(100+86400,86400).unwrap(); assert_eq!(expired.len(),1); assert_eq!(expired[0].offer.transfer_id,"receiving"); assert_eq!(expired[0].state,"expired");
         assert_eq!(s.get("delivering").unwrap().state,"delivering"); assert!(s.path_of("delivering").unwrap().exists());
         std::fs::write(s.path_of("old").unwrap(),b"leftover").unwrap(); s.cleanup_terminal(100+86400).unwrap(); assert!(!s.path_of("old").unwrap().exists()); assert!(s.path_of("new").unwrap().exists());
+    }
+    #[test]
+    fn sender_limit_counts_active_and_allows_resume_and_other_sender() {
+        let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());
+        let mut a=offer(b"x"); a.transfer_id="a".into(); s.offer(&a,a.from.clone()).unwrap();
+        received_file(&s,"b",b"b"); received_file(&s,"c",b"c"); s.begin_delivery("c").unwrap();
+        let mut fourth=offer(b"x"); fourth.transfer_id="fourth".into(); s.offer(&fourth,fourth.from.clone()).unwrap();
+        let mut fifth=offer(b"x"); fifth.transfer_id="fifth".into();
+        assert_eq!(s.offer(&fifth,fifth.from.clone()).unwrap_err(),"Demasiados archivos en curso");
+        assert!(s.get("fifth").is_err()); assert!(!s.path_of("fifth").unwrap().exists());
+        assert_eq!(s.offer(&a,a.from.clone()).unwrap(),0);
+        fifth.from.id=Some("other".into()); assert_eq!(s.offer(&fifth,fifth.from.clone()).unwrap(),0);
+        s.cancel("fourth").unwrap(); let mut replacement=offer(b"x"); replacement.transfer_id="replacement".into(); assert_eq!(s.offer(&replacement,replacement.from.clone()).unwrap(),0);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn free_space_reserves_remaining_active_bytes_and_margin() {
+        let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());
+        let mut active=offer(b"abc"); active.transfer_id="active".into(); s.offer(&active,active.from.clone()).unwrap();
+        let disk=rustix::fs::statvfs(d.path()).unwrap(); let free=disk.f_bavail.saturating_mul(disk.f_frsize);
+        assert!(free > 1_073_741_824 + 2 && free < i64::MAX as u64);
+        db.conn.execute("UPDATE file_transfers SET size=?1,received=1 WHERE id='active'",[free - 536_870_912]).unwrap();
+        let mut next=offer(b"xx"); next.transfer_id="next".into(); next.from.id=Some("other".into());
+        assert_eq!(s.offer(&next,next.from.clone()).unwrap_err(),"No hay espacio suficiente en el servidor");
+        assert!(s.get("next").is_err()); assert!(!s.path_of("next").unwrap().exists());
+    }
+    #[test]
+    fn resumed_offer_recovers_shorter_temp_file() {
+        let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());
+        let o=offer(b"abcdef"); s.offer(&o,o.from.clone()).unwrap();
+        assert_eq!(s.chunk(&o.transfer_id,0,&STANDARD.encode(b"abcde")).unwrap(),5);
+        OpenOptions::new().write(true).open(s.path_of(&o.transfer_id).unwrap()).unwrap().set_len(3).unwrap();
+        assert_eq!(s.offer(&o,o.from.clone()).unwrap(),3);
+        assert_eq!(s.get(&o.transfer_id).unwrap().received,3);
+        assert_eq!(s.chunk(&o.transfer_id,3,&STANDARD.encode(b"def")).unwrap(),6);
+        s.done(&o.transfer_id).unwrap(); assert_eq!(s.get(&o.transfer_id).unwrap().state,"received");
     }
     #[test]
     fn upload_resume_and_audit() {

@@ -18,7 +18,27 @@ async fn request(shared: &Shared, node: &str, message: Message) -> Result<Messag
     }
 }
 
+struct DeliveryError { message: String, permanent: bool }
+impl From<String> for DeliveryError {
+    fn from(message: String) -> Self { Self { message, permanent: false } }
+}
+impl From<&str> for DeliveryError {
+    fn from(message: &str) -> Self { message.to_owned().into() }
+}
+impl DeliveryError {
+    fn rejected(reject: nova_proto::FileReject) -> Self {
+        let permanent = !reject.code.eq_ignore_ascii_case("busy") && !reject.code.eq_ignore_ascii_case("offline");
+        Self { message: reject.message, permanent }
+    }
+}
+
 pub(crate) async fn deliver_to_node(shared: &Shared, state_dir: &Path, transfer_id: &str) -> Result<String, String> {
+    let result = deliver_to_node_inner(shared, state_dir, transfer_id).await;
+    if result.is_err() { eprintln!("file delivery failed"); }
+    result
+}
+
+async fn deliver_to_node_inner(shared: &Shared, state_dir: &Path, transfer_id: &str) -> Result<String, String> {
     let offer = {
         let guard = shared.lock().map_err(|_| "storage unavailable".to_string())?;
         let store = FileStore::new(&guard.0, state_dir);
@@ -27,11 +47,11 @@ pub(crate) async fn deliver_to_node(shared: &Shared, state_dir: &Path, transfer_
         store.begin_delivery(transfer_id)?;
         transfer.offer
     };
-    let result = async {
+    let result: Result<String, DeliveryError> = async {
         let node = offer.to.id.as_deref().ok_or("missing node")?;
         let mut offset = match request(shared, node, Message::FileOffer(offer.clone())).await? {
             Message::FileAccept(a) if a.transfer_id == transfer_id && a.offset <= offer.size => a.offset,
-            Message::FileReject(r) if r.transfer_id == transfer_id => return Err(r.message),
+            Message::FileReject(r) if r.transfer_id == transfer_id => return Err(DeliveryError::rejected(r)),
             _ => return Err("invalid file offer reply".into()),
         };
         while offset < offer.size {
@@ -42,17 +62,21 @@ pub(crate) async fn deliver_to_node(shared: &Shared, state_dir: &Path, transfer_
             let next = offset + bytes.len() as u64;
             match request(shared, node, Message::FileChunk(FileChunk { transfer_id:transfer_id.into(), offset, data:STANDARD.encode(bytes) })).await? {
                 Message::FileAck(a) if a.transfer_id == transfer_id && a.offset == next => offset = next,
-                Message::FileReject(r) if r.transfer_id == transfer_id => return Err(r.message),
+                Message::FileReject(r) if r.transfer_id == transfer_id => return Err(DeliveryError::rejected(r)),
                 _ => return Err("invalid file chunk reply".into()),
             }
         }
         match request(shared, node, Message::FileDone(FileDone { transfer_id:transfer_id.into() })).await? {
-            Message::FileResult(r) if r.transfer_id == transfer_id && r.ok => r.path.ok_or_else(|| "missing destination path".into()),
-            Message::FileResult(r) if r.transfer_id == transfer_id => Err(r.error.unwrap_or_else(|| "delivery failed".into())),
+            Message::FileResult(r) if r.transfer_id == transfer_id && r.ok => r.path.ok_or_else(|| DeliveryError::from("missing destination path")),
+            Message::FileResult(r) if r.transfer_id == transfer_id => Err(r.error.unwrap_or_else(|| "delivery failed".into()).into()),
+            Message::FileReject(r) if r.transfer_id == transfer_id => Err(DeliveryError::rejected(r)),
             _ => Err("invalid file result".into()),
         }
     }.await;
     let guard = shared.lock().map_err(|_| "storage unavailable".to_string())?;
     let store = FileStore::new(&guard.0, state_dir);
-    match result { Ok(path) => { store.delivered(transfer_id, &path)?; Ok(path) }, Err(error) => { store.delivery_failed(transfer_id, &error)?; Err(error) } }
+    match result { Ok(path) => { store.delivered(transfer_id, &path)?; Ok(path) }, Err(error) => {
+        if error.permanent { store.delivery_rejected(transfer_id, &error.message)?; } else { store.delivery_failed(transfer_id, &error.message)?; }
+        Err(error.message)
+    } }
 }
