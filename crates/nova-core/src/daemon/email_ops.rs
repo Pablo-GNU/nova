@@ -72,7 +72,7 @@ fn audit(store: &Store, actor: &str, action: &str, id: &str, body: Option<&str>,
 }
 fn service<F: MailFactory>(factory: &F, email: &EmailStore<'_>, a: &EmailAccount) -> Result<MailService<F::Transport>, Error> {
     let transport = factory.transport(email, a).map_err(mail_error)?;
-    Ok(MailService::new(transport, Permissions { read: a.can_read, send: a.can_send, reply: a.can_reply }, &a.address))
+    Ok(MailService::new(transport, Permissions { read: a.can_read, send: a.can_send, reply: a.can_reply, delete: a.can_delete }, &a.address))
 }
 
 /// Operator email access is restricted independently of the caller-supplied actor.
@@ -100,7 +100,7 @@ pub async fn request<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v: 
     let result = request_inner(store, dir, factory, v, actor, now).await;
     match result {
         Ok(mut value) => { value["id"] = id; value["ok"] = json!(true); value }
-        Err(Error::InvalidState(message)) if (action == "send_request" && message == MailError::Permission("enviar").user_message()) || (action == "reply_request" && message == MailError::Permission("responder").user_message()) => json!({"id":id,"ok":false,"error":{"code":"forbidden","message":message}}),
+        Err(Error::InvalidState(message)) if (action == "send_request" && message == MailError::Permission("enviar").user_message()) || (action == "reply_request" && message == MailError::Permission("responder").user_message()) || (action == "delete" && message == MailError::Permission("borrar").user_message()) => json!({"id":id,"ok":false,"error":{"code":"forbidden","message":message}}),
         Err(Error::InvalidState(message)) => json!({"id":id,"ok":false,"error":{"code":"invalid","message":message}}),
         Err(_) => json!({"id":id,"ok":false,"error":{"code":"internal","message":"Error de almacenamiento"}}),
     }
@@ -130,8 +130,9 @@ async fn request_inner<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v
             audit(store, actor, action, &a.id, None, now)?;
             Ok(json!({"tested":true}))
         }
-        "search" | "read" | "send_request" | "reply_request" => {
+        "search" | "read" | "delete" | "send_request" | "reply_request" => {
             let a = email.get(required(v,"account_id")?).map_err(store_error)?;
+            if action == "delete" && !a.can_delete { return Err(mail_error(MailError::Permission("borrar"))); }
             let svc = service(factory, &email, &a)?;
             if action == "search" {
                 let folder = required(v,"folder")?;
@@ -151,6 +152,12 @@ async fn request_inner<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v
                     result["note"] = json!("Solo se han revisado los 50 correos más recientes de la carpeta.");
                 }
                 return Ok(result);
+            }
+            if action == "delete" {
+                let uid = v["uid"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0).ok_or_else(|| invalid("UID inválido"))?;
+                svc.trash(required(v,"folder")?, uid).await.map_err(mail_error)?;
+                audit(store, actor, action, &a.id, None, now)?;
+                return Ok(json!({"status":"trashed"}));
             }
             if action == "read" {
                 let uid = v["uid"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0).ok_or_else(|| invalid("UID inválido"))?;

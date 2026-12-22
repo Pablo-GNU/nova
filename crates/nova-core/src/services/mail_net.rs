@@ -215,6 +215,14 @@ async fn fetch_messages(session: &mut ImapSession, uids: &str) -> Result<Vec<Raw
     }).collect())
 }
 
+fn trash_folder<'a>(folders: &[(&'a str, bool)]) -> Option<&'a str> {
+    if let Some((name, _)) = folders.iter().find(|(_, special)| *special) { return Some(*name); }
+    for fallback in ["[Gmail]/Papelera", "[Gmail]/Trash", "Trash", "Papelera"] {
+        if let Some((name, _)) = folders.iter().find(|(name, _)| name.eq_ignore_ascii_case(fallback)) { return Some(*name); }
+    }
+    None
+}
+
 impl MailTransport for NetworkMailTransport {
     async fn list_folders(&self) -> Result<Vec<String>, MailError> {
         tokio::time::timeout(TIMEOUT, async {
@@ -255,6 +263,27 @@ impl MailTransport for NetworkMailTransport {
         }).await.map_err(|_| MailError::Timeout)?
     }
 
+    async fn trash(&self, folder: &str, uid: u32) -> Result<(), MailError> {
+        tokio::time::timeout(TIMEOUT, async {
+            let mut session = self.imap().await?;
+            let names: Vec<_> = session.list(Some(""), Some("\"*\"")).await.map_err(imap_error)?.try_collect().await.map_err(imap_error)?;
+            let folders: Vec<_> = names.iter().map(|name| (name.name(), name.attributes().contains(&async_imap::types::NameAttribute::Trash))).collect();
+            let trash = trash_folder(&folders).ok_or(MailError::NotFound)?;
+            let capabilities = session.capabilities().await.map_err(imap_error)?;
+            session.select(folder).await.map_err(imap_error)?;
+            let uid = uid.to_string();
+            if capabilities.has_str("MOVE") {
+                session.uid_mv(&uid, trash).await.map_err(imap_error)?;
+            } else {
+                session.uid_copy(&uid, trash).await.map_err(imap_error)?;
+                let _: Vec<_> = session.uid_store(&uid, "+FLAGS (\\Deleted)").await.map_err(imap_error)?.try_collect().await.map_err(imap_error)?;
+                let _: Vec<_> = session.uid_expunge(&uid).await.map_err(imap_error)?.try_collect().await.map_err(imap_error)?;
+            }
+            logout_in_background(session);
+            Ok(())
+        }).await.map_err(|_| MailError::Timeout)?
+    }
+
     async fn send(&self, raw: Vec<u8>) -> Result<(), MailError> {
         let parsed = MessageParser::default().parse(&raw).ok_or_else(|| MailError::Other("Mensaje inválido".into()))?;
         let from = addresses(parsed.from()).into_iter().next().ok_or_else(|| MailError::Other("Remitente inválido".into()))?;
@@ -268,6 +297,17 @@ impl MailTransport for NetworkMailTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_special_use_trash_before_fallbacks() {
+        assert_eq!(trash_folder(&[("Trash", false), ("[Gmail]/Papelera", true)]), Some("[Gmail]/Papelera"));
+        assert_eq!(trash_folder(&[("Localized", true), ("Trash", false)]), Some("Localized"));
+        for name in ["[Gmail]/Papelera", "[Gmail]/Trash", "Trash", "Papelera"] {
+            assert_eq!(trash_folder(&[(name, false)]), Some(name));
+        }
+        assert_eq!(trash_folder(&[("Papelera", false), ("[Gmail]/Trash", false)]), Some("[Gmail]/Trash"));
+        assert_eq!(trash_folder(&[("INBOX", false)]), None);
+    }
 
     #[test]
     fn search_escapes_values_and_rejects_command_injection() {

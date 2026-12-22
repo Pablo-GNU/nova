@@ -21,6 +21,7 @@ impl nova_core::daemon::email_ops::MailTransport for FakeTransport {
         Ok(nova_core::daemon::email_ops::RawMail { summary: nova_core::daemon::email_ops::MailSummary { uid, from:"author@example.com".into(), to:vec!["a@example.com".into(), "other@example.com".into()], subject:"Original".into(), date:None, unseen:false, snippet:String::new() }, cc:vec!["copy@example.com".into()], message_id:Some("<original@example.com>".into()), references:None, text:None, html:None })
     }
     async fn send(&self, _: Vec<u8>) -> Result<(), nova_core::daemon::email_ops::MailError> { panic!("a request must not send") }
+    async fn trash(&self, _: &str, _: u32) -> Result<(), nova_core::daemon::email_ops::MailError> { panic!("unexpected trash") }
 }
 struct FakeFactory;
 impl nova_core::daemon::email_ops::MailFactory for FakeFactory {
@@ -192,12 +193,17 @@ async fn operator_email_token_gate_and_fake_transport() {
 struct RecordingTransport {
     sent: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     failure: Option<nova_core::daemon::email_ops::MailError>,
+    trashed: std::sync::Arc<std::sync::Mutex<Vec<(String, u32)>>>,
 }
 impl nova_core::daemon::email_ops::MailTransport for RecordingTransport {
     async fn list_folders(&self) -> Result<Vec<String>, nova_core::daemon::email_ops::MailError> { Ok(vec![]) }
     async fn search(&self, _: &str, _: &nova_core::daemon::email_ops::MailSearchQuery, _: usize) -> Result<Vec<nova_core::daemon::email_ops::MailSummary>, nova_core::daemon::email_ops::MailError> { Ok(vec![]) }
     async fn fetch(&self, folder: &str, uid: u32) -> Result<nova_core::daemon::email_ops::RawMail, nova_core::daemon::email_ops::MailError> {
         nova_core::daemon::email_ops::MailTransport::fetch(&FakeTransport, folder, uid).await
+    }
+    async fn trash(&self, folder: &str, uid: u32) -> Result<(), nova_core::daemon::email_ops::MailError> {
+        self.trashed.lock().unwrap().push((folder.to_owned(), uid));
+        match &self.failure { Some(error) => Err(error.clone()), None => Ok(()) }
     }
     async fn send(&self, raw: Vec<u8>) -> Result<(), nova_core::daemon::email_ops::MailError> {
         self.sent.lock().unwrap().push(raw);
@@ -208,6 +214,53 @@ impl nova_core::daemon::email_ops::MailFactory for RecordingTransport {
     type Transport = Self;
     fn transport(&self, _: &EmailStore<'_>, _: &EmailAccount) -> Result<Self, nova_core::daemon::email_ops::MailError> { Ok(self.clone()) }
     async fn test_connection(&self, _: &EmailStore<'_>, _: &EmailAccount) -> Result<(), nova_core::daemon::email_ops::MailError> { Ok(()) }
+}
+
+#[tokio::test]
+async fn delete_requires_permission_and_moves_without_confirmation() {
+    use nova_core::daemon::email_ops;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let email = EmailStore::new(&store, dir.path());
+    let mut account = input();
+    email.create(&account).unwrap();
+    let fake = RecordingTransport::default();
+    let request = json!({"id":9,"brain_token":"token","action":"delete","account_id":"one","folder":"INBOX","uid":42});
+    let before = store.list_audit().unwrap().len();
+    let denied = email_ops::operator_request(&store, dir.path(), &fake, &request, "token", 100).await;
+    assert_eq!(denied, json!({"id":9,"ok":false,"error":{"code":"forbidden","message":"Nova no tiene permiso para borrar correos de esta cuenta."}}));
+    struct UnavailableFactory;
+    impl email_ops::MailFactory for UnavailableFactory {
+        type Transport = FakeTransport;
+        fn transport(&self, _: &EmailStore<'_>, _: &EmailAccount) -> Result<FakeTransport, email_ops::MailError> { Err(email_ops::MailError::Unreachable) }
+        async fn test_connection(&self, _: &EmailStore<'_>, _: &EmailAccount) -> Result<(), email_ops::MailError> { Err(email_ops::MailError::Unreachable) }
+    }
+    assert_eq!(email_ops::operator_request(&store, dir.path(), &UnavailableFactory, &request, "token", 100).await, denied);
+    assert!(fake.trashed.lock().unwrap().is_empty());
+    assert_eq!(store.list_audit().unwrap().len(), before);
+    assert_eq!(email.get("one").unwrap(), account.account);
+    let mut wrong = request.clone(); wrong["brain_token"] = json!("wrong");
+    assert_eq!(email_ops::operator_request(&store, dir.path(), &fake, &wrong, "token", 100).await["error"]["code"], "forbidden");
+    assert!(fake.trashed.lock().unwrap().is_empty());
+    account.account.can_delete = true; account.password = None;
+    email.update(&account).unwrap();
+    for invalid_request in [json!({"id":9,"brain_token":"token","action":"delete","account_id":"one","folder":"INBOX","uid":0}), json!({"id":9,"brain_token":"token","action":"delete","account_id":"one","uid":42})] {
+        let result = email_ops::operator_request(&store, dir.path(), &fake, &invalid_request, "token", 101).await;
+        assert_eq!(result["error"]["code"], "invalid");
+        assert!(fake.trashed.lock().unwrap().is_empty());
+        assert_eq!(store.list_audit().unwrap().len(), before);
+        assert_eq!(email.get("one").unwrap(), account.account);
+    }
+    let result = email_ops::operator_request(&store, dir.path(), &fake, &request, "token", 101).await;
+    assert_eq!(result, json!({"id":9,"ok":true,"status":"trashed"}));
+    assert_eq!(*fake.trashed.lock().unwrap(), vec![("INBOX".to_string(), 42)]);
+    let entries = store.list_audit().unwrap();
+    assert_eq!(entries.len(), before + 1);
+    let entry = entries.last().unwrap();
+    assert_eq!(entry.action, "email.delete");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&entry.params_json).unwrap(), json!({"account_id":"one"}));
+    assert!(store.list_attention(true).unwrap().is_empty());
 }
 
 #[tokio::test]

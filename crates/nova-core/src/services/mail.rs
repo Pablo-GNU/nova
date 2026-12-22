@@ -82,6 +82,7 @@ impl MailError {
             Self::Unknown => "No se sabe si el correo llegó a enviarse; revisa la carpeta Enviados antes de reintentar".into(),
             Self::Rejected(text) => format!("El servidor rechazó el correo: {text}"),
             Self::TooLarge => "El mensaje es demasiado grande".into(),
+            Self::Permission("borrar") => "Nova no tiene permiso para borrar correos de esta cuenta.".into(),
             Self::Permission(action) => format!("La cuenta no tiene permiso para {action}"),
             Self::NotFound => "Mensaje no encontrado".into(),
             Self::Other(message) => message.clone(),
@@ -94,6 +95,7 @@ pub struct Permissions {
     pub read: bool,
     pub send: bool,
     pub reply: bool,
+    pub delete: bool,
 }
 
 #[allow(async_fn_in_trait)]
@@ -102,6 +104,7 @@ pub trait MailTransport: Send + Sync {
     async fn search(&self, folder: &str, q: &SearchQuery, limit: usize) -> Result<Vec<MailSummary>, MailError>;
     async fn fetch(&self, folder: &str, uid: u32) -> Result<RawMail, MailError>;
     async fn send(&self, raw: Vec<u8>) -> Result<(), MailError>;
+    async fn trash(&self, folder: &str, uid: u32) -> Result<(), MailError>;
 }
 
 pub struct MailService<T: MailTransport> {
@@ -133,6 +136,12 @@ impl<T: MailTransport> MailService<T> {
         let body = raw.text.unwrap_or_else(|| raw.html.as_deref().map(html_to_text).unwrap_or_default());
         let MailSummary { uid, from, to, subject, date, unseen, snippet } = raw.summary;
         Ok(MailMessage { uid, from, to, cc: raw.cc, subject, date, unseen, snippet, body: cap_body(body) })
+    }
+
+    pub async fn trash(&self, folder: &str, uid: u32) -> Result<(), MailError> {
+        if !self.permissions.delete { return Err(MailError::Permission("borrar")); }
+        tokio::time::timeout(self.timeout, self.transport.trash(folder, uid)).await.map_err(|_| MailError::Timeout)?
+            .map_err(|error| if error == MailError::NotFound { MailError::Other("No se encontró la Papelera".into()) } else { error })
     }
 
     pub async fn send(&self, to: &[String], cc: &[String], subject: &str, body: &str) -> Result<(), MailError> {
@@ -274,6 +283,7 @@ mod tests {
         delay: Duration,
         calls: AtomicUsize,
         sent: Mutex<Vec<Vec<u8>>>,
+        trashed: Mutex<Vec<(String, u32)>>,
     }
 
     impl MailTransport for Fake {
@@ -287,6 +297,12 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
             Ok(self.raw.clone())
+        }
+        async fn trash(&self, folder: &str, uid: u32) -> Result<(), MailError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.trashed.lock().unwrap().push((folder.to_owned(), uid));
+            tokio::time::sleep(self.delay).await;
+            Ok(())
         }
         async fn send(&self, raw: Vec<u8>) -> Result<(), MailError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -303,8 +319,21 @@ mod tests {
                 cc: vec![], message_id: None, references: None,
                 text: text.map(str::to_owned), html: html.map(str::to_owned),
             },
-            delay: Duration::ZERO, calls: AtomicUsize::new(0), sent: Mutex::new(vec![]),
-        }, Permissions { read, send: false, reply: false }, "me@example.com")
+            delay: Duration::ZERO, calls: AtomicUsize::new(0), sent: Mutex::new(vec![]), trashed: Mutex::new(vec![]),
+        }, Permissions { read, send: false, reply: false, delete: false }, "me@example.com")
+    }
+
+    #[tokio::test]
+    async fn trash_checks_permission_and_forwards_folder_and_uid() {
+        let mut svc = service(None, None, false);
+        assert_eq!(svc.trash("INBOX", 42).await, Err(MailError::Permission("borrar")));
+        assert!(svc.transport.trashed.lock().unwrap().is_empty());
+        svc.permissions.delete = true;
+        svc.trash("INBOX", 42).await.unwrap();
+        assert_eq!(*svc.transport.trashed.lock().unwrap(), vec![("INBOX".to_string(), 42)]);
+        svc.timeout = Duration::from_millis(50);
+        svc.transport.delay = Duration::from_millis(200);
+        assert_eq!(svc.trash("INBOX", 43).await, Err(MailError::Timeout));
     }
 
     #[tokio::test]
