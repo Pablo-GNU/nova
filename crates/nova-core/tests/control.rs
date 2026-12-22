@@ -4311,6 +4311,87 @@ async fn control_email_password_presence_comes_from_storage() {
 }
 
 #[tokio::test]
+async fn control_mcp_crud_privacy_and_remote_test() {
+    use nova_proto::*;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn call(control: &mut nova_link::Session, id: &str, message: Message) -> (ControlMcpResult, Vec<ControlMcpChanged>) {
+        control.send(&Envelope::new(id, "control", None, message)).await.unwrap();
+        let mut changes = vec![];
+        loop {
+            if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(8), control.next()).await.unwrap().unwrap() {
+                if let Message::ControlMcpChanged(change) = &e.message { changes.push(change.clone()); }
+                if e.r#ref.as_deref() == Some(id) {
+                    let Message::ControlMcpResult(result) = e.message else { panic!("unexpected MCP reply: {:?}", e.message) };
+                    return (result, changes);
+                }
+            }
+        }
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fake = tokio::spawn(async move {
+        for step in 0..3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            loop {
+                let mut buf = [0; 4096]; let n = socket.read(&mut buf).await.unwrap(); assert!(n > 0); data.extend_from_slice(&buf[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&data[..pos]).to_lowercase();
+                    let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse().unwrap())).unwrap();
+                    if data.len() < pos + 4 + len { continue; }
+                    assert!(head.contains("authorization: header-secret"));
+                    let request: serde_json::Value = serde_json::from_slice(&data[pos+4..pos+4+len]).unwrap();
+                    let body = match step {
+                        0 => { assert_eq!(request["method"], "initialize"); json!({"jsonrpc":"2.0","id":request["id"],"result":{}}).to_string() },
+                        1 => { assert_eq!(request["method"], "notifications/initialized"); String::new() },
+                        _ => { assert_eq!(request["method"], "tools/list"); json!({"jsonrpc":"2.0","id":request["id"],"result":{"tools":[{"name":"remote","description":"ok"}]}}).to_string() },
+                    };
+                    let status = if step == 1 { "202 Accepted" } else { "200 OK" };
+                    socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                    break;
+                }
+            }
+        }
+    });
+    let (_tmp, store, server, mut control, _node) = session_fixture().await;
+    let (empty, _) = call(&mut control, "mcp-empty", Message::ControlMcpList(ControlMcpList {})).await;
+    assert!(empty.ok && empty.servers.unwrap().is_empty());
+    let local = json!({"name":"local","kind":"local","command":"tool","env":{"TOKEN":"env-secret"}});
+    let (created, changes) = call(&mut control, "mcp-create", Message::ControlMcpUpsert(ControlMcpUpsert { server: local })).await;
+    assert!(created.ok, "{:?}", created.error);
+    assert!(!serde_json::to_string(&created).unwrap().contains("env-secret"));
+    assert!(!serde_json::to_string(&changes).unwrap().contains("env-secret"));
+    let local = created.server.unwrap(); assert!(local.env[0].has_value); assert_eq!(changes.last().unwrap().servers, vec![local.clone()]);
+    let (updated, changes) = call(&mut control, "mcp-update", Message::ControlMcpUpsert(ControlMcpUpsert { server: json!({"id":local.id,"description":"updated","env":{"TOKEN":null}}) })).await;
+    assert!(updated.ok, "{:?}", updated.error);
+    let local = updated.server.unwrap(); assert_eq!(local.description, "updated"); assert!(local.env[0].has_value);
+    assert_eq!(changes.last().unwrap().servers, vec![local.clone()]);
+    let (listed, _) = call(&mut control, "mcp-list", Message::ControlMcpList(ControlMcpList {})).await;
+    assert!(listed.ok); assert!(!serde_json::to_string(&listed).unwrap().contains("env-secret")); assert_eq!(listed.servers.unwrap(), vec![local.clone()]);
+    let audit_before = store.list_audit().unwrap().len();
+    let (invalid, changes) = call(&mut control, "mcp-invalid", Message::ControlMcpUpsert(ControlMcpUpsert { server: json!({"name":"nova","kind":"local","command":"tool"}) })).await;
+    assert!(!invalid.ok); assert_eq!(invalid.error.unwrap().message, "Ese nombre está reservado"); assert!(changes.is_empty());
+    assert_eq!(store.list_audit().unwrap().len(), audit_before);
+    let (unchanged, _) = call(&mut control, "mcp-unchanged", Message::ControlMcpList(ControlMcpList {})).await;
+    assert_eq!(unchanged.servers.unwrap(), vec![local.clone()]);
+    let (remote, _) = call(&mut control, "mcp-remote", Message::ControlMcpUpsert(ControlMcpUpsert { server: json!({"name":"remote","kind":"remote","url":format!("http://localhost:{}/mcp",addr.port()),"headers":{"Authorization":"header-secret"}}) })).await;
+    assert!(remote.ok, "{:?}", remote.error); assert!(!serde_json::to_string(&remote).unwrap().contains("header-secret"));
+    let remote_id = remote.server.unwrap().id;
+    let (tested, _) = call(&mut control, "mcp-test", Message::ControlMcpTest(ControlMcpId { id:remote_id })).await;
+    assert!(tested.ok, "{:?}", tested.error); assert_eq!(serde_json::to_value(tested.tools.unwrap()).unwrap(), json!([{"name":"remote","description":"ok"}]));
+    fake.await.unwrap();
+    let (deleted, changes) = call(&mut control, "mcp-delete", Message::ControlMcpDelete(ControlMcpId { id:local.id })).await;
+    assert!(deleted.ok); assert_eq!(changes.last().unwrap().servers.len(), 1);
+    let (listed, _) = call(&mut control, "mcp-final", Message::ControlMcpList(ControlMcpList {})).await;
+    assert_eq!(listed.servers.unwrap().len(), 1);
+    let audit = store.list_audit().unwrap();
+    for action in ["mcp.upsert", "mcp.delete", "mcp.test"] { assert!(audit.iter().any(|e| e.actor == "control:control" && e.action == action), "{action}"); }
+    assert!(!format!("{audit:?}").contains("env-secret")); assert!(!format!("{audit:?}").contains("header-secret"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn control_email_accounts_crud_and_privacy() {
     use nova_proto::*;
     use serde_json::json;
