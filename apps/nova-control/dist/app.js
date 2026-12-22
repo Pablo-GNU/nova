@@ -31,7 +31,8 @@ let runningId = null, lastVersion = -1, localSeq = 0, sending = 0;
 let changingConversation = false, initialSnapshotReady = false, conversationUncertain = false, mutationEvents = [];
 let connectionState = 'Conectando';
 let syncRequested = false, syncing = false;
-let conversations = null;
+let conversations = null, attachments = null, currentConversationId = null;
+const attachmentNames = new Map();
 const seenAsks = new Set(), asksByAttention = new Map(), resolvedAttention = new Set();
 function attentionChanged(value) {
   const item = value && value.item;
@@ -116,14 +117,15 @@ function pairing(value) {
 }
 function controls() {
   input.disabled = !online || !initialSnapshotReady || changingConversation || conversationUncertain;
-  send.disabled = input.disabled;
+  send.disabled = input.disabled || (attachments && (!attachments.ready() || (sending && attachments.hasItems())));
+  if (attachments) attachments.setEnabled(!input.disabled && !sending);
   led.textContent = conversationUncertain ? `${connectionState} · Conversación incierta: elige Nueva o Retomar` : connectionState;
   stop.hidden = !runningId;
   stop.disabled = !runningId;
   if (conversations) conversations.update();
 }
 function canChangeConversation() {
-  return online && initialSnapshotReady && !runningId && !sending && !changingConversation && ![...turns.values()].some(turn => turn.own && ['pending', 'queued', 'running'].includes(turn.status)) && ![...asksByAttention.values()].some(ask => ask.busy);
+  return online && initialSnapshotReady && !runningId && !sending && !changingConversation && !(attachments && attachments.hasItems()) && ![...turns.values()].some(turn => turn.own && ['pending', 'queued', 'running'].includes(turn.status)) && ![...asksByAttention.values()].some(ask => ask.busy);
 }
 async function mutateConversation(name, args) {
   if (!canChangeConversation()) throw new Error('Espera a que termine la operación actual.');
@@ -134,12 +136,13 @@ async function mutateConversation(name, args) {
   try {
     snapshot = await invoke(name, args);
     if (!snapshot || !Array.isArray(snapshot.messages) || !Number.isSafeInteger(snapshot.transcript_version)) throw new Error('Respuesta de conversación inválida');
-    turns.clear(); ownIds.clear(); runningId = null; lastVersion = -1;
+    turns.clear(); ownIds.clear(); attachmentNames.clear(); runningId = null; lastVersion = -1;
     seenAsks.clear(); asksByAttention.clear();
     restoreMessages(snapshot.messages);
     lastVersion = snapshot.transcript_version;
     applied = true;
     conversationUncertain = false;
+    currentConversationId = snapshot.id || null;
     if (conversations?.setCurrentId) conversations.setCurrentId(snapshot.id);
   } catch (error) {
     conversationUncertain = true;
@@ -171,6 +174,11 @@ async function refreshConversation() {
       restoreMessages(snapshot.messages || []);
       lastVersion = snapshot.transcript_version;
       conversationUncertain = snapshot.conversation_uncertain === true;
+      if (currentConversationId !== (snapshot.conversation_id || null)) {
+        if (attachments?.hasItems()) attachments.clear();
+        attachmentNames.clear();
+      }
+      currentConversationId = snapshot.conversation_id || null;
       if (conversations?.setCurrentId) conversations.setCurrentId(snapshot.conversation_id);
       controls();
     }
@@ -178,6 +186,7 @@ async function refreshConversation() {
   finally { syncing = false; }
 }
 if (window.Conversations) conversations = window.Conversations.create({invoke, canChange: canChangeConversation, mutate: mutateConversation});
+if (window.Attachments) attachments = window.Attachments.create({conversation: () => currentConversationId, changed: controls});
 const settings = window.Settings ? window.Settings.create({invoke}) : null;
 window.settingsView = settings;
 if (settings) {
@@ -249,10 +258,11 @@ if (mic) {
 form.addEventListener('submit', async event => {
   event.preventDefault();
   const text = input.value.trim();
-  if (!online || !initialSnapshotReady || changingConversation || conversationUncertain || !text) return;
-  if (Comic.navigateQuestions?.(text)) { input.value = ''; return; }
+  if (!online || !initialSnapshotReady || changingConversation || conversationUncertain || !text || (attachments && (!attachments.ready() || (sending && attachments.hasItems())))) return;
+  const selectedAttachments = attachments ? attachments.items() : [];
+  if (!selectedAttachments.length && Comic.navigateQuestions?.(text)) { input.value = ''; return; }
   const command = window.Conversations && window.Conversations.classify(text);
-  if (command) {
+  if (command && !selectedAttachments.length) {
     if (!canChangeConversation()) return;
     input.value = '';
     if (command === 'new') await conversations.newConversation();
@@ -263,10 +273,12 @@ form.addEventListener('submit', async event => {
   sending++;
   controls();
   try {
-    const id = await invoke('chat_send', {text});
+    const id = await invoke('chat_send', {text, attachments: selectedAttachments.map(item => item.id)});
+    if (attachments) attachments.clear();
+    if (selectedAttachments.length) attachmentNames.set(id, selectedAttachments);
     ownIds.add(id);
     const turn = turns.get(id) || {id, status: 'pending'};
-    turn.user = text; turn.own = true;
+    turn.user = text; turn.own = true; turn.attachments = selectedAttachments;
     turns.set(id, turn);
     renderAll(id);
   } catch (error) {
@@ -330,6 +342,7 @@ function upsert(value) {
     if (message.role === 'user') {
       if (turn.user !== message.text) changed = true;
       turn.user = message.text;
+      turn.attachments = attachmentNames.get(message.chat_id) || message.attachments || turn.attachments;
     } else {
       if (message.local === true) { ownIds.add(message.chat_id); turn.own = true; }
       if (['queued', 'running', 'done'].includes(message.status)) {
@@ -372,7 +385,7 @@ function renderAll(followUserId = null) {
   const all = [...turns.values()];
   const last = latestVisibleTurn(all);
   for (const t of all) {
-    if (t.user) Comic.addHistory({who: 'user', text: t.own && t.status === 'queued' ? t.user + '\n⏳ en cola (' + t.position + ')' : t.user, ...(t.id === followUserId ? {followAfterLayout: true} : {})});
+    if (t.user) Comic.addHistory({who: 'user', attachments: t.attachments, text: t.own && t.status === 'queued' ? t.user + '\n⏳ en cola (' + t.position + ')' : t.user, ...(t.id === followUserId ? {followAfterLayout: true} : {})});
     if (t.assistant || (t.asks && t.asks.length)) {
       const asks = t.asks && t.asks.length ? {asks: t.asks, onAnswer: answerAsk} : {};
       if (t === last) Comic.setCurrent({text: t.assistant || '', streaming: t.status === 'running', ping: t.origin === 'push', ...asks});
@@ -450,6 +463,7 @@ async function init() {
   if (versions[1] === pairingEvents && snapshot.pairing) pairing(snapshot.pairing);
   if (versions[2] === connectionEvents && snapshot['conn-state']) connection(snapshot['conn-state']);
   initialSnapshotReady = true;
+  currentConversationId = snapshot.conversation_id || null;
   if (conversations?.setCurrentId) conversations.setCurrentId(snapshot.conversation_id);
   controls();
   if (syncRequested) void refreshConversation();

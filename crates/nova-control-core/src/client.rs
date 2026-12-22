@@ -472,6 +472,16 @@ impl ControlClient {
         text: &str,
         timeout_secs: Option<u64>,
     ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = ChatReply> + Send>> {
+        self.ask_with_attachments(text, timeout_secs, Vec::new()).await
+    }
+
+    /// Like `ask_with_turns`, with uploaded attachment transfer IDs.
+    pub async fn ask_with_attachments(
+        &self,
+        text: &str,
+        timeout_secs: Option<u64>,
+        attachments: Vec<String>,
+    ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = ChatReply> + Send>> {
         let (tx, rx) = mpsc::unbounded_channel();
         let Some((timeout, deadline)) = timeout_secs
             .unwrap_or(300)
@@ -505,7 +515,7 @@ impl ControlClient {
         } else {
             let request = Request {
                 id: Some(id),
-                message: Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(),
+                message: Message::ControlTextInput(nova_proto::ControlTextInput { attachments,
                     text: text.into(),
                     timeout_secs,
                 }),
@@ -1808,6 +1818,20 @@ mod tests {
             voice_epoch: watch::channel(Some(1)).1,
         };
         (client, rx, cancel_rx)
+    }
+
+    #[tokio::test]
+    async fn chat_transmits_attachments_and_legacy_chat_stays_empty() {
+        let (client, mut requests, _) = chat_test_client();
+        let _stream = client.ask_with_attachments("hola", None, vec!["file-1".into(), "file-2".into()]).await;
+        let request = requests.recv().await.unwrap();
+        let Message::ControlTextInput(input) = request.message else { panic!("expected text input") };
+        assert_eq!(input.text, "hola");
+        assert_eq!(input.attachments, vec!["file-1", "file-2"]);
+        let _legacy = client.ask_with_turns("antes", None).await;
+        let request = requests.recv().await.unwrap();
+        let Message::ControlTextInput(input) = request.message else { panic!("expected text input") };
+        assert!(input.attachments.is_empty());
     }
 
     #[tokio::test]

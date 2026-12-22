@@ -1043,14 +1043,14 @@ fn own_turn_reply(app: &tauri::AppHandle, id: u64, event: ChatEvent) -> bool {
 }
 
 #[tauri::command]
-pub async fn chat_send(app: tauri::AppHandle, text: String) -> Result<String, String> {
+pub async fn chat_send(app: tauri::AppHandle, text: String, attachments: Option<Vec<String>>) -> Result<String, String> {
     nova_control_app::validate_chat(&text).map_err(str::to_string)?;
     let client = client(&app)?;
     {
         let state = app.state::<Bridge>();
         state.chats.lock().unwrap().start_chat().map_err(str::to_string)?;
     }
-    let mut stream = client.ask_with_turns(&text, None).await;
+    let mut stream = client.ask_with_attachments(&text, None, attachments.unwrap_or_default()).await;
     let first = stream.next().await;
     let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
     let shared = first.as_ref().and_then(|reply| reply.turn_id);

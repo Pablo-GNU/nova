@@ -1,0 +1,63 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+class Element {
+  constructor() { this.children = []; this.handlers = {}; this.textContent = ''; this.disabled = false; this.dataset = {}; }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = nodes; }
+  addEventListener(name, fn) { this.handlers[name] = fn; }
+  setAttribute() {}
+  querySelector() { return new Element(); }
+  get classList() { return {toggle(){},add(){},remove(){}}; }
+}
+const button = new Element(), chips = new Element(), status = new Element();
+const nodes = {'chat-attach':button, 'chat-attachments':chips, 'chat-attach-status':status};
+const events = {}, calls = [], pending = [];
+let selected = [];
+const tauri = {dialog:{open:async options => { assert.equal(options.multiple, true); return selected; }}, event:{listen:async (name, fn) => {events[name] = fn;}}, core:{invoke:(name, args) => {calls.push([name,args]); return new Promise((resolve,reject) => pending.push({resolve,reject}));}}};
+const window = {__TAURI__:tauri, crypto:{randomUUID:(() => {let n=0; return () => 'upload-'+(++n);})()}};
+const document = {getElementById:id => nodes[id], createElement:() => new Element()};
+vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname, '../dist/attachments.js'), 'utf8'), {window,document,Promise,Array,String,Math});
+(async () => {
+  const view = window.Attachments.create({conversation:()=>'conv', changed:()=>{}});
+  view.setEnabled(true); await Promise.resolve();
+  selected = ['C:\\docs\\uno.pdf','/tmp/dos.png'];
+  await button.handlers.click();
+  assert.equal(chips.children.length,2); assert.equal(chips.children[0].children[0].textContent,'uno.pdf');
+  assert.equal(calls[0][0],'file_send'); assert.equal(calls[0][1].toKind,'core'); assert.equal(calls[0][1].conversation,'conv');
+  events['file-progress']({payload:{upload_id:calls[0][1].uploadId,sent:25,total:100}});
+  assert.equal(chips.children[0].children[1].value,25);
+  assert.equal(view.ready(),false);
+  chips.children[1].children[2].handlers.click(); assert.equal(chips.children.length,1);
+  pending[1].resolve('removed'); pending[0].resolve('transfer-1'); await new Promise(r=>setImmediate(r));
+  assert.equal(view.ready(),true); assert.deepEqual(Array.from(view.items(), x=>x.id),['transfer-1']);
+  selected = ['/a','/b','/c','/d']; await button.handlers.click();
+  assert.equal(chips.children.length,4); assert.match(status.textContent,/4/);
+  pending[2].reject(Error('file must be regular and at most 100 MiB')); pending[3].reject(Error('sin red')); pending[4].resolve('ok'); await new Promise(r=>setImmediate(r));
+  assert.equal(chips.children[1].children[3].textContent,'El archivo supera 100 MB');
+  assert.match(chips.children[2].children[3].textContent,/sin red/); assert.equal(view.ready(),false);
+  view.clear(); assert.equal(chips.children.length,0); assert.equal(view.ready(),true);
+  console.log('attachment chips, progress, removal, limits and errors passed');
+})().catch(error => {console.error(error); process.exitCode=1;});
+(async () => {
+  const ids = ['workspace','pairing','fingerprint','endpoint','chat-input','chat-send','chat-stop','chat-form','connection'];
+  const els = Object.fromEntries(ids.map(id => [id,new Element()]));
+  const doc = new Element(); doc.getElementById = id => els[id];
+  const calls = [], rendered = [], events = {};
+  let ready = false, cleared = 0;
+  const attach = {setEnabled(){}, ready:()=>ready, hasItems:()=>true, items:()=>[{id:'transfer-1',name:'uno.pdf'}], clear(){cleared++;}};
+  const win = new Element();
+  win.Attachments = {create:()=>attach};
+  win.Comic = Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','resetConversation','setState','setTheme','relayout','refreshAsks'].map(name => [name, (...args)=>rendered.push([name,...args])]));
+  win.__TAURI__ = {event:{listen:async(name,fn)=>{events[name]=fn;}},core:{invoke:async(name,args)=>{calls.push([name,args]); if(name==='bridge_snapshot') return {conversation_id:'conv',transcript_version:1,messages:[],pairing:{active:false},'conn-state':{state:'Conectado'}}; if(name==='chat_send') return 'turn-1';}}};
+  vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../dist/app.js'),'utf8'), {window:win,document:doc,localStorage:{getItem(){}},setTimeout,clearTimeout,console});
+  await new Promise(r=>setImmediate(r));
+  els['chat-input'].value = 'hola';
+  await els['chat-form'].handlers.submit({preventDefault(){}});
+  assert.equal(calls.filter(([name])=>name==='chat_send').length,0,'upload must finish before sending');
+  ready = true; await els['chat-form'].handlers.submit({preventDefault(){}});
+  const send = calls.find(([name])=>name==='chat_send');
+  assert.equal(send[1].text,'hola'); assert.deepEqual(Array.from(send[1].attachments),['transfer-1']);
+  assert.equal(cleared,1); assert(rendered.some(([name,arg])=>name==='addHistory' && arg.attachments?.[0]?.name==='uno.pdf'));
+  console.log('composer sends attachment IDs and renders names');
+})().catch(error => {console.error(error); process.exitCode=1;});
