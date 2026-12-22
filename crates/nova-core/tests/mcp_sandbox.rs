@@ -1,5 +1,5 @@
 use std::{collections::BTreeMap, process::Command};
-use nova_core::storage::{McpInput, McpStore, Store};
+use nova_core::storage::{McpInput, McpStore, Store, SCHEMA_VERSION};
 
 fn input() -> McpInput {
     McpInput { id: "one".into(), name: "example".into(), kind: "local".into(), description: "example".into(), enabled: true, command: Some("/usr/bin/env".into()), args: vec![], url: None, env: BTreeMap::from([("MCP_SECRET".into(), Some("sandbox-secret".into()))]), headers: BTreeMap::new(), network: true, binds: vec![], created_at: 1, updated_at: 1 }
@@ -88,7 +88,7 @@ fn read_only_store_rejects_missing_and_other_schema_versions_without_changes() {
     assert_eq!(store.list().unwrap().len(), 1);
     drop(read); drop(db);
     let raw = rusqlite::Connection::open(&path).unwrap();
-    for version in [11, 13] {
+    for version in [SCHEMA_VERSION - 1, SCHEMA_VERSION + 1] {
         raw.pragma_update(None, "user_version", version).unwrap();
         assert!(Store::open_read_only(&path).is_err());
         let actual: u32 = raw.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap(); assert_eq!(actual, version);
