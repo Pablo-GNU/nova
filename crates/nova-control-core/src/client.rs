@@ -1343,18 +1343,40 @@ impl Drop for ChatGuard {
     }
 }
 
-type FileWork = (String, Message, mpsc::UnboundedSender<(String, Message)>);
+#[derive(Debug)]
+enum FileWork {
+    Message(String, Message, mpsc::UnboundedSender<(String, Message)>),
+    EvictIdle,
+}
 
 // One blocking worker owns the receiver across reconnects, preserving arrival order
 // without sharing a potentially poisoned mutex between independently spawned jobs.
 fn start_file_receiver(mut receiver: crate::received::Receiver) -> mpsc::Sender<FileWork> {
-    start_file_worker(move |message| receiver.dispatch(message))
+    let worker = start_file_worker(move |message| match message {
+        Some(message) => Some(receiver.dispatch(message)),
+        None => { receiver.evict_idle(); None }
+    });
+    let weak = worker.downgrade();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let Some(worker) = weak.upgrade() else { break };
+            if worker.send(FileWork::EvictIdle).await.is_err() { break; }
+        }
+    });
+    worker
 }
 
-fn start_file_worker(mut dispatch: impl FnMut(Message) -> Message + Send + 'static) -> mpsc::Sender<FileWork> {
+fn start_file_worker(mut dispatch: impl FnMut(Option<Message>) -> Option<Message> + Send + 'static) -> mpsc::Sender<FileWork> {
     let (tx, mut rx) = mpsc::channel::<FileWork>(32);
     tokio::task::spawn_blocking(move || {
-        while let Some((reference, message, replies)) = rx.blocking_recv() {
+        while let Some(work) = rx.blocking_recv() {
+            let (reference, message, replies) = match work {
+                FileWork::Message(reference, message, replies) => (reference, message, replies),
+                FileWork::EvictIdle => { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(None))); continue; }
+            };
             let id = match &message {
                 Message::FileOffer(m) => m.transfer_id.clone(),
                 Message::FileChunk(m) => m.transfer_id.clone(),
@@ -1362,7 +1384,7 @@ fn start_file_worker(mut dispatch: impl FnMut(Message) -> Message + Send + 'stat
                 Message::FileCancel(m) => m.transfer_id.clone(),
                 _ => continue,
             };
-            let reply = file_dispatch_catching(id, || dispatch(message));
+            let reply = file_dispatch_catching(id, || dispatch(Some(message)).expect("file dispatch returned no reply"));
             let _ = replies.send((reference, reply));
         }
     });
@@ -1562,7 +1584,7 @@ async fn run(
                             Ok(Event::Message(env)) => {
                                 let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u128::from(u64::MAX)) as u64;
                                 if env.r#ref.is_none() && matches!(env.message, Message::FileOffer(_) | Message::FileChunk(_) | Message::FileDone(_) | Message::FileCancel(_)) {
-                                    if receiver.send((env.id, env.message, file_reply_tx.clone())).await.is_err() { break; }
+                                    if receiver.send(FileWork::Message(env.id, env.message, file_reply_tx.clone())).await.is_err() { break; }
                                     continue;
                                 }
                                 if let Message::FileStatus(status) = &env.message {
@@ -1730,7 +1752,7 @@ mod tests {
         let (replies, mut rx) = mpsc::unbounded_channel();
         for id in ["first", "second"] {
             let message = Message::FileDone(nova_proto::FileDone { transfer_id: id.into() });
-            worker.send((id.into(), message, replies.clone())).await.unwrap();
+            worker.send(FileWork::Message(id.into(), message, replies.clone())).await.unwrap();
         }
         let (reference, reply) = rx.recv().await.unwrap();
         assert_eq!(reference, "first");
