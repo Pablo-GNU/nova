@@ -82,7 +82,8 @@ const MIGRATIONS: &[&str] = &[
         received INTEGER NOT NULL DEFAULT 0,
         state TEXT NOT NULL CHECK(state IN ('receiving','received','delivering','delivered','failed','expired','cancelled')),
         error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-    );",
+    );
+    CREATE TABLE file_fetches (id TEXT PRIMARY KEY, node_id TEXT NOT NULL, to_kind TEXT NOT NULL, to_id TEXT, dest_path TEXT);", 
 ];
 
 const MIGRATION_1: &str = "

@@ -629,6 +629,11 @@ async fn start_with_hello_policy_and_announcements(
     let (desktop_tick, desktop_tick_rx) = watch::channel(Duration::from_secs(5));
     let scheduler_store = Arc::new(Mutex::new(Store::open(config.state_dir.join("core.db"))?));
     let schedule_wake = Arc::new(tokio::sync::Notify::new());
+    if let Ok(guard) = shared.lock() {
+        if let Err(error) = crate::services::file_store::FileStore::new(&guard.0, &config.state_dir).recover_deliveries() {
+            eprintln!("file recovery: {error}");
+        }
+    } else { eprintln!("file recovery: storage unavailable"); }
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
         let executor = super::scheduler::BrainExecutor {

@@ -23,7 +23,6 @@ impl<'a> FileStore<'a> {
         if !valid_file_party(&from) || !valid_file_party(to) || dest_path.is_some_and(|p| !valid_file_path(p)) { return Err("Metadatos de archivo inválidos".into()); }
         self.store.guard_write().map_err(|e| e.to_string())?;
         if self.find(transfer_id)?.is_some() { return Err("El identificador ya tiene otros metadatos".into()); }
-        self.store.conn.execute_batch("CREATE TABLE IF NOT EXISTS file_fetches (id TEXT PRIMARY KEY, node_id TEXT NOT NULL, to_kind TEXT NOT NULL, to_id TEXT, dest_path TEXT)").map_err(|e| e.to_string())?;
         self.store.conn.execute("INSERT INTO file_fetches (id,node_id,to_kind,to_id,dest_path) VALUES (?1,?2,?3,?4,?5)", params![transfer_id,node_id,kind(to.kind),to.id,dest_path]).map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -32,10 +31,7 @@ impl<'a> FileStore<'a> {
         if !valid_file_size(o.size) || !valid_file_name(&o.name) || !valid_file_sha256(&o.sha256) || !valid_file_party(&o.from) || !valid_file_party(&o.to) || o.from != sender { return Err("Metadatos de archivo inválidos".into()); }
         let mut normalized = o.clone();
         if sender.kind == FilePartyKind::Node {
-            let exists: bool = self.store.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_fetches')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-            let fetch: Option<(String, String, Option<String>, Option<String>)> = if exists {
-                self.store.conn.query_row("SELECT node_id,to_kind,to_id,dest_path FROM file_fetches WHERE id=?1", [&o.transfer_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|e| e.to_string())?
-            } else { None };
+            let fetch: Option<(String, String, Option<String>, Option<String>)> = self.store.conn.query_row("SELECT node_id,to_kind,to_id,dest_path FROM file_fetches WHERE id=?1", [&o.transfer_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|e| e.to_string())?;
             if let Some((node, to_kind, to_id, path)) = fetch {
                 if sender.id.as_deref() != Some(&node) || kind(o.to.kind) != to_kind || o.to.id != to_id || o.path != path { return Err(FORBIDDEN_OFFER.into()); }
             } else if o.to.kind == FilePartyKind::Node { return Err(FORBIDDEN_OFFER.into()); }
@@ -100,6 +96,11 @@ impl<'a> FileStore<'a> {
         self.store.guard_write().map_err(|e| e.to_string())?;
         fs::remove_file(self.path_of(id)?).map_err(|e| e.to_string())?;
         self.store.conn.execute("UPDATE file_transfers SET state='cancelled',updated_at=?2 WHERE id=?1",params![id,now()]).map_err(|e| e.to_string())?; Ok(())
+    }
+    pub fn recover_deliveries(&self) -> Result<(), String> {
+        self.store.guard_write().map_err(|e|e.to_string())?;
+        self.store.conn.execute("UPDATE file_transfers SET state='received' WHERE state='delivering'", []).map_err(|e|e.to_string())?;
+        Ok(())
     }
     pub fn pending_deliveries(&self, _now: i64) -> Result<Vec<Transfer>, String> {
         let mut stmt=self.store.conn.prepare("SELECT id FROM file_transfers WHERE state='received' AND to_kind != 'core' ORDER BY created_at,id").map_err(|e|e.to_string())?;
@@ -175,6 +176,13 @@ mod tests {
         s.done(id).unwrap(); o
     }
     #[test]
+    fn file_fetches_exist_in_migrated_schema() {
+        let db=Store::open_in_memory().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 13);
+        let count: i64=db.conn.query_row("SELECT count(*) FROM file_fetches", [], |r|r.get(0)).unwrap();
+        assert_eq!(count,0);
+    }
+    #[test]
     fn registered_fetch_requires_exact_sender_destination_and_path() {
         let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());
         let mut o=offer(b"x"); o.from=FileParty { kind:FilePartyKind::Node, id:Some("source".into()) }; o.to=FileParty { kind:FilePartyKind::Node, id:Some("dest".into()) }; o.path=Some("/tmp/right".into());
@@ -186,6 +194,15 @@ mod tests {
         assert!(s.get(&o.transfer_id).is_err()); assert!(!s.path_of(&o.transfer_id).unwrap().exists());
         assert_eq!(s.offer(&o,o.from.clone()).unwrap(),0); assert_eq!(s.get(&o.transfer_id).unwrap().offer,o);
         assert_eq!(s.offer(&o,o.from.clone()).unwrap(),0);
+    }
+    #[test]
+    fn file_store_recovers_interrupted_deliveries() {
+        let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());
+        received_file(&s,"interrupted",b"data"); received_file(&s,"pending",b"data");
+        s.begin_delivery("interrupted").unwrap();
+        s.recover_deliveries().unwrap();
+        assert_eq!(s.get("interrupted").unwrap().state,"received");
+        assert_eq!(s.pending_deliveries(now()).unwrap().len(),2);
     }
     #[test]
     fn delivery_chunks_retry_and_completion() {
