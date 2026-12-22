@@ -1499,6 +1499,16 @@ struct BrainSources {
     turns: crate::services::turns::TurnHub,
 }
 
+struct AbortScheduledTask(tokio::task::AbortHandle);
+impl Drop for AbortScheduledTask {
+    fn drop(&mut self) { self.0.abort(); }
+}
+
+#[cfg(not(test))]
+const SCHEDULED_SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const SCHEDULED_SETTLE_TIMEOUT: Duration = Duration::from_millis(100);
+
 impl super::scheduler::ScheduledBrain for BrainSources {
     fn ask(&self, message: String, timeout: Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, crate::brain::client::BrainError>> + Send + '_>> {
         let lease = self.turns.try_scheduled();
@@ -1506,15 +1516,19 @@ impl super::scheduler::ScheduledBrain for BrainSources {
         Box::pin(async move {
             let lease = lease.ok_or(crate::brain::client::BrainError::Busy)?;
             let client = client.ok_or(crate::brain::client::BrainError::Closed)?;
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 let _lease = lease;
                 let result = client.try_ask_when_idle(&message, timeout).await;
                 // A timed-out or preempted ask can leave the RPC run in progress.
-                while !client.settle(Duration::from_secs(60), false).await {}
+                if !client.settle(SCHEDULED_SETTLE_TIMEOUT, false).await {
+                    eprintln!("scheduler: el cerebro no terminó la ejecución programada en 60 s; se libera el turno para permitir reiniciar");
+                }
                 let answer = result?;
                 if answer.aborted { return Err(crate::brain::client::BrainError::Command("ejecución interrumpida".into())); }
                 Ok(answer.text)
-            }).await.map_err(|_| crate::brain::client::BrainError::Closed)?
+            });
+            let _guard = AbortScheduledTask(task.abort_handle());
+            task.await.map_err(|_| crate::brain::client::BrainError::Closed)?
         })
     }
 }
@@ -3854,6 +3868,34 @@ async fn forward_unwritten(
 
 #[cfg(test)]
 mod tests {
+    async fn scheduled_wedged_restart(cancel: bool) {
+        use super::*;
+        use crate::daemon::scheduler::ScheduledBrain;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (brain, fake) = tokio::io::duplex(8192);
+        let (read, write) = tokio::io::split(brain);
+        let client = crate::brain::client::BrainClient::new(read, write);
+        let (read, mut write) = tokio::io::split(fake);
+        let mut lines = BufReader::new(read).lines();
+        let (_tx, clients) = watch::channel(Some(client));
+        let restart = Arc::new(Notify::new());
+        let turns = crate::services::turns::TurnHub::new().with_settings(std::path::PathBuf::new(), restart.clone(), Arc::new(Notify::new()), clients.clone());
+        let sources = BrainSources { clients, client_override: Arc::new(Mutex::new(None)), restart: restart.clone(), status: watch::channel(crate::brain::supervisor::BrainStatus::Ready).1, fallback: watch::channel(None).0, model_transactions: Arc::new(tokio::sync::Semaphore::new(1)), model_panic: Arc::new(std::sync::atomic::AtomicBool::new(false)), turns: turns.clone() };
+        let mut task = tokio::spawn(async move { sources.ask("scheduled".into(), Duration::from_millis(50)).await });
+        let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        write.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+        turns.request_settings_restart();
+        assert!(tokio::time::timeout(Duration::from_millis(10), restart.notified()).await.is_err());
+        if cancel { task.abort(); assert!(task.await.unwrap_err().is_cancelled()); }
+        else { assert!(matches!(tokio::time::timeout(Duration::from_secs(1), &mut task).await.unwrap().unwrap(), Err(crate::brain::client::BrainError::Timeout))); }
+        tokio::time::timeout(Duration::from_secs(1), restart.notified()).await.expect("scheduled lease must release pending restart");
+    }
+
+    #[tokio::test]
+    async fn scheduled_wedged_settle_releases_restart() { scheduled_wedged_restart(false).await; }
+    #[tokio::test]
+    async fn scheduled_cancel_releases_restart() { scheduled_wedged_restart(true).await; }
+
     #[tokio::test]
     async fn scheduled_executor_defers_mcp_and_settings_restarts() {
         use super::*;
