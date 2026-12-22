@@ -1,0 +1,58 @@
+use std::{path::Path, time::Duration};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use nova_proto::{Envelope, FileChunk, FileDone, FilePartyKind, Message};
+use crate::{runtime::{Dispatch, DispatchRequest}, services::file_store::FileStore};
+use super::serve::{dispatch, Shared};
+
+async fn request(shared: &Shared, node: &str, message: Message) -> Result<Message, String> {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+    let task_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let kind = message.type_name().to_owned();
+    let envelope = Envelope::new(task_id.clone(), node, None, message);
+    let request = DispatchRequest { task_id, node_id:node.into(), kind, request_json:serde_json::to_string(&envelope).map_err(|e| e.to_string())?, queue_ttl_secs:None };
+    let result = dispatch(shared, request, envelope, "core").await.map_err(|e| e.to_string())?;
+    let mut subscriber = match (result.outcome, result.subscriber) { (Dispatch::Deliver(_), Some(rx)) => rx, _ => return Err("offline".into()) };
+    match tokio::time::timeout(Duration::from_secs(30), subscriber.recv()).await {
+        Ok(Some(reply)) => Ok(reply.message), Ok(None) => Err("offline".into()), Err(_) => Err("timeout".into()),
+    }
+}
+
+pub(crate) async fn deliver_to_node(shared: &Shared, state_dir: &Path, transfer_id: &str) -> Result<String, String> {
+    let offer = {
+        let guard = shared.lock().map_err(|_| "storage unavailable".to_string())?;
+        let store = FileStore::new(&guard.0, state_dir);
+        let transfer = store.get(transfer_id)?;
+        if transfer.offer.to.kind != FilePartyKind::Node { return Err("not a node destination".into()); }
+        store.begin_delivery(transfer_id)?;
+        transfer.offer
+    };
+    let result = async {
+        let node = offer.to.id.as_deref().ok_or("missing node")?;
+        let mut offset = match request(shared, node, Message::FileOffer(offer.clone())).await? {
+            Message::FileAccept(a) if a.transfer_id == transfer_id && a.offset <= offer.size => a.offset,
+            Message::FileReject(r) if r.transfer_id == transfer_id => return Err(r.message),
+            _ => return Err("invalid file offer reply".into()),
+        };
+        while offset < offer.size {
+            let bytes = {
+                let guard = shared.lock().map_err(|_| "storage unavailable".to_string())?;
+                FileStore::new(&guard.0, state_dir).delivery_chunk(transfer_id, offset)?.0
+            };
+            let next = offset + bytes.len() as u64;
+            match request(shared, node, Message::FileChunk(FileChunk { transfer_id:transfer_id.into(), offset, data:STANDARD.encode(bytes) })).await? {
+                Message::FileAck(a) if a.transfer_id == transfer_id && a.offset == next => offset = next,
+                Message::FileReject(r) if r.transfer_id == transfer_id => return Err(r.message),
+                _ => return Err("invalid file chunk reply".into()),
+            }
+        }
+        match request(shared, node, Message::FileDone(FileDone { transfer_id:transfer_id.into() })).await? {
+            Message::FileResult(r) if r.transfer_id == transfer_id && r.ok => r.path.ok_or_else(|| "missing destination path".into()),
+            Message::FileResult(r) if r.transfer_id == transfer_id => Err(r.error.unwrap_or_else(|| "delivery failed".into())),
+            _ => Err("invalid file result".into()),
+        }
+    }.await;
+    let guard = shared.lock().map_err(|_| "storage unavailable".to_string())?;
+    let store = FileStore::new(&guard.0, state_dir);
+    match result { Ok(path) => { store.delivered(transfer_id, &path)?; Ok(path) }, Err(error) => { store.delivery_failed(transfer_id, &error)?; Err(error) } }
+}

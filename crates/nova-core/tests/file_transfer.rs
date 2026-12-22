@@ -37,6 +37,64 @@ async fn call_as(link: &mut nova_link::Session, peer: &str, id: &str, message: M
 fn offer(id: &str, data: &[u8]) -> FileOffer {
     FileOffer { transfer_id:id.into(), name:"test.pdf".into(), size:data.len() as u64, sha256:format!("{:x}", Sha256::digest(data)), mime:"application/pdf".into(), from:FileParty { kind:FilePartyKind::Control, id:Some("control".into()) }, to:FileParty { kind:FilePartyKind::Core, id:None }, path:None, conversation:None }
 }
+async fn connect_node(tmp: &tempfile::TempDir, store: &Store, server: &serve::ServeHandle) -> nova_link::Session {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let ca = Ca::load(&tmp.path().join("state/ca")).unwrap();
+    let key = PkiKey::generate().unwrap();
+    let cert = ca.issue_client(&key.csr_der().unwrap(), "node", nova_pki::Role::Node, now).unwrap();
+    store.insert_node(&Node { id:"node".into(), display_name:"node".into(), parent_id:None, os:"linux".into(), user:"u".into(), host:"h".into(), fingerprint:key.spki_fingerprint(), role:Role::Node, status:NodeStatus::Offline, bound_at:now, last_seen:None, client_version:None, inventory_json:None }).unwrap();
+    store.insert_certificate(&Certificate { serial:cert.serial.clone(), node_id:"node".into(), role:Role::Node, fingerprint:key.spki_fingerprint(), bundle_sent_at:Some(now), not_before:cert.not_before, not_after:cert.not_after, revoked_at:None, revoke_reason:None }).unwrap();
+    let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+    let dial = Dialer::new(server.local_addr.to_string(), "127.0.0.1", Arc::new(tls), nova_link::Config::new("node"));
+    let hello = Hello { node_id:"node".into(), client_version:"1".into(), protocol_version:1, os:"linux".into(), child_nodes:vec![], protocol_minor:PROTOCOL_MINOR, app:None, capabilities:None };
+    dial.connect(&hello, Some(1)).await.unwrap().0
+}
+
+async fn node_delivery(reject: bool) {
+    let (tmp, store, server, mut control) = fixture().await;
+    let mut node = connect_node(&tmp, &store, &server).await;
+    let receiver = tokio::spawn(async move {
+        let mut chunks = Vec::new();
+        loop {
+            let envelope = match tokio::time::timeout(Duration::from_secs(5), node.next()).await.unwrap().unwrap() { Event::Message(e) => e, _ => continue };
+            let reply = match envelope.message {
+                Message::FileOffer(o) if reject => Message::FileReject(FileReject { transfer_id:o.transfer_id, code:"rejected".into(), message:"no".into() }),
+                Message::FileOffer(o) => Message::FileAccept(FileAccept { transfer_id:o.transfer_id, offset:0 }),
+                Message::FileChunk(c) => { let bytes = STANDARD.decode(&c.data).unwrap(); assert_eq!(c.offset as usize, chunks.iter().map(Vec::len).sum::<usize>()); let offset = c.offset + bytes.len() as u64; chunks.push(bytes); Message::FileAck(FileAck { transfer_id:c.transfer_id, offset }) },
+                Message::FileDone(d) => Message::FileResult(FileResult { transfer_id:d.transfer_id, ok:true, path:Some("/destination/test.pdf".into()), error:None }),
+                _ => continue,
+            };
+            let done = reject || matches!(reply, Message::FileResult(_));
+            node.send(&Envelope::new("node-reply", "node", Some(envelope.id), reply)).await.unwrap();
+            if done { return chunks; }
+        }
+    });
+    let data: Vec<u8> = (0..600*1024).map(|i| (i % 251) as u8).collect();
+    let mut o = offer("node-delivery", &data); o.to = FileParty { kind:FilePartyKind::Node, id:Some("node".into()) };
+    assert!(matches!(call(&mut control, "offer-node", Message::FileOffer(o)).await, Message::FileAccept(_)));
+    for (i, chunk) in data.chunks(MAX_FILE_CHUNK_SIZE).enumerate() {
+        assert!(matches!(call(&mut control, &format!("upload-{i}"), Message::FileChunk(FileChunk { transfer_id:"node-delivery".into(), offset:(i*MAX_FILE_CHUNK_SIZE) as u64, data:STANDARD.encode(chunk) })).await, Message::FileAck(_)));
+    }
+    assert!(matches!(call(&mut control, "finish-node", Message::FileDone(FileDone { transfer_id:"node-delivery".into() })).await, Message::FileResult(FileResult { ok:true, .. })));
+    let chunks = receiver.await.unwrap();
+    if !reject { assert_eq!(chunks.len(), 3); assert_eq!(chunks.concat(), data); }
+    let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    let expected = if reject { "received" } else { "delivered" };
+    tokio::time::timeout(Duration::from_secs(5), async { loop { let state: String = db.query_row("SELECT state FROM file_transfers WHERE id='node-delivery'", [], |r| r.get(0)).unwrap(); if state == expected { break; } tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+    assert_eq!(tmp.path().join("state/files/node-delivery.part").exists(), reject);
+    if !reject {
+        let persisted: i64 = db.query_row("SELECT count(*) FROM tasks WHERE kind='file.chunk' AND instr(request_json, ?1) > 0", [STANDARD.encode(&data[..MAX_FILE_CHUNK_SIZE])], |r| r.get(0)).unwrap();
+        assert_eq!(persisted, 0, "delivered file content must not remain in task records");
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn delivers_control_upload_to_node() { node_delivery(false).await; }
+
+#[tokio::test]
+async fn rejected_node_delivery_returns_to_received() { node_delivery(true).await; }
+
 #[tokio::test]
 async fn upload_and_rejections() {
     let (tmp, _store, server, mut link) = fixture().await;

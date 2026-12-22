@@ -252,6 +252,16 @@ pub(crate) async fn dispatch(
             storage::Error::InvalidState("dispatch request and envelope differ".into()).into(),
         );
     }
+    // File payloads are transient: dispatch must never persist chunk content in task records.
+    let mut request = request;
+    if let Message::FileChunk(_) = &envelope.message {
+        if request.queue_ttl_secs.is_some() {
+            return Err(storage::Error::InvalidState("file chunks cannot be queued".into()).into());
+        }
+        let mut redacted = envelope.clone();
+        if let Message::FileChunk(chunk) = &mut redacted.message { chunk.data.clear(); }
+        request.request_json = serde_json::to_string(&redacted)?;
+    }
     let (mut outcome, mut subscriber, sender, mut cancellation, send_timeout, session_node) = {
         let mut guard = shared
             .lock()
@@ -631,6 +641,28 @@ async fn start_with_hello_policy_and_announcements(
         };
         let executor = ScheduledDelivery { executor, shared: shared.clone() };
         tasks.spawn(super::scheduler::run(scheduler_store, Arc::new(executor), shutdown.clone(), schedule_wake.clone()));
+        let file_shared = shared.clone();
+        let file_dir = config.state_dir.clone();
+        let mut file_shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(60), Duration::from_secs(60));
+            loop {
+                tokio::select! {
+                    _ = file_shutdown.changed() => break,
+                    _ = tick.tick() => {
+                        let pending = if let Ok(guard) = file_shared.lock() {
+                            let store = crate::services::file_store::FileStore::new(&guard.0, &file_dir);
+                            if let Err(error) = store.expire(now(), 86400) { eprintln!("file expiry: {error}"); }
+                            match store.pending_deliveries(now()) { Ok(pending) => pending, Err(error) => { eprintln!("file retry: {error}"); Vec::new() } }
+                        } else { Vec::new() };
+                        for transfer in pending.into_iter().filter(|t| t.offer.to.kind == nova_proto::FilePartyKind::Node) {
+                            let shared = file_shared.clone(); let dir = file_dir.clone();
+                            tokio::spawn(async move { let _ = super::file_ops::deliver_to_node(&shared, &dir, &transfer.offer.transfer_id).await; });
+                        }
+                    }
+                }
+            }
+        });
         let maintenance_shared = shared.clone();
         let mut maintenance_shutdown = shutdown.clone();
         tasks.spawn(async move {
@@ -1104,13 +1136,23 @@ fn file_request(shared: &Shared, dir: &std::path::Path, sender: nova_proto::File
             _ => unreachable!(),
         })
     };
-    operation().unwrap_or_else(|e| match message {
+    let reply = operation().unwrap_or_else(|e| match message {
         Message::FileOffer(v) => reject(&v.transfer_id, e),
         Message::FileChunk(v) => reject(&v.transfer_id, e),
         Message::FileDone(v) => result(&v.transfer_id, Some(e)),
         Message::FileCancel(v) => result(&v.transfer_id, Some(e)),
         _ => unreachable!(),
-    })
+    });
+    if let (Message::FileDone(done), Message::FileResult(response)) = (message, &reply) {
+        if response.ok {
+            let is_node = shared.lock().ok().and_then(|guard| crate::services::file_store::FileStore::new(&guard.0, dir).get(&done.transfer_id).ok()).is_some_and(|t| t.offer.to.kind == nova_proto::FilePartyKind::Node);
+            if is_node {
+                let shared = shared.clone(); let dir = dir.to_owned(); let id = done.transfer_id.clone();
+                tokio::spawn(async move { let _ = super::file_ops::deliver_to_node(&shared, &dir, &id).await; });
+            }
+        }
+    }
+    reply
 }
 
 fn is_file_request(message: &Message) -> bool {
@@ -1909,7 +1951,7 @@ async fn connection(
                         }
                         if let Some(task_id) = &e.r#ref {
                             if guard.0.get_task(task_id).is_ok_and(|task| task.node_id == e.node && (!matches!(&e.message, Message::InventoryReport(_)) || task.kind == "inventory.request")) {
-                                let terminal = matches!(&e.message, Message::ExecResult(_) | Message::FsStatResult(_) | Message::Error(_) | Message::SessionListResult(_) | Message::SessionOpenResult(_) | Message::SessionSendResult(_) | Message::SessionReadResult(_) | Message::SessionAnswerResult(_) | Message::SessionAnswerVerifiedResult(_) | Message::SessionCloseResult(_) | Message::DesktopResult(_) | Message::DesktopScreenshotResult(_) | Message::DesktopExecResult(_))
+                                let terminal = matches!(&e.message, Message::ExecResult(_) | Message::FsStatResult(_) | Message::Error(_) | Message::SessionListResult(_) | Message::SessionOpenResult(_) | Message::SessionSendResult(_) | Message::SessionReadResult(_) | Message::SessionAnswerResult(_) | Message::SessionAnswerVerifiedResult(_) | Message::SessionCloseResult(_) | Message::DesktopResult(_) | Message::DesktopScreenshotResult(_) | Message::DesktopExecResult(_) | Message::FileAccept(_) | Message::FileReject(_) | Message::FileAck(_) | Message::FileResult(_))
                                     || matches!(&e.message, Message::FsResult(result) if result.last)
                                     || (matches!(&e.message, Message::InventoryReport(_)) && guard.0.get_task(task_id).is_ok_and(|task| task.kind == "inventory.request"));
                                 if terminal && matches!(result, Ok(false)) {
@@ -3569,6 +3611,10 @@ fn child_allowed(store: &Store, parent: &str, envelope: &Envelope) -> storage::R
             | Message::DesktopScreenshotResult(_)
             | Message::DesktopExecStream(_)
             | Message::DesktopExecResult(_)
+            | Message::FileAccept(_)
+            | Message::FileReject(_)
+            | Message::FileAck(_)
+            | Message::FileResult(_)
             | Message::Error(_)
     ) {
         return Ok(false);
@@ -3832,7 +3878,11 @@ fn process_inbound_authorized(
         | Message::SessionReadResult(_)
         | Message::SessionAnswerResult(_)
         | Message::SessionAnswerVerifiedResult(_)
-        | Message::SessionCloseResult(_) => (storage::TaskState::Done, None, serde_json::json!({})),
+        | Message::SessionCloseResult(_)
+        | Message::FileAccept(_)
+        | Message::FileAck(_) => (storage::TaskState::Done, None, serde_json::json!({})),
+        Message::FileReject(_) => (storage::TaskState::Failed, None, serde_json::json!({})),
+        Message::FileResult(result) => (if result.ok { storage::TaskState::Done } else { storage::TaskState::Failed }, None, serde_json::json!({})),
         Message::DesktopResult(result) => (if result.ok { storage::TaskState::Done } else { storage::TaskState::Failed }, None, serde_json::json!({})),
         Message::DesktopScreenshotResult(_) => (storage::TaskState::Done, None, serde_json::json!({})),
         Message::DesktopExecResult(result) => (if result.result.exit_code == Some(0) && !result.result.timed_out && !result.result.cancelled { storage::TaskState::Done } else { storage::TaskState::Failed }, result.result.exit_code, serde_json::json!({})),
@@ -3860,6 +3910,13 @@ fn process_inbound_authorized(
             || task.state != storage::TaskState::Running
             || (envelope.message.type_name().starts_with("session.")
                 && format!("{}.result", task.kind) != envelope.message.type_name())
+            || match &envelope.message {
+                Message::FileAccept(_) => task.kind != "file.offer",
+                Message::FileReject(_) => task.kind != "file.offer" && task.kind != "file.chunk",
+                Message::FileAck(_) => task.kind != "file.chunk",
+                Message::FileResult(_) => task.kind != "file.done",
+                _ => false,
+            }
         {
             eprintln!("node {node}: task {task_id} not owned or not running");
             return Ok(false);

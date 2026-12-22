@@ -1,4 +1,5 @@
 pub mod init;
+mod file_ops;
 #[cfg(unix)]
 mod desktop_ops;
 pub mod operator;
