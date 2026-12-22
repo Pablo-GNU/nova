@@ -3107,7 +3107,8 @@ async fn control_chat(
     let mut message = input.text.clone();
     let mut images = Vec::new();
     if !input.attachments.is_empty() {
-        let invalid = || { let _ = sender.send(send(ControlTextReplyKind::Error, None, None, None, Some("invalid".into()), Some("Adjunto no válido".into()))); };
+        // TurnSender::send enqueues synchronously (services/turns.rs:116).
+        let invalid = || { if let Err(e) = sender.send(send(ControlTextReplyKind::Error, None, None, None, Some("invalid".into()), Some("Adjunto no válido".into()))) { eprintln!("control: no se pudo enviar el rechazo del adjunto: {e:?}"); } };
         let valid = shared.lock().ok().is_some_and(|guard| {
             let files = crate::services::file_store::FileStore::new(&guard.0, state_dir);
             let mut ids = std::collections::HashSet::new();
