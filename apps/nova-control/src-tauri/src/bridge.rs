@@ -84,6 +84,67 @@ pub async fn email_test(app: tauri::AppHandle, id: String) -> Result<Value, Stri
     Ok(json!(client(&app)?.email_test(&id).await.map_err(|e| e.to_string())?))
 }
 
+fn files_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("files"))
+}
+
+fn file_mime(path: &std::path::Path) -> &'static str {
+    match path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "pdf" => "application/pdf", "png" => "image/png", "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif", "webp" => "image/webp", "svg" => "image/svg+xml",
+        "txt" => "text/plain", "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel", "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint", "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
+}
+
+fn received_snapshot(app: &tauri::AppHandle) -> Result<Value, String> {
+    let dir = files_dir(app)?;
+    let snapshot = client(app).map(|c| c.received_files_snapshot()).unwrap_or_default();
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".nova-") && (name.ends_with(".novapart") || name.ends_with(".novapart.json")) { continue; }
+        let meta = entry.metadata().map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_file() { continue; }
+        let path = entry.path();
+        let saved = snapshot.iter().find(|f| f.path == path);
+        let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or_default();
+        files.push(json!({"name": name, "size": meta.len(), "path": path, "mime": saved.map(|f| f.mime.as_str()).unwrap_or_else(|| file_mime(&path)), "mtime": modified, "received_at": saved.map(|f| f.received_at).unwrap_or(modified), "transfer_id": saved.map(|f| &f.transfer_id), "from": saved.map(|f| &f.from)}));
+    }
+    files.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(json!(files))
+}
+
+#[tauri::command]
+pub async fn file_send(app: tauri::AppHandle, path: String, to_kind: String, to_id: Option<String>, dest_path: Option<String>, conversation: Option<String>, upload_id: String) -> Result<String, String> {
+    let to = serde_json::from_value(json!({"kind":to_kind, "id":to_id})).map_err(|e| format!("Destino inválido: {e}"))?;
+    client(&app)?.send_file(std::path::Path::new(&path), to, dest_path, conversation, |sent, total| {
+        let _ = app.emit("file-progress", json!({"upload_id":upload_id, "sent":sent, "total":total}));
+    }).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn files_received(app: tauri::AppHandle) -> Result<Value, String> { received_snapshot(&app) }
+
+#[tauri::command]
+pub fn files_outgoing(app: tauri::AppHandle) -> Result<Value, String> {
+    Ok(json!(client(&app)?.outgoing_snapshot()))
+}
+
+#[tauri::command]
+pub fn file_delete(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let root = files_dir(&app)?.canonicalize().map_err(|e| e.to_string())?;
+    let target = std::path::Path::new(&path).canonicalize().map_err(|e| e.to_string())?;
+    if !target.starts_with(&root) || !target.is_file() { return Err("Ruta fuera del directorio de archivos".into()); }
+    std::fs::remove_file(target).map_err(|e| e.to_string())?;
+    publish(&app, "files-received-changed", received_snapshot(&app)?);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn schedule_list(app: tauri::AppHandle) -> Result<Value, String> {
     let mut result = json!(client(&app)?.schedule_list().await.map_err(|e| e.to_string())?);
@@ -477,7 +538,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     publish(&app, "pairing", json!({"active":false}));
     let (alternative, _) = alternative_or_warning();
     let client = Arc::new(
-        ControlClient::connect_with_alternative(&dir, alternative.as_deref())
+        ControlClient::connect_with_config(&dir, nova_control_core::ClientConfig { alternative, files_dir: Some(files_dir(&app)?) })
             .await
             .map_err(|e| e.to_string())?,
     );
@@ -486,6 +547,8 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let mut schedule = client.subscribe_schedule();
     let mut email = client.subscribe_email();
     let mut mcp = client.subscribe_mcp();
+    let mut received = client.subscribe_received_files();
+    let mut outgoing = client.subscribe_outgoing();
     let mut pushes = client.subscribe_chat_push();
     let mut turns = client.subscribe_turns();
     let mut conversations = client.subscribe_conversation();
@@ -510,6 +573,24 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             previous = snapshot.pending.iter().map(|request| request.request_id).collect::<HashSet<_>>();
             publish(&handle, "desktop-changed", json!(snapshot));
             if desktop.changed().await.is_err() { break; }
+        }
+    });
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            received.borrow_and_update();
+            match received_snapshot(&handle) {
+                Ok(snapshot) => publish(&handle, "files-received-changed", snapshot),
+                Err(error) => eprintln!("No se pudieron leer los archivos recibidos: {error}"),
+            }
+            if received.changed().await.is_err() { break; }
+        }
+    });
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            publish(&handle, "files-outgoing-changed", json!(outgoing.borrow_and_update().clone()));
+            if outgoing.changed().await.is_err() { break; }
         }
     });
     let handle = app.clone();

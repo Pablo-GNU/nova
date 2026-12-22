@@ -341,6 +341,10 @@ pub fn run() {
             bridge::email_upsert,
             bridge::email_delete,
             bridge::email_test,
+            bridge::file_send,
+            bridge::files_received,
+            bridge::files_outgoing,
+            bridge::file_delete,
             bridge::schedule_list,
             bridge::schedule_upsert,
             bridge::schedule_delete,
@@ -379,7 +383,10 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)));
     let builder = builder.plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            std::fs::create_dir_all(app.path().app_data_dir()?.join("files"))?;
             #[cfg(windows)]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
