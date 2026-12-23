@@ -307,50 +307,7 @@ async fn expired_original_reopens_dials_and_promotes() {
         vec![cert]
     );
 }
-#[tokio::test]
-async fn discard_restores_bound_and_accepts_another_renewal() {
-    let f = Fixture::new(now() - 3600).await;
-    let bound = f.read("bound.json");
-    f.stage();
-    let token = f
-        .client
-        .dial_credentials()
-        .unwrap()
-        .unwrap()
-        .pending
-        .unwrap();
-    assert!(f.client.discard_renewal(&token).unwrap());
-    assert_eq!(f.read("bound.json"), bound);
-    f.assert_fallback();
-    let cert = f.stage();
-    assert_eq!(
-        f.client
-            .dial_credentials()
-            .unwrap()
-            .unwrap()
-            .credentials
-            .client_cert_chain,
-        vec![cert]
-    );
-}
-#[tokio::test]
-async fn discard_refuses_when_original_expired() {
-    let f = Fixture::new(now() - 31 * 86400).await;
-    f.stage();
-    let raw = f.read("renewal.json");
-    let bound = f.read("bound.json");
-    let token = f
-        .client
-        .dial_credentials()
-        .unwrap()
-        .unwrap()
-        .pending
-        .unwrap();
-    assert!(!f.client.discard_renewal(&token).unwrap());
-    assert_eq!(f.read("renewal.json"), raw);
-    assert_eq!(f.read("bound.json"), bound);
-}
-async fn stale_token(promote: bool) {
+async fn stale_token() {
     let f = Fixture::new(now() - 3600).await;
     f.stage();
     let token = f
@@ -363,22 +320,13 @@ async fn stale_token(promote: bool) {
     f.stage();
     let bound = f.read("bound.json");
     let pending = f.read("renewal.json");
-    assert!(!if promote {
-        f.client.promote_renewal(&token)
-    } else {
-        f.client.discard_renewal(&token)
-    }
-    .unwrap());
+    assert!(!f.client.promote_renewal(&token).unwrap());
     assert_eq!(f.read("bound.json"), bound);
     assert_eq!(f.read("renewal.json"), pending);
 }
 #[tokio::test]
 async fn stale_promote_token_changes_nothing() {
-    stale_token(true).await;
-}
-#[tokio::test]
-async fn stale_discard_token_changes_nothing() {
-    stale_token(false).await;
+    stale_token().await;
 }
 #[cfg(unix)]
 #[tokio::test]
@@ -433,7 +381,6 @@ async fn reset_removes_pending_and_unbound_renewal_operations_are_safe() {
     assert!(f.client.store_renewal(&bundle, &req.nonce).is_err());
     assert!(f.client.dial_credentials().unwrap().is_none());
     assert!(!f.client.promote_renewal(&token).unwrap());
-    assert!(!f.client.discard_renewal(&token).unwrap());
     let f = Fixture::new(now() - 3600).await;
     f.stage();
     PairingClient::reset_dir(f.dir.path(), App::Client).unwrap();

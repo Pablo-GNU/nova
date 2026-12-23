@@ -187,5 +187,5 @@ async fn refused_staged_certificate_falls_back() {
     let mut session = tokio::time::timeout(Duration::from_millis(900), f.accept()).await.expect("fallback must not back off");
     assert_eq!(session.peer().unwrap().serial.as_deref(), Some(f.old_serial.as_str()));
     session.serve_hello(&HelloPolicy::default()).await.unwrap();
-    assert!(!f.dir.path().join("renewal.json").exists());
+    assert!(f.dir.path().join("renewal.json").exists());
 }

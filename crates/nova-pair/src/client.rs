@@ -133,7 +133,7 @@ pub struct DialCredentials {
     pub credentials: BoundCredentials,
     /// Certificate expiry as UTC Unix seconds.
     pub not_after: i64,
-    /// Token to promote or discard after a definitive result, if pending was selected.
+    /// Token to promote or set aside after a definitive result, if pending was selected.
     pub pending: Option<RenewalToken>,
 }
 
@@ -646,25 +646,19 @@ impl PairingClient {
         Ok(true)
     }
 
-    /// Discard a refused snapshot only if the previous certificate is still valid.
-    pub fn discard_renewal(&self, token: &RenewalToken) -> Result<bool, PairError> {
+    /// Read the bound credentials only if the exact pending snapshot still exists.
+    pub(crate) fn bound_for_pending(&self, token: &RenewalToken) -> Result<Option<DialCredentials>, PairError> {
         let _gate = gate(&self.0.lock);
         let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
         self.reload(&mut g)?;
-        let Phase::Bound(bound) = &g.phase else {
-            return Ok(false);
-        };
-        if expiry(bound)? <= now() {
-            return Ok(false);
-        }
-        let Some((raw, _)) = pending(&self.0.dir, &g.key, self.0.app, bound) else {
-            return Ok(false);
-        };
-        if nova_pki::sha384_hex(&raw) != token.0 {
-            return Ok(false);
-        }
-        std::fs::remove_file(self.0.dir.join(PENDING_FILE))?;
-        Ok(true)
+        let Phase::Bound(bound) = &g.phase else { return Ok(None) };
+        let Some((raw, _)) = pending(&self.0.dir, &g.key, self.0.app, bound) else { return Ok(None) };
+        if nova_pki::sha384_hex(&raw) != token.0 { return Ok(None) }
+        Ok(Some(DialCredentials {
+            credentials: credentials(bound, &g.key)?,
+            not_after: expiry(bound)?,
+            pending: None,
+        }))
     }
 
     /// SHA-384 of the public key (`nova-client fingerprint`).

@@ -2,7 +2,7 @@
 
 ## Certificate renewal
 
-A paired client checks for renewal on connection and hourly, with jitter, when its certificate approaches expiry. A renewed certificate is staged without interrupting the session and becomes the bound certificate only after core accepts it on a later connection. A refused staged certificate falls back to the previous valid certificate; network errors retain it for retry. Deploy renewal-capable core first; older protocol peers continue without renewal. Equipment offline until its certificate expires must be paired again.
+A paired client checks for renewal on connection and hourly, with jitter, when its certificate approaches expiry. A renewed certificate is staged without interrupting the session and becomes the bound certificate only after core accepts it on a later connection. A refused staged certificate is kept and set aside in memory while the previous certificate remains valid; a replacement is requested after the retry delay. If the old certificate expires first, the kept certificate is tried again. Network errors retain it for retry. Deploy renewal-capable core first; older protocol peers continue without renewal. Equipment offline until its certificate expires must be paired again.
 
 ## Local CLI
 

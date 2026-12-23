@@ -20,12 +20,13 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self { Self::with_age(11).await }
-    async fn with_age(days: i64) -> Self {
+    async fn with_age(days: i64) -> Self { Self::with_issued(now() - days * 86400).await }
+    async fn with_issued(issued: i64) -> Self {
         let t = now();
         let dir = tempfile::tempdir().unwrap();
         let client = PairingClient::open(dir.path(), App::Client, ClientInfo { name: "node".into(), os: "test".into(), user: "test".into() }).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ca = nova_pki::Ca::generate(t - 12 * 86400).unwrap();
+        let ca = nova_pki::Ca::generate(issued.min(t - 12 * 86400) - 86400).unwrap();
         let key = nova_pki::PkiKey::generate().unwrap();
         let server = ca.issue_server(&["127.0.0.1".into()], &key, t).unwrap();
         let tls = nova_pki::server_config(ca.cert_der(), vec![server.der.into()], &key).unwrap();
@@ -37,7 +38,6 @@ impl Fixture {
         let mut bundle = Bundle { node_id: "node".into(), role: "node".into(), nonce: contact.hello.nonce.clone(), core_addrs: vec![listener.local_addr().unwrap().to_string()], ca_cert: hex(ca.cert_der()), client_cert: hex(&initial.der) };
         contact.send_bundle(&bundle.sign(&ca).unwrap()).await.unwrap();
         pairing.wait().await;
-        let issued = t - days * 86400;
         let old = ca.issue_client(&csr, "node", App::Client.role(), issued).unwrap();
         bundle.client_cert = hex(&old.der);
         std::fs::write(dir.path().join("bound.json"), serde_json::to_vec(&serde_json::json!({"bound_at": issued, "signed": bundle.sign(&ca).unwrap()})).unwrap()).unwrap();
@@ -107,7 +107,36 @@ async fn refused_pending_certificate_falls_back() {
     let mut session = f.accept().await;
     assert_eq!(session.peer().unwrap().serial.as_deref(), Some(old.as_str()));
     session.serve_hello(&HelloPolicy::default()).await.unwrap();
-    assert!(!f.dir.path().join("renewal.json").exists());
+    assert!(f.dir.path().join("renewal.json").exists());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn not_enrolled_pending_survives_old_expiry_and_is_promoted() {
+    let f = Fixture::with_issued(now() - 30 * 86400 + 8).await;
+    let pending = f.stage();
+    let before = std::fs::read(f.dir.path().join("renewal.json")).unwrap();
+    let key = nova_pki::PkiKey::generate().unwrap();
+    let server = f.ca.issue_server(&["127.0.0.1".into()], &key, now()).unwrap();
+    let tls = nova_pki::server_config(f.ca.cert_der(), vec![server.der.into()], &key).unwrap();
+    let rejected = pending.clone();
+    let reject = Acceptor::new(tls, f.ca.cert_der().to_vec(), Config::new("core"), Arc::new(move |id| if id.serial == rejected { CertStatus::Unknown } else { CertStatus::Valid }));
+    let (stop, task) = f.spawn();
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(5), f.listener.accept()).await.unwrap().unwrap();
+    assert!(reject.accept(socket).await.is_err());
+    let mut old = f.accept().await;
+    assert_eq!(old.peer().unwrap().serial.as_deref(), Some(f.old_serial.as_str()));
+    old.serve_hello(&HelloPolicy::default()).await.unwrap();
+    assert_eq!(std::fs::read(f.dir.path().join("renewal.json")).unwrap(), before);
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    drop(old);
+    let mut session = f.accept().await;
+    assert_eq!(session.peer().unwrap().serial.as_deref(), Some(pending.as_str()));
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.dir.path().join("renewal.json").exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.expect("accepted pending certificate must be promoted");
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

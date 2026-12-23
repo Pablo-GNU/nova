@@ -57,8 +57,9 @@ failures retry after an hour plus up to ten minutes, while policy refusals retry
 Use `dial()` for every connection attempt. A verified renewal stays in `renewal.json` and is preferred for the next
 dial, without changing `bound.json`. After the core accepts that session, call `accepted` with the dial's pending
 token; only then is the new certificate promoted. Call `refused` only for a definitive certificate refusal, not a
-network failure: it falls back to the old certificate if still valid and schedules a later retry. Pending credentials
-survive restart. Devices offline beyond certificate expiry must be paired again. Core support for protocol minor 12
+network failure: it keeps the pending file, sets it aside in memory, falls back to the old certificate if still valid,
+and schedules a replacement request. If the old certificate expires first, the kept pending certificate is tried again.
+A restart clears the in-memory decision and tries the pending credentials again. Devices offline beyond certificate expiry must be paired again. Core support for protocol minor 12
 must be deployed before enabling renewal in clients.
 
 ## Wire (only §4.2 says "TLS", the rest is ours)

@@ -4,7 +4,7 @@
 
 Paired controls automatically request renewal on connection and periodically while
 connected. A renewed certificate is staged without interrupting the session and is
-promoted only after a later connection accepts it; network failures retain it.
+promoted only after a later connection accepts it. A refused pending certificate is kept and set aside in memory while the previous certificate remains valid, and a replacement is requested after the retry delay. If the old certificate expires first, the kept certificate is tried again; network failures retain it.
 Deploy core support for renewal first. Equipment offline until its certificate
 expires must be paired again.
 

@@ -130,15 +130,6 @@ impl Fixture {
     fn read(&self, name: &str) -> Vec<u8> {
         std::fs::read(self.dir.path().join(name)).unwrap()
     }
-    fn assert_fallback(&self) {
-        let dial = self.client.dial_credentials().unwrap().unwrap();
-        assert_eq!(dial.credentials.client_cert_chain, vec![self.old.clone()]);
-        assert_eq!(
-            dial.not_after,
-            nova_pki::cert_validity(&self.old).unwrap().1
-        );
-        assert!(dial.pending.is_none());
-    }
 }
 
 use nova_pair::renewal::{RenewalOutcome, RenewalReply, Renewer, RetryReason};
@@ -315,11 +306,18 @@ async fn refused_falls_back_only_if_old_valid() {
     let f = Fixture::new(t - 11 * 86400).await;
     let mut r = Renewer::new(f.client.clone());
     assert!(!r.refused(None).unwrap());
-    f.stage();
+    let pending = f.stage();
+    let raw = f.read("renewal.json");
     let token = r.dial().unwrap().unwrap().pending.unwrap();
     assert!(r.refused(Some(&token)).unwrap());
-    f.assert_fallback();
+    assert_eq!(f.read("renewal.json"), raw);
+    let old = r.dial().unwrap().unwrap();
+    assert_eq!(old.credentials.client_cert_chain, vec![f.old.clone()]);
+    assert!(old.pending.is_none());
+    assert!(!r.refused(None).unwrap());
     assert!(!r.refused(Some(&token)).unwrap());
+    let restarted = Renewer::new(f.client.clone());
+    assert_eq!(restarted.dial().unwrap().unwrap().credentials.client_cert_chain, vec![pending]);
     assert!(r.poll(12, t).unwrap().is_none());
     let f = Fixture::new(t - 31 * 86400).await;
     f.stage();
@@ -336,7 +334,30 @@ async fn refused_retry_delay_starts_at_refusal() {
     let mut r = Renewer::new(f.client.clone());
     let token = r.dial().unwrap().unwrap().pending.unwrap();
     assert!(r.refused(Some(&token)).unwrap());
-    assert!(r.poll(12, now() + 4201).unwrap().is_some());
+    assert!(r.poll(12, now() + 3599).unwrap().is_none());
+    let request = send(&mut r, now() + 4201);
+    let bundle = reply_bundle(&f, &request);
+    assert!(matches!(r.reply("id", RenewalReply::Bundle(&bundle), now() + 4201), RenewalOutcome::Stored));
+    let replacement = r.dial().unwrap().unwrap();
+    assert!(replacement.pending.is_some());
+    assert_ne!(replacement.pending, Some(token));
+}
+
+#[tokio::test]
+async fn refused_pending_is_reused_after_old_expiry() {
+    let t = now();
+    let f = Fixture::new(t - 30 * 86400 + 4).await;
+    let pending = f.stage();
+    let mut r = Renewer::new(f.client.clone());
+    let token = r.dial().unwrap().unwrap().pending.unwrap();
+    assert!(r.refused(Some(&token)).unwrap());
+    assert!(r.dial().unwrap().unwrap().pending.is_none());
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let dial = r.dial().unwrap().unwrap();
+    assert_eq!(dial.pending, Some(token.clone()));
+    assert!(!r.refused(Some(&token)).unwrap());
+    assert_eq!(dial.credentials.client_cert_chain, vec![pending]);
+    assert!(f.dir.path().join("renewal.json").exists());
 }
 #[tokio::test]
 async fn wrong_ref_and_late_reply_do_not_store() {

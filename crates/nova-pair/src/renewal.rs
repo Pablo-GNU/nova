@@ -93,6 +93,7 @@ pub struct Renewer {
     retry: Option<Timer>,
     prepared: Option<String>,
     flight: Option<Flight>,
+    set_aside: Option<RenewalToken>,
 }
 fn random(max: u64) -> Result<u64, PairError> {
     let mut bytes = [0; 8];
@@ -109,11 +110,20 @@ impl Renewer {
             retry: None,
             prepared: None,
             flight: None,
+            set_aside: None,
         }
     }
     /// Select credentials for a new connection.
     pub fn dial(&self) -> Result<Option<DialCredentials>, PairError> {
-        self.client.dial_credentials()
+        let selected = self.client.dial_credentials()?;
+        if let (Some(token), Some(dial)) = (&self.set_aside, &selected) {
+            if dial.pending.as_ref() == Some(token) {
+                if let Some(old) = self.client.bound_for_pending(token)? {
+                    if old.not_after > crate::now() { return Ok(Some(old)); }
+                }
+            }
+        }
+        Ok(selected)
     }
     /// Promote only the pending snapshot accepted by the core.
     pub fn accepted(&mut self, pending: Option<&RenewalToken>) -> Result<bool, PairError> {
@@ -122,16 +132,17 @@ impl Renewer {
             None => Ok(false),
         }
     }
-    /// Discard a definitively refused pending snapshot only when the old certificate is valid.
+    /// Set aside a refused snapshot only while the old certificate remains valid.
     pub fn refused(&mut self, pending: Option<&RenewalToken>) -> Result<bool, PairError> {
-        let discarded = match pending {
-            Some(p) => self.client.discard_renewal(p)?,
-            None => false,
-        };
-        if discarded {
-            self.short_delay(crate::now());
-        }
-        Ok(discarded)
+        let Some(token) = pending else { return Ok(false) };
+        // A repeated refusal of the same snapshot must never trigger immediate redial loops,
+        // including if the old certificate expires between selection and redial.
+        if self.set_aside.as_ref() == Some(token) { return Ok(false) }
+        let Some(old) = self.client.bound_for_pending(token)? else { return Ok(false) };
+        if old.not_after <= crate::now() { return Ok(false) }
+        self.set_aside = Some(token.clone());
+        self.short_delay(crate::now());
+        Ok(true)
     }
     fn short_delay(&mut self, now: i64) {
         // If randomness fails, use the longest permitted delay rather than silently spinning.
@@ -166,9 +177,14 @@ impl Renewer {
             self.retry = None;
         }
         let result = (|| {
-            let Some(dial) = self.client.dial_credentials()? else {
+            let Some(mut dial) = self.client.dial_credentials()? else {
                 return Ok(None);
             };
+            if let Some(token) = &self.set_aside {
+                if dial.pending.as_ref() == Some(token) {
+                    if let Some(old) = self.client.bound_for_pending(token)? { dial = old; }
+                }
+            }
             let jitter = match self.jitter {
                 Some(j) => j,
                 None => {
