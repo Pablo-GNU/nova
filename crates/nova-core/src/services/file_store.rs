@@ -84,7 +84,7 @@ impl<'a> FileStore<'a> {
                 if active >= 8 { return Ok(false); }
             }
             db.conn.execute("INSERT INTO file_transfers (id,from_kind,from_id,to_kind,to_id,name,size,sha256,mime,path,conversation,received,state,created_at,updated_at,session,note) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,'receiving',?12,?12,?13,?14)", params![o.transfer_id,kind(o.from.kind),o.from.id,kind(o.to.kind),o.to.id,o.name,o.size,o.sha256,o.mime,o.path,o.conversation,now(),o.session,o.note])?;
-            db.append_audit(&NewAuditEntry { ts:now(), actor:format!("{}:{}",kind(o.from.kind),o.from.id.as_deref().unwrap_or("")), action:"file.offer".into(), target_node:None, params_json:serde_json::json!({"name":o.name,"size":o.size,"sha256_prefix":&o.sha256[..12],"from":o.from,"to":o.to}).to_string(), outcome:"accepted".into() })?;
+            db.append_audit(&NewAuditEntry { ts:now(), actor:format!("{}:{}",kind(o.from.kind),o.from.id.as_deref().unwrap_or("")), action:"file.offer".into(), target_node:None, params_json:serde_json::json!({"name":o.name,"size":o.size,"sha256_prefix":&o.sha256[..12],"from":o.from,"to":o.to,"session":o.session}).to_string(), outcome:"accepted".into() })?;
             Ok(true)
         });
         match result {
@@ -165,7 +165,7 @@ impl<'a> FileStore<'a> {
     fn terminal(&self, t: &Transfer, state: &str, outcome: &str, timestamp: i64, dest_path: Option<&str>) -> Result<(), String> {
         self.store.transaction(|db| {
             db.conn.execute("UPDATE file_transfers SET state=?2,updated_at=?3 WHERE id=?1",params![t.offer.transfer_id,state,timestamp])?;
-            db.append_audit(&NewAuditEntry { ts:timestamp, actor:format!("{}:{}",kind(t.offer.from.kind),t.offer.from.id.as_deref().unwrap_or("")), action:format!("file.{state}"), target_node:None, params_json:serde_json::json!({"name":t.offer.name,"size":t.offer.size,"sha256_prefix":&t.offer.sha256[..12],"from":t.offer.from,"to":t.offer.to,"dest_path":dest_path}).to_string(), outcome:outcome.into() })?;
+            db.append_audit(&NewAuditEntry { ts:timestamp, actor:format!("{}:{}",kind(t.offer.from.kind),t.offer.from.id.as_deref().unwrap_or("")), action:format!("file.{state}"), target_node:None, params_json:serde_json::json!({"name":t.offer.name,"size":t.offer.size,"sha256_prefix":&t.offer.sha256[..12],"from":t.offer.from,"to":t.offer.to,"dest_path":dest_path,"session":t.offer.session}).to_string(), outcome:outcome.into() })?;
             Ok(())
         }).map_err(|e|e.to_string())?;
         match fs::remove_file(self.path_of(&t.offer.transfer_id)?) { Ok(()) => Ok(()), Err(e) if e.kind()==std::io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e.to_string()) }
@@ -257,6 +257,11 @@ impl<'a> FileStore<'a> {
     pub fn delivered(&self, id: &str, dest_path: &str) -> Result<(), String> {
         let t=self.get(id)?; if t.state != "delivering" { return Err("La transferencia no se está entregando".into()); }
         self.store.guard_write().map_err(|e|e.to_string())?; self.terminal(&t,"delivered","entregado",now(),Some(dest_path))
+    }
+    pub fn notification_failed(&self, id: &str, error: &str) -> Result<(), String> {
+        let t=self.get(id)?; if t.state != "delivered" { return Err("La transferencia no se ha entregado".into()); }
+        self.store.guard_write().map_err(|e|e.to_string())?;
+        self.store.conn.execute("UPDATE file_transfers SET error=?2,updated_at=?3 WHERE id=?1",params![id,error,now()]).map_err(|e|e.to_string())?; Ok(())
     }
     pub fn delivery_failed(&self, id: &str, error: &str) -> Result<(), String> {
         let t=self.get(id)?; if t.state != "delivering" { return Err("La transferencia no se está entregando".into()); }
@@ -395,7 +400,7 @@ mod tests {
     #[test]
     fn file_fetches_exist_in_migrated_schema() {
         let db=Store::open_in_memory().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 15);
+        assert_eq!(db.schema_version().unwrap(), 16);
         let count: i64=db.conn.query_row("SELECT count(*) FROM file_fetches", [], |r|r.get(0)).unwrap();
         assert_eq!(count,0);
     }
@@ -406,6 +411,8 @@ mod tests {
         drop(Store::open(&path).unwrap());
         let raw = rusqlite::Connection::open(&path).unwrap();
         raw.execute("ALTER TABLE file_fetches DROP COLUMN created_at", []).unwrap();
+        raw.execute("ALTER TABLE file_transfers DROP COLUMN session", []).unwrap();
+        raw.execute("ALTER TABLE file_transfers DROP COLUMN note", []).unwrap();
         raw.execute("INSERT INTO file_fetches VALUES ('legacy','source','core',NULL,NULL)", []).unwrap();
         raw.pragma_update(None, "user_version", 14).unwrap();
         drop(raw);
@@ -421,10 +428,12 @@ mod tests {
             let d=tempfile::tempdir().unwrap(); let path=d.path().join("core.db");
             drop(Store::open(&path).unwrap());
             let raw=rusqlite::Connection::open(&path).unwrap();
+            raw.execute("ALTER TABLE file_transfers DROP COLUMN session",[]).unwrap();
+            raw.execute("ALTER TABLE file_transfers DROP COLUMN note",[]).unwrap();
             if existing { raw.execute("ALTER TABLE file_fetches DROP COLUMN created_at",[]).unwrap(); raw.execute("INSERT INTO file_fetches VALUES ('keep','source','core',NULL,NULL)",[]).unwrap(); }
             else { raw.execute("DROP TABLE file_fetches",[]).unwrap(); }
             raw.pragma_update(None,"user_version",13).unwrap(); drop(raw);
-            let db=Store::open(&path).unwrap(); assert_eq!(db.schema_version().unwrap(),15);
+            let db=Store::open(&path).unwrap(); assert_eq!(db.schema_version().unwrap(),16);
             let s=FileStore::new(&db,d.path()); let mut o=offer(b"x");
             o.from=FileParty { kind:FilePartyKind::Node, id:Some("source".into()) };
             s.register_fetch(&o.transfer_id,"source",&o.to,None).unwrap();

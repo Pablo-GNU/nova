@@ -59,6 +59,57 @@ async fn connect_node(tmp: &tempfile::TempDir, store: &Store, server: &serve::Se
 }
 
 #[tokio::test]
+async fn session_delivery_notifies_and_reports_failure() {
+    let (tmp, store, server, mut control) = fixture().await;
+    let mut node = connect_node(&tmp, &store, &server).await;
+    let delivered = tmp.path().join("delivered.pdf");
+    let node_path = delivered.clone();
+    let task = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        let mut sends = 0;
+        loop {
+            let Event::Message(envelope) = tokio::time::timeout(Duration::from_secs(8), node.next()).await.unwrap().unwrap() else { continue };
+            let reply = match envelope.message {
+                Message::SessionList(_) => Message::SessionListResult(SessionListResult { sessions:vec![SessionInfo { id:"session-test".into(), title:"test".into(), cwd:"/workspace".into(), state:"idle".into(), since:serde_json::json!(0) }] }),
+                Message::FileOffer(o) => { bytes.clear(); Message::FileAccept(FileAccept { transfer_id:o.transfer_id, offset:0 }) },
+                Message::FileChunk(c) => { bytes.extend(STANDARD.decode(c.data).unwrap()); Message::FileAck(FileAck { transfer_id:c.transfer_id, offset:bytes.len() as u64 }) },
+                Message::FileDone(d) => { std::fs::write(&node_path, &bytes).unwrap(); Message::FileResult(FileResult { transfer_id:d.transfer_id, ok:true, path:Some("/workspace/test (1).pdf".into()), error:None }) },
+                Message::SessionSend(s) => {
+                    let expected = if sends == 0 { "Te han enviado el archivo test.pdf: /workspace/test (1).pdf" } else { "Te han enviado el archivo test.pdf: /workspace/test (1).pdf\nNota: private-notice-unique" };
+                    assert_eq!(s.session, "session-test"); assert_eq!(s.message, expected);
+                    sends += 1;
+                    Message::SessionSendResult(SessionSendResult { accepted:sends != 3 })
+                },
+                _ => continue,
+            };
+            node.send(&Envelope::new("reply", "node", Some(envelope.id), reply)).await.unwrap();
+            if sends == 3 { break; }
+        }
+    });
+    let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    for (index, note) in [None, Some("private-notice-unique"), Some("private-notice-unique")].into_iter().enumerate() {
+        let id = format!("notice-{index}");
+        let mut o = offer(&id, b"x"); o.to = FileParty { kind:FilePartyKind::Node, id:Some("node".into()) }; o.session = Some("session-test".into()); o.note = note.map(str::to_owned);
+        assert!(matches!(call(&mut control, &format!("offer-{index}"), Message::FileOffer(o)).await, Message::FileAccept(_)));
+        assert!(matches!(call(&mut control, &format!("chunk-{index}"), Message::FileChunk(FileChunk { transfer_id:id.clone(), offset:0, data:STANDARD.encode(b"x") })).await, Message::FileAck(_)));
+        assert!(matches!(call(&mut control, &format!("done-{index}"), Message::FileDone(FileDone { transfer_id:id.clone() })).await, Message::FileResult(FileResult { ok:true, .. })));
+        let status = loop { if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(5),control.next()).await.unwrap().unwrap() { if let Message::FileStatus(s) = e.message { if s.transfer_id == id { break s; } } } };
+        assert_eq!(status.state, "delivered"); assert_eq!(status.path.as_deref(), Some("/workspace/test (1).pdf"));
+        if index == 2 { assert!(status.error.as_deref().unwrap().starts_with("Archivo entregado, pero no se pudo avisar a la sesión:")); } else { assert_eq!(status.error,None); }
+        let (state,error):(String,Option<String>) = db.query_row("SELECT state,error FROM file_transfers WHERE id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(state,"delivered"); assert_eq!(error,status.error);
+        assert_eq!(std::fs::read(&delivered).unwrap(),b"x");
+    }
+    task.await.unwrap();
+    let audit = format!("{:?}",store.list_audit().unwrap());
+    assert!(audit.contains("session-test")); assert!(!audit.contains("private-notice-unique"));
+    let prompt = "Te han enviado el archivo test.pdf: /workspace/test (1).pdf\nNota: private-notice-unique";
+    assert!(audit.contains(&format!("{:x}", Sha256::digest(prompt.as_bytes()))[..16]));
+    assert!(audit.contains("chars")); assert!(audit.contains("file.delivered")); assert!(audit.contains("session.send"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn session_offer_from_node_is_rejected_without_data() {
     let (tmp, store, server, _control) = fixture().await;
     let mut node = connect_node(&tmp, &store, &server).await;

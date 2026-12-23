@@ -338,6 +338,24 @@ async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kin
         Err(error.message)
     } }
     };
+    if let (Ok(path), Some(session)) = (&delivered, &offer.session) {
+        let mut message = format!("Te han enviado el archivo {}: {path}", offer.name);
+        if let Some(note) = &offer.note { message.push_str("\nNota: "); message.push_str(note); }
+        let notification = crate::services::sessions::request(shared, &crate::services::Actor::Core, offer.to.id.as_deref().unwrap_or(""), "send", &serde_json::json!({"session":session,"message":message})).await;
+        let error = match notification {
+            Ok(value) if value["accepted"].as_bool() == Some(true) => None,
+            Ok(_) => Some("la sesión rechazó el mensaje".to_owned()),
+            Err(error) => Some(error.message),
+        }.map(|reason| format!("Archivo entregado, pero no se pudo avisar a la sesión: {reason}"));
+        let guard = shared.lock().map_err(|_| "storage unavailable".to_string())?;
+        if let Some(error) = &error { FileStore::new(&guard.0, state_dir).notification_failed(transfer_id, error)?; }
+        if offer.from.kind == FilePartyKind::Control {
+            if let Some(sender) = offer.from.id.as_deref().and_then(|id| guard.7.get(id)).map(|entry| entry.sender.clone()) {
+                let status = Message::FileStatus(nova_proto::FileStatus { transfer_id:transfer_id.into(), state:"delivered".into(), path:Some(path.clone()), error });
+                if let Err(error) = sender.try_send(Envelope::new("file-status", "core", None, status)) { eprintln!("file status delivery failed: {error}"); }
+            }
+        }
+    }
     if delivered.is_ok() {
         if let Some(id) = preview {
             let _ = Box::pin(deliver_to_control(shared, state_dir, &id)).await;
