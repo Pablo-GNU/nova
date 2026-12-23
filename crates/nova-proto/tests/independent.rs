@@ -56,13 +56,23 @@ fn misspelled_limits_respect_policy_and_critical_fields() {
 #[test]
 fn known_types_lists_every_typed_kind_and_decodes_to_it() {
     for t in Message::KNOWN_TYPES {
-        let line = format!(r#"{{"v":1,"id":"a","node":"n","type":"{t}","payload":{{}}}}"#);
+        let payload = match *t {
+            "cert.renew" => json!({"csr": "aa", "nonce": "n"}),
+            "cert.renew.result" => json!({"bundle": "signed"}),
+            _ => json!({}),
+        };
+        let line = json!({"v": 1, "id": "a", "node": "n", "type": t, "payload": payload}).to_string();
+        if matches!(*t, "cert.renew" | "cert.renew.result") {
+            let e = decode_frame(&line).expect("renewal kind must decode");
+            assert!(matches!(e.message, Message::CertRenew(_) | Message::CertRenewResult(_)));
+            assert_eq!(e.message.type_name(), *t);
+        }
         // a typed kind never decodes to Unknown, even when its (empty) payload is rejected
         if let Ok(e) = decode_frame(&line) {
             assert_eq!(e.message.type_name(), *t);
             assert!(!matches!(e.message, Message::Unknown(_)), "{t}");
         }
     }
-    assert_eq!(Message::KNOWN_TYPES.len(), 141);
+    assert_eq!(Message::KNOWN_TYPES.len(), 143);
     assert!(Message::KNOWN_TYPES.contains(&"fs.result") && Message::KNOWN_TYPES.contains(&"error"));
 }

@@ -103,6 +103,8 @@ impl Ids {
 #[derive(PartialEq)]
 enum Class {
     Common,
+    CertRenewRequest,
+    CertRenewResult,
     /// File traffic travels in either direction on a core-to-peer session.
     FileRelay,
     /// Reports a node sends to core.
@@ -120,6 +122,8 @@ enum Class {
 /// [`Message::Unknown`] carrying `fs.list` is an `fs.list` as far as the ACL is concerned.
 fn classify(t: &str) -> Class {
     match t {
+        "cert.renew" => Class::CertRenewRequest,
+        "cert.renew.result" => Class::CertRenewResult,
         "file.offer" | "file.accept" | "file.reject" | "file.chunk" | "file.ack" | "file.done" | "file.result" | "file.cancel" | "file.status" => Class::FileRelay,
         "control.files.targets" | "control.files.attachment.read" => Class::ControlRequest,
         "control.files.targets.result" | "control.files.attachment.result" => Class::ControlPush,
@@ -170,7 +174,8 @@ fn classify(t: &str) -> Class {
 /// accepted from a peer, and core never sends a request (or a node kind) to a control.
 fn inbound_allowed(role: Role, c: &Class) -> bool {
     match c {
-        Class::Common | Class::FileRelay | Class::Other => true,
+        Class::Common | Class::FileRelay | Class::Other | Class::CertRenewRequest => true,
+        Class::CertRenewResult => false,
         Class::NodeReport => role == Role::Node,
         Class::NodeRequest | Class::ControlPush => false,
         Class::ControlOnly | Class::ControlRequest => role == Role::Control,
@@ -181,7 +186,8 @@ fn inbound_allowed(role: Role, c: &Class) -> bool {
 /// common kinds), a control takes control kinds; neither takes the other's, nor node reports.
 fn dialer_inbound_allowed(local: Role, c: &Class) -> bool {
     match c {
-        Class::Common | Class::FileRelay | Class::Other => true,
+        Class::Common | Class::FileRelay | Class::Other | Class::CertRenewResult => true,
+        Class::CertRenewRequest => false,
         Class::NodeRequest => local == Role::Node,
         Class::ControlOnly | Class::ControlPush => local == Role::Control,
         Class::NodeReport | Class::ControlRequest => false,
@@ -190,7 +196,8 @@ fn dialer_inbound_allowed(local: Role, c: &Class) -> bool {
 
 fn outbound_allowed(role: Role, c: &Class) -> bool {
     match c {
-        Class::Common | Class::FileRelay | Class::Other => true,
+        Class::Common | Class::FileRelay | Class::Other | Class::CertRenewResult => true,
+        Class::CertRenewRequest => false,
         Class::NodeReport | Class::NodeRequest => role == Role::Node,
         Class::ControlOnly | Class::ControlPush => role == Role::Control,
         Class::ControlRequest => false,
@@ -608,7 +615,7 @@ impl Session {
         }
         // Origin: what the peer says it is must be what the certificate / policy says it is.
         if let (Some(p), Some(node)) = (self.peer.clone(), h.node.as_deref()) {
-            if !origin_allowed(&p, node) {
+            if !origin_allowed(&p, node) || (kind == "cert.renew" && node != p.id) {
                 self.reply_error(
                     h.id.as_deref(),
                     ErrorCode::Unauthorized,
@@ -821,6 +828,20 @@ mod tests {
             &classify("control.text.cancel")
         ));
         assert!(classify("future.kind") == Class::Other);
+    }
+
+    #[test]
+    fn renewal_acl_both_roles_and_directions() {
+        let request = classify("cert.renew");
+        let result = classify("cert.renew.result");
+        for role in [Role::Node, Role::Control] {
+            assert!(inbound_allowed(role, &request));
+            assert!(!dialer_inbound_allowed(role, &request));
+            assert!(!outbound_allowed(role, &request));
+            assert!(!inbound_allowed(role, &result));
+            assert!(dialer_inbound_allowed(role, &result));
+            assert!(outbound_allowed(role, &result));
+        }
     }
 
     #[test]

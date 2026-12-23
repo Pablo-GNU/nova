@@ -1047,6 +1047,29 @@ async fn origin_is_the_authenticated_id_or_its_child_path() {
 }
 
 #[tokio::test]
+async fn renewal_is_bound_to_the_authenticated_peer() {
+    let (mut s, mut raw) = raw_server(65536, Config::new("core"), node_peer("win-desktop")).await;
+    let request = || Message::CertRenew(CertRenew { csr: "aa".into(), nonce: "n".into() });
+    put(&mut raw, &line_env("self", "win-desktop", request())).await;
+    put(&mut raw, &line_env("child", "win-desktop/wsl", request())).await;
+    put(&mut raw, &line_env("after", "win-desktop", hb())).await;
+    assert!(matches!(s.next().await.unwrap(), Event::Message(e) if e.id == "self"));
+    assert!(matches!(s.next().await.unwrap(), Event::Message(e) if e.id == "after"));
+    assert_eq!(errors(&mut raw, 1).await, vec![(ErrorCode::Unauthorized, Some("child".into()))]);
+
+    let w = world();
+    let (mut c, mut s, _) = setup(&w, "n", PkiRole::Control, control_hello("n")).await;
+    c.send(&env("control", request())).await.unwrap();
+    assert!(matches!(s.next().await.unwrap(), Event::Message(e) if e.id == "control"));
+    c.send(&env("result", Message::CertRenewResult(CertRenewResult {
+        bundle: Some("bundle".into()), reason: None,
+    }))).await.unwrap();
+    c.send(&env("after-result", hb())).await.unwrap();
+    assert!(matches!(s.next().await.unwrap(), Event::Message(e) if e.id == "after-result"));
+    expect_error(&mut c, ErrorCode::Unauthorized, "result").await;
+}
+
+#[tokio::test]
 async fn a_control_has_no_child_paths() {
     let w = world();
     let (mut c, mut s, _) = setup(&w, "n", PkiRole::Control, control_hello("n")).await;

@@ -30,9 +30,15 @@ pub use serde_json::Value;
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.11).
+/// Highest minor version this crate speaks (wire 1.12).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 11;
+pub const PROTOCOL_MINOR: u64 = 12;
+/// Minimum negotiated minor for certificate renewal.
+pub const CERT_RENEW_MINOR: u64 = 12;
+/// Maximum encoded CSR, nonce, and serialized bundle sizes in bytes.
+pub const MAX_CERT_RENEW_CSR_BYTES: usize = 128 * 1024;
+pub const MAX_CERT_RENEW_NONCE_BYTES: usize = 4096;
+pub const MAX_CERT_RENEW_BUNDLE_BYTES: usize = 128 * 1024;
 /// Minimum minor for brain model options and changed pushes.
 pub const BRAIN_MODEL_MINOR: u64 = 11;
 /// Minimum negotiated minor for voice messages.
@@ -227,6 +233,8 @@ impl Envelope {
             return Some(ErrorCode::Unsupported);
         }
         let invalid = match &self.message {
+            Message::CertRenew(r) => r.csr.is_empty() || r.csr.len() > MAX_CERT_RENEW_CSR_BYTES || r.csr.len() % 2 != 0 || !r.csr.bytes().all(|b| b.is_ascii_hexdigit()) || r.nonce.is_empty() || r.nonce.len() > MAX_CERT_RENEW_NONCE_BYTES,
+            Message::CertRenewResult(r) => r.bundle.as_ref().is_some_and(|b| b.is_empty() || b.len() > MAX_CERT_RENEW_BUNDLE_BYTES) || r.bundle.is_some() == r.reason.is_some(),
             Message::ControlListenStart(r) => r.format != "pcm16" || !(8000..=48000).contains(&r.rate) || r.channels != 1,
             Message::ControlListenAccept(r) => r.codec != "pcm16" || !(8000..=48000).contains(&r.sample_rate),
             Message::ControlListenReject(r) => r.reason == ControlListenRejectReason::Unknown,

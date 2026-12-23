@@ -129,6 +129,8 @@ messages! {
     ControlTranscript(ControlTranscript) = "control.transcript" ["stream_id", "text", "final", "provider"],
     ControlSpeakStart(ControlSpeakStart) = "control.speak.start" ["turn_id", "stream_id", "codec", "sample_rate", "text"],
     ControlSpeakEnd(ControlSpeakEnd) = "control.speak.end" ["stream_id", "reason"],
+    CertRenew(CertRenew) = "cert.renew" ["csr", "nonce"],
+    CertRenewResult(CertRenewResult) = "cert.renew.result" ["bundle", "reason"],
     ControlFilesTargets(ControlFilesTargets) = "control.files.targets" [],
     ControlFilesTargetsResult(ControlFilesTargetsResult) = "control.files.targets.result" ["nodes", "controls"],
     ControlFilesAttachmentRead(ControlFilesAttachmentRead) = "control.files.attachment.read" ["path", "offset"],
@@ -785,6 +787,37 @@ pub struct ControlSpeakEnd {
     pub stream_id: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// Renewal CSR as hex-encoded DER, and an opaque request nonce.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CertRenew { pub csr: String, pub nonce: String }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CertRenewReason {
+    /// The authenticated identity or its certificate was revoked.
+    Revoked,
+    /// The CSR key does not match the enrolled key.
+    KeyMismatch,
+    /// The CSR could not be accepted.
+    InvalidCsr,
+    /// The renewal issuance limit was reached.
+    RateLimited,
+    /// The renewal authority is temporarily unavailable.
+    Unavailable,
+    /// A refusal reason introduced by a newer peer.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Exactly one of bundle or reason is present; the envelope ref identifies the request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CertRenewResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<CertRenewReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
