@@ -26,7 +26,24 @@ fn file_messages_round_trip() {
 }
 
 #[test]
+fn session_offer_round_trip_preserves_metadata() {
+    let wire = json!({"v":1,"id":"id","node":"n","type":"file.offer","payload":{
+        "transfer_id":"t","name":"a.pdf","size":3,"sha256":"a".repeat(64),
+        "mime":"application/pdf","from":{"kind":"control","id":"c"},
+        "to":{"kind":"node","id":"n"},"session":"session-1","note":"hola"
+    }}).to_string();
+    let env = decode_frame(&wire).unwrap();
+    let encoded: serde_json::Value = serde_json::from_str(&encode_frame(&env).unwrap()).unwrap();
+    assert_eq!(encoded["payload"]["session"], "session-1");
+    assert_eq!(encoded["payload"]["note"], "hola");
+}
+
+#[test]
 fn file_validation_boundaries() {
+    assert!(valid_file_session(&"x".repeat(128)));
+    for invalid in ["", "a\nb", &"é".repeat(65)] { assert!(!valid_file_session(invalid)); }
+    assert!(valid_file_note(&"x".repeat(4096)));
+    assert!(!valid_file_note(&"é".repeat(2049)));
     assert!(valid_file_size(100 * 1024 * 1024));
     assert!(!valid_file_size(100 * 1024 * 1024 + 1));
     assert!(valid_file_sha256(&"aF".repeat(32)));

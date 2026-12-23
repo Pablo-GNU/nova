@@ -217,7 +217,7 @@ messages! {
     ControlDesktopDequeue(ControlDesktopDequeue) = "control.desktop.dequeue" ["queue_id"],
     ControlDesktopChanged(ControlDesktopChanged) = "control.desktop.changed" ["pending", "active", "queue"],
     FileFetch(FileFetch) = "file.fetch" ["transfer_id", "path", "to", "dest_path"],
-    FileOffer(FileOffer) = "file.offer" ["transfer_id", "name", "size", "sha256", "mime", "from", "to", "path", "conversation"],
+    FileOffer(FileOffer) = "file.offer" ["transfer_id", "name", "size", "sha256", "mime", "from", "to", "path", "conversation", "session", "note"],
     FileAccept(FileAccept) = "file.accept" ["transfer_id", "offset"],
     FileReject(FileReject) = "file.reject" ["transfer_id", "code", "message"],
     FileChunk(FileChunk) = "file.chunk" ["transfer_id", "offset", "data"],
@@ -255,6 +255,10 @@ pub struct FileOffer {
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileAccept { pub transfer_id: String, pub offset: u64 }
@@ -288,6 +292,8 @@ pub struct FileStatus {
 /// Transfer limits and lexical validation, independent of the host OS.
 pub const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
 pub const MAX_FILE_CHUNK_SIZE: usize = 256 * 1024;
+pub fn valid_file_session(session: &str) -> bool { !session.is_empty() && session.len() <= 128 && !session.chars().any(char::is_control) }
+pub fn valid_file_note(note: &str) -> bool { note.len() <= 4096 }
 pub fn valid_file_size(size: u64) -> bool { size <= MAX_FILE_SIZE }
 pub fn valid_file_chunk_size(size: usize) -> bool { size <= MAX_FILE_CHUNK_SIZE }
 pub fn valid_file_sha256(hash: &str) -> bool {

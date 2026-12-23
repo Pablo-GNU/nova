@@ -37,7 +37,8 @@ impl<'a> FileStore<'a> {
     }
     pub fn offer(&self, o: &FileOffer, sender: FileParty) -> Result<u64, String> {
         self.path_of(&o.transfer_id)?;
-        if !valid_file_size(o.size) || !valid_file_name(&o.name) || !valid_file_sha256(&o.sha256) || !valid_file_party(&o.from) || !valid_file_party(&o.to) || o.from != sender { return Err("Metadatos de archivo inválidos".into()); }
+        if sender.kind == FilePartyKind::Node && o.session.is_some() { return Err(FORBIDDEN_OFFER.into()); }
+        if !valid_file_size(o.size) || !valid_file_name(&o.name) || !valid_file_sha256(&o.sha256) || !valid_file_party(&o.from) || !valid_file_party(&o.to) || o.from != sender || o.session.as_deref().is_some_and(|s| !nova_proto::valid_file_session(s)) || o.note.as_deref().is_some_and(|n| !nova_proto::valid_file_note(n)) || (o.session.is_some() && o.to.kind != FilePartyKind::Node) { return Err("Metadatos de archivo inválidos".into()); }
         let mut normalized = o.clone();
         if sender.kind == FilePartyKind::Node {
             let fetch: Option<(String, String, Option<String>, Option<String>)> = self.store.conn.query_row("SELECT node_id,to_kind,to_id,dest_path FROM file_fetches WHERE id=?1", [&o.transfer_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|e| e.to_string())?;
@@ -82,7 +83,7 @@ impl<'a> FileStore<'a> {
                 let active: i64 = db.conn.query_row("SELECT count(*) FROM file_transfers WHERE from_kind='core' AND state IN ('receiving','received','delivering')", [], |r|r.get(0))?;
                 if active >= 8 { return Ok(false); }
             }
-            db.conn.execute("INSERT INTO file_transfers (id,from_kind,from_id,to_kind,to_id,name,size,sha256,mime,path,conversation,received,state,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,'receiving',?12,?12)", params![o.transfer_id,kind(o.from.kind),o.from.id,kind(o.to.kind),o.to.id,o.name,o.size,o.sha256,o.mime,o.path,o.conversation,now()])?;
+            db.conn.execute("INSERT INTO file_transfers (id,from_kind,from_id,to_kind,to_id,name,size,sha256,mime,path,conversation,received,state,created_at,updated_at,session,note) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,'receiving',?12,?12,?13,?14)", params![o.transfer_id,kind(o.from.kind),o.from.id,kind(o.to.kind),o.to.id,o.name,o.size,o.sha256,o.mime,o.path,o.conversation,now(),o.session,o.note])?;
             db.append_audit(&NewAuditEntry { ts:now(), actor:format!("{}:{}",kind(o.from.kind),o.from.id.as_deref().unwrap_or("")), action:"file.offer".into(), target_node:None, params_json:serde_json::json!({"name":o.name,"size":o.size,"sha256_prefix":&o.sha256[..12],"from":o.from,"to":o.to}).to_string(), outcome:"accepted".into() })?;
             Ok(true)
         });
@@ -170,12 +171,15 @@ impl<'a> FileStore<'a> {
         match fs::remove_file(self.path_of(&t.offer.transfer_id)?) { Ok(()) => Ok(()), Err(e) if e.kind()==std::io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e.to_string()) }
     }
     pub fn stage_local(&self, path: &Path, work_dir: &Path, to: FileParty, dest_path: Option<String>) -> Result<String, String> {
-        self.stage_file(path, work_dir, to, dest_path, None)
+        self.stage_file(path, work_dir, to, dest_path, None, None, None)
+    }
+    pub(crate) fn stage_local_session(&self, path: &Path, work_dir: &Path, to: FileParty, dest_path: Option<String>, session: Option<String>, note: Option<String>) -> Result<String, String> {
+        self.stage_file(path, work_dir, to, dest_path, None, session, note)
     }
     pub(crate) fn stage_core_preview(&self, path: &Path, work_dir: &Path, to: FileParty, id: &str, name: &str) -> Result<String, String> {
-        self.stage_file(path, work_dir, to, None, Some((id, name)))
+        self.stage_file(path, work_dir, to, None, Some((id, name)), None, None)
     }
-    fn stage_file(&self, path: &Path, work_dir: &Path, to: FileParty, dest_path: Option<String>, preview: Option<(&str, &str)>) -> Result<String, String> {
+    fn stage_file(&self, path: &Path, work_dir: &Path, to: FileParty, dest_path: Option<String>, preview: Option<(&str, &str)>, session: Option<String>, note: Option<String>) -> Result<String, String> {
         let work = fs::canonicalize(work_dir).map_err(|e| e.to_string())?;
         let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
         if !path.starts_with(&work) { return Err("Ruta fuera del espacio de Nova".into()); }
@@ -195,7 +199,7 @@ impl<'a> FileStore<'a> {
             (random.iter().map(|b| format!("{b:02x}")).collect(), name, "application/octet-stream")
         };
         let from = FileParty { kind:FilePartyKind::Core, id:None };
-        let offer = FileOffer { transfer_id:id.clone(), name, size:bytes.len() as u64, sha256:format!("{:x}",Sha256::digest(&bytes)), mime:mime.into(), from:from.clone(), to, path:dest_path, conversation:None };
+        let offer = FileOffer { transfer_id:id.clone(), name, size:bytes.len() as u64, sha256:format!("{:x}",Sha256::digest(&bytes)), mime:mime.into(), from:from.clone(), to, path:dest_path, conversation:None, session, note };
         self.offer(&offer, from)?;
         for (i, chunk) in bytes.chunks(MAX_FILE_CHUNK_SIZE).enumerate() {
             if let Err(error) = self.chunk(&id, (i * MAX_FILE_CHUNK_SIZE) as u64, &STANDARD.encode(chunk)) {
@@ -286,7 +290,7 @@ impl<'a> FileStore<'a> {
     }
     fn find(&self, id: &str) -> Result<Option<Transfer>, String> {
         self.path_of(id)?;
-        self.store.conn.query_row("SELECT id,name,size,sha256,mime,from_kind,from_id,to_kind,to_id,path,conversation,received,state FROM file_transfers WHERE id=?1",[id],|r| Ok(Transfer { offer:FileOffer { transfer_id:r.get(0)?,name:r.get(1)?,size:r.get(2)?,sha256:r.get(3)?,mime:r.get(4)?,from:party(r.get(5)?,r.get(6)?)?,to:party(r.get(7)?,r.get(8)?)?,path:r.get(9)?,conversation:r.get(10)? }, received:r.get(11)?,state:r.get(12)? })).optional().map_err(|e| e.to_string())
+        self.store.conn.query_row("SELECT id,name,size,sha256,mime,from_kind,from_id,to_kind,to_id,path,conversation,received,state,session,note FROM file_transfers WHERE id=?1",[id],|r| Ok(Transfer { offer:FileOffer { transfer_id:r.get(0)?,name:r.get(1)?,size:r.get(2)?,sha256:r.get(3)?,mime:r.get(4)?,from:party(r.get(5)?,r.get(6)?)?,to:party(r.get(7)?,r.get(8)?)?,path:r.get(9)?,conversation:r.get(10)?,session:r.get(13)?,note:r.get(14)? }, received:r.get(11)?,state:r.get(12)? })).optional().map_err(|e| e.to_string())
     }
     pub fn get(&self, id: &str) -> Result<Transfer, String> { self.find(id)?.ok_or_else(|| "Transferencia no encontrada".into()) }
     pub fn path_of(&self, id: &str) -> Result<PathBuf, String> {
@@ -302,7 +306,7 @@ mod tests {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use sha2::{Digest, Sha256};
     fn offer(data: &[u8]) -> FileOffer {
-        FileOffer { transfer_id:"transfer-1".into(), name:"doc.pdf".into(), size:data.len() as u64, sha256:format!("{:x}", Sha256::digest(data)), mime:"application/pdf".into(), from:FileParty { kind:FilePartyKind::Control, id:Some("sender".into()) }, to:FileParty { kind:FilePartyKind::Core, id:None }, path:None, conversation:None }
+        FileOffer { transfer_id:"transfer-1".into(), name:"doc.pdf".into(), size:data.len() as u64, sha256:format!("{:x}", Sha256::digest(data)), mime:"application/pdf".into(), from:FileParty { kind:FilePartyKind::Control, id:Some("sender".into()) }, to:FileParty { kind:FilePartyKind::Core, id:None }, path:None, conversation:None, session:None, note:None }
     }
     fn received_file(s: &FileStore<'_>, id: &str, data: &[u8]) -> FileOffer {
         let mut o=offer(data); o.transfer_id=id.into(); o.to=FileParty { kind:FilePartyKind::Node, id:Some("dest".into()) };

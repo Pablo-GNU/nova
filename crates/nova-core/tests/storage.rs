@@ -218,7 +218,7 @@ fn file_transfers_schema_has_expected_columns_and_constraints() {
     let db = Connection::open(path).unwrap();
     let mut statement = db.prepare("PRAGMA table_info(file_transfers)").unwrap();
     let columns = statement.query_map([], |row| row.get::<_, String>(1)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-    assert_eq!(columns, ["id", "from_kind", "from_id", "to_kind", "to_id", "name", "size", "sha256", "mime", "path", "conversation", "received", "state", "error", "created_at", "updated_at"]);
+    assert_eq!(columns, ["id", "from_kind", "from_id", "to_kind", "to_id", "name", "size", "sha256", "mime", "path", "conversation", "received", "state", "error", "created_at", "updated_at", "session", "note"]);
     let insert = "INSERT INTO file_transfers(id,from_kind,to_kind,name,size,sha256,mime,state,created_at,updated_at) VALUES (?1,'control','core','n',1,'hash','mime',?2,1,1)";
     assert!(db.execute(insert, ["bad", "invalid"]).is_err());
     assert_eq!(db.execute(insert, ["ok", "receiving"]).unwrap(), 1);
@@ -226,10 +226,34 @@ fn file_transfers_schema_has_expected_columns_and_constraints() {
 }
 
 #[test]
+fn migration_16_preserves_existing_file_transfer() {
+    let (_source_dir, source) = file_db();
+    let (_old_dir, old) = file_db();
+    drop(Store::open(&source).unwrap());
+    let source_db = Connection::open(source).unwrap();
+    let mut statement = source_db.prepare("SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END,name").unwrap();
+    let schema = statement.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    let old_db = Connection::open(&old).unwrap();
+    for (name, sql) in schema {
+        let sql = if name == "file_transfers" { sql.replace(", session TEXT NULL", "").replace(", note TEXT NULL", "") } else { sql };
+        old_db.execute_batch(&sql).unwrap();
+    }
+    old_db.execute("INSERT INTO file_transfers(id,from_kind,to_kind,name,size,sha256,mime,state,created_at,updated_at) VALUES ('old','control','node','a',1,'hash','text/plain','receiving',1,1)", []).unwrap();
+    old_db.pragma_update(None, "user_version", 15).unwrap();
+    drop(old_db);
+    let store = Store::open(&old).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 16);
+    drop(store);
+    let migrated = Connection::open(old).unwrap();
+    let row:(String,Option<String>,Option<String>) = migrated.query_row("SELECT name,session,note FROM file_transfers WHERE id='old'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(row, ("a".into(),None,None));
+}
+
+#[test]
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 15);
+    assert_eq!(SCHEMA_VERSION, 16);
 }
 
 #[test]

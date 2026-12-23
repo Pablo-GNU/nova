@@ -1156,7 +1156,7 @@ impl ControlClient {
             transfer_id: id.clone(), name, size: key.size, sha256: hash,
             mime: upload_mime(path).into(),
             from: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Control, id: Some(self.device_id.clone()) },
-            to, path: dest_path, conversation,
+            to, path: dest_path, conversation, session: None, note: None,
         };
         let mut terminal = false;
         let result = async {

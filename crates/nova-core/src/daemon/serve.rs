@@ -2915,7 +2915,25 @@ async fn control_connection(
                     requests.spawn(async move {
                         if is_file_request(&envelope.message) {
                             let reply_id = request_id.clone();
-                            let result = tokio::task::spawn_blocking(move || file_request(&shared, &email_dir, nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some(id) }, &envelope.message)).await;
+                            let mut message = envelope.message;
+                            let sender_party = nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some(id.clone()) };
+                            let resolution = if let Message::FileOffer(offer) = &mut message {
+                                if let Some(session) = offer.session.as_deref() {
+                                    if offer.from != sender_party || offer.to.kind != nova_proto::FilePartyKind::Node || !nova_proto::valid_file_party(&offer.to) || !nova_proto::valid_file_session(session) || offer.note.as_deref().is_some_and(|n| !nova_proto::valid_file_note(n)) {
+                                        Err("Metadatos de archivo inválidos".to_owned())
+                                    } else {
+                                        super::file_ops::session_destination(&shared, &crate::services::Actor::Control(id.clone()), offer.to.id.as_deref().unwrap_or(""), session).await.map(|path| offer.path = Some(path))
+                                    }
+                                } else { Ok(()) }
+                            } else { Ok(()) };
+                            if let Err(error) = resolution {
+                                let transfer_id = match &message { Message::FileOffer(offer) => offer.transfer_id.clone(), _ => unreachable!() };
+                                let reply = Envelope::new("file-result", "core", Some(request_id), Message::FileReject(nova_proto::FileReject { transfer_id, code:"invalid".into(), message:error }));
+                                drop(guard); drop(permit);
+                                let _ = sender.send(reply).await;
+                                return;
+                            }
+                            let result = tokio::task::spawn_blocking(move || file_request(&shared, &email_dir, sender_party, &message)).await;
                             let message = result.unwrap_or_else(|_| Message::Error(nova_proto::ErrorPayload { code:nova_proto::ErrorCode::Internal, message:"Operación de archivo interrumpida".into(), r#ref:Some(reply_id) }));
                             let reply = Envelope::new("file-result", "core", Some(request_id), message);
                             drop(guard); drop(permit);
@@ -4092,7 +4110,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let shared: Shared = Arc::new(Mutex::new((Store::open_in_memory().unwrap(), HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT, HashMap::new(), tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
         let sender = FileParty { kind:FilePartyKind::Control, id:Some("sender".into()) };
-        let offer = FileOffer { transfer_id:"lock-test".into(), name:"test".into(), size:4, sha256:format!("{:x}",Sha256::digest(b"data")), mime:"text/plain".into(), from:sender.clone(), to:FileParty { kind:FilePartyKind::Core, id:None }, path:None, conversation:None };
+        let offer = FileOffer { transfer_id:"lock-test".into(), name:"test".into(), size:4, sha256:format!("{:x}",Sha256::digest(b"data")), mime:"text/plain".into(), from:sender.clone(), to:FileParty { kind:FilePartyKind::Core, id:None }, path:None, conversation:None, session:None, note:None };
         assert!(matches!(file_request(&shared,dir.path(),sender.clone(),&Message::FileOffer(offer)),Message::FileAccept(_)));
         assert!(matches!(file_request(&shared,dir.path(),sender.clone(),&Message::FileChunk(FileChunk { transfer_id:"lock-test".into(), offset:0, data:STANDARD.encode(b"data") })),Message::FileAck(_)));
         let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4120,7 +4138,7 @@ mod tests {
         let store = crate::services::file_store::FileStore::new(&db, dir.path());
         let from = FileParty { kind:FilePartyKind::Control, id:Some("sender".into()) };
         let to = FileParty { kind:FilePartyKind::Control, id:Some("test".into()) };
-        let offer = FileOffer { transfer_id:"concurrent".into(), name:"test.txt".into(), size:1, sha256:format!("{:x}",Sha256::digest(b"x")), mime:"text/plain".into(), from:from.clone(), to, path:None, conversation:None };
+        let offer = FileOffer { transfer_id:"concurrent".into(), name:"test.txt".into(), size:1, sha256:format!("{:x}",Sha256::digest(b"x")), mime:"text/plain".into(), from:from.clone(), to, path:None, conversation:None, session:None, note:None };
         store.offer(&offer, from).unwrap(); store.chunk("concurrent",0,&STANDARD.encode(b"x")).unwrap(); store.done("concurrent").unwrap();
         let (sender, mut receiver) = mpsc::channel(8);
         let shared: Shared = Arc::new(Mutex::new((db, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT,

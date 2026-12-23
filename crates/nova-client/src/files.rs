@@ -286,7 +286,7 @@ async fn send_file_inner(handler: &crate::Handler, fetch: nova_proto::FileFetch)
         Ok((file, size, hash, name, mime(path)))
     }).await.map_err(|e| e.to_string())??;
     let id = fetch.transfer_id;
-    let offer = nova_proto::FileOffer { transfer_id: id.clone(), name, size, sha256: hash, mime: mime.into(), from: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Node, id: Some(handler.node.clone()) }, to: fetch.to, path: fetch.dest_path, conversation: None };
+    let offer = nova_proto::FileOffer { transfer_id: id.clone(), name, size, sha256: hash, mime: mime.into(), from: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Node, id: Some(handler.node.clone()) }, to: fetch.to, path: fetch.dest_path, conversation: None, session:None, note:None };
     let mut offset = match request(handler, Message::FileOffer(offer)).await? {
         Message::FileAccept(a) if a.transfer_id == id && a.offset <= size => a.offset,
         Message::FileReject(r) if r.transfer_id == id => return Err(r.message),
@@ -349,7 +349,7 @@ mod tests {
         fresh.cancel().unwrap();
 
         let mut handler = Handler { transfers: HashMap::new(), finishing: HashMap::new(), default: Some(t.path().to_path_buf()) };
-        let make_offer = |id: &str| Message::FileOffer(nova_proto::FileOffer { transfer_id: id.into(), name: "file".into(), size: 5, sha256: HASH.into(), mime: "text/plain".into(), from: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Core, id: None }, to: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Node, id: None }, path: None, conversation: None });
+        let make_offer = |id: &str| Message::FileOffer(nova_proto::FileOffer { transfer_id: id.into(), name: "file".into(), size: 5, sha256: HASH.into(), mime: "text/plain".into(), from: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Core, id: None }, to: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Node, id: None }, path: None, conversation: None, session:None, note:None });
         assert!(matches!(handler.dispatch(make_offer("active")).unwrap(), Message::FileAccept(_)));
         assert!(matches!(handler.dispatch(make_offer("other")).unwrap(), Message::FileReject(_)));
         assert!(matches!(handler.dispatch(make_offer("active")).unwrap(), Message::FileAccept(_)));
@@ -358,7 +358,7 @@ mod tests {
     fn idle_offers_free_slots_and_keep_partial_for_resume() {
         let t = tempdir().unwrap();
         let mut handler = Handler { transfers: HashMap::new(), finishing: HashMap::new(), default: Some(t.path().to_path_buf()) };
-        let offer = |id: &str| Message::FileOffer(nova_proto::FileOffer { transfer_id: id.into(), name: id.into(), size: 5, sha256: HASH.into(), mime: "text/plain".into(), from: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Core, id: None }, to: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Node, id: None }, path: None, conversation: None });
+        let offer = |id: &str| Message::FileOffer(nova_proto::FileOffer { transfer_id: id.into(), name: id.into(), size: 5, sha256: HASH.into(), mime: "text/plain".into(), from: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Core, id: None }, to: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Node, id: None }, path: None, conversation: None, session:None, note:None });
         for id in ["a", "b", "c", "d"] { assert!(matches!(handler.dispatch(offer(id)).unwrap(), Message::FileAccept(_))); }
         handler.transfers.get_mut("a").unwrap().chunk(0, b"he").unwrap();
         handler.transfers.get_mut("a").unwrap().last_activity = Instant::now() - Duration::from_secs(601);
@@ -413,7 +413,7 @@ mod tests {
         let mut locked = handler.files.try_lock().ok();
         let unlocked = locked.is_some();
         if let Some(files) = locked.as_mut() {
-            let offer = Message::FileOffer(nova_proto::FileOffer { transfer_id: "other".into(), name: "file".into(), size: 5, sha256: HASH.into(), mime: "text/plain".into(), from: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Core, id: None }, to: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Node, id: None }, path: None, conversation: None });
+            let offer = Message::FileOffer(nova_proto::FileOffer { transfer_id: "other".into(), name: "file".into(), size: 5, sha256: HASH.into(), mime: "text/plain".into(), from: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Core, id: None }, to: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Node, id: None }, path: None, conversation: None, session:None, note:None });
             assert!(matches!(files.dispatch(offer).unwrap(), Message::FileReject(ref r) if r.code == "Busy"));
         }
         drop(locked);
@@ -486,6 +486,18 @@ mod tests {
         fs::write(&file, b"old").unwrap();
         fs::write(t.path().join("a (1).txt"), b"old").unwrap();
         assert_eq!(unique(&file), t.path().join("a (2).txt"));
+    }
+    #[test]
+    fn trailing_separator_destination_creates_directory_on_receive() {
+        let t = tempdir().unwrap();
+        let directory = t.path().join("project/.nova/recibidos");
+        let target = resolve_target(Some(&format!("{}/", directory.display())), "a.txt", t.path()).unwrap();
+        assert!(!directory.exists());
+        let mut inbound = Inbound::default();
+        inbound.begin("session", 5, HASH, &target).unwrap();
+        inbound.chunk(0, b"hello").unwrap();
+        assert_eq!(inbound.finish().unwrap(), directory.join("a.txt"));
+        assert_eq!(fs::read(directory.join("a.txt")).unwrap(), b"hello");
     }
     #[test]
     fn receive_resume_and_unique() {

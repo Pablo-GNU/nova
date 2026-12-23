@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 
 const HASH: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 fn offer(id: &str, path: Option<String>) -> Message {
-    Message::FileOffer(FileOffer { transfer_id: id.into(), name: format!("{id}.txt"), size: 5, sha256: HASH.into(), mime: "text/plain".into(), from: FileParty { kind: FilePartyKind::Core, id: None }, to: FileParty { kind: FilePartyKind::Node, id: Some("node".into()) }, path, conversation: None })
+    Message::FileOffer(FileOffer { transfer_id: id.into(), name: format!("{id}.txt"), size: 5, sha256: HASH.into(), mime: "text/plain".into(), from: FileParty { kind: FilePartyKind::Core, id: None }, to: FileParty { kind: FilePartyKind::Node, id: Some("node".into()) }, path, conversation: None, session:None, note:None })
 }
 
 #[tokio::test]

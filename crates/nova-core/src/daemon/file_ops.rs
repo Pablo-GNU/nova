@@ -19,6 +19,20 @@ async fn request(shared: &Shared, node: &str, message: Message) -> Result<Messag
     }
 }
 
+pub(crate) async fn session_destination(shared: &Shared, actor: &crate::services::Actor, node: &str, session: &str) -> Result<String, String> {
+    if !nova_proto::valid_file_session(session) { return Err("Metadatos de archivo inválidos".into()); }
+    let value = crate::services::sessions::request(shared, actor, node, "list", &serde_json::json!({})).await.map_err(|e| e.message)?;
+    let list: nova_proto::SessionListResult = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    let cwd = &list.sessions.iter().find(|item| item.id == session).ok_or("La sesión no existe en ese equipo")?.cwd;
+    if !nova_proto::valid_file_path(cwd) { return Err("Ruta de sesión inválida".into()); }
+    let bytes = cwd.as_bytes();
+    let separator = if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' { '\\' } else { '/' };
+    let base = if separator == '\\' { cwd.trim_end_matches(['/', '\\']) } else { cwd.trim_end_matches('/') };
+    let path = format!("{base}{separator}.nova{separator}recibidos{separator}");
+    if !nova_proto::valid_file_path(&path) { return Err("Ruta de sesión inválida".into()); }
+    Ok(path)
+}
+
 pub(crate) async fn operator_send(shared: &Shared, state_dir: &Path, value: &serde_json::Value) -> serde_json::Value {
     use nova_proto::FileParty;
     use serde_json::json;
@@ -29,7 +43,9 @@ pub(crate) async fn operator_send(shared: &Shared, state_dir: &Path, value: &ser
     if !fetch && Path::new(path).is_absolute() { return fail("Ruta fuera del espacio de Nova"); }
     if fetch && !nova_proto::valid_file_path(path) { return fail("Ruta inválida"); }
     let node = if fetch { match value["node"].as_str().filter(|s| !s.is_empty()) { Some(node) => node, None => return fail("Nodo inválido") } } else { "" };
-    let dest_path = match value.get("dest_path") { None => None, Some(serde_json::Value::String(s)) => Some(s.clone()), _ => return fail("Ruta de destino inválida") };
+    let session = if fetch { None } else { match value.get("session") { None | Some(serde_json::Value::Null) => None, Some(serde_json::Value::String(s)) if nova_proto::valid_file_session(s) => Some(s.clone()), _ => return fail("Sesión inválida") } };
+    let mut dest_path = if session.is_some() { None } else { match value.get("dest_path") { None => None, Some(serde_json::Value::String(s)) => Some(s.clone()), _ => return fail("Ruta de destino inválida") } };
+    let note = if fetch { None } else { match value.get("note") { None | Some(serde_json::Value::Null) => None, Some(serde_json::Value::String(s)) if nova_proto::valid_file_note(s) => Some(s.clone()), _ => return fail("Nota inválida") } };
     let Some(destination) = value["to"].as_str() else { return fail("Destino inválido"); };
     let destinations: Vec<FileParty> = if fetch && destination == "nova" {
         vec![FileParty { kind:FilePartyKind::Core,id:None }]
@@ -43,6 +59,11 @@ pub(crate) async fn operator_send(shared: &Shared, state_dir: &Path, value: &ser
         vec![FileParty { kind:FilePartyKind::Node,id:Some(id.into()) }]
     } else { return fail("Destino inválido"); };
     if destinations.is_empty() { return fail("No hay controles conectados"); }
+    if let Some(session) = &session {
+        if destinations.len() != 1 || destinations[0].kind != FilePartyKind::Node { return fail("Destino inválido"); }
+        let node = destinations[0].id.as_deref().unwrap_or("");
+        dest_path = match session_destination(shared, &crate::services::Actor::Core, node, session).await { Ok(path) => Some(path), Err(error) => return fail(&error) };
+    }
     let work = state_dir.join("brain/root/work");
     let path = work.join(path);
     let mut transfers = Vec::new();
@@ -72,10 +93,10 @@ pub(crate) async fn operator_send(shared: &Shared, state_dir: &Path, value: &ser
             }
             continue;
         }
-        let dir = state_dir.to_path_buf(); let work = work.clone(); let path = path.clone(); let target = to.clone(); let dest = dest_path.clone();
+        let dir = state_dir.to_path_buf(); let work = work.clone(); let path = path.clone(); let target = to.clone(); let dest = dest_path.clone(); let session = session.clone(); let note = note.clone();
         let staged = tokio::task::spawn_blocking(move || {
             let store = crate::storage::Store::open(dir.join("core.db")).map_err(|e| e.to_string())?;
-            FileStore::new(&store, &dir).stage_local(&path, &work, target, dest)
+            FileStore::new(&store, &dir).stage_local_session(&path, &work, target, dest, session, note)
         }).await;
         let transfer_id = match staged {
             Ok(Ok(id)) => id,
@@ -228,7 +249,7 @@ mod tests {
         let store = FileStore::new(&db, dir.path());
         let sender = FileParty { kind: FilePartyKind::Control, id: Some("sender".into()) };
         let recipient = FileParty { kind: FilePartyKind::Control, id: Some("recipient".into()) };
-        let original = FileOffer { transfer_id:"original".into(), name:"report.docx".into(), size:1, sha256:format!("{:x}", Sha256::digest(b"x")), mime:"application/msword".into(), from:sender.clone(), to:recipient, path:None, conversation:None };
+        let original = FileOffer { transfer_id:"original".into(), name:"report.docx".into(), size:1, sha256:format!("{:x}", Sha256::digest(b"x")), mime:"application/msword".into(), from:sender.clone(), to:recipient, path:None, conversation:None, session:None, note:None };
         let core = FileParty { kind: FilePartyKind::Core, id: None };
         for (index, from, name, mime, reusable) in [
             (0, sender, "foreign.vista-previa.pdf", "application/pdf", false),
@@ -274,7 +295,9 @@ async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kin
     } else { None };
     let result: Result<String, DeliveryError> = async {
         let node = offer.to.id.as_deref().ok_or("missing node")?;
-        let mut offset = match delivery_request(shared, node, kind, Message::FileOffer(offer.clone())).await? {
+        let mut outgoing = offer.clone();
+        if kind == FilePartyKind::Node { outgoing.session = None; outgoing.note = None; }
+        let mut offset = match delivery_request(shared, node, kind, Message::FileOffer(outgoing)).await? {
             Message::FileAccept(a) if a.transfer_id == transfer_id && a.offset <= offer.size => a.offset,
             Message::FileReject(r) if r.transfer_id == transfer_id => return Err(DeliveryError::rejected(r)),
             _ => return Err("invalid file offer reply".into()),

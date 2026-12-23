@@ -642,7 +642,7 @@ async fn receive_published_despite_sidecar_error_and_restart_stale_offer() {
         session.serve_hello(&HelloPolicy::default()).await.unwrap();
         for _ in 0..5 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
         let hash: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"hello").as_ref().iter().map(|b| format!("{b:02x}")).collect();
-        let offer = nova_proto::FileOffer { transfer_id:"publish".into(), name:"hello.txt".into(), size:5, sha256:hash, mime:"text/plain".into(), from:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None }, to:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some("control".into()) }, path:None, conversation:None };
+        let offer = nova_proto::FileOffer { transfer_id:"publish".into(), name:"hello.txt".into(), size:5, sha256:hash, mime:"text/plain".into(), from:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None }, to:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some("control".into()) }, path:None, conversation:None, session:None, note:None };
         session.send(&Envelope::new("offer", "core", None, Message::FileOffer(offer.clone()))).await.unwrap();
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::FileAccept(ref a) if a.offset == 0)));
         session.send(&Envelope::new("chunk", "core", None, Message::FileChunk(nova_proto::FileChunk { transfer_id:"publish".into(), offset:0, data:"aGVsbG8=".into() }))).await.unwrap();
@@ -707,7 +707,7 @@ async fn receive_evicts_idle_and_cleans_old_orphans() {
         for _ in 0..5 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
         tokio::time::pause();
         let hash: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"hello").as_ref().iter().map(|b| format!("{b:02x}")).collect();
-        let mut offer = nova_proto::FileOffer { transfer_id:"idle0".into(), name:"hello.txt".into(), size:5, sha256:hash, mime:"text/plain".into(), from:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None }, to:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some("control".into()) }, path:None, conversation:None };
+        let mut offer = nova_proto::FileOffer { transfer_id:"idle0".into(), name:"hello.txt".into(), size:5, sha256:hash, mime:"text/plain".into(), from:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None }, to:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some("control".into()) }, path:None, conversation:None, session:None, note:None };
         for i in 0..4 {
             offer.transfer_id = format!("idle{i}");
             session.send(&Envelope::new(format!("offer{i}"), "core", None, Message::FileOffer(offer.clone()))).await.unwrap();
@@ -765,7 +765,7 @@ async fn receive_pipelined_chunk_then_done_in_order() {
         for _ in 0..5 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
         let data = vec![0u8; 256 * 1024];
         let hash: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &data).as_ref().iter().map(|b| format!("{b:02x}")).collect();
-        let offer = nova_proto::FileOffer { transfer_id:"pipeline".into(), name:"pipeline.bin".into(), size:data.len() as u64, sha256:hash, mime:"application/octet-stream".into(), from:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None }, to:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some("control".into()) }, path:None, conversation:None };
+        let offer = nova_proto::FileOffer { transfer_id:"pipeline".into(), name:"pipeline.bin".into(), size:data.len() as u64, sha256:hash, mime:"application/octet-stream".into(), from:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None }, to:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some("control".into()) }, path:None, conversation:None, session:None, note:None };
         session.send(&Envelope::new("offer", "core", None, Message::FileOffer(offer))).await.unwrap();
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::FileAccept(ref a) if a.offset == 0)));
         let mut encoded = "A".repeat(data.len() / 3 * 4);
@@ -836,7 +836,7 @@ async fn receive_files_verify_and_preserve_existing() {
         assert!(client.received_files_snapshot().is_empty());
         for corrupt in [false, true] {
             let id = if corrupt { "bad" } else { "good" };
-            let offer = nova_proto::FileOffer { transfer_id: id.into(), name: "report.txt".into(), size: data.len() as u64, sha256: if corrupt { "0".repeat(64) } else { hash.clone() }, mime: "text/plain".into(), from: from.clone(), to: to.clone(), path: None, conversation: None };
+            let offer = nova_proto::FileOffer { transfer_id: id.into(), name: "report.txt".into(), size: data.len() as u64, sha256: if corrupt { "0".repeat(64) } else { hash.clone() }, mime: "text/plain".into(), from: from.clone(), to: to.clone(), path: None, conversation: None, session:None, note:None };
             session.send(&Envelope::new(format!("offer-{id}"), "core", None, Message::FileOffer(offer))).await.unwrap();
             let Event::Message(reply) = session.next().await.unwrap() else { panic!("accept expected") };
             assert_eq!(reply.r#ref.as_deref(), Some(format!("offer-{id}").as_str()));
@@ -919,7 +919,7 @@ async fn receive_without_directory_rejects_offer() {
         assert!(matches!(mcp_list.message, Message::ControlMcpList(_)));
 
 
-        let offer = nova_proto::FileOffer { transfer_id:"disabled".into(), name:"x".into(), size:0, sha256:"0".repeat(64), mime:"text/plain".into(), from:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None }, to:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some("control".into()) }, path:Some("/tmp/ignored".into()), conversation:None };
+        let offer = nova_proto::FileOffer { transfer_id:"disabled".into(), name:"x".into(), size:0, sha256:"0".repeat(64), mime:"text/plain".into(), from:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None }, to:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some("control".into()) }, path:Some("/tmp/ignored".into()), conversation:None, session:None, note:None };
         session.send(&Envelope::new("offer", "core", None, Message::FileOffer(offer))).await.unwrap();
         let Event::Message(reply) = session.next().await.unwrap() else { panic!("reject expected") };
         assert_eq!(reply.r#ref.as_deref(), Some("offer"));
@@ -971,7 +971,7 @@ async fn receive_resumes_rejects_bad_chunks_and_cancels() {
 
         let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"hello");
         let hash: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-        let offer = nova_proto::FileOffer { transfer_id:"resume".into(), name:"hello.txt".into(), size:5, sha256:hash, mime:"text/plain".into(), from:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None }, to:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some("control".into()) }, path:None, conversation:None };
+        let offer = nova_proto::FileOffer { transfer_id:"resume".into(), name:"hello.txt".into(), size:5, sha256:hash, mime:"text/plain".into(), from:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None }, to:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some("control".into()) }, path:None, conversation:None, session:None, note:None };
         session.send(&Envelope::new("offer1", "core", None, Message::FileOffer(offer.clone()))).await.unwrap();
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::FileAccept(ref a) if a.offset == 0)));
         #[cfg(unix)] {

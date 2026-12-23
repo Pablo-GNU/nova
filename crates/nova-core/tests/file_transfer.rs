@@ -43,7 +43,7 @@ async fn call_as(link: &mut nova_link::Session, peer: &str, id: &str, message: M
     loop { if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(5), link.next()).await.unwrap().unwrap() { if e.r#ref.as_deref() == Some(id) { return e.message; } } }
 }
 fn offer(id: &str, data: &[u8]) -> FileOffer {
-    FileOffer { transfer_id:id.into(), name:"test.pdf".into(), size:data.len() as u64, sha256:format!("{:x}", Sha256::digest(data)), mime:"application/pdf".into(), from:FileParty { kind:FilePartyKind::Control, id:Some("control".into()) }, to:FileParty { kind:FilePartyKind::Core, id:None }, path:None, conversation:None }
+    FileOffer { transfer_id:id.into(), name:"test.pdf".into(), size:data.len() as u64, sha256:format!("{:x}", Sha256::digest(data)), mime:"application/pdf".into(), from:FileParty { kind:FilePartyKind::Control, id:Some("control".into()) }, to:FileParty { kind:FilePartyKind::Core, id:None }, path:None, conversation:None, session:None, note:None }
 }
 async fn connect_node(tmp: &tempfile::TempDir, store: &Store, server: &serve::ServeHandle) -> nova_link::Session {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
@@ -56,6 +56,97 @@ async fn connect_node(tmp: &tempfile::TempDir, store: &Store, server: &serve::Se
     let dial = Dialer::new(server.local_addr.to_string(), "127.0.0.1", Arc::new(tls), nova_link::Config::new("node"));
     let hello = Hello { node_id:"node".into(), client_version:"1".into(), protocol_version:1, os:"linux".into(), child_nodes:vec![], protocol_minor:PROTOCOL_MINOR, app:None, capabilities:None };
     dial.connect(&hello, Some(1)).await.unwrap().0
+}
+
+#[tokio::test]
+async fn session_offer_from_node_is_rejected_without_data() {
+    let (tmp, store, server, _control) = fixture().await;
+    let mut node = connect_node(&tmp, &store, &server).await;
+    let mut value = serde_json::to_value(offer("node-session", b"x")).unwrap();
+    value["from"] = serde_json::json!({"kind":"node","id":"node"});
+    value["to"] = serde_json::json!({"kind":"core"});
+    value["session"] = serde_json::json!("s");
+    let node_offer: FileOffer = serde_json::from_value(value).unwrap();
+    let reply = call_as(&mut node, "node", "node-session-offer", Message::FileOffer(node_offer)).await;
+    assert!(matches!(reply, Message::FileReject(_)), "{reply:?}");
+    let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    let count: i64 = db.query_row("SELECT count(*) FROM file_transfers WHERE id='node-session'", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 0);
+    assert!(!tmp.path().join("state/files/node-session.part").exists());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_offer_rejects_invalid_metadata_without_data() {
+    let (tmp, _store, server, mut control) = fixture().await;
+    let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    let cases = [("empty", "", "ok", "node"), ("long", &"é".repeat(65), "ok", "node"), ("control-char", "bad\nsession", "ok", "node"), ("long-note", "ok", &"é".repeat(2049), "node"), ("wrong-target", "ok", "ok", "core")];
+    for (id, session, note, target) in cases {
+        let mut value = serde_json::to_value(offer(id, b"x")).unwrap();
+        value["to"] = if target == "node" { serde_json::json!({"kind":"node","id":"node"}) } else { serde_json::json!({"kind":"core"}) };
+        value["session"] = serde_json::json!(session); value["note"] = serde_json::json!(note);
+        let reply = call(&mut control, id, Message::FileOffer(serde_json::from_value(value).unwrap())).await;
+        assert!(matches!(reply, Message::FileReject(_)), "{id}: {reply:?}");
+        let count:i64 = db.query_row("SELECT count(*) FROM file_transfers WHERE id=?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(count,0); assert!(!tmp.path().join("state/files").join(format!("{id}.part")).exists());
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_offer_resolves_node_cwd_and_rejects_missing() {
+    let (tmp, store, server, mut control) = fixture().await;
+    let mut node = connect_node(&tmp, &store, &server).await;
+    let node_task = tokio::spawn(async move {
+        let mut completed = 0;
+        let mut lists = 0;
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(8), node.next()).await.unwrap().unwrap();
+            let Event::Message(envelope) = event else { continue };
+            let reply = match envelope.message {
+                Message::SessionList(_) => {
+                    lists += 1;
+                    let sessions = [("unix", "/home/user/project"), ("windows", "C:\\Users\\User\\project")].into_iter().map(|(id,cwd)| SessionInfo { id:id.into(), title:id.into(), cwd:cwd.into(), state:"idle".into(), since:serde_json::json!(0) }).collect();
+                    Message::SessionListResult(SessionListResult { sessions })
+                },
+                Message::FileOffer(o) => {
+                    assert_eq!(o.session, None); assert_eq!(o.note, None);
+                    let expected = if o.transfer_id == "unix-offer" { "/home/user/project/.nova/recibidos/" } else { "C:\\Users\\User\\project\\.nova\\recibidos\\" };
+                    assert_eq!(o.path.as_deref(), Some(expected));
+                    Message::FileAccept(FileAccept { transfer_id:o.transfer_id, offset:0 })
+                },
+                Message::FileChunk(c) => { assert_eq!(STANDARD.decode(c.data).unwrap(), b"x"); Message::FileAck(FileAck { transfer_id:c.transfer_id, offset:1 }) },
+                Message::FileDone(d) => { completed += 1; Message::FileResult(FileResult { transfer_id:d.transfer_id, ok:true, path:Some("/final/test.pdf".into()), error:None }) },
+                _ => continue,
+            };
+            node.send(&Envelope::new("session-reply", "node", Some(envelope.id), reply)).await.unwrap();
+            if completed == 2 && lists == 3 { break; }
+        }
+    });
+    let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    for (id, session, expected) in [("unix-offer", "unix", Some("/home/user/project/.nova/recibidos/")), ("win-offer", "windows", Some("C:\\Users\\User\\project\\.nova\\recibidos\\")), ("missing-offer", "missing", None)] {
+        let mut value = serde_json::to_value(offer(id, b"x")).unwrap();
+        value["to"] = serde_json::json!({"kind":"node","id":"node"});
+        value["session"] = serde_json::json!(session);
+        value["note"] = serde_json::json!("hola");
+        value["path"] = serde_json::json!("/untrusted");
+        let o: FileOffer = serde_json::from_value(value).unwrap();
+        let reply = call(&mut control, id, Message::FileOffer(o)).await;
+        if let Some(expected) = expected {
+            assert!(matches!(reply, Message::FileAccept(_)), "{reply:?}");
+            let record: (String,String,String) = db.query_row("SELECT path,session,note FROM file_transfers WHERE id=?1", [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(record, (expected.into(), session.into(), "hola".into()));
+            assert!(matches!(call(&mut control, &format!("chunk-{id}"), Message::FileChunk(FileChunk { transfer_id:id.into(), offset:0, data:STANDARD.encode(b"x") })).await, Message::FileAck(_)));
+            assert!(matches!(call(&mut control, &format!("done-{id}"), Message::FileDone(FileDone { transfer_id:id.into() })).await, Message::FileResult(FileResult { ok:true, .. })) );
+        } else {
+            assert!(matches!(reply, Message::FileReject(ref r) if r.message == "La sesión no existe en ese equipo"), "{reply:?}");
+            let count:i64 = db.query_row("SELECT count(*) FROM file_transfers WHERE id=?1", [id], |r| r.get(0)).unwrap();
+            assert_eq!(count, 0);
+            assert!(!tmp.path().join("state/files").join(format!("{id}.part")).exists());
+        }
+    }
+    node_task.await.unwrap();
+    server.shutdown().await;
 }
 
 async fn connect_control_b(tmp: &tempfile::TempDir, store: &Store, server: &serve::ServeHandle) -> nova_link::Session {
@@ -240,6 +331,27 @@ async fn operator_sends_workspace_file_to_control() {
     let db=rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
     tokio::time::timeout(Duration::from_secs(5),async { loop { let state:String=db.query_row("SELECT state FROM file_transfers WHERE id=?1",[id],|r|r.get(0)).unwrap(); if state=="delivered" { break; } tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
     let mut node=connect_node(&tmp,&_store,&server).await;
+    let session_receiver = tokio::spawn(async move {
+        let mut bytes=Vec::new();
+        loop {
+            let envelope=match tokio::time::timeout(Duration::from_secs(8),node.next()).await.unwrap().unwrap() { Event::Message(e)=>e,_=>continue };
+            let reply=match envelope.message {
+                Message::SessionList(_) => Message::SessionListResult(SessionListResult { sessions:vec![SessionInfo { id:"brain-session".into(), title:"title".into(), cwd:"/workspace".into(), state:"idle".into(), since:serde_json::json!(0) }] }),
+                Message::FileOffer(o) => { assert_eq!(o.path.as_deref(),Some("/workspace/.nova/recibidos/")); assert_eq!(o.session,None); assert_eq!(o.note,None); Message::FileAccept(FileAccept { transfer_id:o.transfer_id,offset:0 }) },
+                Message::FileChunk(c) => { bytes.extend(STANDARD.decode(&c.data).unwrap()); Message::FileAck(FileAck { transfer_id:c.transfer_id,offset:bytes.len() as u64 }) },
+                Message::FileDone(d) => Message::FileResult(FileResult { transfer_id:d.transfer_id,ok:true,path:Some("/workspace/.nova/recibidos/doc.pdf".into()),error:None }),
+                _ => continue,
+            };
+            let done=matches!(reply,Message::FileResult(_)); node.send(&Envelope::new("reply","node",Some(envelope.id),reply)).await.unwrap(); if done { return (bytes,node); }
+        }
+    });
+    let mut socket=tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+    let request=serde_json::json!({"id":70,"op":"file","actor":"mcp","action":"send","to":"node:node","path":"doc.pdf","dest_path":"/untrusted","session":"brain-session","note":"hola","brain_token":token});
+    socket.write_all(format!("{request}\n").as_bytes()).await.unwrap(); let mut line=String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+    let response:serde_json::Value=serde_json::from_str(&line).unwrap(); assert_eq!(response["ok"],true,"{response}");
+    let session_id=response["transfers"][0]["transfer_id"].as_str().unwrap();
+    let metadata:(String,String)=db.query_row("SELECT session,note FROM file_transfers WHERE id=?1",[session_id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap(); assert_eq!(metadata,("brain-session".into(),"hola".into()));
+    let (received,mut node)=session_receiver.await.unwrap(); assert_eq!(received,b"hello");
     let mut socket=tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
     let request=serde_json::json!({"id":8,"op":"file","actor":"mcp","action":"fetch","node":"node","path":"/source/doc.pdf","to":"nova","brain_token":token});
     socket.write_all(format!("{request}\n").as_bytes()).await.unwrap(); let mut line=String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
