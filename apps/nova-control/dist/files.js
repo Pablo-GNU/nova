@@ -1,12 +1,12 @@
 (function (root, factory) {
-  const api = factory();
+  const api = factory(root ? root.fileKind : require('./file-kind.js'));
   if (typeof module === 'object' && module.exports) module.exports = api;
   if (root) {
     root.FilesPanel = api;
     root.filesView = api.mount(document, root.__TAURI__, root.ComicDropdown);
     root.filesView.catch(error => console.warn('No se pudieron iniciar los archivos', error));
   }
-})(typeof window === 'undefined' ? null : window, function () {
+})(typeof window === 'undefined' ? null : window, function (fileKind) {
   'use strict';
   async function mount(doc, tauri, dropdown, options = {}) {
     const el = id => doc.getElementById('files-' + id);
@@ -17,7 +17,7 @@
     const historyKey = 'nova-files-outgoing';
     let connectionState = '', refreshError = null, connectionRevision = 0;
     function readList(key) { try { const list=JSON.parse(storage?.getItem(key) || '[]'); return Array.isArray(list) ? list : []; } catch (_) { return []; } }
-    function mergeOutgoing(list) {
+    function mergeOutgoing(list, isSnapshot = false) {
       const previous=readList(historyKey), images=readList('nova-sent-images').filter(x=>x && x.id && x.name).map(x=>({transfer_id:x.id,name:x.name,local_path:x.path,size:x.size,conversation:x.conversation,created_at:x.date,to:{kind:'core'},state:'delivered'}));
       const byId=new Map();
       for (const file of [...previous,...images]) {
@@ -30,7 +30,11 @@
         const old=byId.get(file.transfer_id), clean=Object.fromEntries(Object.entries(file).filter(([,value])=>value !== undefined && value !== null));
         byId.set(file.transfer_id,{...old,...clean,created_at:clean.created_at || old?.created_at || Date.now()/1000});
       }
-      outgoing=[...byId.values()].sort((a,b)=>(Number(b.created_at || b.date || 0)-Number(a.created_at || a.date || 0))).slice(0,200);
+      const now=Date.now()/1000, liveIds=new Set(list.map(file=>file?.transfer_id));
+      outgoing=[...byId.values()].filter(file=>{ const date=Number(file.created_at || file.date || 0); return !date || now-date <= 30*86400; }).map(file=>{
+        const date=Number(file.created_at || file.date || 0);
+        return isSnapshot && date && now-date >= 600 && !liveIds.has(file.transfer_id) && ['sending','pending'].includes(file.state) ? {...file,state:'interrupted'} : file;
+      }).sort((a,b)=>(Number(b.created_at || b.date || 0)-Number(a.created_at || a.date || 0))).slice(0,200);
       try { storage?.setItem(historyKey,JSON.stringify(outgoing)); } catch (_) { /* storage is optional */ }
     }
     mergeOutgoing([]);
@@ -47,9 +51,7 @@
         row.setAttribute('role','button'); row.tabIndex=0;
         row.addEventListener('click',()=>openViewer(file));
         row.addEventListener('keydown',event=>{ if ((!event.target || event.target === row) && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); openViewer(file); } });
-        const ext=(/\.([^.]+)$/.exec(file.name)?.[1] || '').toLowerCase();
-        const image=['image/png','image/jpeg','image/gif','image/webp'].includes(file.mime);
-        const kind=image?'image':ext==='pdf'?'pdf':['doc','docx','odt','rtf'].includes(ext)?'word':['xls','xlsx','ods'].includes(ext)?'excel':['ppt','pptx','odp'].includes(ext)?'powerpoint':'other';
+        const kind=fileKind(file.name,file.mime), image=kind==='image';
         const visual=image ? doc.createElement('img') : doc.createElement('span'); visual.className='files-type files-type-'+kind; visual.setAttribute('data-kind',kind);
         if (image) { visual.src=tauri.core.convertFileSrc(file.path); visual.alt=''; } else { visual.textContent=({pdf:'PDF',word:'W',excel:'X',powerpoint:'P',other:'FILE'})[kind]; visual.setAttribute('aria-hidden','true'); }
         row.append(open, item('p',`${Number(file.size || 0).toLocaleString('es-ES')} bytes · De: ${party(file.from)} · ${date ? new Date(date * 1000).toLocaleString('es-ES') : 'Sin fecha'}`), visual);
@@ -61,7 +63,7 @@
       if (uploading && !displayed.some(matchesUpload)) displayed.unshift({name:uploading.name,to:uploading.to,state:'sending'});
       for (const file of displayed) {
         const row=item('section','','files-card');
-        const labels={sending:`Enviando ${matchesUpload(file) ? uploading.percent : 0}%`,pending:'Pendiente',delivered:'Entregado',failed:'Falló',expired:'Caducó'};
+        const labels={sending:`Enviando ${matchesUpload(file) ? uploading.percent : 0}%`,pending:'Pendiente',interrupted:'Interrumpido',delivered:'Entregado',failed:'Falló',expired:'Caducó'};
         row.append(item('strong',file.name || file.transfer_id),item('p',`Para: ${party(file.to)}`),item('span',labels[file.state] || file.state,'files-chip'));
         const details=[];
         if (file.size != null) details.push(`${Number(file.size).toLocaleString('es-ES')} bytes`);
@@ -115,10 +117,10 @@
         const list=await invoke(isReceived ? 'files_received' : 'files_outgoing');
         if (id !== (isReceived ? requestReceived : requestOutgoing)) return;
         if (revision !== (isReceived ? revisionReceived : revisionOutgoing)) return;
-        if (isReceived) received=Array.isArray(list) ? list : []; else mergeOutgoing(Array.isArray(list) ? list : []);
-        if (refreshError === kind) { refreshError=null; el('status').textContent=connectionState; }
+        if (isReceived) received=Array.isArray(list) ? list : []; else mergeOutgoing(Array.isArray(list) ? list : [], true);
+        if (refreshError === kind) { refreshError=null; el('connection').textContent=connectionState; }
         render();
-      } catch (error) { if (id !== (isReceived ? requestReceived : requestOutgoing)) return; refreshError=kind; el('status').textContent=String(error); }
+      } catch (error) { if (id !== (isReceived ? requestReceived : requestOutgoing)) return; refreshError=kind; el('connection').textContent=String(error); }
     }
     function refresh() { void refreshOne('received'); void refreshOne('outgoing'); }
     function option(value, text) { const node=doc.createElement('option'); node.value=value; node.textContent=text; destination.appendChild(node); }
@@ -171,10 +173,10 @@
     doc.addEventListener('visibilitychange',()=>{ if (!doc.hidden) refresh(); });
     async function subscribe(name, handler) { try { await listen(name, handler); } catch (error) { console.warn(`No se pudo escuchar ${name}`, error); } }
     await subscribe('files-received-changed',event=>{ revisionReceived++; received=Array.isArray(event.payload)?event.payload:[]; render(); });
-    await subscribe('files-outgoing-changed',event=>{ revisionOutgoing++; mergeOutgoing(Array.isArray(event.payload)?event.payload:[]); render(); });
-    await subscribe('conn-state',event=>{ connectionRevision++; connectionState=event.payload?.state || ''; el('status').textContent=connectionState; refreshError=null; if (connectionState === 'Conectado') refresh(); });
+    await subscribe('files-outgoing-changed',event=>{ revisionOutgoing++; mergeOutgoing(Array.isArray(event.payload)?event.payload:[], true); render(); });
+    await subscribe('conn-state',event=>{ connectionRevision++; connectionState=event.payload?.state || ''; el('connection').textContent=connectionState; refreshError=null; if (connectionState === 'Conectado') refresh(); });
     const revision=connectionRevision;
-    void invoke('bridge_snapshot').then(snapshot=>{ if (revision === connectionRevision && snapshot?.['conn-state']?.state) { connectionState=snapshot['conn-state'].state; if (!refreshError) el('status').textContent=connectionState; } }).catch(()=>{});
+    void invoke('bridge_snapshot').then(snapshot=>{ if (revision === connectionRevision && snapshot?.['conn-state']?.state) { connectionState=snapshot['conn-state'].state; if (!refreshError) el('connection').textContent=connectionState; } }).catch(()=>{});
     await subscribe('file-progress',event=>{ const p=event.payload || {}; if (uploading && p.upload_id===uploading.id) { uploading.percent=p.total ? Math.min(100,Math.floor(p.sent * 100 / p.total)) : 0; el('status').textContent=`Enviando ${uploading.percent}%`; render(); } });
     render(); refresh(); return view;
   }

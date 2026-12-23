@@ -32,47 +32,56 @@ let changingConversation = false, initialSnapshotReady = false, conversationUnce
 let connectionState = 'Conectando';
 let syncRequested = false, syncing = false;
 let conversations = null, attachments = null, currentConversationId = null;
+function conversationIdOf(snapshot) { return snapshot?.conversation_id || snapshot?.id || null; }
 const attachmentNames = new Map();
 const receivedAttachmentsKey = 'nova-received-attachments';
+const RECEIVED_MATCH_WINDOW_SECONDS = 120, RECEIVED_MAPPING_LIMIT = 200;
 let receivedFiles = [];
 function receivedMappings() {
-  try { const data = JSON.parse(localStorage.getItem(receivedAttachmentsKey) || '[]'); return Array.isArray(data) ? data.filter(x => x && typeof x.conversation === 'string' && typeof x.message === 'string' && Array.isArray(x.paths)).slice(-200) : []; } catch (_) { return []; }
+  try { const data = JSON.parse(localStorage.getItem(receivedAttachmentsKey) || '[]'); return Array.isArray(data) ? data.filter(x => x && typeof x.conversation === 'string' && typeof x.message === 'string' && Array.isArray(x.paths)).slice(-RECEIVED_MAPPING_LIMIT) : []; } catch (_) { return []; }
 }
 function messageKey(text) {
   let hash = 2166136261;
   for (const char of String(text)) { hash ^= char.codePointAt(0); hash = Math.imul(hash, 16777619); }
   return (hash >>> 0).toString(16) + ':' + String(text).length;
 }
-function assignReceived(all) {
-  const conversation = currentConversationId;
-  if (!conversation) return new Map();
-  const messages = all.filter(t => t.assistant).map(t => ({turn:t, key:messageKey(t.assistant)}));
-  const mappings = receivedMappings();
-  const files = receivedFiles.filter(f => f && f.from?.kind === 'core' && typeof f.name === 'string' && typeof f.path === 'string' && !/\.vista-previa\.pdf$/i.test(f.name));
+function matchReceived(all, conversation, received, saved) {
+  const messages = all.filter(t => t.assistant).map((turn, index) => ({turn, key:`${index}:${messageKey(turn.assistant)}`})).filter(m => m.turn.status !== 'running');
+  const mappings = saved.map(m => ({...m, paths:[...m.paths]}));
+  const files = received.filter(f => f && f.from?.kind === 'core' && typeof f.name === 'string' && typeof f.path === 'string' && !/\.vista-previa\.pdf$/i.test(f.name));
   let changed = false;
-  for (const file of files) {
+  for (const file of all.some(turn => turn.status === 'running') ? [] : files) {
     const existing = mappings.find(m => m.paths.includes(file.path));
     if (existing && existing.conversation !== conversation) continue;
     const escaped = file.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const pattern = new RegExp('(^|[^\\p{L}\\p{N}_])' + escaped + '(?=$|[^\\p{L}\\p{N}_.-])', 'u');
     const named = messages.slice().reverse().find(m => pattern.test(m.turn.assistant));
     const seconds = Number(file.received_at || file.mtime || 0);
-    const nearby = seconds && (!existing || !messages.some(m => m.key === existing.message)) ? messages.slice().reverse().find(m => m.turn.assistantAt && Math.abs(m.turn.assistantAt / 1000 - seconds) <= 120) : null;
-    const target = named || (existing && messages.find(m => m.key === existing.message)) || nearby;
+    const prior = existing && messages.find(m => m.key === existing.message);
+    const nearby = seconds && !prior ? messages.slice().reverse().find(m => m.turn.assistantAt && Math.abs(m.turn.assistantAt / 1000 - seconds) <= RECEIVED_MATCH_WINDOW_SECONDS) : null;
+    const target = prior && named && prior.turn.assistant === named.turn.assistant ? prior : named || prior || nearby;
     if (!target || (existing && existing.message === target.key)) continue;
     if (existing) { existing.paths = existing.paths.filter(p => p !== file.path); changed = true; }
     let entry = mappings.find(m => m.conversation === conversation && m.message === target.key);
     if (!entry) { entry = {conversation, message:target.key, paths:[]}; mappings.push(entry); }
     if (!entry.paths.includes(file.path)) { entry.paths.push(file.path); changed = true; }
   }
-  const clean = mappings.filter(m => m.paths.length).slice(-200);
-  if (changed) { try { localStorage.setItem(receivedAttachmentsKey, JSON.stringify(clean)); } catch (_) {} }
+  const clean = mappings.filter(m => m.paths.length).slice(-RECEIVED_MAPPING_LIMIT);
   const byMessage = new Map();
   for (const m of messages) {
     const entry = clean.find(x => x.conversation === conversation && x.message === m.key);
     byMessage.set(m.turn, entry ? entry.paths.map(p => files.find(f => f.path === p)).filter(Boolean) : []);
   }
-  return byMessage;
+  return {byMessage, mappings:clean, changed};
+}
+function persistReceived(result) {
+  if (result.changed) { try { localStorage.setItem(receivedAttachmentsKey, JSON.stringify(result.mappings)); } catch (_) {} }
+}
+function assignReceived(all) {
+  if (!currentConversationId) return new Map();
+  const result = matchReceived(all, currentConversationId, receivedFiles, receivedMappings());
+  persistReceived(result);
+  return result.byMessage;
 }
 const seenAsks = new Set(), asksByAttention = new Map(), resolvedAttention = new Set();
 function attentionChanged(value) {
@@ -179,13 +188,12 @@ async function mutateConversation(name, args) {
     if (!snapshot || !Array.isArray(snapshot.messages) || !Number.isSafeInteger(snapshot.transcript_version)) throw new Error('Respuesta de conversación inválida');
     turns.clear(); ownIds.clear(); attachmentNames.clear(); runningId = null; lastVersion = -1;
     seenAsks.clear(); asksByAttention.clear();
-    currentConversationId = snapshot.id || null;
+    currentConversationId = conversationIdOf(snapshot);
     restoreMessages(snapshot.messages);
     lastVersion = snapshot.transcript_version;
     applied = true;
     conversationUncertain = false;
-    currentConversationId = snapshot.id || null;
-    if (conversations?.setCurrentId) conversations.setCurrentId(snapshot.id);
+    if (conversations?.setCurrentId) conversations.setCurrentId(currentConversationId);
   } catch (error) {
     conversationUncertain = true;
     throw error;
@@ -214,16 +222,15 @@ async function refreshConversation() {
       if (Number.isSafeInteger(snapshot.transcript_version) && snapshot.transcript_version < lastVersion) { syncRequested = true; continue; }
       seenAsks.clear(); asksByAttention.clear();
       const previousConversationId = currentConversationId;
-      currentConversationId = snapshot.conversation_id || null;
+      currentConversationId = conversationIdOf(snapshot);
       restoreMessages(snapshot.messages || []);
       lastVersion = snapshot.transcript_version;
       conversationUncertain = snapshot.conversation_uncertain === true;
-      if (previousConversationId !== (snapshot.conversation_id || null)) {
+      if (previousConversationId !== currentConversationId) {
         if (attachments?.hasItems()) attachments.clear();
         attachmentNames.clear();
       }
-      currentConversationId = snapshot.conversation_id || null;
-      if (conversations?.setCurrentId) conversations.setCurrentId(snapshot.conversation_id);
+      if (conversations?.setCurrentId) conversations.setCurrentId(currentConversationId);
       controls();
     }
   } catch (error) { console.warn('No se pudo actualizar la conversación', error); }
@@ -504,7 +511,7 @@ async function init() {
   const snapshot = await invoke('bridge_snapshot');
   conversationUncertain = snapshot.conversation_uncertain === true;
   const versioned = Number.isSafeInteger(snapshot.transcript_version);
-  currentConversationId = snapshot.conversation_id || null;
+  currentConversationId = conversationIdOf(snapshot);
   if (snapshot.messages && (versioned || (versions[0] === 0 && transcriptEvents === 0))) restoreMessages(snapshot.messages);
   lastVersion = versioned ? snapshot.transcript_version : -1;
   loading = false;
@@ -514,8 +521,7 @@ async function init() {
   if (versions[1] === pairingEvents && snapshot.pairing) pairing(snapshot.pairing);
   if (versions[2] === connectionEvents && snapshot['conn-state']) connection(snapshot['conn-state']);
   initialSnapshotReady = true;
-  currentConversationId = snapshot.conversation_id || null;
-  if (conversations?.setCurrentId) conversations.setCurrentId(snapshot.conversation_id);
+  if (conversations?.setCurrentId) conversations.setCurrentId(currentConversationId);
   controls();
   if (syncRequested) void refreshConversation();
 }

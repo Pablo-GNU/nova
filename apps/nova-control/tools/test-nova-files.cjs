@@ -25,13 +25,15 @@ async function start(messages) {
   const doc=new Element(); doc.getElementById=id=>els[id]; doc.createElement=tag=>new Element(tag);
   const win=new Element(); win.localStorage=storage; win.crypto={randomUUID:()=> 'id'};
   win.filesView=Promise.resolve({openViewer:file=>opened.push(file)});
-  win.__TAURI__={event:{listen:async(name,fn)=>{events[name]=fn;}},core:{convertFileSrc:p=>'asset:'+p,invoke:async(name)=>{calls.push(name); if(name==='bridge_snapshot') return {conversation_id:'conv',transcript_version:1,messages,pairing:{active:false},'conn-state':{state:'Conectado'}}; if(name==='files_received') return received.slice();}}};
+  win.__TAURI__={event:{listen:async(name,fn)=>{events[name]=fn;}},core:{convertFileSrc:p=>'asset:'+p,invoke:async(name)=>{calls.push(name); if(name==='bridge_snapshot') return {conversation_id:'conv',transcript_version:1,messages,pairing:{active:false},'conn-state':{state:'Conectado'}}; if(name==='files_received') return received.slice(); if(win.__mutation?.command===name) return win.__mutation.snapshot;}}};
+  let mutate;
+  win.Conversations={create:options=>{ mutate=options.mutate; return {update(){},setCurrentId(){}}; }};
   win.Comic=Object.fromEntries(['init','resetConversation','setState','setTheme','relayout','refreshAsks'].map(name=>[name,()=>{}]));
   win.Comic.addHistory=value=>rendered.push(value); win.Comic.setCurrent=value=>rendered.push(value); win.Comic.clearCurrent=()=>{};
   const context={window:win,document:doc,localStorage:storage,Date:Clock,setTimeout,clearTimeout,console,Promise};
-  vm.runInNewContext(source('attachments.js'),context); vm.runInNewContext(source('app.js'),context);
+  vm.runInNewContext(source('file-kind.js'),context); vm.runInNewContext(source('attachments.js'),context); vm.runInNewContext(source('app.js'),context);
   await tick(); await tick();
-  return {events,rendered,opened,win,els};
+  return {events,rendered,opened,win,els,mutate,calls};
 }
 (async()=>{
   const a=await start([{role:'assistant',chat_id:'one',text:'Aquí tienes `bosque.docx` y bosque.png'}]);
@@ -43,6 +45,12 @@ async function start(messages) {
   docChip.handlers.click(); await tick(); assert.equal(a.opened[0].path,'/files/bosque.docx');
   const imgChip=container.children[0].children[1]; assert.equal(imgChip.children[0].children[0].src,'asset:/files/bosque.png');
   imgChip.children[0].handlers.click(); await tick(); assert.equal(a.opened[1].path,'/files/bosque.png');
+  for (const [command, field] of [['conversation_new','conversation_id'], ['conversation_resume','id']]) {
+    a.win.__mutation={command,snapshot:{[field]:'conv',transcript_version:2,messages:[{role:'assistant',text:'Aquí bosque.docx'}]}};
+    await a.mutate(command,{});
+    const restored=a.rendered.filter(x=>x.text==='Aquí bosque.docx').at(-1);
+    assert(restored.attachments.some(x=>x.name==='bosque.docx'), `${command} retains Nova files`);
+  }
   const b=await start([{role:'assistant',text:'Aquí tienes `bosque.docx` y bosque.png'}]);
   msg=b.rendered.filter(x=>x.text?.includes('bosque.docx')).at(-1);
   assert.deepEqual(Array.from(msg.attachments,x=>x.name).sort(),['bosque.docx','bosque.png']);
@@ -60,6 +68,25 @@ async function start(messages) {
   received.push(late); b.events['files-received-changed']({payload:received.slice()}); await tick();
   msg=b.rendered.filter(x=>x.text==='Listo').at(-1); assert(!msg.attachments.some(x=>x.name==='tarde.pdf'));
   const saved=JSON.parse(storage.getItem('nova-received-attachments')); assert(saved.length<=200); assert(!JSON.stringify(saved).includes('vista-previa'));
+  storageData.clear(); received.splice(0,received.length);
+  now=2000000;
+  const stream=await start([]);
+  received.push({name:'one.pdf',path:'/files/one.pdf',mime:'application/pdf',received_at:2000,from:{kind:'core'}});
+  stream.events['files-received-changed']({payload:received.slice()});
+  stream.events['chat-event']({payload:{kind:'delta',chat_id:'s1',text:'Listo',version:2}});
+  assert.equal(storage.getItem('nova-received-attachments'),null,'streaming must not persist');
+  stream.events['chat-event']({payload:{kind:'final',chat_id:'s1',text:'Listo',version:3}});
+  const finalized=storage.getItem('nova-received-attachments');
+  now=2050000;
+  stream.events['chat-event']({payload:{kind:'delta',chat_id:'s2',text:'Listo',version:4}});
+  received.push({name:'two.pdf',path:'/files/two.pdf',mime:'application/pdf',received_at:2050,from:{kind:'core'}});
+  stream.events['files-received-changed']({payload:received.slice()});
+  assert.equal(storage.getItem('nova-received-attachments'),finalized,'do not assign streaming files to an earlier reply');
+  stream.events['chat-event']({payload:{kind:'final',chat_id:'s2',text:'Listo',version:5}});
+  stream.events['files-received-changed']({payload:received.slice()});
+  const replies=stream.rendered.filter(x=>x.text==='Listo').slice(-2);
+  assert.deepEqual(Array.from(replies[0].attachments,x=>x.name),['one.pdf']);
+  assert.deepEqual(Array.from(replies[1].attachments,x=>x.name),['two.pdf']);
   storageData.clear(); received.splice(0,received.length);
   const many=[];
   for(let i=0;i<205;i++) { const name=`doc${i}.pdf`; received.push({name,path:'/files/'+name,size:1,mime:'application/pdf',received_at:1000,from:{kind:'core'}}); many.push({role:'assistant',chat_id:String(i),text:'Aquí '+name}); }

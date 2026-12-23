@@ -18,7 +18,7 @@ const tauri = {event:{listen:async (name, fn) => {events[name] = fn;}}, core:{in
 const stored = new Map(), opened = [], outgoing = [];
 const localStorage = {getItem:key=>stored.get(key) || null, setItem:(key,value)=>stored.set(key,value)};
 tauri.core.convertFileSrc = path => 'asset:'+path;
-const window = {__TAURI__:tauri, localStorage, filesView:Promise.resolve({openViewer:file=>opened.push(file),recordOutgoing:file=>outgoing.push(file)}), crypto:{randomUUID:(() => {let n=0; return () => 'upload-'+(++n);})()}};
+const window = {fileKind:require('../dist/file-kind.js'), __TAURI__:tauri, localStorage, filesView:Promise.resolve({openViewer:file=>opened.push(file),recordOutgoing:file=>outgoing.push(file)}), crypto:{randomUUID:(() => {let n=0; return () => 'upload-'+(++n);})()}};
 const document = {getElementById:id => nodes[id], createElement:() => new Element()};
 vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname, '../dist/attachments.js'), 'utf8'), {window,document,Promise,Array,String,Math});
 (async () => {

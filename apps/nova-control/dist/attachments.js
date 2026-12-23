@@ -32,7 +32,7 @@ function renderMessage(item, text, attachments = []) {
   for (const record of records) {
     const cached = data.slice().reverse().find(x => record.id ? x.id === record.id : !record.remote_path && x.name === record.name);
     const path = record.local_path || record.path || cached?.path, mime = record.mime || imageMime(record.name);
-    const isImage = mime && mime.startsWith('image/');
+    const kind = window.fileKind(record.name, mime), isImage = kind === 'image';
     let chip;
     if (record.size !== undefined) {
       chip = document.createElement('span'); chip.className = 'message-attachment';
@@ -63,8 +63,7 @@ function renderMessage(item, text, attachments = []) {
       if (isImage) { icon = document.createElement('span'); icon.className = 'message-attachment-icon'; icon.setAttribute('aria-hidden', 'true'); chip.append(icon); chip.title = 'Vista previa no disponible en este dispositivo'; }
       else if (path) {
         icon = document.createElement('span'); icon.className = 'message-file-icon'; icon.setAttribute('aria-hidden', 'true');
-        const ext = (record.name.split('.').pop() || '').toLowerCase();
-        icon.textContent = ext === 'pdf' ? 'PDF' : ['doc','docx','odt','rtf'].includes(ext) ? 'W' : ['xls','xlsx','ods'].includes(ext) ? 'X' : ['ppt','pptx','odp'].includes(ext) ? 'P' : 'FILE';
+        icon.textContent = ({pdf:'PDF',word:'W',excel:'X',powerpoint:'P',other:'FILE'})[kind];
         chip.append(icon); chip.setAttribute('role','button'); chip.tabIndex=0;
         const open = () => Promise.resolve(window.filesView).then(view => view?.openViewer({name:record.name,path,mime}));
         chip.addEventListener('click',open); chip.addEventListener('keydown',event=>{ if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); } });
