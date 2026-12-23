@@ -1,0 +1,191 @@
+use nova_link::{Acceptor, CertStatus, Config, Event, HelloPolicy};
+use nova_pair::{Announcement, Announcer, App, Bundle, ClientInfo, PairingClient, hex};
+use nova_proto::Message;
+use std::{sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
+use tokio::net::TcpListener;
+
+struct Mdns;
+impl Announcer for Mdns {
+    fn announce(&self, _: &Announcement) -> std::io::Result<()> { Ok(()) }
+    fn withdraw(&self) {}
+}
+fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 }
+struct Fixture {
+    dir: tempfile::TempDir,
+    client: PairingClient,
+    ca: nova_pki::Ca,
+    listener: TcpListener,
+    acceptor: Acceptor,
+    old_serial: String,
+}
+impl Fixture {
+    async fn new() -> Self { Self::with_age(11).await }
+    async fn with_age(days: i64) -> Self {
+        let t = now();
+        let dir = tempfile::tempdir().unwrap();
+        let client = PairingClient::open(dir.path(), App::Control, ClientInfo { name: "control".into(), os: "test".into(), user: "test".into() }).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ca = nova_pki::Ca::generate(t - 12 * 86400).unwrap();
+        let key = nova_pki::PkiKey::generate().unwrap();
+        let server = ca.issue_server(&["127.0.0.1".into()], &key, t).unwrap();
+        let tls = nova_pki::server_config(ca.cert_der(), vec![server.der.into()], &key).unwrap();
+        let acceptor = Acceptor::new(tls, ca.cert_der().to_vec(), Config::new("core"), Arc::new(|_| CertStatus::Valid));
+        let pairing = client.start(Arc::new(Mdns), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let mut contact = nova_pair::connect(&pairing.endpoint.to_string(), None).await.unwrap();
+        let csr = contact.fetch_csr().await.unwrap();
+        let initial = ca.issue_client(&csr, "control", App::Control.role(), t).unwrap();
+        let mut bundle = Bundle { node_id: "control".into(), role: "control".into(), nonce: contact.hello.nonce.clone(), core_addrs: vec![listener.local_addr().unwrap().to_string()], ca_cert: hex(ca.cert_der()), client_cert: hex(&initial.der) };
+        contact.send_bundle(&bundle.sign(&ca).unwrap()).await.unwrap();
+        pairing.wait().await;
+        let issued = t - days * 86400;
+        let old = ca.issue_client(&csr, "control", App::Control.role(), issued).unwrap();
+        bundle.client_cert = hex(&old.der);
+        std::fs::write(dir.path().join("bound.json"), serde_json::to_vec(&serde_json::json!({"bound_at": issued, "signed": bundle.sign(&ca).unwrap()})).unwrap()).unwrap();
+        Self { dir, client, ca, listener, acceptor, old_serial: old.serial }
+    }
+    fn stage(&self) -> String {
+        let req = self.client.renewal_request().unwrap();
+        let cert = self.ca.issue_client(&req.csr, "control", App::Control.role(), now()).unwrap();
+        let b = Bundle { node_id: "control".into(), role: "control".into(), nonce: req.nonce.clone(), core_addrs: vec![self.listener.local_addr().unwrap().to_string()], ca_cert: hex(self.ca.cert_der()), client_cert: hex(&cert.der) };
+        self.client.store_renewal(&b.sign(&self.ca).unwrap(), &req.nonce).unwrap();
+        cert.serial
+    }
+    async fn accept(&self) -> nova_link::Session {
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(8), self.listener.accept()).await.unwrap().unwrap();
+        self.acceptor.accept(socket).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn due_certificate_sends_request_after_connection() {
+    let f = Fixture::new().await;
+    let client = Arc::new(nova_control_core::ControlClient::connect(f.dir.path()).await.unwrap());
+    let before = std::fs::read(f.dir.path().join("bound.json")).unwrap();
+    let mut session = f.accept().await;
+    assert_eq!(session.peer().unwrap().serial.as_deref(), Some(f.old_serial.as_str()));
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    let request = tokio::time::timeout(Duration::from_secs(3), async {
+        loop { if let Event::Message(e) = session.next().await.unwrap() { if matches!(e.message, Message::CertRenew(_)) { break e; } } }
+    }).await.expect("due certificate must send a renewal request");
+    let Message::CertRenew(payload) = request.message else { unreachable!() };
+    let csr = (0..payload.csr.len()).step_by(2).map(|i| u8::from_str_radix(&payload.csr[i..i+2], 16).unwrap()).collect::<Vec<_>>();
+    let cert = f.ca.issue_client(&csr, "control", App::Control.role(), now()).unwrap();
+    let bundle = Bundle { node_id: "control".into(), role: "control".into(), nonce: payload.nonce, core_addrs: vec![f.listener.local_addr().unwrap().to_string()], ca_cert: hex(f.ca.cert_der()), client_cert: hex(&cert.der) }.sign(&f.ca).unwrap();
+    session.send(&nova_proto::Envelope::new("renew-reply", "core", Some(request.id), Message::CertRenewResult(nova_proto::CertRenewResult { bundle: Some(serde_json::to_string(&bundle).unwrap()), reason: None }))).await.unwrap();
+    let task_client = client.clone();
+    let task = tokio::spawn(async move { task_client.settings_get().await });
+    let ordinary = tokio::time::timeout(Duration::from_secs(5), async {
+        loop { if let Event::Message(e) = session.next().await.unwrap() { if matches!(e.message, Message::ControlSettingsGet(_)) { break e; } } }
+    }).await.unwrap();
+    session.send(&nova_proto::Envelope::new("settings-reply", "core", Some(ordinary.id), Message::ControlSettingsResult(nova_proto::ControlSettingsResult { persona: "neutral".into() }))).await.unwrap();
+    assert_eq!(task.await.unwrap().unwrap(), "neutral");
+    assert!(f.dir.path().join("renewal.json").exists());
+    assert_eq!(std::fs::read(f.dir.path().join("bound.json")).unwrap(), before);
+    drop(session);
+    let mut session = f.accept().await;
+    assert_eq!(session.peer().unwrap().serial.as_deref(), Some(cert.serial.as_str()));
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.dir.path().join("renewal.json").exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    assert_ne!(std::fs::read(f.dir.path().join("bound.json")).unwrap(), before);
+}
+
+#[test]
+fn renewal_error_is_not_logged_as_unmatched() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "renewal_refusals_do_not_retry_or_disturb_ordinary_requests", "--nocapture"])
+        .output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "fixture failed: {stderr}");
+    assert!(!stderr.contains("unmatched core error:"), "renewal error was not consumed: {stderr}");
+    assert!(stderr.contains("renewal failed: Unavailable"), "missing renewal outcome: {stderr}");
+}
+
+#[tokio::test]
+async fn renewal_refusals_do_not_retry_or_disturb_ordinary_requests() {
+    for use_error in [false, true] {
+        let f = Fixture::new().await;
+        let client = Arc::new(nova_control_core::ControlClient::connect(f.dir.path()).await.unwrap());
+        let mut session = f.accept().await;
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), async {
+            loop { if let Event::Message(e) = session.next().await.unwrap() { if matches!(e.message, Message::CertRenew(_)) { break e; } } }
+        }).await.unwrap();
+        let task_client = client.clone();
+        let task = tokio::spawn(async move { task_client.settings_get().await });
+        let ordinary = tokio::time::timeout(Duration::from_secs(5), async {
+            loop { if let Event::Message(e) = session.next().await.unwrap() { if matches!(e.message, Message::ControlSettingsGet(_)) { break e; } } }
+        }).await.unwrap();
+        let reply = if use_error {
+            Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Busy, message: "busy".into(), r#ref: Some(request.id.clone()) })
+        } else {
+            Message::CertRenewResult(nova_proto::CertRenewResult { bundle: None, reason: Some(nova_proto::CertRenewReason::RateLimited) })
+        };
+        session.send(&nova_proto::Envelope::new("renew-error", "core", Some(request.id), reply)).await.unwrap();
+        session.send(&nova_proto::Envelope::new("settings-reply", "core", Some(ordinary.id), Message::ControlSettingsResult(nova_proto::ControlSettingsResult { persona: "neutral".into() }))).await.unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), "neutral");
+        drop(session);
+        for _ in 0..2 {
+            let mut session = f.accept().await;
+            session.serve_hello(&HelloPolicy::default()).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(500), async {
+                loop { if let Event::Message(e) = session.next().await.unwrap() { assert!(!matches!(e.message, Message::CertRenew(_))); } }
+            }).await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn staged_certificate_is_dialed_first() {
+    let f = Fixture::new().await;
+    let serial = f.stage();
+    let _client = nova_control_core::ControlClient::connect(f.dir.path()).await.unwrap();
+    let mut session = f.accept().await;
+    assert_eq!(session.peer().unwrap().serial.as_deref(), Some(serial.as_str()));
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.dir.path().join("renewal.json").exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.expect("accepted pending certificate must be promoted");
+}
+
+#[tokio::test]
+async fn fresh_certificate_sends_no_request() {
+    let f = Fixture::with_age(0).await;
+    let _client = nova_control_core::ControlClient::connect(f.dir.path()).await.unwrap();
+    let mut session = f.accept().await;
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(800), async {
+        loop { if let Event::Message(e) = session.next().await.unwrap() { assert!(!matches!(e.message, Message::CertRenew(_))); } }
+    }).await.is_err());
+}
+
+#[tokio::test]
+async fn network_failure_keeps_staged_certificate() {
+    let f = Fixture::new().await;
+    let serial = f.stage();
+    let _client = nova_control_core::ControlClient::connect(f.dir.path()).await.unwrap();
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(8), f.listener.accept()).await.unwrap().unwrap();
+    drop(socket);
+    let mut session = f.accept().await;
+    assert_eq!(session.peer().unwrap().serial.as_deref(), Some(serial.as_str()));
+    assert!(f.dir.path().join("renewal.json").exists());
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+}
+
+#[tokio::test]
+async fn refused_staged_certificate_falls_back() {
+    let f = Fixture::new().await;
+    let pending = f.stage();
+    let key = nova_pki::PkiKey::generate().unwrap();
+    let server = f.ca.issue_server(&["127.0.0.1".into()], &key, now()).unwrap();
+    let tls = nova_pki::server_config(f.ca.cert_der(), vec![server.der.into()], &key).unwrap();
+    let reject = Acceptor::new(tls, f.ca.cert_der().to_vec(), Config::new("core"), Arc::new(move |id| if id.serial == pending { CertStatus::Revoked } else { CertStatus::Valid }));
+    let _client = nova_control_core::ControlClient::connect(f.dir.path()).await.unwrap();
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(5), f.listener.accept()).await.unwrap().unwrap();
+    assert!(reject.accept(socket).await.is_err());
+    let mut session = tokio::time::timeout(Duration::from_millis(900), f.accept()).await.expect("fallback must not back off");
+    assert_eq!(session.peer().unwrap().serial.as_deref(), Some(f.old_serial.as_str()));
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    assert!(!f.dir.path().join("renewal.json").exists());
+}

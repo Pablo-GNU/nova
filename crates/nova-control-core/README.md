@@ -1,5 +1,13 @@
 # nova-control-core
 
+## Certificate renewal
+
+Paired controls automatically request renewal on connection and periodically while
+connected. A renewed certificate is staged without interrupting the session and is
+promoted only after a later connection accepts it; network failures retain it.
+Deploy core support for renewal first. Equipment offline until its certificate
+expires must be paired again.
+
 ## Voice API
 
 Voice requires negotiated protocol minor 9 or later. `listen_start` requests a

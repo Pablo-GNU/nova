@@ -421,36 +421,10 @@ impl ControlClient {
             .bound_credentials()
             .map_err(|e| ClientError::Protocol(e.to_string()))?
             .ok_or(ClientError::Offline)?;
-        let tls = nova_pki::client_config(
-            &creds.ca_cert_der,
-            creds
-                .client_cert_chain
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-            &creds.key,
-        )
-        .map_err(|e| ClientError::Protocol(e.to_string()))?;
-        let tls = Arc::new(tls);
-        let addresses = ordered_core_addresses(&creds.core_addrs, config.alternative.as_deref())?;
-        let dialers: Vec<_> = addresses
-            .iter()
-            .filter_map(|addr| {
-                let host = address_host(addr)?;
-                Some(Dialer::new(
-                    addr,
-                    host,
-                    tls.clone(),
-                    nova_link::Config::new(&creds.node_id),
-                ))
-            })
-            .collect();
-        if dialers.is_empty() {
-            return Err(ClientError::Protocol("no valid core address".into()));
-        }
+        let dialers = build_dialers(&creds, config.alternative.as_deref())?;
         let device_id = creds.node_id.clone();
         let hello = Hello {
-            node_id: creds.node_id,
+            node_id: creds.node_id.clone(),
             client_version: env!("CARGO_PKG_VERSION").into(),
             protocol_version: PROTOCOL_VERSION,
             protocol_minor: PROTOCOL_MINOR,
@@ -497,8 +471,11 @@ impl ControlClient {
         let (voice_cmds, voice_rx) = mpsc::channel(64);
         let (voice_epoch_tx, voice_epoch) = watch::channel(None);
         tokio::spawn(run(
-            identity,
+            nova_pair::renewal::Renewer::new(identity),
             dialers,
+            creds.client_cert_chain.clone(),
+            creds.core_addrs.clone(),
+            config.alternative.clone(),
             hello,
             rx,
             cancel_rx,
@@ -1530,9 +1507,29 @@ fn file_dispatch_catching(id: String, dispatch: impl FnOnce() -> Message) -> Mes
     })
 }
 
+fn renewal_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs().min(i64::MAX as u64) as i64
+}
+
+fn build_dialers(creds: &nova_pair::BoundCredentials, alternative: Option<&str>) -> Result<Vec<Dialer>, ClientError> {
+    let chain = creds.client_cert_chain.iter().cloned().map(Into::into).collect();
+    let tls = Arc::new(nova_pki::client_config(&creds.ca_cert_der, chain, &creds.key)
+        .map_err(|e| ClientError::Protocol(e.to_string()))?);
+    let addresses = ordered_core_addresses(&creds.core_addrs, alternative)?;
+    let dialers: Vec<_> = addresses.iter().filter_map(|addr| {
+        let host = address_host(addr)?;
+        Some(Dialer::new(addr, host, tls.clone(), nova_link::Config::new(&creds.node_id)))
+    }).collect();
+    if dialers.is_empty() { return Err(ClientError::Protocol("no valid core address".into())); }
+    Ok(dialers)
+}
+
 async fn run(
-    _identity: PairingClient,
-    dialers: Vec<Dialer>,
+    mut renewer: nova_pair::renewal::Renewer,
+    mut dialers: Vec<Dialer>,
+    mut dial_chain: Vec<Vec<u8>>,
+    mut dial_addrs: Vec<String>,
+    alternative: Option<String>,
     hello: Hello,
     mut rx: mpsc::Receiver<Request>,
     mut cancel_rx: mpsc::Receiver<Cancel>,
@@ -1564,19 +1561,49 @@ async fn run(
             return;
         }
         state.send_replace(ConnState::Connecting);
+        let mut renewal_pending = None;
+        match renewer.dial() {
+            Ok(Some(selected)) => {
+                if selected.credentials.client_cert_chain != dial_chain || selected.credentials.core_addrs != dial_addrs {
+                    match build_dialers(&selected.credentials, alternative.as_deref()) {
+                        Ok(rebuilt) => {
+                            dialers = rebuilt;
+                            dial_chain = selected.credentials.client_cert_chain.clone();
+                            dial_addrs = selected.credentials.core_addrs.clone();
+                            renewal_pending = selected.pending;
+                        }
+                        Err(error) => eprintln!("renewal dialer rebuild failed: {error}"),
+                    }
+                } else { renewal_pending = selected.pending; }
+            }
+            Ok(None) => {},
+            Err(error) => eprintln!("renewal credentials unavailable: {error}"),
+        }
         let mut connected = None;
         let mut reason = String::new();
+        let mut fallback = false;
         for dialer in &dialers {
             let result = dialer.connect(&hello, Some(1)).await;
             match result {
                 Ok((session, ack)) if ack.accepted_minor >= 5 => {
+                    if let Err(error) = renewer.accepted(renewal_pending.as_ref()) { eprintln!("renewal promotion failed: {error}"); }
                     connected = Some((session, ack.accepted_minor));
                     break;
                 }
                 Ok(_) => reason = "core does not support control v1".into(),
-                Err(e) => reason = e.to_string(),
+                Err(e) => {
+                    if renewal_pending.is_some() && matches!(e, nova_link::LinkError::Refused(_) | nova_link::LinkError::NotEnrolled(_)) {
+                        match renewer.refused(renewal_pending.as_ref()) {
+                            Ok(true) => { fallback = true; break; }
+                            Ok(false) => {},
+                            Err(error) => eprintln!("renewal fallback failed: {error}"),
+                        }
+                    }
+                    reason = e.to_string();
+                },
             }
         }
+        if fallback { continue; }
         if let Some((mut session, accepted_minor)) = connected {
             let connected_at = tokio::time::Instant::now();
             let mut successful_reply = false;
@@ -1589,7 +1616,7 @@ async fn run(
             let (file_reply_tx, mut file_reply_rx) = mpsc::unbounded_channel::<(String, Message)>();
             let sync_id = match initial_id(next_id(), &state) {
                 Ok(id) => id,
-                Err(_) => return,
+                Err(_) => { renewer.disconnected(renewal_now()); return; },
             };
             let sync = Envelope::new(
                 &sync_id,
@@ -1597,22 +1624,22 @@ async fn run(
                 None,
                 Message::ControlAttentionList(ControlAttentionList { all: Some(false) }),
             );
-            let desktop_sync_id = match initial_id(next_id(), &state) { Ok(id) => id, Err(_) => return };
+            let desktop_sync_id = match initial_id(next_id(), &state) { Ok(id) => id, Err(_) => { renewer.disconnected(renewal_now()); return; } };
             let desktop_sync = Envelope::new(&desktop_sync_id, &hello.node_id, None, Message::ControlDesktopList(nova_proto::ControlDesktopList {}));
-            let schedule_sync_id = match initial_id(next_id(), &state) { Ok(id) => id, Err(_) => return };
+            let schedule_sync_id = match initial_id(next_id(), &state) { Ok(id) => id, Err(_) => { renewer.disconnected(renewal_now()); return; } };
             let schedule_sync = Envelope::new(&schedule_sync_id, &hello.node_id, None, Message::ControlScheduleList(nova_proto::ControlScheduleList {}));
             let mut schedule_generation = 0u64;
             let mut schedule_lists = HashMap::from([(schedule_sync_id.clone(), schedule_generation)]);
-            let email_sync_id = match initial_id(next_id(), &state) { Ok(id) => id, Err(_) => return };
+            let email_sync_id = match initial_id(next_id(), &state) { Ok(id) => id, Err(_) => { renewer.disconnected(renewal_now()); return; } };
             let email_sync = Envelope::new(&email_sync_id, &hello.node_id, None, Message::ControlEmailAccounts(nova_proto::ControlEmailAccounts {}));
             let mut email_generation = 0u64;
             let mut email_lists = HashMap::from([(email_sync_id.clone(), email_generation)]);
-            let mcp_sync_id = match initial_id(next_id(), &state) { Ok(id) => id, Err(_) => return };
+            let mcp_sync_id = match initial_id(next_id(), &state) { Ok(id) => id, Err(_) => { renewer.disconnected(renewal_now()); return; } };
             let mcp_sync = Envelope::new(&mcp_sync_id, &hello.node_id, None, Message::ControlMcpList(nova_proto::ControlMcpList {}));
             let mut mcp_generation = 0u64;
             let mut mcp_lists = HashMap::from([(mcp_sync_id.clone(), mcp_generation)]);
             if session.send(&sync).await.is_ok() && session.send(&desktop_sync).await.is_ok() && session.send(&schedule_sync).await.is_ok() && session.send(&email_sync).await.is_ok() && session.send(&mcp_sync).await.is_ok() {
-                let Some(next_epoch) = epoch.checked_add(1) else { return; };
+                let Some(next_epoch) = epoch.checked_add(1) else { renewer.disconnected(renewal_now()); return; };
                 epoch = next_epoch;
                 voice_epoch.send_replace(Some(epoch));
                 state.send_replace(ConnState::Connected);
@@ -1621,6 +1648,9 @@ async fn run(
                     .unwrap_or(Duration::from_secs(15));
                 let mut heartbeat =
                     tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+                let mut renewal_interval = tokio::time::interval(Duration::from_secs(3600));
+                renewal_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut renewal_id: Option<String> = None;
                 let mut desktop_refresh = None;
                 let mut desktop_refresh_id: Option<String> = None;
                 loop {
@@ -1683,7 +1713,7 @@ async fn run(
                             }
                         },
                         req = rx.recv() => match req {
-                            None => return,
+                            None => { renewer.disconnected(renewal_now()); return; },
                             Some(req) if req.reply.is_closed() => {},
                             Some(req) if accepted_minor < VOICE_MINOR && matches!(req.message, Message::ControlListenStart(_)) => {
                                 req.reply.fail(voice_unsupported());
@@ -1713,8 +1743,57 @@ async fn run(
                             let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
                             if session.send_heartbeat(ts).await.is_err() { break; }
                         },
+                        _ = renewal_interval.tick() => {
+                            let now = renewal_now();
+                            match renewer.poll(accepted_minor, now) {
+                                Ok(Some(request)) => {
+                                    let id = match next_id() { Ok(id) => id, Err(_) => break };
+                                    let message = Envelope::new(&id, &hello.node_id, None, Message::CertRenew(nova_proto::CertRenew { csr: request.csr, nonce: request.nonce }));
+                                    renewer.sent(&id, now);
+                                    renewal_id = Some(id);
+                                    if session.send(&message).await.is_err() { eprintln!("renewal send failed"); break; }
+                                }
+                                Ok(None) => {},
+                                Err(error) => eprintln!("renewal poll failed: {error}"),
+                            }
+                        },
                         event = session.next() => match event {
                             Ok(Event::Message(env)) => {
+                                if matches!(env.message, Message::CertRenewResult(_)) || (matches!(env.message, Message::Error(_)) && renewal_id.as_deref().is_some_and(|id| env.r#ref.as_deref() == Some(id))) {
+                                    if let Some(id) = env.r#ref.as_deref() {
+                                        use nova_pair::renewal::{RetryReason, RenewalReply, RenewalOutcome};
+                                        let mut reason = RetryReason::Unknown;
+                                        let bundle = match &env.message {
+                                            Message::CertRenewResult(result) => {
+                                                if let Some(value) = &result.bundle { serde_json::from_str::<nova_pair::SignedBundle>(value).ok() }
+                                                else {
+                                                    reason = match result.reason.unwrap_or(nova_proto::CertRenewReason::Unknown) {
+                                                        nova_proto::CertRenewReason::Unavailable => RetryReason::Unavailable,
+                                                        nova_proto::CertRenewReason::RateLimited => RetryReason::RateLimited,
+                                                        nova_proto::CertRenewReason::Revoked => RetryReason::Revoked,
+                                                        nova_proto::CertRenewReason::KeyMismatch => RetryReason::KeyMismatch,
+                                                        nova_proto::CertRenewReason::InvalidCsr => RetryReason::InvalidCsr,
+                                                        nova_proto::CertRenewReason::Unknown => RetryReason::Unknown,
+                                                    };
+                                                    None
+                                                }
+                                            }
+                                            Message::Error(error) => {
+                                                if matches!(error.code, ErrorCode::Busy | ErrorCode::Internal) { reason = RetryReason::Unavailable; }
+                                                None
+                                            }
+                                            _ => None,
+                                        };
+                                        let reply = match &bundle { Some(bundle) => RenewalReply::Bundle(bundle), None => RenewalReply::Refused(reason) };
+                                        match renewer.reply(id, reply, renewal_now()) {
+                                            RenewalOutcome::Ignored => {},
+                                            RenewalOutcome::Stored => eprintln!("renewal stored"),
+                                            RenewalOutcome::Failed => eprintln!("renewal failed: {reason:?}"),
+                                            RenewalOutcome::InvalidBundle(_) => eprintln!("renewal failed: invalid bundle"),
+                                        }
+                                    }
+                                    continue;
+                                }
                                 let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u128::from(u64::MAX)) as u64;
                                 if env.r#ref.is_none() && matches!(env.message, Message::FileOffer(_) | Message::FileChunk(_) | Message::FileDone(_) | Message::FileCancel(_)) {
                                     if receiver.send(FileWork::Message(env.id, env.message, file_reply_tx.clone())).await.is_err() { break; }
@@ -1846,6 +1925,7 @@ async fn run(
                     }
                 }
             }
+            renewer.disconnected(renewal_now());
             voice_epoch.send_replace(None);
             if reset_backoff(connected_at.elapsed(), successful_reply) {
                 attempt = 0;
