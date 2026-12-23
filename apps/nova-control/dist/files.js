@@ -13,6 +13,27 @@
     const {invoke} = tauri.core, {listen} = tauri.event;
     const destination = dropdown.create(el('destination'));
     let received = [], outgoing = [], targets = {nodes:[], controls:[]}, selectedPath = null, viewed = null, deleting = false;
+    const storage = options.storage || (typeof window !== 'undefined' ? window.localStorage : null);
+    const historyKey = 'nova-files-outgoing';
+    let connectionState = '', refreshError = null, connectionRevision = 0;
+    function readList(key) { try { const list=JSON.parse(storage?.getItem(key) || '[]'); return Array.isArray(list) ? list : []; } catch (_) { return []; } }
+    function mergeOutgoing(list) {
+      const previous=readList(historyKey), images=readList('nova-sent-images').filter(x=>x && x.id && x.name).map(x=>({transfer_id:x.id,name:x.name,local_path:x.path,size:x.size,conversation:x.conversation,created_at:x.date,to:{kind:'core'},state:'delivered'}));
+      const byId=new Map();
+      for (const file of [...previous,...images]) {
+        if (!file || !file.transfer_id) continue;
+        const clean=Object.fromEntries(Object.entries(file).filter(([,value])=>value !== undefined && value !== null));
+        byId.set(file.transfer_id,{...byId.get(file.transfer_id),...clean});
+      }
+      for (const file of list) {
+        if (!file || !file.transfer_id) continue;
+        const old=byId.get(file.transfer_id), clean=Object.fromEntries(Object.entries(file).filter(([,value])=>value !== undefined && value !== null));
+        byId.set(file.transfer_id,{...old,...clean,created_at:clean.created_at || old?.created_at || Date.now()/1000});
+      }
+      outgoing=[...byId.values()].sort((a,b)=>(Number(b.created_at || b.date || 0)-Number(a.created_at || a.date || 0))).slice(0,200);
+      try { storage?.setItem(historyKey,JSON.stringify(outgoing)); } catch (_) { /* storage is optional */ }
+    }
+    mergeOutgoing([]);
     const confirmDelete = options.confirm || (message => window.confirm(message));
     let revisionReceived = 0, revisionOutgoing = 0, requestReceived = 0, requestOutgoing = 0, sequence = 0, uploading = null;
     const item = (tag, text, cls) => { const node=({section:()=>doc.createElement('section'),strong:()=>doc.createElement('strong'),p:()=>doc.createElement('p'),span:()=>doc.createElement('span')})[tag](); node.textContent=text; if (cls) node.className=cls; return node; };
@@ -35,6 +56,12 @@
         const row=item('section','','files-card');
         const labels={sending:`Enviando ${matchesUpload(file) ? uploading.percent : 0}%`,pending:'Pendiente',delivered:'Entregado',failed:'Falló',expired:'Caducó'};
         row.append(item('strong',file.name || file.transfer_id),item('p',`Para: ${party(file.to)}`),item('span',labels[file.state] || file.state,'files-chip'));
+        const details=[];
+        if (file.size != null) details.push(`${Number(file.size).toLocaleString('es-ES')} bytes`);
+        if (file.conversation) details.push(`Conversación: ${file.conversation}`);
+        if (file.created_at || file.date) details.push(new Date(Number(file.created_at || file.date) * 1000).toLocaleString('es-ES'));
+        if (details.length) row.append(item('p',details.join(' · ')));
+        if (file.local_path && /\.(png|jpe?g|gif|webp)$/i.test(file.name || '')) { const image=doc.createElement('img'); image.src=tauri.core.convertFileSrc(file.local_path); image.alt=file.name; image.className='files-thumbnail'; row.append(image); }
         if (file.error) row.append(item('p',file.error));
         el('outgoing').append(row);
       }
@@ -81,9 +108,10 @@
         const list=await invoke(isReceived ? 'files_received' : 'files_outgoing');
         if (id !== (isReceived ? requestReceived : requestOutgoing)) return;
         if (revision !== (isReceived ? revisionReceived : revisionOutgoing)) return;
-        if (isReceived) received=Array.isArray(list) ? list : []; else outgoing=Array.isArray(list) ? list : [];
+        if (isReceived) received=Array.isArray(list) ? list : []; else mergeOutgoing(Array.isArray(list) ? list : []);
+        if (refreshError === kind) { refreshError=null; el('status').textContent=connectionState; }
         render();
-      } catch (error) { el('status').textContent=String(error); }
+      } catch (error) { if (id !== (isReceived ? requestReceived : requestOutgoing)) return; refreshError=kind; el('status').textContent=String(error); }
     }
     function refresh() { void refreshOne('received'); void refreshOne('outgoing'); }
     function option(value, text) { const node=doc.createElement('option'); node.value=value; node.textContent=text; destination.appendChild(node); }
@@ -124,7 +152,7 @@
       else { el('status').textContent='Archivo enviado.'; el('form').hidden=true; selectedPath=null; }
       refresh();
     }
-    const view={open(){el('dialog').hidden=false;refresh();},openViewer,close(){if (deleting) return; el('viewer').hidden=true; viewed=null; el('dialog').hidden=true;}};
+    const view={open(){el('dialog').hidden=false;refresh();},openViewer,recordOutgoing(file){mergeOutgoing([file]);render();},close(){if (deleting) return; el('viewer').hidden=true; viewed=null; el('dialog').hidden=true;}};
     el('open').addEventListener('click',()=>view.open()); el('close').addEventListener('click',()=>view.close());
     el('choose').addEventListener('click',()=>{ void choose(); }); el('form').addEventListener('submit',event=>{ void send(event); });
     el('cancel').addEventListener('click',()=>{ if (!uploading) { el('form').hidden=true; selectedPath=null; } });
@@ -136,7 +164,10 @@
     doc.addEventListener('visibilitychange',()=>{ if (!doc.hidden) refresh(); });
     async function subscribe(name, handler) { try { await listen(name, handler); } catch (error) { console.warn(`No se pudo escuchar ${name}`, error); } }
     await subscribe('files-received-changed',event=>{ revisionReceived++; received=Array.isArray(event.payload)?event.payload:[]; render(); });
-    await subscribe('files-outgoing-changed',event=>{ revisionOutgoing++; outgoing=Array.isArray(event.payload)?event.payload:[]; render(); });
+    await subscribe('files-outgoing-changed',event=>{ revisionOutgoing++; mergeOutgoing(Array.isArray(event.payload)?event.payload:[]); render(); });
+    await subscribe('conn-state',event=>{ connectionRevision++; connectionState=event.payload?.state || ''; el('status').textContent=connectionState; refreshError=null; if (connectionState === 'Conectado') refresh(); });
+    const revision=connectionRevision;
+    void invoke('bridge_snapshot').then(snapshot=>{ if (revision === connectionRevision && snapshot?.['conn-state']?.state) { connectionState=snapshot['conn-state'].state; if (!refreshError) el('status').textContent=connectionState; } }).catch(()=>{});
     await subscribe('file-progress',event=>{ const p=event.payload || {}; if (uploading && p.upload_id===uploading.id) { uploading.percent=p.total ? Math.min(100,Math.floor(p.sent * 100 / p.total)) : 0; el('status').textContent=`Enviando ${uploading.percent}%`; render(); } });
     render(); refresh(); return view;
   }

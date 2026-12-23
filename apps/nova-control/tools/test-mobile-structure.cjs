@@ -13,7 +13,8 @@ for (const framework of ['AudioToolbox', 'CoreAudio', 'AVFoundation', 'AVFAudio'
 for (const platform of ['windows', 'linux', 'macos']) {
   const config = JSON.parse(read(`tauri.${platform}.conf.json`));
   assert.deepEqual(config.app.windows.map(window => window.label), ['main', 'avatar']);
-  assert.deepEqual(config.app.windows[0], base.app.windows[0], `${platform} main window must match shared config`);
+  const expected = platform === 'windows' ? {...base.app.windows[0],height:1000,minWidth:900,minHeight:1000} : base.app.windows[0];
+  assert.deepEqual(config.app.windows[0], expected, `${platform} main window must match its platform config`);
 }
 const html = fs.readFileSync(path.join(__dirname, '../dist/index.html'), 'utf8');
 assert.match(html, /name="viewport"[^>]*viewport-fit=cover/);

@@ -15,10 +15,10 @@ const nodes = {'chat-attach':button, 'chat-attachments':chips, 'chat-attach-stat
 const events = {}, calls = [], pending = [], previews = [];
 let selected = [];
 const tauri = {event:{listen:async (name, fn) => {events[name] = fn;}}, core:{invoke:(name, args) => {if (name === 'files_pick') return Promise.resolve(selected); calls.push([name,args]); return new Promise((resolve,reject) => (name === 'attachment_preview' ? previews : pending).push({resolve,reject,args}));}}};
-const stored = new Map(), opened = [];
+const stored = new Map(), opened = [], outgoing = [];
 const localStorage = {getItem:key=>stored.get(key) || null, setItem:(key,value)=>stored.set(key,value)};
 tauri.core.convertFileSrc = path => 'asset:'+path;
-const window = {__TAURI__:tauri, localStorage, filesView:Promise.resolve({openViewer:file=>opened.push(file)}), crypto:{randomUUID:(() => {let n=0; return () => 'upload-'+(++n);})()}};
+const window = {__TAURI__:tauri, localStorage, filesView:Promise.resolve({openViewer:file=>opened.push(file),recordOutgoing:file=>outgoing.push(file)}), crypto:{randomUUID:(() => {let n=0; return () => 'upload-'+(++n);})()}};
 const document = {getElementById:id => nodes[id], createElement:() => new Element()};
 vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname, '../dist/attachments.js'), 'utf8'), {window,document,Promise,Array,String,Math});
 (async () => {
@@ -43,6 +43,8 @@ vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname, '../dist
   selected = [{token:'image',name:'foto.png',size:2}]; await button.handlers.click();
   pending[5].resolve({transfer_id:'image-id',local_path:'/files/enviados/image-id-foto.png'}); await new Promise(r=>setImmediate(r));
   const items = view.items(); assert.equal(items[0].id,'image-id'); assert.equal(items[0].local_path,'/files/enviados/image-id-foto.png');
+  const recorded=outgoing.find(file=>file.transfer_id==='image-id'); assert.equal(recorded.size,2); assert.equal(recorded.conversation,'conv'); assert.equal(recorded.to.kind,'core'); assert(recorded.created_at > 0);
+  const savedImage=JSON.parse(stored.get('nova-sent-images')).find(file=>file.id==='image-id'); assert.equal(savedImage.size,2); assert.equal(savedImage.conversation,'conv');
   const message = new Element(); window.Attachments.renderMessage(message, '', items);
   const image = message.children[0].children[0].children[0]; assert.equal(image.src,'asset:/files/enviados/image-id-foto.png');
   message.children[0].children[0].handlers.click(); await new Promise(r=>setImmediate(r)); assert.equal(opened[0].path,'/files/enviados/image-id-foto.png');

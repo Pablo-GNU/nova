@@ -5,7 +5,9 @@
         "label": "main",
         "title": "Nova",
         "width": 900,
-        "height": 650,
+        "height": 1000,
+        "minWidth": 900,
+        "minHeight": 1000,
         "zoomHotkeysEnabled": false,
         "devtools": false
       },

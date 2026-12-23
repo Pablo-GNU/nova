@@ -4,9 +4,9 @@ const imageMime = name => ({png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',g
 function saved() {
   try { const data = JSON.parse(window.localStorage.getItem(storageKey) || '[]'); return Array.isArray(data) ? data.filter(x => x && typeof x.name === 'string' && typeof x.path === 'string').slice(-200) : []; } catch (_) { return []; }
 }
-function remember(id, name, path) {
+function remember(id, name, path, size, conversation, date) {
   if (!path || !imageMime(name)) return;
-  try { const data = saved().filter(x => x.id !== id); data.push({id,name,path}); window.localStorage.setItem(storageKey, JSON.stringify(data.slice(-200))); } catch (_) { /* storage is optional */ }
+  try { const data = saved().filter(x => x.id !== id); data.push({id,name,path,size,conversation,date}); window.localStorage.setItem(storageKey, JSON.stringify(data.slice(-200))); } catch (_) { /* storage is optional */ }
 }
 function renderMessage(item, text, attachments = []) {
   const data = saved(), list = document.createElement('span'); list.className = 'message-attachments';
@@ -26,7 +26,7 @@ function renderMessage(item, text, attachments = []) {
   if (!records.length) {
     for (const entry of data.slice().reverse()) {
       const escaped = entry.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (!records.some(x => x.name === entry.name) && lines.some(line => new RegExp('(?:^|[/\\\\\\s,:])' + escaped + '(?=\\s*(?:\\(|,|\\]))').test(line))) records.push(entry);
+      if (!records.some(x => x.name === entry.name) && lines.some(line => new RegExp('(?:^|[/\\\\\\s,:])' + escaped + '(?=\\s*(?:\\(|,|\\]))').test(line))) records.push({id:entry.id,name:entry.name,path:entry.path});
     }
   }
   for (const record of records) {
@@ -100,7 +100,9 @@ function create({conversation, changed}) {
       const result = await window.__TAURI__.core.invoke('file_send', {token:entry.token, toKind:'core', toId:null, destPath:null, conversation:conversationId, uploadId:entry.uploadId});
       entry.id = typeof result === 'string' ? result : result.transfer_id;
       entry.local_path = typeof result === 'object' && result ? result.local_path : null;
-      remember(entry.id, entry.name, entry.local_path);
+      const date = Math.floor(Date.now() / 1000);
+      remember(entry.id, entry.name, entry.local_path, entry.size, conversationId, date);
+      if (window.filesView) Promise.resolve(window.filesView).then(view => view?.recordOutgoing?.({transfer_id:entry.id,name:entry.name,local_path:entry.local_path,size:entry.size,conversation:conversationId,created_at:date,to:{kind:'core'},state:'delivered'})).catch(() => {});
       entry.progress = 100;
     } catch (error) {
       const detail = String(error);
@@ -118,7 +120,7 @@ function create({conversation, changed}) {
       status.textContent = selected.length > available ? 'Puedes adjuntar hasta 4 archivos.' : '';
       const conversationId = conversation();
       for (const file of selected.slice(0, available)) {
-        const entry = {token:file.token, name:file.name, uploadId:window.crypto.randomUUID(), progress:0, id:null, error:''};
+        const entry = {token:file.token, name:file.name, size:file.size, uploadId:window.crypto.randomUUID(), progress:0, id:null, error:''};
         entries.push(entry); render(); void upload(entry, conversationId);
       }
     } catch (error) { status.textContent = `No se pudo abrir el selector: ${String(error)}`; }
