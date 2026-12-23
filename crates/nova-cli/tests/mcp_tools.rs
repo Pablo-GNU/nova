@@ -141,6 +141,11 @@ fn file_send_session_forwards_and_returns_actual_outcome() {
     let (result, request) = run("file_send", args, Some(json!({"id":1,"ok":true,"path":"/final/doc.pdf","notified":true})));
     assert_eq!(request.unwrap(), json!({"id":1,"actor":"mcp","op":"file","action":"send","brain_token":"test-token","to":"node:node","path":"doc.pdf","session":"agent","note":"hola"}));
     assert_eq!(result["structuredContent"], json!({"path":"/final/doc.pdf","notified":true}));
+    for message in ["La entrega sigue en curso", "Archivo entregado, pero no se pudo avisar a la sesión: la sesión rechazó el mensaje"] {
+        let (result, _) = run("file_send", json!({"to":"node:node","path":"doc.pdf","session":"agent"}), Some(json!({"id":1,"ok":false,"error":{"code":"invalid","message":message}})));
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["content"][0]["text"], format!("invalid: {message}"));
+    }
 }
 
 #[test]

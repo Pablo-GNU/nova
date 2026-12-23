@@ -19,21 +19,33 @@ async fn request(shared: &Shared, node: &str, message: Message) -> Result<Messag
     }
 }
 
-pub(crate) async fn session_destination(shared: &Shared, actor: &crate::services::Actor, node: &str, session: &str) -> Result<String, String> {
-    if !nova_proto::valid_file_session(session) { return Err("Metadatos de archivo inválidos".into()); }
-    let value = crate::services::sessions::request(shared, actor, node, "list", &serde_json::json!({})).await.map_err(|e| e.message)?;
-    let list: nova_proto::SessionListResult = serde_json::from_value(value).map_err(|e| e.to_string())?;
-    let cwd = &list.sessions.iter().find(|item| item.id == session).ok_or("La sesión no existe en ese equipo")?.cwd;
-    if !nova_proto::valid_file_path(cwd) { return Err("Ruta de sesión inválida".into()); }
+pub(crate) async fn session_destination(shared: &Shared, actor: &crate::services::Actor, node: &str, session: &str) -> Result<String, crate::services::ServiceError> {
+    let invalid = |message: String| crate::services::ServiceError { code:"invalid".into(), message };
+    if !nova_proto::valid_file_session(session) { return Err(invalid("Metadatos de archivo inválidos".into())); }
+    let value = crate::services::sessions::request(shared, actor, node, "list", &serde_json::json!({})).await?;
+    let list: nova_proto::SessionListResult = serde_json::from_value(value).map_err(|e| invalid(e.to_string()))?;
+    let cwd = &list.sessions.iter().find(|item| item.id == session).ok_or_else(|| invalid("La sesión no existe en ese equipo".into()))?.cwd;
+    if !nova_proto::valid_file_path(cwd) { return Err(invalid("Ruta de sesión inválida".into())); }
     let bytes = cwd.as_bytes();
     let separator = if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' { '\\' } else { '/' };
     let base = if separator == '\\' { cwd.trim_end_matches(['/', '\\']) } else { cwd.trim_end_matches('/') };
     let path = format!("{base}{separator}.nova{separator}recibidos{separator}");
-    if !nova_proto::valid_file_path(&path) { return Err("Ruta de sesión inválida".into()); }
+    if !nova_proto::valid_file_path(&path) { return Err(invalid("Ruta de sesión inválida".into())); }
     Ok(path)
 }
 
+async fn wait_for_session_delivery<F>(delivery: F, wait: Duration) -> Result<Option<String>, String>
+where F: std::future::Future<Output = Result<Option<String>, String>> + Send + 'static {
+    let task = tokio::spawn(delivery);
+    tokio::time::timeout(wait, task).await.map_err(|_| "La entrega sigue en curso".to_owned())?
+        .map_err(|error| format!("Error al entregar el archivo: {error}"))?
+}
+
 pub(crate) async fn operator_send(shared: &Shared, state_dir: &Path, value: &serde_json::Value) -> serde_json::Value {
+    operator_send_with_wait(shared, state_dir, value, Duration::from_secs(120)).await
+}
+
+pub(crate) async fn operator_send_with_wait(shared: &Shared, state_dir: &Path, value: &serde_json::Value, wait: Duration) -> serde_json::Value {
     use nova_proto::FileParty;
     use serde_json::json;
     let id = value.get("id").cloned().unwrap_or_default();
@@ -64,7 +76,7 @@ pub(crate) async fn operator_send(shared: &Shared, state_dir: &Path, value: &ser
     if let Some(session) = &session {
         if destinations.len() != 1 || destinations[0].kind != FilePartyKind::Node { return fail("Destino inválido"); }
         let node = destinations[0].id.as_deref().unwrap_or("");
-        dest_path = match session_destination(shared, &crate::services::Actor::Core, node, session).await { Ok(path) => Some(path), Err(error) => return fail(&error) };
+        dest_path = match session_destination(shared, &crate::services::Actor::Core, node, session).await { Ok(path) => Some(path), Err(error) => return fail(&error.message) };
     }
     let work = state_dir.join("brain/root/work");
     let path = work.join(path);
@@ -108,11 +120,11 @@ pub(crate) async fn operator_send(shared: &Shared, state_dir: &Path, value: &ser
             }
         };
         if session.is_some() {
-            return match tokio::time::timeout(Duration::from_secs(120), deliver_to_node(shared, state_dir, &transfer_id)).await {
-                Ok(Ok(Some(path))) => json!({"id":id,"ok":true,"path":path,"notified":true}),
-                Ok(Ok(None)) => fail("El envío ya está en curso; comprueba su estado"),
-                Ok(Err(error)) => fail(&error),
-                Err(_) => fail("Tiempo de espera agotado; comprueba el estado del envío antes de reintentar"),
+            let shared = shared.clone(); let state_dir = state_dir.to_path_buf();
+            return match wait_for_session_delivery(async move { deliver_to_node(&shared, &state_dir, &transfer_id).await }, wait).await {
+                Ok(Some(path)) => json!({"id":id,"ok":true,"path":path,"notified":true}),
+                Ok(None) => fail("El envío ya está en curso; comprueba su estado"),
+                Err(error) => fail(&error),
             };
         }
         transfers.push(json!({"transfer_id":transfer_id,"to":label}));
@@ -251,6 +263,21 @@ fn prepare_preview(state_dir: &Path, offer: &nova_proto::FileOffer) -> Result<St
 mod tests {
     use super::*;
     use nova_proto::{FileOffer, FileParty};
+
+    #[tokio::test]
+    async fn session_wait_timeout_does_not_cancel_delivery() {
+        let (release, proceed) = tokio::sync::oneshot::channel();
+        let (notified, notice) = tokio::sync::oneshot::channel();
+        let delivery = async move {
+            proceed.await.map_err(|e| e.to_string())?;
+            notified.send("delivered and notified").map_err(|_| "receiver closed".to_owned())?;
+            Ok(Some("/final/file".to_owned()))
+        };
+        let result = wait_for_session_delivery(delivery, Duration::from_millis(10)).await;
+        assert_eq!(result.unwrap_err(), "La entrega sigue en curso");
+        release.send(()).expect("delivery was cancelled");
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), notice).await.unwrap().unwrap(), "delivered and notified");
+    }
 
     #[test]
     fn file_store_preview_does_not_reuse_foreign_transfer() {

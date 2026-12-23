@@ -2912,23 +2912,29 @@ async fn control_connection(
                         if priority_sender.try_send(error).is_err() { break "busy reply delivery failed"; }
                         continue;
                     }
+                    let file_slots = slots.clone();
                     requests.spawn(async move {
                         if is_file_request(&envelope.message) {
+                            let mut permit = Some(permit);
                             let reply_id = request_id.clone();
                             let mut message = envelope.message;
                             let sender_party = nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some(id.clone()) };
                             let resolution = if let Message::FileOffer(offer) = &mut message {
                                 if let Some(session) = offer.session.as_deref() {
                                     if offer.from != sender_party || offer.to.kind != nova_proto::FilePartyKind::Node || !nova_proto::valid_file_party(&offer.to) || !nova_proto::valid_file_session(session) || offer.note.as_deref().is_some_and(|n| !nova_proto::valid_file_note(n)) {
-                                        Err("Metadatos de archivo inválidos".to_owned())
+                                        Err(crate::services::ServiceError { code:"invalid".into(), message:"Metadatos de archivo inválidos".into() })
                                     } else {
-                                        super::file_ops::session_destination(&shared, &crate::services::Actor::Control(id.clone()), offer.to.id.as_deref().unwrap_or(""), session).await.map(|path| offer.path = Some(path))
+                                        drop(permit.take());
+                                        let result = super::file_ops::session_destination(&shared, &crate::services::Actor::Control(id.clone()), offer.to.id.as_deref().unwrap_or(""), session).await.map(|path| offer.path = Some(path));
+                                        permit = file_slots.acquire_owned().await.ok();
+                                        result
                                     }
                                 } else { Ok(()) }
                             } else { Ok(()) };
                             if let Err(error) = resolution {
                                 let transfer_id = match &message { Message::FileOffer(offer) => offer.transfer_id.clone(), _ => unreachable!() };
-                                let reply = Envelope::new("file-result", "core", Some(request_id), Message::FileReject(nova_proto::FileReject { transfer_id, code:"invalid".into(), message:error }));
+                                let code = if matches!(error.code.as_str(), "offline" | "timeout" | "unavailable" | "busy") { "busy" } else { "invalid" };
+                                let reply = Envelope::new("file-result", "core", Some(request_id), Message::FileReject(nova_proto::FileReject { transfer_id, code:code.into(), message:error.message }));
                                 drop(guard); drop(permit);
                                 let _ = sender.send(reply).await;
                                 return;
@@ -4101,6 +4107,53 @@ async fn forward_unwritten(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn brain_timeout_keeps_real_node_delivery_running() {
+        use super::*;
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use nova_link::{Dialer, Event};
+        use nova_pki::{Ca, PkiKey};
+        use nova_proto::*;
+        use crate::storage::{Certificate, Node, NodeStatus, Role};
+        let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
+        let now = super::now();
+        crate::daemon::init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+        let ca = Ca::load(&dir.join("ca")).unwrap(); let key = PkiKey::generate().unwrap();
+        let cert = ca.issue_client(&key.csr_der().unwrap(), "node", nova_pki::Role::Node, now).unwrap();
+        let store = Store::open(dir.join("core.db")).unwrap();
+        store.insert_node(&Node { id:"node".into(), display_name:"node".into(), parent_id:None, os:"linux".into(), user:"u".into(), host:"h".into(), fingerprint:key.spki_fingerprint(), role:Role::Node, status:NodeStatus::Offline, bound_at:now, last_seen:None, client_version:None, inventory_json:None }).unwrap();
+        store.insert_certificate(&Certificate { serial:cert.serial.clone(), node_id:"node".into(), role:Role::Node, fingerprint:key.spki_fingerprint(), bundle_sent_at:Some(now), not_before:cert.not_before, not_after:cert.not_after, revoked_at:None, revoke_reason:None }).unwrap();
+        let server = start_with_announcement_config(Config { state_dir:dir.clone(), listen:"127.0.0.1:0".parse().unwrap() }, AnnouncementConfig { idle:Duration::from_secs(3600) }).await.unwrap();
+        let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+        let dial = Dialer::new(server.local_addr.to_string(), "127.0.0.1", Arc::new(tls), nova_link::Config::new("node"));
+        let hello = Hello { node_id:"node".into(), client_version:"1".into(), protocol_version:1, os:"linux".into(), child_nodes:vec![], protocol_minor:PROTOCOL_MINOR, app:None, capabilities:None };
+        let (mut node,_) = dial.connect(&hello, Some(1)).await.unwrap();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let node_task = tokio::spawn(async move {
+            let mut wait = Some(wait); let mut bytes = Vec::new();
+            loop {
+                let Event::Message(e) = tokio::time::timeout(Duration::from_secs(5), node.next()).await.unwrap().unwrap() else { continue };
+                let reply = match e.message {
+                    Message::SessionList(_) => Message::SessionListResult(SessionListResult { sessions:vec![SessionInfo { id:"agent".into(), title:"agent".into(), cwd:"/workspace".into(), state:"idle".into(), since:serde_json::json!(0) }] }),
+                    Message::FileOffer(o) => { wait.take().unwrap().await.unwrap(); Message::FileAccept(FileAccept { transfer_id:o.transfer_id, offset:0 }) },
+                    Message::FileChunk(c) => { bytes.extend(STANDARD.decode(&c.data).unwrap()); Message::FileAck(FileAck { transfer_id:c.transfer_id, offset:bytes.len() as u64 }) },
+                    Message::FileDone(d) => Message::FileResult(FileResult { transfer_id:d.transfer_id,ok:true,path:Some("/workspace/.nova/recibidos/doc.pdf".into()),error:None }),
+                    Message::SessionSend(s) => { assert_eq!(s.session,"agent"); assert!(s.message.contains("/workspace/.nova/recibidos/doc.pdf")); Message::SessionSendResult(SessionSendResult { accepted:true }) },
+                    _ => continue,
+                };
+                let done = matches!(reply,Message::SessionSendResult(_));
+                node.send(&Envelope::new("reply","node",Some(e.id),reply)).await.unwrap();
+                if done { return bytes; }
+            }
+        });
+        let work = dir.join("brain/root/work"); std::fs::create_dir_all(&work).unwrap(); std::fs::write(work.join("doc.pdf"),b"hello").unwrap();
+        let request = serde_json::json!({"id":1,"action":"send","to":"node:node","path":"doc.pdf","session":"agent"});
+        let response = tokio::time::timeout(Duration::from_secs(2), super::super::file_ops::operator_send_with_wait(&server.shared, &dir, &request, Duration::from_millis(50))).await.expect("operator did not stop waiting");
+        assert_eq!(response["ok"],false); assert_eq!(response["error"]["message"],"La entrega sigue en curso");
+        release.send(()).unwrap(); assert_eq!(node_task.await.unwrap(),b"hello");
+        server.shutdown().await;
+    }
+
     #[tokio::test]
     async fn file_store_done_verifies_without_shared_lock() {
         use super::*;

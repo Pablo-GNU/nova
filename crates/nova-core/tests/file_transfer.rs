@@ -92,12 +92,14 @@ async fn session_delivery_notifies_and_reports_failure() {
         let mut o = offer(&id, b"x"); o.to = FileParty { kind:FilePartyKind::Node, id:Some("node".into()) }; o.session = Some("session-test".into()); o.note = note.map(str::to_owned);
         assert!(matches!(call(&mut control, &format!("offer-{index}"), Message::FileOffer(o)).await, Message::FileAccept(_)));
         assert!(matches!(call(&mut control, &format!("chunk-{index}"), Message::FileChunk(FileChunk { transfer_id:id.clone(), offset:0, data:STANDARD.encode(b"x") })).await, Message::FileAck(_)));
+        if index == 2 { db.execute_batch("CREATE TRIGGER fail_notification BEFORE UPDATE OF error ON file_transfers WHEN OLD.state='delivered' AND NEW.error IS NOT NULL BEGIN SELECT RAISE(FAIL, 'notification write failed'); END;").unwrap(); }
         assert!(matches!(call(&mut control, &format!("done-{index}"), Message::FileDone(FileDone { transfer_id:id.clone() })).await, Message::FileResult(FileResult { ok:true, .. })));
+
         let status = loop { if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(5),control.next()).await.unwrap().unwrap() { if let Message::FileStatus(s) = e.message { if s.transfer_id == id { break s; } } } };
         assert_eq!(status.state, "delivered"); assert_eq!(status.path.as_deref(), Some("/workspace/test (1).pdf"));
         if index == 2 { assert!(status.error.as_deref().unwrap().starts_with("Archivo entregado, pero no se pudo avisar a la sesión:")); } else { assert_eq!(status.error,None); }
         let (state,error):(String,Option<String>) = db.query_row("SELECT state,error FROM file_transfers WHERE id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
-        assert_eq!(state,"delivered"); assert_eq!(error,status.error);
+        assert_eq!(state,"delivered"); if index == 2 { assert_eq!(error,None); } else { assert_eq!(error,status.error); }
         assert_eq!(std::fs::read(&delivered).unwrap(),b"x");
     }
     task.await.unwrap();
@@ -106,6 +108,54 @@ async fn session_delivery_notifies_and_reports_failure() {
     let prompt = "Te han enviado el archivo test.pdf: /workspace/test (1).pdf\nNota: private-notice-unique";
     assert!(audit.contains(&format!("{:x}", Sha256::digest(prompt.as_bytes()))[..16]));
     assert!(audit.contains("chars")); assert!(audit.contains("file.delivered")); assert!(audit.contains("session.send"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn offline_session_offer_is_retryable() {
+    let (tmp, store, server, mut control) = fixture().await;
+    store.insert_node(&Node { id:"offline-node".into(), display_name:"offline".into(), parent_id:None, os:"linux".into(), user:"u".into(), host:"h".into(), fingerprint:"offline-fingerprint".into(), role:Role::Node, status:NodeStatus::Offline, bound_at:0, last_seen:None, client_version:None, inventory_json:None }).unwrap();
+    let mut o = offer("offline-session", b"x");
+    o.to = FileParty { kind:FilePartyKind::Node, id:Some("offline-node".into()) };
+    o.session = Some("session".into());
+    let reply = call(&mut control, "offline-session", Message::FileOffer(o)).await;
+    assert!(matches!(reply, Message::FileReject(ref r) if r.code == "offline" || r.code == "busy"), "{reply:?}");
+    let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    let count:i64 = db.query_row("SELECT count(*) FROM file_transfers WHERE id='offline-session'", [], |r| r.get(0)).unwrap();
+    assert_eq!(count,0);
+    let mut node = connect_node(&tmp, &store, &server).await;
+    let task = tokio::spawn(async move {
+        loop {
+            if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(5), node.next()).await.unwrap().unwrap() {
+                if matches!(e.message, Message::SessionList(_)) {
+                    node.send(&Envelope::new("timeout-reply", "node", Some(e.id), Message::Error(ErrorPayload { code:ErrorCode::Timeout, message:"session request timed out".into(), r#ref:None }))).await.unwrap();
+                    break;
+                }
+            }
+        }
+    });
+    let mut o = offer("timeout-session", b"x"); o.to = FileParty { kind:FilePartyKind::Node, id:Some("node".into()) }; o.session = Some("session".into());
+    let reply = call(&mut control, "timeout-session", Message::FileOffer(o)).await;
+    assert!(matches!(reply, Message::FileReject(ref r) if r.code == "busy" && r.message == "session request timed out"), "{reply:?}");
+    let count:i64 = db.query_row("SELECT count(*) FROM file_transfers WHERE id='timeout-session'", [], |r| r.get(0)).unwrap(); assert_eq!(count,0);
+    task.await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn slow_session_resolution_does_not_consume_control_slots() {
+    let (tmp, store, server, mut control) = fixture().await;
+    let mut node = connect_node(&tmp, &store, &server).await;
+    for i in 0..4 {
+        let mut o = offer(&format!("slow-{i}"), b"x");
+        o.to = FileParty { kind:FilePartyKind::Node, id:Some("node".into()) };
+        o.session = Some("session".into());
+        control.send(&Envelope::new(format!("slow-{i}"), "control", None, Message::FileOffer(o))).await.unwrap();
+    }
+    let mut seen = 0;
+    while seen < 4 { if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(5), node.next()).await.unwrap().unwrap() { if matches!(e.message, Message::SessionList(_)) { seen += 1; } } }
+    let result = call(&mut control, "normal", Message::FileOffer(offer("normal", b"x"))).await;
+    assert!(matches!(result, Message::FileAccept(_)), "{result:?}");
     server.shutdown().await;
 }
 
@@ -360,6 +410,24 @@ async fn operator_sends_workspace_file_to_control() {
         if let Ok(bytes)=std::fs::read(&config) { if let Ok(v)=serde_json::from_slice::<serde_json::Value>(&bytes) { if let Some(token)=v["mcpServers"]["nova"]["env"]["NOVA_BRAIN_TOKEN"].as_str() { break token.to_owned(); } } }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }}).await.unwrap();
+    let db=rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    let invalid_cases = [
+        (serde_json::json!({"action":"send","to":"node:node","path":"doc.pdf","note":"hola"}), "La nota requiere una sesión"),
+        (serde_json::json!({"action":"send","to":"control","path":"doc.pdf","session":"agent"}), "Destino inválido"),
+        (serde_json::json!({"action":"send","to":"node:node","path":"doc.pdf","session":""}), "Sesión inválida"),
+        (serde_json::json!({"action":"send","to":"node:node","path":"doc.pdf","session":"agent","note":"x".repeat(4097)}), "Nota inválida"),
+        (serde_json::json!({"action":"fetch","node":"node","to":"nova","path":"/doc.pdf","session":"agent"}), "Metadatos de sesión inválidos"),
+        (serde_json::json!({"action":"fetch","node":"node","to":"nova","path":"/doc.pdf","note":"hola"}), "Metadatos de sesión inválidos"),
+    ];
+    for (fields, message) in invalid_cases {
+        let mut request=serde_json::json!({"id":99,"op":"file","actor":"mcp","brain_token":token});
+        request.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        let mut socket=tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+        socket.write_all(format!("{request}\n").as_bytes()).await.unwrap(); let mut line=String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+        let response:serde_json::Value=serde_json::from_str(&line).unwrap();
+        assert_eq!(response,serde_json::json!({"id":99,"ok":false,"error":{"code":"invalid","message":message}}));
+        let count:i64=db.query_row("SELECT count(*) FROM file_transfers",[],|r|r.get(0)).unwrap(); assert_eq!(count,0);
+    }
     let receiver=tokio::spawn(async move {
         let mut bytes=Vec::new();
         loop {
@@ -404,6 +472,27 @@ async fn operator_sends_workspace_file_to_control() {
     assert_eq!(response["path"], "/workspace/.nova/recibidos/doc.pdf"); assert_eq!(response["notified"], true);
     let metadata:(String,String)=db.query_row("SELECT session,note FROM file_transfers WHERE session='brain-session'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap(); assert_eq!(metadata,("brain-session".into(),"hola".into()));
     let (received,mut node)=session_receiver.await.unwrap(); assert_eq!(received,b"hello");
+    let failed_receiver = tokio::spawn(async move {
+        let mut bytes=Vec::new();
+        loop {
+            let envelope=match tokio::time::timeout(Duration::from_secs(8),node.next()).await.unwrap().unwrap() { Event::Message(e)=>e,_=>continue };
+            let reply=match envelope.message {
+                Message::SessionList(_) => Message::SessionListResult(SessionListResult { sessions:vec![SessionInfo { id:"brain-session".into(), title:"title".into(), cwd:"/workspace".into(), state:"idle".into(), since:serde_json::json!(0) }] }),
+                Message::FileOffer(o) => Message::FileAccept(FileAccept { transfer_id:o.transfer_id, offset:0 }),
+                Message::FileChunk(c) => { bytes.extend(STANDARD.decode(&c.data).unwrap()); Message::FileAck(FileAck { transfer_id:c.transfer_id,offset:bytes.len() as u64 }) },
+                Message::FileDone(d) => Message::FileResult(FileResult { transfer_id:d.transfer_id,ok:true,path:Some("/workspace/.nova/recibidos/doc (1).pdf".into()),error:None }),
+                Message::SessionSend(_) => Message::SessionSendResult(SessionSendResult { accepted:false }),
+                _ => continue,
+            };
+            let done=matches!(reply,Message::SessionSendResult(_)); node.send(&Envelope::new("reply","node",Some(envelope.id),reply)).await.unwrap(); if done { return (bytes,node); }
+        }
+    });
+    let mut socket=tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
+    let request=serde_json::json!({"id":71,"op":"file","actor":"mcp","action":"send","to":"node:node","path":"doc.pdf","session":"brain-session","brain_token":token});
+    socket.write_all(format!("{request}\n").as_bytes()).await.unwrap(); let mut line=String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+    let response:serde_json::Value=serde_json::from_str(&line).unwrap();
+    assert_eq!(response["ok"],false); assert_eq!(response["error"]["message"],"Archivo entregado, pero no se pudo avisar a la sesión: la sesión rechazó el mensaje");
+    let (received,mut node)=failed_receiver.await.unwrap(); assert_eq!(received,b"hello");
     let mut socket=tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
     let request=serde_json::json!({"id":8,"op":"file","actor":"mcp","action":"fetch","node":"node","path":"/source/doc.pdf","to":"nova","brain_token":token});
     socket.write_all(format!("{request}\n").as_bytes()).await.unwrap(); let mut line=String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
