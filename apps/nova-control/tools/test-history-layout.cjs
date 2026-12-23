@@ -54,9 +54,12 @@ fit.fitCurrentBalloon(balloon, 180);
 assert.equal(content.style.height, '140px');
 assert.equal(balloon.style.maxHeight, '180px');
 assert(content.scrollHeight > parseFloat(content.style.height), 'four rows remain scrollable');
-fit.fitCurrentBalloon(balloon, 10);
-assert.equal(balloon.style.maxHeight, '80px', 'tiny budget retains the 80px floor');
-assert.equal(content.style.height, '40px', 'content fits the floored budget and remains scrollable');
+fit.fitCurrentBalloon(balloon, 60);
+assert.equal(balloon.style.maxHeight, '60px', 'tiny budget fits above the composer');
+assert.equal(content.style.height, '20px', 'content fits the reduced budget');
+assert(content.scrollHeight > parseFloat(content.style.height), 'tiny balloon content remains scrollable');
+const balloonTop = 8, composerTop = balloonTop + 60;
+assert(balloonTop + parseFloat(balloon.style.maxHeight) <= composerTop, 'tiny balloon does not overlap composer');
 // Exercise the real draw loop's fitting and history guard with both balloon types.
 const drawSource = js.slice(js.indexOf('function draw('), js.indexOf('function drawMobile('));
 const loop = drawSource.slice(drawSource.indexOf('elements.forEach(el=>{'), drawSource.indexOf('let b=el.getBoundingClientRect()')) + '});';

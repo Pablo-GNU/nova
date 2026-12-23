@@ -19,7 +19,10 @@ assert.match(html, /data-file="faro.png"[^>]*> Imagen del faro<\/a>/);
 assert.equal(render('[Ausente](other.pdf)', files), 'Ausente');
 assert.equal(render('[peligro](javascript:alert)', files), 'peligro');
 assert.doesNotMatch(render('[peligro](javascript:alert)', files), /href=/);
-assert.equal(render('[web](https://example.com)', files), 'web'); // No external URL opener exists in the UI.
+assert.equal(render('[web](https://example.com)', files), 'web (https://example.com)');
+assert.equal(render('[🌐 web](HTTP://example.com/?a=1&b=<x>)', files), ' web (HTTP://example.com/?a=1&amp;b=&lt;x&gt;)');
+assert.equal(render('[mail](mailto:a@example.com)', files), 'mail');
+assert.doesNotMatch(render('[web](https://example.com)', files), /href=|<a\b/);
 assert.equal(render('`[literal](faro.png)`', files), '<code>[literal](faro.png)</code>');
 assert.equal(render('**bold** and *italic*', files), '<strong>bold</strong> and <em>italic</em>');
 console.log('markdown links passed');

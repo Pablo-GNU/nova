@@ -12,7 +12,7 @@ function renderMarkdown(text, attachments = []) {
         label = label.replace(/[\p{Extended_Pictographic}\p{Variation_Selector}]/gu, '');
         const name = target.split(/[/\\]/).pop();
         if (!/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(target) && name && names.has(name)) return `<a class="file-link" data-file="${name}" role="link" tabindex="0">${label}</a>`;
-        return label;
+        return /^https?:\/\//i.test(target) ? `${label} (${target})` : label;
       }
       return bold !== undefined ? `<strong>${bold}</strong>` : `<em>${italic}</em>`;
     });
@@ -114,7 +114,7 @@ function fitCurrentBalloon(balloon, available) {
   if (!content) return;
   const existingCap = parseFloat(balloon.style.maxHeight);
   if (Number.isFinite(existingCap)) available = Math.min(available, existingCap);
-  available = Math.max(80, available);
+  available = available >= 80 ? available : Math.max(available, 40);
   balloon.style.maxHeight = 'none';
   const height = balloon.getBoundingClientRect().height, overhead = height - content.clientHeight;
   balloon.style.maxHeight = available + 'px';
