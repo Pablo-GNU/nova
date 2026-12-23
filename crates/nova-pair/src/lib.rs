@@ -10,6 +10,7 @@
 mod client;
 mod core;
 mod wire;
+pub mod renewal;
 
 pub use crate::core::{connect, dial, Contact, Dialed};
 pub use client::{
