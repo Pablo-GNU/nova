@@ -70,11 +70,19 @@ pub enum PairingError {
 
 type Result<T> = std::result::Result<T, PairingError>;
 
-fn pki_role(r: Role) -> nova_pki::Role {
+pub(crate) fn pki_role(r: Role) -> nova_pki::Role {
     match r {
         Role::Node => nova_pki::Role::Node,
         Role::Control => nova_pki::Role::Control,
     }
+}
+
+pub(crate) fn signed_bundle(ca: &Ca, core_addrs: &[String], id: &str, role: Role, nonce: &str, issued: &IssuedCert) -> std::result::Result<nova_pair::SignedBundle, PairError> {
+    Bundle {
+        node_id: id.into(), role: role.as_str().into(), nonce: nonce.into(),
+        core_addrs: core_addrs.to_vec(), ca_cert: nova_pair::hex(ca.cert_der()),
+        client_cert: nova_pair::hex(&issued.der),
+    }.sign(ca)
 }
 
 fn app_of(a: nova_pair::App) -> App {
@@ -434,15 +442,8 @@ impl<'a> Pairing<'a> {
         }
         let csr = c.fetch_csr().await?;
         let issued = self.ca.issue_client(&csr, &p.id, pki_role(role), now)?;
-        let bundle = Bundle {
-            node_id: p.id.clone(),
-            role: role.as_str().into(),
-            nonce: c.hello.nonce.clone(),
-            core_addrs: self.cfg.core_addrs.clone(),
-            ca_cert: nova_pair::hex(self.ca.cert_der()),
-            client_cert: nova_pair::hex(&issued.der),
-        };
-        c.send_bundle(&bundle.sign(self.ca)?).await?;
+        let bundle = signed_bundle(self.ca, &self.cfg.core_addrs, &p.id, role, &c.hello.nonce, &issued)?;
+        c.send_bundle(&bundle).await?;
         Ok((issued, false))
     }
 

@@ -71,6 +71,7 @@ pub mod brain {
 }
 pub mod daemon;
 pub mod pairing;
+pub mod renewal;
 pub mod runtime;
 mod services;
 pub use services::attention_voice;

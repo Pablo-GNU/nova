@@ -1146,6 +1146,15 @@ impl Store {
             .execute("DELETE FROM pending_nodes WHERE expires_at <= ?1", [now])?)
     }
 
+    /// Successful renewal audit entries strictly after `since`. Audit rows are append-only:
+    /// the schema's audit_log_no_delete trigger prevents pruning the limit window.
+    pub fn count_renewals_since(&self, node: &str, since: i64) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE action='cert.renew' AND outcome='ok' AND target_node=?1 AND ts>?2",
+            params![node, since], |row| row.get(0),
+        )?)
+    }
+
     // ---------- certificates ----------
 
     /// Errors: [`Error::Constraint`] for a duplicate serial, an unknown node, or a

@@ -565,7 +565,7 @@ async fn start_with_hello_policy_and_announcements(
         match guard.0.cert_status(&id.serial) {
             Ok(storage::CertStatus::Valid) => match guard.0.get_node(&id.id) {
                 Ok(node)
-                    if matches!(
+                    if node.status != storage::NodeStatus::Revoked && matches!(
                         (node.role, id.role),
                         (storage::Role::Node, nova_pki::Role::Node)
                             | (storage::Role::Control, nova_pki::Role::Control)

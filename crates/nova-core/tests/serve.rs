@@ -145,6 +145,15 @@ async fn gated_fixture_with_policy(
 }
 
 #[tokio::test]
+async fn revoked_node_with_unrevoked_certificate_cannot_connect() {
+    let (_tmp, store, server, dial, _gate, _handoff) = gated_fixture().await;
+    store.set_node_status("node", NodeStatus::Revoked).unwrap();
+    assert!(dial.connect(&hello(), Some(1)).await.is_err());
+    assert_eq!(store.get_node("node").unwrap().status, NodeStatus::Revoked);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn idle_client_receives_core_heartbeats_and_stays_online() {
     tokio::time::timeout(Duration::from_secs(12), async {
         let policy = nova_link::HelloPolicy { heartbeat_interval_secs: Some(1), ..Default::default() };
