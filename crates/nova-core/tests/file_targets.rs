@@ -62,7 +62,7 @@ async fn connect_control_b(tmp: &tempfile::TempDir, store: &Store, server: &serv
 async fn targets_list_online_nodes_and_other_controls() {
     let (tmp, store, server, mut control) = fixture().await;
     let _node = connect_node(&tmp, &store, &server).await;
-    for (id, status) in [("offline", NodeStatus::Offline), ("revoked", NodeStatus::Revoked)] {
+    for (id, status) in [("aaa-offline", NodeStatus::Offline), ("revoked", NodeStatus::Revoked)] {
         store.insert_node(&Node { id:id.into(), display_name:id.into(), parent_id:None, os:"linux".into(), user:"u".into(), host:"h".into(), fingerprint:id.into(), role:Role::Node, status, bound_at:0, last_seen:None, client_version:None, inventory_json:None }).unwrap();
     }
     let mut other = connect_control_b(&tmp, &store, &server).await;
@@ -70,7 +70,7 @@ async fn targets_list_online_nodes_and_other_controls() {
     call_as(&mut other, "control-b", "ready-b", Message::ControlAttentionList(ControlAttentionList { all:None })).await;
     let result = call(&mut control, "targets", Message::ControlFilesTargets(ControlFilesTargets {})).await;
     let Message::ControlFilesTargetsResult(result) = result else { panic!("expected targets") };
-    assert_eq!(result.nodes, vec![FileTarget { id:"node".into(), online:true }, FileTarget { id:"offline".into(), online:false }]);
+    assert_eq!(result.nodes, vec![FileTarget { id:"aaa-offline".into(), online:false }, FileTarget { id:"node".into(), online:true }]);
     assert_eq!(result.controls, vec![FileTarget { id:"control-b".into(), online:true }]);
     server.shutdown().await;
 }
