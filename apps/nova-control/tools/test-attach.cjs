@@ -12,9 +12,9 @@ class Element {
 }
 const button = new Element(), chips = new Element(), status = new Element();
 const nodes = {'chat-attach':button, 'chat-attachments':chips, 'chat-attach-status':status};
-const events = {}, calls = [], pending = [];
+const events = {}, calls = [], pending = [], previews = [];
 let selected = [];
-const tauri = {event:{listen:async (name, fn) => {events[name] = fn;}}, core:{invoke:(name, args) => {if (name === 'files_pick') return Promise.resolve(selected); calls.push([name,args]); return new Promise((resolve,reject) => pending.push({resolve,reject}));}}};
+const tauri = {event:{listen:async (name, fn) => {events[name] = fn;}}, core:{invoke:(name, args) => {if (name === 'files_pick') return Promise.resolve(selected); calls.push([name,args]); return new Promise((resolve,reject) => (name === 'attachment_preview' ? previews : pending).push({resolve,reject,args}));}}};
 const stored = new Map(), opened = [];
 const localStorage = {getItem:key=>stored.get(key) || null, setItem:(key,value)=>stored.set(key,value)};
 tauri.core.convertFileSrc = path => 'asset:'+path;
@@ -51,13 +51,17 @@ vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname, '../dist
   assert.equal(window.Attachments.renderMessage(uncached, raw, []), '');
   const fallback = uncached.children[0].children[0];
   assert.match(fallback.textContent, /wallhaven-48m6ky\.jpg/); assert.match(fallback.textContent, /212 KB/);
-  assert.equal(fallback.title, 'Vista previa no disponible en este dispositivo');
   assert(fallback.children.some(child => child.className === 'message-attachment-icon'));
+  assert.equal(previews[0].args.path, 'attachments/conversation-id/wallhaven-48m6ky.jpg');
+  previews[0].resolve('/files/cache/image.jpg'); await new Promise(r=>setImmediate(r));
+  const fetched = fallback.children.find(child => child.className === 'message-thumbnail');
+  assert.equal(fetched.children[0].src, 'asset:/files/cache/image.jpg');
+  fetched.handlers.click(); await new Promise(r=>setImmediate(r)); assert.equal(opened[1].path, '/files/cache/image.jpg');
   stored.set('nova-sent-images', JSON.stringify([...JSON.parse(stored.get('nova-sent-images')), {name:'wallhaven-48m6ky.jpg',path:'/local/wallhaven.jpg'}]));
   const cachedHistory = new Element(); assert.equal(window.Attachments.renderMessage(cachedHistory, 'Texto previo\n\n' + raw + '\n\n', []), 'Texto previo');
-  const cachedChip = cachedHistory.children[0].children[0];
-  assert.match(cachedChip.textContent, /wallhaven-48m6ky\.jpg/); assert.match(cachedChip.textContent, /212 KB/);
-  assert.equal(cachedChip.children[0].children[0].src, 'asset:/local/wallhaven.jpg');
+  assert.equal(previews[1].args.path, 'attachments/conversation-id/wallhaven-48m6ky.jpg');
+  previews[1].reject(Error('offline')); await new Promise(r=>setImmediate(r));
+  assert.equal(cachedHistory.children[0].children[0].title, 'Vista previa no disponible en este dispositivo');
   const multiple = new Element();
   assert.equal(window.Attachments.renderMessage(multiple, 'Hola\n[Adjuntos: attachments/a/a.pdf (application/pdf, 1024), attachments/b/b.png (image/png, 2048)]\n[Adjuntos: attachments/c/c.txt (text/plain, 3)]', []), 'Hola');
   assert.equal(multiple.children[0].children.length, 3);
@@ -65,7 +69,13 @@ vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname, '../dist
   assert.match(multiple.children[0].children[1].textContent, /b\.png.*2 KB/);
   assert.match(multiple.children[0].children[2].textContent, /c\.txt.*3 B/);
   const history = new Element(); window.Attachments.renderMessage(history,'Hola\n\n[Adjuntos: attachments/session/foto.png (image/png, 2)]', []);
-  assert.equal(history.children[0].children[0].children[0].children[0].src,'asset:/files/enviados/image-id-foto.png');
+  assert.equal(previews[3].args.path,'attachments/session/foto.png');
+  previews[3].resolve('/files/cache/foto.png'); await new Promise(r=>setImmediate(r));
+  assert.equal(history.children[0].children[0].children[1].children[0].src,'asset:/files/cache/foto.png');
+  const stale = new Element(); window.Attachments.renderMessage(stale, '[Adjuntos: attachments/session/stale.png (image/png, 2)]', [{name:'stale.png',local_path:'/files/enviados/missing.png'}]);
+  stale.children[0].children[0].children[0].children[0].handlers.error();
+  assert.equal(previews[4].args.path,'attachments/session/stale.png'); previews[4].resolve('/files/cache/stale.png'); await new Promise(r=>setImmediate(r));
+  assert.equal(stale.children[0].children[0].children[1].children[0].src,'asset:/files/cache/stale.png');
   const plainHistory = new Element(); window.Attachments.renderMessage(plainHistory,'[Adjuntos: foto.png]', []); assert.equal(plainHistory.children[0].children[0].children[0].src,'asset:/files/enviados/image-id-foto.png');
   const other = new Element(); window.Attachments.renderMessage(other,'',[{name:'uno.pdf',id:'1'}]); assert.equal(other.children[0].children[0].textContent,'uno.pdf');
   image.handlers.error(); assert.equal(message.children[0].children[0].textContent,'foto.png'); assert.equal(message.children[0].children[0].disabled,true);

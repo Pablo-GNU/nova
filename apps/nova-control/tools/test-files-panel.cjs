@@ -104,7 +104,7 @@ const flush=()=>new Promise(resolve=>setImmediate(resolve));
   assert.match(html,/id="files-viewer-open"[^>]*>Abrir con…/); assert.match(html,/id="files-viewer-download"[^>]*>Descargar/); assert.match(html,/id="files-viewer-delete"[^>]*>Borrar/);
   assert.match(fs.readFileSync(path.join(__dirname,'../dist/attention-view.js'),'utf8'),/files:window\.filesView/);
   const bridge=fs.readFileSync(path.join(__dirname,'../src-tauri/src/bridge.rs'),'utf8');
-  assert.match(bridge,/if name == "enviados" \|\| is_partial_name\(&name\) \{ continue; \}/);
+  assert.match(bridge,/if name == "enviados" \|\| name == "cache" \|\| is_partial_name\(&name\) \{ continue; \}/);
   view.close(); assert.equal(elements['files-dialog'].hidden,true);
   console.log('files panel lists, destination and sending passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

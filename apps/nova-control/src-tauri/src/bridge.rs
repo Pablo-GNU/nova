@@ -112,7 +112,7 @@ fn received_snapshot(app: &tauri::AppHandle) -> Result<Value, String> {
             Err(error) => return Err(error.to_string()),
         };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == "enviados" || is_partial_name(&name) { continue; }
+        if name == "enviados" || name == "cache" || is_partial_name(&name) { continue; }
         let meta = match entry.metadata() {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -237,6 +237,12 @@ pub async fn file_send(app: tauri::AppHandle, token: Option<String>, to_kind: St
         }
     } else { None };
     Ok(json!({"transfer_id":id,"local_path":local_path}))
+}
+
+#[tauri::command]
+pub async fn attachment_preview(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    let cached = client(&app)?.attachment_cached(&path, &files_dir(&app)?.join("cache")).await.map_err(|e| e.to_string())?;
+    cached.into_os_string().into_string().map_err(|_| "Ruta de archivo no válida".into())
 }
 
 #[tauri::command]

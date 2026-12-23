@@ -57,6 +57,41 @@ async fn file_status_updates_outgoing() {
         };
         let (actual, expected) = tokio::join!(target_call, server);
         assert_eq!(actual.unwrap(), expected);
+        let remote = "attachments/conversation/image.png";
+        let cache = tmp.path().join("cache");
+        let download = client.attachment_cached(remote, &cache);
+        let responder = async {
+            for offset in [0, 262144] {
+                let Event::Message(request) = session.next().await.unwrap() else { panic!("expected attachment request") };
+                assert!(matches!(request.message, Message::ControlFilesAttachmentRead(ref read) if read.path == remote && read.offset == offset));
+                let data = if offset == 0 { format!("{}AA==", "AAAA".repeat(87381)) } else { "AQID".into() };
+                let result = nova_proto::ControlFilesAttachmentResult { ok:true, data:Some(data), size:Some(262147), mime:Some("image/png".into()), error:None };
+                session.send(&Envelope::new("attachment", "core", Some(request.id), Message::ControlFilesAttachmentResult(result))).await.unwrap();
+            }
+        };
+        let (actual, ()) = tokio::join!(download, responder);
+        let cached = actual.unwrap();
+        let hash: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, remote.as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(cached, cache.join(format!("{hash}.png")));
+        let bytes = std::fs::read(&cached).unwrap(); assert_eq!(bytes.len(), 262147); assert!(bytes[..262144].iter().all(|b| *b == 0)); assert_eq!(&bytes[262144..], &[1,2,3]);
+        assert_eq!(client.attachment_cached(remote, &cache).await.unwrap(), cached);
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
+        for (index, result) in [
+            nova_proto::ControlFilesAttachmentResult { ok:false, data:None, size:None, mime:None, error:Some("Adjunto no disponible".into()) },
+            nova_proto::ControlFilesAttachmentResult { ok:true, data:Some("".into()), size:Some(3), mime:Some("image/png".into()), error:None },
+            nova_proto::ControlFilesAttachmentResult { ok:true, data:Some("!".into()), size:Some(3), mime:Some("image/png".into()), error:None },
+            nova_proto::ControlFilesAttachmentResult { ok:true, data:Some("AQID".into()), size:Some(3), mime:Some("image/jpeg".into()), error:None },
+        ].into_iter().enumerate() {
+            let path = format!("attachments/conversation/bad{index}.png");
+            let download = client.attachment_cached(&path, &cache);
+            let responder = async {
+                let Event::Message(request) = session.next().await.unwrap() else { panic!("expected attachment request") };
+                assert!(matches!(request.message, Message::ControlFilesAttachmentRead(ref read) if read.path == path && read.offset == 0));
+                session.send(&Envelope::new("bad-attachment", "core", Some(request.id), Message::ControlFilesAttachmentResult(result))).await.unwrap();
+            };
+            let (actual, ()) = tokio::join!(download, responder);
+            assert!(actual.is_err()); assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
+        }
         let mut updates = client.subscribe_outgoing();
         assert!(client.outgoing_snapshot().is_empty());
         let first = FileStatus { transfer_id: "one".into(), state: "pending".into(), path: None, error: None };

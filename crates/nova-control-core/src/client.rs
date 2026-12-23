@@ -928,6 +928,35 @@ impl ControlClient {
         }
     }
 
+    /// Fetch a conversation image into a stable, atomically written local cache.
+    pub async fn attachment_cached(&self, path: &str, cache_dir: &Path) -> Result<std::path::PathBuf, ClientError> {
+        let ext = Path::new(path).extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
+        let mime = match ext.as_str() { "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", _ => return Err(ClientError::InvalidInput("invalid image extension".into())) };
+        let hash: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, path.as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let name = format!("{hash}.{ext}");
+        let target = cache_dir.join(&name);
+        if target.is_file() { return Ok(target); }
+        let mut bytes = Vec::new();
+        let mut expected_size = None;
+        loop {
+            let message = self.request(Message::ControlFilesAttachmentRead(nova_proto::ControlFilesAttachmentRead { path:path.into(), offset:bytes.len() as u64 })).await?;
+            let Message::ControlFilesAttachmentResult(result) = message else { return Err(ClientError::Protocol("unexpected attachment reply".into())) };
+            if !result.ok { return Err(ClientError::Protocol(result.error.unwrap_or_else(|| "Adjunto no disponible".into()))); }
+            let size = result.size.filter(|size| *size <= 20 * 1024 * 1024).ok_or_else(|| ClientError::Protocol("invalid attachment size".into()))?;
+            if expected_size.is_some_and(|expected| expected != size) || result.mime.as_deref() != Some(mime) { return Err(ClientError::Protocol("inconsistent attachment metadata".into())); }
+            expected_size = Some(size);
+            let data = result.data.ok_or_else(|| ClientError::Protocol("missing attachment data".into()))?;
+            if data.len() > nova_proto::MAX_FILE_CHUNK_SIZE.div_ceil(3) * 4 { return Err(ClientError::Protocol("attachment chunk too large".into())); }
+            let chunk = crate::received::decode_base64(&data).map_err(|e| ClientError::Protocol(e.to_string()))?;
+            if chunk.len() > nova_proto::MAX_FILE_CHUNK_SIZE || bytes.len() as u64 + chunk.len() as u64 > size || (chunk.is_empty() && bytes.len() as u64 != size) { return Err(ClientError::Protocol("invalid attachment chunk".into())); }
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() as u64 == size { break; }
+        }
+        let dir = cache_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::save_bytes_in(&dir, &name, &bytes)).await.map_err(|e| ClientError::Protocol(e.to_string()))?.map_err(upload_io)?;
+        Ok(target)
+    }
+
     /// Observe files verified and received during this client session.
     pub fn subscribe_received_files(&self) -> watch::Receiver<Vec<crate::ReceivedFile>> { self.received_files.clone() }
     pub fn received_files_snapshot(&self) -> Vec<crate::ReceivedFile> { self.received_files.borrow().clone() }

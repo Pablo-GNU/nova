@@ -344,6 +344,7 @@ pub fn run() {
             bridge::files_pick,
             bridge::file_send,
             bridge::file_save_as,
+            bridge::attachment_preview,
             bridge::files_received,
             bridge::files_targets,
             bridge::files_outgoing,

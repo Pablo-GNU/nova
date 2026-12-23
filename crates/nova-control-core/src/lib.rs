@@ -24,6 +24,10 @@ use std::{
 
 /// Atomically replace a JSON settings file using a same-directory temporary file.
 pub fn save_json_in(dir: &Path, name: &str, json: &str) -> std::io::Result<()> {
+    save_bytes_in(dir, name, json.as_bytes())
+}
+
+pub(crate) fn save_bytes_in(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -37,7 +41,7 @@ pub fn save_json_in(dir: &Path, name: &str, json: &str) -> std::io::Result<()> {
         }
     };
     let result = (|| {
-        file.write_all(json.as_bytes())?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&path, dir.join(name))

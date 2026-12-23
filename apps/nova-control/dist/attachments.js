@@ -16,7 +16,7 @@ function renderMessage(item, text, attachments = []) {
     const content = line.slice(11, -1);
     for (const match of content.matchAll(/(?:^|, )(.+?) \(([^,()]+), (\d+)\)(?=, |$)/g)) {
       const name = match[1].split(/[/\\]/).pop();
-      const parsed = {name, mime:match[2], size:Number(match[3])};
+      const parsed = {name, remote_path:match[1], mime:match[2], size:Number(match[3])};
       const index = records.findIndex(record => record.name === name);
       if (index < 0) records.push(parsed);
       else records[index] = {...parsed, ...records[index]};
@@ -30,7 +30,7 @@ function renderMessage(item, text, attachments = []) {
     }
   }
   for (const record of records) {
-    const cached = data.slice().reverse().find(x => record.id ? x.id === record.id : x.name === record.name);
+    const cached = data.slice().reverse().find(x => record.id ? x.id === record.id : !record.remote_path && x.name === record.name);
     const path = record.local_path || record.path || cached?.path, mime = record.mime || imageMime(record.name);
     const isImage = mime && mime.startsWith('image/');
     let chip;
@@ -39,18 +39,30 @@ function renderMessage(item, text, attachments = []) {
       const size = record.size < 1024 ? `${record.size} B` : record.size < 1024 * 1024 ? `${Math.round(record.size / 1024)} KB` : `${Math.round(record.size / (1024 * 1024))} MB`;
       chip.textContent = `${record.name} · ${size}`;
     }
-    if (path && isImage) {
+    function thumbnail(localPath, fallback) {
       const button = document.createElement('button'); button.type = 'button'; button.className = 'message-thumbnail'; button.setAttribute('aria-label', `Ver ${record.name}`);
-      const image = document.createElement('img'); image.src = window.__TAURI__.core.convertFileSrc(path); image.alt = record.name;
+      const image = document.createElement('img'); image.src = window.__TAURI__.core.convertFileSrc(localPath); image.alt = record.name;
       let available = true;
-      image.addEventListener('error', () => { available = false; button.replaceChildren(); button.textContent = record.name; button.className = 'message-attachment'; button.disabled = true; });
-      button.addEventListener('click', () => { if (available) Promise.resolve(window.filesView).then(view => view?.openViewer({name:record.name,path,mime})); });
+      image.addEventListener('error', () => { available = false; button.replaceChildren(); button.textContent = record.name; button.className = 'message-attachment'; button.disabled = true; if (fallback) fallback(); });
+      button.addEventListener('click', () => { if (available) Promise.resolve(window.filesView).then(view => view?.openViewer({name:record.name,path:localPath,mime})); });
       button.append(image);
+      return button;
+    }
+    function fetchPreview() {
+      if (!record.remote_path) return;
+      void window.__TAURI__.core.invoke('attachment_preview', {path:record.remote_path}).then(localPath => {
+        if (icon) icon.hidden = true; if (chip) chip.title = ''; (chip || list).append(thumbnail(localPath));
+      }).catch(() => { if (chip) chip.title = 'Vista previa no disponible en este dispositivo'; });
+    }
+    let icon;
+    if (path && isImage) {
+      const button = thumbnail(path, record.remote_path ? fetchPreview : null);
       if (chip) { chip.append(button); list.append(chip); } else list.append(button);
     } else {
       if (!chip) { chip = document.createElement('span'); chip.className = 'message-attachment'; chip.textContent = record.name; }
-      if (isImage) { const icon = document.createElement('span'); icon.className = 'message-attachment-icon'; icon.textContent = '🖼'; icon.setAttribute('aria-hidden', 'true'); chip.append(icon); chip.title = 'Vista previa no disponible en este dispositivo'; }
+      if (isImage) { icon = document.createElement('span'); icon.className = 'message-attachment-icon'; icon.setAttribute('aria-hidden', 'true'); chip.append(icon); chip.title = 'Vista previa no disponible en este dispositivo'; }
       list.append(chip);
+      if (isImage) fetchPreview();
     }
   }
   if (records.length) item.append(list);
