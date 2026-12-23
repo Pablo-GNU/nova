@@ -70,6 +70,11 @@ const flush=()=>new Promise(resolve=>setImmediate(resolve));
   }
   const click=name=>{ const row=elements['files-received'].children.find(row=>row.children[0].textContent===name); assert(row,name); row.handlers.click(); };
   assert(!elements['files-received'].children.some(row=>row.children[0].textContent==='report.vista-previa.pdf'));
+  const genericImage={name:'generic.png',path:'/files/generic.png',mime:'application/octet-stream'};
+  received.push(genericImage); events['files-received-changed']({payload:received.slice()});
+  const genericRow=elements['files-received'].children.find(row=>row.children[0].textContent==='generic.png');
+  assert.equal(genericRow.children.find(child=>child['data-kind']==='image').src,'asset:/files/generic.png');
+  genericRow.handlers.click(); assert.equal(elements['files-viewer-content'].children[0].tag,'img'); assert.equal(elements['files-viewer-content'].children[0].src,'asset:/files/generic.png');
   click('image.JPG'); assert.equal(elements['files-viewer'].hidden,false); assert.equal(elements['files-viewer-content'].children[0].tag,'img'); assert.equal(elements['files-viewer-content'].children[0].src,'asset:/files/image.JPG');
   elements['files-viewer-download'].handlers.click(); await flush(); assert.deepEqual(calls.filter(([name])=>name==='file_save_as').map(([,args])=>args.path),['/files/image.JPG']);
   elements['files-viewer-open'].handlers.click(); await flush(); assert.deepEqual(opened,['/files/image.JPG']);

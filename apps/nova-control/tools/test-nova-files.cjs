@@ -41,10 +41,10 @@ async function start(messages) {
   assert.deepEqual(Array.from(msg.attachments, x=>x.name).sort(),['bosque.docx','bosque.png']);
   const container=new Element(); a.win.Attachments.renderMessage(container,'',msg.attachments);
   assert.equal(container.children[0].children.length,2);
-  const docChip=container.children[0].children[0]; assert.match(docChip.textContent,/bosque.docx.*1 KB/); assert(docChip.children.some(x=>x.className.includes('icon')));
+  const docChip=container.children[0].children[0]; assert.equal(docChip.className,'message-attachment'); assert.equal(docChip.children[1].children[0].textContent,'bosque.docx'); assert.match(docChip.children[1].children[1].textContent,/1 KB/); assert.equal(docChip.children[2].textContent,'Ver');
   docChip.handlers.click(); await tick(); assert.equal(a.opened[0].path,'/files/bosque.docx');
-  const imgChip=container.children[0].children[1]; assert.equal(imgChip.children[0].children[0].src,'asset:/files/bosque.png');
-  imgChip.children[0].handlers.click(); await tick(); assert.equal(a.opened[1].path,'/files/bosque.png');
+  const imgChip=container.children[0].children[1]; assert.equal(imgChip.children[0].src,'asset:/files/bosque.png');
+  imgChip.handlers.click(); await tick(); assert.equal(a.opened[1].path,'/files/bosque.png');
   for (const [command, field] of [['conversation_new','conversation_id'], ['conversation_resume','id']]) {
     a.win.__mutation={command,snapshot:{[field]:'conv',transcript_version:2,messages:[{role:'assistant',text:'Aquí bosque.docx'}]}};
     await a.mutate(command,{});

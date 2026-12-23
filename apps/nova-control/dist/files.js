@@ -53,7 +53,7 @@
         row.addEventListener('keydown',event=>{ if ((!event.target || event.target === row) && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); openViewer(file); } });
         const kind=fileKind(file.name,file.mime), image=kind==='image';
         const visual=image ? doc.createElement('img') : doc.createElement('span'); visual.className='files-type files-type-'+kind; visual.setAttribute('data-kind',kind);
-        if (image) { visual.src=tauri.core.convertFileSrc(file.path); visual.alt=''; } else { visual.textContent=({pdf:'PDF',word:'W',excel:'X',powerpoint:'P',other:'FILE'})[kind]; visual.setAttribute('aria-hidden','true'); }
+        if (image) { visual.src=tauri.core.convertFileSrc(file.path); visual.alt=''; } else { visual.textContent=({pdf:'PDF',word:'DOC',excel:'XLS',powerpoint:'PPT',other:'ARCH'})[kind]; visual.setAttribute('aria-hidden','true'); }
         row.append(open, item('p',`${Number(file.size || 0).toLocaleString('es-ES')} bytes · De: ${party(file.from)} · ${date ? new Date(date * 1000).toLocaleString('es-ES') : 'Sin fecha'}`), visual);
         el('received').append(row);
       }
@@ -88,10 +88,12 @@
       const office=['doc','docx','xls','xlsx','ppt','pptx','odt','ods','odp','rtf'].includes(ext);
       const preview=office ? previewFor(file) : null;
       const pdf=office ? preview : file;
-      if (office && (!preview || preview.mime !== 'application/pdf' || !/\.pdf$/i.test(preview.name))) content.append(item('p','Vista previa no disponible'));
-      else if (pdf && /\.pdf$/i.test(pdf.name) && pdf.mime === 'application/pdf') {
+      const genericMime = value => !value || value.toLowerCase().split(';')[0].trim() === 'application/octet-stream';
+      const safePdf = value => value && /\.pdf$/i.test(value.name) && (value.mime === 'application/pdf' || genericMime(value.mime));
+      if (office && !safePdf(preview)) content.append(item('p','Vista previa no disponible'));
+      else if (safePdf(pdf)) {
         const frame=doc.createElement('iframe'); frame.setAttribute('sandbox',''); frame.src=tauri.core.convertFileSrc(pdf.path); frame.title=`Vista previa de ${file.name}`; content.append(frame);
-      } else if (['image/png','image/jpeg','image/gif','image/webp'].includes(file.mime)) {
+      } else if (['image/png','image/jpeg','image/gif','image/webp'].includes(file.mime) || (genericMime(file.mime) && /\.(png|jpe?g|gif|webp)$/i.test(file.name))) {
         const image=doc.createElement('img'); image.src=tauri.core.convertFileSrc(file.path); image.alt=file.name; content.append(image);
       } else content.append(item('p','📄','files-icon'));
       el('viewer').hidden=false;

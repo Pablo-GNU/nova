@@ -33,44 +33,35 @@ function renderMessage(item, text, attachments = []) {
     const cached = data.slice().reverse().find(x => record.id ? x.id === record.id : !record.remote_path && x.name === record.name);
     const path = record.local_path || record.path || cached?.path, mime = record.mime || imageMime(record.name);
     const kind = window.fileKind(record.name, mime), isImage = kind === 'image';
-    let chip;
-    if (record.size !== undefined) {
-      chip = document.createElement('span'); chip.className = 'message-attachment';
-      const size = record.size < 1024 ? `${record.size} B` : record.size < 1024 * 1024 ? `${Math.round(record.size / 1024)} KB` : `${Math.round(record.size / (1024 * 1024))} MB`;
-      chip.textContent = `${record.name} · ${size}`;
-    }
-    function thumbnail(localPath, fallback) {
-      const button = document.createElement('button'); button.type = 'button'; button.className = 'message-thumbnail'; button.setAttribute('aria-label', `Ver ${record.name}`);
-      const image = document.createElement('img'); image.src = window.__TAURI__.core.convertFileSrc(localPath); image.alt = record.name;
-      let available = true;
-      image.addEventListener('error', () => { available = false; button.replaceChildren(); button.textContent = record.name; button.className = 'message-attachment'; button.disabled = true; if (fallback) fallback(); });
-      button.addEventListener('click', () => { if (available) Promise.resolve(window.filesView).then(view => view?.openViewer({name:record.name,path:localPath,mime})); });
-      button.append(image);
-      return button;
-    }
+    let localPath = path, pending = null;
+    const row = document.createElement('span'); row.className = 'message-attachment'; row.setAttribute('role','button'); row.tabIndex = 0;
+    row.setAttribute('aria-label', `Ver ${record.name}`);
+    const visual = isImage && path ? document.createElement('img') : document.createElement('span');
+    visual.className = `message-file-icon files-type-${kind}`;
+    if (isImage && path) { visual.src = window.__TAURI__.core.convertFileSrc(path); visual.alt = ''; }
+    else { visual.textContent = ({image:'IMG',pdf:'PDF',word:'DOC',excel:'XLS',powerpoint:'PPT',other:'ARCH'})[kind]; visual.setAttribute('aria-hidden','true'); }
+    const details = document.createElement('span'); details.className = 'message-file-details';
+    const name = document.createElement('span'); name.className = 'message-file-name'; name.textContent = record.name;
+    const meta = document.createElement('span'); meta.className = 'message-file-meta';
+    const size = record.size == null ? '' : record.size < 1024 ? `${record.size} B` : record.size < 1024 * 1024 ? `${Math.round(record.size / 1024)} KB` : `${Math.round(record.size / (1024 * 1024))} MB`;
+    meta.textContent = ({image:'Imagen',pdf:'PDF',word:'Word',excel:'Excel',powerpoint:'PowerPoint',other:'Archivo'})[kind] + (size ? ` · ${size}` : '');
+    details.append(name, meta);
+    const action = document.createElement('span'); action.className = 'message-file-action'; action.textContent = 'Ver';
+    row.append(visual, details, action); list.append(row);
     function fetchPreview() {
-      if (!record.remote_path) return;
-      void window.__TAURI__.core.invoke('attachment_preview', {path:record.remote_path}).then(localPath => {
-        if (icon) icon.hidden = true; if (chip) chip.title = ''; (chip || list).append(thumbnail(localPath));
-      }).catch(() => { if (chip) chip.title = 'Vista previa no disponible en este dispositivo'; });
+      if (!record.remote_path) return Promise.resolve(null);
+      if (!pending) pending = window.__TAURI__.core.invoke('attachment_preview', {path:record.remote_path}).then(result => { localPath = result; row.title = ''; return result; }).catch(() => { row.title = 'Vista previa no disponible en este dispositivo'; return null; });
+      return pending;
     }
-    let icon;
-    if (path && isImage) {
-      const button = thumbnail(path, record.remote_path ? fetchPreview : null);
-      if (chip) { chip.append(button); list.append(chip); } else list.append(button);
-    } else {
-      if (!chip) { chip = document.createElement('span'); chip.className = 'message-attachment'; chip.textContent = record.name; }
-      if (isImage) { icon = document.createElement('span'); icon.className = 'message-attachment-icon'; icon.setAttribute('aria-hidden', 'true'); chip.append(icon); chip.title = 'Vista previa no disponible en este dispositivo'; }
-      else if (path) {
-        icon = document.createElement('span'); icon.className = 'message-file-icon'; icon.setAttribute('aria-hidden', 'true');
-        icon.textContent = ({pdf:'PDF',word:'W',excel:'X',powerpoint:'P',other:'FILE'})[kind];
-        chip.append(icon); chip.setAttribute('role','button'); chip.tabIndex=0;
-        const open = () => Promise.resolve(window.filesView).then(view => view?.openViewer({name:record.name,path,mime}));
-        chip.addEventListener('click',open); chip.addEventListener('keydown',event=>{ if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); } });
-      }
-      list.append(chip);
-      if (isImage) fetchPreview();
+    function showImage(src) {
+      const image = document.createElement('img'); image.className = visual.className; image.src = window.__TAURI__.core.convertFileSrc(src); image.alt = '';
+      image.addEventListener('error', () => { localPath = null; row.title = 'Vista previa no disponible en este dispositivo'; if (record.remote_path) { pending = null; void fetchPreview().then(result => { if (result && result !== src) showImage(result); }); } });
+      row.replaceChildren(image, details, action);
     }
+    if (isImage && path) visual.addEventListener('error', () => { localPath = null; row.title = 'Vista previa no disponible en este dispositivo'; if (record.remote_path) void fetchPreview().then(result => { if (result) showImage(result); }); });
+    if (isImage && !path && record.remote_path) void fetchPreview().then(result => { if (result) showImage(result); });
+    const open = () => { void (localPath ? Promise.resolve(localPath) : fetchPreview()).then(result => { if (result) return Promise.resolve(window.filesView).then(view => view?.openViewer({name:record.name,path:result,mime})); row.title = 'Vista previa no disponible en este dispositivo'; }); };
+    row.addEventListener('click', open); row.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); } });
   }
   if (records.length) item.append(list);
   return cleanText;
