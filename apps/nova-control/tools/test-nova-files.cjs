@@ -25,7 +25,7 @@ async function start(messages) {
   const doc=new Element(); doc.getElementById=id=>els[id]; doc.createElement=tag=>new Element(tag);
   const win=new Element(); win.localStorage=storage; win.crypto={randomUUID:()=> 'id'};
   win.filesView=Promise.resolve({openViewer:file=>opened.push(file)});
-  win.__TAURI__={event:{listen:async(name,fn)=>{events[name]=fn;}},core:{convertFileSrc:p=>'asset:'+p,invoke:async(name)=>{calls.push(name); if(name==='bridge_snapshot') return {conversation_id:'conv',transcript_version:1,messages,pairing:{active:false},'conn-state':{state:'Conectado'}}; if(name==='files_received') return received.slice(); if(win.__mutation?.command===name) return win.__mutation.snapshot;}}};
+  win.__TAURI__={event:{listen:async(name,fn)=>{events[name]=fn;}},core:{convertFileSrc:p=>'asset:'+p,invoke:async(name,args)=>{calls.push(name); if(name==='attachment_preview') throw Error('Ruta de archivo no válida'); if(name==='bridge_snapshot') return {conversation_id:'conv',transcript_version:1,messages,pairing:{active:false},'conn-state':{state:'Conectado'}}; if(name==='files_received') return received.slice(); if(win.__mutation?.command===name) return win.__mutation.snapshot;}}};
   let mutate;
   win.Conversations={create:options=>{ mutate=options.mutate; return {update(){},setCurrentId(){}}; }};
   win.Comic=Object.fromEntries(['init','resetConversation','setState','setTheme','relayout','refreshAsks'].map(name=>[name,()=>{}]));

@@ -54,6 +54,17 @@ fit.fitCurrentBalloon(balloon, 180);
 assert.equal(content.style.height, '140px');
 assert.equal(balloon.style.maxHeight, '180px');
 assert(content.scrollHeight > parseFloat(content.style.height), 'four rows remain scrollable');
+fit.fitCurrentBalloon(balloon, 10);
+assert.equal(balloon.style.maxHeight, '80px', 'tiny budget retains the 80px floor');
+assert.equal(content.style.height, '40px', 'content fits the floored budget and remains scrollable');
+// Exercise the real draw loop's fitting and history guard with both balloon types.
+const drawSource = js.slice(js.indexOf('function draw('), js.indexOf('function drawMobile('));
+const loop = drawSource.slice(drawSource.indexOf('elements.forEach(el=>{'), drawSource.indexOf('let b=el.getBoundingClientRect()')) + '});';
+const fitted = [], historyPath = {setAttribute(){}};
+const currentBalloon = {dataset:{tail:'nova'}, closest:()=>null};
+const historyBalloon = {dataset:{tail:'nova'}, closest:()=>({}), getBoundingClientRect:()=>({width:100,height:100}), querySelector:()=>historyPath};
+vm.runInNewContext(loop, {elements:[historyBalloon,currentBalloon], nova:currentBalloon, frame:{querySelector:()=>({getBoundingClientRect:()=>({top:100})})}, originY:0, fitCurrentBalloon:el=>fitted.push(el), balloonPath:()=>''});
+assert.deepEqual(fitted, [currentBalloon], 'history balloons are never fitted');
 assert.match(css, /\.balloon \.message-file-icon\{[^}]*width:36px;height:36px/);
 assert.match(css, /\.balloon \.message-file-details\{[^}]*white-space:nowrap/);
 console.log('history geometry: 3 entry counts and compact balloon passed');
