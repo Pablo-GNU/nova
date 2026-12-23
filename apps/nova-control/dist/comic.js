@@ -5,17 +5,29 @@ function renderMarkdown(text, attachments = []) {
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   const escaped = escape(text);
   const names = new Set(attachments.map(file => escape((typeof file === 'string' ? file : file?.name) || '').split(/[/\\]/).pop()));
-  const inline = line => line.replace(/`([^`\n]+)`|!?\[([^\]\n]*)\]\(([^)\n]*)\)|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g,
+  const stripEmoji = value => value.replace(/[0-9#*]\uFE0F?\u20E3|[\p{Extended_Pictographic}\uFE0E\uFE0F\u200D\u20E3]/gu, '')
+    .replace(/ {2,}/g, ' ');
+  const inline = line => {
+    // Protect code spans and link destinations while cleaning visible text.
+    let clean = '', end = 0;
+    const protectedParts = /`[^`\n]+`|!?\[([^\]\n]*)\]\(([^)\n]*)\)/g;
+    for (const match of line.matchAll(protectedParts)) {
+      clean += stripEmoji(line.slice(end, match.index));
+      clean += match[1] === undefined ? match[0] : match[0].replace(match[1], stripEmoji(match[1]));
+      end = match.index + match[0].length;
+    }
+    clean += stripEmoji(line.slice(end));
+    return (clean === line ? clean : clean.trimStart()).replace(/`([^`\n]+)`|!?\[([^\]\n]*)\]\(([^)\n]*)\)|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g,
     (_, code, label, target, bold, italic) => {
       if (code !== undefined) return `<code>${code}</code>`;
       if (label !== undefined) {
-        label = label.replace(/[\p{Extended_Pictographic}\p{Variation_Selector}]/gu, '');
         const name = target.split(/[/\\]/).pop();
         if (!/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(target) && name && names.has(name)) return `<a class="file-link" data-file="${name}" role="link" tabindex="0">${label}</a>`;
-        return /^https?:\/\//i.test(target) ? `${label} (${target})` : label;
+        return /^https?:\/\//i.test(target) ? `${label} (${stripEmoji(target)})` : label;
       }
-      return bold !== undefined ? `<strong>${bold}</strong>` : `<em>${italic}</em>`;
+      return bold !== undefined ? `<strong>${bold.trimStart()}</strong>` : `<em>${italic.trimStart()}</em>`;
     });
+  };
   let result = '', list = null, previousText = false;
   const lines = escaped.split('\n');
   // Split on pipes outside code spans; escaping has already happened above.
