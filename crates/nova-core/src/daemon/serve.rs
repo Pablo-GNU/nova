@@ -19,6 +19,14 @@ use tokio::{
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+
+async fn run_attachment_sweep(work_dir: PathBuf) {
+    match tokio::task::spawn_blocking(move || crate::services::attachment_retention::sweep(&work_dir, SystemTime::now(), Duration::from_secs(30 * 86400))).await {
+        Ok(Ok((removed, skipped))) => eprintln!("attachment retention: {removed} files removed, {skipped} entries skipped"),
+        Ok(Err(error)) => eprintln!("attachment retention failed: {error}"),
+        Err(error) => eprintln!("attachment retention task failed: {error}"),
+    }
+}
 #[doc(hidden)]
 pub const TURN_CANCEL_GRACE: Duration = Duration::from_secs(5);
 const BRAIN_SETTLE: Duration = Duration::from_secs(10);
@@ -656,10 +664,7 @@ async fn start_with_hello_policy_and_announcements(
         let mut file_shutdown = shutdown.clone();
         tasks.spawn(async move {
             let work_dir = file_dir.join("brain/root/work");
-            match crate::services::attachment_retention::sweep(&work_dir, SystemTime::now(), Duration::from_secs(30 * 86400)) {
-                Ok((files, bytes)) => eprintln!("attachment retention: {files} files, {bytes} bytes removed"),
-                Err(error) => eprintln!("attachment retention failed: {error}"),
-            }
+            run_attachment_sweep(work_dir.clone()).await;
             let mut next_sweep = tokio::time::Instant::now() + Duration::from_secs(6 * 3600);
             let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(60), Duration::from_secs(60));
             loop {
@@ -667,10 +672,7 @@ async fn start_with_hello_policy_and_announcements(
                     _ = file_shutdown.changed() => break,
                     _ = tick.tick() => {
                         if tokio::time::Instant::now() >= next_sweep {
-                            match crate::services::attachment_retention::sweep(&work_dir, SystemTime::now(), Duration::from_secs(30 * 86400)) {
-                                Ok((files, bytes)) => eprintln!("attachment retention: {files} files, {bytes} bytes removed"),
-                                Err(error) => eprintln!("attachment retention failed: {error}"),
-                            }
+                            run_attachment_sweep(work_dir.clone()).await;
                             next_sweep = tokio::time::Instant::now() + Duration::from_secs(6 * 3600);
                         }
                         let pending = if let Ok(guard) = file_shared.lock() {
