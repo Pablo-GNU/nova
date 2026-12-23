@@ -145,6 +145,7 @@ pub(super) mod server {
         pub store: Mutex<Store>,
         pub ca: nova_pki::Ca,
         pub config: PairingConfig,
+        pub cert_expiry_wake: Arc<tokio::sync::Notify>,
     }
     use std::{
         io,
@@ -1173,6 +1174,7 @@ pub(super) mod server {
             });
             match result {
                 Ok(failed) => {
+                    state.cert_expiry_wake.notify_one();
                     for task in failed {
                         crate::daemon::serve::close_subscriber(&mut guard.2, &task, "node revoked");
                     }

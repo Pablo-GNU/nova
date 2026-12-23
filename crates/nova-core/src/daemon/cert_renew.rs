@@ -12,6 +12,15 @@ pub(super) type Issuer = std::sync::Arc<super::operator::PairingState>;
 #[cfg(not(unix))]
 pub(super) type Issuer = ();
 
+pub(super) fn notify_success(issuer: &Issuer, reply: &Envelope) {
+    #[cfg(unix)]
+    if matches!(&reply.message, Message::CertRenewResult(result) if result.bundle.is_some()) {
+        issuer.cert_expiry_wake.notify_one();
+    }
+    #[cfg(not(unix))]
+    let _ = (issuer, reply);
+}
+
 pub(super) fn unavailable(id: &str) -> Envelope {
     Envelope::new(format!("cert-renew-{id}"), "core", Some(id.to_owned()), Message::CertRenewResult(CertRenewResult { bundle: None, reason: Some(CertRenewReason::Unavailable) }))
 }

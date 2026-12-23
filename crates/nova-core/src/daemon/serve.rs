@@ -533,11 +533,13 @@ async fn start_with_hello_policy_and_announcements(
         eprintln!("desktop startup cleanup failed: {error}");
     }
     Runtime::new(&store).reset_all_offline(now())?;
+    let cert_expiry_wake = Arc::new(Notify::new());
     #[cfg(unix)]
     let pairing = Arc::new(super::operator::PairingState {
         store: Mutex::new(Store::open(config.state_dir.join("core.db"))?),
         ca: nova_pki::Ca::load(&config.state_dir.join("ca"))?,
         config: crate::pairing::PairingConfig::new(local_addrs.iter().map(ToString::to_string).collect()),
+        cert_expiry_wake: cert_expiry_wake.clone(),
     });
     #[cfg(unix)]
     let renewal_issuer = pairing.clone();
@@ -713,6 +715,29 @@ async fn start_with_hello_policy_and_announcements(
                             }
                         }
                     }
+                }
+            }
+        });
+        let cert_shared = shared.clone();
+        let mut cert_shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            loop {
+                tokio::select! {
+                    _ = cert_shutdown.changed() => break,
+                    _ = tick.tick() => (),
+                    _ = cert_expiry_wake.notified() => (),
+                }
+                match cert_shared.lock() {
+                    Ok(guard) => match crate::cert_expiry::reconcile(&guard.0, now()) {
+                        Ok(result) => {
+                            for item in result.raised { crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]); }
+                            let resolved: Vec<_> = result.resolved.into_iter().map(|item| item.id).collect();
+                            if !resolved.is_empty() { crate::services::attention::broadcast_change(&guard.0, &guard.8, None, resolved); }
+                        }
+                        Err(error) => eprintln!("certificate expiry check: {error}"),
+                    },
+                    Err(error) => eprintln!("certificate expiry check: {error}"),
                 }
             }
         });
@@ -1894,7 +1919,9 @@ async fn connection(
             },
             result = async { (&mut renewal.as_mut().expect("renewal").1).await }, if renewal.is_some() => {
                 let (request_id, _) = renewal.take().expect("renewal");
-                pending.push_back(result.unwrap_or_else(|_| super::cert_renew::unavailable(&request_id)));
+                let reply = result.unwrap_or_else(|_| super::cert_renew::unavailable(&request_id));
+                super::cert_renew::notify_success(&renewal_issuer, &reply);
+                pending.push_back(reply);
             },
             Some(result) = desktop_calls.join_next_with_id(), if !desktop_calls.is_empty() => {
                 #[cfg(unix)] match result {
@@ -2506,6 +2533,7 @@ async fn control_connection(
             result = async { (&mut renewal.as_mut().expect("renewal").1).await }, if renewal.is_some() => {
                 let (request_id, _) = renewal.take().expect("renewal");
                 let reply = result.unwrap_or_else(|_| super::cert_renew::unavailable(&request_id));
+                super::cert_renew::notify_success(&renewal_issuer, &reply);
                 if priority_sender.try_send(reply).is_err() { break "renewal reply delivery failed"; }
             },
             Some(text) = schedule_voice_rx.recv() => {

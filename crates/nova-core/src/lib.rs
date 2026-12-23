@@ -69,6 +69,7 @@ pub mod brain {
         unreachable!()
     }
 }
+pub mod cert_expiry;
 pub mod daemon;
 pub mod pairing;
 pub mod renewal;
