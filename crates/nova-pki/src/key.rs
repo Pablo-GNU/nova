@@ -199,7 +199,7 @@ impl Staged {
 
 /// Replace `path` atomically with `bytes`, mode `0600` on Unix from creation (temp file in the
 /// same directory, fsync, rename). A symlink at `path` is replaced, never followed.
-pub(crate) fn write_secret(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+pub fn write_secret(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     stage(path, bytes, 0o600)?.rename_over(path)?;
     sync_dir(path);
     Ok(())

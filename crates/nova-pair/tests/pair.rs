@@ -138,6 +138,7 @@ async fn offer(
         .await
 }
 
+#[cfg(unix)]
 fn mode(p: &std::path::Path) -> u32 {
     std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(p).unwrap().permissions()) & 0o777
 }
@@ -287,6 +288,7 @@ async fn reset_returns_to_unpaired_locally_and_bound_files_are_private() {
             .await
             .unwrap();
         l.wait().await;
+        #[cfg(unix)]
         assert_eq!(
             (
                 mode(&d.path().join("bound.json")),
@@ -306,6 +308,7 @@ async fn reset_returns_to_unpaired_locally_and_bound_files_are_private() {
         assert_eq!(c.state(), State::Unpaired);
         assert!(!d.path().join("bound.json").exists());
         assert_ne!(c.fingerprint(), old_fp, "keypair is replaced");
+        #[cfg(unix)]
         assert_eq!(mode(&d.path().join("identity.pem")), 0o600);
         assert_eq!(open(d.path(), App::Client).state(), State::Unpaired);
         let (l, _) = listening(&c).await; // announces again

@@ -22,6 +22,7 @@ use crate::{now, App, PairError};
 /// Private key file of the client (PKCS#8 PEM, `0600`).
 const KEY_FILE: &str = "identity.pem";
 const BOUND_FILE: &str = "bound.json";
+const PENDING_FILE: &str = "renewal.json";
 /// Advisory lock file: held for the lifetime of every handle on the directory.
 const LOCK_FILE: &str = "state.lock";
 /// Whole budget of one pairing connection (deadline per connection).
@@ -112,6 +113,28 @@ impl std::fmt::Debug for BoundCredentials {
             .field("key", &"[REDACTED]")
             .finish()
     }
+}
+
+/// CSR and single-use nonce to send to the core.
+pub struct RenewalRequest {
+    /// PKCS#10 CSR in DER format, using the existing identity key.
+    pub csr: Vec<u8>,
+    /// Fresh nonce to be copied into the signed response.
+    pub nonce: String,
+}
+
+/// Opaque identifier of the exact pending file selected for a dial.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenewalToken(String);
+
+/// Credentials selected for a dial, with their expiry and pending identity if applicable.
+pub struct DialCredentials {
+    /// Credentials to use for this connection attempt.
+    pub credentials: BoundCredentials,
+    /// Certificate expiry as UTC Unix seconds.
+    pub not_after: i64,
+    /// Token to promote or discard after a definitive result, if pending was selected.
+    pub pending: Option<RenewalToken>,
 }
 
 /// Result of one served pairing connection.
@@ -312,6 +335,47 @@ fn read_pin(dir: &Path, key: &PkiKey, app: App) -> Result<Option<Box<Bundle>>, P
     }
 }
 
+fn expiry(b: &Bundle) -> Result<i64, PairError> {
+    Ok(nova_pki::cert_validity(&unhex(&b.client_cert)?)?.1)
+}
+
+fn credentials(b: &Bundle, key: &Arc<PkiKey>) -> Result<BoundCredentials, PairError> {
+    Ok(BoundCredentials {
+        node_id: b.node_id.clone(),
+        role: b.role.clone(),
+        ca_cert_der: unhex(&b.ca_cert)?,
+        core_addrs: b.core_addrs.clone(),
+        client_cert_chain: vec![unhex(&b.client_cert)?],
+        key: Arc::clone(key),
+    })
+}
+
+// Invalid pending data is deliberately ignored; the pin remains authoritative.
+fn pending(dir: &Path, key: &PkiKey, app: App, bound: &Bundle) -> Option<(Vec<u8>, Bundle)> {
+    let path = dir.join(PENDING_FILE);
+    if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let raw = std::fs::read(path).ok()?;
+    let file: BoundFile = serde_json::from_slice(&raw).ok()?;
+    let b = file
+        .signed
+        .verify(None, &key.spki_fingerprint(), app, file.bound_at)
+        .ok()?;
+    let t = now();
+    let (start, end) = nova_pki::cert_validity(&unhex(&b.client_cert).ok()?).ok()?;
+    if b.ca_cert != bound.ca_cert
+        || b.node_id != bound.node_id
+        || b.role != bound.role
+        || end <= expiry(bound).ok()?
+        || t < start
+        || t >= end
+    {
+        return None;
+    }
+    Some((raw, b))
+}
+
 /// Backoff after `failures` consecutive accept errors (>= 1): 100 ms doubling, capped at 5 s.
 fn backoff(failures: u32) -> Duration {
     BACKOFF_MIN
@@ -494,6 +558,113 @@ impl PairingClient {
             })),
             _ => Ok(None),
         }
+    }
+
+    /// Build a request from the current identity; a pin is required.
+    pub fn renewal_request(&self) -> Result<RenewalRequest, PairError> {
+        let _gate = gate(&self.0.lock);
+        let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload(&mut g)?;
+        if !matches!(g.phase, Phase::Bound(_)) {
+            return Err(PairError::State("not bound".into()));
+        }
+        Ok(RenewalRequest {
+            csr: g.key.csr_der()?,
+            nonce: nonce()?,
+        })
+    }
+
+    /// Verify the response against the current pin and atomically stage it for the next dial.
+    pub fn store_renewal(&self, signed: &SignedBundle, nonce: &str) -> Result<(), PairError> {
+        let _gate = gate(&self.0.lock);
+        let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload(&mut g)?;
+        let Phase::Bound(bound) = &g.phase else {
+            return Err(PairError::State("not bound".into()));
+        };
+        let t = now();
+        let b = signed.verify(Some(nonce), &g.key.spki_fingerprint(), self.0.app, t)?;
+        if b.ca_cert != bound.ca_cert
+            || b.node_id != bound.node_id
+            || b.role != bound.role
+            || expiry(&b)? <= expiry(bound)?
+        {
+            return Err(PairError::BadBundle(
+                "renewal does not match pin or expire later".into(),
+            ));
+        }
+        let raw = serde_json::to_vec(&BoundFile {
+            bound_at: t,
+            signed: signed.clone(),
+        })
+        .map_err(|e| PairError::State(e.to_string()))?;
+        nova_pki::write_secret(&self.0.dir.join(PENDING_FILE), &raw)?;
+        Ok(())
+    }
+
+    /// Select pending credentials when valid, otherwise the existing pin.
+    pub fn dial_credentials(&self) -> Result<Option<DialCredentials>, PairError> {
+        let _gate = gate(&self.0.lock);
+        let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload(&mut g)?;
+        let Phase::Bound(bound) = &g.phase else {
+            return Ok(None);
+        };
+        if let Some((raw, b)) = pending(&self.0.dir, &g.key, self.0.app, bound) {
+            return Ok(Some(DialCredentials {
+                credentials: credentials(&b, &g.key)?,
+                not_after: expiry(&b)?,
+                pending: Some(RenewalToken(nova_pki::sha384_hex(&raw))),
+            }));
+        }
+        Ok(Some(DialCredentials {
+            credentials: credentials(bound, &g.key)?,
+            not_after: expiry(bound)?,
+            pending: None,
+        }))
+    }
+
+    /// Promote only the exact pending snapshot accepted by the core.
+    pub fn promote_renewal(&self, token: &RenewalToken) -> Result<bool, PairError> {
+        let _gate = gate(&self.0.lock);
+        let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload(&mut g)?;
+        let Phase::Bound(bound) = &g.phase else {
+            return Ok(false);
+        };
+        let Some((raw, bundle)) = pending(&self.0.dir, &g.key, self.0.app, bound) else {
+            return Ok(false);
+        };
+        if nova_pki::sha384_hex(&raw) != token.0 {
+            return Ok(false);
+        }
+        nova_pki::write_secret(&self.0.dir.join(BOUND_FILE), &raw)?;
+        g.phase = Phase::Bound(Box::new(bundle));
+        // The atomic replacement committed the promotion. An undeletable leftover is harmless:
+        // it cannot be selected because its expiry is no later than the new pin.
+        let _ = std::fs::remove_file(self.0.dir.join(PENDING_FILE));
+        Ok(true)
+    }
+
+    /// Discard a refused snapshot only if the previous certificate is still valid.
+    pub fn discard_renewal(&self, token: &RenewalToken) -> Result<bool, PairError> {
+        let _gate = gate(&self.0.lock);
+        let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload(&mut g)?;
+        let Phase::Bound(bound) = &g.phase else {
+            return Ok(false);
+        };
+        if expiry(bound)? <= now() {
+            return Ok(false);
+        }
+        let Some((raw, _)) = pending(&self.0.dir, &g.key, self.0.app, bound) else {
+            return Ok(false);
+        };
+        if nova_pki::sha384_hex(&raw) != token.0 {
+            return Ok(false);
+        }
+        std::fs::remove_file(self.0.dir.join(PENDING_FILE))?;
+        Ok(true)
     }
 
     /// SHA-384 of the public key (`nova-client fingerprint`).
@@ -771,6 +942,7 @@ impl PairingClient {
     pub fn reset_dir(dir: &Path, app: App) -> Result<Option<String>, PairError> {
         let lock = lock_dir(dir)?;
         let _gate = gate(&lock);
+        remove_pending(dir)?;
         let old = PkiKey::load(&dir.join(KEY_FILE)).ok();
         if let Some(key) = &old {
             if matches!(read_pin(dir, key, app), Ok(None)) {
@@ -791,6 +963,7 @@ impl PairingClient {
     pub fn reset(&self) -> Result<(), PairError> {
         let _gate = gate(&self.0.lock);
         let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
+        remove_pending(&self.0.dir)?;
         if self.reload(&mut g).is_ok() && !matches!(g.phase, Phase::Bound(_)) {
             return Ok(());
         }
@@ -798,6 +971,14 @@ impl PairingClient {
         g.key = Arc::new(fresh);
         g.phase = Phase::Unpaired;
         Ok(())
+    }
+}
+
+fn remove_pending(dir: &Path) -> Result<(), PairError> {
+    match std::fs::remove_file(dir.join(PENDING_FILE)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 
