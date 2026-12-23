@@ -1,5 +1,9 @@
 # nova-client (partial)
 
+## Certificate renewal
+
+A paired client checks for renewal on connection and hourly, with jitter, when its certificate approaches expiry. A renewed certificate is staged without interrupting the session and becomes the bound certificate only after core accepts it on a later connection. A refused staged certificate falls back to the previous valid certificate; network errors retain it for retry. Deploy renewal-capable core first; older protocol peers continue without renewal. Equipment offline until its certificate expires must be paired again.
+
 ## Local CLI
 
 `nova-client [--state-dir <path>] status` shows the durable pairing state and local SHA-384 key fingerprint; when bound it also shows the node id, role, pinned core fingerprint and core addresses. Live connection status is unavailable. Inspection does not acquire the state lock or create an identity. Announcing is transient and cannot be observed by the current durable inspection API.

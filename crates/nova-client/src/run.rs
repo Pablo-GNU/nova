@@ -165,7 +165,8 @@ async fn pair_then_serve_inner(
     }
     let credentials = credentials.ok_or("pairing listener closed without credentials")?;
     let config = nova_link::Config::new(&credentials.node_id);
-    serve_with_child_inner(credentials, config, shutdown, child, state_dir).await
+    let renewer = nova_pair::renewal::Renewer::new(client.clone());
+    serve_with_child_inner(credentials, config, shutdown, child, state_dir, Some(renewer)).await
 }
 
 /// Serve a verified credential snapshot until shutdown or a final refusal.
@@ -183,7 +184,7 @@ pub async fn serve_with_child(
     shutdown: impl Future<Output = ()>,
     child: Option<ChildConfig>,
 ) -> Result<(), String> {
-    serve_with_child_inner(credentials, config, shutdown, child, None).await
+    serve_with_child_inner(credentials, config, shutdown, child, None, None).await
 }
 
 async fn serve_with_child_inner(
@@ -192,6 +193,7 @@ async fn serve_with_child_inner(
     shutdown: impl Future<Output = ()>,
     child: Option<ChildConfig>,
     state_dir: Option<&std::path::Path>,
+    renewer: Option<nova_pair::renewal::Renewer>,
 ) -> Result<(), String> {
     let (child_tx, child_output) = mpsc::channel(QUEUE_CAPACITY);
     let (forward_tx, child_rx) = mpsc::channel(256);
@@ -224,6 +226,7 @@ async fn serve_with_child_inner(
         online,
         state_dir,
         None,
+        renewer,
         |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) },
     )
     .await;
@@ -287,6 +290,22 @@ async fn forward_child_output(
     }
 }
 
+fn dialers_for_renewal(credentials: &BoundCredentials, config: &nova_link::Config) -> Result<Vec<Dialer>, String> {
+    if credentials.core_addrs.is_empty() {
+        return Err("no core address".into());
+    }
+    let chain = credentials.client_cert_chain.iter().cloned()
+        .map(rustls::pki_types::CertificateDer::from).collect();
+    let tls = Arc::new(nova_pki::client_config(&credentials.ca_cert_der, chain, &credentials.key)
+        .map_err(|e| e.to_string())?);
+    let result = credentials.core_addrs.iter().filter_map(|addr| match address_host(addr) {
+        Some(name) => Some(Dialer::new(addr, name, tls.clone(), config.clone())),
+        None => { eprintln!("invalid core address: {addr}"); None }
+    }).collect::<Vec<_>>();
+    if result.is_empty() { return Err("no valid core address".into()); }
+    Ok(result)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_with_capacity<F, Fut>(
     credentials: BoundCredentials,
@@ -298,37 +317,16 @@ async fn serve_with_capacity<F, Fut>(
     online: tokio::sync::watch::Sender<bool>,
     state_dir: Option<&std::path::Path>,
     desktop_backend: Option<Box<dyn crate::desktop::DesktopBackend>>,
+    mut renewer: Option<nova_pair::renewal::Renewer>,
     inventory_provider: F,
 ) -> Result<(), String>
 where
     F: Fn(Arc<Handler>) -> Fut,
     Fut: Future<Output = Result<nova_proto::Envelope, String>>,
 {
-    if credentials.core_addrs.is_empty() {
-        return Err("no core address".into());
-    }
-    let chain = credentials
-        .client_cert_chain
-        .into_iter()
-        .map(rustls::pki_types::CertificateDer::from)
-        .collect();
-    let tls = nova_pki::client_config(&credentials.ca_cert_der, chain, &credentials.key)
-        .map_err(|e| e.to_string())?;
-    let tls = Arc::new(tls);
-    let dialers = credentials
-        .core_addrs
-        .iter()
-        .filter_map(|addr| match address_host(addr) {
-            Some(name) => Some(Dialer::new(addr, name, tls.clone(), config.clone())),
-            None => {
-                eprintln!("invalid core address: {addr}");
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-    if dialers.is_empty() {
-        return Err("no valid core address".into());
-    }
+    let mut dialers = dialers_for_renewal(&credentials, &config)?;
+    let mut dial_chain = credentials.client_cert_chain.clone();
+    let mut dial_addrs = credentials.core_addrs.clone();
     let (tx, mut rx) = mpsc::channel(outbound_capacity);
     let ipc = if let Some(dir) = state_dir {
         #[cfg(any(unix, windows))]
@@ -379,7 +377,28 @@ where
     let mut attempts = 0u32;
     let mut diagnostics = vec![(None, 0u32); dialers.len()];
     loop {
-        let (mut session, accepted_minor) = loop {
+        let (mut session, accepted_minor) = 'round: loop {
+            let mut renewal_pending = None;
+            if let Some(renewer) = renewer.as_mut() {
+                match renewer.dial() {
+                    Ok(Some(selected)) => {
+                        if selected.credentials.client_cert_chain != dial_chain || selected.credentials.core_addrs != dial_addrs {
+                            match dialers_for_renewal(&selected.credentials, &config) {
+                                Ok(rebuilt) => {
+                                    dialers = rebuilt;
+                                    diagnostics = vec![(None, 0u32); dialers.len()];
+                                    dial_chain = selected.credentials.client_cert_chain.clone();
+                                    dial_addrs = selected.credentials.core_addrs.clone();
+                                    renewal_pending = selected.pending;
+                                }
+                                Err(error) => eprintln!("renewal dialer rebuild failed: {error}"),
+                            }
+                        } else { renewal_pending = selected.pending; }
+                    }
+                    Ok(None) => {},
+                    Err(error) => eprintln!("renewal credentials unavailable: {error}"),
+                }
+            }
             let mut connected = None;
             let mut not_enrolled = false;
             for (index, dialer) in dialers.iter().enumerate() {
@@ -389,16 +408,35 @@ where
                 };
                 match result {
                     Ok((session, ack)) => {
+                        if let Some(renewer) = renewer.as_mut() {
+                            if let Err(error) = renewer.accepted(renewal_pending.as_ref()) {
+                                eprintln!("renewal promotion failed: {error}");
+                            }
+                        }
                         connected = Some((session, ack.accepted_minor));
                         break;
                     }
                     Err(LinkError::Refused(e)) => {
+                        if let Some(renewer) = renewer.as_mut().filter(|_| renewal_pending.is_some()) {
+                            match renewer.refused(renewal_pending.as_ref()) {
+                                Ok(true) => continue 'round,
+                                Ok(false) => {},
+                                Err(error) => eprintln!("renewal fallback failed: {error}"),
+                            }
+                        }
                         return Err(format!(
                             "core refused client certificate: {e}; re-issue or re-pair"
                         ))
                     }
                     Err(error) => {
                         if matches!(error, LinkError::NotEnrolled(_)) {
+                            if let Some(renewer) = renewer.as_mut().filter(|_| renewal_pending.is_some()) {
+                                match renewer.refused(renewal_pending.as_ref()) {
+                                    Ok(true) => continue 'round,
+                                    Ok(false) => {},
+                                    Err(error) => eprintln!("renewal fallback failed: {error}"),
+                                }
+                            }
                             not_enrolled = true;
                         }
                         let kind = std::mem::discriminant(&error);
@@ -462,6 +500,9 @@ where
                 inventory_failed_to_send |= tokio::select! { _ = &mut shutdown => break 'connected true, result = session.send(&inventory) => result.is_err() };
             }
         }
+        let mut renewal_interval = tokio::time::interval(Duration::from_secs(3600));
+        renewal_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut renewal_id: Option<String> = None;
         let interval = session.heartbeat_interval().unwrap_or(DEFAULT_HEARTBEAT);
         let mut heartbeat =
             tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
@@ -495,6 +536,27 @@ where
                     };
                     if result.is_err() { break; }
                 },
+                _ = renewal_interval.tick(), if renewer.is_some() => {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+                    if let Some(renewer) = renewer.as_mut() {
+                        match renewer.poll(accepted_minor, now) {
+                            Ok(Some(request)) => {
+                                static NEXT_RENEWAL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                let id = format!("cert-renew-{now}-{}", NEXT_RENEWAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+                                let message = nova_proto::Envelope::new(&id, &credentials.node_id, None, Message::CertRenew(nova_proto::CertRenew { csr: request.csr, nonce: request.nonce }));
+                                renewer.sent(&id, now);
+                                renewal_id = Some(id);
+                                let result = tokio::select! {
+                                    _ = &mut shutdown => break 'connected true,
+                                    result = session.send(&message) => result,
+                                };
+                                if let Err(error) = result { eprintln!("renewal send failed: {error}"); break; }
+                            }
+                            Ok(None) => {},
+                            Err(error) => eprintln!("renewal poll failed: {error}"),
+                        }
+                    }
+                },
                 message = rx.recv() => { pending = message; },
                 Some(message) = child_rx.recv() => {
                     if accepted_minor < 4 && matches!(message.message, Message::AttentionEvent(_)) { continue; }
@@ -511,6 +573,46 @@ where
                 // nova-link retains partial reads when next() is cancelled.
                 event = session.next() => match event {
                     Ok(Event::Message(envelope)) => {
+                        if matches!(envelope.message, Message::CertRenewResult(_)) ||
+                            (matches!(envelope.message, Message::Error(_)) && renewal_id.as_deref().is_some_and(|id| envelope.r#ref.as_deref() == Some(id))) {
+                            if let (Some(renewer), Some(id)) = (renewer.as_mut(), envelope.r#ref.as_deref()) {
+                                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+                                let mut reason = nova_pair::renewal::RetryReason::Unknown;
+                                let bundle = match &envelope.message {
+                                    Message::CertRenewResult(result) => {
+                                        if let Some(value) = &result.bundle {
+                                            serde_json::from_str::<nova_pair::SignedBundle>(value).ok()
+                                        } else {
+                                            reason = match result.reason.unwrap_or(nova_proto::CertRenewReason::Unknown) {
+                                                nova_proto::CertRenewReason::Unavailable => nova_pair::renewal::RetryReason::Unavailable,
+                                                nova_proto::CertRenewReason::RateLimited => nova_pair::renewal::RetryReason::RateLimited,
+                                                nova_proto::CertRenewReason::Revoked => nova_pair::renewal::RetryReason::Revoked,
+                                                nova_proto::CertRenewReason::KeyMismatch => nova_pair::renewal::RetryReason::KeyMismatch,
+                                                nova_proto::CertRenewReason::InvalidCsr => nova_pair::renewal::RetryReason::InvalidCsr,
+                                                nova_proto::CertRenewReason::Unknown => nova_pair::renewal::RetryReason::Unknown,
+                                            };
+                                            None
+                                        }
+                                    }
+                                    Message::Error(error) => {
+                                        if matches!(error.code, nova_proto::ErrorCode::Busy | nova_proto::ErrorCode::Internal) { reason = nova_pair::renewal::RetryReason::Unavailable; }
+                                        None
+                                    }
+                                    _ => None,
+                                };
+                                let reply = match &bundle {
+                                    Some(bundle) => nova_pair::renewal::RenewalReply::Bundle(bundle),
+                                    None => nova_pair::renewal::RenewalReply::Refused(reason),
+                                };
+                                match renewer.reply(id, reply, now) {
+                                    nova_pair::renewal::RenewalOutcome::Ignored => {},
+                                    nova_pair::renewal::RenewalOutcome::Stored => eprintln!("renewal stored"),
+                                    nova_pair::renewal::RenewalOutcome::Failed => eprintln!("renewal failed: {reason:?}"),
+                                    nova_pair::renewal::RenewalOutcome::InvalidBundle(error) => eprintln!("renewal failed: invalid bundle: {error}"),
+                                }
+                            }
+                            continue;
+                        }
                         if let Some((id, name, relay)) = child.filter(|(id, _, _)| envelope.node == *id) {
                             if let Err(error) = relay.send(&envelope).await {
                                 let (code, message) = match error {
@@ -550,6 +652,10 @@ where
             }
         }
         if shutdown_requested { return Ok(()); }
+        if let Some(renewer) = renewer.as_mut() {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+            renewer.disconnected(now);
+        }
         #[cfg(unix)]
         attention_minor.store(0, std::sync::atomic::Ordering::Release);
         if connected_at.elapsed() >= STABLE_SESSION {
@@ -618,7 +724,7 @@ mod tests {
             let attempts = Arc::new(AtomicUsize::new(0));
             let calls = attempts.clone();
             let (stop, stopped) = tokio::sync::oneshot::channel();
-            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(Box::new(crate::desktop::NoScreen)), move |handler| {
+            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(Box::new(crate::desktop::NoScreen)), None, move |handler| {
                 let calls = calls.clone();
                 async move {
                     if calls.fetch_add(1, Ordering::SeqCst) == 0 { Err("injected failure".into()) }
@@ -663,7 +769,7 @@ mod tests {
             let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
             let fake = crate::desktop::Fake::default();
             let (stop, stopped) = tokio::sync::oneshot::channel();
-            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(Box::new(fake.clone())), |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
+            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(Box::new(fake.clone())), None, |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
             let (socket, _) = listener.accept().await.unwrap();
             let mut session = acceptor.accept(socket).await.unwrap();
             session.serve_hello(&HelloPolicy::default()).await.unwrap();
@@ -707,7 +813,7 @@ mod tests {
         fake.set_release_blocked(!panic_release);
         fake.set_release_panics(panic_release);
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(Box::new(fake.clone())), |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
+        let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(Box::new(fake.clone())), None, |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
         let (socket, _) = listener.accept().await.unwrap();
         let mut session = acceptor.accept(socket).await.unwrap();
         session.serve_hello(&HelloPolicy::default()).await.unwrap();
@@ -762,7 +868,7 @@ mod tests {
             let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
             let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
             let (stop, stopped) = tokio::sync::oneshot::channel();
-            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 1, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(Box::new(crate::desktop::Fake::default())), |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
+            let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 1, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(Box::new(crate::desktop::Fake::default())), None, |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
             let (socket, _) = listener.accept().await.unwrap();
             let mut session = acceptor.accept(socket).await.unwrap();
             let negotiated = session.serve_hello(&HelloPolicy::default()).await.unwrap();
