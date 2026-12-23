@@ -178,3 +178,30 @@ async fn rate_limit_survives_restart() {
         f.server.shutdown().await;
     }).await.expect("restart rate limit timed out");
 }
+
+#[tokio::test]
+async fn minor_11_back_to_back_renewals_are_unsupported() {
+    for (id, role) in [("node", Role::Node), ("control", Role::Control)] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let f = Fixture::new().await;
+            let who = f.enroll(id, role);
+            let mut s = f.dial(&who, &who.cert, 11).await.unwrap();
+            s.send(&renew(&who, "first", id)).await.unwrap();
+            s.send(&renew(&who, "second", id)).await.unwrap();
+            let mut refs = std::collections::HashSet::new();
+            while refs.len() < 2 {
+                if let Event::Message(reply) = s.next().await.unwrap() {
+                    if let Some(reference) = reply.r#ref {
+                        if reference == "first" || reference == "second" {
+                            assert!(matches!(reply.message, Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unsupported, .. })), "{:?}", reply.message);
+                            refs.insert(reference);
+                        }
+                    }
+                }
+            }
+            assert_eq!(f.store.count_renewals_since(id, now()-86400).unwrap(), 0);
+            assert_eq!(f.store.list_certificates(id).unwrap().len(), 1);
+            f.server.shutdown().await;
+        }).await.expect("minor gate timed out");
+    }
+}

@@ -790,8 +790,14 @@ pub struct ControlSpeakEnd {
 }
 
 /// Renewal CSR as hex-encoded DER, and an opaque request nonce.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct CertRenew { pub csr: String, pub nonce: String }
+
+impl std::fmt::Debug for CertRenew {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertRenew").field("csr", &"<redacted>").field("nonce", &"<redacted>").finish()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -812,12 +818,18 @@ pub enum CertRenewReason {
 }
 
 /// Exactly one of bundle or reason is present; the envelope ref identifies the request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct CertRenewResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<CertRenewReason>,
+}
+
+impl std::fmt::Debug for CertRenewResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertRenewResult").field("bundle", &self.bundle.as_ref().map(|_| "<redacted>")).field("reason", &self.reason).finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

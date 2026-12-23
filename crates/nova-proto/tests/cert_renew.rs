@@ -47,3 +47,17 @@ fn renewal_wire_and_bounds() {
         assert!(decode_frame(&wire.to_string()).is_err());
     }
 }
+
+#[test]
+fn renewal_debug_redacts_secrets() {
+    let request = envelope("cert.renew", json!({"csr":"cafebabe", "nonce":"nonce-secret"}));
+    let debug = format!("{request:?}");
+    assert!(!debug.contains("cafebabe") && !debug.contains("nonce-secret"), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+    let result = envelope("cert.renew.result", json!({"bundle":"bundle-secret"}));
+    let debug = format!("{result:?}");
+    assert!(!debug.contains("bundle-secret") && debug.contains("Some(\"<redacted>\")"), "{debug}");
+    let refusal = envelope("cert.renew.result", json!({"reason":"revoked"}));
+    let debug = format!("{refusal:?}");
+    assert!(debug.contains("bundle: None") && debug.contains("Revoked"), "{debug}");
+}

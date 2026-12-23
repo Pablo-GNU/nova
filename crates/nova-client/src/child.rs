@@ -329,6 +329,16 @@ async fn supervise(
                             .and_then(|s| decode_line(s).map_err(|error| error.to_string()));
                         match decoded {
                             Ok(mut env) => {
+                                let renewal_type = match &env.message {
+                                    Message::CertRenew(_) => Some("cert.renew"),
+                                    Message::CertRenewResult(_) => Some("cert.renew.result"),
+                                    _ => None,
+                                };
+                                if let Some(kind) = renewal_type {
+                                    eprintln!("child {id}: {kind}");
+                                    line.clear();
+                                    continue;
+                                }
                                 env.node.clone_from(&id);
                                 let permit = match tx.reserve().await {
                                     Ok(permit) => permit,

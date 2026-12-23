@@ -193,6 +193,8 @@ with their enrolled key. Renewal leaves the previous certificate valid until exp
 reply can be recovered by requesting another certificate. Issuance is limited to five per node
 per 24 hours; revocation invalidates the node's certificates. Core checks certificate expiry at startup and hourly, raising a Spanish attention warning when the newest certificate has seven days or less remaining. Successful renewal or revocation promptly clears the warning; equipment that remains offline until its certificate expires must be paired again.
 
+Restoring a `core.db` backup taken before a renewal makes the renewed certificate unknown to core; the affected equipment must be paired again.
+
 ## Certificate revocation
 
 Triggers copy every revocation (on insert or update of `certificates.revoked_at`) into the

@@ -135,3 +135,26 @@ async fn invalid_ids_are_rejected() {
         assert!(ChildRelay::start(s, tx.clone()).is_err(), "{id}");
     }
 }
+
+#[tokio::test]
+async fn child_renewal_messages_are_discarded() {
+    if std::env::var_os("NOVA_CHILD_RENEWAL_TEST").is_none() {
+        let output = timeout(Duration::from_secs(20), tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child_renewal_messages_are_discarded", "--nocapture"])
+            .env("NOVA_CHILD_RENEWAL_TEST", "1").output()).await.unwrap().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr.lines().collect::<Vec<_>>(), ["child parent/wsl: cert.renew", "child parent/wsl: cert.renew.result"]);
+        return;
+    }
+    timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(8);
+        let script = "echo '{\"v\":1,\"id\":\"r1\",\"node\":\"x\",\"type\":\"cert.renew\",\"payload\":{\"csr\":\"aa\",\"nonce\":\"secret\"}}'; echo '{\"v\":1,\"id\":\"r2\",\"node\":\"x\",\"type\":\"cert.renew.result\",\"payload\":{\"bundle\":\"secret\"}}'; echo '{\"v\":1,\"id\":\"ok\",\"node\":\"x\",\"type\":\"heartbeat\",\"payload\":{\"timestamp_ms\":1}}'; exec cat >/dev/null";
+        let relay = ChildRelay::start(spec("sh", &["-c", script]), tx).unwrap();
+        let response = rx.recv().await.unwrap();
+        assert_eq!(response.id, "ok");
+        assert_eq!(response.node, "parent/wsl");
+        assert!(matches!(response.message, Message::Heartbeat(_)));
+        relay.shutdown().await;
+    }).await.unwrap();
+}

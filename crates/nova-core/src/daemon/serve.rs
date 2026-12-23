@@ -1919,7 +1919,7 @@ async fn connection(
             },
             result = async { (&mut renewal.as_mut().expect("renewal").1).await }, if renewal.is_some() => {
                 let (request_id, _) = renewal.take().expect("renewal");
-                let reply = result.unwrap_or_else(|_| super::cert_renew::unavailable(&request_id));
+                let reply = result.unwrap_or_else(|_| super::cert_renew::busy(accepted_minor, &request_id));
                 super::cert_renew::notify_success(&renewal_issuer, &reply);
                 pending.push_back(reply);
             },
@@ -1996,7 +1996,7 @@ async fn connection(
                     if matches!(e.message, Message::CertRenew(_)) {
                         let current = e.node == id && shared.lock().is_ok_and(|guard| own.upgrade().is_some_and(|sender| guard.1.get(&id).is_some_and(|entry| entry.sender.same_channel(&sender))));
                         if !current { continue; }
-                        if renewal.is_some() { pending.push_back(super::cert_renew::unavailable(&e.id)); } else {
+                        if renewal.is_some() { pending.push_back(super::cert_renew::busy(accepted_minor, &e.id)); } else {
                             let request_id = e.id.clone(); let issuer = renewal_issuer.clone(); let peer = renewal_peer.clone();
                             renewal = Some((request_id, tokio::task::spawn_blocking(move || super::cert_renew::handle(&issuer, &peer, accepted_minor, &e, now()))));
                         }
@@ -2532,7 +2532,7 @@ async fn control_connection(
             _ = replaced.notified() => break "replaced",
             result = async { (&mut renewal.as_mut().expect("renewal").1).await }, if renewal.is_some() => {
                 let (request_id, _) = renewal.take().expect("renewal");
-                let reply = result.unwrap_or_else(|_| super::cert_renew::unavailable(&request_id));
+                let reply = result.unwrap_or_else(|_| super::cert_renew::busy(minor, &request_id));
                 super::cert_renew::notify_success(&renewal_issuer, &reply);
                 if priority_sender.try_send(reply).is_err() { break "renewal reply delivery failed"; }
             },
@@ -2702,7 +2702,7 @@ async fn control_connection(
                         let current = envelope.node == id && shared.lock().is_ok_and(|guard| guard.7.get(&id).is_some_and(|entry| entry.sender.same_channel(&sender)));
                         if !current { continue; }
                         if renewal.is_some() {
-                            if priority_sender.try_send(super::cert_renew::unavailable(&envelope.id)).is_err() { break "renewal reply delivery failed"; }
+                            if priority_sender.try_send(super::cert_renew::busy(minor, &envelope.id)).is_err() { break "renewal reply delivery failed"; }
                         } else {
                             let request_id = envelope.id.clone(); let issuer = renewal_issuer.clone(); let peer = renewal_peer.clone();
                             renewal = Some((request_id, tokio::task::spawn_blocking(move || super::cert_renew::handle(&issuer, &peer, minor, &envelope, now()))));

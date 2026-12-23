@@ -25,11 +25,38 @@ pub(super) fn unavailable(id: &str) -> Envelope {
     Envelope::new(format!("cert-renew-{id}"), "core", Some(id.to_owned()), Message::CertRenewResult(CertRenewResult { bundle: None, reason: Some(CertRenewReason::Unavailable) }))
 }
 
+fn error(id: &str, code: ErrorCode) -> Envelope {
+    Envelope::new(format!("cert-renew-{id}"), "core", Some(id.to_owned()), Message::Error(ErrorPayload { code, message: "invalid or unsupported renewal request".into(), r#ref: Some(id.to_owned()) }))
+}
+
+pub(super) fn busy(minor: u64, id: &str) -> Envelope {
+    if minor < nova_proto::CERT_RENEW_MINOR { error(id, ErrorCode::Unsupported) } else { unavailable(id) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_minor_11_is_unsupported() {
+        let reply = busy(11, "request");
+        assert_eq!(reply.r#ref.as_deref(), Some("request"));
+        assert!(matches!(reply.message, Message::Error(ErrorPayload { code: ErrorCode::Unsupported, .. })), "{:?}", reply.message);
+    }
+
+    #[test]
+    fn busy_minor_12_is_unavailable() {
+        let reply = busy(12, "request");
+        assert_eq!(reply.r#ref.as_deref(), Some("request"));
+        assert!(matches!(reply.message, Message::CertRenewResult(CertRenewResult { bundle: None, reason: Some(CertRenewReason::Unavailable) })));
+    }
+}
+
 /// Blocking: call from spawn_blocking.
 pub(super) fn handle(issuer: &Issuer, peer: &Peer, minor: u64, envelope: &Envelope, now: i64) -> Envelope {
     let id = &envelope.id;
     if let Some(code) = if minor < nova_proto::CERT_RENEW_MINOR { Some(ErrorCode::Unsupported) } else { envelope.refusal() } {
-        return Envelope::new(format!("cert-renew-{id}"), "core", Some(id.clone()), Message::Error(ErrorPayload { code, message: "invalid or unsupported renewal request".into(), r#ref: Some(id.clone()) }));
+        return error(id, code);
     }
     #[cfg(unix)]
     {
