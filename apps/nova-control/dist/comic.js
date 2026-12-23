@@ -286,7 +286,7 @@ function addHistory({who, text, attachments = [], asks, onAnswer, followAfterLay
   if (who === 'user') span.textContent = text;
   else span.innerHTML = renderMarkdown(text);
   item.append(svg, span);
-  if (who === 'user' && typeof window !== 'undefined' && window.Attachments?.renderMessage) window.Attachments.renderMessage(item, text, attachments);
+  if (who === 'user' && typeof window !== 'undefined' && window.Attachments?.renderMessage) span.textContent = window.Attachments.renderMessage(item, text, attachments);
   history.append(item);
   if (asks && asks.length) attachAsks(item, asks, onAnswer);
   relayout();

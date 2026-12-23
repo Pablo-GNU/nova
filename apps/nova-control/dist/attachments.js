@@ -11,8 +11,19 @@ function remember(id, name, path) {
 function renderMessage(item, text, attachments = []) {
   const data = saved(), list = document.createElement('span'); list.className = 'message-attachments';
   const records = attachments.map(value => typeof value === 'string' ? {name:value} : value).filter(value => value && value.name);
+  const lines = String(text).match(/\[Adjuntos: [^\]\r\n]*\]/g) || [];
+  for (const line of lines) {
+    const content = line.slice(11, -1);
+    for (const match of content.matchAll(/(?:^|, )(.+?) \(([^,()]+), (\d+)\)(?=, |$)/g)) {
+      const name = match[1].split(/[/\\]/).pop();
+      const parsed = {name, mime:match[2], size:Number(match[3])};
+      const index = records.findIndex(record => record.name === name);
+      if (index < 0) records.push(parsed);
+      else records[index] = {...parsed, ...records[index]};
+    }
+  }
+  const cleanText = lines.length ? String(text).replace(/\[Adjuntos: [^\]\r\n]*\]/g, '').replace(/(?:\r?\n[ \t]*)+$/, '') : String(text);
   if (!records.length) {
-    const lines = String(text).match(/^\[Adjuntos: .+\]$/gm) || [];
     for (const entry of data.slice().reverse()) {
       const escaped = entry.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       if (!records.some(x => x.name === entry.name) && lines.some(line => new RegExp('(?:^|[/\\\\\\s,:])' + escaped + '(?=\\s*(?:\\(|,|\\]))').test(line))) records.push(entry);
@@ -20,17 +31,30 @@ function renderMessage(item, text, attachments = []) {
   }
   for (const record of records) {
     const cached = data.slice().reverse().find(x => record.id ? x.id === record.id : x.name === record.name);
-    const path = record.local_path || record.path || cached?.path, mime = imageMime(record.name);
-    if (path && mime) {
+    const path = record.local_path || record.path || cached?.path, mime = record.mime || imageMime(record.name);
+    const isImage = mime && mime.startsWith('image/');
+    let chip;
+    if (record.size !== undefined) {
+      chip = document.createElement('span'); chip.className = 'message-attachment';
+      const size = record.size < 1024 ? `${record.size} B` : record.size < 1024 * 1024 ? `${Math.round(record.size / 1024)} KB` : `${Math.round(record.size / (1024 * 1024))} MB`;
+      chip.textContent = `${record.name} · ${size}`;
+    }
+    if (path && isImage) {
       const button = document.createElement('button'); button.type = 'button'; button.className = 'message-thumbnail'; button.setAttribute('aria-label', `Ver ${record.name}`);
       const image = document.createElement('img'); image.src = window.__TAURI__.core.convertFileSrc(path); image.alt = record.name;
       let available = true;
       image.addEventListener('error', () => { available = false; button.replaceChildren(); button.textContent = record.name; button.className = 'message-attachment'; button.disabled = true; });
       button.addEventListener('click', () => { if (available) Promise.resolve(window.filesView).then(view => view?.openViewer({name:record.name,path,mime})); });
-      button.append(image); list.append(button);
-    } else { const chip = document.createElement('span'); chip.className = 'message-attachment'; chip.textContent = record.name; list.append(chip); }
+      button.append(image);
+      if (chip) { chip.append(button); list.append(chip); } else list.append(button);
+    } else {
+      if (!chip) { chip = document.createElement('span'); chip.className = 'message-attachment'; chip.textContent = record.name; }
+      if (isImage) { const icon = document.createElement('span'); icon.className = 'message-attachment-icon'; icon.textContent = '🖼'; icon.setAttribute('aria-hidden', 'true'); chip.append(icon); chip.title = 'Vista previa no disponible en este dispositivo'; }
+      list.append(chip);
+    }
   }
   if (records.length) item.append(list);
+  return cleanText;
 }
 function create({conversation, changed}) {
   const button = document.getElementById('chat-attach');
