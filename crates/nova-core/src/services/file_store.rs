@@ -27,7 +27,7 @@ impl<'a> FileStore<'a> {
         if !valid_file_party(&from) || !valid_file_party(to) || dest_path.is_some_and(|p| !valid_file_path(p)) { return Err("Metadatos de archivo inválidos".into()); }
         self.store.guard_write().map_err(|e| e.to_string())?;
         if self.find(transfer_id)?.is_some() { return Err("El identificador ya tiene otros metadatos".into()); }
-        self.store.conn.execute("INSERT INTO file_fetches (id,node_id,to_kind,to_id,dest_path) VALUES (?1,?2,?3,?4,?5)", params![transfer_id,node_id,kind(to.kind),to.id,dest_path]).map_err(|e| e.to_string())?;
+        self.store.conn.execute("INSERT INTO file_fetches (id,node_id,to_kind,to_id,dest_path,created_at) VALUES (?1,?2,?3,?4,?5,?6)", params![transfer_id,node_id,kind(to.kind),to.id,dest_path,now()]).map_err(|e| e.to_string())?;
         Ok(())
     }
     pub(crate) fn unregister_fetch(&self, transfer_id: &str) -> Result<(), String> {
@@ -265,6 +265,12 @@ impl<'a> FileStore<'a> {
         self.store.conn.execute("UPDATE file_transfers SET error=?2 WHERE id=?1",params![id,error]).map_err(|e|e.to_string())?;
         self.terminal(&t,"failed","rechazado",now(),None)
     }
+    pub fn cleanup_fetches(&self, timestamp: i64) -> Result<(), String> {
+        self.store.guard_write().map_err(|e| e.to_string())?;
+        self.store.conn.execute("UPDATE file_fetches SET created_at=?1 WHERE created_at=0", [timestamp]).map_err(|e| e.to_string())?;
+        self.store.conn.execute("DELETE FROM file_fetches WHERE EXISTS (SELECT 1 FROM file_transfers t WHERE t.id=file_fetches.id AND t.state IN ('delivered','failed','expired','cancelled')) OR (created_at < ?1 AND NOT EXISTS (SELECT 1 FROM file_transfers t WHERE t.id=file_fetches.id))", [timestamp.saturating_sub(86400)]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
     pub fn expire(&self, timestamp: i64, max_age: i64) -> Result<Vec<Transfer>, String> {
         if max_age < 0 { return Err("Edad máxima inválida".into()); }
         self.store.guard_write().map_err(|e|e.to_string())?;
@@ -354,11 +360,56 @@ mod tests {
         assert_eq!(s.take_attachment(&foreign.transfer_id,"sender","inbox",&work).unwrap_err(),"Adjunto no válido"); assert_eq!(s.get(&foreign.transfer_id).unwrap().state,"received");
     }
     #[test]
+    fn fetch_registration_retention() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Store::open_in_memory().unwrap();
+        let s = FileStore::new(&db, d.path());
+        let to = FileParty { kind: FilePartyKind::Core, id: None };
+        for id in ["legacy", "old", "boundary", "recent", "active", "delivered", "failed", "expired", "cancelled"] {
+            s.register_fetch(id, "source", &to, None).unwrap();
+        }
+        assert!(db.conn.query_row("SELECT created_at FROM file_fetches WHERE id='recent'", [], |r| r.get::<_,i64>(0)).unwrap() > 0);
+        let stamp = 200_000i64;
+        db.conn.execute("UPDATE file_fetches SET created_at=100 WHERE id IN ('old','active','delivered','failed','expired','cancelled')", []).unwrap();
+        db.conn.execute("UPDATE file_fetches SET created_at=0 WHERE id='legacy'", []).unwrap();
+        db.conn.execute("UPDATE file_fetches SET created_at=?1 WHERE id='boundary'", [stamp-86400]).unwrap();
+        db.conn.execute("UPDATE file_fetches SET created_at=?1 WHERE id='recent'", [stamp-86399]).unwrap();
+        for id in ["active", "delivered", "failed", "expired", "cancelled"] {
+            let mut o=offer(b"x"); o.transfer_id=id.into(); o.from=FileParty { kind:FilePartyKind::Node, id:Some("source".into()) }; o.to=to.clone();
+            s.offer(&o,o.from.clone()).unwrap();
+            if id != "active" { db.conn.execute("UPDATE file_transfers SET state=?2 WHERE id=?1", params![id,id]).unwrap(); }
+        }
+        s.cleanup_fetches(stamp).unwrap();
+        let mut stmt=db.conn.prepare("SELECT id, created_at FROM file_fetches ORDER BY id").unwrap();
+        let rows=stmt.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        assert_eq!(rows, vec![("active".into(),100),("boundary".into(),stamp-86400),("legacy".into(),stamp),("recent".into(),stamp-86399)]);
+        drop(stmt);
+        s.cleanup_fetches(stamp + 86401).unwrap();
+        let remaining: Vec<String> = db.conn.prepare("SELECT id FROM file_fetches ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
+        assert_eq!(remaining, vec!["active"]);
+    }
+    #[test]
     fn file_fetches_exist_in_migrated_schema() {
         let db=Store::open_in_memory().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 14);
+        assert_eq!(db.schema_version().unwrap(), 15);
         let count: i64=db.conn.query_row("SELECT count(*) FROM file_fetches", [], |r|r.get(0)).unwrap();
         assert_eq!(count,0);
+    }
+    #[test]
+    fn v14_fetch_migration_preserves_registration_and_grants_grace_period() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("core.db");
+        drop(Store::open(&path).unwrap());
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute("ALTER TABLE file_fetches DROP COLUMN created_at", []).unwrap();
+        raw.execute("INSERT INTO file_fetches VALUES ('legacy','source','core',NULL,NULL)", []).unwrap();
+        raw.pragma_update(None, "user_version", 14).unwrap();
+        drop(raw);
+        let db = Store::open(&path).unwrap();
+        let s = FileStore::new(&db, d.path());
+        assert_eq!(db.conn.query_row("SELECT created_at FROM file_fetches WHERE id='legacy'", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+        s.cleanup_fetches(200_000).unwrap();
+        assert_eq!(db.conn.query_row("SELECT created_at FROM file_fetches WHERE id='legacy'", [], |r| r.get::<_,i64>(0)).unwrap(), 200_000);
     }
     #[test]
     fn v13_fetch_migration_supports_missing_and_existing_table() {
@@ -366,10 +417,10 @@ mod tests {
             let d=tempfile::tempdir().unwrap(); let path=d.path().join("core.db");
             drop(Store::open(&path).unwrap());
             let raw=rusqlite::Connection::open(&path).unwrap();
-            if existing { raw.execute("INSERT INTO file_fetches VALUES ('keep','source','core',NULL,NULL)",[]).unwrap(); }
+            if existing { raw.execute("ALTER TABLE file_fetches DROP COLUMN created_at",[]).unwrap(); raw.execute("INSERT INTO file_fetches VALUES ('keep','source','core',NULL,NULL)",[]).unwrap(); }
             else { raw.execute("DROP TABLE file_fetches",[]).unwrap(); }
             raw.pragma_update(None,"user_version",13).unwrap(); drop(raw);
-            let db=Store::open(&path).unwrap(); assert_eq!(db.schema_version().unwrap(),14);
+            let db=Store::open(&path).unwrap(); assert_eq!(db.schema_version().unwrap(),15);
             let s=FileStore::new(&db,d.path()); let mut o=offer(b"x");
             o.from=FileParty { kind:FilePartyKind::Node, id:Some("source".into()) };
             s.register_fetch(&o.transfer_id,"source",&o.to,None).unwrap();

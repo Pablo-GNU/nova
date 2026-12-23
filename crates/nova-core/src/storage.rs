@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 15;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -84,6 +84,7 @@ const MIGRATIONS: &[&str] = &[
         error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
     );",
     "CREATE TABLE IF NOT EXISTS file_fetches (id TEXT PRIMARY KEY, node_id TEXT NOT NULL, to_kind TEXT NOT NULL, to_id TEXT, dest_path TEXT);",
+    "ALTER TABLE file_fetches ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;",
 ];
 
 const MIGRATION_1: &str = "

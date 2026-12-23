@@ -655,14 +655,28 @@ async fn start_with_hello_policy_and_announcements(
         let file_dir = config.state_dir.clone();
         let mut file_shutdown = shutdown.clone();
         tasks.spawn(async move {
+            let work_dir = file_dir.join("brain/root/work");
+            match crate::services::attachment_retention::sweep(&work_dir, SystemTime::now(), Duration::from_secs(30 * 86400)) {
+                Ok((files, bytes)) => eprintln!("attachment retention: {files} files, {bytes} bytes removed"),
+                Err(error) => eprintln!("attachment retention failed: {error}"),
+            }
+            let mut next_sweep = tokio::time::Instant::now() + Duration::from_secs(6 * 3600);
             let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(60), Duration::from_secs(60));
             loop {
                 tokio::select! {
                     _ = file_shutdown.changed() => break,
                     _ = tick.tick() => {
+                        if tokio::time::Instant::now() >= next_sweep {
+                            match crate::services::attachment_retention::sweep(&work_dir, SystemTime::now(), Duration::from_secs(30 * 86400)) {
+                                Ok((files, bytes)) => eprintln!("attachment retention: {files} files, {bytes} bytes removed"),
+                                Err(error) => eprintln!("attachment retention failed: {error}"),
+                            }
+                            next_sweep = tokio::time::Instant::now() + Duration::from_secs(6 * 3600);
+                        }
                         let pending = if let Ok(guard) = file_shared.lock() {
                             let store = crate::services::file_store::FileStore::new(&guard.0, &file_dir);
                             if let Err(error) = store.expire(now(), 86400) { eprintln!("file expiry: {error}"); }
+                            if let Err(error) = store.cleanup_fetches(now()) { eprintln!("file fetch cleanup: {error}"); }
                             match store.pending_deliveries(now()) { Ok(pending) => pending, Err(error) => { eprintln!("file retry: {error}"); Vec::new() } }
                         } else { Vec::new() };
                         for transfer in pending {

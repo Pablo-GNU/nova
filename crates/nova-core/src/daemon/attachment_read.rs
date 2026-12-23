@@ -28,7 +28,7 @@ fn read_inner(state_dir: &Path, request: &ControlFilesAttachmentRead) -> Option<
     let work = state_dir.join("brain/root/work").canonicalize().ok()?;
     let path = work.join(&request.path).canonicalize().ok()?;
     if !path.starts_with(&work) || !std::fs::metadata(&path).ok()?.is_file() { return None; }
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = std::fs::File::open(&path).ok()?;
     let metadata = file.metadata().ok()?;
     let size = metadata.len();
     if !metadata.is_file() || size > MAX_IMAGE_SIZE || request.offset > size { return None; }
@@ -36,5 +36,6 @@ fn read_inner(state_dir: &Path, request: &ControlFilesAttachmentRead) -> Option<
     let length = (size - request.offset).min(MAX_FILE_CHUNK_SIZE as u64) as usize;
     let mut data = vec![0; length];
     file.read_exact(&mut data).ok()?;
+    if request.offset == 0 { crate::services::attachment_retention::touch(&path).ok()?; }
     Some(ControlFilesAttachmentResult { ok: true, data: Some(STANDARD.encode(data)), size: Some(size), mime: Some(mime.into()), error: None })
 }

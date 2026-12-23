@@ -87,6 +87,12 @@ async fn attachment_read_over_control_link() {
         std::os::unix::fs::symlink(tmp.path().join("outside.png"), dir.join("escape.png")).unwrap();
     }
     let path = "attachments/chat-1/image.png";
+    let image = dir.join("image.png");
+    let old = SystemTime::now() - Duration::from_secs(31 * 86400);
+    std::fs::File::open(&image).unwrap().set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+    let reply = call(&mut link, "read-nonzero", Message::ControlFilesAttachmentRead(ControlFilesAttachmentRead { path:path.into(), offset:1 })).await;
+    assert!(matches!(reply, Message::ControlFilesAttachmentResult(ControlFilesAttachmentResult { ok:true, .. })));
+    assert_eq!(std::fs::metadata(&image).unwrap().modified().unwrap(), old);
     let mut assembled = Vec::new();
     for (index, offset) in [0, MAX_FILE_CHUNK_SIZE as u64].into_iter().enumerate() {
         let reply = call(&mut link, &format!("read-{index}"), Message::ControlFilesAttachmentRead(ControlFilesAttachmentRead { path:path.into(), offset })).await;
@@ -98,6 +104,7 @@ async fn attachment_read_over_control_link() {
         assembled.extend(chunk);
     }
     assert_eq!(assembled, data);
+    assert!(std::fs::metadata(&image).unwrap().modified().unwrap() > old);
     for (index, (name, mime)) in [("a.JPG", "image/jpeg"), ("b.jpeg", "image/jpeg"), ("c.gif", "image/gif"), ("d.webp", "image/webp")].into_iter().enumerate() {
         std::fs::write(dir.join(name), b"x").unwrap();
         let reply = call(&mut link, &format!("mime-{index}"), Message::ControlFilesAttachmentRead(ControlFilesAttachmentRead { path:format!("attachments/chat-1/{name}"), offset:0 })).await;
