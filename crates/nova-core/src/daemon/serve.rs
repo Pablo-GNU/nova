@@ -2424,6 +2424,7 @@ async fn control_connection(
     let (answers_tx, mut answers_rx) = mpsc::channel::<(u64, bool)>(4);
     let in_flight = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
     let slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let session_resolution_slots = Arc::new(tokio::sync::Semaphore::new(2));
     macro_rules! transcribe_voice {
         ($stream_id:expr, $request_id:expr, $samples:expr) => {{
             let stream_id = $stream_id;
@@ -2913,6 +2914,7 @@ async fn control_connection(
                         continue;
                     }
                     let file_slots = slots.clone();
+                    let session_resolution_slots = session_resolution_slots.clone();
                     requests.spawn(async move {
                         if is_file_request(&envelope.message) {
                             let mut permit = Some(permit);
@@ -2925,9 +2927,14 @@ async fn control_connection(
                                         Err(crate::services::ServiceError { code:"invalid".into(), message:"Metadatos de archivo inválidos".into() })
                                     } else {
                                         drop(permit.take());
-                                        let result = super::file_ops::session_destination(&shared, &crate::services::Actor::Control(id.clone()), offer.to.id.as_deref().unwrap_or(""), session).await.map(|path| offer.path = Some(path));
-                                        permit = file_slots.acquire_owned().await.ok();
-                                        result
+                                        let result = match session_resolution_slots.acquire_owned().await {
+                                            Ok(_resolution_permit) => super::file_ops::session_destination(&shared, &crate::services::Actor::Control(id.clone()), offer.to.id.as_deref().unwrap_or(""), session).await.map(|path| offer.path = Some(path)),
+                                            Err(_) => Err(crate::services::ServiceError { code:"busy".into(), message:"too many in-flight requests".into() }),
+                                        };
+                                        match file_slots.acquire_owned().await {
+                                            Ok(slot) => { permit = Some(slot); result },
+                                            Err(_) => Err(crate::services::ServiceError { code:"busy".into(), message:"too many in-flight requests".into() }),
+                                        }
                                     }
                                 } else { Ok(()) }
                             } else { Ok(()) };
@@ -4149,7 +4156,9 @@ mod tests {
         let work = dir.join("brain/root/work"); std::fs::create_dir_all(&work).unwrap(); std::fs::write(work.join("doc.pdf"),b"hello").unwrap();
         let request = serde_json::json!({"id":1,"action":"send","to":"node:node","path":"doc.pdf","session":"agent"});
         let response = tokio::time::timeout(Duration::from_secs(2), super::super::file_ops::operator_send_with_wait(&server.shared, &dir, &request, Duration::from_millis(50))).await.expect("operator did not stop waiting");
-        assert_eq!(response["ok"],false); assert_eq!(response["error"]["message"],"La entrega sigue en curso");
+        let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+        let transfer_id: String = db.query_row("SELECT id FROM file_transfers WHERE session='agent'", [], |row| row.get(0)).unwrap();
+        assert_eq!(response["ok"],false); assert_eq!(response["error"]["message"],format!("La entrega sigue en curso (transferencia {transfer_id})"));
         release.send(()).unwrap(); assert_eq!(node_task.await.unwrap(),b"hello");
         server.shutdown().await;
     }

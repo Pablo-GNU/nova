@@ -34,10 +34,10 @@ pub(crate) async fn session_destination(shared: &Shared, actor: &crate::services
     Ok(path)
 }
 
-async fn wait_for_session_delivery<F>(delivery: F, wait: Duration) -> Result<Option<String>, String>
+async fn wait_for_session_delivery<F>(delivery: F, wait: Duration, transfer_id: &str) -> Result<Option<String>, String>
 where F: std::future::Future<Output = Result<Option<String>, String>> + Send + 'static {
     let task = tokio::spawn(delivery);
-    tokio::time::timeout(wait, task).await.map_err(|_| "La entrega sigue en curso".to_owned())?
+    tokio::time::timeout(wait, task).await.map_err(|_| format!("La entrega sigue en curso (transferencia {transfer_id})"))?
         .map_err(|error| format!("Error al entregar el archivo: {error}"))?
 }
 
@@ -121,7 +121,8 @@ pub(crate) async fn operator_send_with_wait(shared: &Shared, state_dir: &Path, v
         };
         if session.is_some() {
             let shared = shared.clone(); let state_dir = state_dir.to_path_buf();
-            return match wait_for_session_delivery(async move { deliver_to_node(&shared, &state_dir, &transfer_id).await }, wait).await {
+            let delivery_id = transfer_id.clone();
+            return match wait_for_session_delivery(async move { deliver_to_node(&shared, &state_dir, &delivery_id).await }, wait, &transfer_id).await {
                 Ok(Some(path)) => json!({"id":id,"ok":true,"path":path,"notified":true}),
                 Ok(None) => fail("El envío ya está en curso; comprueba su estado"),
                 Err(error) => fail(&error),
@@ -273,8 +274,8 @@ mod tests {
             notified.send("delivered and notified").map_err(|_| "receiver closed".to_owned())?;
             Ok(Some("/final/file".to_owned()))
         };
-        let result = wait_for_session_delivery(delivery, Duration::from_millis(10)).await;
-        assert_eq!(result.unwrap_err(), "La entrega sigue en curso");
+        let result = wait_for_session_delivery(delivery, Duration::from_millis(10), "transfer-123").await;
+        assert_eq!(result.unwrap_err(), "La entrega sigue en curso (transferencia transfer-123)");
         release.send(()).expect("delivery was cancelled");
         assert_eq!(tokio::time::timeout(Duration::from_secs(1), notice).await.unwrap().unwrap(), "delivered and notified");
     }
@@ -375,6 +376,7 @@ async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kin
         Err(error.message)
     } }
     };
+    let delivery_succeeded = delivered.is_ok();
     if let (Ok(path), Some(session)) = (&delivered, &offer.session) {
         let mut message = format!("Te han enviado el archivo {}: {path}", offer.name);
         if let Some(note) = &offer.note { message.push_str("\nNota: "); message.push_str(note); }
@@ -395,7 +397,7 @@ async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kin
         if let Some(error) = error { delivered = Err(error); }
     }
     if let Some(id) = preview {
-        if delivered.is_ok() || offer.session.is_some() {
+        if delivery_succeeded {
             let _ = Box::pin(deliver_to_control(shared, state_dir, &id)).await;
         }
     }

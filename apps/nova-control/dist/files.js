@@ -128,7 +128,7 @@
     }
     function refresh() { void refreshOne('received'); void refreshOne('outgoing'); }
     function option(value, text) { const node=doc.createElement('option'); node.value=value; node.textContent=text; destination.appendChild(node); }
-    let sessionChoices = new Map();
+    let sessionChoices = new Map(), pickerRevision = 0;
     destination.addEventListener('change',()=>{ const session=sessionChoices.has(destination.value); el('path-row').hidden=session || !destination.value.startsWith('node:'); el('note-row').hidden=!session; });
     async function choose() {
       try {
@@ -139,18 +139,31 @@
         const result=await invoke('files_targets');
         targets={nodes:Array.isArray(result.nodes)?result.nodes:[],controls:Array.isArray(result.controls)?result.controls:[]};
         selectedPath=file; el('selected').textContent=file.name;
-        destination.replaceChildren(); option('core','Nova');
+        const revision=++pickerRevision, nodes=targets.nodes, sessions=new Map();
         sessionChoices=new Map();
-        const sessions=await Promise.all(targets.nodes.map(node=>node.online ? invoke('files_sessions',{node:node.id}).catch(()=>[]) : []));
-        for (const [index,node] of targets.nodes.entries()) {
-          option('node:'+node.id,node.id+(node.online?'':' (desconectado)'));
-          for (const session of Array.isArray(sessions[index]) ? sessions[index] : []) {
-            const value='session:'+JSON.stringify([node.id,session.id]); sessionChoices.set(value,{node:node.id,id:session.id});
-            option(value,`${node.id} · ${session.title || session.id} — ${session.cwd}`);
+        function renderDestinations() {
+          const selected=destination.value || 'core';
+          destination.replaceChildren(); option('core','Nova');
+          for (const node of nodes) {
+            option('node:'+node.id,node.id+(node.online?'':' (desconectado)'));
+            for (const session of sessions.get(node.id) || []) {
+              const value='session:'+JSON.stringify([node.id,session.id]); sessionChoices.set(value,{node:node.id,id:session.id});
+              option(value,`${node.id} · ${session.title || session.id} — ${session.cwd}`);
+            }
           }
+          option('controls','Mis otros dispositivos'); destination.value=selected;
         }
-        option('controls','Mis otros dispositivos'); destination.value='core';
+        destination.value='core'; renderDestinations();
         el('path').value=''; el('note').value=''; el('path-row').hidden=true; el('note-row').hidden=true; el('form').hidden=false;
+        for (const node of nodes.filter(node=>node.online)) {
+          let timer;
+          const timeout=new Promise(resolve=>{ timer=setTimeout(()=>resolve([]),5000); });
+          void Promise.race([invoke('files_sessions',{node:node.id}).catch(()=>[]),timeout]).then(list=>{
+            clearTimeout(timer);
+            if (revision !== pickerRevision) return;
+            sessions.set(node.id,Array.isArray(list) ? list : []); renderDestinations();
+          });
+        }
       } catch (error) { el('status').textContent=String(error); }
     }
     async function send(event) {

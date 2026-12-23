@@ -78,28 +78,33 @@ async fn session_delivery_notifies_and_reports_failure() {
                     let expected = if sends == 0 { "Te han enviado el archivo test.pdf: /workspace/test (1).pdf" } else { "Te han enviado el archivo test.pdf: /workspace/test (1).pdf\nNota: private-notice-unique" };
                     assert_eq!(s.session, "session-test"); assert_eq!(s.message, expected);
                     sends += 1;
-                    Message::SessionSendResult(SessionSendResult { accepted:sends != 3 })
+                    Message::SessionSendResult(SessionSendResult { accepted:sends < 3 })
                 },
                 _ => continue,
             };
             node.send(&Envelope::new("reply", "node", Some(envelope.id), reply)).await.unwrap();
-            if sends == 3 { break; }
+            if sends == 4 { break; }
         }
     });
     let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
-    for (index, note) in [None, Some("private-notice-unique"), Some("private-notice-unique")].into_iter().enumerate() {
+    for (index, note) in [None, Some("private-notice-unique"), Some("private-notice-unique"), Some("private-notice-unique")].into_iter().enumerate() {
         let id = format!("notice-{index}");
         let mut o = offer(&id, b"x"); o.to = FileParty { kind:FilePartyKind::Node, id:Some("node".into()) }; o.session = Some("session-test".into()); o.note = note.map(str::to_owned);
         assert!(matches!(call(&mut control, &format!("offer-{index}"), Message::FileOffer(o)).await, Message::FileAccept(_)));
         assert!(matches!(call(&mut control, &format!("chunk-{index}"), Message::FileChunk(FileChunk { transfer_id:id.clone(), offset:0, data:STANDARD.encode(b"x") })).await, Message::FileAck(_)));
-        if index == 2 { db.execute_batch("CREATE TRIGGER fail_notification BEFORE UPDATE OF error ON file_transfers WHEN OLD.state='delivered' AND NEW.error IS NOT NULL BEGIN SELECT RAISE(FAIL, 'notification write failed'); END;").unwrap(); }
+        if index == 3 { db.execute_batch("CREATE TRIGGER fail_notification BEFORE UPDATE OF error ON file_transfers WHEN OLD.state='delivered' AND NEW.error IS NOT NULL BEGIN SELECT RAISE(FAIL, 'notification write failed'); END;").unwrap(); }
         assert!(matches!(call(&mut control, &format!("done-{index}"), Message::FileDone(FileDone { transfer_id:id.clone() })).await, Message::FileResult(FileResult { ok:true, .. })));
 
         let status = loop { if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(5),control.next()).await.unwrap().unwrap() { if let Message::FileStatus(s) = e.message { if s.transfer_id == id { break s; } } } };
         assert_eq!(status.state, "delivered"); assert_eq!(status.path.as_deref(), Some("/workspace/test (1).pdf"));
-        if index == 2 { assert!(status.error.as_deref().unwrap().starts_with("Archivo entregado, pero no se pudo avisar a la sesión:")); } else { assert_eq!(status.error,None); }
+        if index >= 2 { assert!(status.error.as_deref().unwrap().starts_with("Archivo entregado, pero no se pudo avisar a la sesión:")); } else { assert_eq!(status.error,None); }
         let (state,error):(String,Option<String>) = db.query_row("SELECT state,error FROM file_transfers WHERE id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
-        assert_eq!(state,"delivered"); if index == 2 { assert_eq!(error,None); } else { assert_eq!(error,status.error); }
+        assert_eq!(state,"delivered"); if index == 3 { assert_eq!(error,None); } else { assert_eq!(error,status.error); }
+        if index == 2 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let (state_after,error_after):(String,Option<String>) = db.query_row("SELECT state,error FROM file_transfers WHERE id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!((state_after,error_after), (state,error));
+        }
         assert_eq!(std::fs::read(&delivered).unwrap(),b"x");
     }
     task.await.unwrap();
@@ -119,7 +124,7 @@ async fn offline_session_offer_is_retryable() {
     o.to = FileParty { kind:FilePartyKind::Node, id:Some("offline-node".into()) };
     o.session = Some("session".into());
     let reply = call(&mut control, "offline-session", Message::FileOffer(o)).await;
-    assert!(matches!(reply, Message::FileReject(ref r) if r.code == "offline" || r.code == "busy"), "{reply:?}");
+    assert!(matches!(reply, Message::FileReject(ref r) if r.code == "busy"), "{reply:?}");
     let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
     let count:i64 = db.query_row("SELECT count(*) FROM file_transfers WHERE id='offline-session'", [], |r| r.get(0)).unwrap();
     assert_eq!(count,0);
@@ -152,10 +157,13 @@ async fn slow_session_resolution_does_not_consume_control_slots() {
         o.session = Some("session".into());
         control.send(&Envelope::new(format!("slow-{i}"), "control", None, Message::FileOffer(o))).await.unwrap();
     }
-    let mut seen = 0;
-    while seen < 4 { if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(5), node.next()).await.unwrap().unwrap() { if matches!(e.message, Message::SessionList(_)) { seen += 1; } } }
+    let mut requests = Vec::new();
+    while requests.len() < 2 { if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(5), node.next()).await.unwrap().unwrap() { if matches!(e.message, Message::SessionList(_)) { requests.push(e.id); } } }
+    assert!(tokio::time::timeout(Duration::from_millis(200), node.next()).await.is_err(), "more than two resolutions dispatched");
     let result = call(&mut control, "normal", Message::FileOffer(offer("normal", b"x"))).await;
     assert!(matches!(result, Message::FileAccept(_)), "{result:?}");
+    node.send(&Envelope::new("session-reply", "node", Some(requests.remove(0)), Message::SessionListResult(SessionListResult { sessions:vec![] }))).await.unwrap();
+    loop { if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(5), node.next()).await.unwrap().unwrap() { if matches!(e.message, Message::SessionList(_)) { break; } } }
     server.shutdown().await;
 }
 
