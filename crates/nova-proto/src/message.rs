@@ -131,6 +131,8 @@ messages! {
     ControlSpeakEnd(ControlSpeakEnd) = "control.speak.end" ["stream_id", "reason"],
     ControlFilesTargets(ControlFilesTargets) = "control.files.targets" [],
     ControlFilesTargetsResult(ControlFilesTargetsResult) = "control.files.targets.result" ["nodes", "controls"],
+    ControlFilesAttachmentRead(ControlFilesAttachmentRead) = "control.files.attachment.read" ["path", "offset"],
+    ControlFilesAttachmentResult(ControlFilesAttachmentResult) = "control.files.attachment.result" ["ok", "data", "size", "mime", "error"],
     ControlMcpList(ControlMcpList) = "control.mcp.list" [],
     ControlMcpUpsert(ControlMcpUpsert) = "control.mcp.upsert" ["server"],
     ControlMcpDelete(ControlMcpId) = "control.mcp.delete" ["id"],
@@ -785,6 +787,21 @@ pub struct ControlFilesTargets {}
 pub struct FileTarget { pub id: String, pub online: bool }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlFilesTargetsResult { pub nodes: Vec<FileTarget>, pub controls: Vec<FileTarget> }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlFilesAttachmentRead { pub path: String, pub offset: u64 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlFilesAttachmentResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlMcpList {}

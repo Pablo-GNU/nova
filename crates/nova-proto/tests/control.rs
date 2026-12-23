@@ -22,6 +22,22 @@ fn files_targets_wire_round_trips() {
 }
 
 #[test]
+fn attachment_read_wire_round_trips() {
+    for (kind, payload) in [
+        ("control.files.attachment.read", json!({"path":"attachments/chat/image.png","offset":262144})),
+        ("control.files.attachment.result", json!({"ok":true,"data":"AAE=","size":2,"mime":"image/png"})),
+        ("control.files.attachment.result", json!({"ok":false,"error":"Adjunto no disponible"})),
+    ] {
+        let e = envelope(kind, payload.clone());
+        assert!(!matches!(e.message, Message::Unknown(_)), "{kind}");
+        assert_eq!(e.refusal(), None);
+        let encoded = encode_frame(&e).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap()["payload"], payload);
+        assert_eq!(decode_frame(&encoded).unwrap(), e);
+    }
+}
+
+#[test]
 fn mcp_wire_round_trips() {
     let server = json!({"id":"s","name":"Server","kind":"remote","description":"","enabled":true,"command":null,"args":[],"url":"https://example.com","env":[{"name":"TOKEN","has_value":true}],"headers":[],"network":true,"binds":[],"created_at":1,"updated_at":2});
     for (kind, payload) in [

@@ -121,8 +121,8 @@ enum Class {
 fn classify(t: &str) -> Class {
     match t {
         "file.offer" | "file.accept" | "file.reject" | "file.chunk" | "file.ack" | "file.done" | "file.result" | "file.cancel" | "file.status" => Class::FileRelay,
-        "control.files.targets" => Class::ControlRequest,
-        "control.files.targets.result" => Class::ControlPush,
+        "control.files.targets" | "control.files.attachment.read" => Class::ControlRequest,
+        "control.files.targets.result" | "control.files.attachment.result" => Class::ControlPush,
         "control.mcp.list" | "control.mcp.upsert" | "control.mcp.delete" | "control.mcp.test" => Class::ControlRequest,
         "control.mcp.result" | "control.mcp.changed" => Class::ControlPush,
         "control.email.accounts" | "control.email.upsert" | "control.email.delete" | "control.email.test" => Class::ControlRequest,
@@ -966,6 +966,8 @@ mod tests {
         for (new, old) in [
             ("control.files.targets", "control.mcp.list"),
             ("control.files.targets.result", "control.mcp.result"),
+            ("control.files.attachment.read", "control.mcp.list"),
+            ("control.files.attachment.result", "control.mcp.result"),
             ("control.mcp.list", "control.schedule.list"),
             ("control.mcp.upsert", "control.schedule.upsert"),
             ("control.mcp.delete", "control.schedule.delete"),
