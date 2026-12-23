@@ -44,11 +44,13 @@ for (const count of [1, 3, 20]) {
     assert.equal(history.scrollTop, history.scrollHeight - viewport, 'new entries scroll to bottom');
   }
 }
+// Current attachments belong inside the same scrolling content as the text.
+assert.match(js, /renderMessage\(span, '', attachments\)/);
 // A four-attachment balloon must fit above the composer and keep overflow in its content.
 const fitSource = js.slice(js.indexOf('function fitCurrentBalloon('), js.indexOf('function draw('));
 const fit = {getComputedStyle: () => ({lineHeight:'20',paddingTop:'0',paddingBottom:'0'})};
 vm.runInNewContext(fitSource, fit);
-const content = {style:{height:'200px'}, scrollHeight:200, clientHeight:200, scrollTop:0};
+const content = {style:{height:'200px'}, scrollHeight:200, clientHeight:200, scrollTop:0, querySelector:()=>null};
 const balloon = {style:{}, querySelector:()=>content, getBoundingClientRect:()=>({height:228})};
 fit.fitCurrentBalloon(balloon, 180);
 assert.equal(content.style.height, '140px');
@@ -60,6 +62,20 @@ assert.equal(content.style.height, '20px', 'content fits the reduced budget');
 assert(content.scrollHeight > parseFloat(content.style.height), 'tiny balloon content remains scrollable');
 const balloonTop = 8, composerTop = balloonTop + 60;
 assert(balloonTop + parseFloat(balloon.style.maxHeight) <= composerTop, 'tiny balloon does not overlap composer');
+// Model six 44px rows plus five 4px gaps and 20px text in the actual fit function.
+const list = {rows:6};
+const combined = {style:{height:'auto'}, scrollHeight:309, scrollTop:0, querySelector:selector=>selector === '.message-attachments' ? list : null,
+  get clientHeight() { return this.style.height === 'auto' ? this.scrollHeight : parseFloat(this.style.height); }};
+const framed = {style:{}, querySelector:()=>combined, getBoundingClientRect:()=>({height:combined.clientHeight+28})};
+fit.fitCurrentBalloon(framed, 180);
+assert.equal(combined.querySelector('.message-attachments'), list);
+assert.equal(framed.getBoundingClientRect().height, 180, 'frame encloses the visible content and padding');
+assert(combined.scrollHeight > combined.clientHeight, 'text and all six rows share the scroll viewport');
+assert(8 + framed.getBoundingClientRect().height <= 200 - 12, 'frame bottom respects composer gap');
+combined.style.height = 'auto'; framed.style.maxHeight = 'none';
+fit.fitCurrentBalloon(framed, 400);
+assert.equal(framed.getBoundingClientRect().height, 337, 'fitting content grows without scrolling');
+assert.equal(combined.clientHeight, combined.scrollHeight);
 // Exercise the real draw loop's fitting and history guard with both balloon types.
 const drawSource = js.slice(js.indexOf('function draw('), js.indexOf('function drawMobile('));
 const loop = drawSource.slice(drawSource.indexOf('elements.forEach(el=>{'), drawSource.indexOf('let b=el.getBoundingClientRect()')) + '});';

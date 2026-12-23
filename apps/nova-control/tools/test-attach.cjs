@@ -110,6 +110,15 @@ vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname, '../dist
     else assert(['PDF','DOC','XLS','PPT','ARCH'].includes(row.children[0].textContent));
     row.handlers.click(); await new Promise(r=>setImmediate(r)); assert.equal(opened.at(-1).path,file.path);
   }
+  const companions = new Element();
+  window.Attachments.renderMessage(companions, '', [
+    {name:'faro.docx',path:'/files/faro.docx'},
+    {name:'faro.vista-previa (2).pdf',path:'/files/faro.vista-previa (2).pdf'},
+    {name:'solo.vista-previa.pdf',path:'/files/solo.vista-previa.pdf'}
+  ]);
+  assert.deepEqual(companions.children[0].children.map(row=>row.children[1].children[0].textContent), ['faro.docx','solo.vista-previa.pdf']);
+  companions.children[0].children[0].handlers.click(); await new Promise(r=>setImmediate(r));
+  assert.equal(opened.at(-1).path, '/files/faro.vista-previa (2).pdf');
   const css=fs.readFileSync(require('node:path').join(__dirname,'../dist/files.css'),'utf8');
   assert.match(css,/\.message-attachments\{[^}]*flex-direction:column/); assert.match(css,/\.message-file-icon\{[^}]*width:48px;height:48px/);
   view.clear();
