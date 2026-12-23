@@ -124,18 +124,19 @@
       else { el('status').textContent='Archivo enviado.'; el('form').hidden=true; selectedPath=null; }
       refresh();
     }
+    const view={open(){el('dialog').hidden=false;refresh();},close(){if (deleting) return; el('viewer').hidden=true; viewed=null; el('dialog').hidden=true;}};
     el('open').addEventListener('click',()=>view.open()); el('close').addEventListener('click',()=>view.close());
     el('choose').addEventListener('click',()=>{ void choose(); }); el('form').addEventListener('submit',event=>{ void send(event); });
     el('cancel').addEventListener('click',()=>{ if (!uploading) { el('form').hidden=true; selectedPath=null; } });
     el('viewer-close').addEventListener('click',()=>{ if (!deleting) { el('viewer').hidden=true; viewed=null; } });
-    el('viewer-open').addEventListener('click',()=>{ if (!viewed || deleting) return; const ext=(/\.([^.]+)$/.exec(viewed.name)?.[1] || '').toLowerCase(); if (['exe','msi','bat','cmd','com','ps1','vbs','js','jse','wsf','lnk','scr','sh','app','dmg','pkg','jar','reg','hta'].includes(ext) && !confirmDelete('Este tipo de archivo puede ejecutar programas. ¿Abrirlo de todos modos?')) return; tauri.opener.openPath(viewed.path).catch(error=>{ el('viewer-status').textContent=String(error); }); });
+    el('viewer-open').addEventListener('click',()=>{ if (!viewed || deleting) return; const ext=(/\.([^.]+)$/.exec(viewed.name)?.[1] || '').toLowerCase(); if (['exe','msi','bat','cmd','com','ps1','vbs','js','jse','wsf','lnk','scr','sh','app','dmg','pkg','jar','reg','hta','msc','cpl','pif','url','appref-ms','html','htm','xhtml','svg','iso','img','vhd','vhdx','xll','xla','xlam','docm','xlsm','pptm','application','gadget','inf','ins','isp','mst','msp','psc1','ps1xml','psm1','website','settingcontent-ms'].includes(ext) && !confirmDelete('Este tipo de archivo puede ejecutar programas. ¿Abrirlo de todos modos?')) return; tauri.opener.openPath(viewed.path).catch(error=>{ el('viewer-status').textContent=String(error); }); });
     el('viewer-delete').addEventListener('click',()=>{ void deleteViewed(); });
     doc.addEventListener('keydown',event=>{ if (event.key==='Escape' && !el('viewer').hidden) { event.preventDefault(); if (!deleting) { el('viewer').hidden=true; viewed=null; } } else if (event.key==='Escape' && !el('dialog').hidden) { event.preventDefault(); view.close(); } });
     doc.addEventListener('visibilitychange',()=>{ if (!doc.hidden) refresh(); });
-    await listen('files-received-changed',event=>{ revisionReceived++; received=Array.isArray(event.payload)?event.payload:[]; render(); });
-    await listen('files-outgoing-changed',event=>{ revisionOutgoing++; outgoing=Array.isArray(event.payload)?event.payload:[]; render(); });
-    await listen('file-progress',event=>{ const p=event.payload || {}; if (uploading && p.upload_id===uploading.id) { uploading.percent=p.total ? Math.min(100,Math.floor(p.sent * 100 / p.total)) : 0; el('status').textContent=`Enviando ${uploading.percent}%`; render(); } });
-    const view={open(){el('dialog').hidden=false;refresh();},close(){if (deleting) return; el('viewer').hidden=true; viewed=null; el('dialog').hidden=true;}};
+    async function subscribe(name, handler) { try { await listen(name, handler); } catch (error) { console.warn(`No se pudo escuchar ${name}`, error); } }
+    await subscribe('files-received-changed',event=>{ revisionReceived++; received=Array.isArray(event.payload)?event.payload:[]; render(); });
+    await subscribe('files-outgoing-changed',event=>{ revisionOutgoing++; outgoing=Array.isArray(event.payload)?event.payload:[]; render(); });
+    await subscribe('file-progress',event=>{ const p=event.payload || {}; if (uploading && p.upload_id===uploading.id) { uploading.percent=p.total ? Math.min(100,Math.floor(p.sent * 100 / p.total)) : 0; el('status').textContent=`Enviando ${uploading.percent}%`; render(); } });
     render(); refresh(); return view;
   }
   return {mount};

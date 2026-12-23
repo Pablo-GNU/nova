@@ -19,6 +19,20 @@ const flush=()=>new Promise(resolve=>setImmediate(resolve));
   const received=[{name:'old.txt',path:'/old',size:10,received_at:1,from:{kind:'node',id:'desk'}},{name:'report.vista-previa.pdf',path:'/preview',size:5,received_at:3,from:{kind:'core'}},{name:'new.png',path:'/new',size:25,received_at:2,from:{kind:'core'}}];
   const outgoing=['sending','pending','delivered','failed','expired'].map((state,i)=>({transfer_id:String(i),name:'file'+i,to:{kind:'node',id:'desk'},state,error:state==='failed'?'Error de prueba':null}));
   const tauri={core:{convertFileSrc:path=>'asset:'+path,invoke:async (name,args)=>{calls.push([name,args]); if(name==='files_received')return received;if(name==='files_outgoing')return outgoing;if(name==='files_pick')return [{token:'picked',name:'demo.txt',size:10}];if(name==='files_targets')return {nodes:[{id:'desk',online:false}],controls:[{id:'a',online:true},{id:'b',online:true}]};if(name==='file_send'){sent.push(args);if(sent.length===1)await new Promise(r=>release=r);return 'transfer';}if(name==='file_delete'){if(args.path===failPath)throw Error('No se pudo borrar');const index=received.findIndex(file=>file.path===args.path);if(index>=0)received.splice(index,1);events['files-received-changed']({payload:received.slice()});return;}if(name==='bridge_snapshot')return {conversation_id:'chat'};throw Error(name);}},event:{listen:async(name,cb)=>{events[name]=cb;}},dialog:{open:async()=>'/tmp/demo.txt'},opener:{openPath:async path=>opened.push(path)}};
+  let releaseListen;
+  const originalListen=tauri.event.listen;
+  tauri.event.listen=(name,cb)=>name==='files-received-changed' ? new Promise(resolve=>{ releaseListen=()=>{events[name]=cb; resolve();}; }) : originalListen(name,cb);
+  const mounting=mount(doc,tauri,dropdown,{confirm:message=>{confirmations.push(message);return allowDelete;}});
+  elements['files-dialog'].hidden=true;
+  assert.doesNotThrow(()=>elements['files-open'].handlers.click());
+  assert.equal(elements['files-dialog'].hidden,false);
+  releaseListen();
+  await mounting;
+  tauri.event.listen=async(name,cb)=>{ if(name==='files-received-changed') throw Error('listen failed'); events[name]=cb; };
+  const rejectedView=await mount(doc,tauri,dropdown,{confirm:()=>false});
+  elements['files-dialog'].hidden=true; elements['files-open'].handlers.click(); assert.equal(elements['files-dialog'].hidden,false);
+  rejectedView.close();
+  tauri.event.listen=originalListen;
   const view=await mount(doc,tauri,dropdown,{confirm:message=>{confirmations.push(message);return allowDelete;}});
   elements['files-open'].handlers.click(); await flush();
   assert.equal(elements['files-dialog'].hidden,false);
@@ -80,8 +94,8 @@ const flush=()=>new Promise(resolve=>setImmediate(resolve));
   for (const [mime,tag] of [['image/png','img'],['image/jpeg','img'],['image/gif','img'],['image/webp','img'],['image/bmp','p'],['image/avif','p'],['image/svg+xml','p']]) {
     const file={name:`mime-${mime.slice(6)}.bin`,path:`/files/mime-${mime.slice(6)}.bin`,mime}; received.push(file); events['files-received-changed']({payload:received.slice()}); click(file.name); assert.equal(elements['files-viewer-content'].children[0].tag,tag);
   }
-  for (const ext of ['exe','msi','bat','cmd','com','ps1','vbs','js','jse','wsf','lnk','scr','sh','app','dmg','pkg','jar','reg','hta']) {
-    const file={name:`danger.${ext}`,path:`/files/danger.${ext}`}; received.push(file); events['files-received-changed']({payload:received.slice()}); click(file.name); allowDelete=false; const count=opened.length; elements['files-viewer-open'].handlers.click(); await flush(); assert.equal(opened.length,count,ext); assert.equal(confirmations.at(-1),'Este tipo de archivo puede ejecutar programas. ¿Abrirlo de todos modos?');
+  for (const ext of ['exe','msi','bat','cmd','com','ps1','vbs','js','jse','wsf','lnk','scr','sh','app','dmg','pkg','jar','reg','hta','msc','cpl','pif','url','appref-ms','html','htm','xhtml','svg','iso','img','vhd','vhdx','xll','xla','xlam','docm','xlsm','pptm','application','gadget','inf','ins','isp','mst','msp','psc1','ps1xml','psm1','website','settingcontent-ms']) {
+    const file={name:`danger.${ext}`,path:`/files/danger.${ext}`}; received.push(file); events['files-received-changed']({payload:received.slice()}); click(file.name); allowDelete=false; const count=opened.length; elements['files-viewer-open'].handlers.click(); await flush(); assert.equal(opened.length,count,ext); assert.equal(confirmations.at(-1),'Este tipo de archivo puede ejecutar programas. ¿Abrirlo de todos modos?'); allowDelete=true; elements['files-viewer-open'].handlers.click(); await flush(); assert.equal(opened.at(-1),file.path,ext);
   }
   const fs=require('node:fs'), path=require('node:path');
   const html=fs.readFileSync(path.join(__dirname,'../dist/index.html'),'utf8');

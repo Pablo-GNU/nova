@@ -128,18 +128,50 @@ fn received_snapshot(app: &tauri::AppHandle) -> Result<Value, String> {
     Ok(json!(files))
 }
 
+const PICKED_FILE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const MAX_PICKED_FILES: usize = 64;
+
+#[derive(Default)]
+struct PickedFiles {
+    files: HashMap<String, (PathBuf, Instant, u64)>,
+    next_order: u64,
+}
+impl PickedFiles {
+    fn expire(&mut self, now: Instant) {
+        self.files.retain(|_, (_, picked, _)| now.saturating_duration_since(*picked) < PICKED_FILE_TTL);
+    }
+    fn insert(&mut self, token: String, path: PathBuf, now: Instant) {
+        self.expire(now);
+        if self.files.len() >= MAX_PICKED_FILES {
+            if let Some(oldest) = self.files.iter().min_by_key(|(_, (_, _, order))| *order).map(|(token, _)| token.clone()) {
+                self.files.remove(&oldest);
+            }
+        }
+        let order = self.next_order;
+        self.next_order += 1;
+        self.files.insert(token, (path, now, order));
+    }
+    fn get(&mut self, token: &str, now: Instant) -> Option<PathBuf> {
+        self.expire(now);
+        self.files.get(token).map(|(path, _, _)| path.clone())
+    }
+}
+
 #[tauri::command]
 pub async fn files_pick(app: tauri::AppHandle) -> Result<Value, String> {
-    let picked = app.dialog().file().blocking_pick_files().unwrap_or_default();
+    let dialog_app = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || dialog_app.dialog().file().blocking_pick_files().unwrap_or_default())
+        .await.map_err(|e| e.to_string())?;
     let state = app.state::<Bridge>();
     let mut result = Vec::new();
     for file in picked {
-        let path = file.into_path().map_err(|e| e.to_string())?;
-        let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+        let Ok(path) = file.into_path() else { continue };
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
         if !meta.is_file() { continue; }
-        let name = path.file_name().ok_or("Nombre de archivo inválido")?.to_string_lossy().into_owned();
+        let Some(name) = path.file_name() else { continue };
+        let name = name.to_string_lossy().into_owned();
         let token = state.next_file.fetch_add(1, Ordering::Relaxed).to_string();
-        state.picked_files.lock().unwrap().insert(token.clone(), path);
+        state.picked_files.lock().unwrap().insert(token.clone(), path, Instant::now());
         result.push(json!({"token":token,"name":name,"size":meta.len()}));
     }
     Ok(json!(result))
@@ -147,7 +179,7 @@ pub async fn files_pick(app: tauri::AppHandle) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn file_send(app: tauri::AppHandle, token: Option<String>, to_kind: String, to_id: Option<String>, dest_path: Option<String>, conversation: Option<String>, upload_id: String) -> Result<String, String> {
-    let path = token.and_then(|token| app.state::<Bridge>().picked_files.lock().unwrap().get(&token).cloned()).ok_or("Elige el archivo de nuevo")?;
+    let path = token.and_then(|token| app.state::<Bridge>().picked_files.lock().unwrap().get(&token, Instant::now())).ok_or("Elige el archivo de nuevo")?;
     let to = serde_json::from_value(json!({"kind":to_kind, "id":to_id})).map_err(|e| format!("Destino inválido: {e}"))?;
     client(&app)?.send_file(&path, to, dest_path, conversation, |sent, total| {
         let _ = app.emit("file-progress", json!({"upload_id":upload_id, "sent":sent, "total":total}));
@@ -169,7 +201,34 @@ pub fn files_outgoing(app: tauri::AppHandle) -> Result<Value, String> {
 
 fn is_partial_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name.ends_with(".novapart") || name.ends_with(".novapart.json")
+    name.starts_with(".nova-") && (name.ends_with(".novapart") || name.ends_with(".novapart.json"))
+}
+
+#[cfg(test)]
+mod picked_file_tests {
+    use super::{is_partial_name, PickedFiles, MAX_PICKED_FILES, PICKED_FILE_TTL};
+    use std::{path::PathBuf, time::{Duration, Instant}};
+
+    #[test]
+    fn tokens_expire_and_oldest_is_evicted() {
+        let now = Instant::now();
+        let mut files = PickedFiles::default();
+        for n in 0..=MAX_PICKED_FILES {
+            files.insert(n.to_string(), PathBuf::from(n.to_string()), now);
+        }
+        assert_eq!(files.files.len(), MAX_PICKED_FILES);
+        assert_eq!(files.get("0", now), None);
+        assert_eq!(files.get("1", now + PICKED_FILE_TTL - Duration::from_secs(1)), Some(PathBuf::from("1")));
+        assert_eq!(files.get("1", now), Some(PathBuf::from("1")));
+        assert_eq!(files.get("1", now + PICKED_FILE_TTL), None);
+        assert!(files.files.is_empty());
+    }
+
+    #[test]
+    fn partial_names_require_receiver_prefix_and_suffix() {
+        for name in [".nova-id.novapart", ".nova-id.novapart.json"] { assert!(is_partial_name(name), "{name}"); }
+        for name in ["document.novapart", "document.novapart.json", ".nova-id.txt", "nova-id.novapart"] { assert!(!is_partial_name(name), "{name}"); }
+    }
 }
 
 #[tauri::command]
@@ -286,7 +345,7 @@ pub struct Bridge {
     chats: Mutex<Chats>,
     next_chat: AtomicU64,
     next_file: AtomicU64,
-    picked_files: Mutex<HashMap<String, PathBuf>>,
+    picked_files: Mutex<PickedFiles>,
     presence: Mutex<(Instant, Option<u64>)>,
     pairing_foreground: tokio::sync::Notify,
 }
@@ -459,7 +518,7 @@ impl Default for Bridge {
             chats: Mutex::new(Chats::default()),
             next_chat: AtomicU64::new(1),
             next_file: AtomicU64::new(1),
-            picked_files: Mutex::new(HashMap::new()),
+            picked_files: Mutex::new(PickedFiles::default()),
             presence: Mutex::new((Instant::now(), None)),
             pairing_foreground: tokio::sync::Notify::new(),
         }
