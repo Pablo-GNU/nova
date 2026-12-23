@@ -45,7 +45,15 @@
         const date=Number(file.received_at || file.mtime || 0);
         const open = doc.createElement('button'); open.type='button'; open.className='comic-button files-file'; open.textContent=file.name;
         open.addEventListener('click',()=>openViewer(file));
-        row.append(open, item('p',`${Number(file.size || 0).toLocaleString('es-ES')} bytes · De: ${party(file.from)} · ${date ? new Date(date * 1000).toLocaleString('es-ES') : 'Sin fecha'}`));
+        row.setAttribute('role','button'); row.tabIndex=0;
+        row.addEventListener('click',event=>{ if (event?.target !== open) openViewer(file); });
+        row.addEventListener('keydown',event=>{ if ((!event.target || event.target === row) && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); openViewer(file); } });
+        const ext=(/\.([^.]+)$/.exec(file.name)?.[1] || '').toLowerCase();
+        const image=['image/png','image/jpeg','image/gif','image/webp'].includes(file.mime);
+        const kind=image?'image':ext==='pdf'?'pdf':['doc','docx','odt','rtf'].includes(ext)?'word':['xls','xlsx','ods'].includes(ext)?'excel':['ppt','pptx','odp'].includes(ext)?'powerpoint':'other';
+        const visual=image ? doc.createElement('img') : doc.createElement('span'); visual.className='files-type files-type-'+kind; visual.setAttribute('data-kind',kind);
+        if (image) { visual.src=tauri.core.convertFileSrc(file.path); visual.alt=''; } else { visual.textContent=({pdf:'PDF',word:'W',excel:'X',powerpoint:'P',other:'FILE'})[kind]; visual.setAttribute('aria-hidden','true'); }
+        row.append(open, item('p',`${Number(file.size || 0).toLocaleString('es-ES')} bytes · De: ${party(file.from)} · ${date ? new Date(date * 1000).toLocaleString('es-ES') : 'Sin fecha'}`), visual);
         el('received').append(row);
       }
       el('outgoing').replaceChildren();
