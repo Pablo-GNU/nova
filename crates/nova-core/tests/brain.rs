@@ -54,6 +54,23 @@ fn configure_refreshes_brain_routing_guidance() {
     ] {
         assert!(guidance.contains(rule), "missing routing guidance: {rule}");
     }
+    for rule in [
+        "## Files",
+        "Files you create or the user asks for reach the user only via the nova MCP tool file_send",
+        "Call file_send for every file the user should receive in the same turn you create it",
+        "to:\"control\"",
+        "to:\"node:<id>\"",
+        "path relative to the Nova brain workspace",
+        "report the actual result: sent or the error",
+        "Do not send an extra PDF or preview for a document; the core generates previews",
+        "Never write Markdown links or image syntax to local paths",
+        "mention files by file name only",
+        "The app shows delivered files with previews under your message",
+        "Do not use emoji in replies",
+        "Use file_fetch with node, path and to to get a file from a node",
+    ] {
+        assert!(guidance.contains(rule), "missing file guidance: {rule}");
+    }
     assert!(!guidance.contains("To delegate a project, use session_open"));
     assert!(guidance.contains("## Attention (pending items)"));
     assert!(guidance.contains("Never answer a question or authorization on your own"));
