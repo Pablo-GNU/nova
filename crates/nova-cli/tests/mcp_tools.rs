@@ -136,6 +136,14 @@ fn file_tool_missing_argument_and_operator_error() {
 }
 
 #[test]
+fn file_send_session_forwards_and_returns_actual_outcome() {
+    let args = json!({"to":"node:node","path":"doc.pdf","session":"agent","note":"hola"});
+    let (result, request) = run("file_send", args, Some(json!({"id":1,"ok":true,"path":"/final/doc.pdf","notified":true})));
+    assert_eq!(request.unwrap(), json!({"id":1,"actor":"mcp","op":"file","action":"send","brain_token":"test-token","to":"node:node","path":"doc.pdf","session":"agent","note":"hola"}));
+    assert_eq!(result["structuredContent"], json!({"path":"/final/doc.pdf","notified":true}));
+}
+
+#[test]
 fn email_tools_require_brain_environment() {
     for enabled in [false, true] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_nova"));

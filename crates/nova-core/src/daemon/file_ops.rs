@@ -43,9 +43,11 @@ pub(crate) async fn operator_send(shared: &Shared, state_dir: &Path, value: &ser
     if !fetch && Path::new(path).is_absolute() { return fail("Ruta fuera del espacio de Nova"); }
     if fetch && !nova_proto::valid_file_path(path) { return fail("Ruta inválida"); }
     let node = if fetch { match value["node"].as_str().filter(|s| !s.is_empty()) { Some(node) => node, None => return fail("Nodo inválido") } } else { "" };
+    if fetch && (value.get("session").is_some() || value.get("note").is_some()) { return fail("Metadatos de sesión inválidos"); }
     let session = if fetch { None } else { match value.get("session") { None | Some(serde_json::Value::Null) => None, Some(serde_json::Value::String(s)) if nova_proto::valid_file_session(s) => Some(s.clone()), _ => return fail("Sesión inválida") } };
     let mut dest_path = if session.is_some() { None } else { match value.get("dest_path") { None => None, Some(serde_json::Value::String(s)) => Some(s.clone()), _ => return fail("Ruta de destino inválida") } };
     let note = if fetch { None } else { match value.get("note") { None | Some(serde_json::Value::Null) => None, Some(serde_json::Value::String(s)) if nova_proto::valid_file_note(s) => Some(s.clone()), _ => return fail("Nota inválida") } };
+    if note.is_some() && session.is_none() { return fail("La nota requiere una sesión"); }
     let Some(destination) = value["to"].as_str() else { return fail("Destino inválido"); };
     let destinations: Vec<FileParty> = if fetch && destination == "nova" {
         vec![FileParty { kind:FilePartyKind::Core,id:None }]
@@ -93,10 +95,10 @@ pub(crate) async fn operator_send(shared: &Shared, state_dir: &Path, value: &ser
             }
             continue;
         }
-        let dir = state_dir.to_path_buf(); let work = work.clone(); let path = path.clone(); let target = to.clone(); let dest = dest_path.clone(); let session = session.clone(); let note = note.clone();
+        let dir = state_dir.to_path_buf(); let work = work.clone(); let path = path.clone(); let target = to.clone(); let dest = dest_path.clone(); let staged_session = session.clone(); let note = note.clone();
         let staged = tokio::task::spawn_blocking(move || {
             let store = crate::storage::Store::open(dir.join("core.db")).map_err(|e| e.to_string())?;
-            FileStore::new(&store, &dir).stage_local_session(&path, &work, target, dest, session, note)
+            FileStore::new(&store, &dir).stage_local_session(&path, &work, target, dest, staged_session, note)
         }).await;
         let transfer_id = match staged {
             Ok(Ok(id)) => id,
@@ -105,6 +107,14 @@ pub(crate) async fn operator_send(shared: &Shared, state_dir: &Path, value: &ser
                 errors.push(json!({"to":label,"error":error})); continue;
             }
         };
+        if session.is_some() {
+            return match tokio::time::timeout(Duration::from_secs(120), deliver_to_node(shared, state_dir, &transfer_id)).await {
+                Ok(Ok(Some(path))) => json!({"id":id,"ok":true,"path":path,"notified":true}),
+                Ok(Ok(None)) => fail("El envío ya está en curso; comprueba su estado"),
+                Ok(Err(error)) => fail(&error),
+                Err(_) => fail("Tiempo de espera agotado; comprueba el estado del envío antes de reintentar"),
+            };
+        }
         transfers.push(json!({"transfer_id":transfer_id,"to":label}));
         let shared=shared.clone(); let state_dir=state_dir.to_path_buf(); let kind=to.kind;
         tokio::spawn(async move {
@@ -321,7 +331,7 @@ async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kin
             _ => Err("invalid file result".into()),
         }
     }.await;
-    let delivered = {
+    let mut delivered = {
     let guard = shared.lock().map_err(|_| "storage unavailable".to_string())?;
     let store = FileStore::new(&guard.0, state_dir);
     match result { Ok(path) => {
@@ -348,16 +358,17 @@ async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kin
             Err(error) => Some(error.message),
         }.map(|reason| format!("Archivo entregado, pero no se pudo avisar a la sesión: {reason}"));
         let guard = shared.lock().map_err(|_| "storage unavailable".to_string())?;
-        if let Some(error) = &error { FileStore::new(&guard.0, state_dir).notification_failed(transfer_id, error)?; }
+        if let Some(error) = &error { if let Err(record_error) = FileStore::new(&guard.0, state_dir).notification_failed(transfer_id, error) { eprintln!("file notification error recording failed: {record_error}"); } }
         if offer.from.kind == FilePartyKind::Control {
             if let Some(sender) = offer.from.id.as_deref().and_then(|id| guard.7.get(id)).map(|entry| entry.sender.clone()) {
-                let status = Message::FileStatus(nova_proto::FileStatus { transfer_id:transfer_id.into(), state:"delivered".into(), path:Some(path.clone()), error });
+                let status = Message::FileStatus(nova_proto::FileStatus { transfer_id:transfer_id.into(), state:"delivered".into(), path:Some(path.clone()), error:error.clone() });
                 if let Err(error) = sender.try_send(Envelope::new("file-status", "core", None, status)) { eprintln!("file status delivery failed: {error}"); }
             }
         }
+        if let Some(error) = error { delivered = Err(error); }
     }
-    if delivered.is_ok() {
-        if let Some(id) = preview {
+    if let Some(id) = preview {
+        if delivered.is_ok() || offer.session.is_some() {
             let _ = Box::pin(deliver_to_control(shared, state_dir, &id)).await;
         }
     }

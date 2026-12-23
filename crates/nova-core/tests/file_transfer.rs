@@ -391,17 +391,18 @@ async fn operator_sends_workspace_file_to_control() {
                 Message::FileOffer(o) => { assert_eq!(o.path.as_deref(),Some("/workspace/.nova/recibidos/")); assert_eq!(o.session,None); assert_eq!(o.note,None); Message::FileAccept(FileAccept { transfer_id:o.transfer_id,offset:0 }) },
                 Message::FileChunk(c) => { bytes.extend(STANDARD.decode(&c.data).unwrap()); Message::FileAck(FileAck { transfer_id:c.transfer_id,offset:bytes.len() as u64 }) },
                 Message::FileDone(d) => Message::FileResult(FileResult { transfer_id:d.transfer_id,ok:true,path:Some("/workspace/.nova/recibidos/doc.pdf".into()),error:None }),
+                Message::SessionSend(s) => { assert_eq!(s.session,"brain-session"); assert!(s.message.contains("Nota: hola")); Message::SessionSendResult(SessionSendResult { accepted:true }) },
                 _ => continue,
             };
-            let done=matches!(reply,Message::FileResult(_)); node.send(&Envelope::new("reply","node",Some(envelope.id),reply)).await.unwrap(); if done { return (bytes,node); }
+            let done=matches!(reply,Message::SessionSendResult(_)); node.send(&Envelope::new("reply","node",Some(envelope.id),reply)).await.unwrap(); if done { return (bytes,node); }
         }
     });
     let mut socket=tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
     let request=serde_json::json!({"id":70,"op":"file","actor":"mcp","action":"send","to":"node:node","path":"doc.pdf","dest_path":"/untrusted","session":"brain-session","note":"hola","brain_token":token});
     socket.write_all(format!("{request}\n").as_bytes()).await.unwrap(); let mut line=String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
     let response:serde_json::Value=serde_json::from_str(&line).unwrap(); assert_eq!(response["ok"],true,"{response}");
-    let session_id=response["transfers"][0]["transfer_id"].as_str().unwrap();
-    let metadata:(String,String)=db.query_row("SELECT session,note FROM file_transfers WHERE id=?1",[session_id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap(); assert_eq!(metadata,("brain-session".into(),"hola".into()));
+    assert_eq!(response["path"], "/workspace/.nova/recibidos/doc.pdf"); assert_eq!(response["notified"], true);
+    let metadata:(String,String)=db.query_row("SELECT session,note FROM file_transfers WHERE session='brain-session'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap(); assert_eq!(metadata,("brain-session".into(),"hola".into()));
     let (received,mut node)=session_receiver.await.unwrap(); assert_eq!(received,b"hello");
     let mut socket=tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock")).await.unwrap();
     let request=serde_json::json!({"id":8,"op":"file","actor":"mcp","action":"fetch","node":"node","path":"/source/doc.pdf","to":"nova","brain_token":token});

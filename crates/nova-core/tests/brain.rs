@@ -56,6 +56,7 @@ fn configure_refreshes_brain_routing_guidance() {
     }
     for rule in [
         "## Files",
+        "To deliver a file to an agent session on a node, first use session_list on that node, then file_send with to:\"node:<id>\", session:<id> and an optional note; report the actual result.",
         "Files you create or the user asks for reach the user only via the nova MCP tool file_send",
         "Call file_send for every file the user should receive in the same turn you create it",
         "to:\"control\"",
