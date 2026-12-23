@@ -8,11 +8,9 @@ EnvironmentFile=%h/.config/nova/core.env
 ExecStart=%h/.local/bin/nova-core serve --state-dir %h/.local/state/nova-core --listen ${NOVA_LISTEN}
 Restart=on-failure
 RestartSec=5s
+# bwrap needs user namespaces. In user units, systemd mount sandboxing uses a
+# user namespace, blocking nested bwrap on Ubuntu with apparmor_restrict_unprivileged_userns.
 NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=%h/.local/state/nova-core
-PrivateTmp=yes
 # bwrap needs netlink to set up the sandbox loopback (MCP locales y vistas previas de Office)
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 UMask=0077

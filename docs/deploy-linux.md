@@ -2,7 +2,7 @@
 
 This slice uses **user** units for both daemons, as in design §9. Run core as the homelab operator (e.g. `nova`); the operator socket is private to that UID. Run each client as the desktop user whose files and commands it must access: a client can execute commands and read/write files with all that user's permissions. Only approve trusted cores and clients. The units use fixed `~/.local/state/nova-core` and `~/.local/state/nova-client`, even if `XDG_STATE_HOME` is set; pass `--state-dir` to manual CLI commands when necessary.
 
-The core unit protects the rest of the filesystem, while allowing writes to its state directory. The installer creates that directory mode 0700; core refuses group/other access and creates `operator.sock` mode 0600, checking that each peer UID matches its own. Do not share that socket or relax the directory permissions. `ProtectHome=read-only` leaves the state directory writable via `ReadWritePaths`. The client intentionally has no filesystem sandbox: it must perform requested operations as its user.
+The core unit has no systemd filesystem sandbox: user-unit mount sandboxing uses a user namespace, which blocks nested bwrap on Ubuntu with `apparmor_restrict_unprivileged_userns` enabled. This allows bwrap to run Office previews and local MCP sandboxes. The installer creates the core state directory mode 0700; core refuses group/other access and creates `operator.sock` mode 0600, checking that each peer UID matches its own. Do not share that socket or relax the directory permissions. The client intentionally has no filesystem sandbox: it must perform requested operations as its user.
 
 ## Homelab core
 
