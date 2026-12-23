@@ -43,10 +43,9 @@
       for (const file of received.filter(f=>!(f.from?.kind === 'core' && /\.vista-previa\.pdf$/i.test(f.name))).slice().sort((a,b)=>(b.received_at || b.mtime || 0)-(a.received_at || a.mtime || 0))) {
         const row=item('section','','files-card');
         const date=Number(file.received_at || file.mtime || 0);
-        const open = doc.createElement('button'); open.type='button'; open.className='comic-button files-file'; open.textContent=file.name;
-        open.addEventListener('click',()=>openViewer(file));
+        const open = item('strong',file.name,'files-file');
         row.setAttribute('role','button'); row.tabIndex=0;
-        row.addEventListener('click',event=>{ if (event?.target !== open) openViewer(file); });
+        row.addEventListener('click',()=>openViewer(file));
         row.addEventListener('keydown',event=>{ if ((!event.target || event.target === row) && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); openViewer(file); } });
         const ext=(/\.([^.]+)$/.exec(file.name)?.[1] || '').toLowerCase();
         const image=['image/png','image/jpeg','image/gif','image/webp'].includes(file.mime);

@@ -61,6 +61,14 @@ function renderMessage(item, text, attachments = []) {
     } else {
       if (!chip) { chip = document.createElement('span'); chip.className = 'message-attachment'; chip.textContent = record.name; }
       if (isImage) { icon = document.createElement('span'); icon.className = 'message-attachment-icon'; icon.setAttribute('aria-hidden', 'true'); chip.append(icon); chip.title = 'Vista previa no disponible en este dispositivo'; }
+      else if (path) {
+        icon = document.createElement('span'); icon.className = 'message-file-icon'; icon.setAttribute('aria-hidden', 'true');
+        const ext = (record.name.split('.').pop() || '').toLowerCase();
+        icon.textContent = ext === 'pdf' ? 'PDF' : ['doc','docx','odt','rtf'].includes(ext) ? 'W' : ['xls','xlsx','ods'].includes(ext) ? 'X' : ['ppt','pptx','odp'].includes(ext) ? 'P' : 'FILE';
+        chip.append(icon); chip.setAttribute('role','button'); chip.tabIndex=0;
+        const open = () => Promise.resolve(window.filesView).then(view => view?.openViewer({name:record.name,path,mime}));
+        chip.addEventListener('click',open); chip.addEventListener('keydown',event=>{ if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); } });
+      }
       list.append(chip);
       if (isImage) fetchPreview();
     }

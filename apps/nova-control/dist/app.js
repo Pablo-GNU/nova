@@ -33,6 +33,47 @@ let connectionState = 'Conectando';
 let syncRequested = false, syncing = false;
 let conversations = null, attachments = null, currentConversationId = null;
 const attachmentNames = new Map();
+const receivedAttachmentsKey = 'nova-received-attachments';
+let receivedFiles = [];
+function receivedMappings() {
+  try { const data = JSON.parse(localStorage.getItem(receivedAttachmentsKey) || '[]'); return Array.isArray(data) ? data.filter(x => x && typeof x.conversation === 'string' && typeof x.message === 'string' && Array.isArray(x.paths)).slice(-200) : []; } catch (_) { return []; }
+}
+function messageKey(text) {
+  let hash = 2166136261;
+  for (const char of String(text)) { hash ^= char.codePointAt(0); hash = Math.imul(hash, 16777619); }
+  return (hash >>> 0).toString(16) + ':' + String(text).length;
+}
+function assignReceived(all) {
+  const conversation = currentConversationId;
+  if (!conversation) return new Map();
+  const messages = all.filter(t => t.assistant).map(t => ({turn:t, key:messageKey(t.assistant)}));
+  const mappings = receivedMappings();
+  const files = receivedFiles.filter(f => f && f.from?.kind === 'core' && typeof f.name === 'string' && typeof f.path === 'string' && !/\.vista-previa\.pdf$/i.test(f.name));
+  let changed = false;
+  for (const file of files) {
+    const existing = mappings.find(m => m.paths.includes(file.path));
+    if (existing && existing.conversation !== conversation) continue;
+    const escaped = file.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp('(^|[^\\p{L}\\p{N}_])' + escaped + '(?=$|[^\\p{L}\\p{N}_.-])', 'u');
+    const named = messages.slice().reverse().find(m => pattern.test(m.turn.assistant));
+    const seconds = Number(file.received_at || file.mtime || 0);
+    const nearby = seconds && (!existing || !messages.some(m => m.key === existing.message)) ? messages.slice().reverse().find(m => m.turn.assistantAt && Math.abs(m.turn.assistantAt / 1000 - seconds) <= 120) : null;
+    const target = named || (existing && messages.find(m => m.key === existing.message)) || nearby;
+    if (!target || (existing && existing.message === target.key)) continue;
+    if (existing) { existing.paths = existing.paths.filter(p => p !== file.path); changed = true; }
+    let entry = mappings.find(m => m.conversation === conversation && m.message === target.key);
+    if (!entry) { entry = {conversation, message:target.key, paths:[]}; mappings.push(entry); }
+    if (!entry.paths.includes(file.path)) { entry.paths.push(file.path); changed = true; }
+  }
+  const clean = mappings.filter(m => m.paths.length).slice(-200);
+  if (changed) { try { localStorage.setItem(receivedAttachmentsKey, JSON.stringify(clean)); } catch (_) {} }
+  const byMessage = new Map();
+  for (const m of messages) {
+    const entry = clean.find(x => x.conversation === conversation && x.message === m.key);
+    byMessage.set(m.turn, entry ? entry.paths.map(p => files.find(f => f.path === p)).filter(Boolean) : []);
+  }
+  return byMessage;
+}
 const seenAsks = new Set(), asksByAttention = new Map(), resolvedAttention = new Set();
 function attentionChanged(value) {
   const item = value && value.item;
@@ -138,6 +179,7 @@ async function mutateConversation(name, args) {
     if (!snapshot || !Array.isArray(snapshot.messages) || !Number.isSafeInteger(snapshot.transcript_version)) throw new Error('Respuesta de conversación inválida');
     turns.clear(); ownIds.clear(); attachmentNames.clear(); runningId = null; lastVersion = -1;
     seenAsks.clear(); asksByAttention.clear();
+    currentConversationId = snapshot.id || null;
     restoreMessages(snapshot.messages);
     lastVersion = snapshot.transcript_version;
     applied = true;
@@ -171,10 +213,12 @@ async function refreshConversation() {
       if (changingConversation) { syncRequested = true; break; }
       if (Number.isSafeInteger(snapshot.transcript_version) && snapshot.transcript_version < lastVersion) { syncRequested = true; continue; }
       seenAsks.clear(); asksByAttention.clear();
+      const previousConversationId = currentConversationId;
+      currentConversationId = snapshot.conversation_id || null;
       restoreMessages(snapshot.messages || []);
       lastVersion = snapshot.transcript_version;
       conversationUncertain = snapshot.conversation_uncertain === true;
-      if (currentConversationId !== (snapshot.conversation_id || null)) {
+      if (previousConversationId !== (snapshot.conversation_id || null)) {
         if (attachments?.hasItems()) attachments.clear();
         attachmentNames.clear();
       }
@@ -383,13 +427,14 @@ function latestVisibleTurn(all) {
 function renderAll(followUserId = null) {
   Comic.resetConversation();
   const all = [...turns.values()];
+  const novaAttachments = assignReceived(all);
   const last = latestVisibleTurn(all);
   for (const t of all) {
     if (t.user) Comic.addHistory({who: 'user', attachments: t.attachments, text: t.own && t.status === 'queued' ? t.user + '\n⏳ en cola (' + t.position + ')' : t.user, ...(t.id === followUserId ? {followAfterLayout: true} : {})});
     if (t.assistant || (t.asks && t.asks.length)) {
       const asks = t.asks && t.asks.length ? {asks: t.asks, onAnswer: answerAsk} : {};
-      if (t === last) Comic.setCurrent({text: t.assistant || '', streaming: t.status === 'running', ping: t.origin === 'push', ...asks});
-      else Comic.addHistory({who: 'nova', text: t.assistant || '', ...asks});
+      if (t === last) Comic.setCurrent({text: t.assistant || '', attachments: novaAttachments.get(t) || [], streaming: t.status === 'running', ping: t.origin === 'push', ...asks});
+      else Comic.addHistory({who: 'nova', text: t.assistant || '', attachments: novaAttachments.get(t) || [], ...asks});
     }
   }
   Comic.setState(runningId ? 'speaking' : 'idle');
@@ -398,9 +443,10 @@ function chatEvent(value) {
   const result = upsert(value);
   if (!result) return;
   const {turn, changed} = result;
+  if (turn && ['delta','final'].includes(value.kind)) turn.assistantAt = Date.now();
   const last = latestVisibleTurn([...turns.values()]);
   if (value.kind === 'delta' && turn === last && !changed) {
-    Comic.setCurrent({text: turn.assistant, streaming: true, ping: turn.origin === 'push', ...(turn.asks && turn.asks.length ? {asks: turn.asks, onAnswer: answerAsk} : {})});
+    Comic.setCurrent({text: turn.assistant, streaming: true, attachments: assignReceived([...turns.values()]).get(turn) || [], ping: turn.origin === 'push', ...(turn.asks && turn.asks.length ? {asks: turn.asks, onAnswer: answerAsk} : {})});
     Comic.setState('speaking');
   } else if (changed || value.kind === 'delta') renderAll();
   controls();
@@ -443,6 +489,10 @@ async function init() {
     else if (changingConversation) mutationEvents.push([handler, payload]);
     else handler(payload);
   }
+  let filesRevision = 0;
+  await listen('files-received-changed', event => { filesRevision++; receivedFiles = Array.isArray(event.payload) ? event.payload : []; if (initialSnapshotReady) renderAll(); });
+  const fileRevision = filesRevision;
+  void invoke('files_received').then(files => { if (fileRevision === filesRevision) { receivedFiles = Array.isArray(files) ? files : []; if (initialSnapshotReady) renderAll(); } }).catch(() => {});
   await listen('voice-state', event => voiceState(event.payload));
   await listen('chat-event', event => receive(chatEvent, event.payload));
   await listen('nova-push', event => receive(pushEvent, event.payload));
@@ -454,6 +504,7 @@ async function init() {
   const snapshot = await invoke('bridge_snapshot');
   conversationUncertain = snapshot.conversation_uncertain === true;
   const versioned = Number.isSafeInteger(snapshot.transcript_version);
+  currentConversationId = snapshot.conversation_id || null;
   if (snapshot.messages && (versioned || (versions[0] === 0 && transcriptEvents === 0))) restoreMessages(snapshot.messages);
   lastVersion = versioned ? snapshot.transcript_version : -1;
   loading = false;

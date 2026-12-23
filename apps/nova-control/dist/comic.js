@@ -286,7 +286,10 @@ function addHistory({who, text, attachments = [], asks, onAnswer, followAfterLay
   if (who === 'user') span.textContent = text;
   else span.innerHTML = renderMarkdown(text);
   item.append(svg, span);
-  if (who === 'user' && typeof window !== 'undefined' && window.Attachments?.renderMessage) span.textContent = window.Attachments.renderMessage(item, text, attachments);
+  if (typeof window !== 'undefined' && window.Attachments?.renderMessage) {
+    if (who === 'user') span.textContent = window.Attachments.renderMessage(item, text, attachments);
+    else if (attachments.length) window.Attachments.renderMessage(item, '', attachments);
+  }
   history.append(item);
   if (asks && asks.length) attachAsks(item, asks, onAnswer);
   relayout();
@@ -299,7 +302,7 @@ function addHistory({who, text, attachments = [], asks, onAnswer, followAfterLay
     requestAnimationFrame(() => { if (history === target) target.scrollTop = target.scrollHeight; });
   }
 }
-function setCurrent({text = '', streaming = false, ping = false, options = [], asks = [], onAnswer}) {
+function setCurrent({text = '', streaming = false, ping = false, options = [], attachments = [], asks = [], onAnswer}) {
   requireFrame();
   if (!current.isConnected) stage.append(current);
   const span = current.querySelector(':scope > span');
@@ -308,6 +311,9 @@ function setCurrent({text = '', streaming = false, ping = false, options = [], a
   const previousScrollTop = span.scrollTop;
   currentStreaming = Boolean(streaming);
   span.innerHTML = renderMarkdown(text);
+  const oldAttachments = current.querySelector('.message-attachments');
+  if (oldAttachments) oldAttachments.remove();
+  if (attachments.length && typeof window !== 'undefined' && window.Attachments?.renderMessage) window.Attachments.renderMessage(current, '', attachments);
   current.classList.toggle('streaming', Boolean(streaming));
   let sticker = current.querySelector('.burst');
   if (ping && !sticker) {

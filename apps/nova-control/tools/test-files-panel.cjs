@@ -61,14 +61,14 @@ const flush=()=>new Promise(resolve=>setImmediate(resolve));
   events['files-received-changed']({payload:received.slice()});
   for (const [name, kind] of [['image.JPG','image'],['guide.pdf','pdf'],['report.docx','word'],['missing.xlsx','excel'],['missing.pptx','powerpoint'],['plain.xyz','other']]) {
     const row=elements['files-received'].children.find(row=>row.children[0].textContent===name);
-    assert(row, name); assert.equal(row.role,'button'); assert.equal(row.tabIndex,0);
+    assert(row, name); assert.equal(row.role,'button'); assert.equal(row.tabIndex,0); assert.notEqual(row.children[0].tag,'button');
     const visual=row.children.find(child=>child.className?.includes('files-type'));
     assert(visual, name); assert.equal(visual['data-kind'],kind);
     if (kind==='image') assert.equal(visual.src,'asset:/files/image.JPG');
     row.handlers.click(); assert.equal(elements['files-viewer-title'].textContent,name);
     row.handlers.keydown({key:'Enter',preventDefault(){}}); assert.equal(elements['files-viewer-title'].textContent,name);
   }
-  const click=name=>{ const row=elements['files-received'].children.find(row=>row.children[0].textContent===name); assert(row,name); row.children[0].handlers.click(); };
+  const click=name=>{ const row=elements['files-received'].children.find(row=>row.children[0].textContent===name); assert(row,name); row.handlers.click(); };
   assert(!elements['files-received'].children.some(row=>row.children[0].textContent==='report.vista-previa.pdf'));
   click('image.JPG'); assert.equal(elements['files-viewer'].hidden,false); assert.equal(elements['files-viewer-content'].children[0].tag,'img'); assert.equal(elements['files-viewer-content'].children[0].src,'asset:/files/image.JPG');
   elements['files-viewer-download'].handlers.click(); await flush(); assert.deepEqual(calls.filter(([name])=>name==='file_save_as').map(([,args])=>args.path),['/files/image.JPG']);
