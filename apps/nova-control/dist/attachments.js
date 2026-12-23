@@ -1,5 +1,7 @@
 (() => {
 const storageKey = 'nova-sent-images';
+const messageOpeners = new WeakMap();
+function openMessageFile(item, name) { messageOpeners.get(item)?.get(name)?.(); }
 const imageMime = name => ({png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp'})[(name.split('.').pop() || '').toLowerCase()];
 function saved() {
   try { const data = JSON.parse(window.localStorage.getItem(storageKey) || '[]'); return Array.isArray(data) ? data.filter(x => x && typeof x.name === 'string' && typeof x.path === 'string').slice(-200) : []; } catch (_) { return []; }
@@ -29,6 +31,8 @@ function renderMessage(item, text, attachments = []) {
       if (!records.some(x => x.name === entry.name) && lines.some(line => new RegExp('(?:^|[/\\\\\\s,:])' + escaped + '(?=\\s*(?:\\(|,|\\]))').test(line))) records.push({id:entry.id,name:entry.name,path:entry.path});
     }
   }
+  const openers = new Map();
+  messageOpeners.set(item, openers);
   for (const record of records) {
     const cached = data.slice().reverse().find(x => record.id ? x.id === record.id : !record.remote_path && x.name === record.name);
     const path = record.local_path || record.path || cached?.path, mime = record.mime || imageMime(record.name);
@@ -71,6 +75,8 @@ function renderMessage(item, text, attachments = []) {
     if (isImage && path) { visual.addEventListener('load', () => { void touch(path).catch(() => {}); }); visual.addEventListener('error', () => imageError(path, true)); }
     if (isImage && !path && record.remote_path) void fetchPreview().then(result => { if (result) showImage(result); });
     const open = () => { void (localPath ? (record.path && !record.local_path && !record.remote_path ? Promise.resolve(localPath) : touch(localPath).catch(() => { localPath = null; pending = null; return fetchPreview(); })) : fetchPreview()).then(result => { if (result) return Promise.resolve(window.filesView).then(view => view?.openViewer({name:record.name,path:result,mime})); row.title = 'Vista previa no disponible en este dispositivo'; }); };
+    const basename = record.name.split(/[/\\]/).pop();
+    if (!openers.has(basename)) openers.set(basename, open);
     row.addEventListener('click', open); row.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); } });
   }
   if (records.length) item.append(list);
@@ -142,5 +148,5 @@ function create({conversation, changed}) {
     clear() { entries = []; status.textContent = ''; render(); },
   };
 }
-window.Attachments = {create, renderMessage};
+window.Attachments = {create, renderMessage, openMessageFile};
 })();

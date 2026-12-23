@@ -1,11 +1,21 @@
 (() => {
 // Escape before introducing the small set of markup elements supported by Nova.
-function renderMarkdown(text) {
-  const escaped = String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+function renderMarkdown(text, attachments = []) {
+  const escape = value => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;')
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-  const inline = line => line.replace(/`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g,
-    (_, code, bold, italic) => code !== undefined ? `<code>${code}</code>` :
-      bold !== undefined ? `<strong>${bold}</strong>` : `<em>${italic}</em>`);
+  const escaped = escape(text);
+  const names = new Set(attachments.map(file => escape((typeof file === 'string' ? file : file?.name) || '').split(/[/\\]/).pop()));
+  const inline = line => line.replace(/`([^`\n]+)`|!?\[([^\]\n]*)\]\(([^)\n]*)\)|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g,
+    (_, code, label, target, bold, italic) => {
+      if (code !== undefined) return `<code>${code}</code>`;
+      if (label !== undefined) {
+        label = label.replace(/[\p{Extended_Pictographic}\p{Variation_Selector}]/gu, '');
+        const name = target.split(/[/\\]/).pop();
+        if (!/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(target) && name && names.has(name)) return `<a class="file-link" data-file="${name}" role="link" tabindex="0">${label}</a>`;
+        return label;
+      }
+      return bold !== undefined ? `<strong>${bold}</strong>` : `<em>${italic}</em>`;
+    });
   let result = '', list = null, previousText = false;
   const lines = escaped.split('\n');
   // Split on pipes outside code spans; escaping has already happened above.
@@ -297,7 +307,7 @@ function addHistory({who, text, attachments = [], asks, onAnswer, followAfterLay
   svg.append(path);
   const span = document.createElement('span');
   if (who === 'user') span.textContent = text;
-  else span.innerHTML = renderMarkdown(text);
+  else { span.innerHTML = renderMarkdown(text, attachments); bindFileLinks(span, item); }
   item.append(svg, span);
   if (typeof window !== 'undefined' && window.Attachments?.renderMessage) {
     if (who === 'user') span.textContent = window.Attachments.renderMessage(item, text, attachments);
@@ -315,6 +325,16 @@ function addHistory({who, text, attachments = [], asks, onAnswer, followAfterLay
     requestAnimationFrame(() => { if (history === target) target.scrollTop = target.scrollHeight; });
   }
 }
+function bindFileLinks(span, item) {
+  const open = event => {
+    const link = event.target.closest?.('a.file-link');
+    if (!link || !span.contains(link)) return;
+    event.preventDefault();
+    window.Attachments?.openMessageFile?.(item, link.dataset.file);
+  };
+  span.onclick = open;
+  span.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') open(event); };
+}
 function setCurrent({text = '', streaming = false, ping = false, options = [], attachments = [], asks = [], onAnswer}) {
   requireFrame();
   if (!current.isConnected) stage.append(current);
@@ -323,7 +343,8 @@ function setCurrent({text = '', streaming = false, ping = false, options = [], a
   const scrollToBottom = following && (streaming || currentStreaming);
   const previousScrollTop = span.scrollTop;
   currentStreaming = Boolean(streaming);
-  span.innerHTML = renderMarkdown(text);
+  span.innerHTML = renderMarkdown(text, attachments);
+  bindFileLinks(span, current);
   const oldAttachments = current.querySelector('.message-attachments');
   if (oldAttachments) oldAttachments.remove();
   if (attachments.length && typeof window !== 'undefined' && window.Attachments?.renderMessage) window.Attachments.renderMessage(current, '', attachments);

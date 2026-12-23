@@ -50,6 +50,8 @@ vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname, '../dist
   const image = message.children[0].children[0].children[0]; assert.equal(image.src,'asset:/files/enviados/image-id-foto.png');
   image.handlers.load(); assert(calls.some(([name,args])=>name==='attachment_preview' && args.path==='/files/enviados/image-id-foto.png'));
   message.children[0].children[0].handlers.click(); await new Promise(r=>setImmediate(r)); assert.equal(opened[0].path,'/files/enviados/image-id-foto.png');
+  window.Attachments.openMessageFile(message, 'foto.png'); await new Promise(r=>setImmediate(r)); assert.equal(opened.at(-1).path, '/files/enviados/image-id-foto.png');
+  opened.pop();
   const raw = '[Adjuntos: attachments/conversation-id/wallhaven-48m6ky.jpg (image/jpeg, 217431)]';
   const uncached = new Element();
   assert.equal(window.Attachments.renderMessage(uncached, raw, []), '');

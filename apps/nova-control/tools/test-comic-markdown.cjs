@@ -8,7 +8,7 @@ assert.equal(typeof render, 'function');
 assert.equal(render('**bold** and *italic* and `code`'), '<strong>bold</strong> and <em>italic</em> and <code>code</code>');
 assert.equal(render('<img src=x onerror=alert(1)> & "x"'), '&lt;img src=x onerror=alert(1)&gt; &amp; &quot;x&quot;');
 assert.equal(render('one\ntwo\n- first\n- second\n1. third\n2. fourth'), 'one<br>two<ul><li>first</li><li>second</li></ul><ol><li>third</li><li>fourth</li></ol>');
-assert.equal(render('[link](https://example.com)'), '[link](https://example.com)');
+assert.equal(render('[link](https://example.com)'), 'link');
 assert.equal(render('`**literal**`'), '<code>**literal**</code>');
 assert.equal(render('- one\nafter\nnext'), '<ul><li>one</li></ul>after<br>next');
 assert.equal(render('| Nodo | Estado |\n| :--- | ---: |\n| **uno** | `a|b` |'), '<table><thead><tr><th style="text-align:left"> Nodo </th><th style="text-align:right"> Estado </th></tr></thead><tbody><tr><td style="text-align:left"> <strong>uno</strong> </td><td style="text-align:right"> <code>a|b</code> </td></tr></tbody></table>');
