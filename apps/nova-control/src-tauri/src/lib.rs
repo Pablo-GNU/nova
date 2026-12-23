@@ -391,6 +391,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             std::fs::create_dir_all(app.path().app_data_dir()?.join("files"))?;
+            bridge::prune_previews_at_startup(app.handle());
             #[cfg(windows)]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;

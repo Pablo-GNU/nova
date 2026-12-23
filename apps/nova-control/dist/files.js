@@ -70,7 +70,7 @@
         if (file.conversation) details.push(`Conversación: ${file.conversation}`);
         if (file.created_at || file.date) details.push(new Date(Number(file.created_at || file.date) * 1000).toLocaleString('es-ES'));
         if (details.length) row.append(item('p',details.join(' · ')));
-        if (file.local_path && /\.(png|jpe?g|gif|webp)$/i.test(file.name || '')) { const image=doc.createElement('img'); image.src=tauri.core.convertFileSrc(file.local_path); image.alt=file.name; image.className='files-thumbnail'; row.append(image); }
+        if (file.local_path && /\.(png|jpe?g|gif|webp)$/i.test(file.name || '')) { const image=doc.createElement('img'); image.src=tauri.core.convertFileSrc(file.local_path); image.alt=file.name; image.className='files-thumbnail'; image.addEventListener('load',()=>{ void invoke('attachment_preview',{path:file.local_path}).catch(()=>{}); }); image.addEventListener('error',()=>{ image.hidden=true; }); row.append(image); }
         if (file.error) row.append(item('p',file.error));
         el('outgoing').append(row);
       }
@@ -82,6 +82,7 @@
     }
     function openViewer(file) {
       if (deleting) return;
+      void invoke('attachment_preview',{path:file.path}).catch(()=>{});
       viewed=file; el('viewer-title').textContent=file.name; el('viewer-status').textContent='';
       const content=el('viewer-content'); content.replaceChildren();
       const ext=(/\.([^.]+)$/.exec(file.name)?.[1] || '').toLowerCase();

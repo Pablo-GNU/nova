@@ -53,14 +53,24 @@ function renderMessage(item, text, attachments = []) {
       if (!pending) pending = window.__TAURI__.core.invoke('attachment_preview', {path:record.remote_path}).then(result => { localPath = result; row.title = ''; return result; }).catch(() => { row.title = 'Vista previa no disponible en este dispositivo'; return null; });
       return pending;
     }
+    function touch(src) { void window.__TAURI__.core.invoke('attachment_preview', {path:src}).catch(() => {}); }
+    function showIcon() {
+      const icon = document.createElement('span'); icon.className = visual.className; icon.textContent = 'IMG'; icon.setAttribute('aria-hidden', 'true');
+      row.replaceChildren(icon, details, action);
+    }
+    function imageError(src, retry) {
+      localPath = null; row.title = 'Vista previa no disponible en este dispositivo'; showIcon();
+      if (retry && record.remote_path) { pending = null; void fetchPreview().then(result => { if (result && result !== src) showImage(result); }); }
+    }
     function showImage(src) {
       const image = document.createElement('img'); image.className = visual.className; image.src = window.__TAURI__.core.convertFileSrc(src); image.alt = '';
-      image.addEventListener('error', () => { localPath = null; row.title = 'Vista previa no disponible en este dispositivo'; if (record.remote_path) { pending = null; void fetchPreview().then(result => { if (result && result !== src) showImage(result); }); } });
+      image.addEventListener('load', () => touch(src));
+      image.addEventListener('error', () => imageError(src, false));
       row.replaceChildren(image, details, action);
     }
-    if (isImage && path) visual.addEventListener('error', () => { localPath = null; row.title = 'Vista previa no disponible en este dispositivo'; if (record.remote_path) void fetchPreview().then(result => { if (result) showImage(result); }); });
+    if (isImage && path) { visual.addEventListener('load', () => touch(path)); visual.addEventListener('error', () => imageError(path, true)); }
     if (isImage && !path && record.remote_path) void fetchPreview().then(result => { if (result) showImage(result); });
-    const open = () => { void (localPath ? Promise.resolve(localPath) : fetchPreview()).then(result => { if (result) return Promise.resolve(window.filesView).then(view => view?.openViewer({name:record.name,path:result,mime})); row.title = 'Vista previa no disponible en este dispositivo'; }); };
+    const open = () => { void (localPath ? Promise.resolve(localPath) : fetchPreview()).then(result => { if (result) { touch(result); return Promise.resolve(window.filesView).then(view => view?.openViewer({name:record.name,path:result,mime})); } row.title = 'Vista previa no disponible en este dispositivo'; }); };
     row.addEventListener('click', open); row.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); } });
   }
   if (records.length) item.append(list);

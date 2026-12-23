@@ -44,4 +44,16 @@ for (const count of [1, 3, 20]) {
     assert.equal(history.scrollTop, history.scrollHeight - viewport, 'new entries scroll to bottom');
   }
 }
-console.log('history geometry: 3 entry counts passed');
+// A four-attachment balloon must fit above the composer and keep overflow in its content.
+const fitSource = js.slice(js.indexOf('function fitCurrentBalloon('), js.indexOf('function draw('));
+const fit = {getComputedStyle: () => ({lineHeight:'20',paddingTop:'0',paddingBottom:'0'})};
+vm.runInNewContext(fitSource, fit);
+const content = {style:{height:'200px'}, scrollHeight:200, clientHeight:200, scrollTop:0};
+const balloon = {style:{}, querySelector:()=>content, getBoundingClientRect:()=>({height:228})};
+fit.fitCurrentBalloon(balloon, 180);
+assert.equal(content.style.height, '140px');
+assert.equal(balloon.style.maxHeight, '180px');
+assert(content.scrollHeight > parseFloat(content.style.height), 'four rows remain scrollable');
+assert.match(css, /\.balloon \.message-file-icon\{[^}]*width:36px;height:36px/);
+assert.match(css, /\.balloon \.message-file-details\{[^}]*white-space:nowrap/);
+console.log('history geometry: 3 entry counts and compact balloon passed');

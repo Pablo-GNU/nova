@@ -103,6 +103,14 @@ button{cursor:pointer!important}
 .platform-mobile .settings-persona label{min-height:44px}
 .platform-mobile .settings-switch{min-height:44px;width:60px}
 #chat-attach{position:relative;z-index:2;margin:0 12px 10px 15px;padding:4px 8px;border:3px solid var(--ink);background:var(--accent);color:var(--ink);box-shadow:3px 3px 0 var(--ink);font-weight:900}#chat-attach:disabled{opacity:.55}.attachment-list{position:relative;z-index:2;display:flex;flex-wrap:wrap;gap:5px;margin:0 12px 4px 15px}.attachment-list:empty{display:none}.attachment-chip,.message-attachment{display:inline-flex;align-items:center;gap:4px;padding:3px 5px;border:2px solid var(--ink);background:var(--paper);font:700 12px system-ui;overflow-wrap:anywhere}.attachment-chip{flex-wrap:wrap;max-width:100%}.attachment-chip progress{width:55px;height:9px;accent-color:var(--accent)}.attachment-chip button{border:2px solid var(--ink);background:var(--hot);font-weight:900}.attachment-error{flex-basis:100%;color:#9a1600}.attachment-status:not(:empty){position:relative;z-index:2;display:block;margin:0 12px 8px 15px;font-weight:700;color:#9a1600}.message-attachments{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}.platform-mobile #chat-attach{min-height:44px}
+.balloon .message-attachments{gap:4px}
+.balloon .message-attachment{height:44px;gap:6px;padding:2px;box-shadow:none}
+.balloon .message-file-icon{width:36px;height:36px}
+.balloon .message-file-details{display:flex;flex-direction:row;gap:0;white-space:nowrap;overflow:hidden}
+.balloon .message-file-name{flex:0 1 auto;min-width:0}
+.balloon .message-file-meta{flex:0 0 auto;white-space:nowrap}
+.balloon .message-file-meta::before{content:' · '}
+.balloon .message-file-action{padding:2px 4px;font-size:10px}
 .platform-mobile #pairing{padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
 .comic-dropdown{position:relative;min-width:0;width:min(60%,260px)}.settings-panel .comic-dropdown>button{width:100%;text-align:left;overflow-wrap:anywhere;background:var(--paper)}.settings-panel .comic-dropdown>button:after{content:' ▾';float:right}.settings-panel .comic-dropdown>button:disabled{opacity:.55}.comic-dropdown-list{position:absolute;z-index:10;right:0;top:calc(100% + 4px);width:100%;max-height:220px;overflow:auto;background:var(--paper);border:3px solid var(--ink);box-shadow:4px 4px 0 var(--ink);scrollbar-width:thin;scrollbar-color:var(--accent) var(--ink)}.comic-dropdown-option{padding:7px;overflow-wrap:anywhere;cursor:pointer!important;font-weight:800}.comic-dropdown-option.active,.comic-dropdown-option:hover{background:var(--accent)}.comic-dropdown-option[aria-selected=true]{text-decoration:underline}.comic-dropdown-group{padding:5px 7px;background:var(--ink);color:var(--paper);font:900 12px system-ui}
 

@@ -89,6 +89,56 @@ fn files_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("files"))
 }
 
+const PREVIEW_MAX_BYTES: u64 = 500 * 1024 * 1024;
+const PREVIEW_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+static PRUNE_LOCK: Mutex<()> = Mutex::new(());
+
+fn prune_dir_set(dirs: &[PathBuf], max_bytes: u64, max_age: std::time::Duration, now: std::time::SystemTime) -> (usize, u64) {
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in dirs {
+        if !std::fs::symlink_metadata(dir).map(|m| m.is_dir()).unwrap_or(false) { continue; }
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !seen.insert(path.clone()) { continue; }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if !meta.file_type().is_file() { continue; }
+            let Ok(modified) = meta.modified() else { continue };
+            files.push((modified, path, meta.len()));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut total: u64 = files.iter().fold(0u64, |sum, file| sum.saturating_add(file.2));
+    let (mut removed, mut bytes) = (0, 0u64);
+    for (modified, path, size) in files {
+        let expired = now.duration_since(modified).map(|age| age > max_age).unwrap_or(false);
+        if !expired && total <= max_bytes { continue; }
+        if std::fs::symlink_metadata(&path).map(|m| m.file_type().is_file()).unwrap_or(false) && std::fs::remove_file(&path).is_ok() {
+            removed += 1; bytes = bytes.saturating_add(size); total = total.saturating_sub(size);
+        }
+    }
+    (removed, bytes)
+}
+
+fn prune_previews(root: &std::path::Path) {
+    let _guard = PRUNE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    prune_dir_set(&[root.join("enviados"), root.join("cache")], PREVIEW_MAX_BYTES, PREVIEW_MAX_AGE, std::time::SystemTime::now());
+}
+
+pub fn prune_previews_at_startup(app: &tauri::AppHandle) {
+    if let Ok(root) = files_dir(app) { tauri::async_runtime::spawn_blocking(move || prune_previews(&root)); }
+}
+
+fn touch_preview(root: &std::path::Path, path: &std::path::Path) {
+    let Some(parent) = path.parent() else { return };
+    if parent != root.join("enviados") && parent != root.join("cache") { return; }
+    if !std::fs::symlink_metadata(parent).map(|m| m.is_dir()).unwrap_or(false) || !std::fs::symlink_metadata(path).map(|m| m.file_type().is_file()).unwrap_or(false) { return; }
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()));
+    }
+}
+
 fn file_mime(path: &std::path::Path) -> &'static str {
     match path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
         "pdf" => "application/pdf", "png" => "image/png", "jpg" | "jpeg" => "image/jpeg",
@@ -232,7 +282,7 @@ pub async fn file_send(app: tauri::AppHandle, token: Option<String>, to_kind: St
     let local_path = if image && std::fs::metadata(&path).map(|m| m.is_file() && m.len() <= 20 * 1024 * 1024).unwrap_or(false) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         match copy_sent_image(&files_dir(&app)?, &path, &id, &name) {
-            Ok(path) => Some(path),
+            Ok(path) => { prune_previews(&files_dir(&app)?); Some(path) },
             Err(error) => { eprintln!("No se pudo guardar la vista previa del archivo enviado: {error}"); None }
         }
     } else { None };
@@ -241,13 +291,25 @@ pub async fn file_send(app: tauri::AppHandle, token: Option<String>, to_kind: St
 
 #[tauri::command]
 pub async fn attachment_preview(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    let root = files_dir(&app)?;
+    let local = std::path::Path::new(&path);
+    if local.is_absolute() {
+        let parent = local.parent().ok_or("Ruta de archivo no válida")?;
+        if (parent != root.join("cache") && parent != root.join("enviados")) || !std::fs::symlink_metadata(parent).map(|m| m.is_dir()).unwrap_or(false) || !std::fs::symlink_metadata(local).map(|m| m.file_type().is_file()).unwrap_or(false) { return Err("Ruta de archivo no válida".into()); }
+        touch_preview(&root, local);
+        return Ok(path);
+    }
     let cached = client(&app)?.attachment_cached(&path, &files_dir(&app)?.join("cache")).await.map_err(|e| e.to_string())?;
+    touch_preview(&root, &cached);
+    prune_previews(&root);
     cached.into_os_string().into_string().map_err(|_| "Ruta de archivo no válida".into())
 }
 
 #[tauri::command]
 pub async fn file_save_as(app: tauri::AppHandle, path: String) -> Result<Option<PathBuf>, String> {
-    let source = contained_file(&files_dir(&app)?, std::path::Path::new(&path))?;
+    let root = files_dir(&app)?;
+    let source = contained_file(&root, std::path::Path::new(&path))?;
+    touch_preview(&root, std::path::Path::new(&path));
     let name = source.file_name().unwrap_or_default().to_string_lossy().into_owned();
     tauri::async_runtime::spawn_blocking(move || {
         let Some(destination) = app.dialog().file().set_title("Guardar como").set_file_name(&name).blocking_save_file() else { return Ok(None) };
@@ -304,6 +366,28 @@ mod picked_file_tests {
         assert!(super::contained_file(&files, &files).is_err());
         #[cfg(unix)] { let link = files.join("link"); std::os::unix::fs::symlink(&outside, &link).unwrap(); assert!(super::contained_file(&files, &link).is_err()); }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prune_age_and_combined_size_oldest_first() {
+        use std::{fs, time::{Duration, SystemTime}};
+        let root = std::env::temp_dir().join(format!("nova-prune-{}-{}", std::process::id(), SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let sent = root.join("enviados"); let cache = root.join("cache"); let other = root.join("other");
+        for dir in [&sent, &cache, &other] { fs::create_dir_all(dir).unwrap(); }
+        let now = SystemTime::now();
+        let make = |path: &std::path::Path, age: u64| {
+            fs::write(path, b"1234").unwrap();
+            fs::OpenOptions::new().write(true).open(path).unwrap().set_times(fs::FileTimes::new().set_modified(now - Duration::from_secs(age))).unwrap();
+        };
+        make(&sent.join("expired"), 101); make(&sent.join("old"), 90); make(&cache.join("new"), 10); make(&other.join("untouched"), 200);
+        fs::create_dir(sent.join("nested")).unwrap(); make(&sent.join("nested/file"), 200);
+        #[cfg(unix)] std::os::unix::fs::symlink(other.join("untouched"), cache.join("link")).unwrap();
+        let result = super::prune_dir_set(&[sent.clone(), cache.clone()], 4, Duration::from_secs(100), now);
+        assert_eq!(result, (2, 8));
+        assert!(!sent.join("expired").exists()); assert!(!sent.join("old").exists());
+        assert!(cache.join("new").exists()); assert!(other.join("untouched").exists()); assert!(sent.join("nested/file").exists());
+        #[cfg(unix)] assert!(fs::symlink_metadata(cache.join("link")).unwrap().file_type().is_symlink());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
