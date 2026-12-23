@@ -1,6 +1,7 @@
 pub mod init;
 mod file_ops;
 mod file_targets;
+mod attachment_read;
 #[cfg(unix)]
 mod desktop_ops;
 pub mod operator;

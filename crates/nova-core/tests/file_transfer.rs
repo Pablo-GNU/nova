@@ -71,6 +71,53 @@ async fn connect_control_b(tmp: &tempfile::TempDir, store: &Store, server: &serv
     dial.connect(&hello, Some(1)).await.unwrap().0
 }
 
+#[tokio::test]
+async fn attachment_read_over_control_link() {
+    let (tmp, _store, server, mut link) = fixture().await;
+    let work = tmp.path().join("state/brain/root/work");
+    let dir = work.join("attachments/chat-1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let data: Vec<u8> = (0..MAX_FILE_CHUNK_SIZE + 37).map(|i| (i % 251) as u8).collect();
+    std::fs::write(dir.join("image.png"), &data).unwrap();
+    std::fs::write(dir.join("document.pdf"), b"not an image").unwrap();
+    std::fs::File::create(dir.join("large.png")).unwrap().set_len(20 * 1024 * 1024 + 1).unwrap();
+    std::fs::create_dir(dir.join("directory.png")).unwrap();
+    #[cfg(unix)] {
+        std::fs::write(tmp.path().join("outside.png"), b"outside").unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("outside.png"), dir.join("escape.png")).unwrap();
+    }
+    let path = "attachments/chat-1/image.png";
+    let mut assembled = Vec::new();
+    for (index, offset) in [0, MAX_FILE_CHUNK_SIZE as u64].into_iter().enumerate() {
+        let reply = call(&mut link, &format!("read-{index}"), Message::ControlFilesAttachmentRead(ControlFilesAttachmentRead { path:path.into(), offset })).await;
+        let Message::ControlFilesAttachmentResult(result) = reply else { panic!("expected attachment result"); };
+        assert!(result.ok); assert_eq!(result.error, None);
+        assert_eq!(result.size, Some(data.len() as u64)); assert_eq!(result.mime.as_deref(), Some("image/png"));
+        let chunk = STANDARD.decode(result.data.unwrap()).unwrap();
+        assert_eq!(chunk.len(), if index == 0 { MAX_FILE_CHUNK_SIZE } else { 37 });
+        assembled.extend(chunk);
+    }
+    assert_eq!(assembled, data);
+    for (index, (name, mime)) in [("a.JPG", "image/jpeg"), ("b.jpeg", "image/jpeg"), ("c.gif", "image/gif"), ("d.webp", "image/webp")].into_iter().enumerate() {
+        std::fs::write(dir.join(name), b"x").unwrap();
+        let reply = call(&mut link, &format!("mime-{index}"), Message::ControlFilesAttachmentRead(ControlFilesAttachmentRead { path:format!("attachments/chat-1/{name}"), offset:0 })).await;
+        assert!(matches!(reply, Message::ControlFilesAttachmentResult(ControlFilesAttachmentResult { ok:true, data:Some(ref d), size:Some(1), mime:Some(ref m), error:None }) if d == "eA==" && m == mime));
+    }
+    std::fs::File::create(dir.join("boundary.png")).unwrap().set_len(20 * 1024 * 1024).unwrap();
+    let reply = call(&mut link, "boundary", Message::ControlFilesAttachmentRead(ControlFilesAttachmentRead { path:"attachments/chat-1/boundary.png".into(), offset:20 * 1024 * 1024 })).await;
+    assert!(matches!(reply, Message::ControlFilesAttachmentResult(ControlFilesAttachmentResult { ok:true, data:Some(ref d), size:Some(20971520), mime:Some(ref m), error:None }) if d.is_empty() && m == "image/png"));
+    let reply = call(&mut link, "offset-invalid", Message::ControlFilesAttachmentRead(ControlFilesAttachmentRead { path:path.into(), offset:data.len() as u64 + 1 })).await;
+    assert!(matches!(reply, Message::ControlFilesAttachmentResult(ControlFilesAttachmentResult { ok:false, data:None, size:None, mime:None, error:Some(ref e) }) if e == "Adjunto no disponible"));
+    let mut rejected = vec!["../outside.png".to_owned(), "/attachments/chat-1/image.png".into(), "attachments/../image.png".into(), "attachments/chat-1/../image.png".into(), "attachments/chat-1/document.pdf".into(), "attachments/chat-1/large.png".into(), "attachments/chat-1/directory.png".into(), "attachments/chat-1/missing.png".into(), "attachments/bad id/image.png".into(), format!("attachments/{}/image.png", "x".repeat(129)), "attachments/chat-1/nested/image.png".into()];
+    #[cfg(unix)] rejected.push("attachments/chat-1/escape.png".into());
+    for (index, path) in rejected.into_iter().enumerate() {
+        let reply = call(&mut link, &format!("invalid-{index}"), Message::ControlFilesAttachmentRead(ControlFilesAttachmentRead { path, offset:0 })).await;
+        assert!(matches!(reply, Message::ControlFilesAttachmentResult(ControlFilesAttachmentResult { ok:false, data:None, size:None, mime:None, error:Some(ref e) }) if e == "Adjunto no disponible"), "{reply:?}");
+    }
+    assert!(matches!(call(&mut link,"targets-preserved",Message::ControlFilesTargets(ControlFilesTargets {})).await, Message::ControlFilesTargetsResult(_)));
+    server.shutdown().await;
+}
+
 async fn control_delivery(online: bool) {
     let (tmp, store, server, mut sender) = fixture().await;
     let mut receiver = if online { Some(connect_control_b(&tmp, &store, &server).await) } else { None };

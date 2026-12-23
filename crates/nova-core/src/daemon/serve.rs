@@ -2906,6 +2906,14 @@ async fn control_connection(
                             let _ = sender.send(reply).await;
                             return;
                         }
+                        if let Message::ControlFilesAttachmentRead(request) = &envelope.message {
+                            let request = request.clone();
+                            let result = tokio::task::spawn_blocking(move || super::attachment_read::read(&email_dir, &request)).await.unwrap_or_else(|_| super::attachment_read::unavailable());
+                            let reply = Envelope::new("attachment-read-result", "core", Some(request_id), Message::ControlFilesAttachmentResult(result));
+                            drop(guard); drop(permit);
+                            let _ = sender.send(reply).await;
+                            return;
+                        }
                         if matches!(&envelope.message, Message::ControlFilesTargets(_)) {
                             let message = if let Some(code) = envelope.refusal() {
                                 Message::Error(nova_proto::ErrorPayload { code, message:"Solicitud inválida".into(), r#ref:Some(request_id.clone()) })
