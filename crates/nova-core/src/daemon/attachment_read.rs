@@ -36,6 +36,6 @@ fn read_inner(state_dir: &Path, request: &ControlFilesAttachmentRead) -> Option<
     let length = (size - request.offset).min(MAX_FILE_CHUNK_SIZE as u64) as usize;
     let mut data = vec![0; length];
     file.read_exact(&mut data).ok()?;
-    if request.offset == 0 { crate::services::attachment_retention::touch(&path).ok()?; }
+    if request.offset == 0 && crate::services::attachment_retention::touch(&path).is_err() { eprintln!("attachment retention touch failed"); }
     Some(ControlFilesAttachmentResult { ok: true, data: Some(STANDARD.encode(data)), size: Some(size), mime: Some(mime.into()), error: None })
 }

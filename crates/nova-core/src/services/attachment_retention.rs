@@ -1,7 +1,7 @@
 use std::{fs, io, path::Path, time::{Duration, SystemTime}};
 
 pub fn touch(path: &Path) -> io::Result<()> {
-    fs::File::open(path)?.set_times(fs::FileTimes::new().set_modified(SystemTime::now()))
+    fs::OpenOptions::new().write(true).open(path)?.set_times(fs::FileTimes::new().set_modified(SystemTime::now()))
 }
 
 #[cfg(unix)]

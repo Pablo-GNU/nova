@@ -71,6 +71,21 @@ async fn connect_control_b(tmp: &tempfile::TempDir, store: &Store, server: &serv
     dial.connect(&hello, Some(1)).await.unwrap().0
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn attachment_read_survives_touch_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, _store, server, mut link) = fixture().await;
+    let image = tmp.path().join("state/brain/root/work/attachments/chat/image.png");
+    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+    std::fs::write(&image, b"image").unwrap();
+    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(std::fs::OpenOptions::new().write(true).open(&image).is_err());
+    let reply = call(&mut link, "readonly", Message::ControlFilesAttachmentRead(ControlFilesAttachmentRead { path:"attachments/chat/image.png".into(), offset:0 })).await;
+    assert!(matches!(reply, Message::ControlFilesAttachmentResult(ControlFilesAttachmentResult { ok:true, data:Some(ref d), size:Some(5), mime:Some(ref m), error:None }) if d == "aW1hZ2U=" && m == "image/png"));
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn attachment_read_over_control_link() {
     let (tmp, _store, server, mut link) = fixture().await;
