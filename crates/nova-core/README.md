@@ -46,10 +46,13 @@ Model and thinking settings apply live after the brain becomes idle; successful 
 
 `nova-core brain [--state-dir <dir>] setup` requires system Node.js 22 or newer,
 `curl`, `tar`, and a `nova` executable next to `nova-core`. It downloads and
-verifies the pinned gentle-pi 5.3.0 archive and pinned distribution manifest and
+verifies the pinned gentle-pi 5.4.0 archive and pinned distribution manifest and
 lockfile, runs the bundled installer and
 unattended Gentle Shell setup, then configures the local nova and Engram MCP
-servers. Repeating setup at the pinned version preserves other MCP servers.
+servers. Deployments must run `nova-core brain [--state-dir <dir>] setup` after
+installing the binary: startup does not upgrade the brain. Setup reinstalls when
+the launcher or completion marker differs from the pinned version; repeating it
+at the pinned version skips installation and preserves other MCP servers.
 The RPC brain runs full Gentle Shell, including its persona, extensions, skills,
 and tools; nova's managed guidance is appended to its system prompt. The managed
 nova MCP server enables session operations with `--allow-sessions` (exec and

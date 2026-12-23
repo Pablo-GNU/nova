@@ -15,8 +15,7 @@ mod install {
     };
 
     pub(super) const NODE_VERSION: &str = "24.21.0";
-    pub(super) const GENTLE_PI_PACKAGE: &str = "gentle-pi@5.3.0";
-    pub(super) const PI_CODING_AGENT_PACKAGE: &str = "@earendil-works/pi-coding-agent@1.10.0";
+    pub(super) const PI_CODING_AGENT_PACKAGE: &str = "@earendil-works/pi-coding-agent@1.6.0";
 
     pub(super) fn node_artifact(arch: &str) -> Option<(String, String, &'static str)> {
         let (arch, hash) = match arch {
@@ -146,9 +145,13 @@ impl Default for Programs {
     }
 }
 
-const INSTALLER_URL: &str = "https://registry.npmjs.org/gentle-pi/-/gentle-pi-5.3.0.tgz";
+const GENTLE_SHELL_VERSION: &str = "5.4.0";
+
+fn installer_url() -> String {
+    format!("https://registry.npmjs.org/gentle-pi/-/gentle-pi-{GENTLE_SHELL_VERSION}.tgz")
+}
 #[allow(dead_code)]
-const INSTALLER_INTEGRITY: &str = "sha512-tdxM6HCgRGUKhnmCSjKkEOIv2ukeDiWRezmjysTIZeveV+Bl+PyXIICYjj5JC4bhNcjJ1XSkVIzpwB34hsgLow==";
+const INSTALLER_INTEGRITY: &str = "sha512-Kctkwr9OUsafN1vXAIR7NsukWEukwxrDUMt8NtSZp6CFNtkP46xJ/lOXVHOGWeAeLW1LcdG1t2xKHLU95a8l7w==";
 
 type SetupResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -214,12 +217,12 @@ fn fetch_installer_with_integrity(
         #[cfg(unix)]
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
-    let archive = tmp.join("gentle-pi-5.3.0.tgz");
+    let archive = tmp.join(format!("gentle-pi-{GENTLE_SHELL_VERSION}.tgz"));
     let status = retry_busy(|| {
         Command::new(&programs.curl)
             .args(["--proto", "=https", "--tlsv1.2", "-fsSL", "-o"])
             .arg(&archive)
-            .arg(INSTALLER_URL)
+            .arg(installer_url())
             .status()
     })
     .map_err(|e| spawn_error("curl", "installer download", e))?;
@@ -309,12 +312,12 @@ fn setup_with(
                 o.status.success()
                     && serde_json::from_slice::<serde_json::Value>(&o.stdout)
                         .ok()
-                        .is_some_and(|v| v["gentleShell"] == "5.3.0")
+                        .is_some_and(|v| v["gentleShell"] == GENTLE_SHELL_VERSION)
             });
     let brain = env.root.parent().ok_or("brain root has no parent")?;
     let marker = brain.join("setup.complete");
-    let complete = already && fs::read_to_string(&marker).is_ok_and(|v| v == "5.3.0");
-    if !already {
+    let complete = already && fs::read_to_string(&marker).is_ok_and(|v| v == GENTLE_SHELL_VERSION);
+    if !complete {
         fs::create_dir_all(brain)?;
         if marker.exists() {
             fs::write(&marker, "")?;
@@ -335,7 +338,7 @@ fn setup_with(
             let path = std::env::join_paths([dir, Path::new("/usr/bin"), Path::new("/bin")])?;
             cmd.env("PATH", path);
         }
-        cmd.arg(&driver).arg(scripts).stdin(Stdio::null());
+        cmd.arg(&driver).arg(scripts).arg(GENTLE_SHELL_VERSION).stdin(Stdio::null());
         let output =
             retry_busy(|| cmd.output()).map_err(|e| spawn_error("node", "installer driver", e))?;
         let mut last_failure = None;
@@ -369,7 +372,7 @@ fn setup_with(
         if !status.success() {
             return Err(format!("gentle-shell setup failed: {status}").into());
         }
-        fs::write(&marker, "5.3.0")?;
+        fs::write(&marker, GENTLE_SHELL_VERSION)?;
     }
     configure(env, nova)?;
     let state = brain.parent().ok_or("brain has no state directory")?;
@@ -407,7 +410,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<i32, Box<dyn std::error::E
         if already {
             println!("brain already set up");
         } else {
-            println!("brain set up: gentleShell 5.3.0");
+            println!("brain set up: gentleShell {GENTLE_SHELL_VERSION}");
         }
         if let Ok(output) = retry_busy(|| env.command(["--version", "--json"]).output()) {
             if output.status.success() {
@@ -528,7 +531,7 @@ mod tests {
             err.contains("sha512-wrong") && err.contains(&actual),
             "{err}"
         );
-        assert!(!dir.path().join("brain/tmp/gentle-pi-5.3.0.tgz").exists());
+        assert!(!dir.path().join(format!("brain/tmp/gentle-pi-{GENTLE_SHELL_VERSION}.tgz")).exists());
         assert_eq!(
             fs::metadata(&env.root).unwrap().permissions().mode() & 0o777,
             0o700
@@ -558,6 +561,35 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("bundled-install.mjs"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn old_installation_is_reinstalled_by_setup() {
+        use std::fs;
+        let d = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(d.path());
+        let launcher = env.launcher();
+        fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        write_script(&launcher, "echo '{\"gentleShell\":\"5.3.0\"}'");
+        let marker = d.path().join("brain/setup.complete");
+        fs::write(&marker, "5.3.0").unwrap();
+        let calls = d.path().join("curl-called");
+        let programs = Programs {
+            curl: fake(d.path(), "curl", &format!("echo called > '{}'; exit 1", calls.display())),
+            node: fake(d.path(), "node", "echo v22.22.1"),
+            ..Programs::default()
+        };
+        assert!(setup_with(&env, &programs, INSTALLER_INTEGRITY, Path::new("/nova")).is_err());
+        assert!(calls.exists(), "old version must trigger installer download");
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "");
+
+        write_script(&launcher, &format!("echo '{{\"gentleShell\":\"{GENTLE_SHELL_VERSION}\"}}'"));
+        fs::write(&marker, "5.3.0").unwrap();
+        fs::write(&calls, "not called").unwrap();
+        assert!(setup_with(&env, &programs, INSTALLER_INTEGRITY, Path::new("/nova")).is_err());
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "called\n");
+        assert_eq!(fs::read_to_string(marker).unwrap(), "");
     }
 
     #[cfg(unix)]
@@ -632,13 +664,13 @@ mod tests {
             .to_string();
         assert!(err.contains("setup"), "{err}");
         let setup_calls = d.path().join("setup-calls");
-        write_script(&launcher, &format!("if [ \"$1\" = --version ]; then echo '{{\"gentleShell\":\"5.3.0\"}}'; else echo call >> '{}'; exit 1; fi", setup_calls.display()));
+        write_script(&launcher, &format!("if [ \"$1\" = --version ]; then echo '{{\"gentleShell\":\"{GENTLE_SHELL_VERSION}\"}}'; else echo call >> '{}'; exit 1; fi", setup_calls.display()));
         assert!(setup_with(&env, &programs, &integrity, &nova)
             .unwrap_err()
             .to_string()
             .contains("setup"));
         assert!(!d.path().join("brain/setup.complete").exists());
-        write_script(&launcher, &format!("if [ \"$1\" = --version ]; then echo '{{\"gentleShell\":\"5.3.0\"}}'; else echo call >> '{}'; fi", setup_calls.display()));
+        write_script(&launcher, &format!("if [ \"$1\" = --version ]; then echo '{{\"gentleShell\":\"{GENTLE_SHELL_VERSION}\"}}'; else echo call >> '{}'; fi", setup_calls.display()));
         let err = setup_with(&env, &programs, &integrity, &nova)
             .unwrap_err()
             .to_string();
@@ -646,7 +678,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&setup_calls).unwrap().lines().count(), 2);
         assert_eq!(
             fs::read_to_string(d.path().join("brain/setup.complete")).unwrap(),
-            "5.3.0"
+            GENTLE_SHELL_VERSION
         );
         let runtime = env.root.join(".gentle-shell/runtime/engram-3.7.2");
         fs::create_dir_all(&runtime).unwrap();
@@ -778,10 +810,10 @@ mod tests {
     #[test]
     fn pins_node_artifacts_and_packages() {
         assert_eq!(NODE_VERSION, "24.21.0");
-        assert_eq!(GENTLE_PI_PACKAGE, "gentle-pi@5.3.0");
+        assert_eq!(installer_url(), "https://registry.npmjs.org/gentle-pi/-/gentle-pi-5.4.0.tgz");
         assert_eq!(
             PI_CODING_AGENT_PACKAGE,
-            "@earendil-works/pi-coding-agent@1.10.0"
+            "@earendil-works/pi-coding-agent@1.6.0"
         );
         for (arch, suffix, hash) in [
             (
