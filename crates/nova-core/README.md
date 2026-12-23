@@ -186,6 +186,13 @@ afterwards, so no TOCTOU window and no chmod of a swapped-in symlink):
   the reason is returned by `Store::warnings()`; callers should log it;
 - `:memory:`, the empty path and `file:` URIs skip all of this and create no file.
 
+## Certificate renewal
+
+Authenticated node and control sessions using protocol minor 12 can renew their own certificate
+with their enrolled key. Renewal leaves the previous certificate valid until expiry, so a lost
+reply can be recovered by requesting another certificate. Issuance is limited to five per node
+per 24 hours; revocation invalidates the node's certificates.
+
 ## Certificate revocation
 
 Triggers copy every revocation (on insert or update of `certificates.revoked_at`) into the

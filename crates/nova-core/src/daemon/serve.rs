@@ -539,6 +539,10 @@ async fn start_with_hello_policy_and_announcements(
         ca: nova_pki::Ca::load(&config.state_dir.join("ca"))?,
         config: crate::pairing::PairingConfig::new(local_addrs.iter().map(ToString::to_string).collect()),
     });
+    #[cfg(unix)]
+    let renewal_issuer = pairing.clone();
+    #[cfg(not(unix))]
+    let renewal_issuer: super::cert_renew::Issuer = ();
     let (conv_tx, conv_rx) = mpsc::channel(256);
     let shared: Shared = Arc::new(Mutex::new((
         store,
@@ -936,7 +940,7 @@ async fn start_with_hello_policy_and_announcements(
                     }
                     std::task::Poll::Pending
                 }) => match result {
-                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), schedule_wake.clone(), #[cfg(unix)] desktop.clone(), (policy.clone(), heartbeat_send_timeout, brain_sources.clone(), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), schedule_wake.clone(), renewal_issuer.clone(), #[cfg(unix)] desktop.clone(), (policy.clone(), heartbeat_send_timeout, brain_sources.clone(), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
                     Err(e) => {
                         eprintln!("accept: {e}");
                         tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
@@ -1729,6 +1733,7 @@ async fn connection(
     mut gate: Option<watch::Receiver<bool>>,
     handoff: Option<Arc<tokio::sync::Notify>>,
     schedule_wake: Arc<Notify>,
+    renewal_issuer: super::cert_renew::Issuer,
     #[cfg(unix)] desktop: Arc<Mutex<super::operator::DesktopState>>,
     (policy, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, state_dir): (HelloPolicy, Duration, BrainSources, crate::services::turns::TurnHub, Arc<crate::services::speech::SpeechService>, Arc<Mutex<Duration>>, u64, PathBuf),
 ) {
@@ -1740,8 +1745,9 @@ async fn connection(
     let (mut session, accepted_minor, caps) = tokio::select! { _ = shutdown.changed() => return, result = setup => match result { Ok(s) => s, Err(e) => { eprintln!("connection: {e}"); return; } } };
     let peer = session.peer().expect("TLS peer");
     let id = peer.id.clone();
+    let renewal_peer = super::cert_renew::Peer { id: id.clone(), role: if peer.role == nova_proto::Role::Control { storage::Role::Control } else { storage::Role::Node }, serial: peer.serial.clone().unwrap_or_default() };
     if peer.role == nova_proto::Role::Control {
-        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps, state_dir, schedule_wake, #[cfg(unix)] desktop).await;
+        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps, state_dir, schedule_wake, renewal_issuer, renewal_peer, #[cfg(unix)] desktop).await;
         return;
     }
     let replaced = Arc::new(Notify::new());
@@ -1860,6 +1866,7 @@ async fn connection(
         heartbeat
     });
     let mut pending = VecDeque::new();
+    let mut renewal: Option<(String, JoinHandle<Envelope>)> = None;
     let mut failed = None;
     let mut desktop_calls: JoinSet<Envelope> = JoinSet::new();
     #[cfg(unix)] let mut desktop_call_ids = std::collections::HashMap::new();
@@ -1884,6 +1891,10 @@ async fn connection(
                         if !matches!(result, Ok(Ok(()))) { break "heartbeat send failed"; }
                     }
                 }
+            },
+            result = async { (&mut renewal.as_mut().expect("renewal").1).await }, if renewal.is_some() => {
+                let (request_id, _) = renewal.take().expect("renewal");
+                pending.push_back(result.unwrap_or_else(|_| super::cert_renew::unavailable(&request_id)));
             },
             Some(result) = desktop_calls.join_next_with_id(), if !desktop_calls.is_empty() => {
                 #[cfg(unix)] match result {
@@ -1955,6 +1966,15 @@ async fn connection(
             },
             event = session.next() => match event {
                 Ok(Event::Message(e)) => {
+                    if matches!(e.message, Message::CertRenew(_)) {
+                        let current = e.node == id && shared.lock().is_ok_and(|guard| own.upgrade().is_some_and(|sender| guard.1.get(&id).is_some_and(|entry| entry.sender.same_channel(&sender))));
+                        if !current { continue; }
+                        if renewal.is_some() { pending.push_back(super::cert_renew::unavailable(&e.id)); } else {
+                            let request_id = e.id.clone(); let issuer = renewal_issuer.clone(); let peer = renewal_peer.clone();
+                            renewal = Some((request_id, tokio::task::spawn_blocking(move || super::cert_renew::handle(&issuer, &peer, accepted_minor, &e, now()))));
+                        }
+                        continue;
+                    }
                     if is_file_request(&e.message) {
                         let current = e.node == id && shared.lock().is_ok_and(|guard| own.upgrade().is_some_and(|sender| guard.1.get(&id).is_some_and(|entry| entry.sender.same_channel(&sender))));
                         if !current { continue; }
@@ -2356,6 +2376,8 @@ async fn control_connection(
     caps: Option<nova_proto::Capabilities>,
     state_dir: PathBuf,
     schedule_wake: Arc<Notify>,
+    renewal_issuer: super::cert_renew::Issuer,
+    renewal_peer: super::cert_renew::Peer,
     #[cfg(unix)] desktop: Arc<Mutex<super::operator::DesktopState>>,
 ) {
     let voice_caps_ok = caps.as_ref().and_then(|c| c.audio_out.as_ref()).is_some_and(|a| a.codecs.iter().any(|c| c == "pcm16") && a.sample_rates.contains(&16000));
@@ -2412,6 +2434,7 @@ async fn control_connection(
         tick
     });
     let mut requests = JoinSet::new();
+    let mut renewal: Option<(String, JoinHandle<Envelope>)> = None;
     let (connection_closed, _) = watch::channel(false);
     let mut voice_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut transcription: Option<(u32, std::time::Instant)> = None;
@@ -2480,6 +2503,11 @@ async fn control_connection(
             _ = shutdown.changed() => break "shutdown",
             _ = revoked.notified() => break "revoked",
             _ = replaced.notified() => break "replaced",
+            result = async { (&mut renewal.as_mut().expect("renewal").1).await }, if renewal.is_some() => {
+                let (request_id, _) = renewal.take().expect("renewal");
+                let reply = result.unwrap_or_else(|_| super::cert_renew::unavailable(&request_id));
+                if priority_sender.try_send(reply).is_err() { break "renewal reply delivery failed"; }
+            },
             Some(text) = schedule_voice_rx.recv() => {
                 if voice_out {
                     if speak_queue.len() == 3 { speak_queue.pop_front(); eprintln!("control {id}: dropping oldest queued speech"); }
@@ -2642,6 +2670,17 @@ async fn control_connection(
             },
             event = session.next() => match event {
                 Ok(Event::Message(envelope)) if !matches!(envelope.message, Message::Heartbeat(_)) => {
+                    if matches!(envelope.message, Message::CertRenew(_)) {
+                        let current = envelope.node == id && shared.lock().is_ok_and(|guard| guard.7.get(&id).is_some_and(|entry| entry.sender.same_channel(&sender)));
+                        if !current { continue; }
+                        if renewal.is_some() {
+                            if priority_sender.try_send(super::cert_renew::unavailable(&envelope.id)).is_err() { break "renewal reply delivery failed"; }
+                        } else {
+                            let request_id = envelope.id.clone(); let issuer = renewal_issuer.clone(); let peer = renewal_peer.clone();
+                            renewal = Some((request_id, tokio::task::spawn_blocking(move || super::cert_renew::handle(&issuer, &peer, minor, &envelope, now()))));
+                        }
+                        continue;
+                    }
                     if matches!(envelope.message, Message::FileAccept(_) | Message::FileAck(_) | Message::FileResult(_) | Message::FileReject(_)) && envelope.node == id {
                         let pending = shared.lock().ok().and_then(|mut guard| {
                             let entry = guard.7.get_mut(&id)?;
