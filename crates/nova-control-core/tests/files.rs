@@ -145,7 +145,7 @@ async fn dropped_upload_is_failed_and_old_terminal_statuses_are_pruned() {
         let source = tmp.path().join("abandoned.txt"); std::fs::write(&source, b"hello").unwrap();
         let to = nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None };
         let id = {
-            let upload = client.send_file(&source, to, None, None, |_,_| {});
+            let upload = client.send_file(&source, to, None, None, None, None, |_,_| {});
             tokio::pin!(upload);
             let event = tokio::select! { result = &mut upload => panic!("upload ended early: {result:?}"), event = session.next() => event.unwrap() };
             let Event::Message(env) = event else { panic!("expected offer") };
@@ -230,7 +230,7 @@ async fn retry_identity_includes_destination() {
         let uploads = async {
             for (id, path) in [("a", None), ("b", None), ("a", Some("/other")), ("a", None)] {
                 let to = nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some(id.into()) };
-                assert!(client.send_file(&source, to, path.map(str::to_owned), None, |_,_| {}).await.is_err());
+                assert!(client.send_file(&source, to, path.map(str::to_owned), None, None, None, |_,_| {}).await.is_err());
             }
         };
         tokio::join!(server, uploads);
@@ -294,10 +294,10 @@ async fn uploads_are_concurrent_and_failed_result_gets_new_id() {
             session.send(&Envelope::new("reject-same-again", "core", Some(second_same.id), Message::FileReject(nova_proto::FileReject { transfer_id:second_same_offer.transfer_id, code:"denied".into(), message:"no".into() }))).await.unwrap();
         };
         let uploads = async {
-            let (a, b) = tokio::join!(client.send_file(&first, to.clone(), None, None, |_,_| {}), client.send_file(&second, to.clone(), None, None, |_,_| {}));
+            let (a, b) = tokio::join!(client.send_file(&first, to.clone(), None, None, None, None, |_,_| {}), client.send_file(&second, to.clone(), None, None, None, None, |_,_| {}));
             assert!(a.is_err()); assert_eq!(b.unwrap_err(), nova_control_core::ClientError::Protocol("failed".into()));
-            assert!(client.send_file(&second, to.clone(), None, None, |_,_| {}).await.is_err());
-            let (a, b) = tokio::join!(client.send_file(&first, to.clone(), None, None, |_,_| {}), client.send_file(&first, to, None, None, |_,_| {}));
+            assert!(client.send_file(&second, to.clone(), None, None, None, None, |_,_| {}).await.is_err());
+            let (a, b) = tokio::join!(client.send_file(&first, to.clone(), None, None, None, None, |_,_| {}), client.send_file(&first, to, None, None, None, None, |_,_| {}));
             assert!(a.is_err()); assert!(b.is_err());
         };
         tokio::join!(server, uploads);
@@ -377,7 +377,7 @@ async fn upload_600k_in_acknowledged_chunks() {
             assert!(matches!(env.message, Message::FileDone(ref done) if done.transfer_id == id));
             session.send(&Envelope::new("result", "core", Some(env.id), Message::FileResult(nova_proto::FileResult { transfer_id: id.clone(), ok: true, path: None, error: None }))).await.unwrap(); id
         };
-        let upload = client.send_file(&source, to.clone(), Some("/dest".into()), Some("conversation".into()), |done,total| progress.lock().unwrap().push((done,total)));
+        let upload = client.send_file(&source, to.clone(), Some("/dest".into()), Some("conversation".into()), None, None, |done,total| progress.lock().unwrap().push((done,total)));
         let (result, id) = tokio::join!(upload, server);
         assert_eq!(result.unwrap(), id);
         let mut changes = client.subscribe_outgoing();
@@ -391,6 +391,17 @@ async fn upload_600k_in_acknowledged_chunks() {
         assert_eq!(snapshot[0]["path"], "/saved");
         let updates = progress.lock().unwrap(); assert_eq!(updates.last(), Some(&(600 * 1024, 600 * 1024)));
         assert!(updates.iter().all(|(done,total)| *done <= *total && *total == 600 * 1024));
+        drop(updates);
+        let invalid = client.send_file(&source, nova_proto::FileParty { kind: nova_proto::FilePartyKind::Node, id: Some("node".into()) }, None, None, Some("session".into()), Some("é".repeat(2049)), |_,_| panic!("invalid note sent")).await;
+        assert!(matches!(invalid, Err(nova_control_core::ClientError::InvalidInput(_))));
+        let server_session = async {
+            let Event::Message(env) = session.next().await.unwrap() else { panic!("offer expected") };
+            let Message::FileOffer(offer) = env.message else { panic!("offer expected") };
+            assert_eq!(offer.session.as_deref(), Some("session")); assert_eq!(offer.note.as_deref(), Some("hola")); assert_eq!(offer.path, None);
+            session.send(&Envelope::new("reject", "core", Some(env.id), Message::FileReject(nova_proto::FileReject { transfer_id:offer.transfer_id, code:"denied".into(), message:"no".into() }))).await.unwrap();
+        };
+        let upload_session = client.send_file(&source, nova_proto::FileParty { kind: nova_proto::FilePartyKind::Node, id: Some("node".into()) }, Some("/ignored".into()), None, Some("session".into()), Some("hola".into()), |_,_| {});
+        let (result, ()) = tokio::join!(upload_session, server_session); assert!(result.is_err());
     }).await.expect("test timed out");
 }
 
@@ -462,10 +473,10 @@ async fn upload_resumes_after_reconnect() {
         };
         let progress = std::sync::Mutex::new(Vec::new());
         let uploads = async {
-            assert!(client.send_file(&source, to.clone(), None, None, |_,_| {}).await.is_err());
+            assert!(client.send_file(&source, to.clone(), None, None, None, None, |_,_| {}).await.is_err());
             let mut state = client.connection_state();
             loop { if matches!(*state.borrow(), nova_control_core::ConnState::Connected) { break; } state.changed().await.unwrap(); }
-            client.send_file(&source, to, None, None, |done,total| progress.lock().unwrap().push((done,total))).await.unwrap()
+            client.send_file(&source, to, None, None, None, None, |done,total| progress.lock().unwrap().push((done,total))).await.unwrap()
         };
         let (result, id) = tokio::join!(uploads, server); assert_eq!(result, id);
         assert_eq!(*progress.lock().unwrap(), vec![(256 * 1024, 600 * 1024), (512 * 1024, 600 * 1024), (600 * 1024, 600 * 1024)]);
@@ -539,13 +550,13 @@ async fn upload_mime_and_rejections() {
             }
         };
         let uploads = async {
-            let error = client.send_file(&oversized, to.clone(), None, None, |_,_| panic!("progress on invalid file")).await.unwrap_err();
+            let error = client.send_file(&oversized, to.clone(), None, None, None, None, |_,_| panic!("progress on invalid file")).await.unwrap_err();
             assert!(matches!(error, nova_control_core::ClientError::InvalidInput(_)));
-            let error = client.send_file(&boundary, to.clone(), None, None, |_,_| panic!("progress on rejected offer")).await.unwrap_err();
+            let error = client.send_file(&boundary, to.clone(), None, None, None, None, |_,_| panic!("progress on rejected offer")).await.unwrap_err();
             assert_eq!(error, nova_control_core::ClientError::Core { code: "denied".into(), message: "no".into() });
             for (ext, _) in cases {
                 let path = tmp.path().join(format!("file.{ext}"));
-                let error = client.send_file(&path, to.clone(), None, None, |_,_| panic!("progress on rejected offer")).await.unwrap_err();
+                let error = client.send_file(&path, to.clone(), None, None, None, None, |_,_| panic!("progress on rejected offer")).await.unwrap_err();
                 assert_eq!(error, nova_control_core::ClientError::Core { code: "denied".into(), message: "no".into() });
             }
         };
@@ -607,7 +618,7 @@ async fn upload_nonzero_bytes_and_failed_result() {
             session.send(&Envelope::new("result", "core", Some(env.id), Message::FileResult(nova_proto::FileResult { transfer_id: id, ok: false, path: None, error: Some("bad hash".into()) }))).await.unwrap();
         };
         let upload = async {
-            assert_eq!(client.send_file(&source, to, None, None, |_,_| {}).await.unwrap_err(), nova_control_core::ClientError::Protocol("bad hash".into()));
+            assert_eq!(client.send_file(&source, to, None, None, None, None, |_,_| {}).await.unwrap_err(), nova_control_core::ClientError::Protocol("bad hash".into()));
         };
         tokio::join!(upload, server);
     }).await.expect("test timed out");

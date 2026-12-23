@@ -272,10 +272,10 @@ fn contained_file(root: &std::path::Path, path: &std::path::Path) -> Result<Path
 }
 
 #[tauri::command]
-pub async fn file_send(app: tauri::AppHandle, token: Option<String>, to_kind: String, to_id: Option<String>, dest_path: Option<String>, conversation: Option<String>, upload_id: String) -> Result<Value, String> {
+pub async fn file_send(app: tauri::AppHandle, token: Option<String>, to_kind: String, to_id: Option<String>, dest_path: Option<String>, conversation: Option<String>, session: Option<String>, note: Option<String>, upload_id: String) -> Result<Value, String> {
     let path = token.and_then(|token| app.state::<Bridge>().picked_files.lock().unwrap().get(&token, Instant::now())).ok_or("Elige el archivo de nuevo")?;
     let to = serde_json::from_value(json!({"kind":to_kind, "id":to_id})).map_err(|e| format!("Destino inválido: {e}"))?;
-    let id = client(&app)?.send_file(&path, to, dest_path, conversation, |sent, total| {
+    let id = client(&app)?.send_file(&path, to, dest_path, conversation, session, note, |sent, total| {
         let _ = app.emit("file-progress", json!({"upload_id":upload_id, "sent":sent, "total":total}));
     }).await.map_err(|e| e.to_string())?;
     let image = matches!(path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
@@ -322,6 +322,11 @@ pub async fn file_save_as(app: tauri::AppHandle, path: String) -> Result<Option<
 #[tauri::command]
 pub async fn files_targets(app: tauri::AppHandle) -> Result<Value, String> {
     Ok(json!(client(&app)?.file_targets().await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
+pub async fn files_sessions(app: tauri::AppHandle, node: String) -> Result<Value, String> {
+    Ok(json!(client(&app)?.session_list(&node).await.map_err(|e| e.to_string())?.sessions))
 }
 
 #[tauri::command]

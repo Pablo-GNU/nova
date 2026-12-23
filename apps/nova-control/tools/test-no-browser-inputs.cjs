@@ -22,8 +22,9 @@ for (const file of files.filter(f => f.endsWith('.html'))) {
     for (const [name, value] of Object.entries(required)) assert.equal(a[name], value, `${file}: ${tag} ${name}`);
     assert.ok(!('name' in a), `${file}: text inputs must be nameless`);
     if (a['aria-label'] === 'Ruta de destino') assert.equal(a.placeholder, 'Vacío = carpeta Nova/Recibidos');
+    else if (a['aria-label'] === 'Nota para el agente') assert.equal(a.placeholder, 'Nota para el agente (opcional)');
     else assert.ok(!('placeholder' in a), `${file}: no visible placeholder`);
-    assert.ok(['Mensaje para Nova', 'Respuesta', 'Dirección alternativa del core', 'Nombre de la tarea', 'Instrucción de la tarea', 'Cron de la tarea', 'Nombre de la cuenta', 'Dirección de correo', 'Servidor IMAP', 'Servidor SMTP', 'Usuario de correo', 'Contraseña de aplicación', 'Nombre del servidor MCP', 'Descripción del servidor MCP', 'Programa MCP', 'Argumentos MCP', 'URL MCP', 'Entrada MCP', 'Valor secreto MCP', 'Ruta de destino'].includes(a['aria-label']), `${file}: accessible text input label`);
+    assert.ok(['Mensaje para Nova', 'Respuesta', 'Dirección alternativa del core', 'Nombre de la tarea', 'Instrucción de la tarea', 'Cron de la tarea', 'Nombre de la cuenta', 'Dirección de correo', 'Servidor IMAP', 'Servidor SMTP', 'Usuario de correo', 'Contraseña de aplicación', 'Nombre del servidor MCP', 'Descripción del servidor MCP', 'Programa MCP', 'Argumentos MCP', 'URL MCP', 'Entrada MCP', 'Valor secreto MCP', 'Ruta de destino', 'Nota para el agente'].includes(a['aria-label']), `${file}: accessible text input label`);
   }
 }
 assert.ok(textInputs >= 2, 'both message inputs are scanned');

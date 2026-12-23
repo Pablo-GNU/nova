@@ -8,7 +8,7 @@ class Element {
   appendChild(child) { this.children.push(child); }
   replaceChildren(...children) { this.children=children; }
 }
-const ids=['files-open','files-dialog','files-close','files-status','files-connection','files-received','files-outgoing','files-choose','files-form','files-selected','files-destination','files-path-row','files-path','files-submit','files-cancel','files-viewer','files-viewer-title','files-viewer-content','files-viewer-status','files-viewer-close','files-viewer-open','files-viewer-download','files-viewer-delete'];
+const ids=['files-open','files-dialog','files-close','files-status','files-connection','files-received','files-outgoing','files-choose','files-form','files-selected','files-destination','files-path-row','files-path','files-note-row','files-note','files-submit','files-cancel','files-viewer','files-viewer-title','files-viewer-content','files-viewer-status','files-viewer-close','files-viewer-open','files-viewer-download','files-viewer-delete'];
 const elements=Object.fromEntries(ids.map(id=>[id,new Element()]));
 const doc={getElementById:id=>elements[id],createElement:tag=>new Element(tag),addEventListener(){}};
 let control;

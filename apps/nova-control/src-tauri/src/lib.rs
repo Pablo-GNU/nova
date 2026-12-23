@@ -347,6 +347,7 @@ pub fn run() {
             bridge::attachment_preview,
             bridge::files_received,
             bridge::files_targets,
+            bridge::files_sessions,
             bridge::files_outgoing,
             bridge::file_delete,
             bridge::schedule_list,

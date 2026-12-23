@@ -11,7 +11,7 @@ function commands(id) {
 const schedules = ['schedule_list', 'schedule_upsert', 'schedule_delete', 'schedule_enable', 'schedule_run_now', 'schedule_runs'];
 const email = ['email_accounts', 'email_upsert', 'email_delete', 'email_test'];
 const mcp = ['mcp_list', 'mcp_upsert', 'mcp_delete', 'mcp_test'];
-const files = ['files_pick', 'file_send', 'file_save_as', 'attachment_preview', 'files_received', 'files_outgoing', 'file_delete', 'files_targets'];
+const files = ['files_pick', 'file_send', 'file_save_as', 'attachment_preview', 'files_received', 'files_outgoing', 'file_delete', 'files_targets', 'files_sessions'];
 const main = JSON.parse(fs.readFileSync(path.join(root, 'capabilities/default.json')));
 const avatar = JSON.parse(fs.readFileSync(path.join(root, 'capabilities/avatar.json')));
 assert(main.permissions.includes('main-commands'));

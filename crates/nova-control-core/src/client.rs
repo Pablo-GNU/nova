@@ -1121,14 +1121,15 @@ impl ControlClient {
     }
 
     /// Send a file, retaining its transfer ID across a disconnected retry.
-    pub async fn send_file(&self, path: &Path, to: nova_proto::FileParty, dest_path: Option<String>, conversation: Option<String>, progress: impl Fn(u64, u64)) -> Result<String, ClientError> {
-        if !nova_proto::valid_file_party(&to) || dest_path.as_deref().is_some_and(|p| !nova_proto::valid_file_path(p)) {
+    pub async fn send_file(&self, path: &Path, to: nova_proto::FileParty, dest_path: Option<String>, conversation: Option<String>, session: Option<String>, note: Option<String>, progress: impl Fn(u64, u64)) -> Result<String, ClientError> {
+        let dest_path = if session.is_some() { None } else { dest_path };
+        if !nova_proto::valid_file_party(&to) || dest_path.as_deref().is_some_and(|p| !nova_proto::valid_file_path(p)) || session.as_deref().is_some_and(|s| !nova_proto::valid_file_session(s)) || note.as_deref().is_some_and(|n| !nova_proto::valid_file_note(n)) {
             return Err(ClientError::InvalidInput("invalid file destination".into()));
         }
         let source = path.to_path_buf();
         let (mut file, key, name, hash) = tokio::task::spawn_blocking(move || prepare_upload(source))
             .await.map_err(|e| ClientError::Protocol(e.to_string()))??;
-        let transfer_key = TransferKey { source: key.clone(), kind: to.kind, party_id: to.id.clone(), dest_path: dest_path.clone() };
+        let transfer_key = TransferKey { source: key.clone(), kind: to.kind, party_id: to.id.clone(), dest_path: dest_path.clone(), session: session.clone(), note: note.clone() };
         // Serialize retries of the same transfer without blocking unrelated uploads.
         let (id, _gate) = loop {
             let (id, gate) = {
@@ -1156,7 +1157,7 @@ impl ControlClient {
             transfer_id: id.clone(), name, size: key.size, sha256: hash,
             mime: upload_mime(path).into(),
             from: nova_proto::FileParty { kind: nova_proto::FilePartyKind::Control, id: Some(self.device_id.clone()) },
-            to, path: dest_path, conversation, session: None, note: None,
+            to, path: dest_path, conversation, session, note,
         };
         let mut terminal = false;
         let result = async {
@@ -1277,6 +1278,8 @@ struct TransferKey {
     kind: nova_proto::FilePartyKind,
     party_id: Option<String>,
     dest_path: Option<String>,
+    session: Option<String>,
+    note: Option<String>,
 }
 
 // FilePartyKind does not implement Hash in the protocol crate.
@@ -1286,6 +1289,8 @@ impl std::hash::Hash for TransferKey {
         std::mem::discriminant(&self.kind).hash(state);
         self.party_id.hash(state);
         self.dest_path.hash(state);
+        self.session.hash(state);
+        self.note.hash(state);
     }
 }
 

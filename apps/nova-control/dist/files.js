@@ -71,6 +71,7 @@
         if (file.created_at || file.date) details.push(new Date(Number(file.created_at || file.date) * 1000).toLocaleString('es-ES'));
         if (details.length) row.append(item('p',details.join(' · ')));
         if (file.local_path && /\.(png|jpe?g|gif|webp)$/i.test(file.name || '')) { const image=doc.createElement('img'); image.src=tauri.core.convertFileSrc(file.local_path); image.alt=file.name; image.className='files-thumbnail'; image.addEventListener('load',()=>{ void invoke('attachment_preview',{path:file.local_path}).catch(()=>{}); }); image.addEventListener('error',()=>{ image.hidden=true; }); row.append(image); }
+        if (file.path) row.append(item('p',file.path));
         if (file.error) row.append(item('p',file.error));
         el('outgoing').append(row);
       }
@@ -127,7 +128,8 @@
     }
     function refresh() { void refreshOne('received'); void refreshOne('outgoing'); }
     function option(value, text) { const node=doc.createElement('option'); node.value=value; node.textContent=text; destination.appendChild(node); }
-    destination.addEventListener('change',()=>{ el('path-row').hidden=!destination.value.startsWith('node:'); });
+    let sessionChoices = new Map();
+    destination.addEventListener('change',()=>{ const session=sessionChoices.has(destination.value); el('path-row').hidden=session || !destination.value.startsWith('node:'); el('note-row').hidden=!session; });
     async function choose() {
       try {
         el('status').textContent='';
@@ -138,16 +140,24 @@
         targets={nodes:Array.isArray(result.nodes)?result.nodes:[],controls:Array.isArray(result.controls)?result.controls:[]};
         selectedPath=file; el('selected').textContent=file.name;
         destination.replaceChildren(); option('core','Nova');
-        for (const node of targets.nodes) option('node:'+node.id,node.id+(node.online?'':' (desconectado)'));
+        sessionChoices=new Map();
+        const sessions=await Promise.all(targets.nodes.map(node=>node.online ? invoke('files_sessions',{node:node.id}).catch(()=>[]) : []));
+        for (const [index,node] of targets.nodes.entries()) {
+          option('node:'+node.id,node.id+(node.online?'':' (desconectado)'));
+          for (const session of Array.isArray(sessions[index]) ? sessions[index] : []) {
+            const value='session:'+JSON.stringify([node.id,session.id]); sessionChoices.set(value,{node:node.id,id:session.id});
+            option(value,`${node.id} · ${session.title || session.id} — ${session.cwd}`);
+          }
+        }
         option('controls','Mis otros dispositivos'); destination.value='core';
-        el('path').value=''; el('path-row').hidden=true; el('form').hidden=false;
+        el('path').value=''; el('note').value=''; el('path-row').hidden=true; el('note-row').hidden=true; el('form').hidden=false;
       } catch (error) { el('status').textContent=String(error); }
     }
     async function send(event) {
       event.preventDefault();
       if (!selectedPath || uploading) return;
-      const choice=destination.value, node=choice.startsWith('node:');
-      const recipients=choice==='controls' ? targets.controls.map(control=>({kind:'control',id:control.id})) : [{kind:node?'node':'core',id:node?choice.slice(5):null}];
+      const choice=destination.value, session=sessionChoices.get(choice), node=!!session || choice.startsWith('node:');
+      const recipients=choice==='controls' ? targets.controls.map(control=>({kind:'control',id:control.id})) : [{kind:node?'node':'core',id:session ? session.node : node?choice.slice(5):null}];
       if (!recipients.length) { el('status').textContent='No hay otros dispositivos disponibles.'; return; }
       el('submit').disabled=true; el('choose').disabled=true; el('status').textContent='';
       const failures=[];
@@ -156,7 +166,7 @@
         uploading={id:uploadId,name:selectedPath.name,to:recipient,percent:0}; el('status').textContent='Enviando 0%'; render();
         try {
           const snapshot=recipient.kind==='core' ? await invoke('bridge_snapshot') : null;
-          await invoke('file_send',{uploadId,token:selectedPath.token,toKind:recipient.kind,toId:recipient.id,destPath:node ? (el('path').value.trim() || null) : null,conversation:snapshot?.conversation_id || null});
+          await invoke('file_send',{uploadId,token:selectedPath.token,toKind:recipient.kind,toId:recipient.id,destPath:node && !session ? (el('path').value.trim() || null) : null,conversation:snapshot?.conversation_id || null,session:session?.id || null,note:session ? (el('note').value || null) : null});
         } catch (error) { failures.push(`${recipient.id || 'Nova'}: ${String(error)}`); }
       }
       uploading=null; render(); el('submit').disabled=false; el('choose').disabled=false;
