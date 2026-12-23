@@ -343,6 +343,7 @@ pub fn run() {
             bridge::email_test,
             bridge::files_pick,
             bridge::file_send,
+            bridge::file_save_as,
             bridge::files_received,
             bridge::files_targets,
             bridge::files_outgoing,

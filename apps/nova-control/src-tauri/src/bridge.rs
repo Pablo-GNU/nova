@@ -112,7 +112,7 @@ fn received_snapshot(app: &tauri::AppHandle) -> Result<Value, String> {
             Err(error) => return Err(error.to_string()),
         };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_partial_name(&name) { continue; }
+        if name == "enviados" || is_partial_name(&name) { continue; }
         let meta = match entry.metadata() {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -177,13 +177,78 @@ pub async fn files_pick(app: tauri::AppHandle) -> Result<Value, String> {
     Ok(json!(result))
 }
 
+fn sent_component(value: &str) -> String {
+    let result: String = value.chars().map(|ch| if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { ch }).collect();
+    let result = result.trim_matches(|ch| ch == ' ' || ch == '.');
+    if result.is_empty() { "archivo".into() } else { result.to_owned() }
+}
+
+fn copy_sent_image(root: &std::path::Path, source: &std::path::Path, id: &str, name: &str) -> Result<PathBuf, String> {
+    let dir = root.join("enviados");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let safe_name = sent_component(name);
+    let safe_path = std::path::Path::new(&safe_name);
+    let stem = safe_path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = safe_path.extension().map(|value| format!(".{}", value.to_string_lossy())).unwrap_or_default();
+    let input = std::fs::File::open(source).map_err(|e| e.to_string())?;
+    let mut input = std::io::Read::take(input, 20 * 1024 * 1024 + 1);
+    for index in 0u64.. {
+        let suffix = if index == 0 { String::new() } else { format!(" ({index})") };
+        let target = dir.join(format!("{}-{}{}{}", sent_component(id), stem, suffix, ext));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            Ok(mut output) => {
+                let copied = std::io::copy(&mut input, &mut output);
+                drop(output);
+                match copied {
+                    Ok(size) if size <= 20 * 1024 * 1024 => return Ok(target),
+                    result => {
+                        let _ = std::fs::remove_file(&target);
+                        return Err(match result { Ok(_) => "La imagen supera 20 MiB".into(), Err(error) => error.to_string() });
+                    }
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    unreachable!()
+}
+
+fn contained_file(root: &std::path::Path, path: &std::path::Path) -> Result<PathBuf, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let target = path.canonicalize().map_err(|e| e.to_string())?;
+    if !target.starts_with(root) || !target.is_file() || target.file_name().is_some_and(|name| is_partial_name(&name.to_string_lossy())) { return Err("Ruta fuera del directorio de archivos".into()); }
+    Ok(target)
+}
+
 #[tauri::command]
-pub async fn file_send(app: tauri::AppHandle, token: Option<String>, to_kind: String, to_id: Option<String>, dest_path: Option<String>, conversation: Option<String>, upload_id: String) -> Result<String, String> {
+pub async fn file_send(app: tauri::AppHandle, token: Option<String>, to_kind: String, to_id: Option<String>, dest_path: Option<String>, conversation: Option<String>, upload_id: String) -> Result<Value, String> {
     let path = token.and_then(|token| app.state::<Bridge>().picked_files.lock().unwrap().get(&token, Instant::now())).ok_or("Elige el archivo de nuevo")?;
     let to = serde_json::from_value(json!({"kind":to_kind, "id":to_id})).map_err(|e| format!("Destino inválido: {e}"))?;
-    client(&app)?.send_file(&path, to, dest_path, conversation, |sent, total| {
+    let id = client(&app)?.send_file(&path, to, dest_path, conversation, |sent, total| {
         let _ = app.emit("file-progress", json!({"upload_id":upload_id, "sent":sent, "total":total}));
-    }).await.map_err(|e| e.to_string())
+    }).await.map_err(|e| e.to_string())?;
+    let image = matches!(path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
+    let local_path = if image && std::fs::metadata(&path).map(|m| m.is_file() && m.len() <= 20 * 1024 * 1024).unwrap_or(false) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        match copy_sent_image(&files_dir(&app)?, &path, &id, &name) {
+            Ok(path) => Some(path),
+            Err(error) => { eprintln!("No se pudo guardar la vista previa del archivo enviado: {error}"); None }
+        }
+    } else { None };
+    Ok(json!({"transfer_id":id,"local_path":local_path}))
+}
+
+#[tauri::command]
+pub async fn file_save_as(app: tauri::AppHandle, path: String) -> Result<Option<PathBuf>, String> {
+    let source = contained_file(&files_dir(&app)?, std::path::Path::new(&path))?;
+    let name = source.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(destination) = app.dialog().file().set_title("Guardar como").set_file_name(&name).blocking_save_file() else { return Ok(None) };
+        let destination = destination.into_path().map_err(|e| e.to_string())?;
+        std::fs::copy(&source, &destination).map_err(|e| e.to_string())?;
+        Ok(Some(destination))
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -208,6 +273,32 @@ fn is_partial_name(name: &str) -> bool {
 mod picked_file_tests {
     use super::{is_partial_name, PickedFiles, MAX_PICKED_FILES, PICKED_FILE_TTL};
     use std::{path::PathBuf, time::{Duration, Instant}};
+
+    #[test]
+    fn sent_copy_sanitizes_and_avoids_overwrite() {
+        let root = std::env::temp_dir().join(format!("nova-sent-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("foto.png"); std::fs::write(&source, b"image").unwrap();
+        let first = super::copy_sent_image(&root, &source, "id/evil", "fo:to.png").unwrap();
+        let second = super::copy_sent_image(&root, &source, "id/evil", "fo:to.png").unwrap();
+        assert_eq!(first.file_name().unwrap(), "id_evil-fo_to.png");
+        assert_eq!(second.file_name().unwrap(), "id_evil-fo_to (1).png");
+        assert_eq!(std::fs::read(first).unwrap(), b"image");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn save_source_must_be_contained_regular_file() {
+        let root = std::env::temp_dir().join(format!("nova-save-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let files = root.join("files"); std::fs::create_dir_all(&files).unwrap();
+        let inside = files.join("ok.png"); let outside = root.join("outside.png");
+        std::fs::write(&inside, b"in").unwrap(); std::fs::write(&outside, b"out").unwrap();
+        assert_eq!(super::contained_file(&files, &inside).unwrap(), inside.canonicalize().unwrap());
+        assert!(super::contained_file(&files, &outside).is_err());
+        assert!(super::contained_file(&files, &files).is_err());
+        #[cfg(unix)] { let link = files.join("link"); std::os::unix::fs::symlink(&outside, &link).unwrap(); assert!(super::contained_file(&files, &link).is_err()); }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn tokens_expire_and_oldest_is_evicted() {

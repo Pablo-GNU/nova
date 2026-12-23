@@ -1,4 +1,37 @@
 (() => {
+const storageKey = 'nova-sent-images';
+const imageMime = name => ({png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp'})[(name.split('.').pop() || '').toLowerCase()];
+function saved() {
+  try { const data = JSON.parse(window.localStorage.getItem(storageKey) || '[]'); return Array.isArray(data) ? data.filter(x => x && typeof x.name === 'string' && typeof x.path === 'string').slice(-200) : []; } catch (_) { return []; }
+}
+function remember(id, name, path) {
+  if (!path || !imageMime(name)) return;
+  try { const data = saved().filter(x => x.id !== id); data.push({id,name,path}); window.localStorage.setItem(storageKey, JSON.stringify(data.slice(-200))); } catch (_) { /* storage is optional */ }
+}
+function renderMessage(item, text, attachments = []) {
+  const data = saved(), list = document.createElement('span'); list.className = 'message-attachments';
+  const records = attachments.map(value => typeof value === 'string' ? {name:value} : value).filter(value => value && value.name);
+  if (!records.length) {
+    const lines = String(text).match(/^\[Adjuntos: .+\]$/gm) || [];
+    for (const entry of data.slice().reverse()) {
+      const escaped = entry.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (!records.some(x => x.name === entry.name) && lines.some(line => new RegExp('(?:^|[/\\\\\\s,:])' + escaped + '(?=\\s*(?:\\(|,|\\]))').test(line))) records.push(entry);
+    }
+  }
+  for (const record of records) {
+    const cached = data.slice().reverse().find(x => record.id ? x.id === record.id : x.name === record.name);
+    const path = record.local_path || record.path || cached?.path, mime = imageMime(record.name);
+    if (path && mime) {
+      const button = document.createElement('button'); button.type = 'button'; button.className = 'message-thumbnail'; button.setAttribute('aria-label', `Ver ${record.name}`);
+      const image = document.createElement('img'); image.src = window.__TAURI__.core.convertFileSrc(path); image.alt = record.name;
+      let available = true;
+      image.addEventListener('error', () => { available = false; button.replaceChildren(); button.textContent = record.name; button.className = 'message-attachment'; button.disabled = true; });
+      button.addEventListener('click', () => { if (available) Promise.resolve(window.filesView).then(view => view?.openViewer({name:record.name,path,mime})); });
+      button.append(image); list.append(button);
+    } else { const chip = document.createElement('span'); chip.className = 'message-attachment'; chip.textContent = record.name; list.append(chip); }
+  }
+  if (records.length) item.append(list);
+}
 function create({conversation, changed}) {
   const button = document.getElementById('chat-attach');
   const chips = document.getElementById('chat-attachments');
@@ -28,7 +61,10 @@ function create({conversation, changed}) {
   });
   async function upload(entry, conversationId) {
     try {
-      entry.id = await window.__TAURI__.core.invoke('file_send', {token:entry.token, toKind:'core', toId:null, destPath:null, conversation:conversationId, uploadId:entry.uploadId});
+      const result = await window.__TAURI__.core.invoke('file_send', {token:entry.token, toKind:'core', toId:null, destPath:null, conversation:conversationId, uploadId:entry.uploadId});
+      entry.id = typeof result === 'string' ? result : result.transfer_id;
+      entry.local_path = typeof result === 'object' && result ? result.local_path : null;
+      remember(entry.id, entry.name, entry.local_path);
       entry.progress = 100;
     } catch (error) {
       const detail = String(error);
@@ -56,9 +92,9 @@ function create({conversation, changed}) {
     setEnabled(value) { enabled = value; button.disabled = !enabled || choosing || entries.length >= 4; for (const chip of chips.children) chip.children[2].disabled = !enabled; },
     ready: () => !choosing && entries.every(entry => entry.id && !entry.error),
     hasItems: () => choosing || entries.length > 0,
-    items: () => entries.map(entry => ({id:entry.id, name:entry.name})),
+    items: () => entries.map(entry => ({id:entry.id, name:entry.name, local_path:entry.local_path || null})),
     clear() { entries = []; status.textContent = ''; render(); },
   };
 }
-window.Attachments = {create};
+window.Attachments = {create, renderMessage};
 })();

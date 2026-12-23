@@ -8,7 +8,7 @@ class Element {
   appendChild(child) { this.children.push(child); }
   replaceChildren(...children) { this.children=children; }
 }
-const ids=['files-open','files-dialog','files-close','files-status','files-received','files-outgoing','files-choose','files-form','files-selected','files-destination','files-path-row','files-path','files-submit','files-cancel','files-viewer','files-viewer-title','files-viewer-content','files-viewer-status','files-viewer-close','files-viewer-open','files-viewer-delete'];
+const ids=['files-open','files-dialog','files-close','files-status','files-received','files-outgoing','files-choose','files-form','files-selected','files-destination','files-path-row','files-path','files-submit','files-cancel','files-viewer','files-viewer-title','files-viewer-content','files-viewer-status','files-viewer-close','files-viewer-open','files-viewer-download','files-viewer-delete'];
 const elements=Object.fromEntries(ids.map(id=>[id,new Element()]));
 const doc={getElementById:id=>elements[id],createElement:tag=>new Element(tag),addEventListener(){}};
 let control;
@@ -18,7 +18,7 @@ const flush=()=>new Promise(resolve=>setImmediate(resolve));
   const events={}, calls=[], sent=[], opened=[], confirmations=[]; let release, allowDelete=false, failPath=null;
   const received=[{name:'old.txt',path:'/old',size:10,received_at:1,from:{kind:'node',id:'desk'}},{name:'report.vista-previa.pdf',path:'/preview',size:5,received_at:3,from:{kind:'core'}},{name:'new.png',path:'/new',size:25,received_at:2,from:{kind:'core'}}];
   const outgoing=['sending','pending','delivered','failed','expired'].map((state,i)=>({transfer_id:String(i),name:'file'+i,to:{kind:'node',id:'desk'},state,error:state==='failed'?'Error de prueba':null}));
-  const tauri={core:{convertFileSrc:path=>'asset:'+path,invoke:async (name,args)=>{calls.push([name,args]); if(name==='files_received')return received;if(name==='files_outgoing')return outgoing;if(name==='files_pick')return [{token:'picked',name:'demo.txt',size:10}];if(name==='files_targets')return {nodes:[{id:'desk',online:false}],controls:[{id:'a',online:true},{id:'b',online:true}]};if(name==='file_send'){sent.push(args);if(sent.length===1)await new Promise(r=>release=r);return 'transfer';}if(name==='file_delete'){if(args.path===failPath)throw Error('No se pudo borrar');const index=received.findIndex(file=>file.path===args.path);if(index>=0)received.splice(index,1);events['files-received-changed']({payload:received.slice()});return;}if(name==='bridge_snapshot')return {conversation_id:'chat'};throw Error(name);}},event:{listen:async(name,cb)=>{events[name]=cb;}},dialog:{open:async()=>'/tmp/demo.txt'},opener:{openPath:async path=>opened.push(path)}};
+  const tauri={core:{convertFileSrc:path=>'asset:'+path,invoke:async (name,args)=>{calls.push([name,args]); if(name==='files_received')return received;if(name==='files_outgoing')return outgoing;if(name==='file_save_as')return '/saved/image.JPG';if(name==='files_pick')return [{token:'picked',name:'demo.txt',size:10}];if(name==='files_targets')return {nodes:[{id:'desk',online:false}],controls:[{id:'a',online:true},{id:'b',online:true}]};if(name==='file_send'){sent.push(args);if(sent.length===1)await new Promise(r=>release=r);return 'transfer';}if(name==='file_delete'){if(args.path===failPath)throw Error('No se pudo borrar');const index=received.findIndex(file=>file.path===args.path);if(index>=0)received.splice(index,1);events['files-received-changed']({payload:received.slice()});return;}if(name==='bridge_snapshot')return {conversation_id:'chat'};throw Error(name);}},event:{listen:async(name,cb)=>{events[name]=cb;}},dialog:{open:async()=>'/tmp/demo.txt'},opener:{openPath:async path=>opened.push(path)}};
   let releaseListen;
   const originalListen=tauri.event.listen;
   tauri.event.listen=(name,cb)=>name==='files-received-changed' ? new Promise(resolve=>{ releaseListen=()=>{events[name]=cb; resolve();}; }) : originalListen(name,cb);
@@ -62,6 +62,7 @@ const flush=()=>new Promise(resolve=>setImmediate(resolve));
   const click=name=>{ const row=elements['files-received'].children.find(row=>row.children[0].textContent===name); assert(row,name); row.children[0].handlers.click(); };
   assert(!elements['files-received'].children.some(row=>row.children[0].textContent==='report.vista-previa.pdf'));
   click('image.JPG'); assert.equal(elements['files-viewer'].hidden,false); assert.equal(elements['files-viewer-content'].children[0].tag,'img'); assert.equal(elements['files-viewer-content'].children[0].src,'asset:/files/image.JPG');
+  elements['files-viewer-download'].handlers.click(); await flush(); assert.deepEqual(calls.filter(([name])=>name==='file_save_as').map(([,args])=>args.path),['/files/image.JPG']);
   elements['files-viewer-open'].handlers.click(); await flush(); assert.deepEqual(opened,['/files/image.JPG']);
   click('guide.pdf'); assert.equal(elements['files-viewer-content'].children[0].tag,'iframe'); assert.equal(elements['files-viewer-content'].children[0].src,'asset:/files/guide.pdf'); assert.equal(elements['files-viewer-content'].children[0].sandbox,'');
   click('report.docx'); assert.equal(elements['files-viewer-content'].children[0].tag,'iframe'); assert.equal(elements['files-viewer-content'].children[0].src,'asset:/files/report.vista-previa.pdf');
@@ -100,8 +101,10 @@ const flush=()=>new Promise(resolve=>setImmediate(resolve));
   const fs=require('node:fs'), path=require('node:path');
   const html=fs.readFileSync(path.join(__dirname,'../dist/index.html'),'utf8');
   assert.match(html,/id="files-open"/); assert.match(html,/src="files.js"/); assert.match(html,/href="files.css"/);
-  assert.match(html,/id="files-viewer-open"[^>]*>Abrir con…/); assert.match(html,/id="files-viewer-delete"[^>]*>Borrar/);
+  assert.match(html,/id="files-viewer-open"[^>]*>Abrir con…/); assert.match(html,/id="files-viewer-download"[^>]*>Descargar/); assert.match(html,/id="files-viewer-delete"[^>]*>Borrar/);
   assert.match(fs.readFileSync(path.join(__dirname,'../dist/attention-view.js'),'utf8'),/files:window\.filesView/);
+  const bridge=fs.readFileSync(path.join(__dirname,'../src-tauri/src/bridge.rs'),'utf8');
+  assert.match(bridge,/if name == "enviados" \|\| is_partial_name\(&name\) \{ continue; \}/);
   view.close(); assert.equal(elements['files-dialog'].hidden,true);
   console.log('files panel lists, destination and sending passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

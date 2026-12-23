@@ -15,7 +15,10 @@ const nodes = {'chat-attach':button, 'chat-attachments':chips, 'chat-attach-stat
 const events = {}, calls = [], pending = [];
 let selected = [];
 const tauri = {event:{listen:async (name, fn) => {events[name] = fn;}}, core:{invoke:(name, args) => {if (name === 'files_pick') return Promise.resolve(selected); calls.push([name,args]); return new Promise((resolve,reject) => pending.push({resolve,reject}));}}};
-const window = {__TAURI__:tauri, crypto:{randomUUID:(() => {let n=0; return () => 'upload-'+(++n);})()}};
+const stored = new Map(), opened = [];
+const localStorage = {getItem:key=>stored.get(key) || null, setItem:(key,value)=>stored.set(key,value)};
+tauri.core.convertFileSrc = path => 'asset:'+path;
+const window = {__TAURI__:tauri, localStorage, filesView:Promise.resolve({openViewer:file=>opened.push(file)}), crypto:{randomUUID:(() => {let n=0; return () => 'upload-'+(++n);})()}};
 const document = {getElementById:id => nodes[id], createElement:() => new Element()};
 vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname, '../dist/attachments.js'), 'utf8'), {window,document,Promise,Array,String,Math});
 (async () => {
@@ -29,7 +32,7 @@ vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname, '../dist
   assert.equal(chips.children[0].children[1].value,25);
   assert.equal(view.ready(),false);
   chips.children[1].children[2].handlers.click(); assert.equal(chips.children.length,1);
-  pending[1].resolve('removed'); pending[0].resolve('transfer-1'); await new Promise(r=>setImmediate(r));
+  pending[1].resolve('removed'); pending[0].resolve({transfer_id:'transfer-1',local_path:null}); await new Promise(r=>setImmediate(r));
   assert.equal(view.ready(),true); assert.deepEqual(Array.from(view.items(), x=>x.id),['transfer-1']);
   selected = ['a','b','c','d'].map(name=>({token:name,name,size:1})); await button.handlers.click();
   assert.equal(chips.children.length,4); assert.match(status.textContent,/4/);
@@ -37,6 +40,20 @@ vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname, '../dist
   assert.equal(chips.children[1].children[3].textContent,'El archivo supera 100 MB');
   assert.match(chips.children[2].children[3].textContent,/sin red/); assert.equal(view.ready(),false);
   view.clear(); assert.equal(chips.children.length,0); assert.equal(view.ready(),true);
+  selected = [{token:'image',name:'foto.png',size:2}]; await button.handlers.click();
+  pending[5].resolve({transfer_id:'image-id',local_path:'/files/enviados/image-id-foto.png'}); await new Promise(r=>setImmediate(r));
+  const items = view.items(); assert.equal(items[0].id,'image-id'); assert.equal(items[0].local_path,'/files/enviados/image-id-foto.png');
+  const message = new Element(); window.Attachments.renderMessage(message, '', items);
+  const image = message.children[0].children[0].children[0]; assert.equal(image.src,'asset:/files/enviados/image-id-foto.png');
+  message.children[0].children[0].handlers.click(); await new Promise(r=>setImmediate(r)); assert.equal(opened[0].path,'/files/enviados/image-id-foto.png');
+  const history = new Element(); window.Attachments.renderMessage(history,'Hola\n\n[Adjuntos: attachments/session/foto.png (image/png, 2)]', []);
+  assert.equal(history.children[0].children[0].children[0].src,'asset:/files/enviados/image-id-foto.png');
+  const plainHistory = new Element(); window.Attachments.renderMessage(plainHistory,'[Adjuntos: foto.png]', []); assert.equal(plainHistory.children[0].children[0].children[0].src,'asset:/files/enviados/image-id-foto.png');
+  const other = new Element(); window.Attachments.renderMessage(other,'',[{name:'uno.pdf',id:'1'}]); assert.equal(other.children[0].children[0].textContent,'uno.pdf');
+  image.handlers.error(); assert.equal(message.children[0].children[0].textContent,'foto.png'); assert.equal(message.children[0].children[0].disabled,true);
+  view.clear();
+  for (let i=0;i<205;i++) { selected=[{token:String(i),name:`foto${i}.png`,size:1}]; await button.handlers.click(); pending[6+i].resolve({transfer_id:`id${i}`,local_path:`/files/enviados/${i}.png`}); await new Promise(r=>setImmediate(r)); view.clear(); }
+  assert.equal(JSON.parse(stored.get('nova-sent-images')).length,200);
   console.log('attachment chips, progress, removal, limits and errors passed');
 })().catch(error => {console.error(error); process.exitCode=1;});
 (async () => {
