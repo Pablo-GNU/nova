@@ -33,11 +33,12 @@ function renderMessage(item, text, attachments = []) {
   }
   const openers = new Map(), companions = new Map(), hidden = new Set();
   for (const record of records) {
-    const match = record.name.match(/^(.*)\.vista-previa(?: \(\d+\))?\.pdf$/i);
+    const match = record.name.split(/[/\\]/).pop().match(/^(.*)\.vista-previa(?: \(\d+\))?\.pdf$/i);
     if (!match) continue;
     for (const doc of records) {
-      const documentMatch = doc.name.match(/^(.*)\.(?:docx|xlsx|pptx|odt|ods|odp|doc|xls|ppt)$/i);
-      if (documentMatch && documentMatch[1].toLowerCase() === match[1].toLowerCase()) { companions.set(doc.name, record.name); hidden.add(record.name); }
+      const documentName = doc.name.split(/[/\\]/).pop(), previewName = record.name.split(/[/\\]/).pop();
+      const documentMatch = documentName.match(/^(.*)\.(?:docx|xlsx|pptx|odt|ods|odp|doc|xls|ppt)$/i);
+      if (documentMatch && documentMatch[1].toLowerCase() === match[1].toLowerCase()) { companions.set(documentName, previewName); hidden.add(record.name); }
     }
   }
   messageOpeners.set(item, openers);
@@ -82,13 +83,24 @@ function renderMessage(item, text, attachments = []) {
     }
     if (isImage && path) { visual.addEventListener('load', () => { void touch(path).catch(() => {}); }); visual.addEventListener('error', () => imageError(path, true)); }
     if (isImage && !path && record.remote_path) void fetchPreview().then(result => { if (result) showImage(result); });
-    const open = () => { void (localPath ? (record.path && !record.local_path && !record.remote_path ? Promise.resolve(localPath) : touch(localPath).catch(() => { localPath = null; pending = null; return fetchPreview(); })) : fetchPreview()).then(result => { if (result) return Promise.resolve(window.filesView).then(view => view?.openViewer({name:record.name,path:result,mime})); row.title = 'Vista previa no disponible en este dispositivo'; }); };
+    const open = async () => {
+      const result = await (localPath ? (record.path && !record.local_path && !record.remote_path ? Promise.resolve(localPath) : touch(localPath).catch(() => { localPath = null; pending = null; return fetchPreview(); })) : fetchPreview());
+      if (!result) { row.title = 'Vista previa no disponible en este dispositivo'; return false; }
+      try { const view = await Promise.resolve(window.filesView); if (!view?.openViewer) return false; await view.openViewer({name:record.name,path:result,mime}); return true; }
+      catch (_) { row.title = 'Vista previa no disponible en este dispositivo'; return false; }
+    };
     const basename = record.name.split(/[/\\]/).pop();
-    if (!openers.has(basename)) openers.set(basename, open);
-    const openRow = () => (openers.get(companions.get(record.name)) || open)();
+    const openRow = async () => {
+      const companion = openers.get(companions.get(basename));
+      if (companion) {
+        if (await companion()) return;
+        await open();
+        row.title = 'Vista previa no disponible en este dispositivo';
+      } else await open();
+    };
+    if (!openers.has(basename)) openers.set(basename, companions.has(basename) ? openRow : open);
     row.addEventListener('click', openRow); row.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openRow(); } });
   }
-  for (const [doc, preview] of companions) if (openers.has(preview)) openers.set(doc, openers.get(preview));
   if (records.length) item.append(list);
   return cleanText;
 }

@@ -5,19 +5,21 @@ function renderMarkdown(text, attachments = []) {
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   const escaped = escape(text);
   const names = new Set(attachments.map(file => escape((typeof file === 'string' ? file : file?.name) || '').split(/[/\\]/).pop()));
-  const stripEmoji = value => value.replace(/[0-9#*]\uFE0F?\u20E3|[\p{Extended_Pictographic}\uFE0E\uFE0F\u200D\u20E3]/gu, '')
-    .replace(/ {2,}/g, ' ');
+  const emoji = /[0-9#*]\uFE0F?\u20E3|\p{Extended_Pictographic}\uFE0F|\p{Emoji_Presentation}|[\uFE0E\uFE0F\u200D\u20E3]/gu;
+  const stripEmoji = value => value.replace(/ *(?:(?:[0-9#*]\uFE0F?\u20E3|\p{Extended_Pictographic}\uFE0F|\p{Emoji_Presentation}|[\uFE0E\uFE0F\u200D\u20E3]) *)+/gu,
+    match => match.startsWith(' ') && match.endsWith(' ') ? ' ' : match.replace(emoji, ''));
   const inline = line => {
     // Protect code spans and link destinations while cleaning visible text.
     let clean = '', end = 0;
     const protectedParts = /`[^`\n]+`|!?\[([^\]\n]*)\]\(([^)\n]*)\)/g;
     for (const match of line.matchAll(protectedParts)) {
       clean += stripEmoji(line.slice(end, match.index));
-      clean += match[1] === undefined ? match[0] : match[0].replace(match[1], stripEmoji(match[1]));
+      clean += match[1] === undefined ? match[0] : `${match[0].startsWith('!') ? '!' : ''}[${stripEmoji(match[1])}](${match[2]})`;
       end = match.index + match[0].length;
     }
     clean += stripEmoji(line.slice(end));
-    return (clean === line ? clean : clean.trimStart()).replace(/`([^`\n]+)`|!?\[([^\]\n]*)\]\(([^)\n]*)\)|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g,
+    const startsWithEmoji = /^ *(?:[0-9#*]\uFE0F?\u20E3|\p{Extended_Pictographic}\uFE0F|\p{Emoji_Presentation})/u.test(line);
+    return (startsWithEmoji ? clean.trimStart() : clean).replace(/`([^`\n]+)`|!?\[([^\]\n]*)\]\(([^)\n]*)\)|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g,
     (_, code, label, target, bold, italic) => {
       if (code !== undefined) return `<code>${code}</code>`;
       if (label !== undefined) {
@@ -127,14 +129,14 @@ function fitCurrentBalloon(balloon, available) {
   const existingCap = parseFloat(balloon.style.maxHeight);
   const hasAttachments = Boolean(content.querySelector('.message-attachments'));
   if (!hasAttachments && Number.isFinite(existingCap)) available = Math.min(available, existingCap);
-  available = Math.max(0, available);
+  available = Math.max(hasAttachments ? 0 : 40, available);
   balloon.style.maxHeight = 'none';
   const height = balloon.getBoundingClientRect().height, overhead = height - content.clientHeight;
   balloon.style.maxHeight = available + 'px';
   const style = getComputedStyle(content), line = parseFloat(style.lineHeight), padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
   const space = Math.max(0, available - overhead - padding);
   if (height > available && hasAttachments) content.style.height = Math.max(0, available - overhead) + 'px';
-  else if (height > available && line > 0) content.style.height = (Math.floor(space / line) * line + padding) + 'px';
+  else if (height > available && line > 0) content.style.height = (Math.max(1, Math.floor(space / line)) * line + padding) + 'px';
   if (content._layoutScrollTop != null) { content.scrollTop = content._layoutScrollTop; delete content._layoutScrollTop; }
 }
 function draw(frame){const layoutStage=frame.querySelector('.stage'),slot=slotFor({width:layoutStage.clientWidth,height:layoutStage.clientHeight}),character=frame.querySelector('.art');Object.assign(character.style,{left:slot.x+'px',top:slot.y+'px',bottom:'auto',width:slot.width+'px',height:slot.height+'px'});const initialBalloon=layoutStage.querySelector('.nova-line');if(initialBalloon){const initialRect=balloonRect(slot,{width:layoutStage.clientWidth,height:layoutStage.clientHeight,balloonHeight:0});initialBalloon.style.width=initialRect.width+'px';initialBalloon.style.right='auto'}prepareLines(frame);const adjustedSlot=slotFor({width:layoutStage.clientWidth,height:layoutStage.clientHeight});Object.assign(character.style,{left:adjustedSlot.x+'px',top:adjustedSlot.y+'px',width:adjustedSlot.width+'px',height:adjustedSlot.height+'px'});const thought=frame.querySelector('.thought');if(thought){thought.style.left=(adjustedSlot.x+adjustedSlot.width*.5-10)+'px';thought.style.top=(adjustedSlot.y-114)+'px';thought.style.bottom='auto';const trail=thought.querySelector('circle:last-of-type');if(trail)trail.setAttribute('cy',frame.classList.contains('gentle')?114+adjustedSlot.height*.1:114)}const stage=frame.querySelector('.stage'),frameRect=stage.getBoundingClientRect(),originX=frameRect.left+stage.clientLeft,originY=frameRect.top+stage.clientTop,image=frame.querySelector('.art').getBoundingClientRect(),gentle=frame.classList.contains('gentle');const sprite={x:image.left-originX,y:image.top-originY,width:image.width,height:image.height},face=faceBox(sprite,false),balloon=stage.querySelector('.nova-line'),candidate=balloon&&balloonRect(sprite,{width:stage.clientWidth,height:stage.clientHeight,balloonHeight:balloon.getBoundingClientRect().height}),fitScale=candidate&&candidate.mode==='above'?Math.min(.8,Math.max(.05,2*(sprite.y+sprite.height*.5-candidate.y-candidate.height-FACE_MARGIN)/sprite.height)):.8,inset=(1-fitScale)/2,gentleSprite={x:sprite.x+sprite.width*inset,y:sprite.y+sprite.height*inset,width:sprite.width*fitScale,height:sprite.height*fitScale},point=gentle?gentlemanSidePoint(gentleSprite):mouthPoint(sprite,false);character.style.setProperty('--gentle-size',(fitScale*100)+'%');frame._faceRect={left:originX+face.x,right:originX+face.x+face.width,top:originY+face.y,bottom:originY+face.y+face.height};const nova=stage.querySelector('.nova-line');if(nova)nova.style.maxHeight=Math.max(80,stage.clientHeight*.65)+'px';const elements=[...frame.querySelectorAll('[data-tail]')].sort((a,b)=>Number(b.classList.contains('composer'))-Number(a.classList.contains('composer')));elements.forEach(el=>{if(el===nova&&!el.closest('.history-scroll')){const cr=frame.querySelector('.composer').getBoundingClientRect();fitCurrentBalloon(el,Math.max(0,cr.top-originY-20));}if(el.closest('.history-scroll')){const r=el.getBoundingClientRect();el.querySelector('path').setAttribute('d',balloonPath(r.width,r.height,'none',{x:0,y:0}));return}let b=el.getBoundingClientRect(),box={x:b.left-originX,y:b.top-originY,width:b.width,height:b.height},type=el.dataset.tail,placed=box;if(type==='nova'){placed=balloonRect(sprite,{width:stage.clientWidth,height:stage.clientHeight,balloonHeight:box.height});frame.dataset.novaPlacement=placed.mode;type=placed.mode==='above'?'nova-above':'nova'}else if(el.classList.contains('composer')){if(!separated(box,face)){const y=face.y+face.height+FACE_MARGIN;placed=y+box.height<=stage.clientHeight-4?{...box,y}:avoidFace(box,face,stage.clientWidth,'balloon')}}else placed=avoidFace(box,face,frame.clientWidth,'balloon');if(!el.classList.contains('composer')){const cr=frame.querySelector('.composer').getBoundingClientRect(),obstacle={left:cr.left-originX-12,right:cr.right-originX+12,top:cr.top-originY-12,bottom:cr.bottom-originY+32},candidate={left:placed.x,right:placed.x+placed.width,top:placed.y,bottom:placed.y+placed.height};if((el===nova&&candidate.bottom>obstacle.top)||boxesOverlap(candidate,obstacle))placed={...placed,y:Math.max(8,obstacle.top-placed.height)}}if(placed.x!==box.x||placed.y!==box.y||placed.width!==box.width){el.style.left=placed.x+'px';el.style.top=placed.y+'px';el.style.right='auto';el.style.bottom='auto';el.style.width=placed.width+'px';b=el.getBoundingClientRect();box={x:b.left-originX,y:b.top-originY,width:b.width,height:b.height}}const target=point;const tip={x:target.x-box.x,y:target.y-box.y};el.querySelector('path').setAttribute('d',balloonPath(box.width,box.height,type,tip));if(el.dataset.tail==='nova'){const overlay=frame.querySelector('.gentle-tail');if(overlay){const show=gentle&&type==='nova-above';overlay.hidden=!show;if(gentle){const t=tailGeometry(box.width,box.height,type,tip);frame._eyeTriangle={a:{x:box.x+t.x1,y:box.y+t.y1},b:{x:box.x+tip.x,y:box.y+tip.y},c:{x:box.x+t.x2,y:box.y+t.y2},sprite:gentleSprite};if(show)overlay.querySelector('path').setAttribute('d',`M ${box.x+t.x1} ${box.y+t.y1} L ${box.x+tip.x} ${box.y+tip.y} L ${box.x+t.x2} ${box.y+t.y2} Z`)}}}});resizeHistory(frame)}

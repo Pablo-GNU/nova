@@ -119,6 +119,20 @@ vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname, '../dist
   assert.deepEqual(companions.children[0].children.map(row=>row.children[1].children[0].textContent), ['faro.docx','solo.vista-previa.pdf']);
   companions.children[0].children[0].handlers.click(); await new Promise(r=>setImmediate(r));
   assert.equal(opened.at(-1).path, '/files/faro.vista-previa (2).pdf');
+  const brokenCompanion = new Element();
+  window.Attachments.renderMessage(brokenCompanion, '', [
+    {name:'folder/broken.docx',path:'/files/broken.docx'},
+    {name:'folder/broken.vista-previa.pdf',remote_path:'missing-preview'}
+  ]);
+  assert.equal(brokenCompanion.children[0].children.length, 1);
+  const brokenRow = brokenCompanion.children[0].children[0];
+  brokenRow.handlers.click(); await new Promise(r=>setImmediate(r));
+  assert.equal(previews.at(-1).args.path, 'missing-preview');
+  previews.at(-1).reject(Error('offline')); await new Promise(r=>setImmediate(r));
+  assert.equal(brokenRow.title, 'Vista previa no disponible en este dispositivo');
+  assert.equal(opened.at(-1).path, '/files/broken.docx');
+  window.Attachments.openMessageFile(brokenCompanion, 'broken.docx'); await new Promise(r=>setImmediate(r));
+  assert.equal(opened.at(-1).path, '/files/broken.docx');
   const css=fs.readFileSync(require('node:path').join(__dirname,'../dist/files.css'),'utf8');
   assert.match(css,/\.message-attachments\{[^}]*flex-direction:column/); assert.match(css,/\.message-file-icon\{[^}]*width:48px;height:48px/);
   view.clear();

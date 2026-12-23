@@ -6,7 +6,7 @@ vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname, '../dist
 const render = window.Comic.renderMarkdown;
 const files = ['faro.png', 'faro.pdf', 'faro.docx', 'costa.xlsx'].map(name => ({name}));
 const example = `Aquí tienes los archivos en la conversación:
-- [🖼 Imagen del faro](creaciones-3/faro.png)
+- [🖼️ Imagen del faro](creaciones-3/faro.png)
 - [📄 Documento PDF](creaciones-3/faro.pdf)
 - [📝 Documento Word](creaciones-3/faro.docx)
 - [📊 Hoja de Excel](creaciones-3/costa.xlsx)

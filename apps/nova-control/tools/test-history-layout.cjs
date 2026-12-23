@@ -62,6 +62,12 @@ assert.equal(content.style.height, '20px', 'content fits the reduced budget');
 assert(content.scrollHeight > parseFloat(content.style.height), 'tiny balloon content remains scrollable');
 const balloonTop = 8, composerTop = balloonTop + 60;
 assert(balloonTop + parseFloat(balloon.style.maxHeight) <= composerTop, 'tiny balloon does not overlap composer');
+const tinyContent = {style:{height:'200px'}, scrollHeight:200, clientHeight:200, scrollTop:0, querySelector:()=>null};
+const tinyBalloon = {style:{}, querySelector:()=>tinyContent, getBoundingClientRect:()=>({height:228})};
+fit.fitCurrentBalloon(tinyBalloon, 30);
+assert.equal(tinyContent.style.height, '20px', 'text-only tiny budget retains one line');
+assert.equal(tinyBalloon.style.maxHeight, '40px', 'text-only minimum budget is restored');
+assert(tinyContent.scrollHeight > parseFloat(tinyContent.style.height), 'tiny text remains scrollable');
 // Model six 44px rows plus five 4px gaps and 20px text in the actual fit function.
 const list = {rows:6};
 const combined = {style:{height:'auto'}, scrollHeight:309, scrollTop:0, querySelector:selector=>selector === '.message-attachments' ? list : null,
