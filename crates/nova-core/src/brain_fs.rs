@@ -112,21 +112,38 @@ mod platform {
             }
         }
 
+        pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
+            File::from(rustix::io::fcntl_dupfd_cloexec(&self.root, 0)?).metadata()
+        }
+
         pub fn list(&self, rel: &Path) -> io::Result<Vec<OsString>> {
+            self.list_bounded(rel, usize::MAX)
+        }
+
+        pub fn list_bounded(&self, rel: &Path, max: usize) -> io::Result<Vec<OsString>> {
             let fd = self.walk(&components(rel, true)?, false)?;
             let mut names = Vec::new();
             for entry in Dir::read_from(&fd)? {
                 let entry = entry?;
                 let bytes = entry.file_name().to_bytes();
-                if bytes != b"." && bytes != b".." { names.push(OsStr::from_bytes(bytes).to_os_string()); }
+                if bytes != b"." && bytes != b".." {
+                    if names.len() == max { return Err(io::Error::new(io::ErrorKind::InvalidData, "too many entries")); }
+                    names.push(OsStr::from_bytes(bytes).to_os_string());
+                }
             }
             Ok(names)
         }
 
         pub fn private_dir(&self, rel: &Path) -> io::Result<Self> {
+            self.private_dir_checked(rel, |_| Ok(()))
+        }
+
+        pub fn private_dir_checked(&self, rel: &Path, check: impl FnOnce(&std::fs::Metadata) -> io::Result<()>) -> io::Result<Self> {
             let root = self.walk(&components(rel, false)?, true)?;
-            fs::fchmod(&root, Mode::from_bits_truncate(0o700))?;
-            Ok(Self { root })
+            let result = Self { root };
+            check(&result.metadata()?)?;
+            fs::fchmod(&result.root, Mode::from_bits_truncate(0o700))?;
+            Ok(result)
         }
 
         pub fn link_from(&self, source: &Path, name: &OsStr) -> io::Result<()> {
@@ -204,11 +221,21 @@ mod platform {
                 Err(error) => Err(error),
             }
         }
-        pub fn list(&self, rel: &Path) -> io::Result<Vec<OsString>> {
-            fs::read_dir(self.path(rel, true)?)?.map(|entry| entry.map(|e| e.file_name())).collect()
+        pub fn metadata(&self) -> io::Result<fs::Metadata> { fs::metadata(&self.root) }
+        pub fn list(&self, rel: &Path) -> io::Result<Vec<OsString>> { self.list_bounded(rel, usize::MAX) }
+        pub fn list_bounded(&self, rel: &Path, max: usize) -> io::Result<Vec<OsString>> {
+            let mut names = Vec::new();
+            for entry in fs::read_dir(self.path(rel, true)?)? {
+                let entry = entry?;
+                if names.len() == max { return Err(io::Error::new(io::ErrorKind::InvalidData, "too many entries")); }
+                names.push(entry.file_name());
+            }
+            Ok(names)
         }
-        pub fn private_dir(&self, rel: &Path) -> io::Result<Self> {
-            let path = self.path(rel, false)?; fs::create_dir_all(&path)?; Self::open(&path)
+        pub fn private_dir(&self, rel: &Path) -> io::Result<Self> { self.private_dir_checked(rel, |_| Ok(())) }
+        pub fn private_dir_checked(&self, rel: &Path, check: impl FnOnce(&fs::Metadata) -> io::Result<()>) -> io::Result<Self> {
+            let path = self.path(rel, false)?; fs::create_dir_all(&path)?;
+            let result = Self::open(&path)?; check(&result.metadata()?)?; Ok(result)
         }
         pub fn link_from(&self, source: &Path, name: &OsStr) -> io::Result<()> {
             if !source.is_absolute() || components(Path::new(name), false)?.as_slice() != [name] { return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid link path")); }

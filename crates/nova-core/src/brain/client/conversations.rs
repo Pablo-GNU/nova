@@ -1,7 +1,7 @@
-//! Inventory only the dedicated supervisor-owned directory. Pi takes a path rather
-//! than an open handle, so a same-UID writer could replace it between the final
-//! check and Pi's open; that writer is within the service's trust boundary.
+//! Inventory the dedicated supervisor-owned directory using directory handles.
+//! Pi still receives a path and performs its own open.
 use super::{BrainClient, BrainError, RunState, COMMAND_TIMEOUT};
+use crate::brain_fs::BrainRoot;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
 use std::{
@@ -62,40 +62,35 @@ fn verify_owned_dir(path: &Path, forbidden: u32) -> Result<(), BrainError> {
     let _ = (meta, forbidden);
     Ok(())
 }
-fn verify_dir(path: &Path) -> Result<(), BrainError> {
+fn verify_dir_metadata(meta: &fs::Metadata, forbidden: u32) -> Result<(), BrainError> {
+    if !meta.is_dir() { return Err(invalid()); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & forbidden != 0 { return Err(invalid()); }
+    }
+    #[cfg(not(unix))]
+    let _ = forbidden;
+    Ok(())
+}
+fn open_sessions(path: &Path) -> Result<BrainRoot, BrainError> {
     verify_owned_dir(path.parent().ok_or_else(invalid)?, 0o022)?;
-    verify_owned_dir(path, 0o077)
+    let root = BrainRoot::open(path).map_err(|_| invalid())?;
+    verify_dir_metadata(&root.metadata().map_err(|_| invalid())?, 0o077)?;
+    Ok(root)
 }
 pub(crate) fn prepare_sessions(root: &Path) -> Result<PathBuf, BrainError> {
     verify_owned_dir(root, 0o022)?;
-    let dir = root.join("sessions");
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    match builder.create(&dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => return Err(invalid()),
-    }
-    // A restrictive umask can strip owner write access even on fresh creation.
-    verify_owned_dir(&dir, 0o022)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|_| invalid())?;
-        let meta = fs::symlink_metadata(&dir).map_err(|_| invalid())?;
-        if meta.permissions().mode() & 0o777 != 0o700 {
-            return Err(invalid());
-        }
-    }
-    verify_dir(&dir)?;
-    Ok(dir)
+    let base = BrainRoot::open(root).map_err(|_| invalid())?;
+    verify_dir_metadata(&base.metadata().map_err(|_| invalid())?, 0o022)?;
+    let sessions = base.private_dir_checked(Path::new("sessions"), |meta| {
+        verify_dir_metadata(meta, 0o022).map_err(|_| std::io::Error::other("invalid sessions directory"))
+    }).map_err(|_| invalid())?;
+    verify_dir_metadata(&sessions.metadata().map_err(|_| invalid())?, 0o077)?;
+    Ok(root.join("sessions"))
 }
-fn verify_file(path: &Path) -> Result<fs::Metadata, BrainError> {
-    let meta = fs::symlink_metadata(path).map_err(|_| invalid())?;
-    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
-        return Err(invalid());
-    }
+fn verify_file(meta: &fs::Metadata) -> Result<(), BrainError> {
+    if !meta.is_file() { return Err(invalid()); }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -106,7 +101,7 @@ fn verify_file(path: &Path) -> Result<fs::Metadata, BrainError> {
             return Err(invalid());
         }
     }
-    Ok(meta)
+    Ok(())
 }
 #[derive(Clone)]
 struct Entry {
@@ -119,13 +114,15 @@ fn scan(
     dir: &Path,
     mut visit: impl FnMut(Entry) -> Result<(), BrainError>,
 ) -> Result<(), BrainError> {
-    verify_dir(dir)?;
-    for (count, item) in fs::read_dir(dir).map_err(|_| invalid())?.enumerate() {
-        if count >= MAX_INVENTORY {
-            return Err(invalid());
-        }
-        let item = item.map_err(|_| invalid())?;
-        let name = item.file_name();
+    let sessions = open_sessions(dir)?;
+    scan_open(&sessions, dir, &mut visit)
+}
+fn scan_open(
+    sessions: &BrainRoot,
+    dir: &Path,
+    mut visit: impl FnMut(Entry) -> Result<(), BrainError>,
+) -> Result<(), BrainError> {
+    for name in sessions.list_bounded(Path::new(""), MAX_INVENTORY).map_err(|_| invalid())? {
         let Some(name) = name.to_str() else { continue };
         let Some((timestamp, rest)) = name.split_once('_') else {
             continue;
@@ -145,8 +142,10 @@ fn scan(
         {
             continue;
         }
-        let path = item.path();
-        let meta = verify_file(&path)?;
+        let file = sessions.open_file(Path::new(name)).map_err(|_| invalid())?;
+        let meta = file.metadata().map_err(|_| invalid())?;
+        verify_file(&meta)?;
+        let path = dir.join(name);
         let updated = meta
             .modified()
             .map_err(|_| invalid())?
@@ -194,9 +193,10 @@ fn metadata(
     entry: &Entry,
     title_requested: bool,
 ) -> Result<Option<String>, BrainError> {
-    verify_dir(dir)?;
-    verify_file(&entry.path)?;
-    let file = fs::File::open(&entry.path).map_err(|_| invalid())?;
+    let sessions = open_sessions(dir)?;
+    let name = entry.path.file_name().ok_or_else(invalid)?;
+    let file = sessions.open_file(Path::new(name)).map_err(|_| invalid())?;
+    verify_file(&file.metadata().map_err(|_| invalid())?)?;
     let limit = if title_requested {
         MAX_METADATA
     } else {
@@ -1027,6 +1027,41 @@ mod tests {
             .await
             .is_err());
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn matching_fifo_is_rejected_without_blocking() {
+        let (temp, _client, _, _) = setup();
+        let path = temp.path().join("sessions/2026-12-16T12-00-00-000Z_session01.jsonl");
+        rustix::fs::mknodat(rustix::fs::CWD, &path, rustix::fs::FileType::Fifo, rustix::fs::Mode::from_bits_truncate(0o600), rustix::fs::makedev(0,0)).unwrap();
+        let sessions = temp.path().join("sessions"); let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { tx.send(super::page(&sessions, None).is_err()).unwrap(); });
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_sessions_descriptor_survives_path_swap() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let (temp, _client, _, _) = setup(); add(&temp, "session01");
+        let dir = temp.path().join("sessions"); let opened = super::open_sessions(&dir).unwrap();
+        let outside = temp.path().join("outside"); fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&dir, temp.path().join("previous")).unwrap(); symlink(&outside, &dir).unwrap();
+        let mut entries = Vec::new(); super::scan_open(&opened, &dir, |entry| { entries.push(entry.id); Ok(()) }).unwrap();
+        assert_eq!(entries, vec!["session01"]);
+        assert!(super::page(&dir, None).is_err());
+        assert_eq!(fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn oversized_inventory_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("sessions"); fs::create_dir(&dir).unwrap();
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap(); }
+        for n in 0..=super::MAX_INVENTORY { fs::File::create(dir.join(format!("entry-{n}"))).unwrap(); }
+        assert!(super::page(&dir, None).is_err());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn hard_link_is_rejected() {
