@@ -510,7 +510,7 @@ async fn brain_proposal_is_deferred_and_shows_exact_details() {
     .await
     .unwrap();
     let mut stream = UnixStream::connect(dir.join("brain/ipc/operator.sock")).unwrap();
-    writeln!(stream, "{}", serde_json::json!({"id":1,"op":"secret.propose","kind":"mcp","name":"home","url":"https://example.com/mcp","headers":{"Authorization":"Bearer ${secret:TOKEN}"},"purpose":"Acceso"})).unwrap();
+    writeln!(stream, "{}", serde_json::json!({"id":1,"op":"secret.propose","kind":"mcp","name":"home","url":"https://example.com/mcp","headers":{"URL":"${secret:TOKEN}","Servidor":"${secret:TOKEN}","Authorization":"Bearer ${secret:TOKEN}"},"purpose":"Acceso"})).unwrap();
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).unwrap();
     let response: serde_json::Value = serde_json::from_str(&line).unwrap();
@@ -518,7 +518,7 @@ async fn brain_proposal_is_deferred_and_shows_exact_details() {
     let item = store
         .get_attention(response["attention_id"].as_i64().unwrap())
         .unwrap();
-    assert_eq!(item.detail.as_deref(), Some("Servidor: home\nURL: https://example.com/mcp\nAuthorization: Bearer ${secret:TOKEN}\nSecreto TOKEN: https://example.com:443\nMotivo según Nova: «Acceso»"));
+    assert_eq!(item.detail.as_deref(), Some("Servidor: home\nURL: https://example.com/mcp\nCabecera Authorization: Bearer ${secret:TOKEN}\nCabecera Servidor: ${secret:TOKEN}\nCabecera URL: ${secret:TOKEN}\nSecreto TOKEN: https://example.com:443\nMotivo según Nova: «Acceso»"));
     assert!(McpStore::new(&store, &dir).list().unwrap().is_empty());
     assert!(SecretStore::new(&store, &dir)
         .get("TOKEN")

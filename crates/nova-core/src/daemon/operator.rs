@@ -34,6 +34,33 @@ pub enum Op {
     Speech,
 }
 
+fn secret_storage_log(op: Option<Op>, error: &crate::storage::Error) -> Option<&'static str> {
+    if let crate::storage::Error::InvalidState(message) = error {
+        if !matches!(message.as_str(), "Error de almacenamiento" | "Error leyendo secretos" | "Error guardando secreto" | "Error eliminando secreto" | "Error registrando auditoría" | "Error en transacción de secretos") { return None; }
+    }
+    match op {
+        Some(Op::SecretList) => Some("secret vault: list: database"),
+        Some(Op::SecretPropose) => Some("secret vault: propose: database"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod secret_log_tests {
+    use super::*;
+
+    #[test]
+    fn storage_logs_are_fixed_and_validation_errors_are_not_logged() {
+        let database = crate::storage::Error::Sqlite(rusqlite::Error::InvalidQuery);
+        assert_eq!(secret_storage_log(Some(Op::SecretList), &database), Some("secret vault: list: database"));
+        assert_eq!(secret_storage_log(Some(Op::SecretPropose), &database), Some("secret vault: propose: database"));
+        let storage = crate::storage::Error::InvalidState("Error de almacenamiento".into());
+        assert_eq!(secret_storage_log(Some(Op::SecretList), &storage), Some("secret vault: list: database"));
+        let validation = crate::storage::Error::InvalidState("El secreto TOKEN no existe".into());
+        assert_eq!(secret_storage_log(Some(Op::SecretPropose), &validation), None);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum OperatorRole {
@@ -413,7 +440,7 @@ pub(super) mod server {
                             if let Ok(data)=&result {if let Some(id)=data["attention_id"].as_i64() {if let Ok(item)=guard.0.get_attention(id) {crate::services::attention::broadcast_change(&guard.0,&guard.8,Some(&item),vec![]);}}}
                             result
                         });
-                        let response=match result {Ok(mut data)=>{data["id"]=id;data["ok"]=serde_json::json!(true);data},Err(error)=>{let message=match error {crate::storage::Error::InvalidState(s)=>s,_=>"Error de almacenamiento".into()};serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":message}})}};
+                        let response=match result {Ok(mut data)=>{data["id"]=id;data["ok"]=serde_json::json!(true);data},Err(error)=>{if let Some(line)=secret_storage_log(op,&error) {eprintln!("{line}");} let message=match error {crate::storage::Error::InvalidState(s)=>s,_=>"Error de almacenamiento".into()};serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":message}})}};
                         let _=write_json(&mut writer,&response).await;
                         break;
                     }

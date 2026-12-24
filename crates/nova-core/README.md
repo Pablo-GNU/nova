@@ -69,7 +69,7 @@ server with secret-reference headers or one destination for one secret. A direct
 Control session on protocol minor 13 or later must approve it; voice, nodes and
 the brain cannot approve. Proposals expire after 24 hours, survive restarts, and
 are cancelled by dismissal or resolution. Control shows the full proposed URL,
-headers, newly approved destinations and purpose; ntfy publishes only the title.
+headers (each labelled `Cabecera NAME: value`), newly approved destinations and purpose; ntfy publishes only the title. The brain's `secret_list` and `secret_propose` MCP tools require a non-empty `NOVA_BRAIN_TOKEN`; proposals must only be made at the user's request. Secret values must be entered in Control under Ajustes > Secretos, never in conversation, and a proposal remains pending until approved.
 
 MCP header and environment values may contain `${secret:NAME}` references, either
 alone or embedded (for example `Bearer ${secret:HOME_ASSISTANT_TOKEN}`). Other

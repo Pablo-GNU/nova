@@ -69,7 +69,7 @@ fn run(name: &str, args: Value, response: Option<Value>) -> (Value, Option<Value
     });
     let mut command = Command::new(env!("CARGO_BIN_EXE_nova"));
     command.arg("--state-dir").arg(dir.path()).arg("mcp");
-    if name.starts_with("file_") { command.env("NOVA_BRAIN_TOKEN", "test-token"); }
+    if name.starts_with("file_") || name.starts_with("secret_") { command.env("NOVA_BRAIN_TOKEN", "test-token"); }
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let params = if args.is_null() {
         json!({"name":name})
@@ -95,6 +95,55 @@ fn run(name: &str, args: Value, response: Option<Value>) -> (Value, Option<Value
         result["result"].clone(),
         server.and_then(|s| s.join().unwrap()),
     )
+}
+
+#[test]
+fn secret_tools_token_gate() {
+    for token in [None, Some(""), Some("test-token")] {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nova"));
+        command.arg("--state-dir").arg(dir.path()).arg("mcp").env_remove("NOVA_BRAIN_TOKEN");
+        if let Some(token) = token { command.env("NOVA_BRAIN_TOKEN", token); }
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+        if token != Some("test-token") {
+            for (id, name) in [(2, "secret_list"), (3, "secret_propose")] {
+                writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{}}})).unwrap();
+            }
+        }
+        drop(input);
+        let out = wait_with_deadline(child);
+        assert_eq!(out.status.code(), Some(0)); assert!(out.stderr.is_empty());
+        let lines: Vec<Value> = String::from_utf8(out.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let tools = lines[0]["result"]["tools"].as_array().unwrap();
+        for name in ["secret_list", "secret_propose"] { assert_eq!(tools.iter().any(|t| t["name"] == name), token == Some("test-token"), "{name}"); }
+        for response in &lines[1..] { assert_eq!(response["result"]["isError"], true); assert_eq!(response["result"]["content"][0]["text"], "tool unavailable"); }
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+}
+
+#[test]
+fn secret_tools_forward_and_validate() {
+    for (name, args, data) in [
+        ("secret_list", json!({}), json!({"secrets":[]})),
+        ("secret_propose", json!({"kind":"mcp","name":"home","url":"https://example.com/","headers":{"URL":"${secret:TOKEN}"},"purpose":"Access"}), json!({"message":"pending","attention_id":7})),
+        ("secret_propose", json!({"kind":"destination","secret":"TOKEN","destination":"https://example.com","purpose":"Access"}), json!({"message":"pending","attention_id":8})),
+    ] {
+        let mut response = data.clone(); response["id"] = json!(1); response["ok"] = json!(true);
+        let (result, request) = run(name, args.clone(), Some(response));
+        assert_eq!(result["structuredContent"], data);
+        let mut expected = args; expected["id"] = json!(1); expected["actor"] = json!("mcp"); expected["op"] = json!(if name == "secret_list" { "secret.list" } else { "secret.propose" });
+        assert_eq!(request.unwrap(), expected);
+    }
+    for args in [json!({"kind":"mcp","purpose":"x","extra":1}), json!({"kind":"mcp","purpose":"x","headers":{"x":1}})] {
+        let (result, _) = run("secret_propose", args, None); assert_eq!(result["isError"], true);
+        assert!(result["content"][0]["text"].as_str().unwrap().contains("argument"));
+    }
+    let (result, _) = run("secret_propose", json!({"kind":"destination","purpose":"x"}), Some(json!({"id":1,"error":{"code":"invalid","message":"El secreto TOKEN no existe"}})));
+    assert_eq!(result["content"][0]["text"], "El secreto TOKEN no existe");
 }
 
 #[test]

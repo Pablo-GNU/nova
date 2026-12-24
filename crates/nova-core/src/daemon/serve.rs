@@ -1197,7 +1197,10 @@ impl Drop for DispatchGuard {
 fn schedule_maintenance(store: &Store, at: i64) -> storage::Result<(usize, Vec<i64>)> {
     let pruned = store.prune_scheduled_runs(at)?;
     let mut expired = super::schedule_ops::expire_confirmations(store, at)?;
-    expired.extend(super::secret_proposals::expire(store, at)?);
+    match super::secret_proposals::expire(store, at) {
+        Ok(ids) => expired.extend(ids),
+        Err(_) => eprintln!("secret vault: proposal expiry: database"),
+    }
     Ok((pruned, expired))
 }
 
@@ -4822,6 +4825,17 @@ mod tests {
         assert_eq!(shared.lock().unwrap().0.list_scheduled_tasks().unwrap().len(), 1);
         assert_eq!(changes.try_recv().unwrap().resolved_ids, vec![id]);
         assert!(schedule_attention_answer(&shared, &wake, &actor, id, "allow").unwrap().is_err());
+    }
+
+    #[test]
+    fn schedule_maintenance_retains_schedule_ids_when_secret_expiry_fails() {
+        let store = Store::open_in_memory().unwrap();
+        let request = serde_json::json!({"action":"create", "name":"Prueba", "instruction":"Hazlo", "cron":"0 7 * * *"});
+        let response = super::super::schedule_ops::request(&store, &Notify::new(), &request, "mcp", 1);
+        let id = response["attention_id"].as_i64().unwrap();
+        store.conn.execute("DROP TABLE pending_secret_proposals", []).unwrap();
+        assert_eq!(schedule_maintenance(&store, 100000).unwrap(), (0, vec![id]));
+        assert_eq!(store.get_attention(id).unwrap().resolution.as_deref(), Some("expired"));
     }
 
     #[test]

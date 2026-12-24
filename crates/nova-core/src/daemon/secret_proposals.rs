@@ -151,7 +151,7 @@ pub fn propose(store: &Store, dir: &Path, v: &Value, now: i64) -> Result<Value, 
         let mut lines=Vec::new();
         if let Some(name)=&payload.name {lines.push(format!("Servidor: {name}"));}
         if let Some(url)=&payload.url {lines.push(format!("URL: {url}"));}
-        for (key,value) in &payload.headers {lines.push(format!("{key}: {value}"));}
+        for (key,value) in &payload.headers {lines.push(format!("Cabecera {key}: {value}"));}
         for secret in &payload.secrets {if !secret.destinations.contains(&payload.destination) {lines.push(format!("Secreto {}: {}",secret.name,payload.destination));}}
         lines.push(format!("Motivo según Nova: «{}»",payload.purpose));
         let item=Attention{id:0,node:"core".into(),session:marker.clone(),kind:"needs_you".into(),title,cwd:marker.clone(),detail:Some(lines.join("\n")),question_id:Some(marker),options:Some(vec!["Permitir".into(),"Rechazar".into()]),since:now,created_at:now,updated_at:now,resolved_at:None,resolution:None};
