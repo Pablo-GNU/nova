@@ -18,6 +18,7 @@ function create({invoke}) {
       panels[index].hidden = !selected;
     });
     try { window.localStorage.setItem('nova-settings-tab', name); } catch (_) {}
+    tabs[tabNames.indexOf(name)].scrollIntoView?.({block:'nearest', inline:'nearest'});
     if (focus) tabs[tabNames.indexOf(name)].focus();
     if (load && name === 'schedules' && window.schedulesView) void window.schedulesView.then(view => view.open());
     if (load && name === 'mail' && window.emailView) void window.emailView.then(view => view.open());

@@ -58,6 +58,10 @@ vm.runInNewContext(fs.readFileSync(path.join(dist,'settings.js'),'utf8'),{window
  await Promise.resolve(); assert.equal(mcpOpens,1);
  window.Settings.create({invoke:async()=>null});
  assert.equal(nodes['settings-panel-mcp'].hidden,false, 'last tab is restored');
+ let scrolled=[]; for (const name of names) nodes[`settings-tab-${name}`].scrollIntoView=options=>scrolled.push([name,options.block,options.inline]);
+ nodes['settings-tab-mcp'].handlers.click(); assert.deepEqual(scrolled.pop(),['mcp','nearest','nearest']);
+ nodes['settings-tab-mcp'].handlers.keydown({key:'ArrowRight',preventDefault(){}}); assert.deepEqual(scrolled.pop(),['secrets','nearest','nearest']);
+ delete nodes['settings-tab-mcp'].scrollIntoView; nodes['settings-tab-mcp'].handlers.click();
  const secrets=require('../dist/secrets.js'); const view=await secrets.mount(document,{list:async()=>({ok:true,secrets:[]})},async()=>{}, {confirm:()=>true}); window.secretsView=Promise.resolve(view);
  nodes['settings-tab-secrets'].handlers.click(); await Promise.resolve(); await Promise.resolve();
  let add=nodes['secret-items'].children.find(n=>n.textContent==='Añadir secreto'); add.handlers.click(); nodes['secret-value'].value='tab-secret';

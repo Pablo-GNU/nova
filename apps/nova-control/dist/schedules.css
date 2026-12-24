@@ -26,5 +26,10 @@
 .platform-mobile .conversation-actions{overflow-x:auto;scrollbar-width:thin}
 #mcp-local:not([hidden]),#mcp-remote:not([hidden]){display:flex;flex-direction:column;gap:12px}.mcp-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.mcp-row[hidden]{display:none}.mcp-row input{flex:1;min-width:120px}.email-form textarea{box-sizing:border-box;min-width:0;max-width:100%;padding:8px;border:3px solid var(--ink);box-shadow:4px 4px 0 var(--ink);background:var(--paper);color:var(--ink);font:inherit}#mcp-items .schedule-card{display:flex;flex-wrap:wrap;align-items:center;gap:8px}#mcp-items .schedule-card p{flex-basis:100%}#mcp-items .schedule-chip{display:inline-block;padding:3px 8px;border:2px solid var(--ink);border-radius:1em;background:var(--user)}.platform-mobile .mcp-row button,.platform-mobile #mcp-items button{min-height:44px}
 .platform-mobile .conversation-actions button{flex:0 0 auto}
-#secret-items .schedule-card{display:flex;flex-wrap:wrap;align-items:center;gap:8px;overflow-wrap:anywhere}#secret-items .schedule-card p{flex-basis:100%}.platform-mobile #secret-items button{min-height:44px}
+#secret-items:not([hidden]){display:flex;flex-direction:column;gap:12px}
+#secret-items > .comic-button{align-self:flex-start}
+#secret-items .schedule-card{display:flex;flex-wrap:wrap;align-items:center;gap:8px;overflow-wrap:anywhere;border:3px solid var(--ink);padding:12px;background:var(--paper);box-shadow:4px 4px 0 var(--ink)}#secret-items .schedule-card p{flex-basis:100%}.platform-mobile #secret-items button{min-height:44px}
+#secret-form > div:last-child{display:flex;flex-wrap:wrap;gap:8px}
 #secret-status{overflow-wrap:anywhere;-webkit-user-select:text;user-select:text}
+#secret-status:empty{margin:0}
+#secret-status:not(:empty){margin:12px 0}
