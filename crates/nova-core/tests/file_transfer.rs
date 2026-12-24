@@ -6,7 +6,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
 
+#[cfg(unix)]
+#[path = "common/fake_bwrap.rs"]
+mod fake_bwrap;
+
 async fn fixture() -> (tempfile::TempDir, Store, serve::ServeHandle, nova_link::Session) {
+    #[cfg(unix)] if std::env::var_os("NOVA_FILE_SEND_TEST_CHILD").is_some() { fake_bwrap::install(); }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");

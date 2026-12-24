@@ -13,6 +13,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(unix)]
+#[path = "common/fake_bwrap.rs"]
+mod fake_bwrap;
+
 fn node_desktop_request(id: &str, op: &str, args: serde_json::Value) -> Envelope {
     Envelope::new(id, "node-b", None, Message::NodeDesktopCall(nova_proto::NodeDesktopCall { call_id: id.into(), caller: "gentle-shell linux-1".into(), op: op.into(), args }))
 }
@@ -2543,6 +2547,7 @@ async fn chat_fixture_prepared_config(
             revoke_reason: None,
         })
         .unwrap();
+    #[cfg(unix)] fake_bwrap::install();
     prepare(&dir);
     let server = serve::start_with_announcement_config(
         Config {

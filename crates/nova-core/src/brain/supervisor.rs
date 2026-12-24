@@ -328,7 +328,7 @@ fn spawn_with_nova_proxy(
         eprintln!("brain startup refused: work directory is unsafe or unavailable");
         return Err(std::io::Error::other("brain work directory is unsafe or unavailable"));
     }
-    let mut command = rpc_command(env, &sessions, missing_prompt_logged)?;
+    let mut command = rpc_command(env, &sessions, missing_prompt_logged, nova)?;
     command
         .current_dir(work)
         .stdin(Stdio::piped())
@@ -336,6 +336,7 @@ fn spawn_with_nova_proxy(
         .stderr(Stdio::piped());
     let mut command = tokio::process::Command::from(command);
     command.kill_on_drop(true);
+    // Spawn on this runtime worker: bubblewrap's parent-death signal follows the spawning thread.
     retry_busy(|| command.spawn())
 }
 
@@ -343,16 +344,22 @@ fn rpc_command(
     env: &BrainEnv,
     sessions: &std::path::Path,
     missing_prompt_logged: &mut bool,
+    nova: &std::path::Path,
 ) -> std::io::Result<std::process::Command> {
-    let mut command = env.command(["--mode", "rpc"]);
-    command.arg("--session-dir").arg(sessions).arg("--continue");
+    let mut args: Vec<std::ffi::OsString> = vec!["--mode".into(), "rpc".into(), "--session-dir".into(), sessions.as_os_str().into(), "--continue".into()];
+    let mut mounts = super::sandbox::Mounts::default();
+    if nova.is_file() { mounts.read_only.push(nova.to_path_buf()); }
+    let ipc = env.root.parent().expect("brain root has parent").join("ipc");
+    if ipc.is_dir() { mounts.read_only.push(ipc); }
     let prompt = env
         .root
         .parent()
         .expect("brain root has parent")
         .join("system.md");
     if prompt.is_file() {
-        command.arg("--append-system-prompt").arg(prompt);
+        args.push("--append-system-prompt".into());
+        args.push(prompt.as_os_str().into());
+        mounts.read_only.push(prompt);
     } else if !*missing_prompt_logged {
         eprintln!(
             "brain system prompt missing at {}; run nova-core brain setup",
@@ -360,12 +367,77 @@ fn rpc_command(
         );
         *missing_prompt_logged = true;
     }
-    Ok(command)
+    super::sandbox::command(env, super::sandbox::Mode::Daemon, &env.launcher(), &args, &env.root.join("work"), &mounts)
+        .map_err(|error| std::io::Error::other(error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn fake_bwrap(env: BrainEnv) -> BrainEnv {
+        use std::{os::unix::fs::PermissionsExt, sync::OnceLock};
+        static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+        let dir = DIR.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("bwrap");
+            std::fs::write(&path, "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in --chdir) cd \"$2\" || exit 1; shift 2 ;; --) shift; exec \"$@\" ;; *) shift ;; esac; done\nexit 1\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            dir
+        });
+        env.with_bwrap(dir.path().join("bwrap"))
+    }
+
+    #[cfg(unix)]
+    fn rpc_test_env(path: &std::path::Path) -> BrainEnv {
+        let env = fake_bwrap(BrainEnv::new(path));
+        std::fs::create_dir_all(env.root.join("work")).unwrap();
+        env
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_uses_sandbox_mounts() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let bwrap = temp.path().join("bwrap");
+        fs::write(&bwrap, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/bwrap-args\"\nexit 0\n").unwrap();
+        fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        let env = BrainEnv::new(temp.path()).with_bwrap(bwrap);
+        fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+        fs::write(env.launcher(), "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
+        let nova = temp.path().join("nova"); fs::write(&nova, "").unwrap();
+        let ipc = temp.path().join("brain/ipc"); fs::create_dir_all(&ipc).unwrap();
+        let prompt = temp.path().join("brain/system.md"); fs::write(&prompt, "prompt").unwrap();
+        let mut child = spawn_with_nova(&env, &mut false, &nova).unwrap();
+        assert!(child.wait().await.unwrap().success());
+        let record = fs::read_to_string(env.root.join("bwrap-args")).unwrap();
+        let args: Vec<_> = record.lines().collect();
+        assert!(args.contains(&"--new-session"));
+        let root = env.root.canonicalize().unwrap();
+        assert!(args.windows(3).any(|x| x == ["--bind", root.to_str().unwrap(), env.root.to_str().unwrap()]));
+        for path in [&nova, &prompt, &ipc] {
+            let canonical = path.canonicalize().unwrap();
+            assert!(args.windows(3).any(|x| x == ["--ro-bind", canonical.to_str().unwrap(), path.to_str().unwrap()]));
+        }
+        assert_eq!(args.iter().filter(|&&arg| arg == "--ro-bind").count(), 4 + ["/bin", "/lib", "/lib64", "/sbin"].iter().filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink())).count());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_bwrap_never_launches() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(temp.path()).with_bwrap(temp.path().join("missing"));
+        fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+        fs::write(env.launcher(), "#!/bin/sh\ntouch \"$HOME/launched\"\n").unwrap();
+        fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
+        let error = spawn_with_nova(&env, &mut false, &temp.path().join("nova")).unwrap_err();
+        assert_eq!(error.to_string(), "bubblewrap is not installed at /usr/bin/bwrap");
+        assert!(!env.root.join("launched").exists());
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -388,7 +460,7 @@ mod tests {
     async fn launch_refreshes_managed_configuration_and_preserves_other_servers() {
         use std::{fs, os::unix::fs::PermissionsExt};
         let temp = tempfile::tempdir().unwrap();
-        let env = BrainEnv::new(temp.path());
+        let env = fake_bwrap(BrainEnv::new(temp.path()));
         fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
         fs::write(env.launcher(), "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -454,7 +526,7 @@ mod tests {
     #[tokio::test]
     async fn broken_mcp_is_repaired_and_launches() {
         use std::{fs, os::unix::fs::PermissionsExt};
-        let temp = tempfile::tempdir().unwrap(); let env = BrainEnv::new(temp.path());
+        let temp = tempfile::tempdir().unwrap(); let env = fake_bwrap(BrainEnv::new(temp.path()));
         fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
         fs::write(env.launcher(), "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -473,7 +545,7 @@ mod tests {
     #[tokio::test]
     async fn reconciliation_failure_with_clean_mcp_allows_launch() {
         use std::{fs, os::unix::fs::PermissionsExt};
-        let temp = tempfile::tempdir().unwrap(); let env = BrainEnv::new(temp.path());
+        let temp = tempfile::tempdir().unwrap(); let env = fake_bwrap(BrainEnv::new(temp.path()));
         fs::create_dir_all(env.launcher().parent().unwrap()).unwrap(); fs::write(env.launcher(), "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
         let runtime = env.root.join(".gentle-shell/runtime/engram-test"); fs::create_dir_all(&runtime).unwrap(); fs::write(runtime.join("engram"), "").unwrap();
@@ -502,7 +574,7 @@ mod tests {
     async fn launch_still_runs_when_configuration_is_unavailable() {
         use std::{fs, os::unix::fs::PermissionsExt};
         let temp = tempfile::tempdir().unwrap();
-        let env = BrainEnv::new(temp.path());
+        let env = fake_bwrap(BrainEnv::new(temp.path()));
         fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
         fs::write(env.launcher(), "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -517,8 +589,8 @@ mod tests {
             let path = temp.path().join("settings.json");
             if unreadable { std::fs::create_dir(&path).unwrap(); }
             else { std::fs::write(&path, "invalid json").unwrap(); }
-            let env = BrainEnv::new(temp.path());
-            let cmd = rpc_command(&env, &env.root.join("sessions"), &mut false).unwrap();
+            let env = rpc_test_env(temp.path());
+            let cmd = rpc_command(&env, &env.root.join("sessions"), &mut false, &temp.path().join("nova")).unwrap();
             let args: Vec<_> = cmd.get_args().collect();
             assert!(!args.contains(&std::ffi::OsStr::new("--model")));
             assert!(!args.contains(&std::ffi::OsStr::new("--thinking")));
@@ -529,9 +601,9 @@ mod tests {
     #[test]
     fn rpc_arguments_do_not_include_persisted_brain_model() {
         let temp = tempfile::tempdir().unwrap();
-        let env = BrainEnv::new(temp.path());
+        let env = rpc_test_env(temp.path());
         crate::services::settings::set_brain(temp.path(), "provider/model", "high").unwrap();
-        let cmd = rpc_command(&env, &env.root.join("sessions"), &mut false).unwrap();
+        let cmd = rpc_command(&env, &env.root.join("sessions"), &mut false, &temp.path().join("nova")).unwrap();
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert!(!args.iter().any(|arg| arg == "--model" || arg == "--thinking"), "{args:?}");
     }
@@ -539,11 +611,11 @@ mod tests {
     #[test]
     fn rpc_arguments_use_full_shell_and_prompt_is_optional() {
         let temp = tempfile::tempdir().unwrap();
-        let env = BrainEnv::new(temp.path());
+        let env = rpc_test_env(temp.path());
         let sessions = env.root.join("sessions");
         let mut logged = false;
-        let cmd = rpc_command(&env, &sessions, &mut logged).unwrap();
-        let args: Vec<_> = cmd.get_args().map(|s| s.to_os_string()).collect();
+        let cmd = rpc_command(&env, &sessions, &mut logged, &temp.path().join("nova")).unwrap();
+        let args: Vec<_> = cmd.get_args().skip_while(|s| *s != "--").skip(2).map(|s| s.to_os_string()).collect();
         assert_eq!(
             args,
             [
@@ -558,8 +630,8 @@ mod tests {
         let prompt = temp.path().join("brain/system.md");
         std::fs::create_dir_all(prompt.parent().unwrap()).unwrap();
         std::fs::write(&prompt, "instructions").unwrap();
-        let cmd = rpc_command(&env, &env.root.join("sessions"), &mut logged).unwrap();
-        let args: Vec<_> = cmd.get_args().collect();
+        let cmd = rpc_command(&env, &env.root.join("sessions"), &mut logged, &temp.path().join("nova")).unwrap();
+        let args: Vec<_> = cmd.get_args().skip_while(|s| *s != "--").skip(2).collect();
         assert_eq!(
             args,
             [

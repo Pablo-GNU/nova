@@ -4,6 +4,14 @@ use serde_json::json;
 use std::{fs, io::Write, os::unix::fs::PermissionsExt, time::Duration};
 use tokio::sync::watch;
 
+#[path = "common/fake_bwrap.rs"]
+mod fake_bwrap;
+
+fn test_env(state: &std::path::Path) -> BrainEnv {
+    fake_bwrap::install();
+    BrainEnv::new(state)
+}
+
 fn launcher(env: &BrainEnv) {
     let path = env.launcher();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -42,7 +50,7 @@ async fn startup_reapplies_selection_before_ready() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("settings.json"), r#"{"persona":"neutral","brain_model":"p/good","brain_thinking":"high"}"#).unwrap();
-        let env = BrainEnv::new(dir.path());
+        let env = test_env(dir.path());
         launcher(&env);
         std::fs::write(env.launcher(), r##"#!/bin/sh
 printf '%s\n' "$*" >> "$HOME/attempts"
@@ -82,7 +90,7 @@ done
 #[tokio::test]
 async fn startup_without_selection_sends_no_model_commands() {
     let dir = tempfile::tempdir().unwrap();
-    let env = BrainEnv::new(dir.path());
+    let env = test_env(dir.path());
     launcher(&env);
     let root = env.root.clone();
     let (shutdown, rx) = watch::channel(false);
@@ -101,7 +109,7 @@ async fn repeated_start_failures_stay_failing_until_ready() {
     use nova_core::brain::supervisor::BrainStatus;
     tokio::time::timeout(Duration::from_secs(5), async {
         let dir = tempfile::tempdir().unwrap();
-        let env = BrainEnv::new(dir.path());
+        let env = test_env(dir.path());
         launcher(&env);
         fs::write(env.launcher(), "#!/bin/sh\nexit 1\n").unwrap();
         let (shutdown, rx) = watch::channel(false);
@@ -120,7 +128,7 @@ async fn repeated_early_exits_after_ready_report_failing() {
     use nova_core::brain::supervisor::BrainStatus;
     tokio::time::timeout(Duration::from_secs(5), async {
         let dir = tempfile::tempdir().unwrap();
-        let env = BrainEnv::new(dir.path());
+        let env = test_env(dir.path());
         launcher(&env);
         fs::write(env.launcher(), r##"#!/bin/sh
 printf 'attempt\n' >> "$HOME/attempts"
@@ -147,7 +155,7 @@ async fn disappeared_launcher_changes_ready_to_not_setup() {
     use nova_core::brain::supervisor::BrainStatus;
     tokio::time::timeout(Duration::from_secs(5), async {
         let dir = tempfile::tempdir().unwrap();
-        let env = BrainEnv::new(dir.path());
+        let env = test_env(dir.path());
         launcher(&env);
         let path = env.launcher();
         let moved = env.root.join("launcher-disabled");
@@ -179,7 +187,7 @@ async fn not_setup_does_not_repeat_status_notifications() {
     use nova_core::brain::supervisor::BrainStatus;
     let dir = tempfile::tempdir().unwrap();
     let (shutdown, rx) = watch::channel(false);
-    let supervisor = BrainSupervisor::start_with_backoff(BrainEnv::new(dir.path()), rx, Duration::from_millis(20), Duration::from_millis(40), Duration::from_secs(300));
+    let supervisor = BrainSupervisor::start_with_backoff(test_env(dir.path()), rx, Duration::from_millis(20), Duration::from_millis(40), Duration::from_secs(300));
     let mut status = supervisor.watch_status();
     assert_eq!(*status.borrow_and_update(), BrainStatus::NotSetUp);
     assert!(tokio::time::timeout(Duration::from_millis(150), status.changed()).await.is_err(), "duplicate NotSetUp notification");
@@ -190,7 +198,7 @@ async fn not_setup_does_not_repeat_status_notifications() {
 async fn not_setup_stays_idle() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let dir = tempfile::tempdir().unwrap();
-        let env = BrainEnv::new(dir.path());
+        let env = test_env(dir.path());
         let (shutdown, rx) = watch::channel(false);
         let supervisor = BrainSupervisor::start(env, rx);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -205,9 +213,9 @@ async fn not_setup_stays_idle() {
 async fn missing_launcher_is_polled_quickly_even_with_long_backoff() {
     use nova_core::brain::supervisor::BrainStatus;
     let dir = tempfile::tempdir().unwrap();
-    let env = BrainEnv::new(dir.path());
+    let env = test_env(dir.path());
     let (shutdown, rx) = watch::channel(false);
-    let supervisor = BrainSupervisor::start_with_backoff(BrainEnv::new(dir.path()), rx, Duration::from_secs(5), Duration::from_secs(60), Duration::from_secs(300));
+    let supervisor = BrainSupervisor::start_with_backoff(test_env(dir.path()), rx, Duration::from_secs(5), Duration::from_secs(60), Duration::from_secs(300));
     let mut status = supervisor.watch_status();
     tokio::time::sleep(Duration::from_millis(100)).await;
     launcher(&env);
@@ -220,9 +228,9 @@ async fn initially_missing_launcher_recovers_after_installation() {
     use nova_core::brain::supervisor::BrainStatus;
     tokio::time::timeout(Duration::from_secs(5), async {
         let dir = tempfile::tempdir().unwrap();
-        let env = BrainEnv::new(dir.path());
+        let env = test_env(dir.path());
         let (shutdown, rx) = watch::channel(false);
-        let supervisor = BrainSupervisor::start_with_backoff(BrainEnv::new(dir.path()), rx, Duration::from_millis(20), Duration::from_millis(40), Duration::from_secs(300));
+        let supervisor = BrainSupervisor::start_with_backoff(test_env(dir.path()), rx, Duration::from_millis(20), Duration::from_millis(40), Duration::from_secs(300));
         let mut status = supervisor.watch_status();
         assert_eq!(*status.borrow(), BrainStatus::NotSetUp);
         launcher(&env);
@@ -236,7 +244,7 @@ async fn initially_missing_launcher_recovers_after_installation() {
 async fn shutdown_interrupts_unanswered_startup() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let dir = tempfile::tempdir().unwrap();
-        let env = BrainEnv::new(dir.path());
+        let env = test_env(dir.path());
         launcher(&env);
         fs::write(env.root.join("stall"), "").unwrap();
         let root = env.root.clone();
@@ -254,7 +262,7 @@ async fn shutdown_interrupts_unanswered_startup() {
 async fn requested_restart_replaces_client() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let dir = tempfile::tempdir().unwrap();
-        let env = BrainEnv::new(dir.path());
+        let env = test_env(dir.path());
         launcher(&env);
         let root = env.root.clone();
         let (shutdown, rx) = watch::channel(false);
@@ -274,7 +282,7 @@ async fn requested_restart_replaces_client() {
 async fn starts_restarts_and_shuts_down() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let dir = tempfile::tempdir().unwrap();
-        let env = BrainEnv::new(dir.path());
+        let env = test_env(dir.path());
         launcher(&env);
         let root = dir.path().join("brain/root");
         let (shutdown, rx) = watch::channel(false);

@@ -1,6 +1,8 @@
 #![cfg(unix)]
 
 use nova_core::storage::{EmailAccount, EmailInput, EmailStore, Store};
+#[path = "common/fake_bwrap.rs"]
+mod fake_bwrap;
 
 fn input() -> EmailInput {
     EmailInput { account: EmailAccount {
@@ -89,6 +91,7 @@ async fn real_operator_accepts_brain_token_and_rotates_on_restart() {
         assert!(out.status.success(), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         return;
     };
+    fake_bwrap::install();
     let dir = std::path::PathBuf::from(base).join("state");
     init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();

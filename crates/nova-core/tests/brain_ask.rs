@@ -10,6 +10,8 @@ use nova_core::{
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[path = "common/fake_bwrap.rs"]
+mod fake_bwrap;
 
 async fn request(dir: &std::path::Path, value: Value) -> Vec<Value> {
     let mut socket = tokio::net::UnixStream::connect(dir.join("operator.sock"))
@@ -29,6 +31,7 @@ async fn request(dir: &std::path::Path, value: Value) -> Vec<Value> {
 
 #[tokio::test]
 async fn compacting_brain_reports_starting_then_recovers() {
+    fake_bwrap::install();
     use std::{fs, os::unix::fs::PermissionsExt};
     use nova_core::brain::BrainEnv;
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -69,6 +72,7 @@ done
 
 #[tokio::test]
 async fn crashing_brain_reports_failure_then_recovers() {
+    fake_bwrap::install();
     use std::{fs, os::unix::fs::PermissionsExt};
     use nova_core::brain::BrainEnv;
     tokio::time::timeout(Duration::from_secs(30), async {

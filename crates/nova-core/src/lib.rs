@@ -15,6 +15,15 @@ pub mod brain {
         process::Command,
     };
 
+    static TEST_BWRAP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+    #[doc(hidden)]
+    pub fn use_test_bwrap(path: PathBuf) {
+        if let Err(path) = TEST_BWRAP.set(path) {
+            assert_eq!(TEST_BWRAP.get(), Some(&path), "test bubblewrap already registered");
+        }
+    }
+
     pub struct BrainEnv {
         pub root: PathBuf,
         bwrap: PathBuf,
@@ -23,7 +32,7 @@ pub mod brain {
         pub fn new(state: &Path) -> Self {
             Self {
                 root: std::path::absolute(state).unwrap_or_else(|_| state.to_path_buf()).join("brain/root"),
-                bwrap: PathBuf::from("/usr/bin/bwrap"),
+                bwrap: TEST_BWRAP.get().cloned().unwrap_or_else(|| PathBuf::from("/usr/bin/bwrap")),
             }
         }
         #[doc(hidden)]
