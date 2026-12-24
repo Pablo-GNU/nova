@@ -137,6 +137,20 @@ async fn invalid_ids_are_rejected() {
 }
 
 #[tokio::test]
+async fn child_secret_messages_are_discarded() {
+    timeout(Duration::from_secs(20), async {
+        let (tx, mut rx) = mpsc::channel(8);
+        let script = "echo '{\"v\":1,\"id\":\"s1\",\"node\":\"x\",\"type\":\"control.secret.upsert\",\"payload\":{\"create\":true,\"name\":\"A\",\"value\":\"secret\",\"destinations\":[]}}'; echo '{\"v\":1,\"id\":\"s2\",\"node\":\"x\",\"type\":\"control.secret.changed\",\"payload\":{\"secrets\":[]}}'; echo '{\"v\":1,\"id\":\"ok\",\"node\":\"x\",\"type\":\"heartbeat\",\"payload\":{\"timestamp_ms\":1}}'; exec cat >/dev/null";
+        let relay = ChildRelay::start(spec("sh", &["-c", script]), tx).unwrap();
+        let response = rx.recv().await.unwrap();
+        assert_eq!(response.id, "ok");
+        let secret = nova_proto::Envelope::new("x", "parent/wsl", None, nova_proto::Message::ControlSecretChanged(nova_proto::ControlSecretChanged { secrets: vec![] }));
+        assert!(relay.send(&secret).await.is_err());
+        relay.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn child_renewal_messages_are_discarded() {
     if std::env::var_os("NOVA_CHILD_RENEWAL_TEST").is_none() {
         let output = timeout(Duration::from_secs(20), tokio::process::Command::new(std::env::current_exe().unwrap())

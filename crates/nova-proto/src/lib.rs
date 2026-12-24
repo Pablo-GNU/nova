@@ -30,9 +30,16 @@ pub use serde_json::Value;
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.12).
+/// Highest minor version this crate speaks (wire 1.13).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 12;
+pub const PROTOCOL_MINOR: u64 = 13;
+/// Minimum negotiated minor for secret control messages.
+pub const SECRETS_MINOR: u64 = 13;
+/// Maximum UTF-8 byte lengths and destination count in secret requests.
+pub const MAX_SECRET_NAME_BYTES: usize = 64;
+pub const MAX_SECRET_VALUE_BYTES: usize = 16_384;
+pub const MAX_SECRET_DESTINATIONS: usize = 16;
+pub const MAX_SECRET_DESTINATION_BYTES: usize = 300;
 /// Minimum negotiated minor for certificate renewal.
 pub const CERT_RENEW_MINOR: u64 = 12;
 /// Maximum encoded CSR, nonce, and serialized bundle sizes in bytes.
@@ -52,6 +59,15 @@ pub const MAX_BRAIN_PAGE_ITEMS: usize = 10;
 pub const MAX_BRAIN_SWITCH_MESSAGES: usize = 20;
 /// Maximum UTF-8 bytes in each returned message.
 pub const MAX_BRAIN_MESSAGE_BYTES: usize = 2048;
+
+fn valid_secret_destinations(destinations: &[String]) -> bool {
+    destinations.len() <= MAX_SECRET_DESTINATIONS
+        && destinations.iter().all(|d| d.len() <= MAX_SECRET_DESTINATION_BYTES)
+}
+
+fn valid_secret_entry(entry: &SecretEntry) -> bool {
+    entry.name.len() <= MAX_SECRET_NAME_BYTES && valid_secret_destinations(&entry.destinations)
+}
 
 fn valid_brain_model(value: &ControlBrainModel) -> bool {
     (value.provider.is_empty() && value.model.is_empty() && value.level == "off")
@@ -233,6 +249,13 @@ impl Envelope {
             return Some(ErrorCode::Unsupported);
         }
         let invalid = match &self.message {
+            Message::ControlSecretUpsert(r) => r.name.len() > MAX_SECRET_NAME_BYTES
+                || r.value.as_ref().is_some_and(|v| v.len() > MAX_SECRET_VALUE_BYTES)
+                || !valid_secret_destinations(&r.destinations),
+            Message::ControlSecretDelete(r) => r.name.len() > MAX_SECRET_NAME_BYTES,
+            Message::ControlSecretResult(r) => r.secret.as_ref().is_some_and(|s| !valid_secret_entry(s))
+                || r.secrets.as_ref().is_some_and(|ss| ss.iter().any(|s| !valid_secret_entry(s))),
+            Message::ControlSecretChanged(r) => r.secrets.iter().any(|s| !valid_secret_entry(s)),
             Message::CertRenew(r) => r.csr.is_empty() || r.csr.len() > MAX_CERT_RENEW_CSR_BYTES || r.csr.len() % 2 != 0 || !r.csr.bytes().all(|b| b.is_ascii_hexdigit()) || r.nonce.is_empty() || r.nonce.len() > MAX_CERT_RENEW_NONCE_BYTES,
             Message::CertRenewResult(r) => r.bundle.as_ref().is_some_and(|b| b.is_empty() || b.len() > MAX_CERT_RENEW_BUNDLE_BYTES) || r.bundle.is_some() == r.reason.is_some(),
             Message::ControlListenStart(r) => r.format != "pcm16" || !(8000..=48000).contains(&r.rate) || r.channels != 1,

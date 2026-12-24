@@ -24,6 +24,7 @@ pub struct ChildSpec {
 #[derive(Debug)]
 pub enum ChildError {
     InvalidId(String),
+    NotAllowed,
     NotRunning,
     Full,
     Io(std::io::Error),
@@ -116,6 +117,9 @@ impl ChildRelay {
         })
     }
     pub async fn send(&self, env: &Envelope) -> Result<(), ChildError> {
+        if env.message.type_name().starts_with("control.secret.") {
+            return Err(ChildError::NotAllowed);
+        }
         if *self.stop.borrow() {
             return Err(ChildError::NotRunning);
         }
@@ -329,6 +333,11 @@ async fn supervise(
                             .and_then(|s| decode_line(s).map_err(|error| error.to_string()));
                         match decoded {
                             Ok(mut env) => {
+                                if env.message.type_name().starts_with("control.secret.") {
+                                    eprintln!("child {id}: secret message refused");
+                                    line.clear();
+                                    continue;
+                                }
                                 let renewal_type = match &env.message {
                                     Message::CertRenew(_) => Some("cert.renew"),
                                     Message::CertRenewResult(_) => Some("cert.renew.result"),

@@ -68,6 +68,7 @@ pub struct Session {
     peer: Option<Peer>,
     /// Dialing side: our own role (from `hello.app`), used for the inbound table.
     local_role: Option<Role>,
+    accepted_minor: Option<u64>,
     /// A write timed out: the link may hold a half-written line and is finished.
     dead: bool,
     tokens: f64,
@@ -127,6 +128,8 @@ fn classify(t: &str) -> Class {
         "file.offer" | "file.accept" | "file.reject" | "file.chunk" | "file.ack" | "file.done" | "file.result" | "file.cancel" | "file.status" => Class::FileRelay,
         "control.files.targets" | "control.files.attachment.read" => Class::ControlRequest,
         "control.files.targets.result" | "control.files.attachment.result" => Class::ControlPush,
+        "control.secret.list" | "control.secret.upsert" | "control.secret.delete" => Class::ControlRequest,
+        "control.secret.result" | "control.secret.changed" => Class::ControlPush,
         "control.mcp.list" | "control.mcp.upsert" | "control.mcp.delete" | "control.mcp.test" => Class::ControlRequest,
         "control.mcp.result" | "control.mcp.changed" => Class::ControlPush,
         "control.email.accounts" | "control.email.upsert" | "control.email.delete" | "control.email.test" => Class::ControlRequest,
@@ -288,6 +291,7 @@ impl Session {
             cfg,
             peer,
             local_role: None,
+            accepted_minor: None,
             dead: false,
             tokens: UNSUPPORTED_BURST,
             refilled: Instant::now(),
@@ -393,6 +397,16 @@ impl Session {
     }
 
     async fn send_envelope(&mut self, env: &Envelope, scaled: bool) -> Result<(), LinkError> {
+        let kind = env.message.type_name();
+        if kind.starts_with("control.secret.") {
+            let allowed = self.accepted_minor.is_some_and(|n| n >= SECRETS_MINOR)
+                && match (&self.peer, self.local_role) {
+                    (Some(p), _) => outbound_allowed(p.role, &classify(kind)),
+                    (None, Some(Role::Control)) => matches!(classify(kind), Class::ControlRequest),
+                    _ => false,
+                };
+            if !allowed { return Err(LinkError::AclDenied("secret message not permitted".into())); }
+        }
         if let Some(p) = &self.peer {
             if env.message.type_name() == "node.desktop.call" || !outbound_allowed(p.role, &classify(env.message.type_name())) {
                 return Err(LinkError::AclDenied(format!(
@@ -613,6 +627,10 @@ impl Session {
             .await;
             return Ok(None);
         }
+        if kind.starts_with("control.secret.") && !self.accepted_minor.is_some_and(|n| n >= SECRETS_MINOR) {
+            self.reply_error(h.id.as_deref(), ErrorCode::Unsupported, "secret messages require minor 13").await;
+            return Ok(None);
+        }
         // Origin: what the peer says it is must be what the certificate / policy says it is.
         if let (Some(p), Some(node)) = (self.peer.clone(), h.node.as_deref()) {
             if !origin_allowed(&p, node) || (kind == "cert.renew" && node != p.id) {
@@ -634,7 +652,8 @@ impl Session {
                 return Err(LinkError::Version(v));
             }
             Err(e) => {
-                self.reply_error(h.id.as_deref(), ErrorCode::Invalid, &e.to_string())
+                let detail = if kind == "control.secret.upsert" { "malformed secret request".to_owned() } else { e.to_string() };
+                self.reply_error(h.id.as_deref(), ErrorCode::Invalid, &detail)
                     .await;
                 return Ok(None);
             }
@@ -748,6 +767,7 @@ impl Session {
             Message::HelloAck(ack),
         );
         self.send(&reply).await?;
+        self.accepted_minor = Some(accepted_minor);
         if monitored {
             self.arm(interval);
         } else {
@@ -794,6 +814,7 @@ impl Session {
                         a.heartbeat_interval_secs
                     )));
                 }
+                self.accepted_minor = Some(a.accepted_minor);
                 self.arm(a.heartbeat_interval_secs);
                 Ok(a)
             }
@@ -828,6 +849,28 @@ mod tests {
             &classify("control.text.cancel")
         ));
         assert!(classify("future.kind") == Class::Other);
+    }
+
+    #[test]
+    fn secret_acl_both_roles_and_directions() {
+        for kind in ["control.secret.list", "control.secret.upsert", "control.secret.delete"] {
+            let c = classify(kind);
+            assert!(inbound_allowed(Role::Control, &c), "{kind}");
+            assert!(!inbound_allowed(Role::Node, &c), "{kind}");
+            assert!(!dialer_inbound_allowed(Role::Control, &c), "{kind}");
+            assert!(!dialer_inbound_allowed(Role::Node, &c), "{kind}");
+            assert!(!outbound_allowed(Role::Control, &c), "{kind}");
+            assert!(!outbound_allowed(Role::Node, &c), "{kind}");
+        }
+        for kind in ["control.secret.result", "control.secret.changed"] {
+            let c = classify(kind);
+            assert!(!inbound_allowed(Role::Control, &c), "{kind}");
+            assert!(!inbound_allowed(Role::Node, &c), "{kind}");
+            assert!(dialer_inbound_allowed(Role::Control, &c), "{kind}");
+            assert!(!dialer_inbound_allowed(Role::Node, &c), "{kind}");
+            assert!(outbound_allowed(Role::Control, &c), "{kind}");
+            assert!(!outbound_allowed(Role::Node, &c), "{kind}");
+        }
     }
 
     #[test]
@@ -889,7 +932,7 @@ mod tests {
     fn control_v1_types_are_restricted_to_control_roles() {
         for kind in Message::KNOWN_TYPES
             .iter()
-            .filter(|kind| kind.starts_with("control.") && !kind.starts_with("control.schedule.") && !kind.starts_with("control.email.") && !kind.starts_with("control.mcp.") && !kind.starts_with("control.files.") && !matches!(**kind, "control.desktop.request" | "control.desktop.changed" | "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed" | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript" | "control.speak.start" | "control.speak.end"))
+            .filter(|kind| kind.starts_with("control.") && !kind.starts_with("control.schedule.") && !kind.starts_with("control.email.") && !kind.starts_with("control.mcp.") && !kind.starts_with("control.secret.") && !kind.starts_with("control.files.") && !matches!(**kind, "control.desktop.request" | "control.desktop.changed" | "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed" | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript" | "control.speak.start" | "control.speak.end"))
         {
             let class = classify(kind);
             assert!(class == Class::ControlOnly, "{kind}");

@@ -1047,6 +1047,50 @@ async fn origin_is_the_authenticated_id_or_its_child_path() {
 }
 
 #[tokio::test]
+async fn raw_secret_requests_refused_for_old_minor_and_child_origin() {
+    for (minor, node, expected) in [(12, "n", ErrorCode::Unsupported), (13, "n/child", ErrorCode::Unauthorized)] {
+        let (a, b) = tokio::io::duplex(65536);
+        let mut server = Session::from_io(a, Config::new("core"), Some(Peer { id:"n".into(), role:Role::Control, serial:None }));
+        let mut raw = BufReader::new(b);
+        let mut h = control_hello("n"); h.protocol_minor = minor;
+        put(raw.get_mut(), &line_env("hello", "n", Message::Hello(h))).await;
+        let mut ack = String::new();
+        let policy = HelloPolicy::default();
+        let (result, _) = tokio::join!(server.serve_hello(&policy), raw.read_line(&mut ack));
+        result.unwrap();
+        put(raw.get_mut(), &line_env("secret", node, Message::ControlSecretList(ControlSecretList {}))).await;
+        put(raw.get_mut(), &line_env("ok", "n", hb())).await;
+        assert!(matches!(server.next().await.unwrap(), Event::Message(e) if e.id == "ok"));
+        let mut error = String::new(); raw.read_line(&mut error).await.unwrap();
+        assert!(matches!(decode_line(&error).unwrap().message, Message::Error(e) if e.code == expected));
+    }
+}
+
+#[tokio::test]
+async fn secret_messages_require_minor_and_control_direction() {
+    let w = world();
+    let request = || Message::ControlSecretList(ControlSecretList {});
+    let result = || Message::ControlSecretChanged(ControlSecretChanged { secrets: vec![] });
+    let mut old = control_hello("n");
+    old.protocol_minor = 12;
+    let (mut client, mut server, _) = setup(&w, "n", PkiRole::Control, old).await;
+    assert!(matches!(client.send(&env("old", request())).await, Err(LinkError::AclDenied(_))));
+    assert!(matches!(server.send(&env("old-push", result())).await, Err(LinkError::AclDenied(_))));
+    let mut current = control_hello("n");
+    current.protocol_minor = 13;
+    let (mut client, mut server, _) = setup(&w, "n", PkiRole::Control, current).await;
+    client.send(&env("request", request())).await.unwrap();
+    assert!(matches!(server.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::ControlSecretList(_))));
+    server.send(&env("push", result())).await.unwrap();
+    assert!(matches!(client.next().await.unwrap(), Event::Message(e) if matches!(e.message, Message::ControlSecretChanged(_))));
+    assert!(matches!(client.send(&env("wrong", result())).await, Err(LinkError::AclDenied(_))));
+    assert!(matches!(server.send(&env("wrong", request())).await, Err(LinkError::AclDenied(_))));
+    let (mut node, mut server, _) = setup(&w, "n", PkiRole::Node, hello("n", 13, None)).await;
+    assert!(matches!(node.send(&env("node", request())).await, Err(LinkError::AclDenied(_))));
+    assert!(matches!(server.send(&env("node", result())).await, Err(LinkError::AclDenied(_))));
+}
+
+#[tokio::test]
 async fn renewal_is_bound_to_the_authenticated_peer() {
     let (mut s, mut raw) = raw_server(65536, Config::new("core"), node_peer("win-desktop")).await;
     let request = || Message::CertRenew(CertRenew { csr: "aa".into(), nonce: "n".into() });

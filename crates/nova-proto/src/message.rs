@@ -135,6 +135,11 @@ messages! {
     ControlFilesTargetsResult(ControlFilesTargetsResult) = "control.files.targets.result" ["nodes", "controls"],
     ControlFilesAttachmentRead(ControlFilesAttachmentRead) = "control.files.attachment.read" ["path", "offset"],
     ControlFilesAttachmentResult(ControlFilesAttachmentResult) = "control.files.attachment.result" ["ok", "data", "size", "mime", "error"],
+    ControlSecretList(ControlSecretList) = "control.secret.list" [],
+    ControlSecretUpsert(ControlSecretUpsert) = "control.secret.upsert" ["create", "name", "value", "destinations"],
+    ControlSecretDelete(ControlSecretDelete) = "control.secret.delete" ["name"],
+    ControlSecretResult(ControlSecretResult) = "control.secret.result" ["ok", "secrets", "secret", "error"],
+    ControlSecretChanged(ControlSecretChanged) = "control.secret.changed" ["secrets"],
     ControlMcpList(ControlMcpList) = "control.mcp.list" [],
     ControlMcpUpsert(ControlMcpUpsert) = "control.mcp.upsert" ["server"],
     ControlMcpDelete(ControlMcpId) = "control.mcp.delete" ["id"],
@@ -855,13 +860,59 @@ pub struct ControlFilesAttachmentResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSecretList {}
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSecretUpsert {
+    pub create: bool,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub destinations: Vec<String>,
+}
+impl std::fmt::Debug for ControlSecretUpsert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlSecretUpsert").field("create", &self.create).field("name", &self.name)
+            .field("value", &self.value.as_ref().map(|_| "<redacted>"))
+            .field("destinations", &self.destinations).finish()
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSecretDelete { pub name: String }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SecretEntry {
+    pub name: String,
+    pub destinations: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_used_at: Option<i64>,
+    pub used_by: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSecretResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<Vec<SecretEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<SecretEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ScheduleError>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSecretChanged { pub secrets: Vec<SecretEntry> }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlMcpList {}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlMcpUpsert { pub server: Value }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlMcpId { pub id: String }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct McpSecretView { pub name: String, pub has_value: bool }
+pub struct McpSecretView {
+    pub name: String,
+    pub has_value: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<String>,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpBind { pub path: String, pub writable: bool }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
