@@ -44,16 +44,22 @@ mod platform {
             Ok(fd)
         }
 
-        pub fn read(&self, rel: &Path, max: u64) -> io::Result<Vec<u8>> {
+        pub fn open_file(&self, rel: &Path) -> io::Result<File> {
             let parts = components(rel, false)?;
             let (name, dirs) = parts.split_last().expect("nonempty");
             let parent = self.walk(dirs, false)?;
             let fd = fs::openat(&parent, *name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())?;
             let file = File::from(fd);
             let metadata = file.metadata()?;
-            if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > max {
+            if !metadata.is_file() || metadata.nlink() != 1 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid brain file"));
             }
+            Ok(file)
+        }
+
+        pub fn read(&self, rel: &Path, max: u64) -> io::Result<Vec<u8>> {
+            let file = self.open_file(rel)?;
+            if file.metadata()?.len() > max { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid brain file")); }
             let mut data = Vec::new();
             file.take(max.saturating_add(1)).read_to_end(&mut data)?;
             if data.len() as u64 > max {
@@ -117,7 +123,20 @@ mod platform {
             Ok(names)
         }
 
-        #[allow(dead_code)] // used by session and attachment access
+        pub fn private_dir(&self, rel: &Path) -> io::Result<Self> {
+            let root = self.walk(&components(rel, false)?, true)?;
+            fs::fchmod(&root, Mode::from_bits_truncate(0o700))?;
+            Ok(Self { root })
+        }
+
+        pub fn link_from(&self, source: &Path, name: &OsStr) -> io::Result<()> {
+            if !source.is_absolute() || components(Path::new(name), false)?.as_slice() != [name] {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid link path"));
+            }
+            Ok(fs::linkat(fs::CWD, source, &self.root, name, AtFlags::empty())?)
+        }
+
+        #[allow(dead_code)] // used by session access
         pub fn create_dir_all(&self, rel: &Path) -> io::Result<()> {
             self.walk(&components(rel, true)?, true)?;
             Ok(())
@@ -153,9 +172,14 @@ mod platform {
             components(rel, allow_empty)?;
             Ok(self.root.join(rel))
         }
-        pub fn read(&self, rel: &Path, max: u64) -> io::Result<Vec<u8>> {
+        pub fn open_file(&self, rel: &Path) -> io::Result<fs::File> {
             let file = fs::File::open(self.path(rel, false)?)?;
-            if !file.metadata()?.is_file() || file.metadata()?.len() > max { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid brain file")); }
+            if !file.metadata()?.is_file() { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid brain file")); }
+            Ok(file)
+        }
+        pub fn read(&self, rel: &Path, max: u64) -> io::Result<Vec<u8>> {
+            let file = self.open_file(rel)?;
+            if file.metadata()?.len() > max { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid brain file")); }
             let mut data = Vec::new(); file.take(max.saturating_add(1)).read_to_end(&mut data)?;
             if data.len() as u64 > max { return Err(io::Error::new(io::ErrorKind::InvalidData, "brain file too large")); }
             Ok(data)
@@ -183,7 +207,14 @@ mod platform {
         pub fn list(&self, rel: &Path) -> io::Result<Vec<OsString>> {
             fs::read_dir(self.path(rel, true)?)?.map(|entry| entry.map(|e| e.file_name())).collect()
         }
-        #[allow(dead_code)] // used by session and attachment access
+        pub fn private_dir(&self, rel: &Path) -> io::Result<Self> {
+            let path = self.path(rel, false)?; fs::create_dir_all(&path)?; Self::open(&path)
+        }
+        pub fn link_from(&self, source: &Path, name: &OsStr) -> io::Result<()> {
+            if !source.is_absolute() || components(Path::new(name), false)?.as_slice() != [name] { return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid link path")); }
+            fs::hard_link(source, self.root.join(name))
+        }
+        #[allow(dead_code)] // used by session access
         pub fn create_dir_all(&self, rel: &Path) -> io::Result<()> { fs::create_dir_all(self.path(rel, true)?) }
     }
 }
@@ -205,6 +236,22 @@ mod tests {
     fn p(path: &str) -> &Path { Path::new(path) }
     fn fifo(path: &Path) {
         rustix::fs::mknodat(rustix::fs::CWD, path, rustix::fs::FileType::Fifo, rustix::fs::Mode::from_bits_truncate(0o600), rustix::fs::makedev(0, 0)).unwrap();
+    }
+
+    #[test]
+    fn open_private_dir_and_link_from_are_confined() {
+        use std::io::Read;
+        let (temp, root) = fixture();
+        let source = temp.path().join("outside/source"); fs::write(&source, b"data").unwrap();
+        let attachments = root.private_dir(p("attachments")).unwrap();
+        let dir = attachments.private_dir(p("chat")).unwrap();
+        for path in ["root/attachments", "root/attachments/chat"] { assert_eq!(fs::metadata(temp.path().join(path)).unwrap().permissions().mode() & 0o777, 0o700); }
+        dir.link_from(&source, OsStr::new("item")).unwrap();
+        assert_eq!(dir.link_from(&source, OsStr::new("item")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(dir.link_from(&source, OsStr::new("a/../item")).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(dir.open_file(p("item")).is_err());
+        fs::remove_file(&source).unwrap();
+        let mut file = dir.open_file(p("item")).unwrap(); let mut bytes=Vec::new(); file.read_to_end(&mut bytes).unwrap(); assert_eq!(bytes,b"data");
     }
 
     #[test]

@@ -1,9 +1,9 @@
-use crate::storage::{NewAuditEntry, Store};
+use crate::{brain_fs::BrainRoot, storage::{NewAuditEntry, Store}};
 use nova_proto::{FileOffer, FileParty, FilePartyKind, valid_file_size, valid_file_name, valid_file_sha256, valid_file_path, valid_file_party, valid_file_chunk_size, MAX_FILE_CHUNK_SIZE};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
-use std::{fs::{self, OpenOptions}, io::{Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
+use std::{fs::{self, OpenOptions}, io::{Read, Seek, SeekFrom, Write}, path::{Component, Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
 
 pub struct FileStore<'a> { store: &'a Store, dir: &'a Path }
 #[derive(Debug)]
@@ -180,12 +180,22 @@ impl<'a> FileStore<'a> {
         self.stage_file(path, work_dir, to, None, Some((id, name)), None, None)
     }
     fn stage_file(&self, path: &Path, work_dir: &Path, to: FileParty, dest_path: Option<String>, preview: Option<(&str, &str)>, session: Option<String>, note: Option<String>) -> Result<String, String> {
-        let work = fs::canonicalize(work_dir).map_err(|e| e.to_string())?;
-        let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
-        if !path.starts_with(&work) { return Err("Ruta fuera del espacio de Nova".into()); }
-        let mut options = OpenOptions::new(); options.read(true);
-        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32); }
-        let file = options.open(&path).map_err(|e| e.to_string())?;
+        let root = BrainRoot::open(work_dir).map_err(|e| e.to_string())?;
+        let path = path.strip_prefix(work_dir).map_err(|_| "Ruta fuera del espacio de Nova")?;
+        let mut relative = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::Normal(name) => relative.push(name),
+                Component::CurDir => (),
+                Component::ParentDir if relative.pop() => (),
+                _ => return Err("Ruta fuera del espacio de Nova".into()),
+            }
+        }
+        let file = root.open_file(&relative).map_err(|error| {
+            #[cfg(unix)]
+            if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) { return "Ruta fuera del espacio de Nova".to_owned(); }
+            error.to_string()
+        })?;
         let metadata = file.metadata().map_err(|e| e.to_string())?;
         if !metadata.is_file() || !valid_file_size(metadata.len()) { return Err("Archivo inválido o demasiado grande".into()); }
         let mut bytes = Vec::new();
@@ -194,7 +204,7 @@ impl<'a> FileStore<'a> {
         let (id, name, mime) = if let Some((id, name)) = preview {
             (id.to_owned(), name.to_owned(), "application/pdf")
         } else {
-            let name = path.file_name().and_then(|n| n.to_str()).ok_or("Nombre de archivo inválido")?.to_owned();
+            let name = relative.file_name().and_then(|n| n.to_str()).ok_or("Nombre de archivo inválido")?.to_owned();
             let mut random = [0u8; 16]; getrandom::fill(&mut random).map_err(|e| e.to_string())?;
             (random.iter().map(|b| format!("{b:02x}")).collect(), name, "application/octet-stream")
         };
@@ -227,23 +237,25 @@ impl<'a> FileStore<'a> {
         self.store.guard_write().map_err(|e|e.to_string())?;
         let source=self.path_of(transfer_id)?;
         let image_b64=if matches!(t.offer.mime.as_str(),"image/png"|"image/jpeg"|"image/gif"|"image/webp") && t.offer.size <= 5*1024*1024 { Some(STANDARD.encode(fs::read(&source).map_err(|e|e.to_string())?)) } else { None };
-        let mut dir=work_dir.to_path_buf();
-        for component in ["attachments",conversation] {
-            dir.push(component);
-            let mut builder=fs::DirBuilder::new();
-            #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
-            match builder.create(&dir) { Ok(()) => (), Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => (), Err(e) => return Err(e.to_string()) }
-            let meta=fs::symlink_metadata(&dir).map_err(|e|e.to_string())?;
-            if !meta.file_type().is_dir() || meta.file_type().is_symlink() { return Err("directory".into()); }
-            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&dir,fs::Permissions::from_mode(0o700)).map_err(|e|e.to_string())?; }
-        }
+        let work = match BrainRoot::open(work_dir) {
+            Ok(work) => work,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match fs::create_dir(work_dir) { Ok(()) => (), Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (), Err(error) => return Err(error.to_string()) }
+                BrainRoot::open(work_dir).map_err(|e| e.to_string())?
+            },
+            Err(error) => return Err(error.to_string()),
+        };
+        let attachments = work.private_dir(Path::new("attachments")).map_err(|e| e.to_string())?;
+        let target = attachments.private_dir(Path::new(conversation)).map_err(|e| e.to_string())?;
+        let dir = work_dir.join("attachments").join(conversation);
+        let source = if source.is_absolute() { source } else { std::env::current_dir().map_err(|e|e.to_string())?.join(source) };
         let name=Path::new(&t.offer.name);
         let stem=name.file_stem().and_then(|s|s.to_str()).ok_or("name")?;
         let ext=name.extension().and_then(|s|s.to_str());
         for n in 0u32.. {
             let filename=if n==0 { t.offer.name.clone() } else { format!("{} ({}){}",stem,n,ext.map(|e|format!(".{e}")).unwrap_or_default()) };
             let dest=dir.join(&filename);
-            match fs::hard_link(&source,&dest) {
+            match target.link_from(&source, std::ffi::OsStr::new(&filename)) {
                 Ok(()) => {
                     self.terminal(&t,"delivered","entregado",now(),Some(&dest.to_string_lossy()))?;
                     return Ok(Attachment { rel_path:format!("attachments/{conversation}/{filename}"),mime:t.offer.mime,size:t.offer.size,image_b64 });
@@ -319,6 +331,40 @@ mod tests {
         for (i, chunk) in data.chunks(MAX_FILE_CHUNK_SIZE).enumerate() { s.chunk(id,(i*MAX_FILE_CHUNK_SIZE) as u64,&STANDARD.encode(chunk)).unwrap(); }
         s.done(id).unwrap(); o
     }
+    #[cfg(unix)]
+    #[test]
+    fn stage_rejects_untrusted_paths_without_creating_transfers() {
+        use std::{os::unix::fs::symlink, sync::mpsc, time::Duration};
+        let d=tempfile::tempdir().unwrap(); let work=d.path().join("work"); fs::create_dir(&work).unwrap();
+        let outside=d.path().join("outside"); fs::create_dir(&outside).unwrap(); let secret=outside.join("secret"); fs::write(&secret,b"secret").unwrap();
+        symlink(&secret,work.join("link")).unwrap(); symlink(&outside,work.join("dirlink")).unwrap(); fs::hard_link(&secret,work.join("hard")).unwrap();
+        rustix::fs::mknodat(rustix::fs::CWD,work.join("fifo"),rustix::fs::FileType::Fifo,rustix::fs::Mode::from_bits_truncate(0o600),rustix::fs::makedev(0,0)).unwrap();
+        for path in [work.join("link"),work.join("dirlink/secret"),work.join("hard"),work.join("fifo"),work.join("../outside/secret")] {
+            let (tx,rx)=mpsc::channel(); let dir=d.path().to_owned(); let work=work.clone();
+            std::thread::spawn(move || { let db=Store::open_in_memory().unwrap(); let store=FileStore::new(&db,&dir); let to=FileParty { kind:FilePartyKind::Control,id:Some("control".into()) }; let result=store.stage_local(&path,&work,to,None); let rows=db.conn.query_row("SELECT count(*) FROM file_transfers",[],|r|r.get::<_,u64>(0)).unwrap(); tx.send((result.is_err(),rows)).unwrap(); });
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),(true,0));
+            assert!(!d.path().join("files").exists());
+        }
+        fs::rename(&work,d.path().join("old-work")).unwrap(); symlink(&outside,&work).unwrap();
+        let db=Store::open_in_memory().unwrap(); let store=FileStore::new(&db,d.path()); let to=FileParty { kind:FilePartyKind::Control,id:Some("control".into()) };
+        assert!(store.stage_local(&work.join("secret"),&work,to,None).is_err());
+        assert_eq!(db.conn.query_row("SELECT count(*) FROM file_transfers",[],|r|r.get::<_,u64>(0)).unwrap(),0);
+        assert!(!d.path().join("files").exists()); assert_eq!(fs::read(secret).unwrap(),b"secret");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_normalizes_inner_components_and_trusted_prefix() {
+        use std::os::unix::fs::symlink;
+        let d=tempfile::tempdir().unwrap(); let real=d.path().join("real"); fs::create_dir(&real).unwrap();
+        symlink(&real,d.path().join("alias")).unwrap();
+        let work=d.path().join("alias/work"); fs::create_dir_all(work.join("sub")).unwrap(); fs::write(work.join("file"),b"safe").unwrap();
+        let db=Store::open_in_memory().unwrap(); let store=FileStore::new(&db,d.path());
+        let to=FileParty { kind:FilePartyKind::Control,id:Some("control".into()) };
+        let id=store.stage_local(&work.join("sub/../file"),&work,to,None).unwrap();
+        assert_eq!(fs::read(store.path_of(&id).unwrap()).unwrap(),b"safe");
+    }
+
     #[test]
     fn stage_local_enforces_workspace_and_size() {
         let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());
@@ -336,6 +382,40 @@ mod tests {
         assert_eq!(transfer.offer.sha256,format!("{:x}",Sha256::digest(b"inside"))); assert_eq!(std::fs::read(s.path_of(&id).unwrap()).unwrap(),b"inside");
         assert!(format!("{:?}",db.list_audit().unwrap()).contains("inside.pdf"));
     }
+    #[cfg(unix)]
+    #[test]
+    fn attachment_rejects_symlinked_directories() {
+        use std::os::unix::fs::{symlink,PermissionsExt};
+        for kind in ["work", "attachments", "conversation"] {
+            let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let store=FileStore::new(&db,d.path());
+            let outside=d.path().join("outside"); fs::create_dir(&outside).unwrap(); fs::set_permissions(&outside,fs::Permissions::from_mode(0o755)).unwrap();
+            let work=d.path().join("work");
+            match kind {
+                "work" => symlink(&outside,&work).unwrap(),
+                "attachments" => { fs::create_dir(&work).unwrap(); symlink(&outside,work.join("attachments")).unwrap(); },
+                _ => { fs::create_dir_all(work.join("attachments")).unwrap(); symlink(&outside,work.join("attachments/chat")).unwrap(); },
+            }
+            let mut o=offer(b"data"); o.name="image.png".into(); o.mime="image/png".into(); store.offer(&o,o.from.clone()).unwrap(); store.chunk(&o.transfer_id,0,&STANDARD.encode(b"data")).unwrap(); store.done(&o.transfer_id).unwrap();
+            assert_eq!(store.take_attachment(&o.transfer_id,"sender","chat",&work).unwrap_err(),"Adjunto no válido", "{kind}");
+            assert_eq!(store.get(&o.transfer_id).unwrap().state,"received"); assert_eq!(fs::read_dir(&outside).unwrap().count(),0);
+            assert_eq!(fs::metadata(&outside).unwrap().permissions().mode() & 0o777,0o755);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attachment_collision_with_symlink_uses_numbered_name() {
+        use std::os::unix::fs::symlink;
+        let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let store=FileStore::new(&db,d.path());
+        let work=d.path().join("work"); let dir=work.join("attachments/chat"); fs::create_dir_all(&dir).unwrap();
+        let outside=d.path().join("outside"); fs::write(&outside,b"secret").unwrap(); symlink(&outside,dir.join("image.png")).unwrap();
+        let mut o=offer(b"data"); o.name="image.png".into(); o.mime="image/png".into(); store.offer(&o,o.from.clone()).unwrap(); store.chunk(&o.transfer_id,0,&STANDARD.encode(b"data")).unwrap(); store.done(&o.transfer_id).unwrap();
+        let attachment=store.take_attachment(&o.transfer_id,"sender","chat",&work).unwrap();
+        assert_eq!(attachment.rel_path,"attachments/chat/image (1).png");
+        assert_eq!(fs::read(&outside).unwrap(),b"secret"); assert!(fs::symlink_metadata(dir.join("image.png")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(work.join(attachment.rel_path)).unwrap(),b"data"); assert_eq!(store.get(&o.transfer_id).unwrap().state,"delivered");
+    }
+
     #[test]
     fn attachment_delivery_validates_and_preserves_existing_files() {
         let d=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let s=FileStore::new(&db,d.path());

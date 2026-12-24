@@ -1,9 +1,7 @@
 use std::{fs, io, path::Path, time::{Duration, SystemTime}};
 
-pub fn touch(path: &Path) -> io::Result<()> {
-    let times = || fs::FileTimes::new().set_modified(SystemTime::now());
-    fs::File::open(path).and_then(|file| file.set_times(times()))
-        .or_else(|_| fs::OpenOptions::new().write(true).open(path)?.set_times(times()))
+pub fn touch(file: &fs::File) -> io::Result<()> {
+    file.set_times(fs::FileTimes::new().set_modified(SystemTime::now()))
 }
 
 fn old_enough(metadata: &fs::Metadata, now: SystemTime, age: Duration) -> io::Result<bool> {
@@ -228,7 +226,7 @@ mod tests {
         let old = SystemTime::now() - Duration::from_secs(60);
         fs::File::open(&file).unwrap().set_times(fs::FileTimes::new().set_modified(old)).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
-        touch(&file).unwrap();
+        touch(&fs::File::open(&file).unwrap()).unwrap();
         assert!(fs::metadata(&file).unwrap().modified().unwrap() > old);
     }
 
