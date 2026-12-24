@@ -57,11 +57,18 @@ Core starts `nova-core mcp-run` and its bubblewrap sandbox, relaying binary stdi
 through the restricted socket. Server stderr is discarded; at most 32 relays run
 at once. Bubblewrap is required and there is no unsandboxed fallback.
 
+MCP header and environment values may contain `${secret:NAME}` references, either
+alone or embedded (for example `Bearer ${secret:HOME_ASSISTANT_TOKEN}`). Other
+`${...}` expansions are refused, including in commands, arguments and URLs.
+Remote servers require each referenced secret to approve their exact destination
+(scheme, host and port); approval is checked when saving and again on use. Local
+servers need no destination approval: configuring the local server is approval.
+
 Remote MCP headers stay in core: servers with headers use a loopback proxy instead
 of placing those values in the brain's configuration. The proxy masks literal
-header values in responses; secrets shorter than four bytes and encoded forms
-(such as base64) are not masked. The proxy token in `mcp.json` works only with
-that core instance and changes on restart.
+header values and referenced bare secret values in responses; values shorter than
+four bytes and encoded forms (such as base64) are not masked. The proxy token in
+`mcp.json` works only with that core instance and changes on restart.
 
 Model and thinking settings apply live after the brain becomes idle; successful selections are persisted and reapplied before the brain is published ready on startup. A failed startup application is reported through the options fallback note with the actual current model. Clearing the selection is available offline; selecting a model requires the running brain.
 

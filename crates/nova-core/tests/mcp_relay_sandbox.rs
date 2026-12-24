@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use nova_core::storage::{McpInput, McpStore, Store};
+use nova_core::{secret_store::SecretStore,storage::{McpInput, McpStore, Store}};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -131,7 +131,8 @@ fn real_core_mcp_relay_sandbox() {
     let nonce: String = random.iter().map(|b| format!("{b:02x}")).collect();
     let secret = format!("relay-secret-{nonce}"); let marker = format!("relay-marker-{nonce}");
     let db = Store::open(state.join("core.db")).unwrap(); let store = McpStore::new(&db, &state);
-    store.create(&server("echo", "printf '%s\\n' \"$TOKEN\"; exec cat", "echo", &secret)).unwrap();
+    SecretStore::new(&db,&state).create("TOKEN",&secret,vec![],"test",1).unwrap();
+    store.create(&server("echo", "printf '%s\\n' \"$TOKEN\"; exec cat", "echo", "${secret:TOKEN}")).unwrap();
     store.create(&server("stderr", "printf '%s' \"$TOKEN\" >&2; printf ready; exec cat", "stderr", &secret)).unwrap();
     store.create(&server("marker", "printf ready; while :; do sleep 60; done", &marker, &secret)).unwrap();
     drop(db);
@@ -144,6 +145,7 @@ fn real_core_mcp_relay_sandbox() {
     }
     let (mut stream, ok, reply) = request(&core.socket, "echo"); assert_eq!(reply["ok"], true); assert!(!ok.contains(&secret));
     ready(&mut stream, format!("{secret}\n").as_bytes()); no_secret(&core, &secret);
+    { let db=Store::open(state.join("core.db")).unwrap(); assert!(SecretStore::new(&db,&state).get("TOKEN").unwrap().last_used_at.is_some()); }
     let payload: Vec<u8> = (0..300 * 1024).map(|i| (i % 256) as u8).collect();
     let mut writer = stream.try_clone().unwrap(); let data = payload.clone();
     let send = thread::spawn(move || writer.write_all(&data).unwrap());

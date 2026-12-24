@@ -34,6 +34,7 @@ pub(crate) fn safe_reconciliation_cause(error: &(dyn std::error::Error + 'static
     }
 }
 type SetupResult<T> = Result<T, Box<dyn std::error::Error>>;
+fn resolution_diagnostic(id:&str,error:&str)->String { format!("mcp: servidor {id} omitido: {}",crate::services::secret_store::safe_reference_error(error)) }
 
 #[derive(Clone)]
 pub struct McpProxy { pub port: u16, pub token: String }
@@ -132,7 +133,7 @@ fn write_mcp_with_proxy(env: &BrainEnv, nova: &Path, token: Option<&str>, proxy:
                                 if server.headers.is_empty() {
                                     serde_json::json!({"type": "http", "url": server.url, "headers": {}, "exposure": "deferred", "description": description})
                                 } else {
-                                    if store.resolved(&server.id).is_err() { eprintln!("mcp: no se puede resolver el servidor"); servers.remove(&server.name); continue; }
+                                    if let Err(error)=store.resolved(&server.id) { eprintln!("{}",resolution_diagnostic(&server.id,&error)); servers.remove(&server.name); continue; }
                                     let Some(proxy) = proxy else { eprintln!("mcp: proxy no disponible; se omite {}", server.name); servers.remove(&server.name); continue; };
                                     serde_json::json!({"type": "http", "url": format!("http://127.0.0.1:{}/mcp/{}", proxy.port, server.id), "headers": {"X-Nova-Proxy-Token": proxy.token}, "exposure": "deferred", "description": description})
                                 }
@@ -178,6 +179,13 @@ fn atomic_write(root: &BrainRoot, path: &Path, value: &impl serde::Serialize) ->
 #[cfg(test)]
 mod mcp_tests {
     use super::*;
+
+    #[test]
+    fn resolution_diagnostic_names_server_and_hides_unknown_errors() {
+        assert_eq!(resolution_diagnostic("abc","El secreto TOKEN no existe"),"mcp: servidor abc omitido: El secreto TOKEN no existe");
+        let result=resolution_diagnostic("abc","database leaked-private-value"); assert_eq!(result,"mcp: servidor abc omitido: Error al resolver el servidor MCP");
+        let forged=resolution_diagnostic("abc","El secreto TOKEN no existe leaked-private-value"); assert!(!forged.contains("leaked-private-value"));
+    }
     use crate::storage::{McpInput, McpStore, Store};
     use std::{collections::BTreeMap, fs};
 
@@ -273,6 +281,15 @@ mod mcp_tests {
         fs::write(&path, r#"{"mcpServers":{"remote":{"type":"http","url":"http://127.0.0.1:12345/mcp/two","headers":{"X-Nova-Proxy-Token":"old"}}}}"#).unwrap();
         fs::write(&sidecar, r#"["remote"]"#).unwrap(); write_mcp_with_proxy(&env, &nova, None, Some(&proxy)).unwrap();
         let config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap(); assert_eq!(config["mcpServers"]["remote"]["headers"]["X-Nova-Proxy-Token"], "proxy-token");
+    }
+
+    #[test]
+    fn referenced_header_is_never_written_and_unapproved_server_is_omitted() {
+        use crate::services::secret_store::{Destination,SecretStore};
+        let dir=tempfile::tempdir().unwrap(); let env=BrainEnv::new(dir.path()); let runtime=env.root.join(".gentle-shell/runtime/engram-test"); fs::create_dir_all(&runtime).unwrap(); fs::write(runtime.join("engram"),"").unwrap(); let agent=env.root.join(".gentle-shell/agent"); fs::create_dir_all(&agent).unwrap(); let nova=dir.path().join("nova"); fs::write(&nova,"").unwrap();
+        let db=Store::open(dir.path().join("core.db")).unwrap(); let vault=SecretStore::new(&db,dir.path()); vault.create("TOKEN","private-value",vec![Destination::parse("https://example.com").unwrap()],"test",1).unwrap(); let mut remote=input("two","remote"); remote.kind="remote".into(); remote.command=None; remote.url=Some("https://example.com".into()); remote.headers.insert("Authorization".into(),Some("Bearer ${secret:TOKEN}".into())); McpStore::new(&db,dir.path()).create(&remote).unwrap();
+        let proxy=McpProxy{port:12345,token:"proxy-token".into()}; let path=agent.join("mcp.json"); write_mcp_with_proxy(&env,&nova,None,Some(&proxy)).unwrap(); let data=fs::read_to_string(&path).unwrap(); assert!(!data.contains("private-value")); assert!(!data.contains("${secret:")); assert!(serde_json::from_str::<serde_json::Value>(&data).unwrap()["mcpServers"]["remote"].is_object());
+        vault.update("TOKEN",None,Some(vec![]),"test",2).unwrap(); write_mcp_with_proxy(&env,&nova,None,Some(&proxy)).unwrap(); let data=fs::read_to_string(path).unwrap(); assert!(!data.contains("private-value")); assert!(!data.contains("${secret:")); assert!(serde_json::from_str::<serde_json::Value>(&data).unwrap()["mcpServers"].get("remote").is_none());
     }
 
     #[test]

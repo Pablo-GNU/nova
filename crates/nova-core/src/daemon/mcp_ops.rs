@@ -77,10 +77,13 @@ async fn request_inner(store: &Store, dir: &Path, actor: &str, action: &str, pay
         "test" => {
             let id = id(payload)?;
             let resolved = mcp.resolved(id).map_err(invalid)?;
+            let vault=crate::services::secret_store::SecretStore::new(store,dir);
+            for name in &resolved.used_secrets { if vault.mark_used(name,now).is_err() { eprintln!("mcp: no se pudo registrar el uso del secreto"); } }
             let headers: Vec<_> = resolved.headers.into_iter().collect();
-            let secrets: Vec<_> = resolved.env.into_values().chain(headers.iter().map(|(_, v)| v.clone())).filter(|v| !v.is_empty()).collect();
+            let mut secrets: Vec<_> = resolved.env.into_values().chain(headers.iter().map(|(_, v)| v.clone())).chain(resolved.secret_values).filter(|v| !v.is_empty()).collect();
+            secrets.sort_unstable_by_key(|s|std::cmp::Reverse(s.len())); secrets.dedup();
             let tools = if resolved.server.kind == "remote" {
-                mcp_probe::probe_http(resolved.server.url.as_deref().ok_or_else(|| invalid("URL remota inválida"))?, &headers, Duration::from_secs(20)).await
+                mcp_probe::probe_http_with_secrets(resolved.server.url.as_deref().ok_or_else(|| invalid("URL remota inválida"))?, &headers, &secrets, Duration::from_secs(20)).await
             } else {
                 let executable = std::env::current_exe().map_err(|_| invalid("No se pudo localizar nova-core"))?;
                 let executable = executable.to_str().ok_or_else(|| invalid("Ruta ejecutable inválida"))?;
@@ -105,6 +108,27 @@ async fn request_inner(store: &Store, dir: &Path, actor: &str, action: &str, pay
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn probe_redacts_embedded_bare_secret_in_tools_and_errors() {
+        use crate::services::secret_store::{Destination,SecretStore};
+        use tokio::{net::TcpListener,io::{AsyncReadExt,AsyncWriteExt}};
+        use std::collections::BTreeMap;
+        for fail in [false,true] {
+            let listener=TcpListener::bind("127.0.0.1:0").await.unwrap(); let port=listener.local_addr().unwrap().port();
+            let task=tokio::spawn(async move {
+                for step in 0..if fail {1} else {3} {
+                    let (mut socket,_)=listener.accept().await.unwrap(); let mut bytes=[0;8192]; let _=socket.read(&mut bytes).await.unwrap();
+                    let body=if fail { json!({"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"bare-value"}}).to_string() } else if step==0 {json!({"jsonrpc":"2.0","id":1,"result":{}}).to_string()} else if step==1 {String::new()} else {json!({"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"bare-value","description":"bare-value"}]}}).to_string()};
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                }
+            });
+            let dir=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let vault=SecretStore::new(&db,dir.path()); let url=format!("http://localhost:{port}/"); vault.create("TOKEN","bare-value",vec![Destination::of_url(&url).unwrap()],"test",1).unwrap();
+            let input=McpInput {id:"one".into(),name:"one".into(),kind:"remote".into(),description:String::new(),enabled:true,command:None,args:vec![],url:Some(url),env:BTreeMap::new(),headers:BTreeMap::from([("Authorization".into(),Some("prefix-${secret:TOKEN}-suffix".into()))]),network:true,binds:vec![],created_at:1,updated_at:1}; McpStore::new(&db,dir.path()).create(&input).unwrap();
+            let value=request(&db,dir.path(),"test","test",&json!({"id":"one"})).await; task.await.unwrap(); let serialized=value.to_string(); assert!(!serialized.contains("bare-value"),"{serialized}");
+            if fail {assert_eq!(value["error"]["message"],"Error del servidor: -1 [redactado]");} else { assert_eq!(value["tools"][0]["name"],"[redactado]"); assert_eq!(value["tools"][0]["description"],"[redactado]"); }
+            assert!(vault.get("TOKEN").unwrap().last_used_at.is_some());
+        }
+    }
     async fn restart_case(busy: bool, changes: usize) {
         use crate::services::turns::TurnHub;
         use std::sync::Arc;

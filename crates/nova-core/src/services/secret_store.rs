@@ -80,6 +80,18 @@ impl Destination {
     }
 }
 
+pub(crate) fn safe_reference_error(error:&str)->String {
+    if let Some(rest)=error.strip_prefix("El secreto ") {
+        if let Some(name)=rest.strip_suffix(" no existe") {
+            if valid_name(name) { return error.to_owned(); }
+        }
+        if let Some((name,destination))=rest.split_once(" no está aprobado para ") {
+            if valid_name(name) && Destination::parse(destination).is_ok_and(|value|value.to_string()==destination) { return error.to_owned(); }
+        }
+    }
+    "Error al resolver el servidor MCP".into()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SecretInfo { pub id:String, pub name:String, pub destinations:Vec<Destination>, pub created_at:i64, pub updated_at:i64, pub last_used_at:Option<i64> }
 pub struct SecretValue(String);

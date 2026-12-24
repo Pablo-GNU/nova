@@ -6,7 +6,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::{watch, Semaphore, OwnedSemaphorePermit}, task::{JoinHandle, JoinSet}};
 
-pub(crate) struct Upstream { pub url: String, pub headers: Vec<(String, String)> }
+pub(crate) struct Upstream { pub url: String, pub headers: Vec<(String, String)>, pub secret_values: Vec<String> }
 pub(crate) type Resolver = Arc<dyn Fn(&str) -> Option<Upstream> + Send + Sync>;
 type BoxError = Box<dyn Error + Send + Sync>;
 type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
@@ -85,7 +85,7 @@ async fn handle_inner(req: Request<Incoming>, ctx: Arc<Ctx>) -> Response<ProxyBo
         Ok(value) => value, Err(_) => return fail(&id, "upstream connection failed", StatusCode::BAD_GATEWAY),
     };
     let driver = AbortOnDrop(tokio::spawn(async move { let _ = connection.await; }));
-    let mut secrets = Vec::new();
+    let mut secrets: Vec<Vec<u8>> = upstream.secret_values.iter().map(|value| value.as_bytes().to_vec()).collect();
     let mut request = Request::builder().method(req.method()).uri(&ep.path);
     let Some(headers) = request.headers_mut() else { return fail(&id, "invalid request", StatusCode::BAD_GATEWAY); };
     let hop_headers = connection_names(req.headers());
@@ -187,7 +187,7 @@ mod tests {
         let enabled = Arc::new(AtomicBool::new(false)); let calls = Arc::new(AtomicUsize::new(0));
         let resolve: Resolver = { let enabled = enabled.clone(); let calls = calls.clone(); Arc::new(move |id| {
             calls.fetch_add(1, Ordering::SeqCst);
-            (id == "id" && enabled.load(Ordering::SeqCst)).then(|| Upstream { url: format!("http://{address}/"), headers: vec![] })
+            (id == "id" && enabled.load(Ordering::SeqCst)).then(|| Upstream { url: format!("http://{address}/"), headers: vec![], secret_values:vec![] })
         }) };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
         let (stop, rx) = watch::channel(false); let server = tokio::spawn(serve(listener, "token".into(), resolve, rx));
@@ -212,14 +212,14 @@ mod tests {
             let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap(); let address = upstream.local_addr().unwrap();
             let task = tokio::spawn(async move { let (mut socket, _) = upstream.accept().await.unwrap(); let mut b = [0; 4096]; let _ = socket.read(&mut b).await; socket.write_all(response.as_bytes()).await.unwrap(); });
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
-            let resolve: Resolver = Arc::new(move |_| Some(Upstream { url: format!("http://{address}/"), headers: vec![] }));
+            let resolve: Resolver = Arc::new(move |_| Some(Upstream { url: format!("http://{address}/"), headers: vec![], secret_values:vec![] }));
             let (stop, rx) = watch::channel(false); let server = tokio::spawn(serve(listener, "token".into(), resolve, rx));
             let output = raw_request(addr, b"GET /mcp/id HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\nConnection: close\r\n\r\n").await;
             assert!(output.starts_with("HTTP/1.1 502"), "{output}"); assert!(!output.to_ascii_lowercase().contains("location:"));
             task.await.unwrap(); stop.send(true).unwrap(); server.await.unwrap();
         }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
-        let resolve: Resolver = Arc::new(|_| Some(Upstream { url: "http://127.0.0.1:1/secret".into(), headers: vec![("authorization".into(), "secret123".into())] }));
+        let resolve: Resolver = Arc::new(|_| Some(Upstream { url: "http://127.0.0.1:1/secret".into(), headers: vec![("authorization".into(), "secret123".into())], secret_values:vec![] }));
         let (stop, rx) = watch::channel(false); let server = tokio::spawn(serve(listener, "token".into(), resolve, rx));
         let output = raw_request(addr, b"POST /mcp/id HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\nContent-Length: 16777217\r\nConnection: close\r\n\r\n").await;
         assert!(output.starts_with("HTTP/1.1 413"), "{output}");
@@ -235,7 +235,7 @@ mod tests {
             let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap(); let address = upstream.local_addr().unwrap();
             let task = tokio::spawn(async move { let (mut socket, _) = upstream.accept().await.unwrap(); let mut b=[0;4096]; let _ = socket.read(&mut b).await; socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap(); upstream });
             let enabled = Arc::new(AtomicBool::new(true)); let flag = enabled.clone();
-            let resolve: Resolver = Arc::new(move |_| flag.load(Ordering::SeqCst).then(|| Upstream { url: format!("http://{address}/"), headers: vec![] }));
+            let resolve: Resolver = Arc::new(move |_| flag.load(Ordering::SeqCst).then(|| Upstream { url: format!("http://{address}/"), headers: vec![], secret_values:vec![] }));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
             let (stop, rx) = watch::channel(false); let server = tokio::spawn(serve(listener, "token".into(), resolve, rx));
             let request = b"GET /mcp/id HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\nConnection: close\r\n\r\n";
@@ -252,7 +252,7 @@ mod tests {
             let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap(); let address = upstream.local_addr().unwrap();
             let task = tokio::spawn(async move { let (mut socket, _) = upstream.accept().await.unwrap(); let mut data = Vec::new(); let _ = socket.read_to_end(&mut data).await; data });
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
-            let resolve: Resolver = Arc::new(move |_| Some(Upstream { url: format!("http://{address}/"), headers: vec![] }));
+            let resolve: Resolver = Arc::new(move |_| Some(Upstream { url: format!("http://{address}/"), headers: vec![], secret_values:vec![] }));
             let (stop, rx) = watch::channel(false); let server = tokio::spawn(serve(listener, "token".into(), resolve, rx));
             let mut socket = TcpStream::connect(addr).await.unwrap();
             socket.write_all(b"POST /mcp/id HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1000001\r\n").await.unwrap();
@@ -278,7 +278,7 @@ mod tests {
                     assert_eq!(socket.read(&mut b).await.unwrap(), 0, "upstream remained connected");
                 });
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
-                let resolve: Resolver = Arc::new(move |_| Some(Upstream { url: format!("http://{address}/"), headers: vec![("authorization".into(), "secret123".into())] }));
+                let resolve: Resolver = Arc::new(move |_| Some(Upstream { url: format!("http://{address}/"), headers: vec![("authorization".into(), "secret123".into())], secret_values:vec![] }));
                 let (stop, rx) = watch::channel(false); let server = tokio::spawn(serve(listener, "token".into(), resolve, rx));
                 let mut client = TcpStream::connect(addr).await.unwrap();
                 client.write_all(b"GET /mcp/id HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\n\r\n").await.unwrap();
@@ -306,7 +306,7 @@ mod tests {
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nMcp-Session-Id: secret123\r\nConnection: close\r\n\r\nsecret123").await.unwrap();
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let address_proxy = listener.local_addr().unwrap();
-        let resolve: Resolver = Arc::new(move |_| Some(Upstream { url: format!("http://{address}/target?x=1"), headers: vec![("authorization".into(), "Bearer secret123".into()), ("mcp-custom".into(), "configured".into())] }));
+        let resolve: Resolver = Arc::new(move |_| Some(Upstream { url: format!("http://{address}/target?x=1"), headers: vec![("authorization".into(), "Bearer secret123".into()), ("mcp-custom".into(), "configured".into())], secret_values:vec![] }));
         let (stop, rx) = watch::channel(false); let server = tokio::spawn(serve(listener, "token".into(), resolve, rx));
         let run = async {
             let mut socket = TcpStream::connect(address_proxy).await.unwrap();
@@ -319,6 +319,24 @@ mod tests {
         };
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), run).await;
         let _ = stop.send(true); server.await.unwrap(); outcome.expect("proxy timed out");
+    }
+    #[tokio::test]
+    async fn proxy_masks_bare_secret_in_embedded_header_across_chunks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let upstream=TcpListener::bind("127.0.0.1:0").await.unwrap(); let address=upstream.local_addr().unwrap();
+        let remote=tokio::spawn(async move {
+            let (mut socket,_)=upstream.accept().await.unwrap(); let mut request=[0;4096]; let n=socket.read(&mut request).await.unwrap();
+            assert!(String::from_utf8_lossy(&request[..n]).to_ascii_lowercase().contains("authorization: prefix-secret123-suffix"));
+            socket.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nsecr\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            socket.write_all(b"5\r\net123\r\n0\r\n\r\n").await.unwrap();
+        });
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr=listener.local_addr().unwrap();
+        let resolve:Resolver=Arc::new(move |_| Some(Upstream { url:format!("http://{address}/"),headers:vec![("authorization".into(),"prefix-secret123-suffix".into())],secret_values:vec!["secret123".into()] }));
+        let (stop,rx)=watch::channel(false); let server=tokio::spawn(serve(listener,"token".into(),resolve,rx));
+        let output=raw_request(addr,b"GET /mcp/id HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\nConnection: close\r\n\r\n").await;
+        remote.await.unwrap(); stop.send(true).unwrap(); server.await.unwrap();
+        assert!(output.starts_with("HTTP/1.1 200")); assert!(!output.contains("secret123")); assert!(output.contains("****"));
     }
     #[test]
     fn masker_all_splits_and_length() {

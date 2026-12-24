@@ -11,8 +11,8 @@ pub struct ProbeError(String);
 impl fmt::Display for ProbeError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.0) } }
 impl std::error::Error for ProbeError {}
 fn invalid(s: &str) -> ProbeError { ProbeError(format!("Respuesta inválida del servidor: {s}")) }
-fn redact(mut error: ProbeError, secrets: &[(String,String)]) -> ProbeError {
-    let mut values: Vec<&str> = secrets.iter().map(|(_, v)| v.as_str()).filter(|v| v.len() >= 4).collect();
+fn redact(mut error: ProbeError, secrets: &[(String,String)], extra:&[String]) -> ProbeError {
+    let mut values: Vec<&str> = secrets.iter().map(|(_, v)| v.as_str()).chain(extra.iter().map(String::as_str)).filter(|v| v.len() >= 4).collect();
     values.sort_unstable_by_key(|v| std::cmp::Reverse(v.len()));
     for value in values { error.0 = error.0.replace(value, "[redactado]"); } error
 }
@@ -101,7 +101,7 @@ pub async fn probe_stdio(program: &str, args: &[String], env: &[(String,String)]
         if matches!(&outcome, Err(e) if e.0 == "EOF") { let _ = reader.await; return Err(ProbeError(format!("El servidor terminó: {}", String::from_utf8_lossy(&tail.lock().unwrap()).trim()))); }
         reader.abort(); outcome
     };
-    tokio::time::timeout(timeout, run).await.unwrap_or_else(|_| Err(ProbeError("El servidor no respondió a tiempo".into()))).map_err(|e| redact(e,env))
+    tokio::time::timeout(timeout, run).await.unwrap_or_else(|_| Err(ProbeError("El servidor no respondió a tiempo".into()))).map_err(|e| redact(e,env,&[]))
 }
 
 pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {} impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
@@ -207,11 +207,14 @@ async fn http_request(url: &str, headers: &[(String,String)], session: &mut Opti
     Ok(Some(serde_json::from_slice(&data).map_err(|_| invalid("JSON"))?))
 }
 pub async fn probe_http(url: &str, headers: &[(String,String)], timeout: Duration) -> Result<Vec<ProbeTool>, ProbeError> {
+    probe_http_with_secrets(url,headers,&[],timeout).await
+}
+pub(crate) async fn probe_http_with_secrets(url: &str, headers: &[(String,String)], secret_values:&[String], timeout: Duration) -> Result<Vec<ProbeTool>, ProbeError> {
     let run = async { let mut session = None;
         result(http_request(url,headers,&mut session,init(),true).await?.ok_or_else(|| invalid("HTTP"))?,1)?;
         http_request(url,headers,&mut session,notification(),false).await?;
         let mut tools = Vec::new(); let mut cursor = None; let mut seen = HashSet::new(); let mut id = 2;
         loop { let v = http_request(url,headers,&mut session,list(id,&cursor),true).await?.ok_or_else(|| invalid("HTTP"))?; cursor = page(result(v,id)?,&mut tools)?; match &cursor { None => break, Some(c) if !seen.insert(c.clone()) => return Err(invalid("cursor repetido")), _ => {} } id += 1; } Ok(tools)
     };
-    tokio::time::timeout(timeout,run).await.unwrap_or_else(|_| Err(ProbeError("El servidor no respondió a tiempo".into()))).map_err(|e| redact(e,headers))
+    tokio::time::timeout(timeout,run).await.unwrap_or_else(|_| Err(ProbeError("El servidor no respondió a tiempo".into()))).map_err(|e| redact(e,headers,secret_values))
 }
