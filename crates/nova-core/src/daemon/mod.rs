@@ -13,6 +13,7 @@ pub mod email_ops;
 pub mod mcp_ops;
 #[cfg(unix)]
 mod mcp_relay;
+mod mcp_proxy;
 
 pub(crate) fn is_chunked(write: &nova_proto::FsWrite) -> bool {
     !write.last || write.transfer.is_some()

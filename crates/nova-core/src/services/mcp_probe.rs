@@ -104,8 +104,8 @@ pub async fn probe_stdio(program: &str, args: &[String], env: &[(String,String)]
     tokio::time::timeout(timeout, run).await.unwrap_or_else(|_| Err(ProbeError("El servidor no respondió a tiempo".into()))).map_err(|e| redact(e,env))
 }
 
-trait Io: AsyncRead + AsyncWrite + Unpin + Send {} impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
-struct Endpoint { host: String, authority: String, port: u16, path: String, tls: bool }
+pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {} impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+pub(crate) struct Endpoint { host: String, pub(crate) authority: String, port: u16, pub(crate) path: String, tls: bool }
 fn endpoint(url: &str) -> Result<Endpoint,ProbeError> {
     let (tls, rest) = if let Some(s) = url.strip_prefix("https://") { (true,s) } else if let Some(s) = url.strip_prefix("http://") { (false,s) } else { return Err(invalid("URL")); };
     let n = rest.find(['/', '?', '#']).unwrap_or(rest.len()); let authority = &rest[..n];
@@ -115,6 +115,21 @@ fn endpoint(url: &str) -> Result<Endpoint,ProbeError> {
     let path = if rest[n..].is_empty() { "/".into() } else if rest[n..].starts_with('?') { format!("/{}", &rest[n..]) } else { rest[n..].to_string() };
     if path.contains(['\r','\n',' ']) { return Err(invalid("URL")); }
     Ok(Endpoint { host, authority: authority.into(), port, path, tls })
+}
+pub(crate) async fn connect(url: &str) -> Result<(Endpoint, Box<dyn Io>), ProbeError> {
+    let ep = endpoint(url)?;
+    let stream = connect_endpoint(&ep).await?;
+    Ok((ep, stream))
+}
+async fn connect_endpoint(ep: &Endpoint) -> Result<Box<dyn Io>, ProbeError> {
+    let tcp = TcpStream::connect((ep.host.as_str(), ep.port)).await.map_err(|_| ProbeError("No se pudo iniciar el servidor: conexión".into()))?;
+    if ep.tls {
+        let provider = rustls::crypto::ring::default_provider();
+        let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions().map_err(|_| invalid("TLS"))?.with_root_certificates(roots).with_no_client_auth();
+        let name = ServerName::try_from(ep.host.clone()).map_err(|_| invalid("TLS"))?;
+        Ok(Box::new(TlsConnector::from(Arc::new(config)).connect(name, tcp).await.map_err(|_| ProbeError("No se pudo iniciar el servidor: TLS".into()))?))
+    } else { Ok(Box::new(tcp)) }
 }
 // SSE events may span HTTP chunks and contain multiple data fields.
 #[derive(Default)]
@@ -168,17 +183,10 @@ async fn read_sse(r: &mut BufReader<Box<dyn Io>>, chunked: bool, length: Option<
         else if remaining == 0 { return Err(invalid("SSE")); }
     }
 }
-async fn http_request(ep: &Endpoint, headers: &[(String,String)], session: &mut Option<String>, body: Value, expect: bool) -> Result<Option<Value>,ProbeError> {
+async fn http_request(url: &str, headers: &[(String,String)], session: &mut Option<String>, body: Value, expect: bool) -> Result<Option<Value>,ProbeError> {
     let expected_id = body.get("id").and_then(Value::as_u64);
     for (name, _) in headers { if ["host", "content-length", "content-type", "accept", "connection", "transfer-encoding", "mcp-session-id"].iter().any(|reserved| name.eq_ignore_ascii_case(reserved)) { return Err(ProbeError("Cabecera no permitida".into())); } }
-    let tcp = TcpStream::connect((ep.host.as_str(),ep.port)).await.map_err(|_| ProbeError("No se pudo iniciar el servidor: conexión".into()))?;
-    let mut stream: Box<dyn Io> = if ep.tls {
-        let provider = rustls::crypto::ring::default_provider();
-        let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions().map_err(|_| invalid("TLS"))?.with_root_certificates(roots).with_no_client_auth();
-        let name = ServerName::try_from(ep.host.clone()).map_err(|_| invalid("TLS"))?;
-        Box::new(TlsConnector::from(Arc::new(config)).connect(name,tcp).await.map_err(|_| ProbeError("No se pudo iniciar el servidor: TLS".into()))?)
-    } else { Box::new(tcp) };
+    let (ep, mut stream) = connect(url).await?;
     let body = body.to_string(); let mut request = format!("POST {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n", ep.path,ep.authority,body.len());
     for (k,v) in headers { if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) || v.contains(['\r','\n']) { return Err(invalid("cabecera")); } request.push_str(&format!("{k}: {v}\r\n")); }
     if let Some(s) = session.as_ref() { request.push_str(&format!("Mcp-Session-Id: {s}\r\n")); }
@@ -199,11 +207,11 @@ async fn http_request(ep: &Endpoint, headers: &[(String,String)], session: &mut 
     Ok(Some(serde_json::from_slice(&data).map_err(|_| invalid("JSON"))?))
 }
 pub async fn probe_http(url: &str, headers: &[(String,String)], timeout: Duration) -> Result<Vec<ProbeTool>, ProbeError> {
-    let run = async { let ep = endpoint(url)?; let mut session = None;
-        result(http_request(&ep,headers,&mut session,init(),true).await?.ok_or_else(|| invalid("HTTP"))?,1)?;
-        http_request(&ep,headers,&mut session,notification(),false).await?;
+    let run = async { let mut session = None;
+        result(http_request(url,headers,&mut session,init(),true).await?.ok_or_else(|| invalid("HTTP"))?,1)?;
+        http_request(url,headers,&mut session,notification(),false).await?;
         let mut tools = Vec::new(); let mut cursor = None; let mut seen = HashSet::new(); let mut id = 2;
-        loop { let v = http_request(&ep,headers,&mut session,list(id,&cursor),true).await?.ok_or_else(|| invalid("HTTP"))?; cursor = page(result(v,id)?,&mut tools)?; match &cursor { None => break, Some(c) if !seen.insert(c.clone()) => return Err(invalid("cursor repetido")), _ => {} } id += 1; } Ok(tools)
+        loop { let v = http_request(url,headers,&mut session,list(id,&cursor),true).await?.ok_or_else(|| invalid("HTTP"))?; cursor = page(result(v,id)?,&mut tools)?; match &cursor { None => break, Some(c) if !seen.insert(c.clone()) => return Err(invalid("cursor repetido")), _ => {} } id += 1; } Ok(tools)
     };
     tokio::time::timeout(timeout,run).await.unwrap_or_else(|_| Err(ProbeError("El servidor no respondió a tiempo".into()))).map_err(|e| redact(e,headers))
 }
