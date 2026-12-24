@@ -240,6 +240,7 @@ impl<'a> FileStore<'a> {
         let work = match BrainRoot::open(work_dir) {
             Ok(work) => work,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // mkdir does not follow the final entry; the subsequent open refuses symlinks.
                 match fs::create_dir(work_dir) { Ok(()) => (), Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (), Err(error) => return Err(error.to_string()) }
                 BrainRoot::open(work_dir).map_err(|e| e.to_string())?
             },

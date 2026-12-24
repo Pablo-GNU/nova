@@ -535,10 +535,12 @@ async fn start_with_hello_policy_and_announcements(
     }
     #[cfg(unix)]
     let (operator, brain_operator) = {
-        use std::os::unix::fs::PermissionsExt;
         let ipc = config.state_dir.join("brain/ipc");
-        std::fs::create_dir_all(&ipc)?;
-        std::fs::set_permissions(&ipc, std::fs::Permissions::from_mode(0o700))?;
+        let state = std::fs::canonicalize(&config.state_dir)
+            .map_err(|error| std::io::Error::new(error.kind(), format!("cannot resolve state directory for brain IPC: {error}")))?;
+        crate::brain_fs::BrainRoot::open(&state)
+            .and_then(|root| root.private_dir(std::path::Path::new("brain/ipc")))
+            .map_err(|error| std::io::Error::new(error.kind(), format!("cannot prepare brain IPC directory without following links: {error}")))?;
         let operator = super::operator::bind(&config.state_dir.join("operator.sock")).await?;
         let brain_operator = super::operator::bind(&ipc.join("operator.sock")).await?;
         (operator, brain_operator)
@@ -4224,6 +4226,43 @@ async fn forward_unwritten(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ipc_symlinks_refuse_start_without_changing_target() {
+        use super::*;
+        use std::{fs, os::unix::fs::{symlink, PermissionsExt}};
+        for component in ["ipc", "brain"] {
+            let temp = tempfile::tempdir().unwrap(); let state = temp.path().join("state");
+            crate::daemon::init::init(&state, &["127.0.0.1".into()], now()).unwrap();
+            let outside = temp.path().join("outside"); fs::create_dir(&outside).unwrap();
+            fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+            let link = if component == "brain" { state.join("brain") } else { fs::create_dir(state.join("brain")).unwrap(); state.join("brain/ipc") };
+            symlink(&outside, link).unwrap();
+            let result = start(Config { state_dir: state.clone(), listen:"127.0.0.1:0".parse().unwrap() }).await;
+            let error = match result { Ok(server) => { server.shutdown().await; None }, Err(error) => Some(error.to_string()) };
+            let error = error.unwrap_or_else(|| panic!("{component} symlink was accepted"));
+            assert!(error.contains("cannot prepare brain IPC directory without following links"), "{error}");
+            assert_eq!(fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o755);
+            assert!(!state.join("operator.sock").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_state_directory_starts() {
+        use super::*;
+        use std::{fs, os::unix::fs::{symlink, PermissionsExt}};
+        let temp = tempfile::tempdir().unwrap(); let state = temp.path().join("state");
+        crate::daemon::init::init(&state, &["127.0.0.1".into()], now()).unwrap();
+        fs::create_dir(state.join("brain")).unwrap(); fs::set_permissions(state.join("brain"), fs::Permissions::from_mode(0o755)).unwrap();
+        let alias = temp.path().join("alias"); symlink(&state, &alias).unwrap();
+        let server = start(Config { state_dir: alias.clone(), listen:"127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        assert_eq!(fs::metadata(state.join("brain")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::metadata(state.join("brain/ipc")).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(alias.join("brain/ipc/operator.sock").exists());
+        server.shutdown().await;
+    }
+
     #[tokio::test]
     async fn brain_timeout_keeps_real_node_delivery_running() {
         use super::*;

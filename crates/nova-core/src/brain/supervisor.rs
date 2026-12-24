@@ -311,9 +311,6 @@ fn spawn_with_nova_proxy(
     token: Option<&str>,
     proxy: Option<&super::config::McpProxy>,
 ) -> std::io::Result<tokio::process::Child> {
-    use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
     if super::config::configure_with_proxy(env, nova, token, proxy).is_err() {
         eprintln!("brain configuration reconciliation failed");
         if !super::config::existing_config_is_clean(env) {
@@ -325,9 +322,12 @@ fn spawn_with_nova_proxy(
     let work = env.root.join("work");
     let sessions = super::client::conversations::prepare_sessions(&env.root)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    fs::create_dir_all(&work)?;
-    #[cfg(unix)]
-    fs::set_permissions(&work, fs::Permissions::from_mode(0o700))?;
+    let result = crate::brain_fs::BrainRoot::open(&env.root)
+        .and_then(|root| root.private_dir(std::path::Path::new("work")));
+    if result.is_err() {
+        eprintln!("brain startup refused: work directory is unsafe or unavailable");
+        return Err(std::io::Error::other("brain work directory is unsafe or unavailable"));
+    }
     let mut command = rpc_command(env, &sessions, missing_prompt_logged)?;
     command
         .current_dir(work)
@@ -366,6 +366,22 @@ fn rpc_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_refuses_symlinked_work_without_chmod_target() {
+        use std::{fs, os::unix::fs::{symlink, PermissionsExt}};
+        let temp = tempfile::tempdir().unwrap(); let env = BrainEnv::new(temp.path());
+        fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+        fs::write(env.launcher(), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
+        let outside = temp.path().join("outside"); fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&outside, env.root.join("work")).unwrap();
+        let error = spawn_with_nova(&env, &mut false, &temp.path().join("missing-nova")).unwrap_err();
+        assert_eq!(error.to_string(), "brain work directory is unsafe or unavailable");
+        assert_eq!(fs::metadata(outside).unwrap().permissions().mode() & 0o777, 0o755);
+    }
 
     #[cfg(unix)]
     #[tokio::test]
