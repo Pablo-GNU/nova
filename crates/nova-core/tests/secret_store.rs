@@ -47,6 +47,13 @@ fn vault_roundtrip_and_limits() {
 }
 
 #[test]
+fn future_last_use_is_reset_to_now() {
+    let dir=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let vault=SecretStore::new(&db,dir.path());
+    vault.create("TOKEN","value",vec![],"test",1).unwrap(); vault.mark_used("TOKEN",200).unwrap(); vault.mark_used("TOKEN",100).unwrap();
+    assert_eq!(vault.get("TOKEN").unwrap().last_used_at,Some(100)); vault.mark_used("TOKEN",159).unwrap(); assert_eq!(vault.get("TOKEN").unwrap().last_used_at,Some(100)); vault.mark_used("TOKEN",160).unwrap(); assert_eq!(vault.get("TOKEN").unwrap().last_used_at,Some(160));
+}
+
+#[test]
 fn disk_integrity_key_loss_and_audit_rollback() {
     let dir=tempfile::tempdir().unwrap(); let path=dir.path().join("vault.db");
     let db=Store::open(&path).unwrap(); let conn=rusqlite::Connection::open(&path).unwrap();

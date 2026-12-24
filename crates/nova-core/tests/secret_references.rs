@@ -50,6 +50,16 @@ fn approval_checked_on_create_update_and_use() {
     vault.update("TOKEN",None,Some(vec![]),"test",2).unwrap(); let err=resolve_error(&store); assert_eq!(err,"El secreto TOKEN no está aprobado para https://example.com:443"); assert!(!err.contains("private-value"));
 }
 #[test]
+fn withdrawn_destination_allows_disabling_but_not_use_or_reenabling() {
+    let dir=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let vault=SecretStore::new(&db,dir.path()); let store=McpStore::new(&db,dir.path()); create(&vault,"TOKEN","private-value");
+    let mut i=remote("${secret:TOKEN}"); store.create(&i).unwrap(); vault.update("TOKEN",None,Some(vec![]),"test",2).unwrap();
+    i.enabled=false; i.headers.clear(); store.update(&i).unwrap(); assert!(!store.get("one").unwrap().enabled);
+    let refused="El secreto TOKEN no está aprobado para https://example.com:443"; assert_eq!(resolve_error(&store),refused);
+    i.enabled=true; assert_eq!(error(store.update(&i)),refused); assert!(!store.get("one").unwrap().enabled);
+    vault.update("TOKEN",None,Some(vec![Destination::parse("https://example.com").unwrap()]),"test",3).unwrap(); store.update(&i).unwrap(); assert!(store.get("one").unwrap().enabled); assert_eq!(store.resolved("one").unwrap().headers["Authorization"],"private-value");
+    let mut missing=remote("${secret:MISSING}"); missing.id="missing".into(); missing.name="missing".into(); missing.enabled=false; assert_eq!(error(store.create(&missing)),"El secreto MISSING no existe"); assert_eq!(store.list().unwrap().len(),1);
+}
+#[test]
 fn localhost_is_not_numeric_loopback() {
     let dir=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let vault=SecretStore::new(&db,dir.path()); let store=McpStore::new(&db,dir.path()); vault.create("TOKEN","private-value",vec![Destination::parse("https://localhost:3000").unwrap()],"test",1).unwrap();
     let mut i=remote("${secret:TOKEN}"); i.url=Some("https://127.0.0.1:3000/mcp".into()); assert_eq!(error(store.create(&i)),"El secreto TOKEN no está aprobado para https://127.0.0.1:3000"); i.url=Some("https://localhost:3000/mcp".into()); store.create(&i).unwrap(); assert_eq!(store.resolved("one").unwrap().headers["Authorization"],"private-value");

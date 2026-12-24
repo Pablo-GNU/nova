@@ -3,7 +3,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use crate::storage::{Error, Store};
 use super::secrets::Secrets;
-use super::secret_store::{parse_references, valid_name, Destination, Part, SecretStore};
+use super::secret_store::{parse_references, valid_name, Destination, Part, SecretInfo, SecretStore};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bind { pub path: String, pub writable: bool }
@@ -76,7 +76,7 @@ impl<'a> McpStore<'a> {
         let secrets=if changes { Some(Secrets::load_for_store(self.dir,self.store)?) } else { None };
         let env=merge(&i.id,"env",&i.env,old_env,secrets.as_ref())?;
         let headers=merge(&i.id,"header",&i.headers,old_headers,secrets.as_ref())?;
-        self.check_refs(&i.kind,i.url.as_deref(),&env,&headers)?;
+        self.check_refs(&i.kind,i.url.as_deref(),&env,&headers,i.enabled)?;
         let args=serde_json::to_string(&i.args).map_err(|e| e.to_string())?;
         let env=serde_json::to_string(&env).map_err(|e| e.to_string())?;
         let headers=serde_json::to_string(&headers).map_err(|e| e.to_string())?;
@@ -85,16 +85,13 @@ impl<'a> McpStore<'a> {
         self.store.conn.execute(sql,params![i.id,i.name,i.kind,i.description,i.enabled,i.command,args,i.url,env,headers,i.network,binds,i.created_at,i.updated_at]).map_err(|e| { let msg=e.to_string(); if msg.contains("mcp_servers_normalized_name") || msg.contains("mcp_servers.name") { "Ya existe un servidor con ese nombre".into() } else { msg } })?;
         self.get(&i.id)
     }
-    fn check_refs(&self,kind:&str,url:Option<&str>,env:&SealedMap,headers:&SealedMap)->Result<(),String> {
+    fn check_refs(&self,kind:&str,url:Option<&str>,env:&SealedMap,headers:&SealedMap,check_destination:bool)->Result<(),String> {
         let vault=SecretStore::new(self.store,self.dir);
         let names=env.values().chain(headers.values()).flat_map(|v|v.refs.iter());
         for name in names {
             if !valid_name(name) { return Err("Referencias guardadas inválidas".into()); }
             let info=vault.get(name).map_err(|e| if e == "Secreto no encontrado" { format!("El secreto {name} no existe") } else { e })?;
-            if kind == "remote" {
-                let destination=Destination::of_url(url.ok_or("Destino inválido")?)?;
-                if !info.destinations.contains(&destination) { return Err(format!("El secreto {name} no está aprobado para {destination}")); }
-            }
+            if check_destination { check_approval(kind,url,name,&info)?; }
         }
         Ok(())
     }
@@ -104,7 +101,7 @@ impl<'a> McpStore<'a> {
     }
     fn resolve_snapshot(&self,id:&str,(server,mut env,mut headers):(McpServer,SealedMap,SealedMap),retry:bool)->Result<ResolvedMcp,String> {
         if env.is_empty() && headers.is_empty() { return Ok(ResolvedMcp { server,env:BTreeMap::new(),headers:BTreeMap::new(),secret_values:Vec::new(),used_secrets:Vec::new() }); }
-        self.check_refs(&server.kind,server.url.as_deref(),&env,&headers)?;
+        self.check_refs(&server.kind,server.url.as_deref(),&env,&headers,true)?;
         let vault=SecretStore::new(self.store,self.dir);
         let mut opened:BTreeMap<String,String>=BTreeMap::new();
         let secrets=Secrets::load_for_store(self.dir,self.store)?;
@@ -131,7 +128,8 @@ impl<'a> McpStore<'a> {
                         Part::Text(text)=>expanded.push_str(text),
                         Part::Reference(name)=> {
                             if !opened.contains_key(name) {
-                                let (_,secret)=vault.open(name)?;
+                                let (info,secret)=vault.open(name)?;
+                                check_approval(&server.kind,server.url.as_deref(),name,&info)?;
                                 opened.insert(name.to_string(),secret.expose().to_string());
                             }
                             expanded.push_str(&opened[name]);
@@ -194,6 +192,13 @@ mod migration_tests {
         let stale=store.raw("one").unwrap(); store.delete("one").unwrap();
         assert!(matches!(store.resolve_snapshot("one",stale,true),Err(e) if e == "Servidor MCP no encontrado"));
     }
+}
+fn check_approval(kind:&str,url:Option<&str>,name:&str,info:&SecretInfo)->Result<(),String> {
+    if kind == "remote" {
+        let destination=Destination::of_url(url.ok_or("Destino inválido")?)?;
+        if !info.destinations.contains(&destination) { return Err(format!("El secreto {name} no está aprobado para {destination}")); }
+    }
+    Ok(())
 }
 fn secret_aad(id:&str,field:&str,key:&str)->String { format!("{}:{id}|{}:{field}|{}:{key}",id.len(),field.len(),key.len()) }
 fn reference_names(value:&str)->Result<Vec<String>,String> {

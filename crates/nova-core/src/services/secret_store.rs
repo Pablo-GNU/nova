@@ -81,6 +81,17 @@ impl Destination {
 }
 
 pub(crate) fn safe_reference_error(error:&str)->String {
+    if matches!(error,
+        "Falta la clave de cifrado; las contraseñas guardadas no se pueden leer" |
+        "No se pueden verificar los permisos de la clave" |
+        "La clave tiene permisos inseguros o no es un archivo normal" |
+        "La clave de cifrado está dañada (secrets.key); restaura una copia o bórrala solo si no hay cuentas guardadas" |
+        "Secreto inválido" | "No se pudo descifrar el secreto" | "Referencias guardadas inválidas") {
+        return error.to_owned();
+    }
+    if let Some(name)=error.strip_prefix("Valor no válido para la cabecera ") {
+        if hyper::header::HeaderName::from_bytes(name.as_bytes()).is_ok() { return error.to_owned(); }
+    }
     if let Some(rest)=error.strip_prefix("El secreto ") {
         if let Some(name)=rest.strip_suffix(" no existe") {
             if valid_name(name) { return error.to_owned(); }
@@ -90,6 +101,18 @@ pub(crate) fn safe_reference_error(error:&str)->String {
         }
     }
     "Error al resolver el servidor MCP".into()
+}
+
+#[cfg(test)]
+mod safe_reference_error_tests {
+    use super::safe_reference_error;
+    #[test]
+    fn preserves_only_safe_diagnostics() {
+        for error in ["Falta la clave de cifrado; las contraseñas guardadas no se pueden leer", "La clave tiene permisos inseguros o no es un archivo normal", "La clave de cifrado está dañada (secrets.key); restaura una copia o bórrala solo si no hay cuentas guardadas", "Secreto inválido", "No se pudo descifrar el secreto", "Referencias guardadas inválidas", "Valor no válido para la cabecera Authorization", "El secreto TOKEN no existe", "El secreto TOKEN no está aprobado para https://example.com:443"] {
+            assert_eq!(safe_reference_error(error),error);
+        }
+        for error in ["Error abriendo clave: private", "Valor no válido para la cabecera bad name", "Valor no válido para la cabecera ", "Secreto inválido private", "El secreto TOKEN no existe private"] { assert_eq!(safe_reference_error(error),"Error al resolver el servidor MCP"); }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -151,7 +174,7 @@ impl<'a> SecretStore<'a> {
     }
     pub fn mark_used(&self,name:&str,now:i64)->Result<(),String> {
         check_name(name)?; self.store.guard_write().map_err(|e|e.to_string())?;
-        let changed=self.store.conn.execute("UPDATE secrets SET last_used_at=?2 WHERE name=?1 AND (last_used_at IS NULL OR (last_used_at <= ?2 AND ?2 - last_used_at >= 60))",params![name,now]).map_err(|_|"Error actualizando uso")?;
+        let changed=self.store.conn.execute("UPDATE secrets SET last_used_at=?2 WHERE name=?1 AND (last_used_at IS NULL OR last_used_at > ?2 OR ?2 - last_used_at >= 60)",params![name,now]).map_err(|_|"Error actualizando uso")?;
         if changed==0 { self.get(name)?; } Ok(())
     }
     fn tx<T>(&self,f:impl FnOnce()->Result<T,String>)->Result<T,String> {

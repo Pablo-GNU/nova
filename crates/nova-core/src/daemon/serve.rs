@@ -415,7 +415,28 @@ pub(crate) async fn dispatch(
         subscriber,
     })
 }
-fn proxy_resolve(store:&Store, dir:&std::path::Path, id:&str, failures:&mut std::collections::BTreeMap<String,String>) -> Option<super::mcp_proxy::Upstream> {
+#[cfg(test)]
+mod proxy_usage_logging_test {
+    #[test]
+    fn usage_failure_is_logged_once_until_recovery() {
+        if std::env::var_os("NOVA_PROXY_USAGE_LOG_CHILD").is_some() {
+            let dir=tempfile::tempdir().unwrap(); let path=dir.path().join("db");
+            let db=crate::storage::Store::open(&path).unwrap();
+            let vault=crate::services::secret_store::SecretStore::new(&db,dir.path());
+            vault.create("TOKEN","value",vec![crate::services::secret_store::Destination::parse("https://example.com").unwrap()],"test",1).unwrap();
+            let input=crate::storage::McpInput { id:"one".into(),name:"one".into(),kind:"remote".into(),description:String::new(),enabled:true,command:None,args:vec![],url:Some("https://example.com/mcp".into()),env:Default::default(),headers:std::collections::BTreeMap::from([("Authorization".into(),Some("${secret:TOKEN}".into()))]),network:true,binds:vec![],created_at:1,updated_at:1 };
+            crate::storage::McpStore::new(&db,dir.path()).create(&input).unwrap();
+            let readonly=crate::storage::Store::open_read_only(&path).unwrap(); let mut failures=Default::default(); let mut usage_failures=Default::default();
+            for store in [&readonly,&readonly,&db,&readonly] { assert!(super::proxy_resolve(store,dir.path(),"one",&mut failures,&mut usage_failures).is_some()); }
+            return;
+        }
+        let output=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","daemon::serve::proxy_usage_logging_test::usage_failure_is_logged_once_until_recovery","--nocapture"]).env("NOVA_PROXY_USAGE_LOG_CHILD","1").output().unwrap();
+        assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+        let stderr=String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr.matches("mcp proxy: server one: no se pudo registrar el uso del secreto").count(),2,"{stderr}");
+    }
+}
+fn proxy_resolve(store:&Store, dir:&std::path::Path, id:&str, failures:&mut std::collections::BTreeMap<String,String>, usage_failures:&mut std::collections::BTreeSet<String>) -> Option<super::mcp_proxy::Upstream> {
     let mcp=storage::McpStore::new(store,dir);
     let server=mcp.get(id).ok()?;
     if !server.enabled || server.kind != "remote" { failures.remove(id); return None; }
@@ -428,7 +449,13 @@ fn proxy_resolve(store:&Store, dir:&std::path::Path, id:&str, failures:&mut std:
         }
     };
     let vault=crate::services::secret_store::SecretStore::new(store,dir);
-    for name in &resolved.used_secrets { if vault.mark_used(name,now()).is_err() { eprintln!("mcp: no se pudo registrar el uso del secreto"); } }
+    if !resolved.used_secrets.is_empty() {
+        let mut failed=false;
+        for name in &resolved.used_secrets { if vault.mark_used(name,now()).is_err() { failed=true; } }
+        if failed {
+            if usage_failures.insert(id.into()) { eprintln!("mcp proxy: server {id}: no se pudo registrar el uso del secreto"); }
+        } else { usage_failures.remove(id); }
+    }
     Some(super::mcp_proxy::Upstream { url:resolved.server.url?, headers:resolved.headers.into_iter().collect(), secret_values:resolved.secret_values })
 }
 
@@ -696,11 +723,12 @@ async fn start_with_hello_policy_and_announcements(
         let mut tasks = JoinSet::new();
         if let (Some(listener), Some(proxy)) = (proxy_listener, proxy) {
             let proxy_shared = shared.clone(); let proxy_dir = config.state_dir.clone();
-            let failures=Mutex::new(std::collections::BTreeMap::new());
+            let failures=Mutex::new((std::collections::BTreeMap::new(),std::collections::BTreeSet::new()));
             let resolve: super::mcp_proxy::Resolver = Arc::new(move |id| {
                 let guard = proxy_shared.lock().ok()?;
                 let mut failures=failures.lock().ok()?;
-                proxy_resolve(&guard.0,&proxy_dir,id,&mut failures)
+                let (resolution,usage)=&mut *failures;
+                proxy_resolve(&guard.0,&proxy_dir,id,resolution,usage)
             });
             tasks.spawn(super::mcp_proxy::serve(listener, proxy.token, resolve, shutdown.clone()));
         }
@@ -4249,9 +4277,9 @@ mod tests {
         vault.create("TOKEN","bare-value",vec![Destination::parse("https://example.com").unwrap()],"test",1).unwrap();
         let input=McpInput { id:"one".into(),name:"one".into(),kind:"remote".into(),description:String::new(),enabled:true,command:None,args:vec![],url:Some("https://example.com/mcp".into()),env:BTreeMap::new(),headers:BTreeMap::from([("Authorization".into(),Some("prefix-${secret:TOKEN}-suffix".into()))]),network:true,binds:vec![],created_at:1,updated_at:1 };
         McpStore::new(&db,dir.path()).create(&input).unwrap();
-        let mut failures=BTreeMap::new(); let resolved=super::proxy_resolve(&db,dir.path(),"one",&mut failures).unwrap(); assert_eq!(resolved.secret_values,["bare-value"]); assert_eq!(resolved.headers[0].1,"prefix-bare-value-suffix");
-        let first=vault.get("TOKEN").unwrap().last_used_at.expect("usage timestamp"); super::proxy_resolve(&db,dir.path(),"one",&mut failures).unwrap(); assert_eq!(vault.get("TOKEN").unwrap().last_used_at,Some(first));
-        vault.update("TOKEN",None,Some(vec![]),"test",2).unwrap(); assert!(super::proxy_resolve(&db,dir.path(),"one",&mut failures).is_none()); assert_eq!(failures["one"],"El secreto TOKEN no está aprobado para https://example.com:443");
+        let mut failures=BTreeMap::new(); let mut usage_failures=Default::default(); let resolved=super::proxy_resolve(&db,dir.path(),"one",&mut failures,&mut usage_failures).unwrap(); assert_eq!(resolved.secret_values,["bare-value"]); assert_eq!(resolved.headers[0].1,"prefix-bare-value-suffix");
+        let first=vault.get("TOKEN").unwrap().last_used_at.expect("usage timestamp"); super::proxy_resolve(&db,dir.path(),"one",&mut failures,&mut usage_failures).unwrap(); assert_eq!(vault.get("TOKEN").unwrap().last_used_at,Some(first));
+        vault.update("TOKEN",None,Some(vec![]),"test",2).unwrap(); assert!(super::proxy_resolve(&db,dir.path(),"one",&mut failures,&mut usage_failures).is_none()); assert_eq!(failures["one"],"El secreto TOKEN no está aprobado para https://example.com:443");
     }
     #[test]
     fn proxy_resolution_survives_usage_write_failure() {
@@ -4259,7 +4287,7 @@ mod tests {
         use std::collections::BTreeMap;
         let dir=tempfile::tempdir().unwrap(); let path=dir.path().join("db"); let db=Store::open(&path).unwrap(); let vault=SecretStore::new(&db,dir.path()); vault.create("TOKEN","bare-value",vec![Destination::parse("https://example.com").unwrap()],"test",1).unwrap();
         let input=McpInput{id:"one".into(),name:"one".into(),kind:"remote".into(),description:String::new(),enabled:true,command:None,args:vec![],url:Some("https://example.com".into()),env:BTreeMap::new(),headers:BTreeMap::from([("Authorization".into(),Some("${secret:TOKEN}".into()))]),network:true,binds:vec![],created_at:1,updated_at:1}; McpStore::new(&db,dir.path()).create(&input).unwrap();
-        let readonly=Store::open_read_only(&path).unwrap(); let result=super::proxy_resolve(&readonly,dir.path(),"one",&mut BTreeMap::new()).unwrap(); assert_eq!(result.secret_values,["bare-value"]); assert_eq!(vault.get("TOKEN").unwrap().last_used_at,None);
+        let readonly=Store::open_read_only(&path).unwrap(); let result=super::proxy_resolve(&readonly,dir.path(),"one",&mut BTreeMap::new(),&mut Default::default()).unwrap(); assert_eq!(result.secret_values,["bare-value"]); assert_eq!(vault.get("TOKEN").unwrap().last_used_at,None);
     }
     #[cfg(unix)]
     #[tokio::test]
