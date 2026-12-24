@@ -96,5 +96,6 @@ pub mod pairing;
 pub mod renewal;
 pub mod runtime;
 mod services;
+pub use services::secret_store;
 pub use services::attention_voice;
 pub mod storage;

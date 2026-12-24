@@ -1,0 +1,123 @@
+use std::{fmt, net::{Ipv4Addr, Ipv6Addr}, path::Path};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use crate::storage::{Error, NewAuditEntry, Store};
+use super::secrets::Secrets;
+
+pub fn valid_name(name: &str) -> bool {
+    let mut b=name.bytes();
+    name.len() <= 64 && matches!(b.next(),Some(b'A'..=b'Z')) && b.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Destination(String);
+impl fmt::Display for Destination { fn fmt(&self, f:&mut fmt::Formatter<'_>)->fmt::Result { self.0.fmt(f) } }
+impl Serialize for Destination { fn serialize<S:Serializer>(&self,s:S)->Result<S::Ok,S::Error> { s.serialize_str(&self.0) } }
+impl<'de> Deserialize<'de> for Destination { fn deserialize<D:Deserializer<'de>>(d:D)->Result<Self,D::Error> { Self::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom) } }
+impl Destination {
+    pub fn parse(input:&str)->Result<Self,String> { Self::parse_inner(input,false) }
+    pub fn of_url(input:&str)->Result<Self,String> { Self::parse_inner(input,true) }
+    fn parse_inner(input:&str, full:bool)->Result<Self,String> {
+        let invalid=|| "Destino inválido".to_string();
+        if input.chars().any(|c|c.is_whitespace() || c.is_control() || c=='\\') { return Err(invalid()); }
+        let (scheme,rest)=input.split_once("://").ok_or_else(invalid)?;
+        let scheme=scheme.to_ascii_lowercase();
+        if scheme != "https" && scheme != "http" { return Err(invalid()); }
+        let end=rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority=&rest[..end]; let suffix=&rest[end..];
+        if (!full && !suffix.is_empty() && suffix != "/") || authority.contains('@') { return Err(invalid()); }
+        let (host,port,loopback)=if let Some(rest)=authority.strip_prefix('[') {
+            let (h,tail)=rest.split_once(']').ok_or_else(invalid)?;
+            let ip=h.parse::<Ipv6Addr>().map_err(|_|invalid())?;
+            let p=if tail.is_empty() {None} else {Some(tail.strip_prefix(':').ok_or_else(invalid)?)};
+            (format!("[{ip}]"),p,ip.is_loopback())
+        } else {
+            let (h,p)=authority.split_once(':').map_or((authority,None),|(h,p)|(h,Some(p)));
+            if h.is_empty() || h.ends_with('.') || !h.is_ascii() || h.split('.').any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-') || !label.bytes().all(|c| c.is_ascii_alphanumeric() || c==b'-')) { return Err(invalid()); }
+            let h=h.to_ascii_lowercase(); let last=h.rsplit('.').next().unwrap_or("");
+            let numeric=last.bytes().all(|c| c.is_ascii_digit()) || last.starts_with("0x");
+            let ip=if numeric { Some(h.parse::<Ipv4Addr>().map_err(|_|invalid())?) } else {None};
+            let local=h=="localhost" || ip.is_some_and(|ip|ip.octets()[0]==127);
+            (h,p,local)
+        };
+        let port=match port { None=>if scheme=="https" {443} else {80}, Some(p)=> { if p.is_empty() || !p.bytes().all(|b|b.is_ascii_digit()) { return Err(invalid()); } let n=p.parse::<u16>().map_err(|_|invalid())?; if n==0 {return Err(invalid());} n } };
+        if scheme=="http" && !loopback { return Err(invalid()); }
+        Ok(Self(format!("{scheme}://{host}:{port}")))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SecretInfo { pub id:String, pub name:String, pub destinations:Vec<Destination>, pub created_at:i64, pub updated_at:i64, pub last_used_at:Option<i64> }
+pub struct SecretValue(String);
+impl SecretValue { pub fn expose(&self)->&str { &self.0 } }
+impl fmt::Debug for SecretValue { fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result { f.write_str("SecretValue([REDACTED])") } }
+
+pub struct SecretStore<'a> { store:&'a Store, dir:&'a Path }
+impl<'a> SecretStore<'a> {
+    pub fn new(store:&'a Store,dir:&'a Path)->Self { Self {store,dir} }
+    fn raw(&self,name:&str)->Result<(SecretInfo,String),String> {
+        check_name(name)?;
+        let row=self.store.conn.query_row("SELECT id,name,sealed,destinations_json,created_at,updated_at,last_used_at FROM secrets WHERE name=?1",[name],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,r.get::<_,Option<i64>>(6)?))).optional().map_err(|_|"Error leyendo secretos")?.ok_or("Secreto no encontrado")?;
+        let destinations=serde_json::from_str(&row.3).map_err(|_|"Destinos guardados inválidos")?;
+        Ok((SecretInfo{id:row.0,name:row.1,destinations,created_at:row.4,updated_at:row.5,last_used_at:row.6},row.2))
+    }
+    pub fn get(&self,name:&str)->Result<SecretInfo,String> { Ok(self.raw(name)?.0) }
+    pub fn list(&self)->Result<Vec<SecretInfo>,String> {
+        let mut stmt=self.store.conn.prepare("SELECT name FROM secrets ORDER BY name").map_err(|_|"Error leyendo secretos")?;
+        let names=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(|_|"Error leyendo secretos")?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_|"Error leyendo secretos")?;
+        names.iter().map(|n|self.get(n)).collect()
+    }
+    pub fn open(&self,name:&str)->Result<(SecretInfo,SecretValue),String> {
+        let (info,sealed)=self.raw(name)?;
+        let bytes=Secrets::load_for_store(self.dir,self.store)?.open(&sealed,&aad(&info.id))?;
+        Ok((info,SecretValue(String::from_utf8(bytes).map_err(|_|"Secreto inválido")?)))
+    }
+    pub fn create(&self,name:&str,value:&str,destinations:Vec<Destination>,actor:&str,now:i64)->Result<SecretInfo,String> {
+        check_name(name)?; check_value(value)?; let destinations=normalize(destinations)?;
+        self.tx(|| {
+            if self.raw(name).is_ok() {return Err("Ya existe un secreto con ese nombre".into());}
+            let mut random=[0u8;16]; getrandom::fill(&mut random).map_err(|_|"Error generando identificador")?;
+            let id=random.iter().map(|b|format!("{b:02x}")).collect::<String>();
+            let sealed=Secrets::load_for_store(self.dir,self.store)?.seal(value.as_bytes(),&aad(&id))?;
+            let json=serde_json::to_string(&destinations).map_err(|_|"Destinos inválidos")?;
+            self.store.conn.execute("INSERT INTO secrets(id,name,sealed,destinations_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)",params![id,name,sealed,json,now]).map_err(|_|"Error guardando secreto")?;
+            self.audit("secret.create",name,&destinations,None,actor,now)?; self.get(name)
+        })
+    }
+    pub fn update(&self,name:&str,value:Option<&str>,destinations:Option<Vec<Destination>>,actor:&str,now:i64)->Result<SecretInfo,String> {
+        check_name(name)?; if let Some(v)=value {check_value(v)?;} let destinations=destinations.map(normalize).transpose()?;
+        self.tx(|| {
+            let (info,old)=self.raw(name)?; let dest=destinations.unwrap_or(info.destinations);
+            let sealed=if let Some(value)=value { Secrets::load_for_store(self.dir,self.store)?.seal(value.as_bytes(),&aad(&info.id))? } else {old};
+            let json=serde_json::to_string(&dest).map_err(|_|"Destinos inválidos")?;
+            self.store.conn.execute("UPDATE secrets SET sealed=?2,destinations_json=?3,updated_at=?4 WHERE name=?1",params![name,sealed,json,now]).map_err(|_|"Error guardando secreto")?;
+            self.audit("secret.update",name,&dest,Some(value.is_some()),actor,now)?; self.get(name)
+        })
+    }
+    pub fn delete(&self,name:&str,actor:&str,now:i64)->Result<(),String> {
+        check_name(name)?; self.tx(|| {
+            let info=self.get(name)?;
+            // The future reference check belongs here, under the same immediate transaction.
+            self.store.conn.execute("DELETE FROM secrets WHERE name=?1",[name]).map_err(|_|"Error eliminando secreto")?;
+            self.audit("secret.delete",name,&info.destinations,None,actor,now)
+        })
+    }
+    pub fn mark_used(&self,name:&str,now:i64)->Result<(),String> {
+        check_name(name)?; self.store.guard_write().map_err(|e|e.to_string())?;
+        let changed=self.store.conn.execute("UPDATE secrets SET last_used_at=?2 WHERE name=?1 AND (last_used_at IS NULL OR (last_used_at <= ?2 AND ?2 - last_used_at >= 60))",params![name,now]).map_err(|_|"Error actualizando uso")?;
+        if changed==0 { self.get(name)?; } Ok(())
+    }
+    fn tx<T>(&self,f:impl FnOnce()->Result<T,String>)->Result<T,String> {
+        self.store.guard_write().map_err(|e|e.to_string())?;
+        self.store.transaction(|_|f().map_err(Error::InvalidState)).map_err(|e|match e {Error::InvalidState(s)=>s,_=>"Error en transacción de secretos".into()})
+    }
+    fn audit(&self,action:&str,name:&str,destinations:&[Destination],changed:Option<bool>,actor:&str,now:i64)->Result<(),String> {
+        let mut data=serde_json::json!({"name":name,"destinations":destinations});
+        if let Some(changed)=changed {data["value_changed"]=changed.into();}
+        self.store.append_audit(&NewAuditEntry {ts:now,actor:actor.into(),action:action.into(),target_node:None,params_json:data.to_string(),outcome:"ok".into()}).map_err(|_|"Error registrando auditoría".to_string())?; Ok(())
+    }
+}
+fn aad(id:&str)->Vec<u8> { format!("nova-vault-v1|{}:{id}",id.len()).into_bytes() }
+fn check_name(name:&str)->Result<(),String> { if valid_name(name) {Ok(())} else {Err("Nombre de secreto inválido".into())} }
+fn check_value(value:&str)->Result<(),String> { if value.is_empty() || value.len()>16384 || value.bytes().any(|c|matches!(c,0|b'\r'|b'\n')) {Err("Valor de secreto inválido".into())} else {Ok(())} }
+fn normalize(mut destinations:Vec<Destination>)->Result<Vec<Destination>,String> { destinations.sort(); destinations.dedup(); if destinations.len()>16 {Err("Demasiados destinos".into())} else {Ok(destinations)} }

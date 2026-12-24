@@ -481,7 +481,7 @@ mod tests {
     #[test]
     fn file_fetches_exist_in_migrated_schema() {
         let db=Store::open_in_memory().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 16);
+        assert_eq!(db.schema_version().unwrap(), crate::storage::SCHEMA_VERSION);
         let count: i64=db.conn.query_row("SELECT count(*) FROM file_fetches", [], |r|r.get(0)).unwrap();
         assert_eq!(count,0);
     }
@@ -495,6 +495,7 @@ mod tests {
         raw.execute("ALTER TABLE file_transfers DROP COLUMN session", []).unwrap();
         raw.execute("ALTER TABLE file_transfers DROP COLUMN note", []).unwrap();
         raw.execute("INSERT INTO file_fetches VALUES ('legacy','source','core',NULL,NULL)", []).unwrap();
+        raw.execute("DROP TABLE secrets", []).unwrap();
         raw.pragma_update(None, "user_version", 14).unwrap();
         drop(raw);
         let db = Store::open(&path).unwrap();
@@ -513,8 +514,9 @@ mod tests {
             raw.execute("ALTER TABLE file_transfers DROP COLUMN note",[]).unwrap();
             if existing { raw.execute("ALTER TABLE file_fetches DROP COLUMN created_at",[]).unwrap(); raw.execute("INSERT INTO file_fetches VALUES ('keep','source','core',NULL,NULL)",[]).unwrap(); }
             else { raw.execute("DROP TABLE file_fetches",[]).unwrap(); }
+            raw.execute("DROP TABLE secrets",[]).unwrap();
             raw.pragma_update(None,"user_version",13).unwrap(); drop(raw);
-            let db=Store::open(&path).unwrap(); assert_eq!(db.schema_version().unwrap(),16);
+            let db=Store::open(&path).unwrap(); assert_eq!(db.schema_version().unwrap(),crate::storage::SCHEMA_VERSION);
             let s=FileStore::new(&db,d.path()); let mut o=offer(b"x");
             o.from=FileParty { kind:FilePartyKind::Node, id:Some("source".into()) };
             s.register_fetch(&o.transfer_id,"source",&o.to,None).unwrap();

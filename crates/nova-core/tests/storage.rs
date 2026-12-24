@@ -235,6 +235,7 @@ fn migration_16_preserves_existing_file_transfer() {
     let schema = statement.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
     let old_db = Connection::open(&old).unwrap();
     for (name, sql) in schema {
+        if name == "secrets" { continue; }
         let sql = if name == "file_transfers" { sql.replace(", session TEXT NULL", "").replace(", note TEXT NULL", "") } else { sql };
         old_db.execute_batch(&sql).unwrap();
     }
@@ -242,7 +243,7 @@ fn migration_16_preserves_existing_file_transfer() {
     old_db.pragma_update(None, "user_version", 15).unwrap();
     drop(old_db);
     let store = Store::open(&old).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 16);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     drop(store);
     let migrated = Connection::open(old).unwrap();
     let row:(String,Option<String>,Option<String>) = migrated.query_row("SELECT name,session,note FROM file_transfers WHERE id='old'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
@@ -253,7 +254,7 @@ fn migration_16_preserves_existing_file_transfer() {
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 16);
+    assert_eq!(SCHEMA_VERSION, 17);
 }
 
 #[test]
