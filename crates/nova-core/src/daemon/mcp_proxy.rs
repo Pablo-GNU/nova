@@ -139,19 +139,19 @@ async fn handle_inner(req: Request<Incoming>, ctx: Arc<Ctx>) -> Response<ProxyBo
     builder.body(StreamBody::new(frames).boxed_unsync()).unwrap()
 }
 
-struct Masker { secrets: Vec<Vec<u8>>, tail: Vec<u8>, masked: Vec<bool> }
+pub(crate) struct Masker { secrets: Vec<Vec<u8>>, tail: Vec<u8>, masked: Vec<bool> }
 impl Masker {
-    fn new(mut secrets: Vec<Vec<u8>>) -> Self {
+    pub(crate) fn new(mut secrets: Vec<Vec<u8>>) -> Self {
         secrets.retain(|s| s.len() >= 4);
         secrets.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
         Self { secrets, tail: Vec::new(), masked: Vec::new() }
     }
-    fn push(&mut self, data: &[u8]) -> Vec<u8> {
+    pub(crate) fn push(&mut self, data: &[u8]) -> Vec<u8> {
         self.tail.extend_from_slice(data);
         self.masked.resize(self.tail.len(), false);
         self.process(false)
     }
-    fn finish(&mut self) -> Vec<u8> { self.process(true) }
+    pub(crate) fn finish(&mut self) -> Vec<u8> { self.process(true) }
     fn process(&mut self, end: bool) -> Vec<u8> {
         let mut output = Vec::new();
         let mut pos = 0;
