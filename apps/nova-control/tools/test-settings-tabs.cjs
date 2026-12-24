@@ -9,33 +9,36 @@ assert.doesNotMatch(html, /id="schedules-open"/);
 assert.doesNotMatch(panel('general'), /settings-persona|settings-brain-model/);
 assert.match(panel('brain'), /settings-persona/);
 assert.match(panel('brain'), /settings-brain-model/);
-assert.match(html, /settings-tab-general[\s\S]*settings-tab-brain[\s\S]*settings-tab-voice[\s\S]*settings-tab-schedules[\s\S]*settings-tab-mail[\s\S]*settings-tab-mcp/);
+assert.match(html, /settings-tab-general[\s\S]*settings-tab-brain[\s\S]*settings-tab-voice[\s\S]*settings-tab-schedules[\s\S]*settings-tab-mail[\s\S]*settings-tab-mcp[\s\S]*settings-tab-secrets/);
 assert.match(panel('general'), /settings-core-alternative/);
 assert.match(panel('voice'), /settings-test-tone/);
 assert.match(panel('voice'), /settings-test-microphone/);
 assert.match(panel('schedules'), /schedules-dialog/);
 assert.match(panel('mail'), /id="email-form"/);
 assert.match(panel('mcp'), /id="mcp-form"/);
+assert.match(panel('secrets'), /id="secret-form"/);
 assert.match(html, /role="tablist"/);
-for (const name of ['general','brain','voice','schedules','mail','mcp']) {
+for (const name of ['general','brain','voice','schedules','mail','mcp','secrets']) {
  assert.match(html, new RegExp(`id="settings-tab-${name}" role="tab" aria-controls="settings-panel-${name}"`));
  assert.match(html, new RegExp(`id="settings-panel-${name}" role="tabpanel" aria-labelledby="settings-tab-${name}"`));
 }
 assert.match(fs.readFileSync(path.join(dist,'app.css'),'utf8'), /\.settings-tabs\{[^}]*overflow-x:auto/);
 class Element {
-  constructor() { this.handlers={}; this.hidden=false; this.dataset={}; this.children=[]; this.disabled=false; }
+  constructor(tag='div') { this.tagName=tag; this.handlers={}; this.hidden=false; this.dataset={}; this.children=[]; this.disabled=false; this.value=''; this.textContent=''; }
   addEventListener(name, fn) { this.handlers[name]=fn; }
   setAttribute(name, value) { this[name]=value; }
   insertAdjacentElement() {}
-  replaceChildren() { this.children=[]; }
+  replaceChildren(...nodes) { this.children=nodes; }
+  append(...nodes) { this.children.push(...nodes); }
   appendChild(node) { this.children.push(node); }
   focus() { document.activeElement=this; }
 }
-const names=['general','brain','voice','schedules','mail','mcp'];
+const names=['general','brain','voice','schedules','mail','mcp','secrets'];
 const ids=['open','dialog','close','widget','voice','autostart','status','core-alternative','core-alternative-save','input','output','refresh-devices','test-tone','tone-diagnostic','test-microphone','microphone-diagnostic','brain-model','brain-level','brain-apply','brain-status','persona-gentleman','persona-neutral','persona-error',...names.flatMap(n=>[`tab-${n}`,`panel-${n}`])];
 const nodes=Object.fromEntries(ids.map(id=>[`settings-${id}`,new Element()]));
 nodes['settings-dialog'].hidden=true;
-const document={getElementById:id=>nodes[id],createElement:()=>new Element(),addEventListener(){},activeElement:nodes['settings-open']};
+for (const id of ['items','status','form','name','value','destinations','save','cancel','value-hint']) nodes['secret-'+id]=new Element();
+const document={getElementById:id=>nodes[id],createElement:tag=>new Element(tag),addEventListener(){},activeElement:nodes['settings-open']};
 let saved=null, opens=0, mcpOpens=0;
 const window={localStorage:{getItem:()=>saved,setItem:(_,v)=>{saved=v;}},ComicDropdown:{create(node){node.trigger=node;node.close=()=>{};return node;}},schedulesView:Promise.resolve({open:()=>{opens++;}}),mcpView:Promise.resolve({open:()=>{mcpOpens++;}})};
 vm.runInNewContext(fs.readFileSync(path.join(dist,'settings.js'),'utf8'),{window,document,String});
@@ -55,5 +58,11 @@ vm.runInNewContext(fs.readFileSync(path.join(dist,'settings.js'),'utf8'),{window
  await Promise.resolve(); assert.equal(mcpOpens,1);
  window.Settings.create({invoke:async()=>null});
  assert.equal(nodes['settings-panel-mcp'].hidden,false, 'last tab is restored');
+ const secrets=require('../dist/secrets.js'); const view=await secrets.mount(document,{list:async()=>({ok:true,secrets:[]})},async()=>{}, {confirm:()=>true}); window.secretsView=Promise.resolve(view);
+ nodes['settings-tab-secrets'].handlers.click(); await Promise.resolve(); await Promise.resolve();
+ let add=nodes['secret-items'].children.find(n=>n.textContent==='Añadir secreto'); add.handlers.click(); nodes['secret-value'].value='tab-secret';
+ nodes['settings-tab-mcp'].handlers.click(); assert.equal(nodes['secret-value'].value,''); await Promise.resolve(); assert.equal(nodes['secret-form'].hidden,true);
+ nodes['settings-tab-secrets'].handlers.click(); await Promise.resolve(); await Promise.resolve(); add=nodes['secret-items'].children.find(n=>n.textContent==='Añadir secreto'); add.handlers.click(); nodes['secret-value'].value='close-secret';
+ nodes['settings-close'].handlers.click(); assert.equal(nodes['secret-value'].value,''); await Promise.resolve(); assert.equal(nodes['secret-form'].hidden,true);
  console.log('settings tabs, keyboard, storage and schedule navigation passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

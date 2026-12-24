@@ -42,6 +42,7 @@
       name.value=secret.name || ''; name.readOnly=!!secret.has_value;
       value.placeholder=secret.has_value ? 'Guardado — déjalo vacío para mantenerlo' : '';
       row.append(name,value,button('Quitar',()=>{ value.value=''; row.hidden=true; row.removed=true; }));
+      if (Array.isArray(secret.refs) && secret.refs.length) row.append(element('p','Secretos: '+secret.refs.join(', '),'conversation-caption'));
       row.saved=!!secret.has_value; container.append(row);
     }
     function bindRow(bind={}) {

@@ -61,6 +61,21 @@ pub async fn mcp_delete(app: tauri::AppHandle, id: String) -> Result<Value, Stri
 }
 
 #[tauri::command]
+pub async fn secret_list(app: tauri::AppHandle) -> Result<Value, String> {
+    Ok(json!(client(&app)?.secret_list().await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
+pub async fn secret_upsert(app: tauri::AppHandle, create: bool, name: String, value: Option<String>, destinations: Vec<String>) -> Result<Value, String> {
+    Ok(json!(client(&app)?.secret_upsert(create, name, value, destinations).await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
+pub async fn secret_delete(app: tauri::AppHandle, name: String) -> Result<Value, String> {
+    Ok(json!(client(&app)?.secret_delete(&name).await.map_err(|e| e.to_string())?))
+}
+
+#[tauri::command]
 pub async fn mcp_test(app: tauri::AppHandle, id: String) -> Result<Value, String> {
     Ok(json!(client(&app)?.mcp_test(&id).await.map_err(|e| e.to_string())?))
 }
@@ -837,6 +852,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let mut schedule = client.subscribe_schedule();
     let mut email = client.subscribe_email();
     let mut mcp = client.subscribe_mcp();
+    let mut secrets = client.subscribe_secrets();
     let mut received = client.subscribe_received_files();
     let mut outgoing = client.subscribe_outgoing();
     let mut pushes = client.subscribe_chat_push();
@@ -897,6 +913,14 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             let snapshot = mcp.borrow_and_update().clone();
             publish(&handle, "mcp-changed", json!(snapshot));
             if mcp.changed().await.is_err() { break; }
+        }
+    });
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // The default snapshot only means "not negotiated yet"; wait for a handshake.
+        while secrets.changed().await.is_ok() {
+            let snapshot = secrets.borrow_and_update().clone();
+            publish(&handle, "secrets-changed", json!({ "supported": snapshot.supported, "secrets": snapshot.secrets }));
         }
     });
     let handle = app.clone();

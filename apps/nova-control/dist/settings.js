@@ -2,7 +2,7 @@
 function create({invoke}) {
   const el = id => document.getElementById(`settings-${id}`);
   const openButton = el('open'), dialog = el('dialog'), closeButton = el('close');
-  const tabNames = ['general', 'brain', 'voice', 'schedules', 'mail', 'mcp'];
+  const tabNames = ['general', 'brain', 'voice', 'schedules', 'mail', 'mcp', 'secrets'];
   const tabs = tabNames.map(name => el(`tab-${name}`));
   const panels = tabNames.map(name => el(`panel-${name}`));
   const hasTabs = tabs.every(Boolean) && panels.every(Boolean);
@@ -10,6 +10,7 @@ function create({invoke}) {
   try { const saved = window.localStorage.getItem('nova-settings-tab'); if (tabNames.includes(saved)) selectedTab = saved; } catch (_) {}
   function selectTab(name, focus = false, load = true) {
     if (!hasTabs || !tabNames.includes(name)) return;
+    if (selectedTab === 'secrets' && name !== 'secrets') { const value = document.getElementById('secret-value'); if (value) value.value = ''; if (window.secretsView) void window.secretsView.then(view => view.close()); }
     selectedTab = name;
     tabs.forEach((tab, index) => {
       const selected = tabNames[index] === name;
@@ -21,6 +22,7 @@ function create({invoke}) {
     if (load && name === 'schedules' && window.schedulesView) void window.schedulesView.then(view => view.open());
     if (load && name === 'mail' && window.emailView) void window.emailView.then(view => view.open());
     if (load && name === 'mcp' && window.mcpView) void window.mcpView.then(view => view.open());
+    if (load && name === 'secrets' && window.secretsView) void window.secretsView.then(view => view.open());
   }
   if (hasTabs) {
     tabs.forEach((tab, index) => {
@@ -210,6 +212,8 @@ function create({invoke}) {
   }
   function close() {
     if (busy) return;
+    const secretValue = document.getElementById('secret-value'); if (secretValue) secretValue.value = '';
+    if (window.secretsView) void window.secretsView.then(view => view.close());
     [input, output, brainModel, brainLevel].forEach(control => control.close());
     dialog.hidden = true;
     if (returnFocus && returnFocus.focus) returnFocus.focus();
