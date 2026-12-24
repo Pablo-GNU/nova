@@ -20,26 +20,18 @@ fn valid_config(data: &[u8]) -> Option<serde_json::Value> {
     Some(value)
 }
 
-pub(crate) fn existing_config_is_clean(env: &BrainEnv) -> bool {
-    let root = match BrainRoot::open(&env.root) {
-        Ok(root) => root,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
-        Err(_) => return false,
-    };
-    let data = match root.read(Path::new(MCP_PATH), MAX_CONFIG) {
-        Ok(data) => data,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
-        Err(_) => return false,
-    };
-    let Some(config) = valid_config(&data) else { return false; };
-    let Some(servers) = config.get("mcpServers").and_then(|v| v.as_object()) else { return true; };
-    servers.values().all(|entry| {
-        if entry.get("type").and_then(|v| v.as_str()) != Some("http") { return true; }
-        match entry.get("headers") {
-            None => true,
-            Some(headers) => headers.as_object().is_some_and(|headers| headers.keys().all(|key| key.eq_ignore_ascii_case("x-nova-proxy-token"))),
-        }
-    })
+pub(crate) fn config_is_absent(env: &BrainEnv) -> bool {
+    let Ok(root) = BrainRoot::open(&env.root) else { return false; };
+    matches!(root.open_file(Path::new(MCP_PATH)), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+pub(crate) fn safe_reconciliation_cause(error: &(dyn std::error::Error + 'static)) -> String {
+    if let Some(error) = error.downcast_ref::<io::Error>() { return format!("I/O error: {:?}", error.kind()); }
+    match error.to_string().as_str() {
+        "install nova next to nova-core" => "nova executable unavailable".into(),
+        "expected exactly one engram runtime directory with an engram binary" => "engram runtime unavailable".into(),
+        _ => "configuration generation failed".into(),
+    }
 }
 type SetupResult<T> = Result<T, Box<dyn std::error::Error>>;
 

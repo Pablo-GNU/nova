@@ -1,5 +1,5 @@
 #![cfg(unix)]
-use nova_core::{daemon::init, storage::{McpInput, McpStore, Store}};
+use nova_core::{brain::{BrainEnv, sandbox::{command, Mode, Mounts}}, daemon::init, storage::{McpInput, McpStore, Store}};
 use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, process::{Command, Stdio}, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}};
 
@@ -12,8 +12,21 @@ async fn request(port: u16, path: &str, token: &str) -> String {
     let mut data = Vec::new(); socket.read_to_end(&mut data).await.unwrap(); String::from_utf8(data).unwrap()
 }
 
+fn bwrap_available() -> bool {
+    if !std::path::Path::new("/usr/bin/bwrap").is_file() { eprintln!("skipped: /usr/bin/bwrap unavailable"); return false; }
+    let tmp = tempfile::tempdir().unwrap();
+    let env = BrainEnv::new(tmp.path());
+    fs::create_dir_all(&env.root).unwrap();
+    let output = command(&env, Mode::Daemon, std::path::Path::new("/bin/sh"), &["-c".into(), "true".into()], &env.root, &Mounts::default()).unwrap().output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("Operation not permitted") || stderr.contains("No permissions to create new namespace") { eprintln!("skipped: bubblewrap namespaces unavailable: {stderr}"); return false; }
+    assert!(output.status.success(), "bubblewrap probe: {stderr}");
+    true
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn generated_entry_reaches_upstream_and_disable_takes_effect() {
+    if !bwrap_available() { return; }
     tokio::time::timeout(Duration::from_secs(30), async {
         let temp = tempfile::tempdir().unwrap(); let state = temp.path().join("state");
         init::init(&state, &["127.0.0.1".into()], 100).unwrap();
@@ -26,7 +39,7 @@ async fn generated_entry_reaches_upstream_and_disable_takes_effect() {
             assert!(request.starts_with("get /mcp?x=1 http/1.1")); assert!(request.contains("authorization: bearer abcdefgh")); assert!(!request.contains("x-nova-proxy-token"));
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabcdefgh").await.unwrap();
         });
-        let core_bin = temp.path().join("nova-core"); fs::copy(env!("CARGO_BIN_EXE_nova-core"), &core_bin).unwrap();
+        let core_bin = temp.path().join("nova-core"); fs::copy(std::env::var_os("NOVA_TEST_CORE_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_nova-core").into()), &core_bin).unwrap();
         fs::write(temp.path().join("nova"), "").unwrap();
         let root = state.join("brain/root/.gentle-shell"); let launcher = root.join("bin/gentle-shell"); fs::create_dir_all(launcher.parent().unwrap()).unwrap(); fs::write(&launcher, "#!/bin/sh\nexec sleep 60\n").unwrap(); fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
         let runtime = root.join("runtime/engram-test"); fs::create_dir_all(&runtime).unwrap(); fs::write(runtime.join("engram"), "").unwrap();

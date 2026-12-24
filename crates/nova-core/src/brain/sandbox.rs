@@ -52,10 +52,47 @@ pub fn command(env: &BrainEnv, mode: Mode, program: &Path, args: &[OsString], cw
     Ok(cmd)
 }
 
+/// Probe bubblewrap without launching the brain.
+pub async fn check(env: &BrainEnv) -> Result<(), String> {
+    fn one_line(text: &str) -> String {
+        text.split('\n').next().unwrap_or("").chars().filter(|c| !c.is_control()).take(200).collect()
+    }
+    let command = command(env, Mode::Daemon, Path::new("/bin/sh"), &["-c".into(), "exit 0".into()], &env.root, &Mounts::default())
+        .map_err(|error| one_line(&error.to_string()))?;
+    let mut command = tokio::process::Command::from(command);
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+    // Spawn on the runtime worker so --die-with-parent tracks this thread.
+    let child = command.spawn().map_err(|error| one_line(&format!("bubblewrap failed: {error}")))?;
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait_with_output()).await
+        .map_err(|_| "bubblewrap timed out".to_string())?
+        .map_err(|error| one_line(&format!("bubblewrap failed: {error}")))?;
+    if output.status.success() { Ok(()) } else {
+        Err(one_line(&format!("bubblewrap failed: {}", String::from_utf8_lossy(&output.stderr))))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{ffi::OsString, path::Path};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_sanitizes_errors_and_uses_first_line() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bwrap = dir.path().join("bwrap");
+        std::fs::write(&bwrap, "#!/bin/sh\nprintf 'bwrap: bad\\001message\\nignored\\n' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = BrainEnv::new(dir.path()).with_bwrap(bwrap.clone());
+        std::fs::create_dir_all(&env.root).unwrap();
+        assert_eq!(check(&env).await.unwrap_err(), "bubblewrap failed: bwrap: badmessage");
+        std::fs::write(&bwrap, format!("#!/bin/sh\nprintf '%s' '{}' >&2\nexit 1\n", "x".repeat(300))).unwrap();
+        let error = check(&env).await.unwrap_err();
+        assert_eq!(error.chars().count(), 200);
+        assert!(error.starts_with("bubblewrap failed: "));
+        assert_eq!(check(&env.with_bwrap(dir.path().join("missing"))).await.unwrap_err(), "bubblewrap is not installed at /usr/bin/bwrap");
+    }
 
     #[test]
     fn command_order_and_environment() {

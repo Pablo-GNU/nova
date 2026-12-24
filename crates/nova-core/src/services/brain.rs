@@ -6,6 +6,7 @@ fn unavailable_message(status: BrainStatus) -> &'static str {
         BrainStatus::NotSetUp => "brain is not running (run nova-core brain setup)",
         BrainStatus::Starting | BrainStatus::Ready => "brain is starting, try again in a moment",
         BrainStatus::Failing => "brain keeps failing to start; check the nova-core journal",
+        BrainStatus::SandboxFailed => "brain is not running: its sandbox (bubblewrap) is missing or failing; check the nova-core journal",
     }
 }
 

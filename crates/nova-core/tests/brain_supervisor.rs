@@ -41,6 +41,56 @@ printf 'exit\n' >> "$HOME/exits"
     fs::rename(tmp, path).unwrap();
 }
 
+const WORKING_BWRAP: &str = "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in --chdir) cd \"$2\" || exit 1; shift 2 ;; --) shift; exec \"$@\" ;; *) shift ;; esac; done\nexit 1\n";
+
+fn write_bwrap(path: &std::path::Path, script: &str) {
+    let tmp = path.with_extension("new");
+    fs::write(&tmp, script).unwrap();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(tmp, path).unwrap();
+}
+
+#[tokio::test]
+async fn sandbox_failure_and_missing_recover_without_launching() {
+    use nova_core::brain::supervisor::BrainStatus;
+    for initially_missing in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let bwrap = dir.path().join("bwrap");
+        if !initially_missing { write_bwrap(&bwrap, "#!/bin/sh\necho 'bwrap: No permissions to create new namespace' >&2\nexit 1\n"); }
+        let env = test_env(dir.path()).with_bwrap(bwrap.clone());
+        launcher(&env);
+        let root = env.root.clone();
+        let (shutdown, rx) = watch::channel(false);
+        let supervisor = BrainSupervisor::start_with_backoff(env, rx, Duration::from_secs(2), Duration::from_secs(2), Duration::from_secs(300));
+        let mut status = supervisor.watch_status();
+        tokio::time::timeout(Duration::from_secs(1), status.wait_for(|s| *s == BrainStatus::SandboxFailed)).await.unwrap().unwrap();
+        assert!(!root.join("count").exists());
+        assert!(supervisor.client().is_none());
+        write_bwrap(&bwrap, WORKING_BWRAP);
+        supervisor.restart();
+        tokio::time::timeout(Duration::from_secs(3), status.wait_for(|s| *s == BrainStatus::Ready)).await.unwrap().unwrap();
+        assert!(root.join("count").exists());
+        shutdown.send(true).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_hung_sandbox_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let bwrap = dir.path().join("bwrap");
+    write_bwrap(&bwrap, "#!/bin/sh\ntouch \"$HOME/check-started\"\nexec sleep 30\n");
+    let env = test_env(dir.path()).with_bwrap(bwrap);
+    launcher(&env);
+    let root = env.root.clone();
+    let (shutdown, rx) = watch::channel(false);
+    let supervisor = BrainSupervisor::start(env, rx);
+    let mut status = supervisor.watch_status();
+    tokio::time::timeout(Duration::from_secs(2), async { while !root.join("check-started").exists() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+    shutdown.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async { while status.changed().await.is_ok() {} }).await.expect("shutdown waited for check");
+    assert!(!root.join("count").exists());
+}
+
 async fn some(rx: &mut watch::Receiver<Option<nova_core::brain::client::BrainClient>>) {
     rx.wait_for(|v| v.is_some()).await.unwrap();
 }

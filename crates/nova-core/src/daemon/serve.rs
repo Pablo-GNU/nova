@@ -1785,7 +1785,7 @@ async fn settle_brain(
             client = if matches!(replaced, Ok(Some(()))) && brain.client_override.lock().unwrap_or_else(|e| e.into_inner()).is_none() { resolve_brain(brain) } else { None };
             if client.is_none() {
                 let latest = *brain.status.borrow();
-                if matches!(latest, crate::brain::supervisor::BrainStatus::Failing | crate::brain::supervisor::BrainStatus::NotSetUp) {
+                if matches!(latest, crate::brain::supervisor::BrainStatus::Failing | crate::brain::supervisor::BrainStatus::NotSetUp | crate::brain::supervisor::BrainStatus::SandboxFailed) {
                     status = latest;
                 }
             }

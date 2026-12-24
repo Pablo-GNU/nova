@@ -14,6 +14,7 @@ pub enum BrainStatus {
     Starting,
     Ready,
     Failing,
+    SandboxFailed,
 }
 
 const MAX_FAILED_STARTS: u32 = 3;
@@ -114,6 +115,7 @@ async fn run(
     let mut backoff = initial;
     let mut missing_prompt_logged = false;
     let mut missing_launcher_logged = false;
+    let mut last_sandbox_error: Option<String> = None;
     let mut failed_starts = 0u32;
     // A client can become ready briefly and still crash repeatedly before becoming healthy.
     let mut early_exits = 0u32;
@@ -132,6 +134,7 @@ async fn run(
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {},
                 _ = shutdown.wait_for(|v| *v) => break,
+                _ = restart.notified() => {},
             }
             continue;
         }
@@ -142,6 +145,27 @@ async fn run(
             backoff = initial;
             status.send_replace(BrainStatus::Starting);
         }
+        let checked = tokio::select! {
+            result = super::sandbox::check(&env) => result,
+            _ = shutdown.wait_for(|v| *v) => break,
+            _ = restart.notified() => continue,
+        };
+        if let Err(reason) = checked {
+            status.send_if_modified(|current| { if *current == BrainStatus::SandboxFailed { false } else { *current = BrainStatus::SandboxFailed; true } });
+            if last_sandbox_error.as_deref() != Some(&reason) {
+                eprintln!("brain sandbox unavailable: {reason}");
+                last_sandbox_error = Some(reason);
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {},
+                _ = shutdown.wait_for(|v| *v) => break,
+                _ = restart.notified() => {},
+            }
+            backoff = backoff.saturating_mul(2).min(max);
+            continue;
+        }
+        last_sandbox_error = None;
+        if *status.borrow() == BrainStatus::SandboxFailed { status.send_replace(BrainStatus::Starting); }
         let mut initialized = false;
         let mut requested_restart = false;
         let started = Instant::now();
@@ -245,6 +269,7 @@ async fn run(
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {},
             _ = shutdown.wait_for(|v| *v) => break,
+            _ = restart.notified() => {},
         }
         backoff = backoff.saturating_mul(2).min(max);
     }
@@ -311,13 +336,11 @@ fn spawn_with_nova_proxy(
     token: Option<&str>,
     proxy: Option<&super::config::McpProxy>,
 ) -> std::io::Result<tokio::process::Child> {
-    if super::config::configure_with_proxy(env, nova, token, proxy).is_err() {
-        eprintln!("brain configuration reconciliation failed");
-        if !super::config::existing_config_is_clean(env) {
-            eprintln!("brain startup refused: existing configuration is unsafe");
-            return Err(std::io::Error::other("brain configuration reconciliation failed"));
+    if let Err(error) = super::config::configure_with_proxy(env, nova, token, proxy) {
+        eprintln!("brain configuration reconciliation failed: {}", super::config::safe_reconciliation_cause(error.as_ref()));
+        if !super::config::config_is_absent(env) {
+            return Err(std::io::Error::other("brain configuration is out of date"));
         }
-        eprintln!("brain startup continuing: existing configuration is clean");
     }
     let work = env.root.join("work");
     let sessions = super::client::conversations::prepare_sessions(&env.root)
@@ -543,18 +566,26 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn reconciliation_failure_with_clean_mcp_allows_launch() {
+    async fn reconciliation_failure_with_existing_mcp_refuses_even_if_clean() {
         use std::{fs, os::unix::fs::PermissionsExt};
         let temp = tempfile::tempdir().unwrap(); let env = fake_bwrap(BrainEnv::new(temp.path()));
-        fs::create_dir_all(env.launcher().parent().unwrap()).unwrap(); fs::write(env.launcher(), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::create_dir_all(env.launcher().parent().unwrap()).unwrap(); fs::write(env.launcher(), "#!/bin/sh\ntouch \"$HOME/launched\"\n").unwrap();
         fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
         let runtime = env.root.join(".gentle-shell/runtime/engram-test"); fs::create_dir_all(&runtime).unwrap(); fs::write(runtime.join("engram"), "").unwrap();
         let path = env.root.join(".gentle-shell/agent/mcp.json"); fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let config = r#"{"mcpServers":{"proxy":{"type":"http","headers":{"X-Nova-Proxy-Token":"token"}}}}"#;
+        let config = r#"{"mcpServers":{"legacy":{"command":"old","env":{"TOKEN":"private-test-canary"}}}}"#;
         fs::write(&path, config).unwrap();
-        let mut child = spawn_with_nova(&env, &mut false, &temp.path().join("missing-nova")).unwrap();
-        assert!(child.wait().await.unwrap().success());
+        let error = spawn_with_nova(&env, &mut false, &temp.path().join("missing-nova")).unwrap_err();
+        assert_eq!(error.to_string(), "brain configuration is out of date");
+        assert!(!env.root.join("launched").exists());
         assert_eq!(fs::read_to_string(path).unwrap(), config);
+        if std::env::var_os("NOVA_RECONCILIATION_TEST_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "brain::supervisor::tests::reconciliation_failure_with_existing_mcp_refuses_even_if_clean", "--nocapture"]).env("NOVA_RECONCILIATION_TEST_CHILD", "1").output().unwrap();
+            assert!(output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("brain configuration reconciliation failed: nova executable unavailable"));
+            assert!(!stderr.contains("private-test-canary"));
+        }
     }
 
     #[cfg(unix)]

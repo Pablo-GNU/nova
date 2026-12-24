@@ -44,6 +44,8 @@ is required. Configure additional listeners only after the leaf covers their add
 
 Core treats the brain directory as untrusted: on Unix, configuration and persona file access does not follow links within it. A broken `mcp.json` is regenerated during reconciliation.
 
+The brain runs inside bubblewrap, which must be installed on the core host. It has network access and its own writable directory, but cannot access Docker or host files outside that directory. Setup and `nova-core brain ...` launcher commands also run inside it: they see the brain directory, not the directory from which they were started. If bubblewrap is missing or fails, the brain does not start; check the nova-core journal.
+
 The managed nova MCP connection uses `<state>/brain/ipc/operator.sock` (private
 0700 directory and 0600 socket). Core restricts it to the enabled brain tools;
 email and file operations also require the per-start brain token. The full

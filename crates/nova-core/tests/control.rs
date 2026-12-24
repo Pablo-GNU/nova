@@ -17,6 +17,37 @@ use std::{
 #[path = "common/fake_bwrap.rs"]
 mod fake_bwrap;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn operator_reports_sandbox_failure() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    const CHILD: &str = "NOVA_SANDBOX_STATUS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "operator_reports_sandbox_failure", "--nocapture"]).env(CHILD, "1").output().unwrap();
+        assert!(output.status.success(), "{} {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    nova_core::brain::use_test_bwrap(tmp.path().join("missing-bwrap"));
+    let env = nova_core::brain::BrainEnv::new(&dir);
+    fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+    fs::write(env.launcher(), "#!/bin/sh\ntouch \"$HOME/launched\"\n").unwrap();
+    fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let expected = "brain is not running: its sandbox (bubblewrap) is missing or failing; check the nova-core journal";
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let response = desktop_call(&dir.join("operator.sock"), serde_json::json!({"id":1,"op":"brain.ask","message":"hello"})).await;
+            if response["error"]["message"] == expected { assert_eq!(response["error"]["code"], "unavailable"); break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert!(!env.root.join("launched").exists());
+    server.shutdown().await;
+}
+
 fn node_desktop_request(id: &str, op: &str, args: serde_json::Value) -> Envelope {
     Envelope::new(id, "node-b", None, Message::NodeDesktopCall(nova_proto::NodeDesktopCall { call_id: id.into(), caller: "gentle-shell linux-1".into(), op: op.into(), args }))
 }
