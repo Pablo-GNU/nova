@@ -1,5 +1,5 @@
 //! Core-wide brain persona persistence.
-use crate::brain::BrainEnv;
+use crate::{brain::BrainEnv, brain_fs::BrainRoot};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::{self, Write}, path::Path, sync::atomic::{AtomicU64, Ordering}};
 
@@ -62,13 +62,27 @@ pub(crate) fn clear_brain(state: &Path) -> io::Result<()> {
     atomic_write(&state.join("settings.json"), &data)
 }
 
+const PERSONA_MAX: u64 = 64 * 1024;
+
+fn open_root(env: &BrainEnv) -> io::Result<BrainRoot> {
+    fs::create_dir_all(&env.root)?;
+    BrainRoot::open(&env.root)
+}
+
+fn unsafe_or_missing(error: &io::Error) -> bool {
+    if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) { return true; }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(code) if code == rustix::io::Errno::LOOP.raw_os_error() || code == rustix::io::Errno::NOTDIR.raw_os_error()) { return true; }
+    false
+}
+
 pub(crate) fn matches_files(state: &Path, env: &BrainEnv, persona: &str) -> bool {
     if !matches!(read_state(state), Ok(Some(current)) if current == persona) {
         return false;
     }
-    let (global, project) = env.persona_paths();
-    [global, project].iter().all(|path| {
-        fs::read(path).ok()
+    let Ok(root) = BrainRoot::open(&env.root) else { return false; };
+    BrainEnv::persona_relative_paths().iter().all(|path| {
+        root.read(path, PERSONA_MAX).ok()
             .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
             .is_some_and(|value| value.get("mode").and_then(|mode| mode.as_str()) == Some(persona))
     })
@@ -78,13 +92,13 @@ pub(crate) fn set(state: &Path, env: &BrainEnv, persona: &str) -> io::Result<()>
     if !valid(persona) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid persona"));
     }
-    let (global, project) = env.persona_paths();
-    let paths = [global, project];
+    let root = open_root(env)?;
+    let paths = BrainEnv::persona_relative_paths();
     let mut previous = Vec::new();
     for path in &paths {
-        match fs::read(path) {
+        match root.read(path, PERSONA_MAX) {
             Ok(data) => previous.push(Some(data)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => previous.push(None),
+            Err(error) if unsafe_or_missing(&error) => previous.push(None),
             Err(error) => return Err(error),
         }
     }
@@ -105,7 +119,7 @@ pub(crate) fn set(state: &Path, env: &BrainEnv, persona: &str) -> io::Result<()>
     let mut written = 0;
     let result = (|| {
         for path in &paths {
-            atomic_write(path, data.as_bytes())?;
+            root.write_atomic(path, data.as_bytes(), 0o600)?;
             written += 1;
         }
         atomic_write(&state.join("settings.json"), &settings)
@@ -113,8 +127,8 @@ pub(crate) fn set(state: &Path, env: &BrainEnv, persona: &str) -> io::Result<()>
     if let Err(error) = result {
         for index in (0..written).rev() {
             let restored = match &previous[index] {
-                Some(data) => atomic_write(&paths[index], data),
-                None => fs::remove_file(&paths[index]),
+                Some(data) => root.write_atomic(paths[index], data, 0o600),
+                None => root.remove_file(paths[index]),
             };
             if let Err(restore_error) = restored {
                 eprintln!("failed to restore persona file {}: {restore_error}", paths[index].display());
@@ -128,9 +142,10 @@ pub(crate) fn set(state: &Path, env: &BrainEnv, persona: &str) -> io::Result<()>
 pub(crate) fn reconcile(state: &Path, env: &BrainEnv) -> io::Result<()> {
     if let Some(settings) = read_existing(state)? {
         let data = format!("{{\"mode\":\"{}\"}}\n", settings.persona);
-        let (global, project) = env.persona_paths();
-        atomic_write(&global, data.as_bytes())?;
-        atomic_write(&project, data.as_bytes())?;
+        let root = open_root(env)?;
+        for path in BrainEnv::persona_relative_paths() {
+            root.write_atomic(path, data.as_bytes(), 0o600)?;
+        }
     }
     Ok(())
 }
@@ -138,6 +153,38 @@ pub(crate) fn reconcile(state: &Path, env: &BrainEnv) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn persona_symlinked_directory_is_rejected() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(tmp.path());
+        let outside = tmp.path().join("outside"); fs::create_dir(&outside).unwrap();
+        let persona = env.persona_paths().0;
+        fs::create_dir_all(persona.parent().unwrap().parent().unwrap()).unwrap();
+        symlink(&outside, persona.parent().unwrap()).unwrap();
+        assert!(set(tmp.path(), &env, "neutral").is_err());
+        assert!(!outside.join("persona.json").exists());
+        assert!(!tmp.path().join("settings.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persona_final_symlink_is_repaired_without_touching_target() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(tmp.path());
+        let outside = tmp.path().join("outside"); fs::write(&outside, b"outside").unwrap();
+        let path = env.persona_paths().0;
+        fs::create_dir_all(path.parent().unwrap()).unwrap(); symlink(&outside, &path).unwrap();
+        set(tmp.path(), &env, "neutral").unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        assert!(!fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert!(matches_files(tmp.path(), &env, "neutral"));
+        reconcile(tmp.path(), &env).unwrap();
+        assert!(matches_files(tmp.path(), &env, "neutral"));
+    }
 
     #[test]
     fn brain_settings_preserve_persona_and_legacy_files() {

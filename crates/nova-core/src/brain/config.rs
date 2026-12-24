@@ -1,5 +1,46 @@
-use std::path::Path;
+use std::{io, path::Path};
 use super::BrainEnv;
+use crate::brain_fs::BrainRoot;
+
+const MCP_PATH: &str = ".gentle-shell/agent/mcp.json";
+const SIDECAR_PATH: &str = ".gentle-shell/agent/nova-managed.json";
+const MAX_CONFIG: u64 = 1024 * 1024;
+
+fn unsafe_file(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::InvalidData { return true; }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(code) if code == rustix::io::Errno::LOOP.raw_os_error() || code == rustix::io::Errno::NOTDIR.raw_os_error()) { return true; }
+    false
+}
+
+fn valid_config(data: &[u8]) -> Option<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_slice(data).ok()?;
+    let object = value.as_object()?;
+    if object.get("mcpServers").is_some_and(|servers| !servers.is_object()) { return None; }
+    Some(value)
+}
+
+pub(crate) fn existing_config_is_clean(env: &BrainEnv) -> bool {
+    let root = match BrainRoot::open(&env.root) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    let data = match root.read(Path::new(MCP_PATH), MAX_CONFIG) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    let Some(config) = valid_config(&data) else { return false; };
+    let Some(servers) = config.get("mcpServers").and_then(|v| v.as_object()) else { return true; };
+    servers.values().all(|entry| {
+        if entry.get("type").and_then(|v| v.as_str()) != Some("http") { return true; }
+        match entry.get("headers") {
+            None => true,
+            Some(headers) => headers.as_object().is_some_and(|headers| headers.keys().all(|key| key.eq_ignore_ascii_case("x-nova-proxy-token"))),
+        }
+    })
+}
 type SetupResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone)]
@@ -27,30 +68,29 @@ pub fn configure_with_proxy(env: &BrainEnv, nova: &Path, token: Option<&str>, pr
 fn write_mcp(env: &BrainEnv, nova: &Path, token: Option<&str>) -> SetupResult<()> { write_mcp_with_proxy(env, nova, token, None) }
 
 fn write_mcp_with_proxy(env: &BrainEnv, nova: &Path, token: Option<&str>, proxy: Option<&McpProxy>) -> SetupResult<()> {
-    use std::fs;
-    let runtime = env.root.join(".gentle-shell/runtime");
+    let root = BrainRoot::open(&env.root)?;
+    let runtime = Path::new(".gentle-shell/runtime");
     let mut engrams = Vec::new();
-    for entry in fs::read_dir(&runtime)
-        .map_err(|e| format!("engram runtime directory {}: {e}", runtime.display()))?
-    {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with("engram-") && entry.file_type()?.is_dir()
-        {
-            engrams.push(entry.path().join("engram"));
+    for name in root.list(runtime).map_err(|error| format!("engram runtime directory: {error}"))? {
+        let dir = runtime.join(&name);
+        if name.to_string_lossy().starts_with("engram-") && root.list(&dir).is_ok() {
+            engrams.push(dir.join("engram"));
         }
     }
-    if engrams.len() != 1 || !engrams[0].is_file() {
+    if engrams.len() != 1 || !root.is_regular(&engrams[0])? {
         return Err("expected exactly one engram runtime directory with an engram binary".into());
     }
     if !nova.is_absolute() || !nova.is_file() {
         return Err("install nova next to nova-core".into());
     }
-    let dir = env.root.join(".gentle-shell/agent");
-    fs::create_dir_all(&dir)?;
-    let path = dir.join("mcp.json");
-    let mut config: serde_json::Value = match fs::read(&path) {
-        Ok(data) => serde_json::from_slice(&data)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+    let path = Path::new(MCP_PATH);
+    let mut config: serde_json::Value = match root.read(path, MAX_CONFIG) {
+        Ok(data) => match valid_config(&data) {
+            Some(config) => config,
+            None => { eprintln!("mcp: configuración inválida; se regenera"); serde_json::json!({}) }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) if unsafe_file(&e) => { eprintln!("mcp: configuración inválida; se regenera"); serde_json::json!({}) },
         Err(e) => return Err(e.into()),
     };
     let object = config.as_object_mut().ok_or("mcp.json must be an object")?;
@@ -66,8 +106,8 @@ fn write_mcp_with_proxy(env: &BrainEnv, nova: &Path, token: Option<&str>, proxy:
         .ok_or("brain root has no state directory")?;
     servers.insert("nova".into(), serde_json::json!({"command": nova, "args": ["--state-dir", state.join("brain/ipc"), "mcp", "--allow-sessions", "--allow-desktop", "--allow-schedule", "--caller", "nova"], "exposure": "direct", "description": "nova nodes, sessions and confirmed desktop control (general exec/write disabled)"}));
     if let Some(token) = token { servers["nova"]["env"] = serde_json::json!({"NOVA_BRAIN_TOKEN":token}); }
-    servers.insert("engram".into(), serde_json::json!({"command": engrams[0], "args": ["mcp"], "env": {"ENGRAM_DATA_DIR": env.root.join(".engram-brain")}, "exposure": "direct"}));
-    let sidecar = dir.join("nova-managed.json");
+    servers.insert("engram".into(), serde_json::json!({"command": env.root.join(&engrams[0]), "args": ["mcp"], "env": {"ENGRAM_DATA_DIR": env.root.join(".engram-brain")}, "exposure": "direct"}));
+    let sidecar = Path::new(SIDECAR_PATH);
     let mut managed = None;
     if state.join("core.db").exists() {
         match crate::storage::Store::open_read_only(state.join("core.db")) {
@@ -76,14 +116,15 @@ fn write_mcp_with_proxy(env: &BrainEnv, nova: &Path, token: Option<&str>, proxy:
                 let store = crate::storage::McpStore::new(&db, state);
                 match store.list() {
                     Err(_) => eprintln!("mcp: no se puede leer el almacén; se conservan las entradas"),
-                    Ok(list) => 'reconcile: {
-                        let previous: Vec<String> = match fs::read(&sidecar) {
+                    Ok(list) => {
+                        let previous: Vec<String> = match root.read(sidecar, MAX_CONFIG) {
                             Ok(bytes) => match serde_json::from_slice(&bytes) {
                                 Ok(names) => names,
-                                Err(_) => { eprintln!("mcp: archivo de seguimiento inválido"); break 'reconcile; }
+                                Err(_) => { eprintln!("mcp: archivo de seguimiento inválido"); Vec::new() }
                             },
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                            Err(_) => { eprintln!("mcp: no se puede leer el archivo de seguimiento"); break 'reconcile; }
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                            Err(e) if unsafe_file(&e) => { eprintln!("mcp: archivo de seguimiento inválido"); Vec::new() },
+                            Err(e) => return Err(e.into()),
                         };
                         let mut current = Vec::new();
                         for server in list.iter().filter(|s| s.enabled) {
@@ -120,8 +161,8 @@ fn write_mcp_with_proxy(env: &BrainEnv, nova: &Path, token: Option<&str>, proxy:
         let managed_http = entry.get("description").and_then(|v| v.as_str()).is_some_and(|s| s.starts_with("[Nova] ")) && entry.get("type").and_then(|v| v.as_str()) == Some("http");
         !managed_http || !entry.get("headers").and_then(|v| v.as_object()).is_some_and(|h| h.keys().any(|name| !name.eq_ignore_ascii_case("x-nova-proxy-token")))
     });
-    atomic_write(&path, &config)?;
-    if let Some(managed) = managed { atomic_write(&sidecar, &managed)?; }
+    atomic_write(&root, path, &config)?;
+    if let Some(managed) = managed { atomic_write(&root, sidecar, &managed)?; }
     Ok(())
 }
 
@@ -135,21 +176,10 @@ fn owned_entry(entry: &serde_json::Value, state: &Path, listed: bool, server: Op
     local || relay || remote || proxied
 }
 
-fn atomic_write(path: &Path, value: &impl serde::Serialize) -> SetupResult<()> {
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::{fs, io::Write};
-    let dir = path.parent().ok_or("file has no parent")?;
-    let temp = dir.join(format!(".{}.{}.tmp", path.file_name().ok_or("file has no name")?.to_string_lossy(), std::process::id()));
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts.open(&temp)?;
-    serde_json::to_writer_pretty(&mut file, value)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    fs::rename(temp, path)?;
+fn atomic_write(root: &BrainRoot, path: &Path, value: &impl serde::Serialize) -> SetupResult<()> {
+    let mut data = serde_json::to_vec_pretty(value)?;
+    data.push(b'\n');
+    root.write_atomic(path, &data, 0o600)?;
     Ok(())
 }
 
@@ -161,6 +191,72 @@ mod mcp_tests {
 
     fn input(id: &str, name: &str) -> McpInput {
         McpInput { id: id.into(), name: name.into(), kind: "local".into(), description: "description".into(), enabled: true, command: Some("/usr/bin/env".into()), args: vec![], url: None, env: BTreeMap::from([("TOKEN".into(), Some("local-secret".into()))]), headers: BTreeMap::new(), network: true, binds: vec![], created_at: 1, updated_at: 1 }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_mcp_is_replaced_without_touching_target() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(temp.path());
+        let runtime = env.root.join(".gentle-shell/runtime/engram-test");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join("engram"), "").unwrap();
+        let nova = temp.path().join("nova"); fs::write(&nova, "").unwrap();
+        let outside = temp.path().join("outside"); fs::write(&outside, "outside").unwrap();
+        let path = env.root.join(".gentle-shell/agent/mcp.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap(); symlink(&outside, &path).unwrap();
+        write_mcp(&env, &nova, None).unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        assert!(!fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn broken_mcp_forms_are_regenerated() {
+        let temp = tempfile::tempdir().unwrap(); let env = BrainEnv::new(temp.path());
+        let runtime = env.root.join(".gentle-shell/runtime/engram-test"); fs::create_dir_all(&runtime).unwrap(); fs::write(runtime.join("engram"), "").unwrap();
+        let nova = temp.path().join("nova"); fs::write(&nova, "").unwrap();
+        let path = env.root.join(".gentle-shell/agent/mcp.json"); fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for data in [b"broken".as_slice(), b"[]", br#"{"mcpServers":[]}"#, &vec![b'x'; 1024 * 1024 + 1]] {
+            fs::write(&path, data).unwrap(); write_mcp(&env, &nova, None).unwrap();
+            let config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert!(config["mcpServers"]["nova"].is_object());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_mcp_types_and_runtime_links_are_not_followed() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap(); let env = BrainEnv::new(temp.path());
+        let runtime = env.root.join(".gentle-shell/runtime/engram-test"); fs::create_dir_all(&runtime).unwrap(); fs::write(runtime.join("engram"), "").unwrap();
+        let nova = temp.path().join("nova"); fs::write(&nova, "").unwrap();
+        let agent = env.root.join(".gentle-shell/agent"); fs::create_dir_all(&agent).unwrap();
+        let path = agent.join("mcp.json"); let outside = temp.path().join("outside"); fs::write(&outside, b"outside").unwrap();
+        fs::hard_link(&outside, &path).unwrap(); write_mcp(&env, &nova, None).unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        fs::remove_file(&path).unwrap();
+        rustix::fs::mknodat(rustix::fs::CWD, &path, rustix::fs::FileType::Fifo, rustix::fs::Mode::from_bits_truncate(0o600), rustix::fs::makedev(0, 0)).unwrap();
+        write_mcp(&env, &nova, None).unwrap();
+        assert!(serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).is_ok());
+        fs::remove_file(runtime.join("engram")).unwrap(); symlink(&outside, runtime.join("engram")).unwrap();
+        assert!(write_mcp(&env, &nova, None).is_err());
+        assert_eq!(fs::read(outside).unwrap(), b"outside");
+    }
+
+    #[test]
+    fn invalid_tracking_reconciles_managed_entries() {
+        let temp = tempfile::tempdir().unwrap(); let env = BrainEnv::new(temp.path());
+        let runtime = env.root.join(".gentle-shell/runtime/engram-test"); fs::create_dir_all(&runtime).unwrap(); fs::write(runtime.join("engram"), "").unwrap();
+        let nova = temp.path().join("nova"); fs::write(&nova, "").unwrap();
+        let agent = env.root.join(".gentle-shell/agent"); fs::create_dir_all(&agent).unwrap();
+        fs::write(agent.join("mcp.json"), br#"{"mcpServers":{"stale":{"description":"[Nova] stale"},"other":{"command":"keep"}}}"#).unwrap();
+        fs::write(agent.join("nova-managed.json"), "invalid").unwrap();
+        let _db = Store::open(temp.path().join("core.db")).unwrap();
+        write_mcp(&env, &nova, None).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&fs::read(agent.join("mcp.json")).unwrap()).unwrap();
+        assert!(config["mcpServers"].get("stale").is_none()); assert_eq!(config["mcpServers"]["other"]["command"], "keep");
+        assert_eq!(serde_json::from_slice::<Vec<String>>(&fs::read(agent.join("nova-managed.json")).unwrap()).unwrap(), Vec::<String>::new());
     }
 
     #[test]
@@ -240,8 +336,8 @@ mod mcp_tests {
         fs::write(&sidecar, "not json").unwrap();
         store.delete("one").unwrap();
         write_mcp(&env, &nova, None).unwrap();
-        assert_eq!(read()["mcpServers"]["good"], config["mcpServers"]["good"]);
-        assert_eq!(fs::read_to_string(&sidecar).unwrap(), "not json");
+        assert!(read()["mcpServers"].get("good").is_none());
+        assert_eq!(serde_json::from_slice::<Vec<String>>(&fs::read(&sidecar).unwrap()).unwrap(), Vec::<String>::new());
         fs::write(&sidecar, "[]").unwrap();
         write_mcp(&env, &nova, None).unwrap();
         assert!(read()["mcpServers"].get("good").is_none());

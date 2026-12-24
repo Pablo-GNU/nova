@@ -42,6 +42,8 @@ is required. Configure additional listeners only after the leaf covers their add
 
 ## Brain
 
+Core treats the brain directory as untrusted: on Unix, configuration and persona file access does not follow links within it. A broken `mcp.json` is regenerated during reconciliation.
+
 The managed nova MCP connection uses `<state>/brain/ipc/operator.sock` (private
 0700 directory and 0600 socket). Core restricts it to the enabled brain tools;
 email and file operations also require the per-start brain token. The full

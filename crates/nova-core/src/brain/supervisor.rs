@@ -314,13 +314,13 @@ fn spawn_with_nova_proxy(
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
-    if let Err(error) = super::config::configure_with_proxy(env, nova, token, proxy) {
-        eprintln!("brain configuration reconciliation failed: {error}");
-        // An existing file may contain legacy plaintext headers. Do not start a
-        // brain that could read it when reconciliation failed.
-        if env.root.join(".gentle-shell/agent/mcp.json").exists() {
+    if super::config::configure_with_proxy(env, nova, token, proxy).is_err() {
+        eprintln!("brain configuration reconciliation failed");
+        if !super::config::existing_config_is_clean(env) {
+            eprintln!("brain startup refused: existing configuration is unsafe");
             return Err(std::io::Error::other("brain configuration reconciliation failed"));
         }
+        eprintln!("brain startup continuing: existing configuration is clean");
     }
     let work = env.root.join("work");
     let sessions = super::client::conversations::prepare_sessions(&env.root)
@@ -432,6 +432,41 @@ mod tests {
             w.write_all(reply(&command, data).as_bytes()).await.unwrap();
         }
         first.await.unwrap().unwrap(); init.await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn broken_mcp_is_repaired_and_launches() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let temp = tempfile::tempdir().unwrap(); let env = BrainEnv::new(temp.path());
+        fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+        fs::write(env.launcher(), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
+        let runtime = env.root.join(".gentle-shell/runtime/engram-test");
+        fs::create_dir_all(&runtime).unwrap(); fs::write(runtime.join("engram"), "").unwrap();
+        let nova = temp.path().join("nova"); fs::write(&nova, "").unwrap();
+        let path = env.root.join(".gentle-shell/agent/mcp.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap(); fs::write(&path, "broken").unwrap();
+        let mut child = spawn_with_nova(&env, &mut false, &nova).unwrap();
+        assert!(child.wait().await.unwrap().success());
+        let config: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(config["mcpServers"]["nova"].is_object());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconciliation_failure_with_clean_mcp_allows_launch() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let temp = tempfile::tempdir().unwrap(); let env = BrainEnv::new(temp.path());
+        fs::create_dir_all(env.launcher().parent().unwrap()).unwrap(); fs::write(env.launcher(), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
+        let runtime = env.root.join(".gentle-shell/runtime/engram-test"); fs::create_dir_all(&runtime).unwrap(); fs::write(runtime.join("engram"), "").unwrap();
+        let path = env.root.join(".gentle-shell/agent/mcp.json"); fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let config = r#"{"mcpServers":{"proxy":{"type":"http","headers":{"X-Nova-Proxy-Token":"token"}}}}"#;
+        fs::write(&path, config).unwrap();
+        let mut child = spawn_with_nova(&env, &mut false, &temp.path().join("missing-nova")).unwrap();
+        assert!(child.wait().await.unwrap().success());
+        assert_eq!(fs::read_to_string(path).unwrap(), config);
     }
 
     #[cfg(unix)]
