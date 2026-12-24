@@ -78,6 +78,9 @@ async fn brain_socket_refuses_privileged_operations() {
         serde_json::json!({"id":1,"op":"session","action":"unknown"}),
         serde_json::json!({"id":1,"op":"attention","action":"unknown"}),
         serde_json::json!({"id":1,"op":"file","action":"unknown"}),
+        serde_json::json!({"id":1,"op":"control.secret.list"}),
+        serde_json::json!({"id":1,"op":"control.secret.upsert","name":"TOKEN","value":"hidden-value"}),
+        serde_json::json!({"id":1,"op":"control.secret.delete","name":"TOKEN"}),
         serde_json::json!({"id":1,"op":"future.operation"}),
     ] {
         let mut stream = UnixStream::connect(&endpoint).unwrap();

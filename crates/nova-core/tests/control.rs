@@ -4347,6 +4347,56 @@ async fn control_email_password_presence_comes_from_storage() {
 }
 
 #[tokio::test]
+async fn control_secrets_sessions_broadcast_and_privacy() {
+    use nova_proto::*;
+    use serde_json::json;
+    async fn call(s: &mut nova_link::Session, id: &str, msg: Message) -> (ControlSecretResult, Vec<ControlSecretChanged>) {
+        s.send(&Envelope::new(id,"control",None,msg)).await.unwrap();
+        let mut changes=vec![];
+        loop { if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(8),s.next()).await.unwrap().unwrap() {
+            assert!(!serde_json::to_string(&e).unwrap().contains("private-value"));
+            if let Message::ControlSecretChanged(c)=&e.message { changes.push(c.clone()); }
+            if e.r#ref.as_deref()==Some(id) { let Message::ControlSecretResult(r)=e.message else { panic!("unexpected reply") }; return (r,changes); }
+        } }
+    }
+    async fn changed(s: &mut nova_link::Session) -> ControlSecretChanged {
+        loop { if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(8),s.next()).await.unwrap().unwrap() {
+            assert!(!serde_json::to_string(&e).unwrap().contains("private-value"));
+            if let Message::ControlSecretChanged(c)=e.message { return c; }
+        } }
+    }
+    let (tmp,store,server,mut a,mut node)=session_fixture().await;
+    let mut b=second_control(&tmp,&store,&server).await;
+    let mut old=named_control_with_minor(&tmp,&store,&server,"control-old",12).await;
+    let upsert=|create,value:Option<&str>| Message::ControlSecretUpsert(ControlSecretUpsert { create,name:"TOKEN".into(),value:value.map(str::to_owned),destinations:vec!["https://example.com".into()] });
+    let (created,changes)=call(&mut a,"create",upsert(true,Some("private-value"))).await;
+    assert!(created.ok, "{:?}",created.error); assert_eq!(changes.len(),1); assert_eq!(changed(&mut b).await.secrets.len(),1);
+    let (listed,changes)=call(&mut a,"list",Message::ControlSecretList(ControlSecretList {})).await; assert!(listed.ok); assert_eq!(listed.secrets.unwrap()[0].name,"TOKEN"); assert!(changes.is_empty());
+    let (updated,changes)=call(&mut a,"replace",upsert(false,None)).await; assert!(updated.ok); assert_eq!(changes.len(),1); changed(&mut b).await;
+    assert_eq!(nova_core::secret_store::SecretStore::new(&store,&tmp.path().join("state")).open("TOKEN").unwrap().1.expose(),"private-value");
+    let (bad,changes)=call(&mut a,"duplicate",upsert(true,Some("private-value"))).await; assert!(!bad.ok); assert!(changes.is_empty());
+    assert!(tokio::time::timeout(Duration::from_millis(100),b.next()).await.is_err());
+    a.send(&Envelope::new("mcp-create","control",None,Message::ControlMcpUpsert(ControlMcpUpsert { server:json!({"name":"server","kind":"remote","url":"https://example.com/mcp","headers":{"Authorization":"Bearer ${secret:TOKEN}"}}) }))).await.unwrap();
+    let mut got_secret=false; let mut mcp_id=None; let mut got_mcp_change=false;
+    while mcp_id.is_none() || !got_secret || !got_mcp_change { if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(8),a.next()).await.unwrap().unwrap() { match e.message {
+        Message::ControlMcpResult(r) if e.r#ref.as_deref()==Some("mcp-create") => { let server=r.server.unwrap(); assert_eq!(server.headers[0].refs,["TOKEN"]); mcp_id=Some(server.id); },
+        Message::ControlMcpChanged(c) => { assert_eq!(c.servers[0].headers[0].refs,["TOKEN"]); got_mcp_change=true; },
+        Message::ControlSecretChanged(c) => { assert_eq!(c.secrets[0].used_by,["server"]); got_secret=true; }, _=>{} } } }
+    assert_eq!(changed(&mut b).await.secrets[0].used_by,["server"]);
+    let delete=|| Message::ControlSecretDelete(ControlSecretDelete{name:"TOKEN".into()});
+    let (bad,changes)=call(&mut a,"in-use",delete()).await; assert!(!bad.ok); assert!(bad.error.unwrap().message.contains("server")); assert!(changes.is_empty());
+    a.send(&Envelope::new("mcp-delete","control",None,Message::ControlMcpDelete(ControlMcpId{id:mcp_id.unwrap()}))).await.unwrap();
+    loop { if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(8),a.next()).await.unwrap().unwrap() { if e.r#ref.as_deref()==Some("mcp-delete") { break; } } }
+    assert!(changed(&mut b).await.secrets[0].used_by.is_empty());
+    let (deleted,changes)=call(&mut a,"delete",delete()).await; assert!(deleted.ok); assert_eq!(changes.len(),1); assert!(changed(&mut b).await.secrets.is_empty());
+    old.send(&Envelope::new("old-alive","control-old",None,Message::ControlAttentionList(ControlAttentionList{all:None}))).await.unwrap();
+    loop { if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(8),old.next()).await.unwrap().unwrap() { assert!(!matches!(e.message, Message::ControlSecretChanged(_))); if e.r#ref.as_deref()==Some("old-alive") { break; } } }
+    assert!(matches!(node.send(&Envelope::new("node-secret","node",None,Message::ControlSecretList(ControlSecretList{}))).await, Err(nova_link::LinkError::AclDenied(_))));
+    let audit=store.list_audit().unwrap(); for action in ["secret.create","secret.update","secret.delete"] { assert!(audit.iter().any(|e|e.action==action && e.actor=="control:control")); } assert!(!format!("{audit:?}").contains("private-value"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn control_mcp_crud_privacy_and_remote_test() {
     use nova_proto::*;
     use serde_json::json;
@@ -5454,6 +5504,16 @@ async fn second_control_with_minor(
     server: &serve::ServeHandle,
     minor: u64,
 ) -> nova_link::Session {
+    named_control_with_minor(tmp, store, server, "control-b", minor).await
+}
+
+async fn named_control_with_minor(
+    tmp: &tempfile::TempDir,
+    store: &Store,
+    server: &serve::ServeHandle,
+    id: &str,
+    minor: u64,
+) -> nova_link::Session {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -5463,15 +5523,15 @@ async fn second_control_with_minor(
     let cert = ca
         .issue_client(
             &key.csr_der().unwrap(),
-            "control-b",
+            id,
             nova_pki::Role::Control,
             now,
         )
         .unwrap();
     store
         .insert_node(&Node {
-            id: "control-b".into(),
-            display_name: "control-b".into(),
+            id: id.into(),
+            display_name: id.into(),
             parent_id: None,
             os: "linux".into(),
 
@@ -5489,7 +5549,7 @@ async fn second_control_with_minor(
     store
         .insert_certificate(&Certificate {
             serial: cert.serial.clone(),
-            node_id: "control-b".into(),
+            node_id: id.into(),
             role: Role::Control,
             fingerprint: key.spki_fingerprint(),
             bundle_sent_at: Some(now),
@@ -5504,10 +5564,10 @@ async fn second_control_with_minor(
         server.local_addr.to_string(),
         "127.0.0.1",
         Arc::new(tls),
-        nova_link::Config::new("control-b"),
+        nova_link::Config::new(id),
     );
     let hello = Hello {
-        node_id: "control-b".into(),
+        node_id: id.into(),
         client_version: "1".into(),
         protocol_version: 1,
         os: "linux".into(),
@@ -5523,7 +5583,7 @@ async fn second_control_with_minor(
     client
         .send(&Envelope::new(
             "ready",
-            "control-b",
+            id,
             None,
             Message::ControlAttentionList(ControlAttentionList { all: None }),
         ))

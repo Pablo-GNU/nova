@@ -57,6 +57,13 @@ Core starts `nova-core mcp-run` and its bubblewrap sandbox, relaying binary stdi
 through the restricted socket. Server stderr is discarded; at most 32 relays run
 at once. Bubblewrap is required and there is no unsandboxed fallback.
 
+Direct Control sessions at protocol minor 13 or later can list, create, update and
+delete vault secrets and their approved destinations. Values are write-only; views
+contain names, destinations, timestamps and MCP users, never values or internal IDs.
+Deletion is refused while a server references the secret. Successful secret or MCP
+changes push updated secret views to compatible controls; older controls receive no
+secret messages. The brain and operator sockets expose no secret-management operation.
+
 MCP header and environment values may contain `${secret:NAME}` references, either
 alone or embedded (for example `Bearer ${secret:HOME_ASSISTANT_TOKEN}`). Other
 `${...}` expansions are refused, including in commands, arguments and URLs.

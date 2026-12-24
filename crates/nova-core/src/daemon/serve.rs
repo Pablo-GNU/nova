@@ -1328,6 +1328,42 @@ fn is_file_request(message: &Message) -> bool {
     matches!(message, Message::FileOffer(_) | Message::FileChunk(_) | Message::FileDone(_) | Message::FileCancel(_))
 }
 
+fn broadcast_secrets(state: &SharedState, secrets: Vec<nova_proto::SecretEntry>) {
+    let event = Envelope::new("secret-changed", "core", None, Message::ControlSecretChanged(nova_proto::ControlSecretChanged { secrets }));
+    for control in state.7.values().filter(|control| control.minor >= nova_proto::SECRETS_MINOR) {
+        if control.sender.try_send(event.clone()).is_err() { eprintln!("control {}: secret change dropped", control.id); }
+    }
+}
+
+fn broadcast_secret_snapshot(state: &SharedState, dir: &std::path::Path) {
+    let snapshot = super::secret_ops::request(&state.0, dir, "control:system", &Message::ControlSecretList(nova_proto::ControlSecretList {}), now());
+    if let Some(secrets) = snapshot.secrets { broadcast_secrets(state, secrets); }
+}
+
+fn control_secret(shared: &Shared, dir: &std::path::Path, actor: &str, message: &Message, turns: &crate::services::turns::TurnHub) -> nova_proto::ControlSecretResult {
+    let failure = || nova_proto::ControlSecretResult { ok:false, secrets:None, secret:None, error:Some(nova_proto::ScheduleError { code:"internal".into(), message:"Error de almacenamiento".into() }) };
+    let Ok(state) = shared.lock() else { return failure(); };
+    let actor = format!("control:{actor}");
+    let name = match message { Message::ControlSecretUpsert(v) => Some(v.name.as_str()), Message::ControlSecretDelete(v) => Some(v.name.as_str()), _ => None };
+    if let Some(name) = name {
+        let operation = state.0.transaction(|store| {
+            let before = super::secret_ops::remote_resolvability(store, dir, name).map_err(crate::storage::Error::InvalidState)?;
+            let result = super::secret_ops::request(store, dir, &actor, message, now());
+            if !result.ok { return Ok((result, false, None)); }
+            let after = super::secret_ops::remote_resolvability(store, dir, name).map_err(crate::storage::Error::InvalidState)?;
+            let snapshot = super::secret_ops::request(store, dir, &actor, &Message::ControlSecretList(nova_proto::ControlSecretList {}), now());
+            let secrets = snapshot.secrets.ok_or_else(|| crate::storage::Error::InvalidState("Error de almacenamiento".into()))?;
+            Ok((result, before != after, Some(secrets)))
+        });
+        let Ok((result, changed, secrets)) = operation else { return failure(); };
+        if changed { super::mcp_ops::on_mcp_changed(turns); }
+        if let Some(secrets) = secrets { broadcast_secrets(&state, secrets); }
+        result
+    } else {
+        super::secret_ops::request(&state.0, dir, &actor, message, now())
+    }
+}
+
 fn control_mcp(shared: &Shared, dir: &std::path::Path, actor: &str, message: &Message, runtime: &tokio::runtime::Handle, turns: &crate::services::turns::TurnHub) -> nova_proto::ControlMcpResult {
     use serde_json::json;
     let failure = |code: &str, message: &str| nova_proto::ControlMcpResult { ok:false, servers:None, server:None, tools:None, error:Some(nova_proto::ScheduleError { code:code.into(), message:message.into() }) };
@@ -1355,6 +1391,7 @@ fn control_mcp(shared: &Shared, dir: &std::path::Path, actor: &str, message: &Me
             let event = Envelope::new("mcp-changed", "core", None, Message::ControlMcpChanged(nova_proto::ControlMcpChanged { servers }));
             if let Some(guard) = &guard { for control in guard.7.values() { if let Err(error) = control.sender.try_send(event.clone()) { eprintln!("control {}: MCP change dropped: {error}", control.id); } } }
         }
+        if let Some(guard) = &guard { broadcast_secret_snapshot(guard, dir); }
     }
     nova_proto::ControlMcpResult { ok:true, servers, server, tools, error:None }
 }
@@ -3130,6 +3167,18 @@ async fn control_connection(
                             let _ = sender.send(reply).await;
                             return;
                         }
+                        if matches!(&envelope.message, Message::ControlSecretList(_) | Message::ControlSecretUpsert(_) | Message::ControlSecretDelete(_)) {
+                            let message = if minor >= nova_proto::SECRETS_MINOR {
+                                let result = tokio::task::spawn_blocking(move || control_secret(&shared, &email_dir, &id, &envelope.message, &turns)).await.unwrap_or_else(|_| nova_proto::ControlSecretResult { ok:false, secrets:None, secret:None, error:Some(nova_proto::ScheduleError { code:"internal".into(), message:"Operación de secretos fallida".into() }) });
+                                Message::ControlSecretResult(result)
+                            } else {
+                                Message::Error(nova_proto::ErrorPayload { code:nova_proto::ErrorCode::Unsupported, message:"Los secretos requieren la versión 13".into(), r#ref:Some(request_id.clone()) })
+                            };
+                            let reply = Envelope::new("secret-result", "core", Some(request_id), message);
+                            drop(guard); drop(permit);
+                            let _ = sender.send(reply).await;
+                            return;
+                        }
                         if matches!(&envelope.message, Message::ControlMcpList(_) | Message::ControlMcpUpsert(_) | Message::ControlMcpDelete(_) | Message::ControlMcpTest(_)) {
                             let handle = tokio::runtime::Handle::current();
                             let result = tokio::task::spawn_blocking(move || control_mcp(&shared, &email_dir, &id, &envelope.message, &handle, &turns)).await.unwrap_or_else(|_| nova_proto::ControlMcpResult { ok:false, servers:None, server:None, tools:None, error:Some(nova_proto::ScheduleError { code:"internal".into(), message:"Operación MCP fallida".into() }) });
@@ -4269,6 +4318,27 @@ async fn forward_unwritten(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn secret_changes_restart_only_for_changed_remote_resolvability() {
+        use super::*;
+        use crate::{secret_store::{Destination, SecretStore}, storage::{McpInput, McpStore, Store}};
+        use std::collections::BTreeMap;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        SecretStore::new(&store,dir.path()).create("TOKEN","initial",vec![Destination::parse("https://example.com").unwrap()],"actor",1).unwrap();
+        let input = McpInput { id:"one".into(),name:"server".into(),kind:"remote".into(),description:String::new(),enabled:true,command:None,args:vec![],url:Some("https://example.com/mcp".into()),env:BTreeMap::new(),headers:BTreeMap::from([("Authorization".into(),Some("${secret:TOKEN}".into()))]),network:true,binds:vec![],created_at:1,updated_at:1 };
+        McpStore::new(&store,dir.path()).create(&input).unwrap();
+        let shared: Shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT, HashMap::new(), tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
+        for (value, destinations, expected) in [(Some("new-value"), vec!["https://example.com"], false), (None, vec![], true), (None, vec![], false), (None, vec!["https://example.com"], true)] {
+            let restart = Arc::new(Notify::new());
+            let (_tx, clients) = watch::channel(None);
+            let turns = crate::services::turns::TurnHub::new().with_settings(dir.path().into(), restart.clone(), Arc::new(Notify::new()), clients);
+            let message = Message::ControlSecretUpsert(nova_proto::ControlSecretUpsert { create:false, name:"TOKEN".into(), value:value.map(str::to_owned), destinations:destinations.into_iter().map(str::to_owned).collect() });
+            assert!(control_secret(&shared,dir.path(),"tablet",&message,&turns).ok);
+            assert_eq!(tokio::time::timeout(Duration::from_millis(100),restart.notified()).await.is_ok(), expected);
+        }
+    }
+
     #[test]
     fn proxy_resolution_supplies_bare_values_and_marks_use() {
         use crate::{services::secret_store::{Destination,SecretStore},storage::{McpInput,McpStore,Store}};
