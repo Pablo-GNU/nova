@@ -358,7 +358,7 @@ pub(super) mod server {
                     if op == Some(Op::McpRun) {
                         let id = value.get("id").cloned().unwrap_or(Value::Null);
                         let server = value.get("server").and_then(Value::as_str).unwrap_or("");
-                        let server_view = shared.lock().ok().and_then(|guard| crate::storage::McpStore::new(&guard.0, &state_dir).get(server).ok()).filter(|s| s.enabled && s.kind == "local");
+                        let server_view = shared.lock().ok().and_then(|guard| crate::storage::McpStore::new(&guard.0, &state_dir).get(server).ok()).filter(|s| s.enabled && s.kind == "local" && !s.id.is_empty() && s.id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'));
                         let Some(server_view)=server_view else {
                             let _ = write_json(&mut writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":"Servidor MCP desconocido, deshabilitado o no local"}})).await;
                             break;
@@ -368,6 +368,7 @@ pub(super) mod server {
                             break;
                         };
                         if !std::path::Path::new("/usr/bin/bwrap").is_file() {
+                            eprintln!("mcp relay: server {}: sandbox unavailable", server_view.id);
                             let _ = write_json(&mut writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"bwrap no está instalado"}})).await;
                             break;
                         }
@@ -377,11 +378,12 @@ pub(super) mod server {
                             (Ok(executable), Ok(args)) => {
                                 if let Ok(guard)=shared.lock() { record_local_secret_usage(&guard.0,&state_dir,&server_view); }
                                 match super::super::mcp_relay::relay(&executable, &args, &mut reader, &mut writer, shutdown.clone(), &id).await {
-                                    Ok(status) => eprintln!("mcp {server}: {status}"),
-                                    Err(_) => eprintln!("mcp {server}: launch failed"),
+                                    Ok(result) if !result.client_ended => super::super::mcp_relay::log_exit(&server_view.id, &result.status),
+                                    Ok(_) => {},
+                                    Err(_) => eprintln!("mcp relay: server {}: spawn failed", server_view.id),
                                 }
                             }
-                            _ => { let _ = write_json(&mut writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"No se pudo iniciar el servidor MCP"}})).await; }
+                            _ => { eprintln!("mcp relay: server {}: spawn failed", server_view.id); let _ = write_json(&mut writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"No se pudo iniciar el servidor MCP"}})).await; }
                         }
                         break;
                     }

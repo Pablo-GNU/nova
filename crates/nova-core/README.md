@@ -55,7 +55,7 @@ alone is not a sandbox: the brain still runs as the same operating-system user.
 Enabled local MCP servers use `nova --state-dir <state>/brain/ipc mcp-relay <id>`.
 Core starts `nova-core mcp-run` and its bubblewrap sandbox, relaying binary stdio
 through the restricted socket. Server stderr is discarded; at most 32 relays run
-at once. Bubblewrap is required and there is no unsandboxed fallback.
+at once. Bubblewrap is required and there is no unsandboxed fallback. Core logs a value-free server ID and failure category for launcher failures; `mcp-run` exits 125 when bubblewrap is missing.
 
 Direct Control sessions at protocol minor 13 or later can list, create, update and
 delete vault secrets and their approved destinations. Values are write-only; views

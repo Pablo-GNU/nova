@@ -2,6 +2,8 @@
 
 ## MCP server
 
+`nova mcp-relay` returns a nonzero status with a safe diagnostic if core rejects the request or disconnects while stdin remains open. After stdin EOF, the unchanged byte-stream protocol cannot distinguish a normal close from a later core or server failure.
+
 Design and safety details: [Phase 2 design](../../docs/design/phase-2.md).
 
 Run `nova mcp` on the core host as its user, optionally with `--state-dir DIR` to select the core state directory. It serves newline-delimited MCP JSON-RPC on stdin/stdout, keeps diagnostics on stderr, and can start even when core is stopped. The read-only tools are `node_list` (approved or pending), `inventory` (optionally refresh), `fs_list`, `fs_stat`, and `fs_read`. Node IDs may include children such as `win-desktop/wsl`. Reads accept a byte offset and a length up to 1 MiB (default 1 MiB), returning UTF-8 text or base64, the returned byte count as `bytes` and `eof`, inferred from a short read. Results are JSON in MCP text content and structured content; operator failures are tool errors.

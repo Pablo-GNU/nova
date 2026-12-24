@@ -1,10 +1,23 @@
 use std::{io, process::{ExitStatus, Stdio}, time::Duration};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt}, sync::watch};
 
+pub(crate) struct RelayExit { pub status: ExitStatus, pub client_ended: bool }
+
+pub(crate) fn log_exit(server: &str, status: &ExitStatus) {
+    if status.success() { return; }
+    let category = match status.code() {
+        Some(125) => "sandbox unavailable".to_string(),
+        Some(code) => format!("exited early (code {code})"),
+        None => "exited early (signal)".to_string(),
+    };
+    eprintln!("mcp relay: server {server}: {category}");
+}
+
 pub(crate) async fn relay<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     program: &std::path::Path, args: &[String], mut reader: R, mut writer: W,
     mut shutdown: watch::Receiver<bool>, id: &serde_json::Value,
-) -> io::Result<ExitStatus> {
+) -> io::Result<RelayExit> {
+    let mut client_ended = false;
     let mut command = tokio::process::Command::new(program);
     command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).kill_on_drop(true);
     let mut child = match command.spawn() {
@@ -42,6 +55,7 @@ pub(crate) async fn relay<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         tokio::pin!(input, drain, output);
         tokio::select! {
             _ = &mut input => {
+                client_ended = true;
                 let grace = tokio::time::sleep(Duration::from_secs(5));
                 tokio::pin!(grace);
                 tokio::select! {
@@ -55,7 +69,7 @@ pub(crate) async fn relay<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 if !matches!(result, Err(ref e) if e.kind() == io::ErrorKind::TimedOut) {
                     tokio::select! {
                         _ = &mut output => {},
-                        _ = &mut input => { tokio::select! { _ = &mut output => {}, _ = shutdown.changed() => {}, _ = tokio::time::sleep(Duration::from_secs(5)) => {} } },
+                        _ = &mut input => { client_ended = true; tokio::select! { _ = &mut output => {}, _ = shutdown.changed() => {}, _ = tokio::time::sleep(Duration::from_secs(5)) => {} } },
                         _ = child.wait() => { tokio::select! { _ = &mut output => {}, _ = shutdown.changed() => {}, _ = tokio::time::sleep(Duration::from_secs(5)) => {} } },
                         _ = shutdown.changed() => {},
                     }
@@ -66,17 +80,47 @@ pub(crate) async fn relay<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             _ = shutdown.changed() => {},
         }
     }
+    let finished = if !client_ended && !*shutdown.borrow() {
+        match tokio::time::timeout(Duration::from_millis(100), child.wait()).await {
+            Ok(status) => Some(status?),
+            Err(_) => None,
+        }
+    } else { child.try_wait()? };
+    let client_ended = client_ended || *shutdown.borrow() || finished.is_none();
     drop(group);
     let _ = child.start_kill();
     let status = child.wait().await;
     let _ = writer.shutdown().await;
-    status
+    status.map(|status| RelayExit { status, client_ended })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    #[test]
+    fn launcher_exit_logs_safe_category() {
+        const CHILD: &str = "NOVA_RELAY_LOG_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let (client, core) = tokio::io::duplex(8192);
+                let (read, write) = tokio::io::split(core);
+                let (_shutdown, rx) = watch::channel(false);
+                let args = vec!["-c".into(), "printf private-stderr >&2; exit 7".into()];
+                let task = tokio::spawn(async move { relay(std::path::Path::new("/bin/sh"), &args, read, write, rx, &serde_json::json!(1)).await });
+                let (mut reader, _writer) = tokio::io::split(client);
+                let mut bytes = Vec::new(); reader.read_to_end(&mut bytes).await.unwrap();
+                let result = task.await.unwrap().unwrap();
+                assert!(!result.client_ended);
+                log_exit("test-server", &result.status);
+            });
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "daemon::mcp_relay::tests::launcher_exit_logs_safe_category", "--nocapture"]).env(CHILD, "1").output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "mcp relay: server test-server: exited early (code 7)\n");
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn shutdown_kills_process_group() { group_ends(true).await; }

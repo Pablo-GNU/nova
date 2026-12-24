@@ -128,7 +128,12 @@ fn run_mcp(state: &std::path::Path, id: &str) -> Result<i32, Box<dyn std::error:
     let status = std::process::Command::new("/usr/bin/bwrap")
         .args(bwrap_args(&server, &data)?).env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin").env("HOME", "/home/mcp").env("LANG", "C.UTF-8")
-        .envs(&resolved.env).status().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "bwrap no está instalado".to_string() } else { e.to_string() })?;
+        .envs(&resolved.env).status();
+    let status = match status {
+        Ok(status) => status,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => { eprintln!("bwrap no está instalado"); return Ok(125); },
+        Err(error) => return Err(error.into()),
+    };
     #[cfg(unix)]
     { use std::os::unix::process::ExitStatusExt; Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(1))) }
     #[cfg(not(unix))]

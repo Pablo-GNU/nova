@@ -1270,17 +1270,24 @@ fn exec(
 }
 #[cfg(unix)]
 fn mcp_relay(dir: &std::path::Path, server: &str) -> Result<i32, Box<dyn std::error::Error>> {
-    let mut operator = Operator::connect(dir, &serde_json::json!({"id": 1, "op": "mcp.run", "server": server}))?;
-    operator.reader.get_ref().set_read_timeout(None)?;
-    operator.reader.get_ref().set_write_timeout(None)?;
-    let response = operator.read()?;
-    if response["ok"] != true { return Err("invalid operator response".into()); }
-    let mut input_stream = operator.reader.get_ref().try_clone()?;
+    use std::{io::BufRead, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+    let mut operator = Operator::connect(dir, &serde_json::json!({"id": 1, "op": "mcp.run", "server": server})).map_err(|_| "mcp relay: core connection failed")?;
+    operator.reader.get_ref().set_read_timeout(None).map_err(|_| "mcp relay: core connection failed")?;
+    operator.reader.get_ref().set_write_timeout(None).map_err(|_| "mcp relay: core connection failed")?;
+    let mut line = String::new();
+    if operator.reader.read_line(&mut line).map_err(|_| "mcp relay: core handshake failed")? == 0 { return Err("mcp relay: core handshake failed".into()); }
+    let response: serde_json::Value = serde_json::from_str(&line).map_err(|_| "mcp relay: core handshake failed")?;
+    if response["id"] != 1 || !response["ok"].is_boolean() { return Err("mcp relay: core handshake failed".into()); }
+    if response["ok"] == false { return Err("mcp relay: core rejected request".into()); }
+    let mut input_stream = operator.reader.get_ref().try_clone().map_err(|_| "mcp relay: core connection failed")?;
+    let eof = Arc::new(AtomicBool::new(false));
+    let input_eof = eof.clone();
     std::thread::spawn(move || {
-        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut input_stream);
+        if std::io::copy(&mut std::io::stdin().lock(), &mut input_stream).is_ok() { input_eof.store(true, Ordering::Release); }
         let _ = input_stream.shutdown(std::net::Shutdown::Write);
     });
-    std::io::copy(&mut operator.reader, &mut std::io::stdout().lock())?;
+    std::io::copy(&mut operator.reader, &mut std::io::stdout().lock()).map_err(|_| "mcp relay: core connection failed")?;
+    if !eof.load(Ordering::Acquire) { return Err("mcp relay: core closed unexpectedly".into()); }
     Ok(0)
 }
 

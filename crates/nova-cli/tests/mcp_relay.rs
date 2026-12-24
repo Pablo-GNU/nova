@@ -39,5 +39,33 @@ fn relay_reports_refusal_without_stdout() {
     let dir = tempfile::tempdir().unwrap(); let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap();
     let server = thread::spawn(move || { let (mut socket, _) = listener.accept().unwrap(); let mut line = String::new(); BufReader::new(socket.try_clone().unwrap()).read_line(&mut line).unwrap(); socket.write_all(b"{\"id\":1,\"ok\":false,\"error\":{\"code\":\"invalid\",\"message\":\"refused\"}}\n").unwrap(); });
     let output = Command::new(env!("CARGO_BIN_EXE_nova")).args(["mcp-relay", "--state-dir"]).arg(dir.path()).arg("example").output().unwrap(); server.join().unwrap();
-    assert!(!output.status.success()); assert!(output.stdout.is_empty()); assert_eq!(output.stderr, b"invalid: refused\n");
+    assert_eq!(output.status.code(), Some(1)); assert!(output.stdout.is_empty()); assert_eq!(output.stderr, b"mcp relay: core rejected request\n");
+}
+
+#[test]
+fn relay_fails_safely_when_core_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_nova")).arg("--state-dir").arg(dir.path()).args(["mcp-relay", "example"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1)); assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"mcp relay: core connection failed\n");
+}
+
+#[test]
+fn relay_fails_safely_on_bad_handshake() {
+    let dir = tempfile::tempdir().unwrap(); let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap();
+    let server = thread::spawn(move || { let (mut socket, _) = listener.accept().unwrap(); let mut line = String::new(); BufReader::new(socket.try_clone().unwrap()).read_line(&mut line).unwrap(); socket.write_all(b"private-invalid\n").unwrap(); });
+    let output = Command::new(env!("CARGO_BIN_EXE_nova")).arg("--state-dir").arg(dir.path()).args(["mcp-relay", "example"]).output().unwrap(); server.join().unwrap();
+    assert_eq!(output.status.code(), Some(1)); assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"mcp relay: core handshake failed\n");
+}
+
+#[test]
+fn relay_fails_when_core_closes_with_stdin_open() {
+    let dir = tempfile::tempdir().unwrap(); let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap();
+    let server = thread::spawn(move || { let (mut socket, _) = listener.accept().unwrap(); let mut line = String::new(); BufReader::new(socket.try_clone().unwrap()).read_line(&mut line).unwrap(); socket.write_all(b"{\"id\":1,\"ok\":true}\n").unwrap(); });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nova")).arg("--state-dir").arg(dir.path()).args(["mcp-relay", "example"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let input = child.stdin.take().unwrap();
+    let output = child.wait_with_output().unwrap(); drop(input); server.join().unwrap();
+    assert_eq!(output.status.code(), Some(1)); assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"mcp relay: core closed unexpectedly\n");
 }

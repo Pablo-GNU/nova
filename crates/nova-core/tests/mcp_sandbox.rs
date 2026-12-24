@@ -102,5 +102,5 @@ fn missing_bwrap_has_requested_diagnostic() {
     let dir = tempfile::tempdir().unwrap(); let db = Store::open(dir.path().join("core.db")).unwrap();
     McpStore::new(&db, dir.path()).create(&input()).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_nova-core")).args(["mcp-run", "--state-dir"]).arg(dir.path()).args(["--server", "one"]).output().unwrap();
-    assert_eq!(output.status.code(), Some(1)); assert!(output.stdout.is_empty()); assert_eq!(String::from_utf8_lossy(&output.stderr), "bwrap no está instalado\n");
+    assert_eq!(output.status.code(), Some(125)); assert!(output.stdout.is_empty()); assert_eq!(String::from_utf8_lossy(&output.stderr), "bwrap no está instalado\n");
 }
