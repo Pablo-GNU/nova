@@ -11,6 +11,8 @@ pub mod scheduler;
 pub mod schedule_ops;
 pub mod email_ops;
 pub mod mcp_ops;
+#[cfg(unix)]
+mod mcp_relay;
 
 pub(crate) fn is_chunked(write: &nova_proto::FsWrite) -> bool {
     !write.last || write.transfer.is_some()

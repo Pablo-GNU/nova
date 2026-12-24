@@ -24,6 +24,8 @@ pub enum Op {
     Attention,
     #[serde(rename = "brain.ask")]
     BrainAsk,
+    #[serde(rename = "mcp.run")]
+    McpRun,
     #[serde(rename = "speech")]
     Speech,
 }
@@ -219,7 +221,7 @@ pub(super) mod server {
     fn brain_allowed(op: Option<Op>, value: &Value) -> bool {
         let action = value["action"].as_str();
         match op {
-            Some(Op::NodeList | Op::Inventory) => true,
+            Some(Op::NodeList | Op::Inventory | Op::McpRun) => true,
             Some(Op::Fs) => matches!(action, Some("list" | "stat" | "read")),
             Some(Op::Session) => matches!(action, Some("list" | "read" | "open" | "send" | "answer" | "close")),
             Some(Op::Attention) => matches!(action, Some("list" | "resolve" | "dismiss")),
@@ -249,6 +251,7 @@ pub(super) mod server {
         schedule_wake: Arc<tokio::sync::Notify>,
         state_dir: std::path::PathBuf,
         brain_token: String,
+        mcp_relays: Arc<tokio::sync::Semaphore>,
     ) {
         match stream.peer_cred() {
             Ok(cred) if same_uid(cred.uid(), rustix::process::geteuid().as_raw()) => {}
@@ -299,6 +302,35 @@ pub(super) mod server {
                         .is_some_and(|actor| !matches!(actor.as_str(), Some("operator" | "mcp")))
                     {
                         let _ = write_json(&mut writer, &serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"invalid","message":"invalid actor"}})).await;
+                        break;
+                    }
+                    if op == Some(Op::McpRun) {
+                        let id = value.get("id").cloned().unwrap_or(Value::Null);
+                        let server = value.get("server").and_then(Value::as_str).unwrap_or("");
+                        let valid = shared.lock().ok().and_then(|guard| crate::storage::McpStore::new(&guard.0, &state_dir).get(server).ok()).is_some_and(|s| s.enabled && s.kind == "local");
+                        if !valid {
+                            let _ = write_json(&mut writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":"Servidor MCP desconocido, deshabilitado o no local"}})).await;
+                            break;
+                        }
+                        let Ok(_permit) = mcp_relays.try_acquire() else {
+                            let _ = write_json(&mut writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"busy","message":"Demasiados servidores MCP activos"}})).await;
+                            break;
+                        };
+                        if !std::path::Path::new("/usr/bin/bwrap").is_file() {
+                            let _ = write_json(&mut writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"bwrap no está instalado"}})).await;
+                            break;
+                        }
+                        let executable = std::env::current_exe();
+                        let args = super::super::mcp_ops::local_args(&state_dir, server);
+                        match (executable, args) {
+                            (Ok(executable), Ok(args)) => {
+                                match super::super::mcp_relay::relay(&executable, &args, &mut reader, &mut writer, shutdown.clone(), &id).await {
+                                    Ok(status) => eprintln!("mcp {server}: {status}"),
+                                    Err(_) => eprintln!("mcp {server}: launch failed"),
+                                }
+                            }
+                            _ => { let _ = write_json(&mut writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"No se pudo iniciar el servidor MCP"}})).await; }
+                        }
                         break;
                     }
                     if op == Some(Op::Speech) {

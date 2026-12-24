@@ -48,6 +48,11 @@ email and file operations also require the per-start brain token. The full
 operator socket remains available for administration. This socket restriction
 alone is not a sandbox: the brain still runs as the same operating-system user.
 
+Enabled local MCP servers use `nova --state-dir <state>/brain/ipc mcp-relay <id>`.
+Core starts `nova-core mcp-run` and its bubblewrap sandbox, relaying binary stdio
+through the restricted socket. Server stderr is discarded; at most 32 relays run
+at once. Bubblewrap is required and there is no unsandboxed fallback.
+
 Model and thinking settings apply live after the brain becomes idle; successful selections are persisted and reapplied before the brain is published ready on startup. A failed startup application is reported through the options fallback note with the actual current model. Clearing the selection is available offline; selecting a model requires the running brain.
 
 `nova-core brain [--state-dir <dir>] setup` requires system Node.js 22 or newer,

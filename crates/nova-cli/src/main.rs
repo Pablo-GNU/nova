@@ -40,6 +40,11 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Relay a local MCP server through the core operator socket
+    McpRelay {
+        /// Server identifier
+        server: String,
+    },
     /// Transcribe or synthesize speech via the core
     Speech {
         #[command(subcommand)]
@@ -272,6 +277,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         },
     }
     let command = match command {
+        Command::McpRelay { server } => return mcp_relay(&dir, &server),
         Command::Speech { command } => return speech(&dir, command),
         Command::Mcp {
             allow_exec,
@@ -1262,6 +1268,22 @@ fn exec(
         }
     }
 }
+#[cfg(unix)]
+fn mcp_relay(dir: &std::path::Path, server: &str) -> Result<i32, Box<dyn std::error::Error>> {
+    let mut operator = Operator::connect(dir, &serde_json::json!({"id": 1, "op": "mcp.run", "server": server}))?;
+    operator.reader.get_ref().set_read_timeout(None)?;
+    operator.reader.get_ref().set_write_timeout(None)?;
+    let response = operator.read()?;
+    if response["ok"] != true { return Err("invalid operator response".into()); }
+    let mut input_stream = operator.reader.get_ref().try_clone()?;
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut input_stream);
+        let _ = input_stream.shutdown(std::net::Shutdown::Write);
+    });
+    std::io::copy(&mut operator.reader, &mut std::io::stdout().lock())?;
+    Ok(0)
+}
+
 #[cfg(unix)]
 struct Operator {
     reader: std::io::BufReader<std::os::unix::net::UnixStream>,

@@ -1,0 +1,119 @@
+use std::{io, process::{ExitStatus, Stdio}, time::Duration};
+use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt}, sync::watch};
+
+pub(crate) async fn relay<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    program: &std::path::Path, args: &[String], mut reader: R, mut writer: W,
+    mut shutdown: watch::Receiver<bool>, id: &serde_json::Value,
+) -> io::Result<ExitStatus> {
+    let mut command = tokio::process::Command::new(program);
+    command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).kill_on_drop(true);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let response = serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"No se pudo iniciar el servidor MCP"}});
+            let _ = writer.write_all(format!("{response}\n").as_bytes()).await;
+            return Err(error);
+        }
+    };
+    let group = crate::services::mcp_probe::ProcessGroup::new(child.id().unwrap());
+    let response = serde_json::json!({"id":id,"ok":true});
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let sent = writer.write_all(format!("{response}\n").as_bytes()).await;
+    if sent.is_ok() {
+        let input = async { let result = tokio::io::copy(&mut reader, &mut stdin).await; drop(stdin); result };
+        let output = async {
+            let mut buffer = [0u8; 8192];
+            loop { let n = stdout.read(&mut buffer).await?; if n == 0 { return Ok::<(), io::Error>(()); } writer.write_all(&buffer[..n]).await?; writer.flush().await?; }
+        };
+        tokio::pin!(input, output);
+        tokio::select! {
+            _ = &mut input => {
+                tokio::select! { _ = &mut output => {}, _ = child.wait() => { tokio::select! { _ = &mut output => {}, _ = shutdown.changed() => {}, _ = tokio::time::sleep(Duration::from_secs(5)) => {} } }, _ = shutdown.changed() => {}, _ = tokio::time::sleep(Duration::from_secs(5)) => {} }
+            },
+            _ = &mut output => {},
+            _ = child.wait() => { tokio::select! { _ = &mut output => {}, _ = shutdown.changed() => {}, _ = tokio::time::sleep(Duration::from_secs(5)) => {} } },
+            _ = shutdown.changed() => {},
+        }
+    }
+    drop(group);
+    let _ = child.start_kill();
+    let status = child.wait().await;
+    let _ = writer.shutdown().await;
+    status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shutdown_kills_process_group() { group_ends(true).await; }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn disconnect_kills_process_group() { group_ends(false).await; }
+    #[cfg(target_os = "linux")]
+    async fn group_ends(shutdown: bool) {
+        let (client, core) = tokio::io::duplex(8192); let (read, write) = tokio::io::split(core);
+        let (tx, rx) = watch::channel(false);
+        let args = vec!["-c".into(), "sleep 30 & echo $$ $!; wait".into()];
+        let task = tokio::spawn(async move { relay(std::path::Path::new("/bin/sh"), &args, read, write, rx, &serde_json::json!(1)).await });
+        let (r, w) = tokio::io::split(client); let mut r = BufReader::new(r); let mut line = String::new();
+        r.read_line(&mut line).await.unwrap(); line.clear(); r.read_line(&mut line).await.unwrap();
+        let pids: Vec<u32> = line.split_whitespace().map(|s| s.parse().unwrap()).collect(); assert_eq!(pids.len(), 2);
+        if shutdown { tx.send(true).unwrap(); } else { drop(r); drop(w); }
+        tokio::time::timeout(Duration::from_secs(7), task).await.unwrap().unwrap().unwrap();
+        for pid in pids {
+            tokio::time::timeout(Duration::from_secs(2), async { loop { match std::fs::read_to_string(format!("/proc/{pid}/stat")) { Err(_) => break, Ok(s) if s.split_whitespace().nth(2) == Some("Z") => break, _ => tokio::time::sleep(Duration::from_millis(10)).await } } }).await.expect("process still running");
+        }
+    }
+
+    #[tokio::test]
+    async fn child_exit_ends_relay_with_open_client() {
+        let (client, core) = tokio::io::duplex(8192); let (read, write) = tokio::io::split(core);
+        let (_tx, rx) = watch::channel(false); let args = vec!["-c".into(), "printf done".into()];
+        let task = tokio::spawn(async move { relay(std::path::Path::new("/bin/sh"), &args, read, write, rx, &serde_json::json!(1)).await });
+        let (r, _w) = tokio::io::split(client); let mut r = BufReader::new(r); let mut line = String::new(); r.read_line(&mut line).await.unwrap();
+        let mut bytes = Vec::new(); tokio::time::timeout(Duration::from_secs(2), r.read_to_end(&mut bytes)).await.unwrap().unwrap();
+        assert_eq!(bytes, b"done"); task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn buffered_request_bytes_reach_server() {
+        let (mut client, core) = tokio::io::duplex(8192);
+        client.write_all(b"request\n\xff\0payload").await.unwrap(); client.shutdown().await.unwrap();
+        let (read, write) = tokio::io::split(core); let mut read = BufReader::new(read);
+        let mut line = String::new(); read.read_line(&mut line).await.unwrap(); assert_eq!(line, "request\n");
+        let (_tx, rx) = watch::channel(false);
+        let task = tokio::spawn(async move { relay(std::path::Path::new("/bin/cat"), &[], read, write, rx, &serde_json::json!(1)).await });
+        let mut reader = BufReader::new(client); line.clear(); reader.read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true);
+        let mut bytes = Vec::new(); reader.read_to_end(&mut bytes).await.unwrap(); assert_eq!(bytes, b"\xff\0payload"); task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn half_close_delivers_output_and_discards_stderr() {
+        let (client, core) = tokio::io::duplex(8192); let (read, write) = tokio::io::split(core);
+        let (_tx, rx) = watch::channel(false);
+        let args = vec!["-c".into(), "cat >/dev/null; printf result; printf secret >&2".into()];
+        let task = tokio::spawn(async move { relay(std::path::Path::new("/bin/sh"), &args, read, write, rx, &serde_json::json!(1)).await });
+        let (r, mut w) = tokio::io::split(client); let mut r = BufReader::new(r); let mut line = String::new();
+        r.read_line(&mut line).await.unwrap(); assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true);
+        w.write_all(b"data").await.unwrap(); w.shutdown().await.unwrap(); let mut output = Vec::new(); r.read_to_end(&mut output).await.unwrap();
+        assert_eq!(output, b"result"); task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_echoes_large_binary() {
+        let (client, core) = tokio::io::duplex(8192); let (read, write) = tokio::io::split(core);
+        let (_tx, rx) = watch::channel(false);
+        let task = tokio::spawn(async move { relay(std::path::Path::new("/bin/cat"), &[], read, write, rx, &serde_json::json!(1)).await });
+        let (mut client_read, mut client_write) = tokio::io::split(client);
+        let payload: Vec<u8> = (0..1_100_000).map(|i| (i % 256) as u8).collect(); let sent = payload.clone();
+        let send = tokio::spawn(async move { client_write.write_all(&sent).await.unwrap(); client_write.shutdown().await.unwrap(); });
+        let mut reader = BufReader::new(&mut client_read); let mut line = String::new(); reader.read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true);
+        let mut got = Vec::new(); reader.read_to_end(&mut got).await.unwrap(); send.await.unwrap(); assert_eq!(got, payload); task.await.unwrap().unwrap();
+    }
+}

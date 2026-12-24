@@ -43,7 +43,7 @@ pub(crate) fn on_mcp_changed(turns: &crate::services::turns::TurnHub) {
     turns.request_settings_restart();
 }
 
-fn local_args(dir: &Path, id: &str) -> Result<Vec<String>, Error> {
+pub(crate) fn local_args(dir: &Path, id: &str) -> Result<Vec<String>, Error> {
     let dir = dir.to_str().ok_or_else(|| invalid("Ruta de estado inválida"))?;
     Ok(vec!["mcp-run".into(), "--state-dir".into(), dir.into(), "--server".into(), id.into()])
 }

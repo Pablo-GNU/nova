@@ -50,7 +50,11 @@ async fn bounded_line<R: AsyncBufReadExt + Unpin>(r: &mut R, limit: usize, error
 }
 
 #[cfg(unix)]
-struct ProcessGroup(rustix::process::Pid);
+pub(crate) struct ProcessGroup(rustix::process::Pid);
+#[cfg(unix)]
+impl ProcessGroup {
+    pub(crate) fn new(id: u32) -> Self { Self(rustix::process::Pid::from_raw(id as i32).unwrap()) }
+}
 #[cfg(unix)]
 impl Drop for ProcessGroup {
     fn drop(&mut self) { let _ = rustix::process::kill_process_group(self.0, rustix::process::Signal::KILL); }
@@ -64,7 +68,7 @@ pub async fn probe_stdio(program: &str, args: &[String], env: &[(String,String)]
         command.process_group(0);
         let mut child = command.spawn().map_err(|e| ProbeError(format!("No se pudo iniciar el servidor: {e}")))?;
         #[cfg(unix)]
-        let group = ProcessGroup(rustix::process::Pid::from_raw(child.id().unwrap() as i32).unwrap());
+        let group = ProcessGroup::new(child.id().unwrap());
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut stderr = child.stderr.take().unwrap();

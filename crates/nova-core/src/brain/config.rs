@@ -81,12 +81,7 @@ fn write_mcp(env: &BrainEnv, nova: &Path, token: Option<&str>) -> SetupResult<()
                             }
                             let description = format!("[Nova] {}", server.description);
                             let entry = if server.kind == "local" {
-                                let sibling = nova.with_file_name("nova-core");
-                                let command = if sibling.is_file() { Ok(sibling) } else { std::env::current_exe() };
-                                match command {
-                                    Ok(command) => serde_json::json!({"command": command, "args": ["mcp-run", "--state-dir", state, "--server", server.id], "exposure": "deferred", "description": description}),
-                                    Err(_) => { eprintln!("mcp: no se puede determinar el ejecutable"); current.push(server.name.clone()); continue; }
-                                }
+                                serde_json::json!({"command": nova, "args": ["--state-dir", state.join("brain/ipc"), "mcp-relay", server.id], "exposure": "deferred", "description": description})
                             } else if server.kind == "remote" {
                                 match store.resolved(&server.id) {
                                     Ok(resolved) => serde_json::json!({"type": "http", "url": server.url, "headers": resolved.headers, "exposure": "deferred", "description": description}),
@@ -113,8 +108,9 @@ fn owned_entry(entry: &serde_json::Value, state: &Path, listed: bool, server: Op
     if entry.get("description").and_then(|v| v.as_str()).is_some_and(|s| s.starts_with("[Nova] ")) { return true; }
     if !listed { return false; }
     let local = entry.get("args").and_then(|v| v.as_array()).is_some_and(|args| args.len() >= 3 && args[0] == "mcp-run" && args[1] == "--state-dir" && args[2].as_str().is_some_and(|s| Path::new(s) == state));
+    let relay = entry.get("args").and_then(|v| v.as_array()).is_some_and(|args| args.len() >= 4 && args[0] == "--state-dir" && args[1].as_str().is_some_and(|s| Path::new(s) == state.join("brain/ipc")) && args[2] == "mcp-relay");
     let remote = server.is_some_and(|s| s.kind == "remote" && s.url.is_some() && entry.get("type").and_then(|v| v.as_str()) == Some("http") && entry.get("url").and_then(|v| v.as_str()) == s.url.as_deref());
-    local || remote
+    local || relay || remote
 }
 
 fn atomic_write(path: &Path, value: &impl serde::Serialize) -> SetupResult<()> {
@@ -209,7 +205,7 @@ mod mcp_tests {
         let read = || -> serde_json::Value { serde_json::from_slice(&fs::read(&path).unwrap()).unwrap() };
         write_mcp(&env, &nova, None).unwrap(); let first = read();
         assert_eq!(first["mcpServers"]["legacy"]["description"], "[Nova] description");
-        assert_eq!(first["mcpServers"]["legacy"]["command"], std::env::current_exe().unwrap().to_str().unwrap());
+        assert_eq!(first["mcpServers"]["legacy"]["command"], nova.to_str().unwrap());
         assert!(first["mcpServers"].get("removed").is_none()); assert_eq!(first["mcpServers"]["foreign"]["command"], "keep");
         assert_eq!(first["mcpServers"]["remote"]["headers"]["Authorization"], "header-secret");
         fs::write(&sidecar, "[]").unwrap(); write_mcp(&env, &nova, None).unwrap();
@@ -240,8 +236,8 @@ mod mcp_tests {
         let config = read();
         assert_eq!(config["mcpServers"]["collision"]["command"], "foreign");
         assert_eq!(config["mcpServers"]["foreign"]["command"], "keep");
-        assert_eq!(config["mcpServers"]["local"]["args"], serde_json::json!(["mcp-run", "--state-dir", dir.path(), "--server", "one"]));
-        assert_eq!(config["mcpServers"]["local"]["command"], core.to_str().unwrap());
+        assert_eq!(config["mcpServers"]["local"]["args"], serde_json::json!(["--state-dir", dir.path().join("brain/ipc"), "mcp-relay", "one"]));
+        assert_eq!(config["mcpServers"]["local"]["command"], nova.to_str().unwrap());
         assert_eq!(config["mcpServers"]["local"]["description"], "[Nova] description");
         assert_eq!(config["mcpServers"]["remote"]["description"], "[Nova] description");
         assert_eq!(config["mcpServers"]["local"]["exposure"], "deferred");

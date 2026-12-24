@@ -97,6 +97,12 @@ mod listen_tests {
 }
 
 fn run_mcp(state: &std::path::Path, id: &str) -> Result<i32, Box<dyn std::error::Error>> {
+    #[cfg(target_os = "linux")]
+    {
+        let parent = rustix::process::getppid();
+        rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))?;
+        if rustix::process::getppid() != parent { return Err("El proceso principal terminó".into()); }
+    }
     use nova_core::storage::{bwrap_args, McpStore, Store};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;

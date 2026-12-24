@@ -13,6 +13,39 @@ use std::{
 };
 
 #[tokio::test(flavor = "multi_thread")]
+async fn brain_socket_mcp_refuses_missing_server() {
+    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let mut stream = UnixStream::connect(dir.join("brain/ipc/operator.sock")).unwrap();
+    writeln!(stream, "{}", serde_json::json!({"id":1,"op":"mcp.run","server":"missing"})).unwrap();
+    let mut line = String::new(); BufReader::new(stream).read_line(&mut line).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["ok"], false); assert_eq!(reply["error"]["code"], "invalid");
+    assert!(!dir.join("mcp").exists());
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let mcp = nova_core::storage::McpStore::new(&store, &dir);
+    let mut entry = nova_core::storage::McpInput { id:"disabled".into(), name:"disabled".into(), kind:"local".into(), description:"test".into(), enabled:false, command:Some("/bin/cat".into()), args:vec![], url:None, env:Default::default(), headers:Default::default(), network:false, binds:vec![], created_at:1, updated_at:1 };
+    mcp.create(&entry).unwrap(); entry.id = "remote".into(); entry.name = "remote".into(); entry.enabled = true; entry.kind = "remote".into(); entry.command = None; entry.url = Some("https://example.com".into()); mcp.create(&entry).unwrap();
+    for id in ["disabled", "remote"] {
+        let mut stream = UnixStream::connect(dir.join("brain/ipc/operator.sock")).unwrap();
+        writeln!(stream, "{}", serde_json::json!({"id":1,"op":"mcp.run","server":id})).unwrap();
+        let mut line = String::new(); BufReader::new(stream).read_line(&mut line).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap(); assert_eq!(reply["error"]["code"], "invalid");
+    }
+    assert!(!dir.join("mcp").exists());
+    if !std::path::Path::new("/usr/bin/bwrap").is_file() {
+        entry.id = "local".into(); entry.name = "local".into(); entry.kind = "local".into(); entry.command = Some("/bin/cat".into()); entry.url = None; mcp.create(&entry).unwrap();
+        let mut stream = UnixStream::connect(dir.join("brain/ipc/operator.sock")).unwrap();
+        writeln!(stream, "{}", serde_json::json!({"id":1,"op":"mcp.run","server":"local"})).unwrap();
+        let mut line = String::new(); BufReader::new(stream).read_line(&mut line).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["error"]["message"], "bwrap no está instalado");
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn brain_socket_refuses_privileged_operations() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
