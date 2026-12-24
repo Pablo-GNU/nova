@@ -50,6 +50,87 @@ async fn fake_core_push_and_presence() {
         assert!(matches!(email_list.message, Message::ControlEmailAccounts(_)));
         let Event::Message(mcp_list) = session.next().await.unwrap() else { panic!("expected MCP list") };
         assert!(matches!(mcp_list.message, Message::ControlMcpList(_)));
+        let Event::Message(secret_list) = session.next().await.unwrap() else { panic!("expected secret list") };
+        assert!(matches!(secret_list.message, Message::ControlSecretList(_)));
+        let entry = nova_proto::SecretEntry { name: "TOKEN".into(), destinations: vec![], created_at: 1, updated_at: 2, last_used_at: None, used_by: vec![] };
+        let secret_result = |secrets| nova_proto::ControlSecretResult { ok: true, secrets: Some(secrets), secret: None, error: None };
+        let mut secret_updates = client.subscribe_secrets();
+        session.send(&Envelope::new("secret-push", "core", None, Message::ControlSecretChanged(nova_proto::ControlSecretChanged { secrets: vec![entry.clone()] }))).await.unwrap();
+        secret_updates.changed().await.unwrap();
+        session.send(&Envelope::new("secret-stale", "core", Some(secret_list.id), Message::ControlSecretResult(secret_result(vec![])))).await.unwrap();
+        let (listed, ()) = tokio::join!(client.secret_list(), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected secret list") };
+            session.send(&Envelope::new("secret-result", "core", Some(request.id), Message::ControlSecretResult(secret_result(vec![entry.clone()])))).await.unwrap();
+        });
+        assert_eq!(listed.unwrap().secrets.unwrap(), vec![entry.clone()]);
+        assert_eq!(client.secrets_snapshot().secrets, vec![entry.clone()]);
+        let (stale, ()) = tokio::join!(client.secret_list(), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected secret list") };
+            session.send(&Envelope::new("new-secret-push", "core", None, Message::ControlSecretChanged(nova_proto::ControlSecretChanged { secrets: vec![] }))).await.unwrap();
+            session.send(&Envelope::new("stale-secret-list", "core", Some(request.id), Message::ControlSecretResult(secret_result(vec![entry.clone()])))).await.unwrap();
+        });
+        assert!(stale.unwrap().ok);
+        assert!(client.secrets_snapshot().secrets.is_empty());
+        let (updated, ()) = tokio::join!(client.secret_upsert(true, "TOKEN".into(), Some("fake-value".into()), vec![]), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected upsert") };
+            assert!(matches!(request.message, Message::ControlSecretUpsert(_)));
+            session.send(&Envelope::new("secret-result", "core", Some(request.id), Message::ControlSecretResult(secret_result(vec![])))).await.unwrap();
+        });
+        assert!(updated.unwrap().ok);
+        for (value, code, message, expected_code, expected_message) in [
+            (Some("fake-value"), "already_exists", "Ya existe un secreto con ese nombre", "already_exists", "Ya existe un secreto con ese nombre"),
+            (Some("fake-value"), "fake-value", "invalid", "secret_error", "No se pudo guardar el secreto"),
+            (Some("fake-value"), "invalid", "echo fake-value", "secret_error", "No se pudo guardar el secreto"),
+            (None, "already_exists", "Ya existe un secreto con ese nombre", "already_exists", "Ya existe un secreto con ese nombre"),
+            (Some(""), "invalid", "invalid input", "invalid", "invalid input"),
+        ] {
+            let (response, ()) = tokio::join!(client.secret_upsert(true, "TOKEN".into(), value.map(str::to_owned), vec![]), async {
+                let Event::Message(request) = session.next().await.unwrap() else { panic!("expected upsert") };
+                assert!(matches!(request.message, Message::ControlSecretUpsert(_)));
+                let result = nova_proto::ControlSecretResult { ok: false, secrets: None, secret: None, error: Some(nova_proto::ScheduleError { code: code.into(), message: message.into() }) };
+                session.send(&Envelope::new("refused", "core", Some(request.id), Message::ControlSecretResult(result))).await.unwrap();
+            });
+            let response = response.unwrap();
+            assert!(!response.ok);
+            let error = response.error.unwrap();
+            assert_eq!(error.code, expected_code);
+            assert_eq!(error.message, expected_message);
+            if expected_code == "secret_error" { assert!(!format!("{error:?}").contains("fake-value")); }
+        }
+        for (value, message, echoed) in [
+            (Some("fake-value"), "Ya existe un secreto con ese nombre", false),
+            (Some("fake-value"), "echo fake-value", true),
+            (Some("invalid"), "other", true),
+            (None, "Ya existe un secreto con ese nombre", false),
+            (Some(""), "invalid input", false),
+        ] {
+            let (response, ()) = tokio::join!(client.secret_upsert(true, "TOKEN".into(), value.map(str::to_owned), vec![]), async {
+                let Event::Message(request) = session.next().await.unwrap() else { panic!("expected upsert") };
+                session.send(&Envelope::new("refused-error", "core", Some(request.id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Invalid, message: message.into(), r#ref: Some(request.id) }))).await.unwrap();
+            });
+            let error = response.unwrap_err();
+            if echoed {
+                assert_eq!(error, nova_control_core::ClientError::Protocol("No se pudo guardar el secreto".into()));
+                assert!(!error.to_string().contains(value.unwrap()));
+                assert!(!format!("{error:?}").contains(value.unwrap()));
+            } else {
+                assert_eq!(error, nova_control_core::ClientError::Core { code: "invalid".into(), message: message.into() });
+            }
+        }
+        let (failed, ()) = tokio::join!(client.secret_upsert(true, "TOKEN".into(), Some("fake-value".into()), vec![]), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected upsert") };
+            session.send(&Envelope::new("secret-error", "core", Some(request.id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Invalid, message: "fake-value".into(), r#ref: Some(request.id) }))).await.unwrap();
+        });
+        let error = failed.unwrap_err();
+        assert_eq!(error, nova_control_core::ClientError::Protocol("No se pudo guardar el secreto".into()));
+        assert!(!error.to_string().contains("fake-value"));
+        assert!(!format!("{error:?}").contains("fake-value"));
+        let (deleted, ()) = tokio::join!(client.secret_delete("TOKEN"), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected delete") };
+            assert!(matches!(request.message, Message::ControlSecretDelete(_)));
+            session.send(&Envelope::new("secret-result", "core", Some(request.id), Message::ControlSecretResult(secret_result(vec![])))).await.unwrap();
+        });
+        assert!(deleted.unwrap().ok);
         let mcp_server: nova_proto::McpServer = serde_json::from_value(serde_json::json!({"id":"m1","name":"MCP","kind":"remote","description":"","enabled":true,"command":null,"args":[],"url":"https://example.com","env":[],"headers":[{"name":"Authorization","has_value":true}],"network":true,"binds":[],"created_at":1,"updated_at":2})).unwrap();
         let mcp_result = |servers| nova_proto::ControlMcpResult { ok:true, servers:Some(servers), server:None, tools:None, error:None };
         let mut mcp_updates = client.subscribe_mcp();
@@ -252,7 +333,14 @@ async fn fake_core_push_and_presence() {
         assert!(matches!(&cancellation, Event::Message(env) if matches!(env.message, Message::ControlTextCancel(ref c) if c.turn_id == Some(42) && c.r#ref.is_empty()) && env.r#ref.is_none()), "{cancellation:?}");
         client.presence(true).await;
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlPresence(ref p) if p.active)));
-        drop(session);
+        let (pending, ()) = tokio::join!(client.secret_upsert(true, "TOKEN".into(), Some("fake-pending-value".into()), vec![]), async {
+            let Event::Message(request) = session.next().await.unwrap() else { panic!("expected upsert") };
+            assert!(matches!(request.message, Message::ControlSecretUpsert(_)));
+            drop(session);
+        });
+        let error = pending.unwrap_err();
+        assert!(!error.to_string().contains("fake-pending-value"));
+        assert!(!format!("{error:?}").contains("fake-pending-value"));
         let (tcp, _) = tokio::time::timeout(Duration::from_secs(8), listener.accept()).await.unwrap().unwrap();
         let mut reconnected = acceptor.accept(tcp).await.unwrap();
         reconnected.serve_hello(&HelloPolicy::default()).await.unwrap();
@@ -264,6 +352,8 @@ async fn fake_core_push_and_presence() {
         assert!(matches!(email_request.message, Message::ControlEmailAccounts(_)));
         let Event::Message(mcp_request) = reconnected.next().await.unwrap() else { panic!("expected reconnect MCP list") };
         assert!(matches!(mcp_request.message, Message::ControlMcpList(_)));
+        assert!(matches!(reconnected.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlSecretList(_))));
+        assert!(tokio::time::timeout(Duration::from_millis(200), reconnected.next()).await.is_err(), "upsert must not replay");
         mcp_updates.borrow_and_update();
         reconnected.send(&Envelope::new("reconnect-mcp", "core", Some(mcp_request.id), Message::ControlMcpResult(mcp_result(vec![mcp_server.clone()])))).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), mcp_updates.changed()).await.unwrap().unwrap();

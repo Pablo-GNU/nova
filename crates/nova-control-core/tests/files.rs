@@ -46,6 +46,7 @@ async fn file_status_updates_outgoing() {
         assert!(matches!(email_list.message, Message::ControlEmailAccounts(_)));
         let Event::Message(mcp_list) = session.next().await.unwrap() else { panic!("expected MCP list") };
         assert!(matches!(mcp_list.message, Message::ControlMcpList(_)));
+        assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlSecretList(_))));
 
         let target_call = client.file_targets();
         let server = async {
@@ -141,7 +142,7 @@ async fn dropped_upload_is_failed_and_old_terminal_statuses_are_pruned() {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut session = acceptor.accept(tcp).await.unwrap();
         session.serve_hello(&HelloPolicy::default()).await.unwrap();
-        for _ in 0..5 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
+        for _ in 0..6 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
         let source = tmp.path().join("abandoned.txt"); std::fs::write(&source, b"hello").unwrap();
         let to = nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None };
         let id = {
@@ -209,6 +210,7 @@ async fn retry_identity_includes_destination() {
         assert!(matches!(email_list.message, Message::ControlEmailAccounts(_)));
         let Event::Message(mcp_list) = session.next().await.unwrap() else { panic!("expected MCP list") };
         assert!(matches!(mcp_list.message, Message::ControlMcpList(_)));
+        assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlSecretList(_))));
 
 
         let source = tmp.path().join("same.txt");
@@ -263,7 +265,7 @@ async fn uploads_are_concurrent_and_failed_result_gets_new_id() {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut session = acceptor.accept(tcp).await.unwrap();
         session.serve_hello(&HelloPolicy::default()).await.unwrap();
-        for _ in 0..5 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
+        for _ in 0..6 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
         let first = tmp.path().join("first.txt"); let second = tmp.path().join("second.txt");
         std::fs::write(&first, b"").unwrap(); std::fs::write(&second, b"").unwrap();
         let to = nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None };
@@ -341,6 +343,7 @@ async fn upload_600k_in_acknowledged_chunks() {
         assert!(matches!(email_list.message, Message::ControlEmailAccounts(_)));
         let Event::Message(mcp_list) = session.next().await.unwrap() else { panic!("expected MCP list") };
         assert!(matches!(mcp_list.message, Message::ControlMcpList(_)));
+        assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlSecretList(_))));
 
 
         let source = tmp.path().join("document.PDF");
@@ -442,6 +445,7 @@ async fn upload_resumes_after_reconnect() {
         assert!(matches!(email_list.message, Message::ControlEmailAccounts(_)));
         let Event::Message(mcp_list) = session.next().await.unwrap() else { panic!("expected MCP list") };
         assert!(matches!(mcp_list.message, Message::ControlMcpList(_)));
+        assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlSecretList(_))));
 
 
         let source = tmp.path().join("resume.txt"); std::fs::write(&source, vec![0u8; 600 * 1024]).unwrap();
@@ -458,7 +462,7 @@ async fn upload_resumes_after_reconnect() {
             drop(session);
             let (tcp, _) = listener.accept().await.unwrap(); let mut session = acceptor.accept(tcp).await.unwrap();
             session.serve_hello(&HelloPolicy::default()).await.unwrap();
-            for _ in 0..5 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
+            for _ in 0..6 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
             let Event::Message(env) = session.next().await.unwrap() else { panic!("resumed offer") };
             let Message::FileOffer(offer) = env.message else { panic!("resumed offer") }; assert_eq!(offer.transfer_id, id);
             session.send(&Envelope::new("accept2", "core", Some(env.id), Message::FileAccept(nova_proto::FileAccept { transfer_id: id.clone(), offset: 256 * 1024 }))).await.unwrap();
@@ -520,6 +524,7 @@ async fn upload_mime_and_rejections() {
         assert!(matches!(email_list.message, Message::ControlEmailAccounts(_)));
         let Event::Message(mcp_list) = session.next().await.unwrap() else { panic!("expected MCP list") };
         assert!(matches!(mcp_list.message, Message::ControlMcpList(_)));
+        assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlSecretList(_))));
 
 
         let cases = [
@@ -601,6 +606,7 @@ async fn upload_nonzero_bytes_and_failed_result() {
         assert!(matches!(email_list.message, Message::ControlEmailAccounts(_)));
         let Event::Message(mcp_list) = session.next().await.unwrap() else { panic!("expected MCP list") };
         assert!(matches!(mcp_list.message, Message::ControlMcpList(_)));
+        assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlSecretList(_))));
 
 
         let source = tmp.path().join("bytes.bin"); std::fs::write(&source, [0u8, 1, 2, 3, 254, 255, 255]).unwrap();
@@ -651,7 +657,7 @@ async fn receive_published_despite_sidecar_error_and_restart_stale_offer() {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut session = acceptor.accept(tcp).await.unwrap();
         session.serve_hello(&HelloPolicy::default()).await.unwrap();
-        for _ in 0..5 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
+        for _ in 0..6 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
         let hash: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"hello").as_ref().iter().map(|b| format!("{b:02x}")).collect();
         let offer = nova_proto::FileOffer { transfer_id:"publish".into(), name:"hello.txt".into(), size:5, sha256:hash, mime:"text/plain".into(), from:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None }, to:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some("control".into()) }, path:None, conversation:None, session:None, note:None };
         session.send(&Envelope::new("offer", "core", None, Message::FileOffer(offer.clone()))).await.unwrap();
@@ -715,7 +721,7 @@ async fn receive_evicts_idle_and_cleans_old_orphans() {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut session = acceptor.accept(tcp).await.unwrap();
         session.serve_hello(&HelloPolicy::default()).await.unwrap();
-        for _ in 0..5 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
+        for _ in 0..6 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
         tokio::time::pause();
         let hash: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"hello").as_ref().iter().map(|b| format!("{b:02x}")).collect();
         let mut offer = nova_proto::FileOffer { transfer_id:"idle0".into(), name:"hello.txt".into(), size:5, sha256:hash, mime:"text/plain".into(), from:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None }, to:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some("control".into()) }, path:None, conversation:None, session:None, note:None };
@@ -732,7 +738,7 @@ async fn receive_evicts_idle_and_cleans_old_orphans() {
         let (tcp, _) = tokio::time::timeout(Duration::from_secs(20), listener.accept()).await.unwrap().unwrap();
         let mut session = acceptor.accept(tcp).await.unwrap();
         session.serve_hello(&HelloPolicy::default()).await.unwrap();
-        for _ in 0..5 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
+        for _ in 0..6 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
         offer.transfer_id = "new-transfer".into();
         session.send(&Envelope::new("new", "core", None, Message::FileOffer(offer.clone()))).await.unwrap();
         let response = loop { if let Event::Message(env) = session.next().await.unwrap() { if env.r#ref.as_deref() == Some("new") { break env; } } };
@@ -773,7 +779,7 @@ async fn receive_pipelined_chunk_then_done_in_order() {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut session = acceptor.accept(tcp).await.unwrap();
         session.serve_hello(&HelloPolicy::default()).await.unwrap();
-        for _ in 0..5 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
+        for _ in 0..6 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
         let data = vec![0u8; 256 * 1024];
         let hash: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &data).as_ref().iter().map(|b| format!("{b:02x}")).collect();
         let offer = nova_proto::FileOffer { transfer_id:"pipeline".into(), name:"pipeline.bin".into(), size:data.len() as u64, sha256:hash, mime:"application/octet-stream".into(), from:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None }, to:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some("control".into()) }, path:None, conversation:None, session:None, note:None };
@@ -834,6 +840,7 @@ async fn receive_files_verify_and_preserve_existing() {
         assert!(matches!(email_list.message, Message::ControlEmailAccounts(_)));
         let Event::Message(mcp_list) = session.next().await.unwrap() else { panic!("expected MCP list") };
         assert!(matches!(mcp_list.message, Message::ControlMcpList(_)));
+        assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlSecretList(_))));
 
 
         let original = files.join("report.txt");
@@ -928,6 +935,7 @@ async fn receive_without_directory_rejects_offer() {
         assert!(matches!(email_list.message, Message::ControlEmailAccounts(_)));
         let Event::Message(mcp_list) = session.next().await.unwrap() else { panic!("expected MCP list") };
         assert!(matches!(mcp_list.message, Message::ControlMcpList(_)));
+        assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlSecretList(_))));
 
 
         let offer = nova_proto::FileOffer { transfer_id:"disabled".into(), name:"x".into(), size:0, sha256:"0".repeat(64), mime:"text/plain".into(), from:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Core, id:None }, to:nova_proto::FileParty { kind:nova_proto::FilePartyKind::Control, id:Some("control".into()) }, path:Some("/tmp/ignored".into()), conversation:None, session:None, note:None };
@@ -978,6 +986,7 @@ async fn receive_resumes_rejects_bad_chunks_and_cancels() {
         assert!(matches!(email_list.message, Message::ControlEmailAccounts(_)));
         let Event::Message(mcp_list) = session.next().await.unwrap() else { panic!("expected MCP list") };
         assert!(matches!(mcp_list.message, Message::ControlMcpList(_)));
+        assert!(matches!(session.next().await.unwrap(), Event::Message(env) if matches!(env.message, Message::ControlSecretList(_))));
 
 
         let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"hello");
@@ -1010,7 +1019,7 @@ async fn receive_resumes_rejects_bad_chunks_and_cancels() {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut session = acceptor.accept(tcp).await.unwrap();
         session.serve_hello(&HelloPolicy::default()).await.unwrap();
-        for _ in 0..5 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
+        for _ in 0..6 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
         session.send(&Envelope::new("offer2", "core", None, Message::FileOffer(offer.clone()))).await.unwrap();
         assert!(matches!(session.next().await.unwrap(), Event::Message(env) if env.r#ref.as_deref() == Some("offer2") && matches!(env.message, Message::FileAccept(ref a) if a.offset == 2)));
         session.send(&Envelope::new("wrong", "core", None, Message::FileChunk(nova_proto::FileChunk { transfer_id:"resume".into(), offset:0, data:"aGU=".into() }))).await.unwrap();

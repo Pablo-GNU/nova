@@ -32,6 +32,8 @@ pub enum ConnState {
 pub enum ClientError {
     #[error("offline")]
     Offline,
+    #[error("Actualiza core para usar los secretos")]
+    SecretsUnsupported,
     #[error("request timed out")]
     Timeout,
     #[error("core error {code:?}: {message}")]
@@ -40,6 +42,12 @@ pub enum ClientError {
     Protocol(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SecretSnapshot {
+    pub supported: bool,
+    pub secrets: Vec<nova_proto::SecretEntry>,
 }
 
 enum Reply {
@@ -68,6 +76,7 @@ impl Reply {
 fn error_parts(error: ClientError) -> (String, String) {
     match error {
         ClientError::Offline => ("offline".into(), "connection lost".into()),
+        ClientError::SecretsUnsupported => ("unsupported".into(), "Actualiza core para usar los secretos".into()),
         ClientError::Timeout => ("timeout".into(), "request timed out".into()),
         ClientError::Core { code, message } => (code, message),
         ClientError::Protocol(message) => ("protocol".into(), message),
@@ -293,6 +302,7 @@ fn route_voice_frame(f: &nova_proto::Frame, tx: &broadcast::Sender<VoiceEvent>, 
 }
 
 struct Request {
+    epoch: Option<u64>,
     id: Option<String>,
     message: Message,
     reply: Reply,
@@ -384,6 +394,7 @@ pub struct ControlClient {
     schedule: watch::Receiver<Vec<nova_proto::ScheduleTask>>,
     email: watch::Receiver<Vec<nova_proto::EmailAccount>>,
     mcp: watch::Receiver<Vec<nova_proto::McpServer>>,
+    secrets: watch::Receiver<SecretSnapshot>,
     outgoing: Arc<OutgoingState>,
     received_files: watch::Receiver<Vec<crate::ReceivedFile>>,
     chat_push: broadcast::Sender<ChatPush>,
@@ -410,6 +421,10 @@ impl ControlClient {
 
     /// Connect with optional endpoint and incoming-file storage configuration.
     pub async fn connect_with_config(dir: &Path, config: ClientConfig) -> Result<Self, ClientError> {
+        Self::connect_with_minor(dir, config, PROTOCOL_MINOR).await
+    }
+
+    async fn connect_with_minor(dir: &Path, config: ClientConfig, protocol_minor: u64) -> Result<Self, ClientError> {
         // Do not create an identity as a side effect of connect.
         let crate::Status::Paired { id, .. } = crate::status(dir)
             .map_err(|e| ClientError::Protocol(e.to_string()))? else {
@@ -427,7 +442,7 @@ impl ControlClient {
             node_id: creds.node_id.clone(),
             client_version: env!("CARGO_PKG_VERSION").into(),
             protocol_version: PROTOCOL_VERSION,
-            protocol_minor: PROTOCOL_MINOR,
+            protocol_minor,
             os: std::env::consts::OS.into(),
             child_nodes: vec![],
             app: Some("control".into()),
@@ -448,6 +463,7 @@ impl ControlClient {
         let (schedule_tx, schedule) = watch::channel(Vec::new());
         let (email_tx, email) = watch::channel(Vec::new());
         let (mcp_tx, mcp) = watch::channel(Vec::new());
+        let (secrets_tx, secrets) = watch::channel(SecretSnapshot::default());
         let outgoing = OutgoingState::new();
         let outgoing_weak = Arc::downgrade(&outgoing);
         tokio::spawn(async move {
@@ -481,7 +497,7 @@ impl ControlClient {
             cancel_rx,
             state_tx,
             receiver,
-            (attention.clone(), desktop_tx, schedule_tx, email_tx, mcp_tx, outgoing.clone(), chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), brain_model.clone(), presence_rx, voice.clone(), voice_rx, voice_epoch_tx),
+            (attention.clone(), desktop_tx, schedule_tx, email_tx, mcp_tx, secrets_tx, outgoing.clone(), chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), brain_model.clone(), presence_rx, voice.clone(), voice_rx, voice_epoch_tx),
         ));
         Ok(Self {
             device_id,
@@ -494,6 +510,7 @@ impl ControlClient {
             schedule,
             email,
             mcp,
+            secrets,
             outgoing,
             received_files,
             chat_push,
@@ -567,6 +584,7 @@ impl ControlClient {
             reply.fail(ClientError::Offline);
         } else {
             let request = Request {
+                epoch: None,
                 id: Some(id),
                 message: Message::ControlTextInput(nova_proto::ControlTextInput { attachments,
                     text: text.into(),
@@ -941,6 +959,40 @@ impl ControlClient {
     /// Observe the latest status of each outgoing transfer.
     pub fn subscribe_outgoing(&self) -> watch::Receiver<Vec<OutgoingFile>> { self.outgoing.prune(); self.outgoing.tx.subscribe() }
     pub fn outgoing_snapshot(&self) -> Vec<OutgoingFile> { self.outgoing.prune(); self.outgoing.tx.borrow().clone() }
+    /// Observe the negotiated secret capability and its latest snapshot.
+    pub fn subscribe_secrets(&self) -> watch::Receiver<SecretSnapshot> { self.secrets.clone() }
+    pub fn secrets_snapshot(&self) -> SecretSnapshot { self.secrets.borrow().clone() }
+    pub async fn secret_list(&self) -> Result<nova_proto::ControlSecretResult, ClientError> {
+        self.secret_request(Message::ControlSecretList(nova_proto::ControlSecretList {})).await
+    }
+    pub async fn secret_upsert(&self, create: bool, name: String, value: Option<String>, destinations: Vec<String>) -> Result<nova_proto::ControlSecretResult, ClientError> {
+        let submitted = value.clone();
+        let result = self.secret_request(Message::ControlSecretUpsert(nova_proto::ControlSecretUpsert { create, name, value, destinations })).await;
+        let contains_value = |text: &str| submitted.as_deref().is_some_and(|value| !value.is_empty() && text.contains(value));
+        match result {
+            Ok(mut result) => {
+                if result.error.as_ref().is_some_and(|error| contains_value(&error.code) || contains_value(&error.message)) {
+                    result.error = Some(nova_proto::ScheduleError { code: "secret_error".into(), message: "No se pudo guardar el secreto".into() });
+                }
+                Ok(result)
+            }
+            Err(ClientError::Core { ref code, ref message }) if contains_value(code) || contains_value(message) => Err(ClientError::Protocol("No se pudo guardar el secreto".into())),
+            Err(ClientError::Protocol(ref message)) if contains_value(message) => Err(ClientError::Protocol("No se pudo guardar el secreto".into())),
+            other => other,
+        }
+    }
+    pub async fn secret_delete(&self, name: &str) -> Result<nova_proto::ControlSecretResult, ClientError> {
+        self.secret_request(Message::ControlSecretDelete(nova_proto::ControlSecretDelete { name: name.into() })).await
+    }
+    async fn secret_request(&self, message: Message) -> Result<nova_proto::ControlSecretResult, ClientError> {
+        if !matches!(*self.state.borrow(), ConnState::Connected) { return Err(ClientError::Offline); }
+        if !self.secrets.borrow().supported { return Err(ClientError::SecretsUnsupported); }
+        let epoch = (*self.voice_epoch.borrow()).ok_or(ClientError::Offline)?;
+        match self.request_in_epoch(message, Some(epoch)).await? {
+            Message::ControlSecretResult(result) => Ok(result),
+            _ => Err(ClientError::Protocol("unexpected secret reply".into())),
+        }
+    }
     /// Observe MCP servers, refreshed on connect and on changes.
     pub fn subscribe_mcp(&self) -> watch::Receiver<Vec<nova_proto::McpServer>> { self.mcp.clone() }
     pub fn mcp_snapshot(&self) -> Vec<nova_proto::McpServer> { self.mcp.borrow().clone() }
@@ -1192,6 +1244,9 @@ impl ControlClient {
     }
 
     async fn request(&self, message: Message) -> Result<Message, ClientError> {
+        self.request_in_epoch(message, None).await
+    }
+    async fn request_in_epoch(&self, message: Message, epoch: Option<u64>) -> Result<Message, ClientError> {
         if !matches!(*self.state.borrow(), ConnState::Connected) {
             return Err(ClientError::Offline);
         }
@@ -1199,6 +1254,7 @@ impl ControlClient {
         tokio::time::timeout(Duration::from_secs(75), async {
             self.requests
                 .send(Request {
+                    epoch,
                     id: None,
                     message,
                     reply: Reply::Single(tx),
@@ -1541,6 +1597,7 @@ async fn run(
         watch::Sender<Vec<nova_proto::ScheduleTask>>,
         watch::Sender<Vec<nova_proto::EmailAccount>>,
         watch::Sender<Vec<nova_proto::McpServer>>,
+        watch::Sender<SecretSnapshot>,
         Arc<OutgoingState>,
         broadcast::Sender<ChatPush>,
         broadcast::Sender<nova_proto::ControlTurnEvent>,
@@ -1553,7 +1610,7 @@ async fn run(
         watch::Sender<Option<u64>>,
     ),
 ) {
-    let (attention, desktop, schedule, email, mcp, outgoing, chat_push, turns, conversation, settings, brain_model, mut presence_rx, voice, mut voice_rx, voice_epoch) = channels;
+    let (attention, desktop, schedule, email, mcp, secrets, outgoing, chat_push, turns, conversation, settings, brain_model, mut presence_rx, voice, mut voice_rx, voice_epoch) = channels;
     let mut epoch = 0u64;
     let mut attempt = 0u32;
     loop {
@@ -1610,6 +1667,8 @@ async fn run(
             let mut pending: HashMap<String, Reply> = HashMap::new();
             let mut voice_refs = VecDeque::new();
             let mut unmatched_errors = 0u64;
+            // A late or malformed response must not echo a submitted value in diagnostics.
+            let mut secret_sent = false;
             let mut unmatched_last_log: Option<tokio::time::Instant> = None;
             let mut speak_stream = None;
             // Replies must not block the worker while the request queue is full.
@@ -1638,7 +1697,15 @@ async fn run(
             let mcp_sync = Envelope::new(&mcp_sync_id, &hello.node_id, None, Message::ControlMcpList(nova_proto::ControlMcpList {}));
             let mut mcp_generation = 0u64;
             let mut mcp_lists = HashMap::from([(mcp_sync_id.clone(), mcp_generation)]);
-            if session.send(&sync).await.is_ok() && session.send(&desktop_sync).await.is_ok() && session.send(&schedule_sync).await.is_ok() && session.send(&email_sync).await.is_ok() && session.send(&mcp_sync).await.is_ok() {
+            let supported = accepted_minor >= nova_proto::SECRETS_MINOR;
+            let secret_sync_id = if supported { match initial_id(next_id(), &state) { Ok(id) => Some(id), Err(_) => { renewer.disconnected(renewal_now()); return; } } } else { None };
+            let mut secret_generation = 0u64;
+            let mut secret_lists = HashMap::new();
+            if let Some(id) = &secret_sync_id { secret_lists.insert(id.clone(), secret_generation); }
+            let secret_sync = secret_sync_id.as_ref().map(|id| Envelope::new(id, &hello.node_id, None, Message::ControlSecretList(nova_proto::ControlSecretList {})));
+            if session.send(&sync).await.is_ok() && session.send(&desktop_sync).await.is_ok() && session.send(&schedule_sync).await.is_ok() && session.send(&email_sync).await.is_ok() && session.send(&mcp_sync).await.is_ok() && match &secret_sync { Some(sync) => session.send(sync).await.is_ok(), None => true } {
+                if supported { secrets.send_modify(|snapshot| snapshot.supported = true); }
+                else { secrets.send_replace(SecretSnapshot::default()); }
                 let Some(next_epoch) = epoch.checked_add(1) else { renewer.disconnected(renewal_now()); return; };
                 epoch = next_epoch;
                 voice_epoch.send_replace(Some(epoch));
@@ -1715,6 +1782,12 @@ async fn run(
                         req = rx.recv() => match req {
                             None => { renewer.disconnected(renewal_now()); return; },
                             Some(req) if req.reply.is_closed() => {},
+                            Some(req) if accepted_minor < nova_proto::SECRETS_MINOR && matches!(req.message, Message::ControlSecretList(_) | Message::ControlSecretUpsert(_) | Message::ControlSecretDelete(_)) => {
+                                req.reply.fail(ClientError::SecretsUnsupported);
+                            },
+                            Some(req) if req.epoch.is_some_and(|request_epoch| request_epoch != epoch) => {
+                                req.reply.fail(ClientError::Offline);
+                            },
                             Some(req) if accepted_minor < VOICE_MINOR && matches!(req.message, Message::ControlListenStart(_)) => {
                                 req.reply.fail(voice_unsupported());
                             },
@@ -1723,6 +1796,8 @@ async fn run(
                                 if matches!(req.message, Message::ControlScheduleList(_)) { schedule_lists.insert(id.clone(), schedule_generation); }
                                 if matches!(req.message, Message::ControlEmailAccounts(_)) { email_lists.insert(id.clone(), email_generation); }
                                 if matches!(req.message, Message::ControlMcpList(_)) { mcp_lists.insert(id.clone(), mcp_generation); }
+                                if matches!(req.message, Message::ControlSecretList(_)) { secret_lists.insert(id.clone(), secret_generation); }
+                                if matches!(req.message, Message::ControlSecretUpsert(_)) { secret_sent = true; }
                                 let env = Envelope::new(&id, &hello.node_id, None, req.message);
                                 pending.insert(id, req.reply);
                                 if session.send(&env).await.is_err() { break; }
@@ -1740,6 +1815,7 @@ async fn run(
                             schedule_lists.retain(|id, _| id == &schedule_sync_id || pending.contains_key(id));
                             email_lists.retain(|id, _| id == &email_sync_id || pending.contains_key(id));
                             mcp_lists.retain(|id, _| id == &mcp_sync_id || pending.contains_key(id));
+                            secret_lists.retain(|id, _| Some(id) == secret_sync_id.as_ref() || pending.contains_key(id));
                             let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
                             if session.send_heartbeat(ts).await.is_err() { break; }
                         },
@@ -1810,6 +1886,26 @@ async fn run(
                                         });
                                     }
                                     if env.r#ref.is_none() { continue; }
+                                }
+                                if let Message::ControlSecretChanged(change) = &env.message {
+                                    if supported && env.r#ref.is_none() && env.refusal().is_none() {
+                                        secret_generation = secret_generation.wrapping_add(1);
+                                        secrets.send_replace(SecretSnapshot { supported: true, secrets: change.secrets.clone() });
+                                    }
+                                    continue;
+                                }
+                                if let Some(id) = env.r#ref.as_ref() {
+                                    if let Some(generation) = secret_lists.remove(id) {
+                                        if generation == secret_generation && env.refusal().is_none() {
+                                            if let Message::ControlSecretResult(result) = &env.message {
+                                                if result.ok { if let Some(items) = &result.secrets {
+                                                    secret_generation = secret_generation.wrapping_add(1);
+                                                    secrets.send_replace(SecretSnapshot { supported: true, secrets: items.clone() });
+                                                } }
+                                            }
+                                        }
+                                        if Some(id) == secret_sync_id.as_ref() { continue; }
+                                    }
                                 }
                                 if let Message::ControlMcpChanged(change) = &env.message {
                                     if env.r#ref.is_none() && env.refusal().is_none() {
@@ -1883,7 +1979,11 @@ async fn run(
                                 }
                                 if matches!(&env.message, Message::ControlTurnEvent(_)) { route_turn_event(&env, &mut pending, &turns); continue; }
                                 if route_chat_push(&env.message, &chat_push) { continue; }
-                                if env.r#ref.is_none() && matches!(&env.message, Message::Unknown(_)) { eprintln!("ignoring unknown push: {:?}", env.message); continue; }
+                                if env.r#ref.is_none() && matches!(&env.message, Message::Unknown(_)) {
+                                    if secret_sent { eprintln!("ignoring unknown push"); }
+                                    else { eprintln!("ignoring unknown push: {:?}", env.message); }
+                                    continue;
+                                }
                                 if let Some(code) = env.refusal() { if let Some(reply) = env.r#ref.as_ref().and_then(|id| pending.remove(id)) { reply.fail(refusal_error(code)); } continue; }
                                 if env.r#ref.is_some() && !matches!(&env.message, Message::Error(_) | Message::ControlTextReply(nova_proto::ControlTextReply { kind: nova_proto::ControlTextReplyKind::Error, .. }) | Message::ControlAttentionResolveResult(nova_proto::SessionCloseResult { ok: false })) {
                                     successful_reply |= env.r#ref.as_deref() == Some(sync_id.as_str()) && matches!(&env.message, Message::ControlAttentionListResult(_))
@@ -1911,7 +2011,7 @@ async fn run(
                                         unmatched_errors = unmatched_errors.saturating_add(1);
                                         let now = tokio::time::Instant::now();
                                         if unmatched_last_log.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(10)) {
-                                            let message: String = error.message.chars().take(200).flat_map(char::escape_default).collect();
+                                            let message: String = if secret_sent { "redacted".into() } else { error.message.chars().take(200).flat_map(char::escape_default).collect() };
                                             eprintln!("unmatched core error: {}: {} (count={unmatched_errors})", wire_code(error.code), message);
                                             unmatched_last_log = Some(now);
                                         }
@@ -1953,6 +2053,56 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn secret_commands_are_gated_on_minor_twelve() {
+        use nova_link::{Acceptor, CertStatus, Config, HelloPolicy};
+        use nova_pair::{connect, hex, Bundle};
+        use nova_pki::{Ca, PkiKey};
+        use tokio::net::TcpListener;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let tmp = tempfile::tempdir().unwrap();
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+            let ca = Ca::generate(now).unwrap();
+            let key = PkiKey::generate().unwrap();
+            let cert = ca.issue_server(&["127.0.0.1".into()], &key, now).unwrap();
+            let tls = nova_pki::server_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+            let acceptor = Acceptor::new(tls, ca.cert_der().to_vec(), Config::new("core"), Arc::new(|_| CertStatus::Valid));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let path = tmp.path().to_owned();
+            let (tx, rx) = oneshot::channel();
+            let pairing = tokio::spawn(async move { crate::pair(&path, "127.0.0.1:0".parse().unwrap(), "control", |a| { let _ = tx.send(a); }).await.unwrap() });
+            let announcement = rx.await.unwrap();
+            let mut contact = connect(&announcement.endpoint, None).await.unwrap();
+            let csr = contact.fetch_csr().await.unwrap();
+            let cert = ca.issue_client(&csr, "control", App::Control.role(), now).unwrap();
+            let bundle = Bundle { node_id: "control".into(), role: "control".into(), nonce: contact.hello.nonce.clone(), core_addrs: vec![addr.to_string()], ca_cert: hex(ca.cert_der()), client_cert: hex(&cert.der) };
+            contact.send_bundle(&bundle.sign(&ca).unwrap()).await.unwrap();
+            pairing.await.unwrap();
+            let client = ControlClient::connect_with_minor(tmp.path(), ClientConfig { alternative: None, files_dir: None }, 12).await.unwrap();
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut session = acceptor.accept(tcp).await.unwrap();
+            session.serve_hello(&HelloPolicy::default()).await.unwrap();
+            for _ in 0..5 { assert!(matches!(session.next().await.unwrap(), Event::Message(_))); }
+            let mut state = client.connection_state();
+            while !matches!(*state.borrow_and_update(), ConnState::Connected) { state.changed().await.unwrap(); }
+            assert_eq!(client.secrets_snapshot(), SecretSnapshot::default());
+            for result in [client.secret_list().await, client.secret_upsert(true, "TOKEN".into(), Some("fake-value".into()), vec![]).await, client.secret_delete("TOKEN").await] {
+                let error = result.unwrap_err();
+                assert_eq!(error.to_string(), "Actualiza core para usar los secretos");
+                assert!(!format!("{error:?}").contains("fake-value"));
+            }
+            let (result, ()) = tokio::join!(client.mcp_list(), async {
+                let Event::Message(request) = session.next().await.unwrap() else { panic!("expected MCP list") };
+                assert!(matches!(request.message, Message::ControlMcpList(_)));
+                session.send(&Envelope::new("result", "core", Some(request.id), Message::ControlMcpResult(nova_proto::ControlMcpResult { ok: true, servers: Some(vec![]), server: None, tools: None, error: None }))).await.unwrap();
+            });
+            assert!(result.unwrap().ok);
+            assert!(matches!(*state.borrow(), ConnState::Connected));
+            assert!(tokio::time::timeout(Duration::from_millis(200), session.next()).await.is_err());
+        }).await.unwrap();
+    }
 
     #[tokio::test]
     async fn file_worker_recovers_after_handler_panic() {
@@ -2106,7 +2256,7 @@ mod tests {
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
         let (turns, mut events) = broadcast::channel(4);
-        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, mcp: watch::channel(vec![]).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, mcp: watch::channel(vec![]).1, secrets: watch::channel(SecretSnapshot::default()).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let mut stream = client.ask_with_turns("hello", None).await;
         let request = rx.recv().await.unwrap();
         let id = request.id.unwrap();
@@ -2132,6 +2282,7 @@ mod tests {
             schedule: watch::channel(vec![]).1,
             email: watch::channel(vec![]).1,
             mcp: watch::channel(vec![]).1,
+            secrets: watch::channel(SecretSnapshot::default()).1,
             outgoing: OutgoingState::new(),
             received_files: watch::channel(vec![]).1,
             chat_push: broadcast::channel(1).0,
@@ -2299,7 +2450,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1 };
+        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, secrets: watch::channel(SecretSnapshot::default()).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1 };
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
         let new: nova_proto::Value = r#"{"id":"new"}"#.parse().unwrap();
         let old: nova_proto::Value = r#"{"id":"old","messages":[{"role":"user","text":"hi"},{"role":"assistant","text":"hello"}]}"#.parse().unwrap();
@@ -2332,7 +2483,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1 };
+        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, secrets: watch::channel(SecretSnapshot::default()).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1 };
         let id: nova_proto::Value = r#"{"id":"i"}"#.parse().unwrap();
         let switch: nova_proto::Value = r#"{"id":"i","messages":[]}"#.parse().unwrap();
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();

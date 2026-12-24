@@ -8,6 +8,10 @@ promoted only after a later connection accepts it. A refused pending certificate
 Deploy core support for renewal first. Equipment offline until its certificate
 expires must be paired again.
 
+## Secrets API
+
+`secret_list`, `secret_upsert` and `secret_delete` manage write-only secrets on cores negotiating minor 13 or later; `subscribe_secrets` observes capability and snapshot changes. Upserts are never replayed after reconnect.
+
 ## Voice API
 
 Voice requires negotiated protocol minor 9 or later. `listen_start` requests a
