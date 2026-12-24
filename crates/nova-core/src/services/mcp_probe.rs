@@ -136,7 +136,10 @@ pub(crate) async fn connect_typed(url: &str) -> Result<(Endpoint, Box<dyn Io>), 
         let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions().map_err(|_| (ConnectKind::Other, invalid("TLS")))?.with_root_certificates(roots).with_no_client_auth();
         let name = ServerName::try_from(ep.host.clone()).map_err(|_| (ConnectKind::Tls, invalid("TLS")))?;
-        Box::new(TlsConnector::from(Arc::new(config)).connect(name, tcp).await.map_err(|_| (ConnectKind::Tls, ProbeError("No se pudo iniciar el servidor: TLS".into())))?)
+        Box::new(TlsConnector::from(Arc::new(config)).connect(name, tcp).await.map_err(|error| {
+            let kind = if matches!(error.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof) { ConnectKind::Connect } else { ConnectKind::Tls };
+            (kind, ProbeError("No se pudo iniciar el servidor: TLS".into()))
+        })?)
     } else { Box::new(tcp) };
     Ok((ep, stream))
 }

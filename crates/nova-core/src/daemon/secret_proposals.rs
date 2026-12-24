@@ -144,7 +144,7 @@ pub fn propose(store: &Store, dir: &Path, v: &Value, now: i64) -> Result<Value, 
         for name in names { let info=lookup(&vault,&name)?.ok_or_else(||invalid(format!("El secreto {name} no existe")))?; if kind=="destination" && info.destinations.contains(&destination) {return Err(invalid("El destino ya está aprobado"));} if !info.destinations.contains(&destination) && info.destinations.len()>=16 {return Err(invalid("Demasiados destinos"));} secrets.push(Baseline{name,id:info.id,destinations:info.destinations}); }
         let payload=Payload{kind:kind.into(),name,server_id,url,headers,destination,purpose:purpose.into(),secrets};
         if kind=="mcp" {mcp_store::validate(&server_input(&payload,now),dir).map_err(invalid)?;}
-        let open:i64=store.conn.query_row("SELECT count(*) FROM pending_secret_proposals p JOIN attention a ON a.id=p.attention_id WHERE a.resolved_at IS NULL",[],|r|r.get(0))?;
+        let open:i64=store.conn.query_row("SELECT count(*) FROM pending_secret_proposals p JOIN attention a ON a.id=p.attention_id WHERE a.resolved_at IS NULL AND p.expires_at>?1",[now],|r|r.get(0))?;
         if open>=3 {return Err(invalid("Hay demasiadas propuestas pendientes"));}
         let marker=format!("{PREFIX}{}",random_id()?);
         let title=if kind=="mcp" {format!("Nova solicita crear el servidor MCP «{}»",payload.name.as_deref().unwrap_or(""))} else {format!("Nova solicita aprobar un destino para {}",payload.secrets[0].name)};

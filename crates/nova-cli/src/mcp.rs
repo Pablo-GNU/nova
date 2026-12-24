@@ -159,9 +159,11 @@ fn secret_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
     for (key, value) in args { request[key] = value.clone(); }
     let mut operator = super::Operator::connect(dir, &request).map_err(|e| e.to_string())?;
     if name == "http_request" { set_http_read_timeout(operator.reader.get_ref()).map_err(|e| e.to_string())?; }
+    let ambiguous = "No se sabe si la petición se completó. Compruébalo antes de repetirla.";
+    let transport_error = |error: String| if name == "http_request" { ambiguous.to_owned() } else { error };
     let mut line = String::new();
-    if operator.reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 { return Err("core closed the connection".into()); }
-    let mut response: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    if operator.reader.read_line(&mut line).map_err(|e| transport_error(e.to_string()))? == 0 { return Err(transport_error("core closed the connection".into())); }
+    let mut response: Value = serde_json::from_str(&line).map_err(|e| transport_error(e.to_string()))?;
     if response["id"] != 1 { return Err("operator response id mismatch".into()); }
     if let Some(error) = response.get("error").filter(|e| e.is_object()) { return Err(error["message"].as_str().unwrap_or("operator request failed").into()); }
     if response["ok"] != true { return Err("secret request failed".into()); }
@@ -176,6 +178,27 @@ fn set_http_read_timeout(stream: &std::os::unix::net::UnixStream) -> io::Result<
 
 #[cfg(test)]
 mod http_timeout_tests {
+    #[test]
+    fn closed_core_reply_is_ambiguous_only_for_http() {
+        use std::io::BufRead;
+        use std::os::unix::net::UnixListener;
+        for (name, args, expected) in [
+            ("http_request", serde_json::json!({"method":"GET","url":"https://example.com/","headers":{}}), "No se sabe si la petición se completó. Compruébalo antes de repetirla."),
+            ("secret_list", serde_json::json!({}), "core closed the connection"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap();
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                std::io::BufReader::new(stream).read_line(&mut line).unwrap();
+                assert!(!line.is_empty());
+            });
+            assert_eq!(super::secret_call(dir.path(), name, &args).unwrap_err(), expected);
+            server.join().unwrap();
+        }
+    }
+
     #[test]
     fn http_read_timeout_allows_core_deadline_and_margin() {
         let (stream, _) = std::os::unix::net::UnixStream::pair().unwrap();

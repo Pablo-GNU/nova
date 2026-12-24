@@ -13,6 +13,37 @@ use tokio::{
     net::{TcpListener, UnixStream},
 };
 
+#[test]
+fn missing_key_http_logs_safe_category() {
+    if std::env::var_os("NOVA_HTTP_LOG_TEST_CHILD").is_some() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("state");
+            init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+            let db = Store::open(dir.join("core.db")).unwrap();
+            SecretStore::new(&db, &dir).create("TOKEN", "private-value", vec![Destination::parse("https://example.com").unwrap()], "test", 1).unwrap();
+            std::fs::rename(dir.join("secrets.key"), dir.join("saved.key")).unwrap();
+            let core = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+            let mut client = UnixStream::connect(dir.join("operator.sock")).await.unwrap();
+            let request = json!({"id":1,"op":"http.request","method":"GET","url":"https://example.com/","headers":{"Authorization":"${secret:TOKEN}"}});
+            client.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let mut line = String::new();
+            BufReader::new(client).read_line(&mut line).await.unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["error"]["message"], "No se pudo abrir el secreto");
+            core.shutdown().await;
+        });
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "missing_key_http_logs_safe_category", "--nocapture"])
+        .env("NOVA_HTTP_LOG_TEST_CHILD", "1").output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.lines().any(|line| line == "secret vault: http: key missing"), "{stderr}");
+    assert!(!stderr.contains("private-value"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn brain_and_full_socket_success_and_denial() {
     let tmp = tempfile::tempdir().unwrap();
@@ -131,6 +162,39 @@ async fn brain_and_full_socket_success_and_denial() {
         }
     }
     core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn extra_input_and_failed_audit_do_not_prevent_reply() {
+    use std::time::Duration;
+    for fail_audit in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+        let db = Store::open(dir.join("core.db")).unwrap();
+        SecretStore::new(&db, &dir).create("TOKEN", "private-value", vec![Destination::parse(&origin).unwrap()], "test", 1).unwrap();
+        if fail_audit {
+            let raw = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+            raw.execute_batch("CREATE TRIGGER reject_http_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'no'); END;").unwrap();
+        }
+        let core = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        let mut client = UnixStream::connect(dir.join("operator.sock")).await.unwrap();
+        let request = json!({"id":1,"op":"http.request","method":"GET","url":origin,"headers":{"Authorization":"${secret:TOKEN}"}});
+        client.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        let (mut peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+        let mut buf = [0; 4096]; peer.read(&mut buf).await.unwrap();
+        client.write_all(b"ignored extra input\n").await.unwrap();
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(3), BufReader::new(client).read_line(&mut line)).await.unwrap().unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["body"], "ok");
+        assert_eq!(db.list_audit().unwrap().iter().filter(|row| row.action == "secret.http_request").count(), usize::from(!fail_audit));
+        core.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -253,6 +317,40 @@ async fn shared_limit_disconnect_and_shutdown() {
     drop(clients);
 }
 
+#[test]
+fn abandoned_reply_logs_only_shutdown_reason() {
+    if std::env::var_os("NOVA_HTTP_ABANDON_TEST_CHILD").is_some() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("state");
+            init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+            let db = Store::open(dir.join("core.db")).unwrap();
+            SecretStore::new(&db, &dir).create("TOKEN", "private-value", vec![Destination::parse(&origin).unwrap()], "test", 1).unwrap();
+            let core = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+            let mut client = UnixStream::connect(dir.join("operator.sock")).await.unwrap();
+            let request = json!({"id":1,"op":"http.request","method":"GET","url":origin,"headers":{"Authorization":"${secret:TOKEN}"}});
+            client.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096]; peer.read(&mut buf).await.unwrap();
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 262144\r\n\r\n").await.unwrap();
+            peer.write_all(&vec![b'a'; 262144]).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while !db.list_audit().unwrap().iter().any(|r| r.action == "secret.http_request" && r.outcome == "200") { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+            }).await.unwrap();
+            core.shutdown().await;
+            drop(client);
+        });
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "abandoned_reply_logs_only_shutdown_reason", "--nocapture"]).env("NOVA_HTTP_ABANDON_TEST_CHILD", "1").output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(stderr.lines().filter(|line| line.starts_with("secret http: reply abandoned:")).collect::<Vec<_>>(), ["secret http: reply abandoned: shutdown"]);
+    assert!(!stderr.contains("private-value"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn unread_large_replies_do_not_hold_request_permits_or_shutdown() {
     use std::time::Duration;
@@ -337,6 +435,31 @@ async fn cancelled_tls_handshake_does_not_mark_used() {
         }
     }).await.unwrap();
     assert_eq!(db.list_audit().unwrap().iter().filter(|r| r.action == "secret.http_request" && r.outcome == "cancelled").count(), 1);
+    assert_eq!(vault.get("TOKEN").unwrap().last_used_at, None);
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_tls_handshake_is_a_connection_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("https://localhost:{}", listener.local_addr().unwrap().port());
+    let db = Store::open(dir.join("core.db")).unwrap();
+    let vault = SecretStore::new(&db, &dir);
+    vault.create("TOKEN", "private-value", vec![Destination::parse(&origin).unwrap()], "test", 1).unwrap();
+    let core = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let mut client = UnixStream::connect(dir.join("operator.sock")).await.unwrap();
+    let request = json!({"id":1,"op":"http.request","method":"GET","url":origin,"headers":{"Authorization":"${secret:TOKEN}"}});
+    client.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+    let (mut peer, _) = listener.accept().await.unwrap();
+    let mut hello = [0; 4096]; peer.read(&mut hello).await.unwrap();
+    drop(peer);
+    let mut line = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(3), BufReader::new(client).read_line(&mut line)).await.unwrap().unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["error"]["message"], "No se pudo conectar con el destino (conexión rechazada o inaccesible)");
     assert_eq!(vault.get("TOKEN").unwrap().last_used_at, None);
     core.shutdown().await;
 }

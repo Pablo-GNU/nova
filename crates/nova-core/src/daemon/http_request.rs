@@ -153,7 +153,7 @@ pub(crate) fn resolve(
             if e == "Secreto no encontrado" {
                 Refused::Denied(format!("El secreto {name} no existe"))
             } else {
-                Refused::Internal("No se pudo abrir el secreto".into())
+                Refused::Internal(e)
             }
         })?;
         if !info.destinations.contains(&r.origin) {

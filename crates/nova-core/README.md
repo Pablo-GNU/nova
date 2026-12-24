@@ -68,7 +68,8 @@ secret value or change an existing server: it requests either a new remote MCP
 server with secret-reference headers or one destination for one secret. A direct
 Control session on protocol minor 13 or later must approve it; voice, nodes and
 the brain cannot approve. Proposals expire after 24 hours, survive restarts, and
-are cancelled by dismissal or resolution. Control shows the full proposed URL,
+are cancelled by dismissal or resolution. Expired proposals do not count toward
+the three-open-proposal limit even if cleanup has failed. Control shows the full proposed URL,
 headers (each labelled `Cabecera NAME: value`), newly approved destinations and purpose; ntfy publishes only the title. The brain's `secret_list` and `secret_propose` MCP tools require a non-empty `NOVA_BRAIN_TOKEN`; proposals must only be made at the user's request. Secret values must be entered in Control under Ajustes > Secretos, never in conversation, and a proposal remains pending until approved.
 
 MCP header and environment values may contain `${secret:NAME}` references, either
@@ -176,7 +177,7 @@ The local protocol is newline-delimited JSON. Requests may include `actor`, eith
 
 `http.request` is available on both operator sockets. It accepts `method` (GET, HEAD, POST, PUT, PATCH or DELETE), `url`, `headers`, optional UTF-8 `body` (up to 32,768 bytes; not for GET or HEAD), and `timeout_secs` (1–120, default 30). At least one header must reference a vault secret as `${secret:NAME}`; every referenced secret must approve the exact origin and contain at least four bytes. Core supplies transport headers, verifies TLS, does not follow redirects or retry, and permits at most eight requests at once. Responses include status, selected headers, a UTF-8 or base64 body, and a truncation flag; response bodies are limited to 262,144 bytes. Disconnect or shutdown cancels the request. After sending starts, an error does not establish whether the destination completed it; check before retrying. Audit records only actor, secret names, method, origin and outcome.
 
-Before sending, connection failures distinguish DNS, inaccessible or refused connections, and invalid TLS; a deadline before sending has its own timeout message. Compressed responses are refused with the destination's status and a warning that the request was sent; the status is audited. Cancellation marks a secret used only if sending began. Reply writes have a 10-second deadline and stop at shutdown; a separate limit of 16 requests with pending replies bounds retained responses, returning busy when full.
+Before sending, connection failures distinguish DNS, inaccessible or refused connections, and invalid TLS; a deadline before sending has its own timeout message. Compressed responses are refused with the destination's status and a warning that the request was sent; the status is audited. Cancellation marks a secret used only if sending began. Reply writes have a 10-second deadline and stop at shutdown; a separate limit of 16 requests with pending replies bounds retained responses, returning busy when full. Abandoned replies log only the reason. Audit failures are logged and do not prevent delivery of the reply.
 
 Masking covers literal secret values only, not encoded or transformed forms. Approving a destination allows use of everything the key permits at that destination; grant access accordingly.
 

@@ -28,18 +28,18 @@ pub(crate) fn operation_name(message: &Message) -> &'static str {
     match message { Message::ControlSecretList(_) => "list", Message::ControlSecretUpsert(_) => "save", Message::ControlSecretDelete(_) => "delete", _ => "unknown" }
 }
 
-fn error_category(error: &str) -> &'static str {
-    match error {
+pub(crate) fn error_category(error: &str) -> Option<&'static str> {
+    Some(match error {
         "Falta la clave de cifrado; las contraseñas guardadas no se pueden leer" => "key missing",
         "Clave ilegible" | "No se pueden verificar los permisos de la clave" | "La clave tiene permisos inseguros o no es un archivo normal" | "La clave de cifrado está dañada (secrets.key); restaura una copia o bórrala solo si no hay cuentas guardadas" => "key unreadable or invalid",
         "Secreto inválido" | "No se pudo descifrar el secreto" => "stored value cannot be opened",
         "Error leyendo secretos" | "Error guardando secreto" | "Error eliminando secreto" | "Error registrando auditoría" | "Error en transacción de secretos" | "Error de almacenamiento" => "database",
-        _ => "generic",
-    }
+        _ => return None,
+    })
 }
 
 pub(crate) fn log_error(message: &Message, error: &str) {
-    eprintln!("secret vault: {}: {}", operation_name(message), error_category(error));
+    eprintln!("secret vault: {}: {}", operation_name(message), error_category(error).unwrap_or("generic"));
 }
 
 /// Execute a control request; returned views contain neither identifiers nor values.
@@ -108,6 +108,12 @@ mod tests {
     }
 
     #[test]
+    fn unknown_category_is_absent() {
+        assert_eq!(error_category("unknown validation error"), None);
+        assert_eq!(error_category("Clave ilegible"), Some("key unreadable or invalid"));
+    }
+
+    #[test]
     fn categories_are_fixed_and_value_free() {
         for (error, category) in [
             ("Falta la clave de cifrado; las contraseñas guardadas no se pueden leer", "key missing"),
@@ -117,7 +123,7 @@ mod tests {
             ("Error guardando secreto", "database"),
             ("unexpected fake-private-value", "generic"),
         ] {
-            let line = format!("secret vault: save: {}", error_category(error));
+            let line = format!("secret vault: save: {}", error_category(error).unwrap_or("generic"));
             assert_eq!(line, format!("secret vault: save: {category}"));
             assert!(!line.contains("fake-private-value"));
         }

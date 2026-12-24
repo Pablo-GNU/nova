@@ -36,15 +36,13 @@ pub enum Op {
     Speech,
 }
 
-fn secret_storage_log(op: Option<Op>, error: &crate::storage::Error) -> Option<&'static str> {
-    if let crate::storage::Error::InvalidState(message) = error {
-        if !matches!(message.as_str(), "Error de almacenamiento" | "Error leyendo secretos" | "Error guardando secreto" | "Error eliminando secreto" | "Error registrando auditoría" | "Error en transacción de secretos") { return None; }
-    }
-    match op {
-        Some(Op::SecretList) => Some("secret vault: list: database"),
-        Some(Op::SecretPropose) => Some("secret vault: propose: database"),
-        _ => None,
-    }
+fn secret_storage_log(op: Option<Op>, error: &crate::storage::Error) -> Option<String> {
+    let category = match error {
+        crate::storage::Error::InvalidState(message) => super::secret_ops::error_category(message)?,
+        _ => "database",
+    };
+    let operation = match op { Some(Op::SecretList) => "list", Some(Op::SecretPropose) => "propose", _ => return None };
+    Some(format!("secret vault: {operation}: {category}"))
 }
 
 #[cfg(test)]
@@ -54,10 +52,12 @@ mod secret_log_tests {
     #[test]
     fn storage_logs_are_fixed_and_validation_errors_are_not_logged() {
         let database = crate::storage::Error::Sqlite(rusqlite::Error::InvalidQuery);
-        assert_eq!(secret_storage_log(Some(Op::SecretList), &database), Some("secret vault: list: database"));
-        assert_eq!(secret_storage_log(Some(Op::SecretPropose), &database), Some("secret vault: propose: database"));
+        assert_eq!(secret_storage_log(Some(Op::SecretList), &database).as_deref(), Some("secret vault: list: database"));
+        assert_eq!(secret_storage_log(Some(Op::SecretPropose), &database).as_deref(), Some("secret vault: propose: database"));
         let storage = crate::storage::Error::InvalidState("Error de almacenamiento".into());
-        assert_eq!(secret_storage_log(Some(Op::SecretList), &storage), Some("secret vault: list: database"));
+        assert_eq!(secret_storage_log(Some(Op::SecretList), &storage).as_deref(), Some("secret vault: list: database"));
+        let key = crate::storage::Error::InvalidState("Falta la clave de cifrado; las contraseñas guardadas no se pueden leer".into());
+        assert_eq!(secret_storage_log(Some(Op::SecretPropose), &key).as_deref(), Some("secret vault: propose: key missing"));
         let validation = crate::storage::Error::InvalidState("El secreto TOKEN no existe".into());
         assert_eq!(secret_storage_log(Some(Op::SecretPropose), &validation), None);
     }
@@ -530,8 +530,14 @@ pub(super) mod server {
         let id=value.get("id").cloned().unwrap_or(Value::Null);
         let fail=|code:&str,message:&str| serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}});
         async fn write_http_reply(writer: &mut tokio::net::unix::OwnedWriteHalf, value: &Value, shutdown: &mut watch::Receiver<bool>) {
-            if *shutdown.borrow() { return; }
-            tokio::select! { biased; _ = shutdown.changed() => {}, _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}, _ = write_json(writer, value) => {} }
+            let reason = if *shutdown.borrow() { Some("shutdown") } else {
+                tokio::select! { biased;
+                    _ = shutdown.changed() => Some("shutdown"),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => Some("timeout"),
+                    result = write_json(writer, value) => if result.is_err() { Some("write error") } else { None },
+                }
+            };
+            if let Some(reason) = reason { eprintln!("secret http: reply abandoned: {reason}"); }
         }
         let request=match http_request::parse(&value) { Ok(r)=>r,Err(e)=>{let _=write_http_reply(writer,&fail("invalid",&e),shutdown).await;return;} };
         let names:Vec<String>=request.headers.iter().flat_map(|(_,v)|parse_references(v).unwrap_or_default()).filter_map(|part|match part {Part::Reference(n)=>Some(n.to_owned()),_=>None}).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
@@ -546,7 +552,7 @@ pub(super) mod server {
         let Ok(_reply_permit)=replies.try_acquire() else {audit("error",false);let _=write_http_reply(writer,&fail("busy","Demasiadas peticiones en curso"),shutdown).await;return;};
         let Ok(permit)=permits.try_acquire() else {audit("error",false);let _=write_http_reply(writer,&fail("busy","Demasiadas peticiones en curso"),shutdown).await;return;};
         let resolved=match shared.lock() { Ok(guard)=>http_request::resolve(&guard.0,dir,&request), Err(_)=>Err(Refused::Internal("Almacenamiento no disponible".into())) };
-        let resolved=match resolved {Ok(r)=>r,Err(Refused::Denied(message))=>{drop(permit);audit("denied",false);let _=write_http_reply(writer,&fail("denied",&message),shutdown).await;return;},Err(Refused::Internal(message))=>{drop(permit);audit("error",false);let _=write_http_reply(writer,&fail("failed",&message),shutdown).await;return;}};
+        let resolved=match resolved {Ok(r)=>r,Err(Refused::Denied(message))=>{drop(permit);audit("denied",false);let _=write_http_reply(writer,&fail("denied",&message),shutdown).await;return;},Err(Refused::Internal(message))=>{drop(permit);audit("error",false);eprintln!("secret vault: http: {}", super::super::secret_ops::error_category(&message).unwrap_or("generic"));let _=write_http_reply(writer,&fail("failed","No se pudo abrir el secreto"),shutdown).await;return;}};
         let disconnect=async {let mut byte=[0u8;1024];loop {match reader.read(&mut byte).await {Ok(0)|Err(_)=>break,Ok(_)=>{}}}};
         let sent = std::sync::atomic::AtomicBool::new(false);
         let result=tokio::select! { biased; _=shutdown.changed()=>None, _=disconnect=>None, result=http_request::execute(&request,resolved,&sent)=>Some(result) };

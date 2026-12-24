@@ -87,6 +87,19 @@ async fn brain_cancellation_and_proposal_limit() {
 }
 
 #[test]
+fn expired_pending_proposals_do_not_count_toward_limit() {
+    use nova_core::daemon::secret_proposals::propose;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Store::open_in_memory().unwrap();
+    SecretStore::new(&db, tmp.path()).create("TOKEN", "private-value", vec![], "test", 1).unwrap();
+    let proposal = serde_json::json!({"kind":"destination","secret":"TOKEN","destination":"https://example.com","purpose":"Acceso"});
+    for _ in 0..3 { propose(&db, tmp.path(), &proposal, 1).unwrap(); }
+    assert!(propose(&db, tmp.path(), &proposal, 86400).is_err());
+    assert!(propose(&db, tmp.path(), &proposal, 86401).is_ok());
+    assert_eq!(db.list_attention(true).unwrap().len(), 4);
+}
+
+#[test]
 fn durable_proposals_reject_stale_and_double_answers() {
     use nova_core::daemon::secret_proposals::{answer, expire, propose, Outcome};
     let tmp = tempfile::tempdir().unwrap();

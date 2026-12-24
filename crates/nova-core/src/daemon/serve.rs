@@ -1201,7 +1201,13 @@ fn schedule_maintenance(store: &Store, at: i64) -> storage::Result<(usize, Vec<i
     let mut expired = super::schedule_ops::expire_confirmations(store, at)?;
     match super::secret_proposals::expire(store, at) {
         Ok(ids) => expired.extend(ids),
-        Err(_) => eprintln!("secret vault: proposal expiry: database"),
+        Err(error) => {
+            if let storage::Error::Sqlite(rusqlite::Error::SqliteFailure(code, _)) = error {
+                eprintln!("secret vault: proposal expiry: database ({})", code.extended_code & 0xff);
+            } else {
+                eprintln!("secret vault: proposal expiry: database");
+            }
+        }
     }
     Ok((pruned, expired))
 }
