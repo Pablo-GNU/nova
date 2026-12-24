@@ -143,7 +143,8 @@ impl<'a> FileStore<'a> {
     pub fn recover_deliveries(&self) -> Result<(), String> {
         self.store.guard_write().map_err(|e|e.to_string())?;
         self.store.conn.execute("UPDATE file_transfers SET state='received' WHERE state='delivering'", []).map_err(|e|e.to_string())?;
-        self.cleanup_terminal(now())
+        if self.cleanup_terminal(now()).is_err() { eprintln!("attachment recovery: cleanup failed"); }
+        Ok(())
     }
     pub fn pending_deliveries(&self, _now: i64) -> Result<Vec<Transfer>, String> {
         let mut stmt=self.store.conn.prepare("SELECT id FROM file_transfers WHERE state='received' AND to_kind != 'core' ORDER BY created_at,id").map_err(|e|e.to_string())?;
@@ -263,8 +264,17 @@ impl<'a> FileStore<'a> {
                 },
                 Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => {
                     if target.is_link_to(&source, std::ffi::OsStr::new(&filename)).map_err(|e| e.to_string())? {
+                        // Atomically replace only the core-owned source with a separate copy.
+                        // The attachment becomes single-linked while a retryable source remains.
+                        let parent = source.parent().ok_or("source directory unavailable")?;
+                        let name = source.file_name().ok_or("source name unavailable")?;
+                        let bytes = fs::read(&source).map_err(|e| e.to_string())?;
+                        BrainRoot::open(parent).and_then(|root| root.write_atomic(Path::new(name), &bytes, 0o600)).map_err(|e| e.to_string())?;
+                        if let Err(error) = target.open_file(Path::new(&filename)) {
+                            eprintln!("attachment recovery: attachment unavailable");
+                            return Err(error.to_string());
+                        }
                         self.terminal(&t,"delivered","entregado",now(),Some(&dest.to_string_lossy()))?;
-                        target.open_file(Path::new(&filename)).map_err(|e| e.to_string())?;
                         return Ok(Attachment { rel_path:format!("attachments/{conversation}/{filename}"),mime:t.offer.mime,size:t.offer.size,image_b64 });
                     }
                     continue;
@@ -390,6 +400,49 @@ mod tests {
         assert_eq!(transfer.offer.sha256,format!("{:x}",Sha256::digest(b"inside"))); assert_eq!(std::fs::read(s.path_of(&id).unwrap()).unwrap(),b"inside");
         assert!(format!("{:?}",db.list_audit().unwrap()).contains("inside.pdf"));
     }
+    #[test]
+    fn recovery_ignores_cleanup_failures_after_reset() {
+        const CHILD: &str = "NOVA_FILE_RECOVERY_CLEANUP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "services::file_store::tests::recovery_ignores_cleanup_failures_after_reset", "--nocapture"]).env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(String::from_utf8_lossy(&output.stderr), "attachment recovery: cleanup failed\n");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap(); let db = Store::open_in_memory().unwrap(); let store = FileStore::new(&db, d.path());
+        let o = received_file(&store, "pending", b"data"); store.begin_delivery(&o.transfer_id).unwrap();
+        let done = received_file(&store, "finished", b"other"); store.begin_delivery(&done.transfer_id).unwrap(); store.delivered(&done.transfer_id, "destination").unwrap();
+        fs::create_dir(store.path_of(&done.transfer_id).unwrap()).unwrap();
+        store.recover_deliveries().unwrap();
+        assert_eq!(store.get(&o.transfer_id).unwrap().state, "received");
+        assert_eq!(store.get(&done.transfer_id).unwrap().state, "delivered");
+        assert_eq!(fs::read(store.path_of(&o.transfer_id).unwrap()).unwrap(), b"data");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_recovered_attachment_remains_retryable() {
+        const CHILD: &str = "NOVA_ATTACHMENT_RECOVERY_FAILURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "services::file_store::tests::failed_recovered_attachment_remains_retryable", "--nocapture"]).env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(String::from_utf8_lossy(&output.stderr), "attachment recovery: attachment unavailable\n");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap(); let db = Store::open_in_memory().unwrap(); let store = FileStore::new(&db, d.path());
+        let work = d.path().join("work"); let dir = work.join("attachments/chat"); fs::create_dir_all(&dir).unwrap();
+        let mut o = offer(b"image-data"); o.name = "image.png".into(); o.mime = "image/png".into();
+        store.offer(&o, o.from.clone()).unwrap(); store.chunk(&o.transfer_id, 0, &STANDARD.encode(b"image-data")).unwrap(); store.done(&o.transfer_id).unwrap();
+        let source = store.path_of(&o.transfer_id).unwrap(); let dest = dir.join("image.png"); let extra = d.path().join("extra");
+        fs::hard_link(&source, &dest).unwrap(); fs::hard_link(&source, &extra).unwrap();
+        assert_eq!(store.take_attachment(&o.transfer_id, "sender", "chat", &work).unwrap_err(), "Adjunto no válido");
+        assert_eq!(store.get(&o.transfer_id).unwrap().state, "received"); assert_eq!(fs::read(&source).unwrap(), b"image-data");
+        fs::remove_file(extra).unwrap();
+        let attachment = store.take_attachment(&o.transfer_id, "sender", "chat", &work).unwrap();
+        assert_eq!(BrainRoot::open(&work).unwrap().read(Path::new(&attachment.rel_path), 1024).unwrap(), b"image-data");
+        assert_eq!(store.get(&o.transfer_id).unwrap().state, "delivered");
+    }
+
     #[cfg(unix)]
     #[test]
     fn interrupted_attachment_delivery_recovers_both_link_states() {

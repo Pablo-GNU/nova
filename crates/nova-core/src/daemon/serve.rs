@@ -1007,13 +1007,13 @@ async fn start_with_hello_policy_and_announcements(
                     }
                 }
                 while connections.join_next().await.is_some() {}
-                drop(operator);
-                drop(brain_operator);
                 for (path, identity) in [(operator_state_dir.join("operator.sock"), operator_identity), (operator_state_dir.join("brain/ipc/operator.sock"), brain_operator_identity)] {
                     if socket_identity(&path).ok() == Some(identity) {
                         if let Err(error) = std::fs::remove_file(&path) { eprintln!("operator socket cleanup {}: {error}", path.display()); }
                     }
                 }
+                drop(operator);
+                drop(brain_operator);
             });
         }
         let mut retries = JoinSet::new();
@@ -1110,7 +1110,7 @@ async fn start_with_hello_policy_and_announcements(
             eprintln!("timed out waiting for model transactions during shutdown");
         }
         let _ = brain_stop.send(true);
-        if let Some(proxy_task) = proxy_task { shutdown_proxy_after_brain(brain_exit, proxy_stop, proxy_task, deadline).await; }
+        if let Some(proxy_task) = proxy_task { shutdown_proxy_after_brain(brain_exit, proxy_stop, proxy_task).await; }
     });
     Ok(ServeHandle {
         local_addr,
@@ -1160,14 +1160,12 @@ fn socket_identity(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
-async fn shutdown_proxy_after_brain(mut brain: watch::Receiver<Option<crate::brain::client::BrainClient>>, stop: watch::Sender<bool>, mut proxy: JoinHandle<()>, deadline: tokio::time::Instant) {
-    let brain_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(6));
-    if tokio::time::timeout_at(brain_deadline, async { while brain.changed().await.is_ok() {} }).await.is_err() {
+async fn shutdown_proxy_after_brain(mut brain: watch::Receiver<Option<crate::brain::client::BrainClient>>, stop: watch::Sender<bool>, mut proxy: JoinHandle<()>) {
+    if tokio::time::timeout(Duration::from_secs(6), async { while brain.changed().await.is_ok() {} }).await.is_err() {
         eprintln!("timed out waiting for brain shutdown");
     }
     let _ = stop.send(true);
-    let proxy_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(1));
-    if tokio::time::timeout_at(proxy_deadline, &mut proxy).await.is_err() { proxy.abort(); }
+    if tokio::time::timeout(Duration::from_secs(1), &mut proxy).await.is_err() { proxy.abort(); }
 }
 
 #[cfg(unix)]
@@ -4429,7 +4427,8 @@ mod tests {
         let (proxy_stop, proxy_rx) = watch::channel(false);
         let proxy = tokio::spawn(super::super::mcp_proxy::serve(listener, "token".into(), resolve, proxy_rx));
         let (brain_tx, brain_rx) = watch::channel(None::<crate::brain::client::BrainClient>);
-        let shutdown = tokio::spawn(shutdown_proxy_after_brain(brain_rx, proxy_stop, proxy, tokio::time::Instant::now() + Duration::from_secs(10)));
+        assert!(tokio::time::timeout_at(tokio::time::Instant::now() - Duration::from_secs(1), std::future::pending::<()>()).await.is_err());
+        let shutdown = tokio::spawn(shutdown_proxy_after_brain(brain_rx, proxy_stop, proxy));
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
         client.write_all(b"GET /mcp/id HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\n\r\n").await.unwrap();
         let mut response = [0; 4096]; let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut response)).await.unwrap().unwrap();
