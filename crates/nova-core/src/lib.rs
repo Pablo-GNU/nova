@@ -10,7 +10,6 @@ pub mod brain {
     pub mod sandbox;
 
     use std::{
-        ffi::OsStr,
         path::{Path, PathBuf},
         process::Command,
     };
@@ -24,6 +23,7 @@ pub mod brain {
         }
     }
 
+    #[derive(Clone)]
     pub struct BrainEnv {
         pub root: PathBuf,
         bwrap: PathBuf,
@@ -53,15 +53,13 @@ pub mod brain {
         pub fn reconcile_persona(&self, state: &Path) -> std::io::Result<()> {
             crate::services::settings::reconcile(state, self)
         }
-        pub fn command<I, S>(&self, args: I) -> Command
-        where
-            I: IntoIterator<Item = S>,
-            S: AsRef<OsStr>,
-        {
-            let mut command = Command::new(self.launcher());
-            command.args(args);
-            self.configure(&mut command);
-            command
+        #[doc(hidden)]
+        pub fn prepare_root(&self) -> std::io::Result<()> {
+            let state = self.root.parent().and_then(Path::parent).ok_or_else(|| std::io::Error::other("brain root has no state directory"))?;
+            std::fs::create_dir_all(state)?;
+            let root = crate::brain_fs::BrainRoot::open(&state.canonicalize()?)?;
+            root.private_dir(Path::new("brain/root"))?;
+            Ok(())
         }
         pub fn configure(&self, command: &mut Command) {
             command.env_clear();

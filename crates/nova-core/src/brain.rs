@@ -126,7 +126,38 @@ mod install {
 #[cfg(test)]
 use install::*;
 
-use nova_core::brain::{config::configure, retry_busy, BrainEnv};
+use nova_core::brain::{config::configure, retry_busy, sandbox::{self, Mode, Mounts}, BrainEnv};
+
+fn operator_command(env: &BrainEnv, nova: &Path, args: &[OsString]) -> Result<Command, sandbox::SandboxError> {
+    let mut mounts = Mounts::default();
+    if nova.is_file() { mounts.read_only.push(nova.to_path_buf()); }
+    let brain = env.root.parent().expect("brain root has parent");
+    let prompt = brain.join("system.md");
+    if prompt.is_file() { mounts.read_only.push(prompt); }
+    let ipc = brain.join("ipc");
+    if ipc.is_dir() { mounts.read_only.push(ipc); }
+    let work = env.root.join("work");
+    let cwd = if work.is_dir() { work.as_path() } else { env.root.as_path() };
+    sandbox::command(env, Mode::Operator, &env.launcher(), args, cwd, &mounts)
+}
+
+fn driver_command(env: &BrainEnv, node: &Path, driver: &Path, scripts: &Path) -> SetupResult<Command> {
+    let mounts = Mounts { read_only: vec![node.to_path_buf(), driver.to_path_buf(), scripts.parent().ok_or("scripts directory has no parent")?.to_path_buf()], read_write: vec![] };
+    let args = [driver.as_os_str().to_os_string(), scripts.as_os_str().to_os_string(), GENTLE_SHELL_VERSION.into()];
+    let mut command = sandbox::command(env, Mode::Operator, node, &args, &env.root, &mounts)?;
+    if let Some(dir) = node.parent().filter(|p| p.is_absolute()) {
+        command.env("PATH", std::env::join_paths([dir, Path::new("/usr/bin"), Path::new("/bin")])?);
+    }
+    command.stdin(std::process::Stdio::null());
+    Ok(command)
+}
+
+fn setup_probe(env: &BrainEnv) -> SetupResult<()> {
+    let mut probe = env.clone();
+    probe.root = PathBuf::from("/tmp");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(sandbox::check(&probe)).map_err(|error| format!("bubblewrap must be installed on the host: {error}").into())
+}
 
 #[allow(dead_code)]
 struct Programs {
@@ -212,11 +243,10 @@ fn fetch_installer_with_integrity(
         .parent()
         .ok_or("brain root has no parent")?
         .join("tmp");
-    for dir in [&env.root, &tmp] {
-        fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
+    env.prepare_root()?;
+    fs::create_dir_all(&tmp)?;
+    #[cfg(unix)]
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))?;
     let archive = tmp.join(format!("gentle-pi-{GENTLE_SHELL_VERSION}.tgz"));
     let status = retry_busy(|| {
         Command::new(&programs.curl)
@@ -304,10 +334,11 @@ fn setup_with(
     nova: &Path,
 ) -> SetupResult<bool> {
     use std::{fs, process::Stdio};
+    setup_probe(env)?;
+    env.prepare_root()?;
     node_version_ok(programs)?;
     let already = env.launcher().is_file()
-        && retry_busy(|| env.command(["--version", "--json"]).output())
-            .ok()
+        && operator_command(env, nova, &["--version".into(), "--json".into()]).ok().and_then(|mut command| retry_busy(|| command.output()).ok())
             .is_some_and(|o| {
                 o.status.success()
                     && serde_json::from_slice::<serde_json::Value>(&o.stdout)
@@ -332,13 +363,7 @@ fn setup_with(
             &driver,
             include_str!("../../../deploy/brain/bundled-driver.mjs"),
         )?;
-        let mut cmd = Command::new(&programs.node);
-        env.configure(&mut cmd);
-        if let Some(dir) = programs.node.parent().filter(|p| p.is_absolute()) {
-            let path = std::env::join_paths([dir, Path::new("/usr/bin"), Path::new("/bin")])?;
-            cmd.env("PATH", path);
-        }
-        cmd.arg(&driver).arg(scripts).arg(GENTLE_SHELL_VERSION).stdin(Stdio::null());
+        let mut cmd = driver_command(env, &programs.node, &driver, &scripts)?;
         let output =
             retry_busy(|| cmd.output()).map_err(|e| spawn_error("node", "installer driver", e))?;
         let mut last_failure = None;
@@ -367,7 +392,8 @@ fn setup_with(
         }
     }
     if !complete {
-        let status = retry_busy(|| env.command(["setup"]).stdin(Stdio::null()).status())
+        let mut command = operator_command(env, nova, &["setup".into()])?;
+        let status = retry_busy(|| command.stdin(Stdio::null()).status())
             .map_err(|e| spawn_error("gentle-shell", "setup", e))?;
         if !status.success() {
             return Err(format!("gentle-shell setup failed: {status}").into());
@@ -393,7 +419,10 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<i32, Box<dyn std::error::E
     } else {
         std::env::current_dir()?.join(state)
     };
-    let env = BrainEnv::new(&state);
+    run_with_env(BrainEnv::new(&state), args)
+}
+
+fn run_with_env(env: BrainEnv, args: &[OsString]) -> Result<i32, Box<dyn std::error::Error>> {
     let first = args.first().map(OsString::as_os_str);
     if first == Some(OsStr::new("setup")) {
         let node = match &args[1..] {
@@ -412,7 +441,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<i32, Box<dyn std::error::E
         } else {
             println!("brain set up: gentleShell {GENTLE_SHELL_VERSION}");
         }
-        if let Ok(output) = retry_busy(|| env.command(["--version", "--json"]).output()) {
+        if let Ok(output) = operator_command(&env, &nova, &["--version".into(), "--json".into()]).and_then(|mut command| retry_busy(|| command.output()).map_err(sandbox::SandboxError::Io)) {
             if output.status.success() {
                 print!("{}", String::from_utf8_lossy(&output.stdout));
             }
@@ -444,9 +473,12 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<i32, Box<dyn std::error::E
     } else {
         args.to_vec()
     };
-    Ok(retry_busy(|| env.command(&forwarded).status())?
-        .code()
-        .unwrap_or(1))
+    let nova = std::env::current_exe()?.with_file_name("nova");
+    let mut command = match operator_command(&env, &nova, &forwarded) {
+        Ok(command) => command,
+        Err(error) => { eprintln!("{error}"); return Ok(1); }
+    };
+    Ok(retry_busy(|| command.status())?.code().unwrap_or(1))
 }
 
 #[cfg(test)]
@@ -509,6 +541,12 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn test_env(dir: &Path) -> BrainEnv {
+        let bwrap = fake(dir, "fake-bwrap", "while [ $# -gt 0 ]; do case \"$1\" in --chdir) cd \"$2\" || exit 1; shift 2 ;; --) shift; exec \"$@\" ;; *) shift ;; esac; done\nexit 1");
+        BrainEnv::new(dir).with_bwrap(bwrap)
+    }
+
+    #[cfg(unix)]
     #[test]
     fn fetch_checks_integrity_entries_and_extracts() {
         use base64::{engine::general_purpose::STANDARD, Engine};
@@ -565,10 +603,106 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn missing_bwrap_prevents_setup_writes_and_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let env = BrainEnv::new(&state).with_bwrap(dir.path().join("missing-bwrap"));
+        let marker = dir.path().join("downloaded");
+        let programs = Programs { curl: fake(dir.path(), "curl", &format!("touch '{}'; exit 1", marker.display())), node: fake(dir.path(), "node", "echo v22.0.0"), ..Programs::default() };
+        let error = setup_with(&env, &programs, INSTALLER_INTEGRITY, &dir.path().join("nova")).unwrap_err().to_string();
+        assert!(error.contains("bubblewrap"), "{error}");
+        assert!(!marker.exists());
+        assert!(!state.exists());
+        let failing = fake(dir.path(), "failed-bwrap", "echo namespace-failed >&2; exit 1");
+        let env = env.with_bwrap(failing);
+        let error = setup_with(&env, &programs, INSTALLER_INTEGRITY, &dir.path().join("nova")).unwrap_err().to_string();
+        assert!(error.contains("bubblewrap must be installed on the host"), "{error}");
+        assert!(!marker.exists());
+        assert!(!state.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_refuses_symlink_root_without_touching_target() {
+        use std::{fs, os::unix::fs::symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path());
+        fs::create_dir(dir.path().join("brain")).unwrap();
+        let outside = dir.path().join("outside"); fs::create_dir(&outside).unwrap();
+        symlink(&outside, &env.root).unwrap();
+        let programs = Programs { node: fake(dir.path(), "node", "echo v22.0.0"), ..Programs::default() };
+        assert!(setup_with(&env, &programs, INSTALLER_INTEGRITY, &dir.path().join("nova")).is_err());
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_missing_bwrap_returns_one_and_diagnostic() {
+        const CHILD: &str = "NOVA_TEST_STATUS_BWRAP_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let env = BrainEnv::new(dir.path()).with_bwrap(dir.path().join("missing"));
+            std::fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+            write_script(&env.launcher(), "exit 7");
+            assert_eq!(run_with_env(env, &["status".into()]).unwrap(), 1);
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "brain::tests::status_missing_bwrap_returns_one_and_diagnostic", "--nocapture"]).env(CHILD, "1").output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stderr, b"bubblewrap is not installed at /usr/bin/bwrap\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operator_launcher_preserves_arguments_environment_and_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path());
+        std::fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+        write_script(&env.launcher(), "printf '%s\\n' \"$@\" \"PATH=$PATH\" \"HOME=$HOME\" \"POLICY=$ENGRAM_STARTUP_POLICY\" \"DATA=$ENGRAM_DATA_DIR\" \"LEAK=${NOVA_TEST_SECRET-unset}\"\nexit 7");
+        let args = ["install".into(), "npm:foo".into(), "--force".into()];
+        let output = operator_command(&env, &dir.path().join("nova"), &args).unwrap().output().unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert!(output.stderr.is_empty());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("install\nnpm:foo\n--force\nPATH=/usr/bin:/bin\nHOME={}\nPOLICY=disabled\nDATA={}/.engram-brain\nLEAK=unset\n", env.root.display(), env.root.display()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operator_and_driver_mount_only_expected_paths() {
+        use std::{ffi::OsStr, fs};
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = fake(dir.path(), "recorder", "printf '%s\\n' \"$@\" > \"$HOME/bwrap-args\"\nexit 0");
+        let env = BrainEnv::new(dir.path()).with_bwrap(recorder);
+        env.prepare_root().unwrap();
+        let nova = dir.path().join("nova"); fs::write(&nova, "").unwrap();
+        let node = dir.path().join("node"); fs::write(&node, "").unwrap();
+        let brain = env.root.parent().unwrap();
+        let prompt = brain.join("system.md"); fs::write(&prompt, "").unwrap();
+        let ipc = brain.join("ipc"); fs::create_dir(&ipc).unwrap();
+        let driver = brain.join("driver.mjs"); fs::write(&driver, "").unwrap();
+        let package = brain.join("tmp/package"); let scripts = package.join("scripts"); fs::create_dir_all(&scripts).unwrap();
+        for (mut command, expected) in [(operator_command(&env, &nova, &[]).unwrap(), vec![nova, prompt, ipc]), (driver_command(&env, &node, &driver, &scripts).unwrap(), vec![node, driver, package])] {
+            let args: Vec<_> = command.get_args().collect();
+            assert!(!args.contains(&OsStr::new("--new-session")));
+            let binds: Vec<_> = args.windows(3).filter(|a| a[0] == "--bind").collect();
+            assert_eq!(binds.len(), 1);
+            assert_eq!(binds[0], [OsStr::new("--bind"), env.root.canonicalize().unwrap().as_os_str(), env.root.as_os_str()]);
+            for path in expected { assert!(args.windows(3).any(|a| a == [OsStr::new("--ro-bind"), path.canonicalize().unwrap().as_os_str(), path.as_os_str()])); }
+            let system_binds = ["/bin", "/lib", "/lib64", "/sbin"].iter().filter(|p| fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink())).count();
+            assert_eq!(args.iter().filter(|arg| **arg == "--ro-bind").count(), 4 + system_binds);
+            let expected: Vec<_> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            assert!(command.status().unwrap().success());
+            let recorded = fs::read_to_string(env.root.join("bwrap-args")).unwrap();
+            assert_eq!(recorded.lines().collect::<Vec<_>>(), expected.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn old_installation_is_reinstalled_by_setup() {
         use std::fs;
         let d = tempfile::tempdir().unwrap();
-        let env = BrainEnv::new(d.path());
+        let env = test_env(d.path());
         let launcher = env.launcher();
         fs::create_dir_all(launcher.parent().unwrap()).unwrap();
         write_script(&launcher, "echo '{\"gentleShell\":\"5.3.0\"}'");
@@ -625,7 +759,7 @@ mod tests {
         use sha2::{Digest, Sha512};
         use std::{fs, os::unix::fs::PermissionsExt};
         let d = tempfile::tempdir().unwrap();
-        let env = BrainEnv::new(d.path());
+        let env = test_env(d.path());
         let marker = d.path().join("called");
         let curl = fake(
             d.path(),
@@ -835,32 +969,28 @@ mod tests {
         assert!(node_artifact("other").is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn commands_use_private_paths_and_exact_arguments() {
-        let env = BrainEnv::new(Path::new("/state"));
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path());
+        std::fs::create_dir_all(&env.root).unwrap();
         for args in [
             vec![],
             vec!["update"],
             vec!["install", "npm:foo"],
             vec!["--version", "--json"],
         ] {
-            let command = env.command(&args);
-            assert_eq!(
-                command.get_program(),
-                OsStr::new("/state/brain/root/.gentle-shell/bin/gentle-shell")
-            );
-            let actual: Vec<_> = command.get_args().collect();
-            let expected: Vec<_> = args.into_iter().map(OsStr::new).collect();
-            assert_eq!(actual, expected);
+            let expected: Vec<OsString> = args.into_iter().map(Into::into).collect();
+            let command = operator_command(&env, &dir.path().join("nova"), &expected).unwrap();
+            let actual: Vec<_> = command.get_args().skip_while(|arg| *arg != "--").skip(1).collect();
+            assert_eq!(actual[0], env.launcher().as_os_str());
+            assert_eq!(&actual[1..], expected.iter().map(OsString::as_os_str).collect::<Vec<_>>());
             let vars: std::collections::HashMap<_, _> = command.get_envs().collect();
-            for (key, value) in [
-                ("PATH", "/usr/bin:/bin"),
-                ("HOME", "/state/brain/root"),
-                ("ENGRAM_STARTUP_POLICY", "disabled"),
-                ("ENGRAM_DATA_DIR", "/state/brain/root/.engram-brain"),
-            ] {
-                assert_eq!(vars.get(OsStr::new(key)), Some(&Some(OsStr::new(value))));
-            }
+            assert_eq!(vars.get(OsStr::new("HOME")), Some(&Some(env.root.as_os_str())));
+            assert_eq!(vars.get(OsStr::new("PATH")), Some(&Some(OsStr::new("/usr/bin:/bin"))));
+            assert_eq!(vars.get(OsStr::new("ENGRAM_STARTUP_POLICY")), Some(&Some(OsStr::new("disabled"))));
+            assert_eq!(vars.get(OsStr::new("ENGRAM_DATA_DIR")), Some(&Some(env.root.join(".engram-brain").as_os_str())));
         }
     }
 }

@@ -1,4 +1,21 @@
-use std::process::Command;
+use std::{path::PathBuf, process::Command};
+
+fn binary() -> PathBuf {
+    std::env::var_os("NOVA_TEST_CORE_BIN").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_nova-core")))
+}
+
+fn bwrap_available() -> bool {
+    use nova_core::brain::{BrainEnv, sandbox::{command, Mode, Mounts}};
+    if !std::path::Path::new("/usr/bin/bwrap").is_file() { eprintln!("skipped: /usr/bin/bwrap unavailable"); return false; }
+    let tmp = tempfile::tempdir().unwrap();
+    let env = BrainEnv::new(tmp.path());
+    std::fs::create_dir_all(&env.root).unwrap();
+    let output = command(&env, Mode::Daemon, std::path::Path::new("/bin/sh"), &["-c".into(), "true".into()], &env.root, &Mounts::default()).unwrap().output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("Operation not permitted") || stderr.contains("No permissions to create new namespace") { eprintln!("skipped: bubblewrap namespaces unavailable: {stderr}"); return false; }
+    assert!(output.status.success(), "bubblewrap probe: {stderr}");
+    true
+}
 
 #[cfg(unix)]
 fn write_script(path: &std::path::Path, body: &str) {
@@ -86,6 +103,7 @@ fn configure_refreshes_brain_routing_guidance() {
 #[cfg(unix)]
 #[test]
 fn setup_resolves_node_and_reports_spawn_errors() {
+    if !bwrap_available() { return; }
     use std::fs;
     let tmp = tempfile::tempdir().unwrap();
     let path_dir = tmp.path().join("path");
@@ -168,6 +186,7 @@ fn brain_status_and_passthrough_without_setup() {
 #[cfg(unix)]
 #[test]
 fn launcher_receives_arguments_and_isolated_environment() {
+    if !bwrap_available() { return; }
     use std::fs;
     let state = tempfile::tempdir().unwrap();
     let brain = state.path().join("brain/root");
@@ -175,7 +194,7 @@ fn launcher_receives_arguments_and_isolated_environment() {
     fs::create_dir_all(&bin).unwrap();
     let launcher = bin.join("gentle-shell");
     write_script(&launcher, "#!/bin/sh\nprintf '%s\\n' \"$@\" \"PATH=$PATH\" \"HOME=$HOME\" \"POLICY=$ENGRAM_STARTUP_POLICY\" \"DATA=$ENGRAM_DATA_DIR\" \"LEAK=${NOVA_TEST_SECRET-unset}\"\nexit 7\n");
-    let out = Command::new(env!("CARGO_BIN_EXE_nova-core"))
+    let out = Command::new(binary())
         .args(["brain", "--state-dir"])
         .arg(state.path())
         .args(["install", "npm:foo", "--force"])
@@ -192,7 +211,7 @@ fn launcher_receives_arguments_and_isolated_environment() {
         (vec!["status"], "--version\n--json"),
         (vec!["--version", "--json"], "--version\n--json"),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_nova-core"))
+        let output = Command::new(binary())
             .args(["brain", "--state-dir"])
             .arg(state.path())
             .args(input)
