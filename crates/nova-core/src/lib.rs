@@ -1,6 +1,8 @@
 //! nova-core: storage (phase 1, design §7 and §5).
 #![forbid(unsafe_code)]
 
+pub(crate) mod brain_fs;
+
 pub mod brain {
     pub mod client;
     pub mod config;
@@ -24,8 +26,12 @@ pub mod brain {
         pub fn launcher(&self) -> PathBuf {
             self.root.join(".gentle-shell/bin/gentle-shell")
         }
+        pub(crate) fn persona_relative_paths() -> [&'static Path; 2] {
+            [Path::new(".gentle-shell/config/gentle-ai/persona.json"), Path::new("work/.pi/gentle-ai/persona.json")]
+        }
         pub fn persona_paths(&self) -> (PathBuf, PathBuf) {
-            (self.root.join(".gentle-shell/config/gentle-ai/persona.json"), self.root.join("work/.pi/gentle-ai/persona.json"))
+            let [global, project] = Self::persona_relative_paths();
+            (self.root.join(global), self.root.join(project))
         }
         pub fn reconcile_persona(&self, state: &Path) -> std::io::Result<()> {
             crate::services::settings::reconcile(state, self)
