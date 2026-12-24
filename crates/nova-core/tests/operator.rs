@@ -13,6 +13,224 @@ use std::{
 };
 
 #[tokio::test(flavor = "multi_thread")]
+async fn brain_socket_refuses_privileged_operations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let socket = dir.join("brain/ipc/operator.sock");
+    // Before the restricted listener exists, exercise the current operator endpoint.
+    let endpoint = if socket.exists() { socket.clone() } else { dir.join("operator.sock") };
+    let before = store.list_audit().unwrap().len();
+    for request in [
+        serde_json::json!({"id":1,"op":"node.add"}),
+        serde_json::json!({"id":1,"op":"node.approve"}),
+        serde_json::json!({"id":1,"op":"node.revoke"}),
+        serde_json::json!({"id":1,"op":"exec"}),
+        serde_json::json!({"id":1,"op":"brain.ask"}),
+        serde_json::json!({"id":1,"op":"speech","action":"stt"}),
+        serde_json::json!({"id":1,"op":"fs","action":"write"}),
+        serde_json::json!({"id":1,"op":"desktop","action":"answer"}),
+        serde_json::json!({"id":1,"op":"desktop","action":"dequeue"}),
+        serde_json::json!({"id":1,"op":"desktop","action":"list"}),
+        serde_json::json!({"id":1,"op":"desktop","action":"stop"}),
+        serde_json::json!({"id":1,"op":"desktop","action":"act","request":{"type":"desktop.unknown"}}),
+        serde_json::json!({"id":1,"op":"email","action":"accounts_create"}),
+        serde_json::json!({"id":1,"op":"email","action":"accounts_update"}),
+        serde_json::json!({"id":1,"op":"email","action":"accounts_delete"}),
+        serde_json::json!({"id":1,"op":"email","action":"accounts_test"}),
+        serde_json::json!({"id":1,"op":"schedule","action":"get"}),
+        serde_json::json!({"id":1,"op":"session","action":"answer_verified"}),
+        serde_json::json!({"id":1,"op":"session","action":"unknown"}),
+        serde_json::json!({"id":1,"op":"attention","action":"unknown"}),
+        serde_json::json!({"id":1,"op":"file","action":"unknown"}),
+        serde_json::json!({"id":1,"op":"future.operation"}),
+    ] {
+        let mut stream = UnixStream::connect(&endpoint).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        writeln!(stream, "{request}").unwrap();
+        let mut line = String::new(); BufReader::new(stream).read_line(&mut line).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["error"]["code"], "forbidden", "{request}: {response}");
+        assert_eq!(store.list_audit().unwrap().len(), before);
+    }
+    assert_eq!(std::fs::metadata(dir.join("brain/ipc")).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777, 0o600);
+    server.shutdown().await;
+    assert!(!socket.exists());
+    assert!(!dir.join("operator.sock").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn brain_socket_allowed_actions_and_identity() {
+    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    store.insert_node(&Node { id: "alpha".into(), display_name: "Alpha".into(), parent_id: None, os: "linux".into(), user: "user".into(), host: "host".into(), fingerprint: "fingerprint".into(), role: Role::Node, status: NodeStatus::Offline, bound_at: 1, last_seen: None, client_version: None, inventory_json: None }).unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let request = |socket: &str, value: serde_json::Value| -> serde_json::Value {
+        let mut stream = UnixStream::connect(dir.join(socket)).unwrap(); stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        writeln!(stream, "{value}").unwrap(); let mut line = String::new(); BufReader::new(stream).read_line(&mut line).unwrap(); serde_json::from_str(&line).unwrap()
+    };
+    for value in [serde_json::json!({"id":1,"op":"node.list"}), serde_json::json!({"id":1,"op":"inventory","node":"alpha"}), serde_json::json!({"id":1,"op":"attention","action":"list"}), serde_json::json!({"id":1,"op":"schedule","action":"list"})] {
+        assert_eq!(request("brain/ipc/operator.sock", value.clone()), request("operator.sock", value));
+    }
+    for actor in ["operator", "control:other", "core", "mcp"] {
+        for action in ["list", "stat", "read"] {
+            let value = serde_json::json!({"id":1,"op":"fs","action":action,"node":"alpha","path":"/","offset":0,"length":1,"actor":actor});
+            assert_eq!(request("brain/ipc/operator.sock", value)["error"]["code"], "offline");
+            assert_eq!(store.list_audit().unwrap().last().unwrap().actor, "mcp");
+        }
+    }
+    let value = serde_json::json!({"id":1,"op":"schedule","action":"create","name":"test","instruction":"test","cron":"0 0 * * *","actor":"operator"});
+    let reply = request("brain/ipc/operator.sock", value);
+    assert!(reply["attention_id"].is_number());
+    assert!(request("operator.sock", serde_json::json!({"id":1,"op":"schedule","action":"list"}))["tasks"].as_array().unwrap().is_empty());
+    assert_eq!(store.list_audit().unwrap().last().unwrap().actor, "mcp");
+    for (op, actions) in [
+        ("session", &["list", "read", "open", "send", "answer", "close"][..]),
+        ("attention", &["resolve", "dismiss"][..]),
+        ("schedule", &["create", "update", "delete", "set_enabled", "run_now", "runs"][..]),
+        ("desktop", &["open", "wait", "close"][..]),
+    ] {
+        for action in actions {
+            let value = serde_json::json!({"id":1,"op":op,"action":action,"actor":"mcp"});
+            let brain = request("brain/ipc/operator.sock", value.clone());
+            let full = request("operator.sock", value);
+            assert_eq!(brain, full, "{op} {action}");
+        }
+    }
+    for kind in ["desktop.screenshot", "desktop.pointer.move", "desktop.pointer.click", "desktop.pointer.scroll", "desktop.key", "desktop.type", "desktop.launch", "desktop.exec"] {
+        let value = serde_json::json!({"id":1,"op":"desktop","action":"act","actor":"mcp","request":{"type":kind}});
+        assert_eq!(request("brain/ipc/operator.sock", value.clone()), request("operator.sock", value), "{kind}");
+    }
+    for op in ["email", "file"] {
+        let action = if op == "email" { "accounts_list" } else { "send" };
+        for token in [None, Some("wrong")] {
+            let value = serde_json::json!({"id":1,"op":op,"action":action,"brain_token":token});
+            assert_eq!(request("brain/ipc/operator.sock", value)["error"]["code"], "forbidden");
+        }
+    }
+    assert_eq!(request("operator.sock", serde_json::json!({"id":1,"op":"exec"}))["error"]["code"], "invalid");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn brain_socket_refusals_do_not_change_public_state() {
+    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    store.insert_node(&Node { id: "alpha".into(), display_name: "Alpha".into(), parent_id: None, os: "linux".into(), user: "user".into(), host: "host".into(), fingerprint: "fingerprint".into(), role: Role::Node, status: NodeStatus::Offline, bound_at: 1, last_seen: None, client_version: None, inventory_json: None }).unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let send = |socket: &str, value: serde_json::Value| -> serde_json::Value {
+        let mut stream = UnixStream::connect(dir.join(socket)).unwrap(); stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        writeln!(stream, "{value}").unwrap(); let mut line = String::new(); BufReader::new(stream).read_line(&mut line).unwrap(); serde_json::from_str(&line).unwrap()
+    };
+    let nodes = send("operator.sock", serde_json::json!({"id":1,"op":"node.list"}));
+    let schedules = send("operator.sock", serde_json::json!({"id":1,"op":"schedule","action":"list"}));
+    let audit = store.list_audit().unwrap();
+    for value in [
+        serde_json::json!({"id":1,"op":"node.add","address":"unused"}),
+        serde_json::json!({"id":1,"op":"node.approve","node_id":"alpha"}),
+        serde_json::json!({"id":1,"op":"node.revoke","node_id":"alpha"}),
+        serde_json::json!({"id":1,"op":"exec","node":"alpha","argv":["true"]}),
+        serde_json::json!({"id":1,"op":"fs","action":"write","node":"alpha","path":"/test","transfer":"x","seq":0,"last":true,"write_mode":"create","data_base64":""}),
+        serde_json::json!({"id":1,"op":"schedule","action":"get","task_id":"x"}),
+        serde_json::json!({"id":1,"op":"email","action":"accounts_create","brain_token":"wrong"}),
+        serde_json::json!({"id":1,"op":"email","action":"accounts_delete","account_id":"x","brain_token":"wrong"}),
+        serde_json::json!({"id":1,"op":"email","action":"accounts_update","account_id":"x","brain_token":"wrong"}),
+        serde_json::json!({"id":1,"op":"email","action":"accounts_test","account_id":"x","brain_token":"wrong"}),
+    ] {
+        let response = send("brain/ipc/operator.sock", value.clone());
+        assert_eq!(response["error"]["code"], "forbidden", "{value}: {response}");
+        assert_eq!(send("operator.sock", serde_json::json!({"id":1,"op":"node.list"})), nodes);
+        assert_eq!(send("operator.sock", serde_json::json!({"id":1,"op":"schedule","action":"list"})), schedules);
+        assert_eq!(store.list_audit().unwrap(), audit);
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn brain_socket_duplicate_keys_use_checked_value() {
+    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let send = |raw: &str| -> serde_json::Value {
+        let mut stream = UnixStream::connect(dir.join("brain/ipc/operator.sock")).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap(); writeln!(stream, "{raw}").unwrap();
+        let mut line = String::new(); BufReader::new(stream).read_line(&mut line).unwrap(); serde_json::from_str(&line).unwrap()
+    };
+    let audit = store.list_audit().unwrap().len();
+    for (raw, allowed) in [
+        (r#"{"id":1,"op":"node.revoke","op":"node.list","node_id":"alpha"}"#, true),
+        (r#"{"id":1,"op":"node.list","op":"node.revoke","node_id":"alpha"}"#, false),
+        (r#"{"id":1,"op":"schedule","action":"delete","action":"list","task_id":"x"}"#, true),
+        (r#"{"id":1,"op":"schedule","action":"list","action":"get","task_id":"x"}"#, false),
+        (r#"{"id":1,"op":"fs","action":"write","action":"stat","node":"missing","path":"/"}"#, true),
+        (r#"{"id":1,"op":"fs","action":"stat","action":"write"}"#, false),
+    ] {
+        let response = send(raw);
+        if allowed { assert_ne!(response["error"]["code"], "forbidden", "{raw}: {response}"); assert_ne!(response["error"]["code"], "invalid", "{raw}: {response}"); }
+        else { assert_eq!(response["error"]["code"], "forbidden", "{raw}: {response}"); }
+        assert_eq!(store.list_audit().unwrap().len(), audit);
+    }
+    assert_eq!(send("{")["error"]["code"], "invalid");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn brain_socket_unparseable_values_never_dispatch() {
+    use std::io::Read;
+    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    for i in 0..4 {
+        let id = format!("target{i}");
+        store.insert_node(&Node { id: id.clone(), display_name: id.clone(), parent_id: None, os: "linux".into(), user: "user".into(), host: "host".into(), fingerprint: id, role: Role::Node, status: NodeStatus::Offline, bound_at: 1, last_seen: None, client_version: None, inventory_json: None }).unwrap();
+    }
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let values = [
+        ("number", b"1e999".to_vec()),
+        ("surrogate", br#""\ud800""#.to_vec()),
+        ("nesting", format!("{}0{}", "[".repeat(150), "]".repeat(150)).into_bytes()),
+        ("utf8", vec![b'"', 0xff, b'"']),
+    ];
+    let mut failures = Vec::new();
+    for (i, (kind, extra)) in values.iter().enumerate() {
+        for (op, fields) in [
+            ("node.revoke", format!(r#", "node_id":"target{i}""#)),
+            ("node.add", r#", "address":":""#.into()),
+            ("exec", format!(r#", "node":"target{i}","argv":["true"]"#)),
+        ] {
+            let before = store.get_node(&format!("target{i}")).unwrap().status;
+            let audit = store.list_audit().unwrap();
+            let mut raw = format!(r#"{{"id":1,"op":"{op}"{fields},"unused":"#).into_bytes();
+            raw.extend(extra); raw.extend(b"}\n");
+            let mut stream = UnixStream::connect(dir.join("brain/ipc/operator.sock")).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap(); stream.write_all(&raw).unwrap();
+            let mut reader = BufReader::new(stream); let mut line = String::new(); reader.read_line(&mut line).unwrap();
+            let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let closed = if response["id"].is_null() { let mut byte = [0]; matches!(reader.read(&mut byte), Ok(0)) } else { false };
+            if response["id"] != serde_json::Value::Null || response["error"]["code"] != "invalid" || !closed || store.get_node(&format!("target{i}")).unwrap().status != before || store.list_audit().unwrap() != audit {
+                failures.push(format!("{kind} {op}: {response}, closed={closed}"));
+            }
+        }
+    }
+    let before = store.list_audit().unwrap();
+    let mut stream = UnixStream::connect(dir.join("brain/ipc/operator.sock")).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let raw = format!("{{\"id\":1,\"op\":\"node.revoke\",\"node_id\":\"target0\",\"unused\":\"{}\"}}\n", "x".repeat(65_536));
+    stream.write_all(raw.as_bytes()).unwrap(); let mut reader = BufReader::new(stream); let mut line = String::new(); reader.read_line(&mut line).unwrap();
+    let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(response["error"]["code"], "invalid"); assert_eq!(response["id"], serde_json::Value::Null);
+    assert_eq!(store.list_audit().unwrap(), before); assert_eq!(store.get_node("target0").unwrap().status, NodeStatus::Offline);
+    server.shutdown().await;
+    assert!(failures.is_empty(), "unchecked requests: {}", failures.join("; "));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn dispatch_audit_uses_operator_actor() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let tmp = tempfile::tempdir().unwrap();

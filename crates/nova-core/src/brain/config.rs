@@ -51,7 +51,7 @@ fn write_mcp(env: &BrainEnv, nova: &Path, token: Option<&str>) -> SetupResult<()
         .parent()
         .and_then(Path::parent)
         .ok_or("brain root has no state directory")?;
-    servers.insert("nova".into(), serde_json::json!({"command": nova, "args": ["--state-dir", state, "mcp", "--allow-sessions", "--allow-desktop", "--allow-schedule", "--caller", "nova"], "exposure": "direct", "description": "nova nodes, sessions and confirmed desktop control (general exec/write disabled)"}));
+    servers.insert("nova".into(), serde_json::json!({"command": nova, "args": ["--state-dir", state.join("brain/ipc"), "mcp", "--allow-sessions", "--allow-desktop", "--allow-schedule", "--caller", "nova"], "exposure": "direct", "description": "nova nodes, sessions and confirmed desktop control (general exec/write disabled)"}));
     if let Some(token) = token { servers["nova"]["env"] = serde_json::json!({"NOVA_BRAIN_TOKEN":token}); }
     servers.insert("engram".into(), serde_json::json!({"command": engrams[0], "args": ["mcp"], "env": {"ENGRAM_DATA_DIR": env.root.join(".engram-brain")}, "exposure": "direct"}));
     let sidecar = dir.join("nova-managed.json");
@@ -164,7 +164,7 @@ mod mcp_tests {
         write_mcp(&env, &nova, None).unwrap();
         let read = || -> serde_json::Value { serde_json::from_slice(&fs::read(&path).unwrap()).unwrap() };
         let config = read();
-        assert!(config["mcpServers"].get("nova").is_some()); assert!(config["mcpServers"].get("engram").is_some());
+        assert_eq!(config["mcpServers"]["nova"]["args"][1], dir.path().join("brain/ipc").to_str().unwrap()); assert!(config["mcpServers"].get("engram").is_some());
         assert!(config["mcpServers"].get("good").is_some()); assert!(config["mcpServers"].get("bad").is_none());
         fs::write(&sidecar, "not json").unwrap();
         store.delete("one").unwrap();

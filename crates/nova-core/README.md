@@ -42,6 +42,12 @@ is required. Configure additional listeners only after the leaf covers their add
 
 ## Brain
 
+The managed nova MCP connection uses `<state>/brain/ipc/operator.sock` (private
+0700 directory and 0600 socket). Core restricts it to the enabled brain tools;
+email and file operations also require the per-start brain token. The full
+operator socket remains available for administration. This socket restriction
+alone is not a sandbox: the brain still runs as the same operating-system user.
+
 Model and thinking settings apply live after the brain becomes idle; successful selections are persisted and reapplied before the brain is published ready on startup. A failed startup application is reported through the options fallback note with the actual current model. Clearing the selection is available offline; selecting a model requires the running brain.
 
 `nova-core brain [--state-dir <dir>] setup` requires system Node.js 22 or newer,

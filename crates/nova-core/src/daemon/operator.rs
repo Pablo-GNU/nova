@@ -213,8 +213,31 @@ pub(super) mod server {
         assert!(!same_uid(43, 42));
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) enum Access { Full, Brain }
+
+    fn brain_allowed(op: Option<Op>, value: &Value) -> bool {
+        let action = value["action"].as_str();
+        match op {
+            Some(Op::NodeList | Op::Inventory) => true,
+            Some(Op::Fs) => matches!(action, Some("list" | "stat" | "read")),
+            Some(Op::Session) => matches!(action, Some("list" | "read" | "open" | "send" | "answer" | "close")),
+            Some(Op::Attention) => matches!(action, Some("list" | "resolve" | "dismiss")),
+            Some(Op::Schedule) => matches!(action, Some("list" | "create" | "update" | "delete" | "set_enabled" | "run_now" | "runs")),
+            Some(Op::Email) => matches!(action, Some("accounts_list" | "search" | "read" | "delete" | "send_request" | "reply_request")),
+            Some(Op::File) => matches!(action, Some("send" | "fetch")),
+            Some(Op::Desktop) => match action {
+                Some("open" | "wait" | "close") => true,
+                Some("act") => matches!(value["request"]["type"].as_str(), Some("desktop.screenshot" | "desktop.pointer.move" | "desktop.pointer.click" | "desktop.pointer.scroll" | "desktop.key" | "desktop.type" | "desktop.launch" | "desktop.exec")),
+                _ => false,
+            },
+            Some(Op::NodeAdd | Op::NodeApprove | Op::NodeRevoke | Op::Exec | Op::BrainAsk | Op::Speech) | None => false,
+        }
+    }
+
     pub(crate) async fn connection(
         stream: UnixStream,
+        access: Access,
         shared: Shared,
         pairing: Arc<PairingState>,
         mut shutdown: watch::Receiver<bool>,
@@ -250,8 +273,27 @@ pub(super) mod server {
             let too_large =
                 line.len() - usize::from(line.last() == Some(&b'\n')) > MAX_REQUEST_BYTES;
             if !too_large {
-                if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+                let parsed = serde_json::from_slice::<Value>(&line);
+                if matches!(access, Access::Brain) && parsed.is_err() {
+                    let _ = write_json(&mut writer, &serde_json::json!({"id":null,"ok":false,"error":{"code":"invalid","message":"invalid JSON request"}})).await;
+                    break;
+                }
+                if let Ok(mut value) = parsed {
                     let op = value.get("op").and_then(|op| serde_json::from_value::<Op>(op.clone()).ok());
+                    if matches!(access, Access::Brain) {
+                        if !brain_allowed(op, &value) {
+                            let _ = write_json(&mut writer, &serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"forbidden","message":"operation not allowed on brain socket"}})).await;
+                            break;
+                        }
+                        // MCP is the existing audit identity for the brain's tools.
+                        value["actor"] = serde_json::json!("mcp");
+                        if op == Some(Op::Desktop) && value["action"] == "open" {
+                            let label = value["controller"].as_str().unwrap_or("nova");
+                            let label = label.strip_prefix("nova — ").unwrap_or(label);
+                            value["controller"] = serde_json::json!(format!("nova — {label}"));
+                        }
+                        line = serde_json::to_vec(&value).expect("serialize checked JSON value");
+                    }
                     if !matches!(op, Some(Op::Email | Op::File)) && value
                         .get("actor")
                         .is_some_and(|actor| !matches!(actor.as_str(), Some("operator" | "mcp")))
@@ -1443,6 +1485,6 @@ pub(super) mod server {
     }
 }
 #[cfg(unix)]
-pub(super) use server::{bind, connection, PairingState};
+pub(super) use server::{bind, connection, Access, PairingState};
 #[cfg(unix)]
 pub(super) use super::desktop_ops::{desktop_answer, desktop_attention_answer, desktop_expiry_worker, desktop_stop, DesktopState};

@@ -127,6 +127,31 @@ async fn real_operator_accepts_brain_token_and_rotates_on_restart() {
     }
     let accepted = request(&dir, json!({"id":7,"op":"email","action":"accounts_list","brain_token":first})).await;
     assert_eq!(accepted, json!({"id":7,"ok":true,"accounts":[account.account]}));
+    for (op, actions) in [
+        ("email", &["accounts_list", "search", "read", "delete", "send_request", "reply_request"][..]),
+        ("file", &["send", "fetch"][..]),
+    ] {
+        for action in actions {
+            let value = json!({"id":7,"op":op,"action":action,"brain_token":first});
+            let mut socket = tokio::net::UnixStream::connect(dir.join("brain/ipc/operator.sock")).await.unwrap();
+            socket.write_all(format!("{value}\n").as_bytes()).await.unwrap();
+            let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            assert_ne!(response["error"]["code"], "forbidden", "{op} {action}: {response}");
+        }
+    }
+    let audit_before = store.list_audit().unwrap();
+    let accounts_before = EmailStore::new(&store, &dir).list().unwrap();
+    for action in ["accounts_create", "accounts_update", "accounts_delete", "accounts_test"] {
+        let value = json!({"id":7,"op":"email","action":action,"brain_token":first});
+        let mut socket = tokio::net::UnixStream::connect(dir.join("brain/ipc/operator.sock")).await.unwrap();
+        socket.write_all(format!("{value}\n").as_bytes()).await.unwrap();
+        let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["error"]["code"], "forbidden");
+        assert_eq!(store.list_audit().unwrap(), audit_before);
+        assert_eq!(EmailStore::new(&store, &dir).list().unwrap(), accounts_before);
+    }
     assert_eq!(EmailStore::new(&store, &dir).list().unwrap(), vec![account.account.clone()]);
     server.shutdown().await;
     let server = start().await.unwrap();

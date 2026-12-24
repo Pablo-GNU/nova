@@ -377,7 +377,7 @@ mod tests {
         let config: serde_json::Value = serde_json::from_slice(&fs::read(&mcp).unwrap()).unwrap();
         assert_eq!(config["mcpServers"]["nova"]["env"]["NOVA_BRAIN_TOKEN"], "fixed-test-token");
         assert_eq!(fs::metadata(&mcp).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(config["mcpServers"]["nova"]["args"], serde_json::json!(["--state-dir", temp.path(), "mcp", "--allow-sessions", "--allow-desktop", "--allow-schedule", "--caller", "nova"]));
+        assert_eq!(config["mcpServers"]["nova"]["args"], serde_json::json!(["--state-dir", temp.path().join("brain/ipc"), "mcp", "--allow-sessions", "--allow-desktop", "--allow-schedule", "--caller", "nova"]));
         assert_eq!(config["mcpServers"]["other"]["command"], "keep");
         assert_eq!(config["extra"], true);
         let system = fs::read_to_string(&prompt).unwrap();

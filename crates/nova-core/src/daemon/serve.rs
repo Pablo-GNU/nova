@@ -528,7 +528,15 @@ async fn start_with_hello_policy_and_announcements(
         }
     }
     #[cfg(unix)]
-    let operator = super::operator::bind(&config.state_dir.join("operator.sock")).await?;
+    let (operator, brain_operator) = {
+        use std::os::unix::fs::PermissionsExt;
+        let ipc = config.state_dir.join("brain/ipc");
+        std::fs::create_dir_all(&ipc)?;
+        std::fs::set_permissions(&ipc, std::fs::Permissions::from_mode(0o700))?;
+        let operator = super::operator::bind(&config.state_dir.join("operator.sock")).await?;
+        let brain_operator = super::operator::bind(&ipc.join("operator.sock")).await?;
+        (operator, brain_operator)
+    };
     if let Err(error) = crate::services::attention::resolve_stale_desktop(&store, now()) {
         eprintln!("desktop startup cleanup failed: {error}");
     }
@@ -882,8 +890,13 @@ async fn start_with_hello_policy_and_announcements(
                 loop {
                     tokio::select! {
                         _ = operator_shutdown.changed() => break,
-                        result = operator.accept() => match result {
-                            Ok((stream, _)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_status.clone(), brain_override.clone(), speech.clone(), operator_desktop.clone(), schedule_wake.clone(), operator_state_dir.clone(), operator_brain_token.clone())); },
+                        result = async {
+                            tokio::select! {
+                                result = operator.accept() => result.map(|(stream, _)| (stream, super::operator::Access::Full)),
+                                result = brain_operator.accept() => result.map(|(stream, _)| (stream, super::operator::Access::Brain)),
+                            }
+                        } => match result {
+                            Ok((stream, access)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, access, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_status.clone(), brain_override.clone(), speech.clone(), operator_desktop.clone(), schedule_wake.clone(), operator_state_dir.clone(), operator_brain_token.clone())); },
                             Err(e) => {
                                 if last_log.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(1)) {
                                     eprintln!("operator accept: {e}");
@@ -897,6 +910,11 @@ async fn start_with_hello_policy_and_announcements(
                     }
                 }
                 while connections.join_next().await.is_some() {}
+                drop(operator);
+                drop(brain_operator);
+                for path in [operator_state_dir.join("operator.sock"), operator_state_dir.join("brain/ipc/operator.sock")] {
+                    if let Err(error) = std::fs::remove_file(&path) { eprintln!("operator socket cleanup {}: {error}", path.display()); }
+                }
             });
         }
         let mut retries = JoinSet::new();
