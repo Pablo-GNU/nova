@@ -22,7 +22,11 @@ for (const name of ['general','brain','voice','schedules','mail','mcp','secrets'
  assert.match(html, new RegExp(`id="settings-tab-${name}" role="tab" aria-controls="settings-panel-${name}"`));
  assert.match(html, new RegExp(`id="settings-panel-${name}" role="tabpanel" aria-labelledby="settings-tab-${name}"`));
 }
-assert.match(fs.readFileSync(path.join(dist,'app.css'),'utf8'), /\.settings-tabs\{[^}]*overflow-x:auto/);
+const css = fs.readFileSync(path.join(dist,'app.css'),'utf8');
+assert.match(css, /\.settings-tabs\{[^}]*overflow-x:auto/);
+assert.match(css, /\.settings-tabs\{(?=[^}]*flex\s*:\s*none)(?=[^}]*overflow-x\s*:\s*auto)[^}]*\}/);
+assert.match(css, /\.comic-panel\{(?=[^}]*display\s*:\s*flex)(?=[^}]*flex-direction\s*:\s*column)[^}]*\}/);
+assert.match(css, /\.platform-mobile\s+\.mobile-sheet>div\{[^}]*overflow:auto/);
 class Element {
   constructor(tag='div') { this.tagName=tag; this.handlers={}; this.hidden=false; this.dataset={}; this.children=[]; this.disabled=false; this.value=''; this.textContent=''; }
   addEventListener(name, fn) { this.handlers[name]=fn; }

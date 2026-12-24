@@ -7,6 +7,10 @@ const css = fs.readFileSync(path.join(__dirname, '../dist/app.css'), 'utf8');
 assert.match(html, /<nav class="conversation-actions"[^>]*>\s*<button id="attention-badge"[^>]*hidden>/);
 assert.match(html, /id="attention-dialog" class="attention-overlay mobile-sheet"/);
 assert.match(css, /\.platform-mobile[^\n]*#attention-badge[^\n]*min-width:\s*44px/);
+const attentionCss = fs.readFileSync(path.join(__dirname, '../dist/attention.css'), 'utf8');
+const attentionView = fs.readFileSync(path.join(__dirname, '../dist/attention.js'), 'utf8');
+assert.match(attentionView, /detail\.textContent\s*=\s*item\.detail\s*\|\|\s*item\.title[\s\S]*?row\.append\(heading,\s*detail\)/);
+assert.match(attentionCss, /#attention-items\s*>\s*section\s*>\s*strong\s*\+\s*p\s*\{(?=[^}]*white-space\s*:\s*pre-line)(?=[^}]*overflow-wrap\s*:\s*anywhere)[^}]*\}/);
 (async () => {
   const item = {id: 7, kind:'needs_you', node: 'n', session: 's', detail: 'Question?', options: ['yes', 'no']};
   let snapshot = [item];
