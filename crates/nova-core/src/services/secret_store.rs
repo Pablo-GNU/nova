@@ -9,6 +9,40 @@ pub fn valid_name(name: &str) -> bool {
     name.len() <= 64 && matches!(b.next(),Some(b'A'..=b'Z')) && b.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Part<'a> { Text(&'a str), Reference(&'a str) }
+
+pub(crate) fn parse_references(mut text: &str) -> Result<Vec<Part<'_>>, String> {
+    let mut parts = Vec::new();
+    while let Some(start) = text.find("${") {
+        if start != 0 { parts.push(Part::Text(&text[..start])); }
+        let reference = &text[start + 2..];
+        let end = reference.find('}').ok_or("No se permiten expansiones (${…} o !comando)")?;
+        let name = reference[..end].strip_prefix("secret:").ok_or("No se permiten expansiones (${…} o !comando)")?;
+        if !valid_name(name) { return Err("No se permiten expansiones (${…} o !comando)".into()); }
+        parts.push(Part::Reference(name));
+        text = &reference[end + 1..];
+    }
+    if !text.is_empty() { parts.push(Part::Text(text)); }
+    Ok(parts)
+}
+
+#[cfg(test)]
+mod reference_parser_tests {
+    use super::{parse_references, Part};
+
+    #[test]
+    fn parses_only_exact_secret_references() {
+        assert_eq!(parse_references("").unwrap(), vec![]);
+        assert_eq!(parse_references("plain").unwrap(), vec![Part::Text("plain")]);
+        assert_eq!(parse_references("a${secret:X}-${secret:Y}z").unwrap(), vec![Part::Text("a"), Part::Reference("X"), Part::Text("-"), Part::Reference("Y"), Part::Text("z")]);
+        for invalid in ["${", "${secret:X", "${X}", "${secret:}", "${secret:lower}", "${secret:X-Y}", "${secret:${secret:X}}"] {
+            assert!(parse_references(invalid).is_err(), "{invalid}");
+        }
+        assert!(parse_references(&format!("${{secret:A{}}}", "_".repeat(64))).is_err());
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Destination(String);
 impl fmt::Display for Destination { fn fmt(&self, f:&mut fmt::Formatter<'_>)->fmt::Result { self.0.fmt(f) } }
@@ -97,7 +131,8 @@ impl<'a> SecretStore<'a> {
     pub fn delete(&self,name:&str,actor:&str,now:i64)->Result<(),String> {
         check_name(name)?; self.tx(|| {
             let info=self.get(name)?;
-            // The future reference check belongs here, under the same immediate transaction.
+            let users=super::mcp_store::McpStore::new(self.store,self.dir).secret_users(name)?;
+            if !users.is_empty() { return Err(format!("El secreto {name} está en uso por: {}",users.join(", "))); }
             self.store.conn.execute("DELETE FROM secrets WHERE name=?1",[name]).map_err(|_|"Error eliminando secreto")?;
             self.audit("secret.delete",name,&info.destinations,None,actor,now)
         })
