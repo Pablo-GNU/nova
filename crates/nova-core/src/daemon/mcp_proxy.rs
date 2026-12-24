@@ -12,7 +12,7 @@ type BoxError = Box<dyn Error + Send + Sync>;
 type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
 struct AbortOnDrop(JoinHandle<()>);
 impl Drop for AbortOnDrop { fn drop(&mut self) { self.0.abort(); } }
-struct Ctx { token: String, resolve: Resolver, permits: Arc<Semaphore>, waiting: Mutex<HashMap<String, Weak<Semaphore>>>, header_timeout: Duration }
+struct Ctx { token: String, resolve: Resolver, permits: Arc<Semaphore>, waiting: Mutex<HashMap<String, Weak<Semaphore>>>, waiting_logs: Mutex<HashMap<String, std::time::Instant>>, header_timeout: Duration }
 
 pub(crate) async fn serve(listener: TcpListener, token: String, resolve: Resolver, shutdown: watch::Receiver<bool>) {
     serve_with_timeout(listener, token, resolve, shutdown, Duration::from_secs(120)).await;
@@ -20,15 +20,22 @@ pub(crate) async fn serve(listener: TcpListener, token: String, resolve: Resolve
 
 async fn serve_with_timeout(listener: TcpListener, token: String, resolve: Resolver, mut shutdown: watch::Receiver<bool>, header_timeout: Duration) {
     if *shutdown.borrow() { return; }
-    let ctx = Arc::new(Ctx { token, resolve, permits: Arc::new(Semaphore::new(64)), waiting: Mutex::new(HashMap::new()), header_timeout });
+    let ctx = Arc::new(Ctx { token, resolve, permits: Arc::new(Semaphore::new(64)), waiting: Mutex::new(HashMap::new()), waiting_logs: Mutex::new(HashMap::new()), header_timeout });
     let mut connections = JoinSet::new();
     let connection_permits = Arc::new(Semaphore::new(64));
+    let mut connection_log: Option<std::time::Instant> = None;
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
             accepted = listener.accept() => match accepted {
                 Ok((socket, _)) => {
-                    let Ok(permit) = connection_permits.clone().try_acquire_owned() else { continue; };
+                    let Ok(permit) = connection_permits.clone().try_acquire_owned() else {
+                        if connection_log.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) {
+                            eprintln!("mcp proxy: connection limit reached");
+                            connection_log = Some(std::time::Instant::now());
+                        }
+                        continue;
+                    };
                     let ctx = ctx.clone();
                     connections.spawn(async move {
                         let _permit = permit;
@@ -89,7 +96,16 @@ async fn handle_inner(req: Request<Incoming>, ctx: Arc<Ctx>) -> Response<ProxyBo
             semaphore
         }
     };
-    let Ok(header_permit) = waiting.try_acquire_owned() else { return fixed(StatusCode::SERVICE_UNAVAILABLE, "busy"); };
+    let Ok(header_permit) = waiting.try_acquire_owned() else {
+        if let Ok(mut logs) = ctx.waiting_logs.lock() {
+            logs.retain(|_, last| last.elapsed() < Duration::from_secs(60));
+            if !logs.contains_key(&id) {
+                eprintln!("mcp proxy: server {id}: too many waiting requests");
+                logs.insert(id.clone(), std::time::Instant::now());
+            }
+        }
+        return fixed(StatusCode::SERVICE_UNAVAILABLE, "busy");
+    };
     const LIMIT: usize = 16 * 1024 * 1024;
     if req.headers().get(hyper::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| n > LIMIT as u64) {
         return fail(&id, "request too large", StatusCode::PAYLOAD_TOO_LARGE);
@@ -125,7 +141,7 @@ async fn handle_inner(req: Request<Incoming>, ctx: Arc<Ctx>) -> Response<ProxyBo
         Ok(Ok(response)) => response,
         Ok(Err(_)) if oversized.load(Ordering::Relaxed) => return fail(&id, "request too large", StatusCode::PAYLOAD_TOO_LARGE),
         Ok(Err(_)) => return fail(&id, "upstream request failed", StatusCode::BAD_GATEWAY),
-        Err(_) => return fail(&id, "upstream response timed out", StatusCode::GATEWAY_TIMEOUT),
+        Err(_) => return fail(&id, "upstream response timed out; the request may have completed, check before repeating it", StatusCode::GATEWAY_TIMEOUT),
     };
     drop(header_permit);
     if response.status().is_redirection() || response.status() == StatusCode::SWITCHING_PROTOCOLS || response.headers().get_all(hyper::header::CONTENT_ENCODING).iter().any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity")) {
@@ -212,16 +228,31 @@ mod tests {
             clients.push(socket);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let mut extra = TcpStream::connect(addr).await.unwrap();
-        let _ = extra.write_all(b"GET / HTTP/1.1\r\nHost:").await;
-        let mut byte = [0];
-        let closed = tokio::time::timeout(Duration::from_secs(1), extra.read(&mut byte)).await.expect("extra connection was not closed");
-        assert!(matches!(closed, Ok(0) | Err(_)));
+        for _ in 0..3 {
+            let mut extra = TcpStream::connect(addr).await.unwrap();
+            let _ = extra.write_all(b"GET / HTTP/1.1\r\nHost:").await;
+            let mut byte = [0];
+            let closed = tokio::time::timeout(Duration::from_secs(1), extra.read(&mut byte)).await.expect("extra connection was not closed");
+            assert!(matches!(closed, Ok(0) | Err(_)));
+        }
         drop(clients.pop());
         tokio::time::sleep(Duration::from_millis(100)).await;
         let response = raw_request(addr, b"GET / HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n").await;
         assert!(response.starts_with("HTTP/1.1 403"), "{response}");
         stop.send(true).unwrap(); tokio::time::timeout(Duration::from_secs(1), server).await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn limit_logs_are_rate_limited() {
+        for (test, expected) in [
+            ("daemon::mcp_proxy::tests::proxy_limits_connections_before_headers", "mcp proxy: connection limit reached"),
+            ("daemon::mcp_proxy::tests::proxy_limits_waiting_headers_per_server", "mcp proxy: server a: too many waiting requests"),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", test, "--nocapture"]).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(stderr.lines().filter(|line| *line == expected).count(), 1, "{stderr}");
+        }
     }
 
     #[tokio::test]
@@ -258,8 +289,10 @@ mod tests {
         let mut clients = Vec::new();
         for _ in 0..16 { clients.push(tokio::spawn(raw_request(addr, request))); }
         for _ in 0..16 { tokio::time::timeout(Duration::from_secs(3), ready_rx.recv()).await.unwrap().unwrap(); }
-        let rejected = raw_request(addr, request).await;
-        assert!(rejected.starts_with("HTTP/1.1 503"), "{rejected}");
+        for _ in 0..3 {
+            let rejected = raw_request(addr, request).await;
+            assert!(rejected.starts_with("HTTP/1.1 503"), "{rejected}");
+        }
         let other = raw_request(addr, b"GET /mcp/b HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\nConnection: close\r\n\r\n").await;
         assert!(other.starts_with("HTTP/1.1 200"), "{other}");
         let held = upstream_task.await.unwrap(); drop(held);
@@ -281,7 +314,7 @@ mod tests {
         let (stop, rx) = watch::channel(false);
         let server = tokio::spawn(serve_with_timeout(listener, "token".into(), resolve, rx, Duration::from_millis(100)));
         let response = raw_request(addr, b"GET /mcp/a HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\nConnection: close\r\n\r\n").await;
-        assert!(response.starts_with("HTTP/1.1 504"), "{response}"); assert!(response.ends_with("upstream response timed out"));
+        assert!(response.starts_with("HTTP/1.1 504"), "{response}"); assert!(response.ends_with("upstream response timed out; the request may have completed, check before repeating it"));
         remote.await.unwrap(); stop.send(true).unwrap(); server.await.unwrap();
     }
 

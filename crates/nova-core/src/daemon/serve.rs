@@ -578,16 +578,20 @@ async fn start_with_hello_policy_and_announcements(
         }
     }
     #[cfg(unix)]
-    let (operator, brain_operator) = {
+    let (operator, brain_operator, operator_identity, brain_operator_identity) = {
         let ipc = config.state_dir.join("brain/ipc");
         let state = std::fs::canonicalize(&config.state_dir)
             .map_err(|error| std::io::Error::new(error.kind(), format!("cannot resolve state directory for brain IPC: {error}")))?;
         crate::brain_fs::BrainRoot::open(&state)
             .and_then(|root| root.private_dir(std::path::Path::new("brain/ipc")))
             .map_err(|error| std::io::Error::new(error.kind(), format!("cannot prepare brain IPC directory without following links: {error}")))?;
-        let operator = super::operator::bind(&config.state_dir.join("operator.sock")).await?;
-        let brain_operator = super::operator::bind(&ipc.join("operator.sock")).await?;
-        (operator, brain_operator)
+        let operator_path = config.state_dir.join("operator.sock");
+        let brain_path = ipc.join("operator.sock");
+        let operator = super::operator::bind(&operator_path).await?;
+        let operator_identity = socket_identity(&operator_path)?;
+        let brain_operator = super::operator::bind(&brain_path).await?;
+        let brain_operator_identity = socket_identity(&brain_path)?;
+        (operator, brain_operator, operator_identity, brain_operator_identity)
     };
     if let Err(error) = crate::services::attention::resolve_stale_desktop(&store, now()) {
         eprintln!("desktop startup cleanup failed: {error}");
@@ -684,6 +688,7 @@ async fn start_with_hello_policy_and_announcements(
     let (brain_stop, brain_shutdown) = watch::channel(false);
     let brain = crate::brain::supervisor::BrainSupervisor::start_with_proxy(brain_env, brain_shutdown, brain_token.clone(), proxy.clone());
     let brain_watch = brain.watch();
+    let brain_exit = brain_watch.clone();
     let brain_status = brain.watch_status();
     let brain_restart = brain.restarter();
     let brain_restart_observed = Arc::new(Notify::new());
@@ -740,7 +745,8 @@ async fn start_with_hello_policy_and_announcements(
                 }
             });
         }
-        if let (Some(listener), Some(proxy)) = (proxy_listener, proxy) {
+        let (proxy_stop, proxy_shutdown) = watch::channel(false);
+        let proxy_task = if let (Some(listener), Some(proxy)) = (proxy_listener, proxy) {
             let proxy_shared = shared.clone(); let proxy_dir = config.state_dir.clone();
             let failures=Mutex::new((std::collections::BTreeMap::new(),std::collections::BTreeSet::new()));
             let resolve: super::mcp_proxy::Resolver = Arc::new(move |id| {
@@ -749,8 +755,8 @@ async fn start_with_hello_policy_and_announcements(
                 let (resolution,usage)=&mut *failures;
                 proxy_resolve(&guard.0,&proxy_dir,id,resolution,usage)
             });
-            tasks.spawn(super::mcp_proxy::serve(listener, proxy.token, resolve, shutdown.clone()));
-        }
+            Some(tokio::spawn(super::mcp_proxy::serve(listener, proxy.token, resolve, proxy_shutdown)))
+        } else { None };
         let executor = super::scheduler::BrainExecutor {
             brain: Arc::new(brain_sources.clone()),
             clock: Arc::new(|| chrono::Utc::now().timestamp()),
@@ -1003,8 +1009,10 @@ async fn start_with_hello_policy_and_announcements(
                 while connections.join_next().await.is_some() {}
                 drop(operator);
                 drop(brain_operator);
-                for path in [operator_state_dir.join("operator.sock"), operator_state_dir.join("brain/ipc/operator.sock")] {
-                    if let Err(error) = std::fs::remove_file(&path) { eprintln!("operator socket cleanup {}: {error}", path.display()); }
+                for (path, identity) in [(operator_state_dir.join("operator.sock"), operator_identity), (operator_state_dir.join("brain/ipc/operator.sock"), brain_operator_identity)] {
+                    if socket_identity(&path).ok() == Some(identity) {
+                        if let Err(error) = std::fs::remove_file(&path) { eprintln!("operator socket cleanup {}: {error}", path.display()); }
+                    }
                 }
             });
         }
@@ -1088,16 +1096,21 @@ async fn start_with_hello_policy_and_announcements(
                 Some(result) = tasks.join_next(), if !tasks.is_empty() => { if let Err(e) = result { eprintln!("connection task: {e}"); } }
             }
         }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         retries.shutdown().await;
-        while let Some(result) = tasks.join_next().await {
-            if let Err(e) = result {
-                eprintln!("connection task: {e}");
+        if tokio::time::timeout_at(deadline, async {
+            while let Some(result) = tasks.join_next().await {
+                if let Err(e) = result { eprintln!("connection task: {e}"); }
             }
+        }).await.is_err() {
+            eprintln!("timed out waiting for connection tasks during shutdown");
+            tasks.abort_all();
         }
-        if tokio::time::timeout(Duration::from_secs(120), model_transactions.acquire_many(1024)).await.is_err() {
+        if tokio::time::timeout_at(deadline, model_transactions.acquire_many(1024)).await.is_err() {
             eprintln!("timed out waiting for model transactions during shutdown");
         }
         let _ = brain_stop.send(true);
+        if let Some(proxy_task) = proxy_task { shutdown_proxy_after_brain(brain_exit, proxy_stop, proxy_task, deadline).await; }
     });
     Ok(ServeHandle {
         local_addr,
@@ -1137,6 +1150,24 @@ pub(crate) struct SessionEntry {
     pub(crate) revoked: Arc<Notify>,
     pub(crate) announced: HashSet<String>,
     pub(crate) child_online: mpsc::UnboundedSender<String>,
+}
+
+#[cfg(unix)]
+fn socket_identity(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_socket() { return Err(std::io::Error::other("not a socket")); }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+async fn shutdown_proxy_after_brain(mut brain: watch::Receiver<Option<crate::brain::client::BrainClient>>, stop: watch::Sender<bool>, mut proxy: JoinHandle<()>, deadline: tokio::time::Instant) {
+    let brain_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(6));
+    if tokio::time::timeout_at(brain_deadline, async { while brain.changed().await.is_ok() {} }).await.is_err() {
+        eprintln!("timed out waiting for brain shutdown");
+    }
+    let _ = stop.send(true);
+    let proxy_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(1));
+    if tokio::time::timeout_at(proxy_deadline, &mut proxy).await.is_err() { proxy.abort(); }
 }
 
 #[cfg(unix)]
@@ -4381,6 +4412,34 @@ async fn forward_unwritten(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn proxy_remains_available_during_brain_drain_and_stops_with_open_stream() {
+        use super::*;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            let mut input = [0; 4096]; assert_ne!(socket.read(&mut input).await.unwrap(), 0);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n").await.unwrap();
+            assert_eq!(socket.read(&mut input).await.unwrap(), 0);
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let address = listener.local_addr().unwrap();
+        let resolve: super::super::mcp_proxy::Resolver = Arc::new(move |_| Some(super::super::mcp_proxy::Upstream { url: format!("http://{upstream_addr}/"), headers: vec![], secret_values: vec![] }));
+        let (proxy_stop, proxy_rx) = watch::channel(false);
+        let proxy = tokio::spawn(super::super::mcp_proxy::serve(listener, "token".into(), resolve, proxy_rx));
+        let (brain_tx, brain_rx) = watch::channel(None::<crate::brain::client::BrainClient>);
+        let shutdown = tokio::spawn(shutdown_proxy_after_brain(brain_rx, proxy_stop, proxy, tokio::time::Instant::now() + Duration::from_secs(10)));
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client.write_all(b"GET /mcp/id HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\n\r\n").await.unwrap();
+        let mut response = [0; 4096]; let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut response)).await.unwrap().unwrap();
+        assert!(response[..n].starts_with(b"HTTP/1.1 200"));
+        assert!(!shutdown.is_finished());
+        drop(brain_tx);
+        tokio::time::timeout(Duration::from_secs(2), shutdown).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), upstream_task).await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn secret_changes_restart_only_for_changed_remote_resolvability() {
         use super::*;

@@ -143,7 +143,7 @@ impl<'a> FileStore<'a> {
     pub fn recover_deliveries(&self) -> Result<(), String> {
         self.store.guard_write().map_err(|e|e.to_string())?;
         self.store.conn.execute("UPDATE file_transfers SET state='received' WHERE state='delivering'", []).map_err(|e|e.to_string())?;
-        Ok(())
+        self.cleanup_terminal(now())
     }
     pub fn pending_deliveries(&self, _now: i64) -> Result<Vec<Transfer>, String> {
         let mut stmt=self.store.conn.prepare("SELECT id FROM file_transfers WHERE state='received' AND to_kind != 'core' ORDER BY created_at,id").map_err(|e|e.to_string())?;
@@ -261,7 +261,14 @@ impl<'a> FileStore<'a> {
                     self.terminal(&t,"delivered","entregado",now(),Some(&dest.to_string_lossy()))?;
                     return Ok(Attachment { rel_path:format!("attachments/{conversation}/{filename}"),mime:t.offer.mime,size:t.offer.size,image_b64 });
                 },
-                Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => {
+                    if target.is_link_to(&source, std::ffi::OsStr::new(&filename)).map_err(|e| e.to_string())? {
+                        self.terminal(&t,"delivered","entregado",now(),Some(&dest.to_string_lossy()))?;
+                        target.open_file(Path::new(&filename)).map_err(|e| e.to_string())?;
+                        return Ok(Attachment { rel_path:format!("attachments/{conversation}/{filename}"),mime:t.offer.mime,size:t.offer.size,image_b64 });
+                    }
+                    continue;
+                },
                 Err(e) => return Err(e.to_string()),
             }
         }
@@ -383,6 +390,26 @@ mod tests {
         assert_eq!(transfer.offer.sha256,format!("{:x}",Sha256::digest(b"inside"))); assert_eq!(std::fs::read(s.path_of(&id).unwrap()).unwrap(),b"inside");
         assert!(format!("{:?}",db.list_audit().unwrap()).contains("inside.pdf"));
     }
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_attachment_delivery_recovers_both_link_states() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap(); let db = Store::open_in_memory().unwrap(); let store = FileStore::new(&db, d.path());
+        let work = d.path().join("work"); let dir = work.join("attachments/chat"); fs::create_dir_all(&dir).unwrap();
+        let mut o = offer(b"image-data"); o.name = "image.png".into(); o.mime = "image/png".into();
+        store.offer(&o, o.from.clone()).unwrap(); store.chunk(&o.transfer_id, 0, &STANDARD.encode(b"image-data")).unwrap(); store.done(&o.transfer_id).unwrap();
+        let source = store.path_of(&o.transfer_id).unwrap(); let dest = dir.join("image.png");
+        fs::hard_link(&source, &dest).unwrap(); assert_eq!(fs::metadata(&dest).unwrap().nlink(), 2);
+        assert!(BrainRoot::open(&work).unwrap().read(Path::new("attachments/chat/image.png"), 1024).is_err());
+        let attachment = store.take_attachment(&o.transfer_id, "sender", "chat", &work).unwrap();
+        assert_eq!(attachment.rel_path, "attachments/chat/image.png");
+        assert_eq!(BrainRoot::open(&work).unwrap().read(Path::new(&attachment.rel_path), 1024).unwrap(), b"image-data");
+        fs::hard_link(&dest, &source).unwrap(); assert_eq!(fs::metadata(&dest).unwrap().nlink(), 2);
+        store.recover_deliveries().unwrap();
+        assert_eq!(BrainRoot::open(&work).unwrap().read(Path::new(&attachment.rel_path), 1024).unwrap(), b"image-data");
+        assert!(!source.exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn attachment_rejects_symlinked_directories() {

@@ -153,6 +153,15 @@ mod platform {
             Ok(fs::linkat(fs::CWD, source, &self.root, name, AtFlags::empty())?)
         }
 
+        pub fn is_link_to(&self, source: &Path, name: &OsStr) -> io::Result<bool> {
+            if !source.is_absolute() || components(Path::new(name), false)?.as_slice() != [name] {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid link path"));
+            }
+            let dest = fs::statat(&self.root, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let original = fs::statat(fs::CWD, source, AtFlags::SYMLINK_NOFOLLOW)?;
+            Ok(fs::FileType::from_raw_mode(dest.st_mode) == fs::FileType::RegularFile && fs::FileType::from_raw_mode(original.st_mode) == fs::FileType::RegularFile && dest.st_dev == original.st_dev && dest.st_ino == original.st_ino)
+        }
+
         #[allow(dead_code)] // used by session access
         pub fn create_dir_all(&self, rel: &Path) -> io::Result<()> {
             self.walk(&components(rel, true)?, true)?;
@@ -241,6 +250,7 @@ mod platform {
             if !source.is_absolute() || components(Path::new(name), false)?.as_slice() != [name] { return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid link path")); }
             fs::hard_link(source, self.root.join(name))
         }
+        pub fn is_link_to(&self, _source: &Path, _name: &OsStr) -> io::Result<bool> { Ok(false) }
         #[allow(dead_code)] // used by session access
         pub fn create_dir_all(&self, rel: &Path) -> io::Result<()> { fs::create_dir_all(self.path(rel, true)?) }
     }

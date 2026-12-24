@@ -64,6 +64,22 @@ async fn long_operator_path_is_diagnostic() {
 }
 
 #[tokio::test]
+async fn shutdown_preserves_replacement_operator_sockets() {
+    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("core");
+    init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let paths = [dir.join("operator.sock"), dir.join("brain/ipc/operator.sock")];
+    let mut listeners = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        std::fs::rename(path, dir.join(format!("old-{index}.sock"))).unwrap();
+        listeners.push(std::os::unix::net::UnixListener::bind(path).unwrap());
+    }
+    tokio::time::timeout(Duration::from_secs(10), server.shutdown()).await.unwrap();
+    for path in &paths { assert!(std::os::unix::net::UnixStream::connect(path).is_ok(), "replacement removed"); }
+    drop(listeners);
+}
+
+#[tokio::test]
 async fn stale_socket_is_replaced_and_live_socket_refused() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let tmp = tempfile::tempdir().unwrap();

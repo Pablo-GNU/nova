@@ -83,7 +83,7 @@ Remote MCP headers stay in core: servers with headers use a loopback proxy inste
 of placing those values in the brain's configuration. The proxy masks literal
 header values and referenced bare secret values in responses; values shorter than
 four bytes and encoded forms (such as base64) are not masked. The proxy token in
-`mcp.json` works only with that core instance and changes on restart. The proxy accepts at most 64 connections, closes incomplete request headers after 10 seconds, and permits 16 concurrent upstream-header waits per server. Upstream headers have a 120-second deadline; response bodies and SSE streams do not.
+`mcp.json` works only with that core instance and changes on restart. The proxy accepts at most 64 connections, closes incomplete request headers after 10 seconds, and permits 16 concurrent upstream-header waits per server. Upstream headers have a 120-second deadline; if it expires, the outcome may be unknown and should be checked before retrying. Response bodies and SSE streams have no such deadline; the proxy remains available while the brain drains during core shutdown.
 
 Model and thinking settings apply live after the brain becomes idle; successful selections are persisted and reapplied before the brain is published ready on startup. A failed startup application is reported through the options fallback note with the actual current model. Clearing the selection is available offline; selecting a model requires the running brain.
 
@@ -167,7 +167,7 @@ incomplete and the caller receives no audit warning. Restart and change notifica
 
 ## Operator socket
 
-On Unix, `serve` listens at `<state-dir>/operator.sock` with mode `0600` for the core user. A stale socket is removed on startup only if connecting is refused; a live listener or non-socket path is never replaced. The socket may remain after shutdown and is recovered on the next start. Serve refuses a state directory with group or other permission bits; the private directory protects the bind-to-chmod interval. Each peer's UID must match the core's effective UID. Requests are limited to 64 KiB per line; oversized requests receive `invalid: request too large` and the connection closes.
+On Unix, `serve` listens at `<state-dir>/operator.sock` with mode `0600` for the core user. A stale socket is removed on startup only if connecting is refused; a live listener or non-socket path is never replaced. At shutdown core removes each operator socket only if its device and inode still match the one it bound. The socket may remain after shutdown and is recovered on the next start. Serve refuses a state directory with group or other permission bits; the private directory protects the bind-to-chmod interval. Each peer's UID must match the core's effective UID. Requests are limited to 64 KiB per line; oversized requests receive `invalid: request too large` and the connection closes.
 
 An operator socket path exceeding the platform Unix socket limit is refused before bind with a path-and-limit diagnostic. Accept failures use capped exponential backoff; shutdown interrupts that wait and cancels in-flight operator requests, including pairing. Storage failures are logged with their operation and cause; only a poisoned store lock is reported as `store unavailable`.
 
