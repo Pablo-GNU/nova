@@ -41,7 +41,11 @@ impl BrainSupervisor {
     }
 
     pub fn start_with_token(env: BrainEnv, shutdown: watch::Receiver<bool>, token: String) -> Self {
-        Self::start_inner(env, shutdown, Duration::from_secs(1), Duration::from_secs(60), Duration::from_secs(300), Some(token))
+        Self::start_with_proxy(env, shutdown, token, None)
+    }
+
+    pub fn start_with_proxy(env: BrainEnv, shutdown: watch::Receiver<bool>, token: String, proxy: Option<super::config::McpProxy>) -> Self {
+        Self::start_inner(env, shutdown, Duration::from_secs(1), Duration::from_secs(60), Duration::from_secs(300), Some(token), proxy)
     }
 
     pub fn start_with_backoff(
@@ -51,15 +55,15 @@ impl BrainSupervisor {
         max: Duration,
         healthy: Duration,
     ) -> Self {
-        Self::start_inner(env, shutdown, initial, max, healthy, None)
+        Self::start_inner(env, shutdown, initial, max, healthy, None, None)
     }
 
-    fn start_inner(env: BrainEnv, shutdown: watch::Receiver<bool>, initial: Duration, max: Duration, healthy: Duration, token: Option<String>) -> Self {
+    fn start_inner(env: BrainEnv, shutdown: watch::Receiver<bool>, initial: Duration, max: Duration, healthy: Duration, token: Option<String>, proxy: Option<super::config::McpProxy>) -> Self {
         let (tx, clients) = watch::channel(None);
         let (status_tx, status) = watch::channel(launcher_status(&env));
         let (fallback, _) = watch::channel(None);
         let restart = Arc::new(Notify::new());
-        tokio::spawn(run(env, shutdown, tx, status_tx, fallback.clone(), restart.clone(), initial, max, healthy, token));
+        tokio::spawn(run(env, shutdown, tx, status_tx, fallback.clone(), restart.clone(), initial, max, healthy, token, proxy));
         Self { clients, status, fallback, restart }
     }
 
@@ -94,6 +98,7 @@ async fn run(
     max: Duration,
     healthy: Duration,
     token: Option<String>,
+    proxy: Option<super::config::McpProxy>,
 ) {
     if !env.root.is_absolute() {
         match std::env::current_dir() {
@@ -141,7 +146,7 @@ async fn run(
         let mut requested_restart = false;
         let started = Instant::now();
         let spawn_sequence = crate::brain::client::next_spawn_sequence();
-        match spawn(&env, &mut missing_prompt_logged, token.as_deref()) {
+        match spawn(&env, &mut missing_prompt_logged, token.as_deref(), proxy.as_ref()) {
             Ok(mut child) => {
                 let stdin = child.stdin.take().expect("piped stdin");
                 let stdout = child.stdout.take().expect("piped stdout");
@@ -283,9 +288,10 @@ fn spawn(
     env: &BrainEnv,
     missing_prompt_logged: &mut bool,
     token: Option<&str>,
+    proxy: Option<&super::config::McpProxy>,
 ) -> std::io::Result<tokio::process::Child> {
     let nova = std::env::current_exe()?.with_file_name("nova");
-    spawn_with_nova_token(env, missing_prompt_logged, &nova, token)
+    spawn_with_nova_proxy(env, missing_prompt_logged, &nova, token, proxy)
 }
 
 #[cfg(test)]
@@ -293,17 +299,28 @@ fn spawn_with_nova(env: &BrainEnv, missing_prompt_logged: &mut bool, nova: &std:
     spawn_with_nova_token(env, missing_prompt_logged, nova, None)
 }
 
-fn spawn_with_nova_token(
+#[cfg(test)]
+fn spawn_with_nova_token(env: &BrainEnv, missing_prompt_logged: &mut bool, nova: &std::path::Path, token: Option<&str>) -> std::io::Result<tokio::process::Child> {
+    spawn_with_nova_proxy(env, missing_prompt_logged, nova, token, None)
+}
+
+fn spawn_with_nova_proxy(
     env: &BrainEnv,
     missing_prompt_logged: &mut bool,
     nova: &std::path::Path,
     token: Option<&str>,
+    proxy: Option<&super::config::McpProxy>,
 ) -> std::io::Result<tokio::process::Child> {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
-    if let Err(error) = super::config::configure_with_token(env, nova, token) {
+    if let Err(error) = super::config::configure_with_proxy(env, nova, token, proxy) {
         eprintln!("brain configuration reconciliation failed: {error}");
+        // An existing file may contain legacy plaintext headers. Do not start a
+        // brain that could read it when reconciliation failed.
+        if env.root.join(".gentle-shell/agent/mcp.json").exists() {
+            return Err(std::io::Error::other("brain configuration reconciliation failed"));
+        }
     }
     let work = env.root.join("work");
     let sessions = super::client::conversations::prepare_sessions(&env.root)
@@ -415,6 +432,18 @@ mod tests {
             w.write_all(reply(&command, data).as_bytes()).await.unwrap();
         }
         first.await.unwrap().unwrap(); init.await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconciliation_failure_with_existing_mcp_refuses_launch() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let temp = tempfile::tempdir().unwrap(); let env = BrainEnv::new(temp.path());
+        fs::create_dir_all(env.launcher().parent().unwrap()).unwrap(); fs::write(env.launcher(), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = env.root.join(".gentle-shell/agent/mcp.json"); fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"mcpServers":{"legacy":{"type":"http","headers":{"Authorization":"secret"}}}}"#).unwrap();
+        assert!(spawn_with_nova(&env, &mut false, &temp.path().join("nova")).is_err());
     }
 
     #[cfg(unix)]

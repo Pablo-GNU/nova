@@ -20,6 +20,12 @@ use tokio::{
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+fn random_token() -> Result<String, Error> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("token generation failed: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 async fn run_attachment_sweep(work_dir: PathBuf) {
     match tokio::task::spawn_blocking(move || crate::services::attachment_retention::sweep(&work_dir, SystemTime::now(), Duration::from_secs(30 * 86400))).await {
         Ok(Ok((removed, skipped))) => eprintln!("attachment retention: {removed} files removed, {skipped} entries skipped"),
@@ -617,12 +623,18 @@ async fn start_with_hello_policy_and_announcements(
     #[cfg(unix)]
     let speech = Arc::new(crate::services::speech::SpeechService::new(crate::services::speech::SpeechConfig::load(&config.state_dir)));
     let brain_env = crate::brain::BrainEnv::new(&config.state_dir);
-    let mut token_bytes = [0u8; 32];
-    getrandom::fill(&mut token_bytes).map_err(|e| format!("brain token generation failed: {e}"))?;
-    let brain_token: String = token_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let brain_token = random_token()?;
+    let proxy_listener = match TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await {
+        Ok(listener) => Some(listener),
+        Err(_) => { eprintln!("mcp proxy: bind failed"); None }
+    };
+    let proxy = match &proxy_listener {
+        Some(listener) => Some(crate::brain::config::McpProxy { port: listener.local_addr()?.port(), token: random_token()? }),
+        None => None,
+    };
     // Keep Pi alive until started model transactions finish during shutdown.
     let (brain_stop, brain_shutdown) = watch::channel(false);
-    let brain = crate::brain::supervisor::BrainSupervisor::start_with_token(brain_env, brain_shutdown, brain_token.clone());
+    let brain = crate::brain::supervisor::BrainSupervisor::start_with_proxy(brain_env, brain_shutdown, brain_token.clone(), proxy.clone());
     let brain_watch = brain.watch();
     let brain_status = brain.watch_status();
     let brain_restart = brain.restarter();
@@ -663,6 +675,18 @@ async fn start_with_hello_policy_and_announcements(
     } else { eprintln!("file recovery: storage unavailable"); }
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
+        if let (Some(listener), Some(proxy)) = (proxy_listener, proxy) {
+            let proxy_shared = shared.clone(); let proxy_dir = config.state_dir.clone();
+            let resolve: super::mcp_proxy::Resolver = Arc::new(move |id| {
+                let guard = proxy_shared.lock().ok()?;
+                let store = storage::McpStore::new(&guard.0, &proxy_dir);
+                let server = store.get(id).ok()?;
+                if !server.enabled || server.kind != "remote" { return None; }
+                let resolved = store.resolved(id).ok()?;
+                Some(super::mcp_proxy::Upstream { url: resolved.server.url?, headers: resolved.headers.into_iter().collect() })
+            });
+            tasks.spawn(super::mcp_proxy::serve(listener, proxy.token, resolve, shutdown.clone()));
+        }
         let executor = super::scheduler::BrainExecutor {
             brain: Arc::new(brain_sources.clone()),
             clock: Arc::new(|| chrono::Utc::now().timestamp()),
