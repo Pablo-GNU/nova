@@ -138,7 +138,7 @@ impl<'a> SecretStore<'a> {
     }
     pub fn open(&self,name:&str)->Result<(SecretInfo,SecretValue),String> {
         let (info,sealed)=self.raw(name)?;
-        let bytes=Secrets::load_for_store(self.dir,self.store)?.open(&sealed,&aad(&info.id))?;
+        let bytes=Secrets::load_for_vault(self.dir,self.store)?.open(&sealed,&aad(&info.id))?;
         Ok((info,SecretValue(String::from_utf8(bytes).map_err(|_|"Secreto inválido")?)))
     }
     pub fn create(&self,name:&str,value:&str,destinations:Vec<Destination>,actor:&str,now:i64)->Result<SecretInfo,String> {
@@ -147,7 +147,7 @@ impl<'a> SecretStore<'a> {
             if self.raw(name).is_ok() {return Err("Ya existe un secreto con ese nombre".into());}
             let mut random=[0u8;16]; getrandom::fill(&mut random).map_err(|_|"Error generando identificador")?;
             let id=random.iter().map(|b|format!("{b:02x}")).collect::<String>();
-            let sealed=Secrets::load_for_store(self.dir,self.store)?.seal(value.as_bytes(),&aad(&id))?;
+            let sealed=Secrets::load_for_vault(self.dir,self.store)?.seal(value.as_bytes(),&aad(&id))?;
             let json=serde_json::to_string(&destinations).map_err(|_|"Destinos inválidos")?;
             self.store.conn.execute("INSERT INTO secrets(id,name,sealed,destinations_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)",params![id,name,sealed,json,now]).map_err(|_|"Error guardando secreto")?;
             self.audit("secret.create",name,&destinations,None,actor,now)?; self.get(name)
@@ -157,7 +157,7 @@ impl<'a> SecretStore<'a> {
         check_name(name)?; if let Some(v)=value {check_value(v)?;} let destinations=destinations.map(normalize).transpose()?;
         self.tx(|| {
             let (info,old)=self.raw(name)?; let dest=destinations.unwrap_or(info.destinations);
-            let sealed=if let Some(value)=value { Secrets::load_for_store(self.dir,self.store)?.seal(value.as_bytes(),&aad(&info.id))? } else {old};
+            let sealed=if let Some(value)=value { Secrets::load_for_vault(self.dir,self.store)?.seal(value.as_bytes(),&aad(&info.id))? } else {old};
             let json=serde_json::to_string(&dest).map_err(|_|"Destinos inválidos")?;
             self.store.conn.execute("UPDATE secrets SET sealed=?2,destinations_json=?3,updated_at=?4 WHERE name=?1",params![name,sealed,json,now]).map_err(|_|"Error guardando secreto")?;
             self.audit("secret.update",name,&dest,Some(value.is_some()),actor,now)?; self.get(name)

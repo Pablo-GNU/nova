@@ -1338,11 +1338,12 @@ fn broadcast_secrets(state: &SharedState, secrets: Vec<nova_proto::SecretEntry>)
 fn broadcast_secret_snapshot(state: &SharedState, dir: &std::path::Path) {
     let snapshot = super::secret_ops::request(&state.0, dir, "control:system", &Message::ControlSecretList(nova_proto::ControlSecretList {}), now());
     if let Some(secrets) = snapshot.secrets { broadcast_secrets(state, secrets); }
+    else { eprintln!("secret vault: snapshot unavailable; change not broadcast"); }
 }
 
 fn control_secret(shared: &Shared, dir: &std::path::Path, actor: &str, message: &Message, turns: &crate::services::turns::TurnHub) -> nova_proto::ControlSecretResult {
     let failure = || nova_proto::ControlSecretResult { ok:false, secrets:None, secret:None, error:Some(nova_proto::ScheduleError { code:"internal".into(), message:"Error de almacenamiento".into() }) };
-    let Ok(state) = shared.lock() else { return failure(); };
+    let Ok(state) = shared.lock() else { super::secret_ops::log_error(message, "lock unavailable"); return failure(); };
     let actor = format!("control:{actor}");
     let name = match message { Message::ControlSecretUpsert(v) => Some(v.name.as_str()), Message::ControlSecretDelete(v) => Some(v.name.as_str()), _ => None };
     if let Some(name) = name {
@@ -1355,7 +1356,13 @@ fn control_secret(shared: &Shared, dir: &std::path::Path, actor: &str, message: 
             let secrets = snapshot.secrets.ok_or_else(|| crate::storage::Error::InvalidState("Error de almacenamiento".into()))?;
             Ok((result, before != after, Some(secrets)))
         });
-        let Ok((result, changed, secrets)) = operation else { return failure(); };
+        let (result, changed, secrets) = match operation {
+            Ok(result) => result,
+            Err(error) => {
+                match error { crate::storage::Error::InvalidState(reason) => super::secret_ops::log_error(message, &reason), _ => super::secret_ops::log_error(message, "Error de almacenamiento") }
+                return failure();
+            }
+        };
         if changed { super::mcp_ops::on_mcp_changed(turns); }
         if let Some(secrets) = secrets { broadcast_secrets(&state, secrets); }
         result

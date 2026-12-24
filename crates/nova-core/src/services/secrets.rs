@@ -5,15 +5,24 @@ use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, ChaCha20Poly1305, Nonce};
 pub struct Secrets([u8; 32]);
 impl Secrets {
     pub(crate) fn load_for_store(dir: &Path, store: &crate::storage::Store) -> Result<Self, String> {
-        let saved: bool = store.conn.query_row("SELECT EXISTS(SELECT 1 FROM email_accounts) OR EXISTS(SELECT 1 FROM mcp_servers WHERE env_json <> '{}' OR headers_json <> '{}') OR EXISTS(SELECT 1 FROM secrets)", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-        Self::load_with_saved_passwords(dir, saved)
+        Self::load_for_store_inner(dir, store, false)
+    }
+    pub(crate) fn load_for_vault(dir: &Path, store: &crate::storage::Store) -> Result<Self, String> {
+        Self::load_for_store_inner(dir, store, true)
+    }
+    fn load_for_store_inner(dir: &Path, store: &crate::storage::Store, vault: bool) -> Result<Self, String> {
+        let saved: bool = store.conn.query_row("SELECT EXISTS(SELECT 1 FROM email_accounts) OR EXISTS(SELECT 1 FROM mcp_servers WHERE env_json <> '{}' OR headers_json <> '{}') OR EXISTS(SELECT 1 FROM secrets)", [], |r| r.get(0)).map_err(|e| if vault { "Error leyendo secretos".into() } else { e.to_string() })?;
+        Self::load_inner(dir, saved, vault)
     }
     pub fn load(dir: &Path) -> Result<Self, String> {
         Self::load_with_saved_passwords(dir, false)
     }
     pub(crate) fn load_with_saved_passwords(dir: &Path, has_saved_passwords: bool) -> Result<Self, String> {
+        Self::load_inner(dir, has_saved_passwords, false)
+    }
+    fn load_inner(dir: &Path, has_saved_passwords: bool, vault: bool) -> Result<Self, String> {
         #[cfg(not(unix))]
-        { let _ = (dir, has_saved_passwords); return Err("No se pueden verificar los permisos de la clave".into()); }
+        { let _ = (dir, has_saved_passwords, vault); return Err("No se pueden verificar los permisos de la clave".into()); }
         #[cfg(unix)]
         {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -48,16 +57,16 @@ impl Secrets {
                     let cleanup = std::fs::remove_file(&tmp);
                     result?;
                     if let Err(e) = cleanup { if e.kind() != std::io::ErrorKind::NotFound { return Err(format!("Error eliminando clave temporal: {e}")); } }
-                    std::fs::File::open(&path).map_err(|e| format!("Error abriendo clave: {e}"))?
+                    std::fs::File::open(&path).map_err(|e| if vault { "Clave ilegible".into() } else { format!("Error abriendo clave: {e}") })?
                 },
-                Err(e) => return Err(format!("Error abriendo clave: {e}")),
+                Err(e) => return Err(if vault { "Clave ilegible".into() } else { format!("Error abriendo clave: {e}") }),
             };
-            let meta = file.metadata().map_err(|e| format!("Error comprobando clave: {e}"))?;
+            let meta = file.metadata().map_err(|e| if vault { "Clave ilegible".into() } else { format!("Error comprobando clave: {e}") })?;
             if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
                 return Err("La clave tiene permisos inseguros o no es un archivo normal".into());
             }
             let mut bytes = Vec::new();
-            Read::by_ref(&mut file).take(33).read_to_end(&mut bytes).map_err(|e| format!("Error leyendo clave: {e}"))?;
+            Read::by_ref(&mut file).take(33).read_to_end(&mut bytes).map_err(|e| if vault { "Clave ilegible".into() } else { format!("Error leyendo clave: {e}") })?;
             if bytes.len() != 32 { return Err("La clave de cifrado está dañada (secrets.key); restaura una copia o bórrala solo si no hay cuentas guardadas".into()); }
             key.copy_from_slice(&bytes);
             Ok(Self(key))

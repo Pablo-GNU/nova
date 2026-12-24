@@ -24,6 +24,24 @@ fn safe_error(error: &str) -> (&'static str, String) {
     ("internal", "Error de almacenamiento".into())
 }
 
+pub(crate) fn operation_name(message: &Message) -> &'static str {
+    match message { Message::ControlSecretList(_) => "list", Message::ControlSecretUpsert(_) => "save", Message::ControlSecretDelete(_) => "delete", _ => "unknown" }
+}
+
+fn error_category(error: &str) -> &'static str {
+    match error {
+        "Falta la clave de cifrado; las contraseñas guardadas no se pueden leer" => "key missing",
+        "Clave ilegible" | "No se pueden verificar los permisos de la clave" | "La clave tiene permisos inseguros o no es un archivo normal" | "La clave de cifrado está dañada (secrets.key); restaura una copia o bórrala solo si no hay cuentas guardadas" => "key unreadable or invalid",
+        "Secreto inválido" | "No se pudo descifrar el secreto" => "stored value cannot be opened",
+        "Error leyendo secretos" | "Error guardando secreto" | "Error eliminando secreto" | "Error registrando auditoría" | "Error en transacción de secretos" | "Error de almacenamiento" => "database",
+        _ => "generic",
+    }
+}
+
+pub(crate) fn log_error(message: &Message, error: &str) {
+    eprintln!("secret vault: {}: {}", operation_name(message), error_category(error));
+}
+
 /// Execute a control request; returned views contain neither identifiers nor values.
 pub fn request(store: &Store, dir: &Path, actor: &str, message: &Message, now: i64) -> ControlSecretResult {
     let vault = SecretStore::new(store, dir);
@@ -56,7 +74,7 @@ pub fn request(store: &Store, dir: &Path, actor: &str, message: &Message, now: i
             _ => "Error de almacenamiento".into(),
         })
     };
-    match outcome { Ok(result) => result, Err(error) => { let (code, message) = safe_error(&error); failure(code, message) } }
+    match outcome { Ok(result) => result, Err(error) => { let (code, reply) = safe_error(&error); if code == "internal" { log_error(message, &error); } failure(code, reply) } }
 }
 
 pub(crate) fn remote_resolvability(store: &Store, dir: &Path, name: &str) -> Result<Vec<(String, bool)>, String> {
@@ -87,6 +105,45 @@ mod tests {
         let (code,message)=safe_error("sqlite error containing hidden-value");
         assert_eq!((code,message.as_str()),("internal","Error de almacenamiento"));
         assert!(!format!("{:?}",db.list_audit().unwrap()).contains("hidden-value"));
+    }
+
+    #[test]
+    fn categories_are_fixed_and_value_free() {
+        for (error, category) in [
+            ("Falta la clave de cifrado; las contraseñas guardadas no se pueden leer", "key missing"),
+            ("Clave ilegible", "key unreadable or invalid"),
+            ("La clave de cifrado está dañada (secrets.key); restaura una copia o bórrala solo si no hay cuentas guardadas", "key unreadable or invalid"),
+            ("No se pudo descifrar el secreto", "stored value cannot be opened"),
+            ("Error guardando secreto", "database"),
+            ("unexpected fake-private-value", "generic"),
+        ] {
+            let line = format!("secret vault: save: {}", error_category(error));
+            assert_eq!(line, format!("secret vault: save: {category}"));
+            assert!(!line.contains("fake-private-value"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_key_request_logs_safe_category() {
+        if std::env::var_os("NOVA_SECRET_LOG_TEST_CHILD").is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Store::open_in_memory().unwrap();
+            assert!(request(&db, dir.path(), "test", &upsert(true, "TOKEN", Some("fake-private-value"), &[]), 1).ok);
+            std::fs::rename(dir.path().join("secrets.key"), dir.path().join("saved.key")).unwrap();
+            let result = request(&db, dir.path(), "test", &upsert(false, "TOKEN", Some("fake-private-value"), &[]), 2);
+            let error = result.error.unwrap();
+            assert_eq!((error.code.as_str(), error.message.as_str()), ("internal", "Error de almacenamiento"));
+            assert!(!dir.path().join("secrets.key").exists());
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "daemon::secret_ops::tests::missing_key_request_logs_safe_category", "--nocapture"])
+            .env("NOVA_SECRET_LOG_TEST_CHILD", "1").output().unwrap();
+        assert!(output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr, "secret vault: save: key missing\n");
+        assert!(!stderr.contains("fake-private-value"));
     }
 
     #[test]
