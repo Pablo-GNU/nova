@@ -62,7 +62,14 @@ delete vault secrets and their approved destinations. Values are write-only; vie
 contain names, destinations, timestamps and MCP users, never values or internal IDs.
 Deletion is refused while a server references the secret. Successful secret or MCP
 changes push updated secret views to compatible controls; older controls receive no
-secret messages. The brain and operator sockets expose no secret-management operation.
+secret messages. Both operator sockets expose `secret.list` (names, destinations,
+server names and last use only) and `secret.propose`. A proposal cannot carry a
+secret value or change an existing server: it requests either a new remote MCP
+server with secret-reference headers or one destination for one secret. A direct
+Control session on protocol minor 13 or later must approve it; voice, nodes and
+the brain cannot approve. Proposals expire after 24 hours, survive restarts, and
+are cancelled by dismissal or resolution. Control shows the full proposed URL,
+headers, newly approved destinations and purpose; ntfy publishes only the title.
 
 MCP header and environment values may contain `${secret:NAME}` references, either
 alone or embedded (for example `Bearer ${secret:HOME_ASSISTANT_TOKEN}`). Other

@@ -1196,8 +1196,28 @@ impl Drop for DispatchGuard {
 
 fn schedule_maintenance(store: &Store, at: i64) -> storage::Result<(usize, Vec<i64>)> {
     let pruned = store.prune_scheduled_runs(at)?;
-    let expired = super::schedule_ops::expire_confirmations(store, at)?;
+    let mut expired = super::schedule_ops::expire_confirmations(store, at)?;
+    expired.extend(super::secret_proposals::expire(store, at)?);
     Ok((pruned, expired))
+}
+
+fn secret_attention_answer(shared: &Shared, dir: &std::path::Path, turns: &crate::services::turns::TurnHub, actor: &crate::services::Actor, id: i64, value: &str, minor: u64) -> Option<Result<(), crate::services::ServiceError>> {
+    use super::secret_proposals::Outcome;
+    let guard=match shared.lock() { Ok(g)=>g, Err(_)=>return Some(Err(crate::services::ServiceError {code:"internal".into(),message:"store unavailable".into()})) };
+    let item=match guard.0.get_attention(id) { Ok(item)=>item, Err(_)=>return None };
+    if !super::secret_proposals::is_proposal(&item.session) {return None;}
+    if minor < nova_proto::SECRETS_MINOR {return Some(Err(crate::services::ServiceError {code:"unsupported".into(),message:"Actualiza Control para responder a esta propuesta".into()}));}
+    let outcome=match super::secret_proposals::answer(&guard.0,dir,id,value,&actor.as_audit(),now()) { Ok(outcome)=>outcome,Err(error)=>return Some(Err(error.into())) };
+    crate::services::attention::broadcast_change(&guard.0,&guard.8,None,vec![id]);
+    if outcome==Outcome::Allowed {
+        broadcast_secret_snapshot(&guard,dir);
+        match crate::storage::McpStore::new(&guard.0,dir).list().ok().and_then(|list|serde_json::to_value(list).ok()).and_then(|v|serde_json::from_value::<Vec<nova_proto::McpServer>>(v).ok()) {
+            Some(servers)=>{let event=Envelope::new("mcp-changed","core",None,Message::ControlMcpChanged(nova_proto::ControlMcpChanged {servers})); for control in guard.7.values() {if let Err(error)=control.sender.try_send(event.clone()) {eprintln!("control {}: MCP change dropped: {error}",control.id);}}},
+            None=>eprintln!("mcp: snapshot unavailable; change not broadcast"),
+        }
+        super::mcp_ops::on_mcp_changed(turns);
+    }
+    match outcome { Outcome::Stale=>Some(Err(crate::services::ServiceError {code:"invalid".into(),message:"La propuesta ya no es válida porque algo ha cambiado. Pide a Nova que la repita.".into()})), Outcome::Expired=>Some(Err(crate::services::ServiceError {code:"invalid".into(),message:"Esta solicitud ha caducado".into()})), _=>Some(Ok(())) }
 }
 
 fn schedule_attention_answer(shared: &Shared, wake: &Notify, actor: &crate::services::Actor, id: i64, value: &str) -> Option<Result<(), crate::services::ServiceError>> {
@@ -2885,7 +2905,7 @@ async fn control_connection(
                     if let Message::ControlAttentionAnswer(answer) = &envelope.message {
                         if authorize(&id, envelope.message.type_name()) && envelope.refusal().is_none() {
                             let actor = crate::services::Actor::Control(id.clone());
-                            if let Some(result) = schedule_attention_answer(&shared, &schedule_wake, &actor, answer.attention_id, &answer.value) {
+                            if let Some(result) = secret_attention_answer(&shared, &state_dir, &turns, &actor, answer.attention_id, &answer.value, minor).or_else(|| schedule_attention_answer(&shared, &schedule_wake, &actor, answer.attention_id, &answer.value)) {
                                 let message = match result {
                                     Ok(()) => Message::ControlAttentionAnswerResult(nova_proto::SessionAnswerResult { ok: true }),
                                     Err(error) => Message::Error(nova_proto::ErrorPayload { code: serde_json::from_value(serde_json::Value::String(error.code)).unwrap_or(nova_proto::ErrorCode::Internal), message: error.message, r#ref: Some(envelope.id.clone()) }),

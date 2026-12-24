@@ -58,6 +58,25 @@ fn item(kind: &str, session: &str, detail: &str) -> Attention {
 }
 
 #[tokio::test]
+async fn secret_proposal_publishes_title_without_private_url() {
+    if std::env::var_os("NOVA_TEST_NTFY_SECRET_CHILD").is_none() {
+        let output=Command::new(std::env::current_exe().unwrap()).args(["--exact","secret_proposal_publishes_title_without_private_url","--nocapture"]).env("NOVA_TEST_NTFY_SECRET_CHILD","1").output().unwrap();
+        assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr)); return;
+    }
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::env::set_var("NOVA_NTFY_URL",format!("http://{}",listener.local_addr().unwrap()));
+    std::env::set_var("NOVA_NTFY_TOPIC","nova-private"); std::env::set_var("NOVA_NTFY_TOKEN","test-token");
+    let tmp=tempfile::tempdir().unwrap(); let dir=tmp.path().join("state"); init::init(&dir,&["127.0.0.1".into()],1).unwrap();
+    let store=Store::open(dir.join("core.db")).unwrap();
+    let mut proposal=item("needs_you","nova.secret.confirm:0123456789abcdef0123456789abcdef","URL: https://private.example/path"); proposal.title="Solicitud de secreto".into(); store.upsert_attention(&proposal).unwrap();
+    let server=serve::start(Config{state_dir:dir,listen:"127.0.0.1:0".parse().unwrap()}).await.unwrap();
+    let (mut socket,_)=tokio::time::timeout(Duration::from_secs(3),listener.accept()).await.unwrap().unwrap();
+    let request=read_request(&mut socket).await; let body=request.split_once("\r\n\r\n").unwrap().1;
+    assert_eq!(body,"solicitud de secreto"); assert!(!request.contains("private.example"));
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap(); server.shutdown().await;
+}
+
+#[tokio::test]
 async fn publishes_visible_pending_once_across_restart() {
     if std::env::var_os("NOVA_TEST_NTFY_CHILD").is_none() {
         let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "publishes_visible_pending_once_across_restart", "--nocapture"]).env("NOVA_TEST_NTFY_CHILD", "1").output().unwrap();

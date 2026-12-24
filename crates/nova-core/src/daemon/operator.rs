@@ -26,6 +26,10 @@ pub enum Op {
     BrainAsk,
     #[serde(rename = "mcp.run")]
     McpRun,
+    #[serde(rename = "secret.list")]
+    SecretList,
+    #[serde(rename = "secret.propose")]
+    SecretPropose,
     #[serde(rename = "speech")]
     Speech,
 }
@@ -237,7 +241,7 @@ pub(super) mod server {
     fn brain_allowed(op: Option<Op>, value: &Value) -> bool {
         let action = value["action"].as_str();
         match op {
-            Some(Op::NodeList | Op::Inventory | Op::McpRun) => true,
+            Some(Op::NodeList | Op::Inventory | Op::McpRun | Op::SecretList | Op::SecretPropose) => true,
             Some(Op::Fs) => matches!(action, Some("list" | "stat" | "read")),
             Some(Op::Session) => matches!(action, Some("list" | "read" | "open" | "send" | "answer" | "close")),
             Some(Op::Attention) => matches!(action, Some("list" | "resolve" | "dismiss")),
@@ -396,6 +400,21 @@ pub(super) mod server {
                             }
                         }
                         let _ = write_json(&mut writer, &response).await;
+                        break;
+                    }
+                    if matches!(op, Some(Op::SecretList | Op::SecretPropose)) {
+                        let id=value.get("id").cloned().unwrap_or(Value::Null);
+                        let result=shared.lock().map_err(|_|crate::storage::Error::InvalidState("Almacenamiento no disponible".into())).and_then(|guard| {
+                            let result=if op==Some(Op::SecretPropose) { super::super::secret_proposals::propose(&guard.0,&state_dir,&value,now()) } else {
+                                let vault=crate::secret_store::SecretStore::new(&guard.0,&state_dir);
+                                let mcp=crate::storage::McpStore::new(&guard.0,&state_dir);
+                                vault.list().map_err(crate::storage::Error::InvalidState).and_then(|secrets| secrets.into_iter().map(|s| Ok(serde_json::json!({"name":s.name,"destinations":s.destinations,"servers":mcp.secret_users(&s.name).map_err(crate::storage::Error::InvalidState)?,"last_used_at":s.last_used_at}))).collect::<Result<Vec<_>,crate::storage::Error>>()).map(|secrets|serde_json::json!({"secrets":secrets}))
+                            };
+                            if let Ok(data)=&result {if let Some(id)=data["attention_id"].as_i64() {if let Ok(item)=guard.0.get_attention(id) {crate::services::attention::broadcast_change(&guard.0,&guard.8,Some(&item),vec![]);}}}
+                            result
+                        });
+                        let response=match result {Ok(mut data)=>{data["id"]=id;data["ok"]=serde_json::json!(true);data},Err(error)=>{let message=match error {crate::storage::Error::InvalidState(s)=>s,_=>"Error de almacenamiento".into()};serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":message}})}};
+                        let _=write_json(&mut writer,&response).await;
                         break;
                     }
                     if op == Some(Op::Schedule) {

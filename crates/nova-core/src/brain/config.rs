@@ -356,6 +356,7 @@ mod mcp_tests {
         existing["mcpServers"]["plaintext"] = serde_json::json!({"type":"http", "url":"https://example.com", "description":"[Nova] old", "headers":{"Authorization":"secret-value"}});
         fs::write(&path, serde_json::to_vec(&existing).unwrap()).unwrap();
         let retained = existing["mcpServers"]["retained"].clone();
+        raw.execute("DROP TABLE pending_secret_proposals", []).unwrap();
         raw.pragma_update(None, "user_version", 11).unwrap();
         write_mcp(&env, &nova, None).unwrap();
         let after = read();

@@ -77,11 +77,24 @@ fn disk_integrity_key_loss_and_audit_rollback() {
 }
 
 #[test]
+fn proposal_schema_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db");
+    drop(Store::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let columns = conn.prepare("PRAGMA table_info(pending_secret_proposals)").unwrap()
+        .query_map([], |r| r.get::<_, String>(1)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(columns, ["attention_id", "payload_json", "expires_at"]);
+    drop(conn);
+    assert_eq!(Store::open(&path).unwrap().schema_version().unwrap(), SCHEMA_VERSION);
+}
+
+#[test]
 fn migrate_previous_version_preserves_data() {
     let dir=tempfile::tempdir().unwrap(); let path=dir.path().join("vault.db");
     { let _db=Store::open(&path).unwrap(); }
     let conn=rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch("DROP TABLE secrets; PRAGMA user_version=16; INSERT INTO settings(key,value) VALUES('preserved','yes');").unwrap(); drop(conn);
+    conn.execute_batch("DROP TABLE pending_secret_proposals; DROP TABLE secrets; PRAGMA user_version=16; INSERT INTO settings(key,value) VALUES('preserved','yes');").unwrap(); drop(conn);
     let db=Store::open(&path).unwrap(); let s=SecretStore::new(&db,dir.path());
     assert_eq!(db.schema_version().unwrap(),SCHEMA_VERSION); assert!(s.list().unwrap().is_empty());
     let conn=rusqlite::Connection::open(&path).unwrap();

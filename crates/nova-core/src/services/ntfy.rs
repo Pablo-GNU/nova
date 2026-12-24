@@ -116,7 +116,7 @@ async fn send(config: &Config, item: &Attention) -> std::io::Result<()> {
     let address = if config.host.contains(':') { config.host.clone() } else { format!("{}:80", config.host) };
     let mut stream = TcpStream::connect(address).await?;
     let title: String = item.node.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let text = item.detail.as_deref().filter(|s| !s.is_empty()).or_else(|| if item.title.is_empty() { None } else { Some(item.title.as_str()) }).unwrap_or("Pregunta no disponible");
+    let text = if crate::daemon::secret_proposals::is_proposal(&item.session) { item.title.as_str() } else { item.detail.as_deref().filter(|s| !s.is_empty()).or_else(|| if item.title.is_empty() { None } else { Some(item.title.as_str()) }).unwrap_or("Pregunta no disponible") };
     let body: String = text.chars().take(300).collect();
     let (priority, tags) = if item.kind == "needs_you" { ("high", "question") } else if item.kind == "failed" { ("default", "x") } else { ("default", "white_check_mark") };
     let request = format!("POST /{} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nTitle: Nova · {}\r\nPriority: {}\r\nTags: {}\r\nClick: nova://notifications\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", config.topic, config.host, config.token, title, priority, tags, body.len(), body);

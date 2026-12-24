@@ -88,6 +88,7 @@ fn read_only_store_rejects_missing_and_other_schema_versions_without_changes() {
     assert_eq!(store.list().unwrap().len(), 1);
     drop(read); drop(db);
     let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute("DROP TABLE pending_secret_proposals", []).unwrap();
     for version in [SCHEMA_VERSION - 1, SCHEMA_VERSION + 1] {
         raw.pragma_update(None, "user_version", version).unwrap();
         assert!(Store::open_read_only(&path).is_err());

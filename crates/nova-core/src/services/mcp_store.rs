@@ -212,7 +212,7 @@ fn normalized_path(path:&Path)->Result<PathBuf,String> {
     let mut p=PathBuf::new();
     for c in path.components() { match c { Component::RootDir=>p.push("/"), Component::Normal(x)=>{p.push(x); if p.exists() { p=std::fs::canonicalize(&p).map_err(|_|"Ruta de carpeta inválida")?; }}, Component::ParentDir=>{p.pop();}, _=>{} } } Ok(p)
 }
-fn valid_remote_url(url:&str)->bool {
+pub(crate) fn valid_remote_url(url:&str)->bool {
     if url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') { return false; }
     let (secure, rest)=if let Some(s)=url.strip_prefix("https://") {(true,s)} else if let Some(s)=url.strip_prefix("http://") {(false,s)} else {return false};
     let authority=rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -230,7 +230,7 @@ fn valid_remote_url(url:&str)->bool {
     if let Some(port)=port { if port.is_empty() || !port.bytes().all(|c|c.is_ascii_digit()) || port.parse::<u16>().is_err() {return false;} }
     secure || host.eq_ignore_ascii_case("localhost")
 }
-fn validate(i:&McpInput,dir:&Path)->Result<(),String> {
+pub(crate) fn validate(i:&McpInput,dir:&Path)->Result<(),String> {
     if i.id.is_empty() || i.id.len()>64 || !i.id.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'-' || c==b'_') { return Err("Identificador inválido".into()); }
     if i.args.iter().map(String::as_str).chain(i.env.values().chain(i.headers.values()).filter_map(|x|x.as_deref())).chain(i.command.as_deref()).chain(i.url.as_deref()).any(|v|v.chars().any(char::is_control)) { return Err("No se permiten caracteres de control".into()); }
     for key in i.headers.keys() {

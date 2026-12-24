@@ -436,6 +436,88 @@ async fn desktop_pending_attention_is_resolved_on_denial_stop_and_timeout() {
 }
 
 #[tokio::test]
+async fn node_cannot_approve_secret_proposal() {
+    let (tmp,store,server,_control,mut node)=session_fixture().await; let dir=tmp.path().join("state");
+    let vault=nova_core::secret_store::SecretStore::new(&store,&dir); vault.create("TOKEN","private-value",vec![],"test",1).unwrap();
+    let proposal=desktop_call(&dir.join("brain/ipc/operator.sock"),serde_json::json!({"id":1,"op":"secret.propose","kind":"destination","secret":"TOKEN","destination":"https://example.com","purpose":"Acceso"})).await;
+    let id=proposal["attention_id"].as_i64().unwrap();
+    node.send(&Envelope::new("deny-node","node",None,Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer{attention_id:id,value:"Permitir".into()}))).await.unwrap();
+    let Event::Message(reply)=tokio::time::timeout(Duration::from_secs(3),node.next()).await.unwrap().unwrap() else {panic!("expected refusal")};
+    assert!(matches!(reply.message,Message::Error(_)),"{reply:?}"); assert!(store.get_attention(id).unwrap().resolved_at.is_none()); assert!(vault.get("TOKEN").unwrap().destinations.is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn secret_proposal_control_creates_exact_remote_server() {
+    let (tmp,store,server,mut control)=chat_fixture().await; let dir=tmp.path().join("state");
+    let vault=nova_core::secret_store::SecretStore::new(&store,&dir);
+    vault.create("TOKEN","private-value",vec![nova_core::secret_store::Destination::parse("https://old.example").unwrap()],"control:test",1).unwrap();
+    let proposal=desktop_call(&dir.join("brain/ipc/operator.sock"),serde_json::json!({"id":1,"op":"secret.propose","kind":"mcp","name":"home","url":"https://example.com/mcp","headers":{"Authorization":"Bearer ${secret:TOKEN}"},"purpose":"Acceso"})).await;
+    let id=proposal["attention_id"].as_i64().unwrap();
+    control.send(&Envelope::new("approve-mcp","control",None,Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer{attention_id:id,value:"Permitir".into()}))).await.unwrap();
+    let reply=loop {let Event::Message(e)=tokio::time::timeout(Duration::from_secs(3),control.next()).await.unwrap().unwrap() else {continue}; if e.r#ref.as_deref()==Some("approve-mcp") {break e;}};
+    assert!(matches!(reply.message,Message::ControlAttentionAnswerResult(ref r) if r.ok),"{reply:?}");
+    let mcp=nova_core::storage::McpStore::new(&store,&dir); let servers=mcp.list().unwrap(); assert_eq!(servers.len(),1); assert_eq!(servers[0].name,"home"); assert_eq!(servers[0].url.as_deref(),Some("https://example.com/mcp")); assert!(servers[0].enabled);
+    assert_eq!(mcp.resolved(&servers[0].id).unwrap().headers["Authorization"],"Bearer private-value");
+    assert_eq!(vault.get("TOKEN").unwrap().destinations,vec![nova_core::secret_store::Destination::parse("https://example.com").unwrap(),nova_core::secret_store::Destination::parse("https://old.example").unwrap()]);
+    assert!(!format!("{:?}",store.list_audit().unwrap()).contains("private-value"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn secret_proposal_control_stale_pushes_and_edit() {
+    use nova_proto::*; use serde_json::json;
+    let (tmp,store,server,mut a,_node)=session_fixture().await; let mut b=second_control(&tmp,&store,&server).await; let dir=tmp.path().join("state");
+    let vault=nova_core::secret_store::SecretStore::new(&store,&dir); vault.create("TOKEN","private-value",vec![],"test",1).unwrap();
+    a.send(&Envelope::new("bad-name","control",None,Message::ControlMcpUpsert(ControlMcpUpsert{server:json!({"name":"bad name","kind":"remote","url":"https://example.com"})}))).await.unwrap();
+    loop {if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(8),a.next()).await.unwrap().unwrap() {if e.r#ref.as_deref()==Some("bad-name") {assert!(matches!(e.message,Message::ControlMcpResult(ref r) if !r.ok));break;}}}
+    let proposal=|name:&str|json!({"id":1,"op":"secret.propose","kind":"mcp","name":name,"url":"https://example.com/mcp","headers":{"Authorization":"${secret:TOKEN}"},"purpose":"Acceso"});
+    assert_eq!(desktop_call(&dir.join("brain/ipc/operator.sock"),proposal("bad name")).await["ok"],false);
+    let stale=desktop_call(&dir.join("brain/ipc/operator.sock"),proposal("old")).await["attention_id"].as_i64().unwrap();
+    vault.update("TOKEN",None,Some(vec![nova_core::secret_store::Destination::parse("https://other.example").unwrap()]),"test",2).unwrap();
+    a.send(&Envelope::new("stale","control",None,Message::ControlAttentionAnswer(ControlAttentionAnswer{attention_id:stale,value:"Permitir".into()}))).await.unwrap();
+    loop {if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(8),a.next()).await.unwrap().unwrap() {if e.r#ref.as_deref()==Some("stale") {assert!(matches!(e.message,Message::Error(ref x) if x.message=="La propuesta ya no es válida porque algo ha cambiado. Pide a Nova que la repita."));break;}}}
+    assert_eq!(store.get_attention(stale).unwrap().resolution.as_deref(),Some("stale"));
+    let id=desktop_call(&dir.join("brain/ipc/operator.sock"),proposal("good-name")).await["attention_id"].as_i64().unwrap();
+    a.send(&Envelope::new("allow","control",None,Message::ControlAttentionAnswer(ControlAttentionAnswer{attention_id:id,value:"Permitir".into()}))).await.unwrap();
+    loop {if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(8),a.next()).await.unwrap().unwrap() {if e.r#ref.as_deref()==Some("allow") {assert!(matches!(e.message,Message::ControlAttentionAnswerResult(ref r) if r.ok));break;}}}
+    let (mut attention,mut secret,mut mcp)=(false,false,false);
+    while !(attention && secret && mcp) {if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(8),b.next()).await.unwrap().unwrap() {match e.message {Message::ControlAttentionChanged(c) if c.resolved_ids.contains(&id)=>attention=true,Message::ControlSecretChanged(c) if c.secrets.iter().any(|s|s.name=="TOKEN" && s.used_by.contains(&"good-name".to_string()))=>secret=true,Message::ControlMcpChanged(c) if c.servers.iter().any(|s|s.name=="good-name")=>mcp=true,_=>{}}}}
+    let server_id=nova_core::storage::McpStore::new(&store,&dir).list().unwrap()[0].id.clone();
+    a.send(&Envelope::new("edit","control",None,Message::ControlMcpUpsert(ControlMcpUpsert{server:json!({"id":server_id,"description":"edited"})}))).await.unwrap();
+    loop {if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(8),a.next()).await.unwrap().unwrap() {if e.r#ref.as_deref()==Some("edit") {assert!(matches!(e.message,Message::ControlMcpResult(ref r) if r.ok && r.server.as_ref().is_some_and(|s|s.description=="edited")));break;}}}
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn old_control_is_told_to_update_for_secret_proposal() {
+    let (tmp,store,server,mut control)=chat_fixture_with_minor(Duration::from_secs(3600),12).await; let dir=tmp.path().join("state");
+    let vault=nova_core::secret_store::SecretStore::new(&store,&dir); vault.create("TOKEN","private-value",vec![],"test",1).unwrap();
+    let proposal=desktop_call(&dir.join("brain/ipc/operator.sock"),serde_json::json!({"id":1,"op":"secret.propose","kind":"destination","secret":"TOKEN","destination":"https://example.com","purpose":"Acceso"})).await;
+    let id=proposal["attention_id"].as_i64().unwrap();
+    control.send(&Envelope::new("old-answer","control",None,Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer{attention_id:id,value:"Permitir".into()}))).await.unwrap();
+    let reply=loop {let Event::Message(e)=tokio::time::timeout(Duration::from_secs(3),control.next()).await.unwrap().unwrap() else {continue}; if e.r#ref.as_deref()==Some("old-answer") {break e;}};
+    assert!(matches!(reply.message,Message::Error(ref e) if e.message=="Actualiza Control para responder a esta propuesta"),"{reply:?}");
+    assert!(store.get_attention(id).unwrap().resolved_at.is_none()); assert!(vault.get("TOKEN").unwrap().destinations.is_empty()); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn secret_proposal_control_approves_destination() {
+    let (tmp, store, server, mut control) = chat_fixture().await;
+    let dir = tmp.path().join("state");
+    let vault = nova_core::secret_store::SecretStore::new(&store, &dir);
+    vault.create("TOKEN", "private-value", vec![], "control:test", 1).unwrap();
+    let proposal = desktop_call(&dir.join("brain/ipc/operator.sock"), serde_json::json!({"id":1,"op":"secret.propose","kind":"destination","secret":"TOKEN","destination":"https://example.com","purpose":"Acceso"})).await;
+    let id = proposal["attention_id"].as_i64().unwrap();
+    control.send(&Envelope::new("answer-proposal", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id:id, value:"Permitir".into() }))).await.unwrap();
+    let reply = loop { let Event::Message(e)=tokio::time::timeout(Duration::from_secs(3),control.next()).await.unwrap().unwrap() else {continue}; if e.r#ref.as_deref()==Some("answer-proposal") {break e;} };
+    assert!(matches!(reply.message,Message::ControlAttentionAnswerResult(ref r) if r.ok), "{reply:?}");
+    assert_eq!(vault.get("TOKEN").unwrap().destinations, vec![nova_core::secret_store::Destination::parse("https://example.com").unwrap()]);
+    assert_eq!(store.get_attention(id).unwrap().resolution.as_deref(),Some("allowed"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn desktop_attention_answers() {
     use serde_json::json;
     for (value, accept) in [("Permitir", true), ("Rechazar", false), ("hazlo", true), ("yes", true), ("Y", true), ("allow", true), ("accept", true), ("OK", true), ("no", false), ("N", false), ("deny", false), ("reject", false)] {
@@ -3648,6 +3730,22 @@ async fn notification_spoken(client: &mut nova_link::Session) -> String {
             }
         }
     }).await.expect("notification speech")
+}
+
+#[tokio::test]
+async fn notification_voice_cannot_answer_secret_proposal() {
+    let (port,text,fake)=notification_speech_fixture().await;
+    let (tmp,store,server,mut client)=chat_fixture_esp(port,nova_proto::PROTOCOL_MINOR).await;
+    let dir=tmp.path().join("state"); let vault=nova_core::secret_store::SecretStore::new(&store,&dir); vault.create("TOKEN","private-value",vec![],"test",1).unwrap();
+    let proposal=desktop_call(&dir.join("brain/ipc/operator.sock"),serde_json::json!({"id":1,"op":"secret.propose","kind":"destination","secret":"TOKEN","destination":"https://example.com","purpose":"Acceso"})).await;
+    let id=proposal["attention_id"].as_i64().unwrap();
+    voice_set(&mut client,true).await; notification_say(&mut client,&text,"dime las notificaciones","entry").await; let _=notification_spoken(&mut client).await;
+    for (phrase,reference) in [("permitir","voice-permit"),("uno","voice-one")] {
+        notification_say(&mut client,&text,phrase,reference).await;
+        let spoken=notification_spoken(&mut client).await; assert!(spoken.contains("Las propuestas de secretos se aprueban en la pantalla de Control"),"{spoken}");
+        assert!(store.get_attention(id).unwrap().resolved_at.is_none()); assert!(vault.get("TOKEN").unwrap().destinations.is_empty());
+    }
+    fake.abort(); server.shutdown().await;
 }
 
 #[tokio::test]

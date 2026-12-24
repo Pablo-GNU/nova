@@ -126,6 +126,7 @@ pub async fn answer(shared: &Shared, actor: &Actor, id: i64, value: String) -> R
         }
         item
     };
+    if crate::daemon::secret_proposals::is_proposal(&item.session) { return Err(ServiceError { code:"invalid".into(), message:"Esta solicitud requiere confirmación en Control".into() }); }
     let question = item.question_id.as_deref().ok_or_else(|| ServiceError { code: "invalid".into(), message: "pending question is unavailable; read the session".into() })?;
     let read = super::sessions::request(shared, actor, &item.node, "read", &serde_json::json!({"session":item.session})).await?;
     if read["state"] != "waiting" || !read["questions"].as_array().is_some_and(|questions| questions.iter().any(|q| q["id"] == question)) {
@@ -155,6 +156,9 @@ pub(crate) fn update(
     let at = now();
     let item = guard.0.transaction(|store| {
         let item = store.resolve_attention(attention_id, resolution, at)?;
+        if crate::daemon::secret_proposals::is_proposal(&item.session) {
+            store.conn.execute("DELETE FROM pending_secret_proposals WHERE attention_id=?1", [attention_id])?;
+        }
         audit_attention(
             store,
             &item,

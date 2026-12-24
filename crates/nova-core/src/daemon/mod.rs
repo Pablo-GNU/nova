@@ -12,6 +12,7 @@ pub mod schedule_ops;
 pub mod email_ops;
 pub mod mcp_ops;
 pub mod secret_ops;
+pub mod secret_proposals;
 #[cfg(unix)]
 mod mcp_relay;
 mod mcp_proxy;

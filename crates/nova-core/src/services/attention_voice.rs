@@ -91,6 +91,9 @@ impl Session {
             return Action::Speak(match reading.language { Language::Spanish => "Di vale para marcar como vista, siguiente para saltar o salir.", Language::English => "Say OK to mark it seen, next to skip, or exit." }.into());
         }
         let item = &reading.items[reading.index];
+        if crate::daemon::secret_proposals::is_proposal(&item.session) {
+            return Action::Speak("Las propuestas de secretos se aprueban en la pantalla de Control.".into());
+        }
         let options = item.options.as_deref().unwrap_or(&[]);
         let value = if options.is_empty() {
             if text.trim().is_empty() { return Action::Speak(prompt(reading.language).into()); }
