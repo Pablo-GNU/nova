@@ -21,15 +21,45 @@ pub(crate) async fn relay<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let mut stdout = child.stdout.take().unwrap();
     let sent = writer.write_all(format!("{response}\n").as_bytes()).await;
     if sent.is_ok() {
-        let input = async { let result = tokio::io::copy(&mut reader, &mut stdin).await; drop(stdin); result };
+        // Read independently of the child pipe so a blocked write cannot hide EOF.
+        let (mut buffer_read, mut buffer_write) = tokio::io::duplex(1024 * 1024);
+        let input = async { let result = tokio::io::copy(&mut reader, &mut buffer_write).await; drop(buffer_write); result };
+        let drain = async {
+            let mut buffer = [0u8; 8192];
+            loop {
+                let n = buffer_read.read(&mut buffer).await?;
+                if n == 0 { break; }
+                tokio::time::timeout(Duration::from_secs(60), stdin.write_all(&buffer[..n])).await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "child stdin stalled"))??;
+            }
+            drop(stdin);
+            Ok::<(), io::Error>(())
+        };
         let output = async {
             let mut buffer = [0u8; 8192];
             loop { let n = stdout.read(&mut buffer).await?; if n == 0 { return Ok::<(), io::Error>(()); } writer.write_all(&buffer[..n]).await?; writer.flush().await?; }
         };
-        tokio::pin!(input, output);
+        tokio::pin!(input, drain, output);
         tokio::select! {
             _ = &mut input => {
-                tokio::select! { _ = &mut output => {}, _ = child.wait() => { tokio::select! { _ = &mut output => {}, _ = shutdown.changed() => {}, _ = tokio::time::sleep(Duration::from_secs(5)) => {} } }, _ = shutdown.changed() => {}, _ = tokio::time::sleep(Duration::from_secs(5)) => {} }
+                let grace = tokio::time::sleep(Duration::from_secs(5));
+                tokio::pin!(grace);
+                tokio::select! {
+                    _ = &mut drain => { tokio::select! { _ = &mut output => {}, _ = shutdown.changed() => {}, _ = &mut grace => {} } },
+                    _ = &mut output => {},
+                    _ = shutdown.changed() => {},
+                    _ = &mut grace => {},
+                }
+            },
+            result = &mut drain => {
+                if !matches!(result, Err(ref e) if e.kind() == io::ErrorKind::TimedOut) {
+                    tokio::select! {
+                        _ = &mut output => {},
+                        _ = &mut input => { tokio::select! { _ = &mut output => {}, _ = shutdown.changed() => {}, _ = tokio::time::sleep(Duration::from_secs(5)) => {} } },
+                        _ = child.wait() => { tokio::select! { _ = &mut output => {}, _ = shutdown.changed() => {}, _ = tokio::time::sleep(Duration::from_secs(5)) => {} } },
+                        _ = shutdown.changed() => {},
+                    }
+                }
             },
             _ = &mut output => {},
             _ = child.wait() => { tokio::select! { _ = &mut output => {}, _ = shutdown.changed() => {}, _ = tokio::time::sleep(Duration::from_secs(5)) => {} } },
@@ -67,6 +97,39 @@ mod tests {
         for pid in pids {
             tokio::time::timeout(Duration::from_secs(2), async { loop { match std::fs::read_to_string(format!("/proc/{pid}/stat")) { Err(_) => break, Ok(s) if s.split_whitespace().nth(2) == Some("Z") => break, _ => tokio::time::sleep(Duration::from_millis(10)).await } } }).await.expect("process still running");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn disconnect_while_child_stdin_stalled_kills_group() {
+        let (client, core) = tokio::io::duplex(262144);
+        let (read, write) = tokio::io::split(core);
+        let (_tx, rx) = watch::channel(false);
+        let args = vec!["-c".into(), "echo $$; exec sleep 60".into()];
+        let task = tokio::spawn(async move { relay(std::path::Path::new("/bin/sh"), &args, read, write, rx, &serde_json::json!(1)).await });
+        let (r, mut w) = tokio::io::split(client);
+        let mut r = BufReader::new(r); let mut line = String::new();
+        r.read_line(&mut line).await.unwrap(); line.clear(); r.read_line(&mut line).await.unwrap();
+        let pid: u32 = line.trim().parse().unwrap();
+        w.write_all(&vec![42; 131072]).await.unwrap();
+        drop(w); drop(r);
+        tokio::time::timeout(Duration::from_secs(8), task).await.expect("relay leaked").unwrap().unwrap();
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "child still alive");
+    }
+
+    #[tokio::test]
+    async fn closed_child_stdin_still_delivers_output() {
+        let (client, core) = tokio::io::duplex(262144);
+        let (read, write) = tokio::io::split(core);
+        let (_tx, rx) = watch::channel(false);
+        let args = vec!["-c".into(), "exec 0<&-; sleep 0.3; printf result".into()];
+        let task = tokio::spawn(async move { relay(std::path::Path::new("/bin/sh"), &args, read, write, rx, &serde_json::json!(1)).await });
+        let (r, mut w) = tokio::io::split(client); let mut r = BufReader::new(r); let mut line = String::new();
+        r.read_line(&mut line).await.unwrap();
+        let sender = tokio::spawn(async move { let _ = w.write_all(&vec![1; 2_000_000]).await; });
+        let mut output = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), r.read_to_end(&mut output)).await.unwrap().unwrap();
+        assert_eq!(output, b"result"); task.await.unwrap().unwrap(); sender.abort();
     }
 
     #[tokio::test]
