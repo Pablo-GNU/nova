@@ -1278,7 +1278,12 @@ fn mcp_relay(dir: &std::path::Path, server: &str) -> Result<i32, Box<dyn std::er
     if operator.reader.read_line(&mut line).map_err(|_| "mcp relay: core handshake failed")? == 0 { return Err("mcp relay: core handshake failed".into()); }
     let response: serde_json::Value = serde_json::from_str(&line).map_err(|_| "mcp relay: core handshake failed")?;
     if response["id"] != 1 || !response["ok"].is_boolean() { return Err("mcp relay: core handshake failed".into()); }
-    if response["ok"] == false { return Err("mcp relay: core rejected request".into()); }
+    if response["ok"] == false {
+        if let (Some(code), Some(message)) = (response["error"]["code"].as_str(), response["error"]["message"].as_str()) {
+            return Err(format!("{}: {}", safe(code), safe(message)).into());
+        }
+        return Err("mcp relay: core rejected request".into());
+    }
     let mut input_stream = operator.reader.get_ref().try_clone().map_err(|_| "mcp relay: core connection failed")?;
     let eof = Arc::new(AtomicBool::new(false));
     let input_eof = eof.clone();

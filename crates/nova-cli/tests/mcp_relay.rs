@@ -37,9 +37,19 @@ fn relay_preserves_bytes_and_waits_for_acceptance() {
 #[test]
 fn relay_reports_refusal_without_stdout() {
     let dir = tempfile::tempdir().unwrap(); let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap();
-    let server = thread::spawn(move || { let (mut socket, _) = listener.accept().unwrap(); let mut line = String::new(); BufReader::new(socket.try_clone().unwrap()).read_line(&mut line).unwrap(); socket.write_all(b"{\"id\":1,\"ok\":false,\"error\":{\"code\":\"invalid\",\"message\":\"refused\"}}\n").unwrap(); });
+    let server = thread::spawn(move || { let (mut socket, _) = listener.accept().unwrap(); let mut line = String::new(); BufReader::new(socket.try_clone().unwrap()).read_line(&mut line).unwrap(); socket.write_all(b"{\"id\":1,\"ok\":false,\"error\":{\"code\":\"invalid\\ncode\",\"message\":\"refused\\u001b\\nnow\"}}\n").unwrap(); });
     let output = Command::new(env!("CARGO_BIN_EXE_nova")).args(["mcp-relay", "--state-dir"]).arg(dir.path()).arg("example").output().unwrap(); server.join().unwrap();
-    assert_eq!(output.status.code(), Some(1)); assert!(output.stdout.is_empty()); assert_eq!(output.stderr, b"mcp relay: core rejected request\n");
+    assert_eq!(output.status.code(), Some(1)); assert!(output.stdout.is_empty()); assert_eq!(output.stderr, "invalid�code: refused��now\n".as_bytes());
+}
+
+#[test]
+fn relay_rejects_malformed_error() {
+    for error in [serde_json::json!(null), serde_json::json!({"code":"invalid"}), serde_json::json!({"code":42,"message":"refused"})] {
+        let dir = tempfile::tempdir().unwrap(); let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap();
+        let server = thread::spawn(move || { let (mut socket, _) = listener.accept().unwrap(); let mut line = String::new(); BufReader::new(socket.try_clone().unwrap()).read_line(&mut line).unwrap(); writeln!(socket, "{}", serde_json::json!({"id":1,"ok":false,"error":error})).unwrap(); });
+        let output = Command::new(env!("CARGO_BIN_EXE_nova")).arg("--state-dir").arg(dir.path()).args(["mcp-relay", "example"]).output().unwrap(); server.join().unwrap();
+        assert_eq!(output.status.code(), Some(1)); assert!(output.stdout.is_empty()); assert_eq!(output.stderr, b"mcp relay: core rejected request\n");
+    }
 }
 
 #[test]
