@@ -1,4 +1,4 @@
-use std::{convert::Infallible, error::Error, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
+use std::{collections::HashMap, convert::Infallible, error::Error, sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}}, time::Duration};
 use futures_util::stream;
 use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{body::{Bytes, Frame, Incoming}, header::{HeaderName, HeaderValue}, service::service_fn, Method, Request, Response, StatusCode};
@@ -12,19 +12,26 @@ type BoxError = Box<dyn Error + Send + Sync>;
 type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
 struct AbortOnDrop(JoinHandle<()>);
 impl Drop for AbortOnDrop { fn drop(&mut self) { self.0.abort(); } }
-struct Ctx { token: String, resolve: Resolver, permits: Arc<Semaphore> }
+struct Ctx { token: String, resolve: Resolver, permits: Arc<Semaphore>, waiting: Mutex<HashMap<String, Weak<Semaphore>>>, header_timeout: Duration }
 
-pub(crate) async fn serve(listener: TcpListener, token: String, resolve: Resolver, mut shutdown: watch::Receiver<bool>) {
+pub(crate) async fn serve(listener: TcpListener, token: String, resolve: Resolver, shutdown: watch::Receiver<bool>) {
+    serve_with_timeout(listener, token, resolve, shutdown, Duration::from_secs(120)).await;
+}
+
+async fn serve_with_timeout(listener: TcpListener, token: String, resolve: Resolver, mut shutdown: watch::Receiver<bool>, header_timeout: Duration) {
     if *shutdown.borrow() { return; }
-    let ctx = Arc::new(Ctx { token, resolve, permits: Arc::new(Semaphore::new(64)) });
+    let ctx = Arc::new(Ctx { token, resolve, permits: Arc::new(Semaphore::new(64)), waiting: Mutex::new(HashMap::new()), header_timeout });
     let mut connections = JoinSet::new();
+    let connection_permits = Arc::new(Semaphore::new(64));
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
             accepted = listener.accept() => match accepted {
                 Ok((socket, _)) => {
+                    let Ok(permit) = connection_permits.clone().try_acquire_owned() else { continue; };
                     let ctx = ctx.clone();
                     connections.spawn(async move {
+                        let _permit = permit;
                         let service = service_fn(move |request| handle(request, ctx.clone()));
                         let mut builder = hyper::server::conn::http1::Builder::new();
                         builder.timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(10));
@@ -73,6 +80,16 @@ async fn handle_inner(req: Request<Incoming>, ctx: Arc<Ctx>) -> Response<ProxyBo
     let Ok(permit) = ctx.permits.clone().try_acquire_owned() else { return fixed(StatusCode::SERVICE_UNAVAILABLE, "busy"); };
     let resolve = ctx.resolve.clone(); let lookup_id = id.clone();
     let Ok(Some(upstream)) = tokio::task::spawn_blocking(move || resolve(&lookup_id)).await else { return fixed(StatusCode::NOT_FOUND, "not found"); };
+    let waiting = {
+        let Ok(mut waiting) = ctx.waiting.lock() else { return fixed(StatusCode::SERVICE_UNAVAILABLE, "busy"); };
+        waiting.retain(|_, entry| entry.strong_count() > 0);
+        if let Some(existing) = waiting.get(&id).and_then(Weak::upgrade) { existing } else {
+            let semaphore = Arc::new(Semaphore::new(16));
+            waiting.insert(id.clone(), Arc::downgrade(&semaphore));
+            semaphore
+        }
+    };
+    let Ok(header_permit) = waiting.try_acquire_owned() else { return fixed(StatusCode::SERVICE_UNAVAILABLE, "busy"); };
     const LIMIT: usize = 16 * 1024 * 1024;
     if req.headers().get(hyper::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| n > LIMIT as u64) {
         return fail(&id, "request too large", StatusCode::PAYLOAD_TOO_LARGE);
@@ -104,11 +121,13 @@ async fn handle_inner(req: Request<Incoming>, ctx: Arc<Ctx>) -> Response<ProxyBo
     let oversized = Arc::new(AtomicBool::new(false)); let flag = oversized.clone();
     let limited = Limited::new(req.into_body(), LIMIT).map_err(move |err: BoxError| { if err.is::<http_body_util::LengthLimitError>() { flag.store(true, Ordering::Relaxed); } std::io::Error::other("request body failed") }).boxed_unsync();
     let request = match request.body(limited) { Ok(r) => r, Err(_) => return fail(&id, "invalid request", StatusCode::BAD_GATEWAY) };
-    let response = match sender.send_request(request).await {
-        Ok(response) => response,
-        Err(_) if oversized.load(Ordering::Relaxed) => return fail(&id, "request too large", StatusCode::PAYLOAD_TOO_LARGE),
-        Err(_) => return fail(&id, "upstream request failed", StatusCode::BAD_GATEWAY),
+    let response = match tokio::time::timeout(ctx.header_timeout, sender.send_request(request)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) if oversized.load(Ordering::Relaxed) => return fail(&id, "request too large", StatusCode::PAYLOAD_TOO_LARGE),
+        Ok(Err(_)) => return fail(&id, "upstream request failed", StatusCode::BAD_GATEWAY),
+        Err(_) => return fail(&id, "upstream response timed out", StatusCode::GATEWAY_TIMEOUT),
     };
+    drop(header_permit);
     if response.status().is_redirection() || response.status() == StatusCode::SWITCHING_PROTOCOLS || response.headers().get_all(hyper::header::CONTENT_ENCODING).iter().any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity")) {
         return fail(&id, "upstream response refused", StatusCode::BAD_GATEWAY);
     }
@@ -180,6 +199,92 @@ mod tests {
             let mut data = Vec::new(); socket.read_to_end(&mut data).await.unwrap(); String::from_utf8_lossy(&data).into_owned()
         }).await.expect("request timed out")
     }
+    #[tokio::test]
+    async fn proxy_limits_connections_before_headers() {
+        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
+        let (stop, rx) = watch::channel(false);
+        let server = tokio::spawn(serve(listener, "token".into(), Arc::new(|_| None), rx));
+        let mut clients = Vec::new();
+        for _ in 0..64 {
+            let mut socket = TcpStream::connect(addr).await.unwrap();
+            socket.write_all(b"GET / HTTP/1.1\r\nHost:").await.unwrap();
+            clients.push(socket);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut extra = TcpStream::connect(addr).await.unwrap();
+        let _ = extra.write_all(b"GET / HTTP/1.1\r\nHost:").await;
+        let mut byte = [0];
+        let closed = tokio::time::timeout(Duration::from_secs(1), extra.read(&mut byte)).await.expect("extra connection was not closed");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+        drop(clients.pop());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let response = raw_request(addr, b"GET / HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n").await;
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        stop.send(true).unwrap(); tokio::time::timeout(Duration::from_secs(1), server).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_closes_incomplete_headers() {
+        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
+        let (stop, rx) = watch::channel(false); let server = tokio::spawn(serve(listener, "token".into(), Arc::new(|_| None), rx));
+        let mut client = TcpStream::connect(addr).await.unwrap(); client.write_all(b"GET / HTTP/1.1\r\nHost:").await.unwrap();
+        let mut result = Vec::new();
+        tokio::time::timeout(Duration::from_secs(12), client.read_to_end(&mut result)).await.expect("headers timeout did not close connection").unwrap();
+        assert!(!result.starts_with(b"HTTP/1.1 200"));
+        stop.send(true).unwrap(); server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_limits_waiting_headers_per_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap(); let address = upstream.local_addr().unwrap();
+        let (ready, mut ready_rx) = tokio::sync::mpsc::channel(16);
+        let upstream_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            for _ in 0..16 {
+                let (mut socket, _) = upstream.accept().await.unwrap(); let mut b = [0; 4096]; socket.read(&mut b).await.unwrap();
+                held.push(socket); ready.send(()).await.unwrap();
+            }
+            let (mut other, _) = upstream.accept().await.unwrap(); let mut b = [0; 4096]; other.read(&mut b).await.unwrap();
+            other.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            held
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
+        let resolve: Resolver = Arc::new(move |_| Some(Upstream { url: format!("http://{address}/"), headers: vec![], secret_values: vec![] }));
+        let (stop, rx) = watch::channel(false); let server = tokio::spawn(serve(listener, "token".into(), resolve, rx));
+        let request = b"GET /mcp/a HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\nConnection: close\r\n\r\n";
+        let mut clients = Vec::new();
+        for _ in 0..16 { clients.push(tokio::spawn(raw_request(addr, request))); }
+        for _ in 0..16 { tokio::time::timeout(Duration::from_secs(3), ready_rx.recv()).await.unwrap().unwrap(); }
+        let rejected = raw_request(addr, request).await;
+        assert!(rejected.starts_with("HTTP/1.1 503"), "{rejected}");
+        let other = raw_request(addr, b"GET /mcp/b HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\nConnection: close\r\n\r\n").await;
+        assert!(other.starts_with("HTTP/1.1 200"), "{other}");
+        let held = upstream_task.await.unwrap(); drop(held);
+        for client in clients { let _ = client.await; }
+        stop.send(true).unwrap(); server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_upstream_header_timeout_is_bounded() {
+        use tokio::io::AsyncReadExt;
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap(); let address = upstream.local_addr().unwrap();
+        let remote = tokio::spawn(async move {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            let mut data = [0; 4096]; assert_ne!(socket.read(&mut data).await.unwrap(), 0);
+            let mut data = [0; 1]; assert_eq!(socket.read(&mut data).await.unwrap(), 0);
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
+        let resolve: Resolver = Arc::new(move |_| Some(Upstream { url: format!("http://{address}/"), headers: vec![], secret_values: vec![] }));
+        let (stop, rx) = watch::channel(false);
+        let server = tokio::spawn(serve_with_timeout(listener, "token".into(), resolve, rx, Duration::from_millis(100)));
+        let response = raw_request(addr, b"GET /mcp/a HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\nConnection: close\r\n\r\n").await;
+        assert!(response.starts_with("HTTP/1.1 504"), "{response}"); assert!(response.ends_with("upstream response timed out"));
+        remote.await.unwrap(); stop.send(true).unwrap(); server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn proxy_refuses_invalid_and_disabled() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -273,13 +378,13 @@ mod tests {
                 let task = tokio::spawn(async move {
                     let (mut socket, _) = upstream.accept().await.unwrap(); let mut b = [0; 4096]; let _ = socket.read(&mut b).await.unwrap();
                     socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
-                    socket.write_all(b"a\r\ndata: secr\r\n").await.unwrap(); tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    socket.write_all(b"a\r\ndata: secr\r\n").await.unwrap(); tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     socket.write_all(b"7\r\net123\n\n\r\n").await.unwrap();
                     assert_eq!(socket.read(&mut b).await.unwrap(), 0, "upstream remained connected");
                 });
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
                 let resolve: Resolver = Arc::new(move |_| Some(Upstream { url: format!("http://{address}/"), headers: vec![("authorization".into(), "secret123".into())], secret_values:vec![] }));
-                let (stop, rx) = watch::channel(false); let server = tokio::spawn(serve(listener, "token".into(), resolve, rx));
+                let (stop, rx) = watch::channel(false); let server = tokio::spawn(serve_with_timeout(listener, "token".into(), resolve, rx, Duration::from_millis(100)));
                 let mut client = TcpStream::connect(addr).await.unwrap();
                 client.write_all(b"GET /mcp/id HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\n\r\n").await.unwrap();
                 let mut all = Vec::new(); let mut b = [0; 4096];

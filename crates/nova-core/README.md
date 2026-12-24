@@ -55,7 +55,7 @@ alone is not a sandbox: the brain still runs as the same operating-system user.
 Enabled local MCP servers use `nova --state-dir <state>/brain/ipc mcp-relay <id>`.
 Core starts `nova-core mcp-run` and its bubblewrap sandbox, relaying binary stdio
 through the restricted socket. Server stderr is discarded; at most 32 relays run
-at once. Bubblewrap is required and there is no unsandboxed fallback. Core logs a value-free server ID and failure category for launcher failures; `mcp-run` exits 125 when bubblewrap is missing.
+at once. Bubblewrap is required and there is no unsandboxed fallback. Core logs a value-free server ID and failure category for launcher failures or stalled input; `mcp-run` exits 125 when bubblewrap is missing.
 
 Direct Control sessions at protocol minor 13 or later can list, create, update and
 delete vault secrets and their approved destinations. Values are write-only; views
@@ -83,7 +83,7 @@ Remote MCP headers stay in core: servers with headers use a loopback proxy inste
 of placing those values in the brain's configuration. The proxy masks literal
 header values and referenced bare secret values in responses; values shorter than
 four bytes and encoded forms (such as base64) are not masked. The proxy token in
-`mcp.json` works only with that core instance and changes on restart.
+`mcp.json` works only with that core instance and changes on restart. The proxy accepts at most 64 connections, closes incomplete request headers after 10 seconds, and permits 16 concurrent upstream-header waits per server. Upstream headers have a 120-second deadline; response bodies and SSE streams do not.
 
 Model and thinking settings apply live after the brain becomes idle; successful selections are persisted and reapplied before the brain is published ready on startup. A failed startup application is reported through the options fallback note with the actual current model. Clearing the selection is available offline; selecting a model requires the running brain.
 

@@ -378,8 +378,7 @@ pub(super) mod server {
                             (Ok(executable), Ok(args)) => {
                                 if let Ok(guard)=shared.lock() { record_local_secret_usage(&guard.0,&state_dir,&server_view); }
                                 match super::super::mcp_relay::relay(&executable, &args, &mut reader, &mut writer, shutdown.clone(), &id).await {
-                                    Ok(result) if !result.client_ended => super::super::mcp_relay::log_exit(&server_view.id, &result.status),
-                                    Ok(_) => {},
+                                    Ok(result) => super::super::mcp_relay::log_result(&server_view.id, &result),
                                     Err(_) => eprintln!("mcp relay: server {}: spawn failed", server_view.id),
                                 }
                             }

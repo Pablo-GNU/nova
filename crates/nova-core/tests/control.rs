@@ -410,6 +410,33 @@ async fn desktop_stale_attention_is_resolved_on_restart() {
 }
 
 #[tokio::test]
+async fn brain_desktop_actor_and_label_cannot_impersonate_controller() {
+    use serde_json::json;
+    let (tmp, store, server, mut control, _node) = session_fixture_screen().await;
+    let path = tmp.path().join("state/brain/ipc/operator.sock");
+    let open = tokio::spawn(async move {
+        desktop_call(&path, json!({"id":1,"op":"desktop","action":"open","node":"node", "actor":"operator", "actor_kind":"control", "caller":"control", "controller_label":"control", "controller":"control"})).await
+    });
+    let request = loop {
+        let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue };
+        if let Message::ControlDesktopRequest(request) = e.message { break request; }
+    };
+    assert_eq!(request.controller, "nova — control");
+    let item = store.list_attention(true).unwrap().into_iter().find(|item| item.detail.as_deref() == Some("nova — control pide control remoto de node")).unwrap();
+    let audit = store.list_audit().unwrap();
+    let entry = audit.iter().find(|entry| entry.action == "desktop.request").unwrap();
+    assert_eq!(entry.actor, "mcp");
+    control.send(&Envelope::new("deny-spoof", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id: item.id, value: "deny".into() }))).await.unwrap();
+    let reply = loop {
+        let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue };
+        if e.r#ref.as_deref() == Some("deny-spoof") { break e; }
+    };
+    assert!(matches!(reply.message, Message::ControlAttentionAnswerResult(ref result) if result.ok));
+    assert_eq!(open.await.unwrap()["error"]["code"], "denied");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn desktop_pending_attention_is_resolved_on_denial_stop_and_timeout() {
     use serde_json::json;
     let (tmp, store, server, mut control, _node) = session_fixture_screen().await;
