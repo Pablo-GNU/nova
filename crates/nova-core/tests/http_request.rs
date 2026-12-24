@@ -1,0 +1,299 @@
+#![cfg(unix)]
+use nova_core::{
+    daemon::{
+        init,
+        serve::{self, Config},
+    },
+    secret_store::{Destination, SecretStore},
+    storage::Store,
+};
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, UnixStream},
+};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn brain_and_full_socket_success_and_denial() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://localhost:{port}");
+    let db = Store::open(dir.join("core.db")).unwrap();
+    let vault = SecretStore::new(&db, &dir);
+    vault
+        .create(
+            "TOKEN",
+            "private-value",
+            vec![Destination::parse(&origin).unwrap()],
+            "test",
+            1,
+        )
+        .unwrap();
+    vault
+        .create("DENIED", "denied-value", vec![], "test", 1)
+        .unwrap();
+    let core = serve::start(Config {
+        state_dir: dir.clone(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+    })
+    .await
+    .unwrap();
+    for (socket, actor) in [
+        ("brain/ipc/operator.sock", "mcp"),
+        ("operator.sock", "operator"),
+    ] {
+        let server = async {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let mut received = Vec::new();
+            while !received.ends_with(b"private-body") {
+                let n = s.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                received.extend_from_slice(&buf[..n]);
+            }
+            let text = String::from_utf8_lossy(&received).to_ascii_lowercase();
+            assert!(text.starts_with("post /private-path?private-query http/1.1"));
+            assert!(text.contains("authorization: bearer private-value"));
+            assert!(text.contains("accept-encoding: identity"));
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\n\r\nprivate-value").await.unwrap();
+        };
+        let client = async {
+            let mut s = UnixStream::connect(dir.join(socket)).await.unwrap();
+            let request = json!({"id":1,"op":"http.request","method":"POST","url":format!("{origin}/private-path?private-query"),"headers":{"Authorization":"Bearer ${secret:TOKEN}"},"body":"private-body"});
+            s.write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(s).read_line(&mut line).await.unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let (_, reply) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .expect("request did not reach server");
+        assert_eq!(
+            reply,
+            json!({"id":1,"ok":true,"status":200,"headers":{"content-type":"text/plain"},"body":"*************","encoding":"utf-8","truncated":false})
+        );
+        let rows = db.list_audit().unwrap();
+        let row = rows
+            .iter()
+            .rev()
+            .find(|r| r.action == "secret.http_request")
+            .unwrap();
+        assert_eq!(row.actor, actor);
+        assert_eq!(row.outcome, "200");
+        for s in [
+            "private-value",
+            "private-path",
+            "private-query",
+            "private-body",
+            "Authorization",
+        ] {
+            assert!(!row.params_json.contains(s));
+        }
+    }
+    assert!(vault.get("TOKEN").unwrap().last_used_at.is_some());
+    for (name, msg) in [
+        ("MISSING", "El secreto MISSING no existe".to_string()),
+        (
+            "DENIED",
+            format!("El secreto DENIED no está aprobado para {origin}"),
+        ),
+    ] {
+        let mut s = UnixStream::connect(dir.join("brain/ipc/operator.sock"))
+            .await
+            .unwrap();
+        let request = json!({"id":2,"op":"http.request","method":"GET","url":origin,"headers":{"Authorization":format!("${{secret:{name}}}")}});
+        s.write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).await.unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["error"]["code"], "denied");
+        assert_eq!(reply["error"]["message"], msg);
+        assert_eq!(db.list_audit().unwrap().last().unwrap().outcome, "denied");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(vault.get("DENIED").unwrap().last_used_at, None);
+    for row in db.list_audit().unwrap().iter().filter(|r| r.action == "secret.http_request") {
+        for private in ["private-value", "denied-value", "private-path", "private-query", "private-body", "Authorization"] {
+            assert!(!format!("{row:?}").contains(private));
+        }
+    }
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_limit_disconnect_and_shutdown() {
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://localhost:{port}");
+    let db = Store::open(dir.join("core.db")).unwrap();
+    SecretStore::new(&db, &dir)
+        .create(
+            "TOKEN",
+            "private-value",
+            vec![Destination::parse(&origin).unwrap()],
+            "test",
+            1,
+        )
+        .unwrap();
+    let core = serve::start(Config {
+        state_dir: dir.clone(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+    })
+    .await
+    .unwrap();
+    let request = json!({"id":9,"op":"http.request","method":"GET","url":format!("{origin}/path?query"),"headers":{"Authorization":"${secret:TOKEN}"}});
+    let mut clients = Vec::new();
+    let mut upstream = Vec::new();
+    for i in 0..8 {
+        let mut client = UnixStream::connect(dir.join(if i % 2 == 0 {
+            "operator.sock"
+        } else {
+            "brain/ipc/operator.sock"
+        }))
+        .await
+        .unwrap();
+        client
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let (mut peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = [0; 4096];
+        peer.read(&mut buf).await.unwrap();
+        clients.push(client);
+        upstream.push(peer);
+    }
+    let mut extra = UnixStream::connect(dir.join("brain/ipc/operator.sock"))
+        .await
+        .unwrap();
+    extra
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(extra).read_line(&mut line).await.unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        v["error"],
+        json!({"code":"busy","message":"Demasiadas peticiones en curso"})
+    );
+    drop(clients.pop());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if db
+                .list_audit()
+                .unwrap()
+                .iter()
+                .filter(|r| r.action == "secret.http_request" && r.outcome == "cancelled")
+                .count()
+                == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut replacement = UnixStream::connect(dir.join("operator.sock"))
+        .await
+        .unwrap();
+    replacement
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let (mut accepted, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut buf = [0; 4096];
+    accepted.read(&mut buf).await.unwrap();
+    accepted
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(replacement)
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["ok"], true);
+    tokio::time::timeout(Duration::from_secs(3), core.shutdown())
+        .await
+        .expect("shutdown hung");
+    assert_eq!(
+        db.list_audit()
+            .unwrap()
+            .iter()
+            .filter(|r| r.action == "secret.http_request" && r.outcome == "cancelled")
+            .count(),
+        8
+    );
+    drop(upstream);
+    drop(clients);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connection_failure_does_not_mark_used() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://localhost:{port}");
+    drop(listener);
+    let db = Store::open(dir.join("core.db")).unwrap();
+    let vault = SecretStore::new(&db, &dir);
+    vault
+        .create(
+            "TOKEN",
+            "private-value",
+            vec![Destination::parse(&origin).unwrap()],
+            "test",
+            1,
+        )
+        .unwrap();
+    let core = serve::start(Config {
+        state_dir: dir.clone(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+    })
+    .await
+    .unwrap();
+    let mut client = UnixStream::connect(dir.join("operator.sock"))
+        .await
+        .unwrap();
+    let request = json!({"id":1,"op":"http.request","method":"GET","url":origin,"headers":{"Authorization":"${secret:TOKEN}"}});
+    client
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(client).read_line(&mut line).await.unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        reply["error"],
+        json!({"code":"failed","message":"No se pudo conectar con el destino"})
+    );
+    assert_eq!(vault.get("TOKEN").unwrap().last_used_at, None);
+    assert_eq!(db.list_audit().unwrap().last().unwrap().outcome, "error");
+    core.shutdown().await;
+}
