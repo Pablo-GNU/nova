@@ -69,7 +69,7 @@ fn run(name: &str, args: Value, response: Option<Value>) -> (Value, Option<Value
     });
     let mut command = Command::new(env!("CARGO_BIN_EXE_nova"));
     command.arg("--state-dir").arg(dir.path()).arg("mcp");
-    if name.starts_with("file_") || name.starts_with("secret_") { command.env("NOVA_BRAIN_TOKEN", "test-token"); }
+    if name.starts_with("file_") || name.starts_with("secret_") || name == "http_request" { command.env("NOVA_BRAIN_TOKEN", "test-token"); }
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let params = if args.is_null() {
         json!({"name":name})
@@ -110,7 +110,7 @@ fn secret_tools_token_gate() {
         let mut input = child.stdin.take().unwrap();
         writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
         if token != Some("test-token") {
-            for (id, name) in [(2, "secret_list"), (3, "secret_propose")] {
+            for (id, name) in [(2, "secret_list"), (3, "secret_propose"), (4, "http_request")] {
                 writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{}}})).unwrap();
             }
         }
@@ -119,7 +119,13 @@ fn secret_tools_token_gate() {
         assert_eq!(out.status.code(), Some(0)); assert!(out.stderr.is_empty());
         let lines: Vec<Value> = String::from_utf8(out.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         let tools = lines[0]["result"]["tools"].as_array().unwrap();
-        for name in ["secret_list", "secret_propose"] { assert_eq!(tools.iter().any(|t| t["name"] == name), token == Some("test-token"), "{name}"); }
+        for name in ["secret_list", "secret_propose", "http_request"] { assert_eq!(tools.iter().any(|t| t["name"] == name), token == Some("test-token"), "{name}"); }
+        if token == Some("test-token") {
+            let tool = tools.iter().find(|t| t["name"] == "http_request").unwrap();
+            assert_eq!(tool["inputSchema"], json!({"type":"object","properties":{"method":{"type":"string","enum":["GET","HEAD","POST","PUT","PATCH","DELETE"]},"url":{"type":"string"},"headers":{"type":"object","additionalProperties":{"type":"string"}},"body":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":120}},"required":["method","url","headers"],"additionalProperties":false}));
+            let description = tool["description"].as_str().unwrap();
+            for phrase in ["${secret:NAME}", "header values only", "masked", "secret_list", "secret_propose", "redirects", "non-GET", "untrusted", "ordinary tools"] { assert!(description.contains(phrase), "{phrase}"); }
+        }
         for response in &lines[1..] { assert_eq!(response["result"]["isError"], true); assert_eq!(response["result"]["content"][0]["text"], "tool unavailable"); }
         assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
@@ -144,6 +150,47 @@ fn secret_tools_forward_and_validate() {
     }
     let (result, _) = run("secret_propose", json!({"kind":"destination","purpose":"x"}), Some(json!({"id":1,"error":{"code":"invalid","message":"El secreto TOKEN no existe"}})));
     assert_eq!(result["content"][0]["text"], "El secreto TOKEN no existe");
+}
+
+#[test]
+fn http_request_forward_results_and_errors() {
+    let data = json!({"status":404,"headers":{"content-type":"text/plain"},"body":"missing","encoding":"utf-8","truncated":false});
+    for args in [json!({"method":"POST","url":"https://example.com/","headers":{"Authorization":"Bearer ${secret:TOKEN}"},"body":"hello","timeout_secs":120}), json!({"method":"GET","url":"https://example.com/","headers":{}})] {
+        let mut response = data.clone(); response["id"] = json!(1); response["ok"] = json!(true);
+        let (result, request) = run("http_request", args.clone(), Some(response));
+        assert_ne!(result["isError"], true);
+        assert_eq!(result["structuredContent"], data);
+        assert_eq!(serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(), data);
+        let mut expected = args; expected["id"] = json!(1); expected["actor"] = json!("mcp"); expected["op"] = json!("http.request");
+        assert_eq!(request.unwrap(), expected);
+    }
+    let (result, _) = run("http_request", json!({"method":"GET","url":"https://example.com/","headers":{}}), Some(json!({"id":1,"error":{"code":"invalid","message":"Ninguna cabecera usa un secreto"}})));
+    assert_eq!(result["isError"], true); assert_eq!(result["content"][0]["text"], "Ninguna cabecera usa un secreto");
+}
+
+#[test]
+fn http_request_local_refusals_do_not_connect() {
+    for args in [json!([]), json!({}), json!({"method":"GET","url":"x"}), json!({"method":"GET","headers":{}}), json!({"url":"x","headers":{}}), json!({"method":"GET","url":"x","headers":{},"extra":1}), json!({"method":1,"url":"x","headers":{}}), json!({"method":"get","url":"x","headers":{}}), json!({"method":"GET","url":1,"headers":{}}), json!({"method":"GET","url":"x","headers":[]}), json!({"method":"GET","url":"x","headers":{"x":1}}), json!({"method":"POST","url":"x","headers":{},"body":1}), json!({"method":"GET","url":"x","headers":{},"timeout_secs":0}), json!({"method":"GET","url":"x","headers":{},"timeout_secs":121}), json!({"method":"GET","url":"x","headers":{},"timeout_secs":1.5})] {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap(); listener.set_nonblocking(true).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nova")).arg("--state-dir").arg(dir.path()).arg("mcp").env("NOVA_BRAIN_TOKEN", "test-token").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"http_request","arguments":args}})).unwrap();
+        let out = wait_with_deadline(child); assert_eq!(out.status.code(), Some(0)); assert!(out.stderr.is_empty());
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap(); assert_eq!(result["result"]["isError"], true, "{args}");
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock), "{args}");
+    }
+}
+
+#[test]
+fn http_request_large_delayed_reply() {
+    let dir = tempfile::tempdir().unwrap(); let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap(); listener.set_nonblocking(true).unwrap();
+    let body = "\u{0001}".repeat(262144); let expected = body.clone();
+    let server = std::thread::spawn(move || { let deadline = std::time::Instant::now() + Duration::from_secs(3); let mut socket = loop { match listener.accept() { Ok((socket, _)) => break socket, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)), Err(_) => return } }; let mut line = String::new(); BufReader::new(&socket).read_line(&mut line).unwrap(); std::thread::sleep(Duration::from_millis(300)); writeln!(socket, "{}", json!({"id":1,"ok":true,"status":200,"headers":{},"body":body,"encoding":"utf-8","truncated":false})).unwrap(); });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nova")).arg("--state-dir").arg(dir.path()).arg("mcp").env("NOVA_BRAIN_TOKEN", "test-token").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"http_request","arguments":{"method":"GET","url":"https://example.com/","headers":{},"timeout_secs":120}}})).unwrap();
+    let out = wait_with_deadline(child); assert_eq!(out.status.code(), Some(0)); assert!(out.stderr.is_empty()); server.join().unwrap();
+    let response: Value = serde_json::from_slice(&out.stdout).unwrap(); let result = &response["result"];
+    assert_eq!(result["structuredContent"]["body"], expected); assert_eq!(serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(), result["structuredContent"]);
 }
 
 #[test]
