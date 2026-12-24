@@ -1,0 +1,166 @@
+use std::{ffi::OsString, path::{Path, PathBuf}, process::Command};
+use super::BrainEnv;
+
+pub enum Mode { Daemon, Operator }
+#[derive(Default)]
+pub struct Mounts { pub read_only: Vec<PathBuf>, pub read_write: Vec<PathBuf> }
+#[derive(Debug)]
+pub enum SandboxError { Missing, Unsafe(&'static str), Io(std::io::Error) }
+impl std::fmt::Display for SandboxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self { Self::Missing => write!(f, "bubblewrap is not installed at /usr/bin/bwrap"), Self::Unsafe(reason) => write!(f, "unsafe sandbox path: {reason}"), Self::Io(error) => error.fmt(f) }
+    }
+}
+impl std::error::Error for SandboxError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { match self { Self::Io(error) => Some(error), _ => None } }
+}
+impl From<std::io::Error> for SandboxError { fn from(error: std::io::Error) -> Self { Self::Io(error) } }
+
+fn overlaps_system(path: &Path) -> bool {
+    ["/usr", "/bin", "/lib", "/lib64", "/sbin", "/etc", "/proc", "/dev"].iter().any(|system| path.starts_with(system) || Path::new(system).starts_with(path))
+}
+
+pub fn command(env: &BrainEnv, mode: Mode, program: &Path, args: &[OsString], cwd: &Path, mounts: &Mounts) -> Result<Command, SandboxError> {
+    if !env.bwrap.is_file() { return Err(SandboxError::Missing); }
+    if !std::fs::symlink_metadata(&env.root)?.file_type().is_dir() { return Err(SandboxError::Unsafe("root is not a real directory")); }
+    let root = env.root.canonicalize()?;
+    if !env.root.is_absolute() || overlaps_system(&env.root) || overlaps_system(&root) { return Err(SandboxError::Unsafe("root overlaps system paths")); }
+    let canonical_cwd = cwd.canonicalize()?;
+    if !cwd.starts_with(&env.root) || !canonical_cwd.starts_with(&root) { return Err(SandboxError::Unsafe("cwd outside root")); }
+    let mut extra = Vec::new();
+    for (paths, writable) in [(&mounts.read_only, false), (&mounts.read_write, true)] {
+        for path in paths {
+            if !path.is_absolute() { return Err(SandboxError::Unsafe("relative mount")); }
+            let usr_file = !writable && path.starts_with("/usr") && path.is_file();
+            if overlaps_system(path) && !usr_file { return Err(SandboxError::Unsafe("mount overlaps system paths")); }
+            let canonical = path.canonicalize()?;
+            if usr_file && canonical.starts_with("/usr") && canonical.is_file() { continue; }
+            if overlaps_system(&canonical) { return Err(SandboxError::Unsafe("mount overlaps system paths")); }
+            if env.root.starts_with(path) || root.starts_with(&canonical) { return Err(SandboxError::Unsafe("mount contains root")); }
+            if path.starts_with(&env.root) || canonical.starts_with(&root) { return Err(SandboxError::Unsafe("mount inside root")); }
+            extra.push((path, canonical, writable));
+        }
+    }
+    let mut cmd = Command::new(&env.bwrap);
+    cmd.args(["--unshare-all", "--share-net", "--die-with-parent"]);
+    if matches!(mode, Mode::Daemon) { cmd.arg("--new-session"); }
+    cmd.args(crate::services::mcp_sandbox::system_mounts());
+    cmd.arg("--bind").arg(root).arg(&env.root);
+    for (path, canonical, writable) in extra { cmd.arg(if writable { "--bind" } else { "--ro-bind" }).arg(canonical).arg(path); }
+    cmd.arg("--chdir").arg(cwd).arg("--").arg(program).args(args);
+    env.configure(&mut cmd);
+    Ok(cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{ffi::OsString, path::Path};
+
+    #[test]
+    fn command_order_and_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(dir.path()).with_bwrap(PathBuf::from("/bin/sh"));
+        std::fs::create_dir_all(&env.root).unwrap();
+        for (mode, session) in [(Mode::Daemon, true), (Mode::Operator, false)] {
+            let command = command(&env, mode, Path::new("/bin/sh"), &[OsString::from("arg")], &env.root, &Mounts::default()).unwrap();
+            let args: Vec<_> = command.get_args().collect();
+            let mut expected: Vec<OsString> = ["--unshare-all", "--share-net", "--die-with-parent"].into_iter().map(Into::into).collect();
+            if session { expected.push("--new-session".into()); }
+            expected.extend(crate::services::mcp_sandbox::system_mounts().into_iter().map(Into::into));
+            expected.extend([OsString::from("--bind"), env.root.canonicalize().unwrap().into_os_string(), env.root.clone().into_os_string(), "--chdir".into(), env.root.clone().into_os_string(), "--".into(), "/bin/sh".into(), "arg".into()]);
+            assert_eq!(args, expected.iter().map(OsString::as_os_str).collect::<Vec<_>>());
+            assert!(!command.get_envs().any(|(key, _)| key == "PARENT_CANARY"));
+            assert!(command.get_envs().any(|(key, value)| key == "HOME" && value == Some(env.root.as_os_str())));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_state_uses_canonical_source_and_original_destination() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("real");
+        std::fs::create_dir(&state).unwrap();
+        let alias = dir.path().join("alias");
+        symlink(&state, &alias).unwrap();
+        let env = BrainEnv::new(&alias).with_bwrap("/bin/sh".into());
+        std::fs::create_dir_all(&env.root).unwrap();
+        let cmd = command(&env, Mode::Daemon, Path::new("/bin/sh"), &[], &env.root, &Mounts::default()).unwrap();
+        let args: Vec<_> = cmd.get_args().collect();
+        let source = env.root.canonicalize().unwrap();
+        assert!(args.windows(3).any(|a| a == [std::ffi::OsStr::new("--bind"), source.as_os_str(), env.root.as_os_str()]));
+    }
+
+    #[test]
+    fn relative_state_is_made_absolute() {
+        let env = BrainEnv::new(Path::new("relative-state"));
+        assert_eq!(env.root, std::path::absolute("relative-state").unwrap().join("brain/root"));
+    }
+
+    #[test]
+    fn reject_invalid_roots_and_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = BrainEnv::new(dir.path()).with_bwrap("/bin/sh".into());
+        std::fs::create_dir_all(&env.root).unwrap();
+        let check = |env: &BrainEnv, cwd: &Path, mounts: &Mounts| command(env, Mode::Operator, Path::new("/bin/sh"), &[], cwd, mounts);
+        let relative = Mounts { read_only: vec!["relative".into()], read_write: vec![] };
+        assert!(matches!(check(&env, &env.root, &relative), Err(SandboxError::Unsafe(_))));
+        let missing = Mounts { read_only: vec![dir.path().join("missing")], read_write: vec![] };
+        assert!(matches!(check(&env, &env.root, &missing), Err(SandboxError::Io(_))));
+        let inner = env.root.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        let inside = Mounts { read_only: vec![inner], read_write: vec![] };
+        assert!(matches!(check(&env, &env.root, &inside), Err(SandboxError::Unsafe(_))));
+        env.root = "/usr".into();
+        assert!(matches!(check(&env, &env.root, &Mounts::default()), Err(SandboxError::Unsafe(_))));
+        env.root = ".".into();
+        assert!(matches!(check(&env, &env.root, &Mounts::default()), Err(SandboxError::Unsafe(_))));
+        assert_eq!(SandboxError::Missing.to_string(), "bubblewrap is not installed at /usr/bin/bwrap");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_and_non_utf8_extras() {
+        use std::os::unix::{ffi::OsStringExt, fs::symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(dir.path()).with_bwrap("/bin/sh".into());
+        std::fs::create_dir_all(&env.root).unwrap();
+        let inner = env.root.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        let alias = dir.path().join("alias");
+        symlink(&inner, &alias).unwrap();
+        let mounts = Mounts { read_only: vec![alias], read_write: vec![] };
+        assert!(matches!(command(&env, Mode::Operator, Path::new("/bin/sh"), &[], &env.root, &mounts), Err(SandboxError::Unsafe(_))));
+        let escape = env.root.join("escape");
+        symlink(dir.path(), &escape).unwrap();
+        assert!(matches!(command(&env, Mode::Operator, Path::new("/bin/sh"), &[], &escape, &Mounts::default()), Err(SandboxError::Unsafe(_))));
+        let file = dir.path().join(OsString::from_vec(b"mount-\xff".to_vec()));
+        std::fs::write(&file, b"test").unwrap();
+        let arg = OsString::from_vec(b"arg-\xff".to_vec());
+        let mounts = Mounts { read_only: vec![], read_write: vec![file.clone()] };
+        let cmd = command(&env, Mode::Operator, Path::new("/bin/sh"), std::slice::from_ref(&arg), &env.root, &mounts).unwrap();
+        let args: Vec<_> = cmd.get_args().collect();
+        let canonical = file.canonicalize().unwrap();
+        assert!(args.windows(3).any(|a| a == [std::ffi::OsStr::new("--bind"), canonical.as_os_str(), file.as_os_str()]));
+        assert_eq!(args.last(), Some(&arg.as_os_str()));
+    }
+
+    #[test]
+    fn missing_and_unsafe_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = BrainEnv::new(dir.path()).with_bwrap(dir.path().join("missing"));
+        assert!(matches!(command(&env, Mode::Operator, Path::new("/bin/sh"), &[], &env.root, &Mounts::default()), Err(SandboxError::Missing)));
+        env = env.with_bwrap(PathBuf::from("/bin/sh"));
+        std::fs::create_dir_all(&env.root).unwrap();
+        assert!(matches!(command(&env, Mode::Operator, Path::new("/bin/sh"), &[], dir.path(), &Mounts::default()), Err(SandboxError::Unsafe(_))));
+        for path in ["/", "/usr", "/etc", "/proc", "/dev", "/bin", "/lib", "/lib64", "/sbin"] {
+            let mounts = Mounts { read_only: vec![path.into()], read_write: vec![] };
+            assert!(matches!(command(&env, Mode::Operator, Path::new("/bin/sh"), &[], &env.root, &mounts), Err(SandboxError::Unsafe(_))), "{path}");
+        }
+        let mounts = Mounts { read_only: vec![dir.path().to_path_buf()], read_write: vec![] };
+        assert!(matches!(command(&env, Mode::Operator, Path::new("/bin/sh"), &[], &env.root, &mounts), Err(SandboxError::Unsafe(_))));
+        let mounts = Mounts { read_only: vec!["/usr/bin/env".into()], read_write: vec![] };
+        assert!(command(&env, Mode::Operator, Path::new("/bin/sh"), &[], &env.root, &mounts).is_ok());
+    }
+}

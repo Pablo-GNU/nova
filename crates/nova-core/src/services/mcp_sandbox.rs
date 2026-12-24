@@ -7,7 +7,20 @@ pub fn bwrap_args(server: &McpServer, data_dir: &Path) -> Result<Vec<String>, St
     }
     let mut args: Vec<String> = vec!["--unshare-all".into()];
     if server.network { args.push("--share-net".into()); }
-    args.extend(["--die-with-parent", "--new-session", "--ro-bind", "/usr", "/usr"].map(str::to_string));
+    args.extend(["--die-with-parent", "--new-session"].map(str::to_string));
+    args.extend(system_mounts());
+    args.push("--bind".into());
+    args.push(data_dir.to_string_lossy().into_owned());
+    args.extend(["/home/mcp", "--chdir", "/home/mcp"].map(str::to_string));
+    for bind in &server.binds { args.extend([if bind.writable { "--bind" } else { "--ro-bind" }, &bind.path, &bind.path].map(str::to_string)); }
+    args.push("--".into());
+    args.push(server.command.clone().ok_or("Falta el comando del servidor MCP")?);
+    args.extend(server.args.iter().cloned());
+    Ok(args)
+}
+
+pub(crate) fn system_mounts() -> Vec<String> {
+    let mut args: Vec<String> = ["--ro-bind", "/usr", "/usr"].map(str::to_string).into();
     for (path, target) in [("/bin", "usr/bin"), ("/lib", "usr/lib"), ("/lib64", "usr/lib64"), ("/sbin", "usr/sbin")] {
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             if meta.file_type().is_symlink() { args.extend(["--symlink", target, path].map(str::to_string)); }
@@ -17,14 +30,8 @@ pub fn bwrap_args(server: &McpServer, data_dir: &Path) -> Result<Vec<String>, St
     for path in ["/etc/ld.so.cache", "/etc/ssl", "/etc/ca-certificates", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/passwd", "/etc/group", "/etc/localtime"] {
         args.extend(["--ro-bind-try", path, path].map(str::to_string));
     }
-    args.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind"].map(str::to_string));
-    args.push(data_dir.to_string_lossy().into_owned());
-    args.extend(["/home/mcp", "--chdir", "/home/mcp"].map(str::to_string));
-    for bind in &server.binds { args.extend([if bind.writable { "--bind" } else { "--ro-bind" }, &bind.path, &bind.path].map(str::to_string)); }
-    args.push("--".into());
-    args.push(server.command.clone().ok_or("Falta el comando del servidor MCP")?);
-    args.extend(server.args.iter().cloned());
-    Ok(args)
+    args.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"].map(str::to_string));
+    args
 }
 
 #[cfg(test)]

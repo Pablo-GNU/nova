@@ -7,6 +7,7 @@ pub mod brain {
     pub mod client;
     pub mod config;
     pub mod supervisor;
+    pub mod sandbox;
 
     use std::{
         ffi::OsStr,
@@ -16,12 +17,19 @@ pub mod brain {
 
     pub struct BrainEnv {
         pub root: PathBuf,
+        bwrap: PathBuf,
     }
     impl BrainEnv {
         pub fn new(state: &Path) -> Self {
             Self {
-                root: state.join("brain/root"),
+                root: std::path::absolute(state).unwrap_or_else(|_| state.to_path_buf()).join("brain/root"),
+                bwrap: PathBuf::from("/usr/bin/bwrap"),
             }
+        }
+        #[doc(hidden)]
+        pub fn with_bwrap(mut self, path: PathBuf) -> Self {
+            self.bwrap = path;
+            self
         }
         pub fn launcher(&self) -> PathBuf {
             self.root.join(".gentle-shell/bin/gentle-shell")
