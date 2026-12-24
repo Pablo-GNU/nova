@@ -302,6 +302,7 @@ pub(super) mod server {
         brain_token: String,
         mcp_relays: Arc<tokio::sync::Semaphore>,
         http_requests: Arc<tokio::sync::Semaphore>,
+        http_replies: Arc<tokio::sync::Semaphore>,
     ) {
         match stream.peer_cred() {
             Ok(cred) if same_uid(cred.uid(), rustix::process::geteuid().as_raw()) => {}
@@ -433,7 +434,7 @@ pub(super) mod server {
                         break;
                     }
                     if op == Some(Op::HttpRequest) {
-                        http_request(value, &shared, &state_dir, &http_requests, &mut reader, &mut writer, &mut shutdown).await;
+                        http_request(value, &shared, &state_dir, &http_requests, &http_replies, &mut reader, &mut writer, &mut shutdown).await;
                         break;
                     }
                     if matches!(op, Some(Op::SecretList | Op::SecretPropose)) {
@@ -523,12 +524,16 @@ pub(super) mod server {
         writer.write_all(&bytes).await
     }
 
-    async fn http_request(value: Value, shared: &Shared, dir: &Path, permits: &Arc<tokio::sync::Semaphore>, reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>, writer: &mut tokio::net::unix::OwnedWriteHalf, shutdown: &mut watch::Receiver<bool>) {
+    async fn http_request(value: Value, shared: &Shared, dir: &Path, permits: &Arc<tokio::sync::Semaphore>, replies: &Arc<tokio::sync::Semaphore>, reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>, writer: &mut tokio::net::unix::OwnedWriteHalf, shutdown: &mut watch::Receiver<bool>) {
         use super::super::http_request::{self, Refused, Failure};
         use crate::services::secret_store::{parse_references, Part, SecretStore};
         let id=value.get("id").cloned().unwrap_or(Value::Null);
         let fail=|code:&str,message:&str| serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}});
-        let request=match http_request::parse(&value) { Ok(r)=>r,Err(e)=>{let _=write_json(writer,&fail("invalid",&e)).await;return;} };
+        async fn write_http_reply(writer: &mut tokio::net::unix::OwnedWriteHalf, value: &Value, shutdown: &mut watch::Receiver<bool>) {
+            if *shutdown.borrow() { return; }
+            tokio::select! { biased; _ = shutdown.changed() => {}, _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}, _ = write_json(writer, value) => {} }
+        }
+        let request=match http_request::parse(&value) { Ok(r)=>r,Err(e)=>{let _=write_http_reply(writer,&fail("invalid",&e),shutdown).await;return;} };
         let names:Vec<String>=request.headers.iter().flat_map(|(_,v)|parse_references(v).unwrap_or_default()).filter_map(|part|match part {Part::Reference(n)=>Some(n.to_owned()),_=>None}).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         let actor=value["actor"].as_str().unwrap_or("operator");
         let audit=|outcome:&str, used:bool| {
@@ -538,15 +543,18 @@ pub(super) mod server {
                 if guard.0.append_audit(&crate::storage::NewAuditEntry {ts:now(),actor:actor.into(),action:"secret.http_request".into(),target_node:None,params_json:serde_json::json!({"names":names,"method":request.method.as_str(),"origin":request.origin.to_string()}).to_string(),outcome:outcome.into()}).is_err(){eprintln!("secret http: no se pudo registrar auditoría");}
             } else {eprintln!("secret http: no se pudo registrar auditoría");}
         };
-        let Ok(_permit)=permits.try_acquire() else {audit("error",false);let _=write_json(writer,&fail("busy","Demasiadas peticiones en curso")).await;return;};
+        let Ok(_reply_permit)=replies.try_acquire() else {audit("error",false);let _=write_http_reply(writer,&fail("busy","Demasiadas peticiones en curso"),shutdown).await;return;};
+        let Ok(permit)=permits.try_acquire() else {audit("error",false);let _=write_http_reply(writer,&fail("busy","Demasiadas peticiones en curso"),shutdown).await;return;};
         let resolved=match shared.lock() { Ok(guard)=>http_request::resolve(&guard.0,dir,&request), Err(_)=>Err(Refused::Internal("Almacenamiento no disponible".into())) };
-        let resolved=match resolved {Ok(r)=>r,Err(Refused::Denied(message))=>{audit("denied",false);let _=write_json(writer,&fail("denied",&message)).await;return;},Err(Refused::Internal(message))=>{audit("error",false);let _=write_json(writer,&fail("failed",&message)).await;return;}};
+        let resolved=match resolved {Ok(r)=>r,Err(Refused::Denied(message))=>{drop(permit);audit("denied",false);let _=write_http_reply(writer,&fail("denied",&message),shutdown).await;return;},Err(Refused::Internal(message))=>{drop(permit);audit("error",false);let _=write_http_reply(writer,&fail("failed",&message),shutdown).await;return;}};
         let disconnect=async {let mut byte=[0u8;1024];loop {match reader.read(&mut byte).await {Ok(0)|Err(_)=>break,Ok(_)=>{}}}};
-        let result=tokio::select! { biased; _=shutdown.changed()=>None, _=disconnect=>None, result=http_request::execute(&request,resolved)=>Some(result) };
+        let sent = std::sync::atomic::AtomicBool::new(false);
+        let result=tokio::select! { biased; _=shutdown.changed()=>None, _=disconnect=>None, result=http_request::execute(&request,resolved,&sent)=>Some(result) };
+        drop(permit);
         match result {
-            None=>audit("cancelled",true),
-            Some(Ok(reply))=>{audit(&reply.status.to_string(),true);let _=write_json(writer,&serde_json::json!({"id":id,"ok":true,"status":reply.status,"headers":reply.headers,"body":reply.body,"encoding":reply.encoding,"truncated":reply.truncated})).await;},
-            Some(Err(error))=>{let used=!matches!(error,Failure::Connect|Failure::Timeout{sent:false});let outcome=if matches!(error,Failure::Timeout{..}){"timeout"}else{"error"};audit(outcome,used);let _=write_json(writer,&fail("failed",error.message())).await;}
+            None=>audit("cancelled",sent.load(std::sync::atomic::Ordering::Relaxed)),
+            Some(Ok(reply))=>{audit(&reply.status.to_string(),true);let _=write_http_reply(writer,&serde_json::json!({"id":id,"ok":true,"status":reply.status,"headers":reply.headers,"body":reply.body,"encoding":reply.encoding,"truncated":reply.truncated}),shutdown).await;},
+            Some(Err(error))=>{let used=!matches!(error,Failure::Connect(_)|Failure::Timeout{sent:false});let outcome=match &error {Failure::Timeout{..}=>"timeout".to_owned(),Failure::Encoding(status)=>status.to_string(),_=>"error".to_owned()};audit(&outcome,used);let _=write_http_reply(writer,&fail("failed",&error.message()),shutdown).await;}
         }
     }
 

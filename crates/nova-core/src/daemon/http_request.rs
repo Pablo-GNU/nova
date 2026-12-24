@@ -204,23 +204,29 @@ pub(crate) struct Reply {
 }
 #[derive(Debug)]
 pub(crate) enum Failure {
-    Connect,
+    Connect(crate::services::mcp_probe::ConnectKind),
     Unknown,
     Timeout { sent: bool },
-    Encoding,
+    Encoding(u16),
 }
 impl Failure {
-    pub(crate) fn message(&self) -> &'static str {
+    pub(crate) fn message(&self) -> String {
         match self {
-            Self::Connect | Self::Timeout { sent: false } => "No se pudo conectar con el destino",
+            Self::Connect(kind) => match kind {
+                crate::services::mcp_probe::ConnectKind::Dns => "No se pudo conectar con el destino (DNS)",
+                crate::services::mcp_probe::ConnectKind::Connect => "No se pudo conectar con el destino (conexión rechazada o inaccesible)",
+                crate::services::mcp_probe::ConnectKind::Tls => "No se pudo conectar con el destino (certificado o TLS no válido)",
+                crate::services::mcp_probe::ConnectKind::Other => "No se pudo conectar con el destino",
+            }.into(),
+            Self::Timeout { sent: false } => "No se pudo conectar con el destino a tiempo".into(),
             Self::Unknown | Self::Timeout { sent: true } => {
-                "No se sabe si la petición se completó. Compruébalo antes de repetirla."
+                "No se sabe si la petición se completó. Compruébalo antes de repetirla.".into()
             }
-            Self::Encoding => "Codificación de respuesta no permitida",
+            Self::Encoding(status) => format!("El destino respondió con el código {status} en un formato comprimido no admitido. La petición se envió: compruébalo antes de repetirla."),
         }
     }
 }
-pub(crate) async fn execute(r: &Request, s: Resolved) -> Result<Reply, Failure> {
+pub(crate) async fn execute(r: &Request, s: Resolved, sent: &std::sync::atomic::AtomicBool) -> Result<Reply, Failure> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use http_body_util::{BodyExt, Full};
     use hyper::{
@@ -235,24 +241,23 @@ pub(crate) async fn execute(r: &Request, s: Resolved) -> Result<Reply, Failure> 
             self.0.abort();
         }
     }
-    let mut sent = false;
     let operation = async {
-        let (endpoint, socket) = crate::services::mcp_probe::connect(&r.url)
+        let (endpoint, socket) = crate::services::mcp_probe::connect_typed(&r.url)
             .await
-            .map_err(|_| Failure::Connect)?;
+            .map_err(|(kind, _)| Failure::Connect(kind))?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
             .await
-            .map_err(|_| Failure::Connect)?;
+            .map_err(|_| Failure::Connect(crate::services::mcp_probe::ConnectKind::Other))?;
         let _driver = Driver(tokio::spawn(async move {
             let _ = connection.await;
         }));
         let mut builder = hyper::Request::builder()
             .method(r.method.clone())
             .uri(&endpoint.path);
-        let headers = builder.headers_mut().ok_or(Failure::Connect)?;
+        let headers = builder.headers_mut().ok_or(Failure::Connect(crate::services::mcp_probe::ConnectKind::Other))?;
         headers.insert(
             HOST,
-            HeaderValue::from_str(&endpoint.authority).map_err(|_| Failure::Connect)?,
+            HeaderValue::from_str(&endpoint.authority).map_err(|_| Failure::Connect(crate::services::mcp_probe::ConnectKind::Other))?,
         );
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         for (name, value) in &s.headers {
@@ -260,8 +265,8 @@ pub(crate) async fn execute(r: &Request, s: Resolved) -> Result<Reply, Failure> 
         }
         let request = builder
             .body(Full::new(Bytes::from(r.body.clone().unwrap_or_default())))
-            .map_err(|_| Failure::Connect)?;
-        sent = true;
+            .map_err(|_| Failure::Connect(crate::services::mcp_probe::ConnectKind::Other))?;
+        sent.store(true, std::sync::atomic::Ordering::Relaxed);
         let response = sender
             .send_request(request)
             .await
@@ -272,7 +277,7 @@ pub(crate) async fn execute(r: &Request, s: Resolved) -> Result<Reply, Failure> 
             .iter()
             .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
         {
-            return Err(Failure::Encoding);
+            return Err(Failure::Encoding(response.status().as_u16()));
         }
         let secrets: Vec<Vec<u8>> = s
             .secret_values
@@ -352,7 +357,7 @@ pub(crate) async fn execute(r: &Request, s: Resolved) -> Result<Reply, Failure> 
     };
     match tokio::time::timeout(r.timeout, operation).await {
         Ok(result) => result,
-        Err(_) => Err(Failure::Timeout { sent }),
+        Err(_) => Err(Failure::Timeout { sent: sent.load(std::sync::atomic::Ordering::Relaxed) }),
     }
 }
 
@@ -413,7 +418,7 @@ mod tests {
     async fn execute_http_masking_and_request() {
         let (url,task)=server(b"HTTP/1.1 302 Found\r\nLocation: /secret-one\r\nX-Hidden: secret-one\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nsecret\r\n4\r\n-one\r\n0\r\n\r\n".to_vec()).await;
         let (r, s) = request_for(url, "POST");
-        let reply = execute(&r, s).await.unwrap();
+        let reply = execute(&r, s, &std::sync::atomic::AtomicBool::new(false)).await.unwrap();
         let received = String::from_utf8(task.await.unwrap())
             .unwrap()
             .to_ascii_lowercase();
@@ -435,7 +440,7 @@ mod tests {
         let response=format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/secret-one\r\nContent-Type: secret-one\r\nRetry-After: secret-one\r\nWWW-Authenticate: secret-one\r\nX-Private: secret-one\r\nContent-Length: 0\r\n\r\n");
         let (url, task) = server(response.into_bytes()).await;
         let (r, s) = request_for(url, "GET");
-        let reply = execute(&r, s).await.unwrap();
+        let reply = execute(&r, s, &std::sync::atomic::AtomicBool::new(false)).await.unwrap();
         task.await.unwrap();
         assert_eq!(reply.status, 302);
         assert_eq!(reply.headers.len(), 4);
@@ -463,7 +468,7 @@ mod tests {
             response.extend_from_slice(&body);
             let (url, task) = server(response).await;
             let (r, s) = request_for(url, "GET");
-            let reply = execute(&r, s).await.unwrap();
+            let reply = execute(&r, s, &std::sync::atomic::AtomicBool::new(false)).await.unwrap();
             task.await.unwrap();
             assert!(reply.truncated);
             if binary {
@@ -485,7 +490,7 @@ mod tests {
             response.extend(body);
             let (url, task) = server(response).await;
             let (r, s) = request_for(url, "GET");
-            let reply = execute(&r, s).await.unwrap();
+            let reply = execute(&r, s, &std::sync::atomic::AtomicBool::new(false)).await.unwrap();
             assert_eq!(reply.body.len(), 262144);
             assert_eq!(reply.truncated, extra == 1);
             task.await.unwrap();
@@ -497,14 +502,14 @@ mod tests {
         response.extend(body);
         let (url, task) = server(response).await;
         let (r, s) = request_for(url, "GET");
-        let reply = execute(&r, s).await.unwrap();
+        let reply = execute(&r, s, &std::sync::atomic::AtomicBool::new(false)).await.unwrap();
         assert!(reply.truncated);
         assert!(!reply.body.ends_with("secr"));
         task.await.unwrap();
         let (url, task) =
             server(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n\xffsecret-one".to_vec()).await;
         let (r, s) = request_for(url, "GET");
-        let reply = execute(&r, s).await.unwrap();
+        let reply = execute(&r, s, &std::sync::atomic::AtomicBool::new(false)).await.unwrap();
         assert_eq!(reply.encoding, "base64");
         assert_eq!(STANDARD.decode(reply.body).unwrap(), b"\xff**********");
         task.await.unwrap();
@@ -513,11 +518,13 @@ mod tests {
         )
         .await;
         let (r, s) = request_for(url, "GET");
-        assert!(matches!(execute(&r, s).await, Err(Failure::Encoding)));
+        let error = match execute(&r, s, &std::sync::atomic::AtomicBool::new(false)).await { Err(error) => error, Ok(_) => panic!("compressed response accepted") };
+        assert!(matches!(error, Failure::Encoding(200)));
+        assert_eq!(error.message(), "El destino respondió con el código 200 en un formato comprimido no admitido. La petición se envió: compruébalo antes de repetirla.");
         task.await.unwrap();
         let (url, task) = server(b"HTTP/1.1 200 OK\r\nContent-Length: 123\r\n\r\n".to_vec()).await;
         let (r, s) = request_for(url, "HEAD");
-        let reply = execute(&r, s).await.unwrap();
+        let reply = execute(&r, s, &std::sync::atomic::AtomicBool::new(false)).await.unwrap();
         assert_eq!(reply.body, "");
         task.await.unwrap();
     }
@@ -541,7 +548,7 @@ mod tests {
             let (mut r, s) = request_for(format!("http://{address}/"), "GET");
             r.timeout = Duration::from_millis(50);
             assert!(matches!(
-                execute(&r, s).await,
+                execute(&r, s, &std::sync::atomic::AtomicBool::new(false)).await,
                 Err(Failure::Timeout { sent: true })
             ));
             task.await.unwrap();
@@ -550,9 +557,9 @@ mod tests {
         let address = listener.local_addr().unwrap();
         drop(listener);
         let (r, s) = request_for(format!("http://{address}/"), "GET");
-        assert!(matches!(execute(&r, s).await, Err(Failure::Connect)));
+        assert!(matches!(execute(&r, s, &std::sync::atomic::AtomicBool::new(false)).await, Err(Failure::Connect(crate::services::mcp_probe::ConnectKind::Connect))));
         assert_eq!(
-            Failure::Connect.message(),
+            Failure::Connect(crate::services::mcp_probe::ConnectKind::Other).message(),
             "No se pudo conectar con el destino"
         );
         assert_eq!(

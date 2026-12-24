@@ -116,20 +116,29 @@ fn endpoint(url: &str) -> Result<Endpoint,ProbeError> {
     if path.contains(['\r','\n',' ']) { return Err(invalid("URL")); }
     Ok(Endpoint { host, authority: authority.into(), port, path, tls })
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectKind { Dns, Connect, Tls, Other }
+
 pub(crate) async fn connect(url: &str) -> Result<(Endpoint, Box<dyn Io>), ProbeError> {
-    let ep = endpoint(url)?;
-    let stream = connect_endpoint(&ep).await?;
-    Ok((ep, stream))
+    connect_typed(url).await.map_err(|(_, error)| error)
 }
-async fn connect_endpoint(ep: &Endpoint) -> Result<Box<dyn Io>, ProbeError> {
-    let tcp = TcpStream::connect((ep.host.as_str(), ep.port)).await.map_err(|_| ProbeError("No se pudo iniciar el servidor: conexión".into()))?;
-    if ep.tls {
+pub(crate) async fn connect_typed(url: &str) -> Result<(Endpoint, Box<dyn Io>), (ConnectKind, ProbeError)> {
+    let ep = endpoint(url).map_err(|e| (ConnectKind::Other, e))?;
+    let addresses = tokio::net::lookup_host((ep.host.as_str(), ep.port)).await
+        .map_err(|_| (ConnectKind::Dns, ProbeError("No se pudo iniciar el servidor: conexión".into())))?;
+    let mut tcp = None;
+    for address in addresses {
+        if let Ok(stream) = TcpStream::connect(address).await { tcp = Some(stream); break; }
+    }
+    let tcp = tcp.ok_or_else(|| (ConnectKind::Connect, ProbeError("No se pudo iniciar el servidor: conexión".into())))?;
+    let stream: Box<dyn Io> = if ep.tls {
         let provider = rustls::crypto::ring::default_provider();
         let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions().map_err(|_| invalid("TLS"))?.with_root_certificates(roots).with_no_client_auth();
-        let name = ServerName::try_from(ep.host.clone()).map_err(|_| invalid("TLS"))?;
-        Ok(Box::new(TlsConnector::from(Arc::new(config)).connect(name, tcp).await.map_err(|_| ProbeError("No se pudo iniciar el servidor: TLS".into()))?))
-    } else { Ok(Box::new(tcp)) }
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions().map_err(|_| (ConnectKind::Other, invalid("TLS")))?.with_root_certificates(roots).with_no_client_auth();
+        let name = ServerName::try_from(ep.host.clone()).map_err(|_| (ConnectKind::Tls, invalid("TLS")))?;
+        Box::new(TlsConnector::from(Arc::new(config)).connect(name, tcp).await.map_err(|_| (ConnectKind::Tls, ProbeError("No se pudo iniciar el servidor: TLS".into())))?)
+    } else { Box::new(tcp) };
+    Ok((ep, stream))
 }
 // SSE events may span HTTP chunks and contain multiple data fields.
 #[derive(Default)]

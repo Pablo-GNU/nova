@@ -954,6 +954,7 @@ async fn start_with_hello_policy_and_announcements(
             let operator_brain_token = brain_token.clone();
             let mcp_relays = Arc::new(tokio::sync::Semaphore::new(32));
             let http_requests = Arc::new(tokio::sync::Semaphore::new(8));
+            let http_replies = Arc::new(tokio::sync::Semaphore::new(16));
             tasks.spawn(async move {
                 let mut connections = JoinSet::new();
                 let mut delay = Duration::from_millis(50);
@@ -967,7 +968,7 @@ async fn start_with_hello_policy_and_announcements(
                                 result = brain_operator.accept() => result.map(|(stream, _)| (stream, super::operator::Access::Brain)),
                             }
                         } => match result {
-                            Ok((stream, access)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, access, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_status.clone(), brain_override.clone(), speech.clone(), operator_desktop.clone(), schedule_wake.clone(), operator_state_dir.clone(), operator_brain_token.clone(), mcp_relays.clone(), http_requests.clone())); },
+                            Ok((stream, access)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, access, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_status.clone(), brain_override.clone(), speech.clone(), operator_desktop.clone(), schedule_wake.clone(), operator_state_dir.clone(), operator_brain_token.clone(), mcp_relays.clone(), http_requests.clone(), http_replies.clone())); },
                             Err(e) => {
                                 if last_log.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(1)) {
                                     eprintln!("operator accept: {e}");
