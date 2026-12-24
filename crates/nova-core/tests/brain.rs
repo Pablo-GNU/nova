@@ -35,7 +35,7 @@ fn configure_refreshes_brain_routing_guidance() {
     use std::fs;
     let tmp = tempfile::tempdir().unwrap();
     let executable = tmp.path().join("nova-core");
-    fs::copy(env!("CARGO_BIN_EXE_nova-core"), &executable).unwrap();
+    fs::copy(binary(), &executable).unwrap();
     write_script(&tmp.path().join("nova"), "#!/bin/sh\nexit 0\n");
     let state = tmp.path().join("state");
     let runtime = state.join("brain/root/.gentle-shell/runtime/engram-test");
@@ -123,7 +123,7 @@ fn setup_resolves_node_and_reports_spawn_errors() {
     let explicit = tmp.path().join("explicit-node");
     make_node(&explicit, "v21.0.0");
     let run = |args: &[&std::ffi::OsStr], path: &std::path::Path| {
-        Command::new(env!("CARGO_BIN_EXE_nova-core"))
+        Command::new(binary())
             .args(["brain", "--state-dir"])
             .arg(tmp.path().join("state"))
             .arg("setup")
@@ -165,7 +165,7 @@ fn setup_resolves_node_and_reports_spawn_errors() {
 fn brain_status_and_passthrough_without_setup() {
     let state = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_nova-core"))
+        Command::new(binary())
             .args(["brain", "--state-dir"])
             .arg(state.path())
             .args(args)
