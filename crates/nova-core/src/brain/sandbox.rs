@@ -1,6 +1,32 @@
 use std::{ffi::OsString, path::{Path, PathBuf}, process::Command};
 use super::BrainEnv;
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp { dev: u64, ino: u64 }
+
+#[cfg(unix)]
+pub(crate) fn resolver_stamp(path: &Path) -> Option<FileStamp> {
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    if !std::fs::metadata(path).ok()?.is_file() { return None; }
+    let mut file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || file.read(&mut [0u8; 1]).ok()? == 0 { return None; }
+    Some(FileStamp { dev: metadata.dev(), ino: metadata.ino() })
+}
+
+#[cfg(unix)]
+pub(crate) struct ResolverWatch { pub(crate) mounted: Option<FileStamp> }
+#[cfg(unix)]
+impl ResolverWatch {
+    pub(crate) fn changed(&mut self, now: Option<FileStamp>) -> bool {
+        let Some(now) = now else { return false; };
+        if self.mounted == Some(now) { return false; }
+        self.mounted = Some(now);
+        true
+    }
+}
+
 pub enum Mode { Daemon, Operator }
 #[derive(Default)]
 pub struct Mounts { pub read_only: Vec<PathBuf>, pub read_write: Vec<PathBuf> }
@@ -52,12 +78,25 @@ pub fn command(env: &BrainEnv, mode: Mode, program: &Path, args: &[OsString], cw
     Ok(cmd)
 }
 
+/// Optional files mounted by both the daemon probe and launcher.
+pub fn daemon_mounts(env: &BrainEnv, nova: &Path) -> Mounts {
+    let mut mounts = Mounts::default();
+    if nova.is_file() { mounts.read_only.push(nova.to_path_buf()); }
+    if let Some(brain) = env.root.parent() {
+        let ipc = brain.join("ipc");
+        if ipc.is_dir() { mounts.read_only.push(ipc); }
+        let prompt = brain.join("system.md");
+        if prompt.is_file() { mounts.read_only.push(prompt); }
+    }
+    mounts
+}
+
 /// Probe bubblewrap without launching the brain.
-pub async fn check(env: &BrainEnv) -> Result<(), String> {
+pub async fn check(env: &BrainEnv, mounts: &Mounts) -> Result<(), String> {
     fn one_line(text: &str) -> String {
         text.split('\n').next().unwrap_or("").chars().filter(|c| !c.is_control()).take(200).collect()
     }
-    let command = command(env, Mode::Daemon, Path::new("/bin/sh"), &["-c".into(), "exit 0".into()], &env.root, &Mounts::default())
+    let command = command(env, Mode::Daemon, Path::new("/bin/sh"), &["-c".into(), "exit 0".into()], &env.root, mounts)
         .map_err(|error| one_line(&error.to_string()))?;
     let mut command = tokio::process::Command::from(command);
     command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
@@ -86,12 +125,68 @@ mod tests {
         std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = BrainEnv::new(dir.path()).with_bwrap(bwrap.clone());
         std::fs::create_dir_all(&env.root).unwrap();
-        assert_eq!(check(&env).await.unwrap_err(), "bubblewrap failed: bwrap: badmessage");
+        assert_eq!(check(&env, &Mounts::default()).await.unwrap_err(), "bubblewrap failed: bwrap: badmessage");
         std::fs::write(&bwrap, format!("#!/bin/sh\nprintf '%s' '{}' >&2\nexit 1\n", "x".repeat(300))).unwrap();
-        let error = check(&env).await.unwrap_err();
+        let error = check(&env, &Mounts::default()).await.unwrap_err();
         assert_eq!(error.chars().count(), 200);
         assert!(error.starts_with("bubblewrap failed: "));
-        assert_eq!(check(&env.with_bwrap(dir.path().join("missing"))).await.unwrap_err(), "bubblewrap is not installed at /usr/bin/bwrap");
+        assert_eq!(check(&env.with_bwrap(dir.path().join("missing")), &Mounts::default()).await.unwrap_err(), "bubblewrap is not installed at /usr/bin/bwrap");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_includes_daemon_mounts() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let bwrap = dir.path().join("bwrap");
+        fs::write(&bwrap, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/probe-args\"\nexit 0\n").unwrap();
+        fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        let env = BrainEnv::new(dir.path()).with_bwrap(bwrap);
+        fs::create_dir_all(&env.root).unwrap();
+        let ipc = dir.path().join("brain/ipc"); fs::create_dir_all(&ipc).unwrap();
+        let prompt = dir.path().join("brain/system.md"); fs::write(&prompt, "prompt").unwrap();
+        let nova = dir.path().join("nova"); fs::write(&nova, "").unwrap();
+        check(&env, &daemon_mounts(&env, &nova)).await.unwrap();
+        let args = fs::read_to_string(env.root.join("probe-args")).unwrap();
+        let args: Vec<_> = args.lines().collect();
+        for path in [&ipc, &prompt, &nova] {
+            let canonical = path.canonicalize().unwrap();
+            assert!(args.windows(3).any(|a| a == ["--ro-bind", canonical.to_str().unwrap(), path.to_str().unwrap()]));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolver_replacements_are_detected_once() {
+        use std::{fs, os::unix::fs::symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolver");
+        let replacement = dir.path().join("replacement");
+        assert_eq!(resolver_stamp(&path), None);
+        fs::write(&path, "").unwrap();
+        assert_eq!(resolver_stamp(&path), None);
+        fs::write(&path, "first").unwrap();
+        let first = resolver_stamp(&path).unwrap();
+        let mut watch = ResolverWatch { mounted: Some(first) };
+        fs::write(&path, "changed in place").unwrap();
+        assert!(!watch.changed(resolver_stamp(&path)));
+        fs::write(&replacement, "replacement").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert!(watch.changed(resolver_stamp(&path)));
+        assert!(!watch.changed(resolver_stamp(&path)));
+        assert!(!watch.changed(None));
+        let target = dir.path().join("target"); fs::write(&target, "target").unwrap();
+        let link = dir.path().join("link"); symlink(&path, &link).unwrap();
+        let mut link_watch = ResolverWatch { mounted: resolver_stamp(&link) };
+        let other_link = dir.path().join("other-link"); symlink(&target, &other_link).unwrap();
+        fs::rename(other_link, &link).unwrap();
+        assert!(link_watch.changed(resolver_stamp(&link)));
+        assert!(!link_watch.changed(resolver_stamp(&link)));
+        let mut missing = ResolverWatch { mounted: None };
+        assert!(!missing.changed(None));
+        assert!(missing.changed(resolver_stamp(&path)));
+        assert!(!missing.changed(resolver_stamp(&path)));
+        assert_eq!(resolver_stamp(dir.path()), None);
     }
 
     #[test]

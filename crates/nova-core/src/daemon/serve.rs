@@ -678,6 +678,8 @@ async fn start_with_hello_policy_and_announcements(
         Some(listener) => Some(crate::brain::config::McpProxy { port: listener.local_addr()?.port(), token: random_token()? }),
         None => None,
     };
+    #[cfg(unix)]
+    let resolver_baseline = crate::brain::sandbox::resolver_stamp(std::path::Path::new("/etc/resolv.conf"));
     // Keep Pi alive until started model transactions finish during shutdown.
     let (brain_stop, brain_shutdown) = watch::channel(false);
     let brain = crate::brain::supervisor::BrainSupervisor::start_with_proxy(brain_env, brain_shutdown, brain_token.clone(), proxy.clone());
@@ -721,6 +723,23 @@ async fn start_with_hello_policy_and_announcements(
     } else { eprintln!("file recovery: storage unavailable"); }
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
+        #[cfg(unix)]
+        {
+            let turns = turns.clone();
+            let mut shutdown = shutdown.clone();
+            tasks.spawn(async move {
+                let mut watch = crate::brain::sandbox::ResolverWatch { mounted: resolver_baseline };
+                let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(60), Duration::from_secs(60));
+                loop {
+                    tokio::select! {
+                        _ = shutdown.changed() => break,
+                        _ = tick.tick() => {
+                            if watch.changed(crate::brain::sandbox::resolver_stamp(std::path::Path::new("/etc/resolv.conf"))) { resolver_restart(&turns); }
+                        }
+                    }
+                }
+            });
+        }
         if let (Some(listener), Some(proxy)) = (proxy_listener, proxy) {
             let proxy_shared = shared.clone(); let proxy_dir = config.state_dir.clone();
             let failures=Mutex::new((std::collections::BTreeMap::new(),std::collections::BTreeSet::new()));
@@ -1118,6 +1137,12 @@ pub(crate) struct SessionEntry {
     pub(crate) revoked: Arc<Notify>,
     pub(crate) announced: HashSet<String>,
     pub(crate) child_online: mpsc::UnboundedSender<String>,
+}
+
+#[cfg(unix)]
+fn resolver_restart(turns: &crate::services::turns::TurnHub) {
+    eprintln!("brain resolver configuration changed; restarting when idle");
+    turns.request_settings_restart();
 }
 
 type SharedState = (
@@ -4592,12 +4617,13 @@ mod tests {
     #[tokio::test]
     async fn scheduled_cancel_releases_restart() { scheduled_wedged_restart(true).await; }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn scheduled_executor_defers_mcp_and_settings_restarts() {
         use super::*;
         use crate::daemon::scheduler::ScheduledBrain;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        for mcp in [false, true] {
+        for mode in 0..3 {
             let (brain, fake) = tokio::io::duplex(8192);
             let (read, write) = tokio::io::split(brain);
             let client = crate::brain::client::BrainClient::new(read, write);
@@ -4610,7 +4636,7 @@ mod tests {
             let task = tokio::spawn(async move { sources.ask("scheduled".into(), Duration::from_secs(2)).await });
             let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             write.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
-            if mcp { super::super::mcp_ops::on_mcp_changed(&turns); } else { turns.request_settings_restart(); }
+            match mode { 0 => turns.request_settings_restart(), 1 => super::super::mcp_ops::on_mcp_changed(&turns), _ => resolver_restart(&turns) }
             assert!(tokio::time::timeout(Duration::from_millis(100), restart.notified()).await.is_err());
             write.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
             let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();

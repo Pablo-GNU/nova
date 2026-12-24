@@ -145,8 +145,10 @@ async fn run(
             backoff = initial;
             status.send_replace(BrainStatus::Starting);
         }
+        let nova = std::env::current_exe().ok().map(|path| path.with_file_name("nova")).unwrap_or_default();
+        let mounts = super::sandbox::daemon_mounts(&env, &nova);
         let checked = tokio::select! {
-            result = super::sandbox::check(&env) => result,
+            result = super::sandbox::check(&env, &mounts) => result,
             _ = shutdown.wait_for(|v| *v) => break,
             _ = restart.notified() => continue,
         };
@@ -337,7 +339,7 @@ fn spawn_with_nova_proxy(
     proxy: Option<&super::config::McpProxy>,
 ) -> std::io::Result<tokio::process::Child> {
     if let Err(error) = super::config::configure_with_proxy(env, nova, token, proxy) {
-        eprintln!("brain configuration reconciliation failed: {}", super::config::safe_reconciliation_cause(error.as_ref()));
+        eprintln!("brain configuration reconciliation failed: {}", super::config::reconciliation_diagnostic(error.as_ref()));
         if !super::config::config_is_absent(env) {
             return Err(std::io::Error::other("brain configuration is out of date"));
         }
@@ -370,10 +372,7 @@ fn rpc_command(
     nova: &std::path::Path,
 ) -> std::io::Result<std::process::Command> {
     let mut args: Vec<std::ffi::OsString> = vec!["--mode".into(), "rpc".into(), "--session-dir".into(), sessions.as_os_str().into(), "--continue".into()];
-    let mut mounts = super::sandbox::Mounts::default();
-    if nova.is_file() { mounts.read_only.push(nova.to_path_buf()); }
-    let ipc = env.root.parent().expect("brain root has parent").join("ipc");
-    if ipc.is_dir() { mounts.read_only.push(ipc); }
+    let mounts = super::sandbox::daemon_mounts(env, nova);
     let prompt = env
         .root
         .parent()
@@ -382,7 +381,6 @@ fn rpc_command(
     if prompt.is_file() {
         args.push("--append-system-prompt".into());
         args.push(prompt.as_os_str().into());
-        mounts.read_only.push(prompt);
     } else if !*missing_prompt_logged {
         eprintln!(
             "brain system prompt missing at {}; run nova-core brain setup",
@@ -583,7 +581,7 @@ mod tests {
             let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "brain::supervisor::tests::reconciliation_failure_with_existing_mcp_refuses_even_if_clean", "--nocapture"]).env("NOVA_RECONCILIATION_TEST_CHILD", "1").output().unwrap();
             assert!(output.status.success());
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("brain configuration reconciliation failed: nova executable unavailable"));
+            assert!(stderr.contains("brain configuration reconciliation failed: mcp.json: nova executable unavailable"));
             assert!(!stderr.contains("private-test-canary"));
         }
     }

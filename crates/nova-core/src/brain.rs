@@ -156,7 +156,7 @@ fn setup_probe(env: &BrainEnv) -> SetupResult<()> {
     let mut probe = env.clone();
     probe.root = PathBuf::from("/tmp");
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(sandbox::check(&probe)).map_err(|error| format!("bubblewrap must be installed on the host: {error}").into())
+    runtime.block_on(sandbox::check(&probe, &Mounts::default())).map_err(|error| format!("bubblewrap must be installed on the host: {error}").into())
 }
 
 #[allow(dead_code)]

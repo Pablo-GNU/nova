@@ -524,6 +524,35 @@ pub(super) mod server {
         writer.write_all(&bytes).await
     }
 
+    #[cfg(test)]
+    #[test]
+    fn http_poisoned_store_returns_safe_error() {
+        const CHILD: &str = "NOVA_HTTP_POISON_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let shared: Shared = Arc::new(Mutex::new((Store::open_in_memory().unwrap(), Default::default(), Default::default(), Default::default(), std::time::Duration::from_secs(1), Default::default(), std::time::Duration::from_secs(1), Default::default(), tokio::sync::broadcast::channel(4).0, tokio::sync::mpsc::channel(4).0)));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _guard = shared.lock().unwrap(); panic!("poison test"); }));
+                let (server, client) = UnixStream::pair().unwrap();
+                let (read, mut write) = server.into_split();
+                let mut read = BufReader::new(read);
+                let (_tx, mut shutdown) = watch::channel(false);
+                let permits = Arc::new(tokio::sync::Semaphore::new(1));
+                let replies = Arc::new(tokio::sync::Semaphore::new(1));
+                let request = serde_json::json!({"id":1,"op":"http.request","method":"GET","url":"https://localhost/","headers":{"Authorization":"${secret:TOKEN}"}});
+                http_request(request, &shared, Path::new("/"), &permits, &replies, &mut read, &mut write, &mut shutdown).await;
+                let mut line = String::new();
+                BufReader::new(client).read_line(&mut line).await.unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), serde_json::json!({"id":1,"ok":false,"error":{"code":"failed","message":"Almacenamiento no disponible"}}));
+                assert_eq!(permits.available_permits(), 1);
+            });
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "daemon::operator::server::http_poisoned_store_returns_safe_error", "--nocapture"]).env(CHILD, "1").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr.lines().filter(|line| *line == "secret vault: http: store unavailable").count(), 1);
+    }
+
     async fn http_request(value: Value, shared: &Shared, dir: &Path, permits: &Arc<tokio::sync::Semaphore>, replies: &Arc<tokio::sync::Semaphore>, reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>, writer: &mut tokio::net::unix::OwnedWriteHalf, shutdown: &mut watch::Receiver<bool>) {
         use super::super::http_request::{self, Refused, Failure};
         use crate::services::secret_store::{parse_references, Part, SecretStore};
@@ -551,8 +580,8 @@ pub(super) mod server {
         };
         let Ok(_reply_permit)=replies.try_acquire() else {audit("error",false);let _=write_http_reply(writer,&fail("busy","Demasiadas peticiones en curso"),shutdown).await;return;};
         let Ok(permit)=permits.try_acquire() else {audit("error",false);let _=write_http_reply(writer,&fail("busy","Demasiadas peticiones en curso"),shutdown).await;return;};
-        let resolved=match shared.lock() { Ok(guard)=>http_request::resolve(&guard.0,dir,&request), Err(_)=>Err(Refused::Internal("Almacenamiento no disponible".into())) };
-        let resolved=match resolved {Ok(r)=>r,Err(Refused::Denied(message))=>{drop(permit);audit("denied",false);let _=write_http_reply(writer,&fail("denied",&message),shutdown).await;return;},Err(Refused::Internal(message))=>{drop(permit);audit("error",false);eprintln!("secret vault: http: {}", super::super::secret_ops::error_category(&message).unwrap_or("generic"));let _=write_http_reply(writer,&fail("failed","No se pudo abrir el secreto"),shutdown).await;return;}};
+        let resolved=shared.lock().ok().map(|guard| http_request::resolve(&guard.0,dir,&request));
+        let resolved=match resolved {None=>{drop(permit);audit("error",false);eprintln!("secret vault: http: store unavailable");let _=write_http_reply(writer,&fail("failed","Almacenamiento no disponible"),shutdown).await;return;},Some(Ok(r))=>r,Some(Err(Refused::Denied(message)))=>{drop(permit);audit("denied",false);let _=write_http_reply(writer,&fail("denied",&message),shutdown).await;return;},Some(Err(Refused::Internal(message)))=>{drop(permit);audit("error",false);eprintln!("secret vault: http: {}", super::super::secret_ops::error_category(&message).unwrap_or("generic"));let _=write_http_reply(writer,&fail("failed","No se pudo abrir el secreto"),shutdown).await;return;}};
         let disconnect=async {let mut byte=[0u8;1024];loop {match reader.read(&mut byte).await {Ok(0)|Err(_)=>break,Ok(_)=>{}}}};
         let sent = std::sync::atomic::AtomicBool::new(false);
         let result=tokio::select! { biased; _=shutdown.changed()=>None, _=disconnect=>None, result=http_request::execute(&request,resolved,&sent)=>Some(result) };
