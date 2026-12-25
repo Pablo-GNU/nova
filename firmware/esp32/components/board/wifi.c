@@ -19,6 +19,7 @@ typedef struct {
     message_kind kind;
     uint32_t generation;
     int reason;
+    uint32_t ipv4;
     int64_t limit;
     uint8_t bssid[6];
     wifi_credentials *credentials;
@@ -66,7 +67,7 @@ static void discard(message *m)
 
 static void emit(net_event_kind kind, uint32_t generation, wifi_error error)
 {
-    net_event event = {kind, generation, error};
+    net_event event = {.kind = kind, .generation = generation, .error = error};
     if (xQueueSend(events, &event, 0) != pdTRUE) {
         ESP_LOGE("net", "Event queue full");
     }
@@ -92,7 +93,10 @@ static void event_handler(void *arg, esp_event_base_t base, int32_t id, void *da
     else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         m.kind = EVT_DOWN;
         m.reason = ((wifi_event_sta_disconnected_t *)data)->reason;
-    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) m.kind = EVT_IP;
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        m.kind = EVT_IP;
+        m.ipv4 = ((ip_event_got_ip_t *)data)->ip_info.ip.addr;
+    }
     else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) m.kind = EVT_LOST;
     else return;
     post(&m);
@@ -329,7 +333,9 @@ static void handle_event(message *m)
         }
     } else if (m->kind == EVT_IP && state == RADIO_ADDRESS) {
         state = RADIO_CONNECTED;
-        emit(NET_EVENT_CONNECTED, active_generation, WIFI_TIMEOUT);
+        net_event event = {.kind = NET_EVENT_CONNECTED, .generation = active_generation,
+                           .ipv4 = m->ipv4};
+        if (xQueueSend(events, &event, 0) != pdTRUE) ESP_LOGE("net", "Event queue full");
         ESP_LOGI("net", "Address acquired");
     } else if (m->kind == EVT_LOST &&
                (state == RADIO_CONNECTED || (state == RADIO_SCANNING && scanning_online))) {

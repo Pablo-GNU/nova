@@ -1,0 +1,9 @@
+#ifndef UI_PAIR_POLICY_H
+#define UI_PAIR_POLICY_H
+typedef enum { PAIR_CREATE_KEY, PAIR_START, PAIR_ALREADY_BOUND, PAIR_STORAGE_ERROR }
+    pair_load_decision;
+typedef enum { PAIR_OUT_PAIRED, PAIR_OUT_LISTEN, PAIR_OUT_STORAGE, PAIR_OUT_RESOURCE }
+    pair_outcome;
+pair_load_decision pair_policy_load(int key_result, int bound_result);
+pair_outcome pair_policy_result(int result);
+#endif

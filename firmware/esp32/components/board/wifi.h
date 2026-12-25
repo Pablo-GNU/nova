@@ -8,6 +8,7 @@ typedef struct {
     net_event_kind kind;
     uint32_t generation;
     wifi_error error;
+    uint32_t ipv4;
 } net_event;
 
 esp_err_t wifi_driver_init(void);

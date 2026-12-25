@@ -6,6 +6,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "panel.h"
+#include "pair_alloc.h"
+#include "pair_service.h"
 #include "store.h"
 #include "touch.h"
 #include "wifi.h"
@@ -47,7 +49,10 @@ static void dispatch(app_state *app, wifi_action *action)
         memcpy(credentials.ssid, action->ssid, action->ssid_len);
         memcpy(credentials.password, action->password, sizeof credentials.password);
         uint32_t generation = net_policy_connect(&app->policy, &credentials);
-        if (generation) wifi_driver_connect(&credentials, generation, 1);
+        if (generation) {
+            pair_service_network(0, 0);
+            wifi_driver_connect(&credentials, generation, 1);
+        }
         wipe(&credentials, sizeof credentials);
     } else if (action->kind == WIFI_ACT_CLOSE) {
         app->setup_visible = 0;
@@ -82,6 +87,7 @@ static void network_event(app_state *app, const net_event *event, uint64_t now)
     } else if (event->kind == NET_EVENT_CONNECTED) {
         int setup_attempt = app->policy.setup_attempt;
         if (net_policy_success(&app->policy, event->generation)) {
+            pair_service_network(1, event->ipv4);
             if (setup_attempt) {
                 (void)store_save(&app->policy.saved);
                 wifi_setup_connected(&app->setup);
@@ -92,6 +98,7 @@ static void network_event(app_state *app, const net_event *event, uint64_t now)
     } else if (event->kind == NET_EVENT_FAILED) {
         int setup_attempt = app->policy.setup_attempt;
         if (net_policy_failure(&app->policy, event->generation, now)) {
+            pair_service_network(0, 0);
             if (setup_attempt) wifi_setup_failed(&app->setup, event->error);
             else if (app->policy.state != NET_SETUP) app->setup_visible = 0;
         }
@@ -141,6 +148,10 @@ static void ui_task(void *arg)
         while (wifi_driver_poll(&network)) {
             network_event(&app, &network, now_ms);
             dirty = 1;
+        }
+        pair_event pairing;
+        while (pair_service_poll(&pairing)) {
+            ESP_LOGI(TAG, "pair state=%d error=%d", pairing.state, pairing.error);
         }
         generation = net_policy_tick(&app.policy, now_ms);
         if (generation) connect_saved(&app, generation);
@@ -198,6 +209,8 @@ void app_main(void)
     ESP_ERROR_CHECK(touch_init());
     ESP_ERROR_CHECK(panel_init());
     (void)store_init();
+    ESP_ERROR_CHECK(pair_alloc_init() == 0 ? ESP_OK : ESP_FAIL);
+    ESP_ERROR_CHECK(pair_service_init());
     ESP_ERROR_CHECK(wifi_driver_init());
     if (xTaskCreate(ui_task, "ui", 12288, NULL, 5, NULL) != pdPASS) {
         ESP_LOGE(TAG, "Cannot start UI task");
