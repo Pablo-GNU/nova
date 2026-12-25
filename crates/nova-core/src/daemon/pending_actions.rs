@@ -13,33 +13,242 @@ fn request_identity(request: &Value) -> Value {
     request
 }
 
-fn notice_detail(request: &Value) -> Value {
-    use crate::services::action_policy::{known_notice_path, safe_segment};
-    let parsed = super::http_request::parse(request).ok();
-    let method = parsed.as_ref().map(|r| r.method.as_str()).unwrap_or("HTTP");
-    let host = parsed.as_ref().map(|r| r.origin.to_string()).unwrap_or_default();
-    let path = parsed.as_ref().and_then(|r| r.url.split_once("://")).and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..])).map(|s| s.split(['?', '#']).next().unwrap_or(""));
-    let path = path.filter(|path| path.len() <= 80 && known_notice_path(path) && path.split('/').all(safe_segment));
-    let body = parsed.as_ref().and_then(|r| r.body.as_deref()).and_then(|body| serde_json::from_str::<Value>(body).ok());
-    let mut entities = Vec::new();
-    let mut data = serde_json::Map::new();
-    if let Some(fields) = body.as_ref().and_then(Value::as_object) {
-        if let Some(value) = fields.get("entity_id") {
-            let list: Vec<&str> = match value { Value::String(s) => vec![s], Value::Array(values) => values.iter().filter_map(Value::as_str).collect(), _ => vec![] };
-            for id in list.into_iter().take(20) {
-                if id.len() <= 60 && id.split('.').all(|part| !part.is_empty() && safe_segment(part)) { entities.push(id.to_owned()); }
-            }
-        }
-        for (key, value) in fields {
-            if key != "entity_id" && safe_segment(key) && (value.is_number() || value.is_boolean()) { data.insert(key.clone(), value.clone()); }
+fn vault_values(store: &Store, dir: &std::path::Path) -> Result<Vec<String>, String> {
+    let vault = crate::services::secret_store::SecretStore::new(store, dir);
+    let entries = vault.list()?;
+    if entries.is_empty() {
+        if !dir.join("secrets.key").try_exists().map_err(|_| "Clave ilegible")? { return Err("Clave ilegible".into()); }
+        crate::services::secrets::Secrets::load_for_vault(dir, store)?;
+    }
+    entries.into_iter().map(|entry| vault.open(&entry.name).map(|(_, value)| value.expose().to_owned())).collect()
+}
+
+fn printable(text: &str) -> String {
+    text.chars().map(|c| if super::secret_proposals::safe_text(&c.to_string()) { c } else { '�' }).collect()
+}
+
+fn has_secret(text: &str, secrets: &[String]) -> bool {
+    secrets.iter().any(|secret| !secret.is_empty() && text.contains(secret))
+}
+
+fn value_has_secret(value: &NoticeValue, secrets: &[String]) -> bool {
+    match value {
+        NoticeValue::String(text) => has_secret(text, secrets),
+        NoticeValue::Array(values) => values.iter().any(|value| value_has_secret(value, secrets)),
+        NoticeValue::Object(values) => values.iter().any(|(key, value)| has_secret(key, secrets) || value_has_secret(value, secrets)),
+        _ => has_secret(&value.text(), secrets),
+    }
+}
+
+fn visible(text: &str, secrets: &Result<Vec<String>, String>, incomplete: &mut bool) -> String {
+    let length = text.chars().count();
+    match secrets {
+        Err(_) => format!("(texto no mostrado) ({length} caracteres)"),
+        Ok(secrets) if has_secret(text, secrets) => "(contiene un secreto)".into(),
+        Ok(_) => {
+            let safe = printable(text);
+            if length > 200 {
+                *incomplete = true;
+                format!("{}…({length} caracteres)", safe.chars().take(200).collect::<String>())
+            } else { safe }
         }
     }
-    json!({"method":method,"host":host,"path":path,"entity_ids":entities,"data":data})
+}
+
+// Keep duplicate keys: they are held by policy but still part of the effect shown to the user.
+enum NoticeValue {
+    Scalar(Value),
+    Number(String),
+    String(String),
+    Array(Vec<NoticeValue>),
+    Object(Vec<(String, NoticeValue)>),
+}
+
+impl NoticeValue {
+    fn text(&self) -> String {
+        match self { Self::String(value) => value.clone(), _ => self.compact() }
+    }
+
+    fn compact(&self) -> String {
+        match self {
+            Self::Scalar(value) => value.to_string(),
+            Self::Number(value) => value.clone(),
+            Self::String(value) => serde_json::to_string(value).expect("serialize string"),
+            Self::Array(values) => format!("[{}]", values.iter().map(Self::compact).collect::<Vec<_>>().join(",")),
+            Self::Object(values) => format!("{{{}}}", values.iter().map(|(key, value)| format!("{}:{}", serde_json::to_string(key).expect("serialize key"), value.compact())).collect::<Vec<_>>().join(",")),
+        }
+    }
+
+    fn restore_numbers<'a>(&mut self, numbers: &mut impl Iterator<Item = &'a str>) {
+        match self {
+            Self::Scalar(value) if value.is_number() => if let Some(number) = numbers.next() { *self = Self::Number(number.into()); },
+            Self::Array(values) => for value in values { value.restore_numbers(numbers); },
+            Self::Object(values) => for (_, value) in values { value.restore_numbers(numbers); },
+            _ => (),
+        }
+    }
+}
+
+fn valid_json_number(number: &[u8]) -> bool {
+    let mut i = usize::from(number.first() == Some(&b'-'));
+    if number.get(i) == Some(&b'0') { i += 1; }
+    else if number.get(i).is_some_and(|c| (b'1'..=b'9').contains(c)) {
+        i += 1;
+        while number.get(i).is_some_and(u8::is_ascii_digit) { i += 1; }
+    } else { return false; }
+    if number.get(i) == Some(&b'.') {
+        i += 1;
+        let start = i;
+        while number.get(i).is_some_and(u8::is_ascii_digit) { i += 1; }
+        if i == start { return false; }
+    }
+    if matches!(number.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(number.get(i), Some(b'+' | b'-')) { i += 1; }
+        let start = i;
+        while number.get(i).is_some_and(u8::is_ascii_digit) { i += 1; }
+        if i == start { return false; }
+    }
+    i == number.len()
+}
+
+// Parse with placeholders so even integers and exponents outside f64 survive unchanged.
+fn normalize_numbers(text: &str) -> Option<(String, Vec<&str>)> {
+    let bytes = text.as_bytes();
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut tokens = Vec::new();
+    let (mut index, mut quoted, mut escaped) = (0, false, false);
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if quoted {
+            if escaped { escaped = false; }
+            else if byte == b'\\' { escaped = true; }
+            else if byte == b'"' { quoted = false; }
+            normalized.push(byte);
+            index += 1;
+        } else if byte == b'"' {
+            quoted = true;
+            normalized.push(byte);
+            index += 1;
+        } else if byte == b'-' || byte.is_ascii_digit() {
+            let start = index;
+            index += 1;
+            while index < bytes.len() && (bytes[index].is_ascii_digit() || matches!(bytes[index], b'.' | b'e' | b'E' | b'+' | b'-')) { index += 1; }
+            if !valid_json_number(&bytes[start..index]) { return None; }
+            tokens.push(&text[start..index]);
+            normalized.push(b'0');
+        } else {
+            normalized.push(byte);
+            index += 1;
+        }
+    }
+    Some((String::from_utf8(normalized).ok()?, tokens))
+}
+
+impl<'de> serde::Deserialize<'de> for NoticeValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{MapAccess, SeqAccess, Visitor};
+        struct Parse;
+        impl<'de> Visitor<'de> for Parse {
+            type Value = NoticeValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("a JSON value") }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<NoticeValue, E> { Ok(NoticeValue::Scalar(v.into())) }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<NoticeValue, E> { Ok(NoticeValue::Scalar(v.into())) }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<NoticeValue, E> { Ok(NoticeValue::Scalar(v.into())) }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<NoticeValue, E> { serde_json::Number::from_f64(v).map(|n| NoticeValue::Scalar(Value::Number(n))).ok_or_else(|| E::custom("invalid number")) }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<NoticeValue, E> { Ok(NoticeValue::String(v.into())) }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<NoticeValue, E> { Ok(NoticeValue::Scalar(Value::Null)) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<NoticeValue, A::Error> {
+                let mut values = Vec::new();
+                while let Some(value) = seq.next_element()? { values.push(value); }
+                Ok(NoticeValue::Array(values))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NoticeValue, A::Error> {
+                let mut values = Vec::new();
+                while let Some(entry) = map.next_entry()? { values.push(entry); }
+                Ok(NoticeValue::Object(values))
+            }
+        }
+        deserializer.deserialize_any(Parse)
+    }
+}
+
+fn notice_detail(request: &Value, secrets: &Result<Vec<String>, String>) -> (String, usize) {
+    let parsed = super::http_request::parse(request).ok();
+    let Some(parsed) = parsed else { return ("Orden: HTTP".into(), 0) };
+    let mut incomplete = false;
+    let raw = parsed.url.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+    let suffix = raw.find(['/', '?', '#']).map(|i| &raw[i..]).unwrap_or("/");
+    let (path, query) = suffix.split_once('?').unwrap_or((suffix, ""));
+    let path = path.split('#').next().unwrap_or("");
+    let mut safe_path = String::new();
+    for (index, segment) in path.split('/').enumerate() {
+        if index > 0 { safe_path.push('/'); }
+        let random_like = segment.len() >= 12 && (segment.bytes().filter(u8::is_ascii_digit).count() >= 4 || segment.bytes().all(|c| c.is_ascii_hexdigit()));
+        if random_like {
+            safe_path.extend(segment.chars().take(4));
+            safe_path.push('…');
+            incomplete = true;
+        } else { safe_path.push_str(segment); }
+    }
+    let path = match secrets {
+        Ok(values) if has_secret(path, values) => "(contiene un secreto)".into(),
+        _ => visible(&safe_path, secrets, &mut incomplete),
+    };
+    let host = visible(&parsed.origin.to_string(), secrets, &mut incomplete);
+    let mut lines = vec![format!("Orden: {} {}{}", parsed.method, host, path)];
+    if !query.is_empty() {
+        for parameter in query.split('&') {
+            let name = parameter.split('=').next().unwrap_or("");
+            lines.push(format!("Parámetro: {}", visible(name, secrets, &mut incomplete)));
+        }
+    }
+    let body = parsed.body.as_deref();
+    let json_body = body.and_then(|body| normalize_numbers(body)).and_then(|(normalized, numbers)| serde_json::from_str::<NoticeValue>(&normalized).ok().map(|mut value| {
+        value.restore_numbers(&mut numbers.into_iter());
+        value
+    }));
+    let mut count = 0;
+    if let Some(NoticeValue::Object(fields)) = json_body.as_ref() {
+        for (key, value) in fields {
+            let safe_key = visible(key, secrets, &mut incomplete);
+            if key == "entity_id" {
+                let values: Vec<&NoticeValue> = match value { NoticeValue::Array(values) => values.iter().collect(), _ => vec![value] };
+                count += values.len();
+                if values.is_empty() { lines.push(format!("{safe_key}: []")); }
+                for entity in values {
+                    let text = entity.text();
+                    let rendered = match secrets {
+                        Ok(values) if value_has_secret(entity, values) => "(contiene un secreto)".into(),
+                        _ => visible(&text, secrets, &mut incomplete),
+                    };
+                    lines.push(format!("Dispositivo: {rendered}"));
+                }
+            } else {
+                let text = value.text();
+                let rendered = match secrets {
+                    Ok(values) if value_has_secret(value, values) => "(contiene un secreto)".into(),
+                    _ => visible(&text, secrets, &mut incomplete),
+                };
+                lines.push(format!("{safe_key}: {rendered}"));
+            }
+        }
+    } else if let Some(body) = body {
+        let length = body.chars().count();
+        lines.push(format!("cuerpo: {} ({length} caracteres)", visible(body, secrets, &mut incomplete)));
+    }
+    if incomplete { lines.push("incompleto: true".into()); }
+    (lines.join("\n"), count)
 }
 
 /// Stores the request and creates the approval item. Sends nothing.
-pub(crate) fn hold(store: &Store, request: &Value, summary: &str, now: i64) -> Result<i64, String> {
+pub(crate) fn hold(store: &Store, dir: &std::path::Path, request: &Value, summary: &str, now: i64) -> Result<i64, String> {
     store.transaction(|store| {
+        let secrets = vault_values(store, dir);
+        let (detail, entity_count) = notice_detail(request, &secrets);
+        let mut unused = false;
+        let summary = visible(summary, &secrets, &mut unused);
+        let title = if entity_count > 20 { format!("Nova pide permiso: {summary} ({entity_count} dispositivos)") } else { format!("Nova pide permiso: {summary}") };
         let pending = store.list_pending_actions()?;
         let identity = request_identity(request);
         for action in &pending {
@@ -64,9 +273,9 @@ pub(crate) fn hold(store: &Store, request: &Value, summary: &str, now: i64) -> R
             node: "core".into(),
             session: marker.clone(),
             kind: "needs_you".into(),
-            title: format!("Nova pide permiso: {summary}"),
+            detail: Some(format!("{title}\n{detail}")),
+            title,
             cwd: marker.clone(),
-            detail: Some(notice_detail(request).to_string()),
             question_id: Some(marker),
             options: Some(vec!["Permitir".into(), "Rechazar".into()]),
             since: now,
@@ -76,7 +285,7 @@ pub(crate) fn hold(store: &Store, request: &Value, summary: &str, now: i64) -> R
             resolution: None,
         };
         let (item, _) = store.upsert_attention(&item)?;
-        store.insert_pending_action(item.id, &request.to_string(), summary, now, now.saturating_add(TTL))?;
+        store.insert_pending_action(item.id, &request.to_string(), &summary, now, now.saturating_add(TTL))?;
         store.append_audit(&NewAuditEntry {
             ts: now,
             actor: "mcp".into(),

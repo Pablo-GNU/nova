@@ -39,7 +39,7 @@ struct Payload {
     purpose: String,
     secrets: Vec<Baseline>,
 }
-fn safe_text(s: &str) -> bool {
+pub(crate) fn safe_text(s: &str) -> bool {
     !s.chars().any(|c| c.is_control() || (c.is_whitespace() && c != ' ') || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{1bca0}'..='\u{1bca3}' | '\u{e0000}'..='\u{e0fff}'))
 }
 pub(crate) fn printable(s: &str) -> bool {

@@ -147,20 +147,65 @@ async fn pending_action_notice_details_hide_sensitive_body_strings() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let db = Store::open(dir.join("core.db")).unwrap();
+    let vault = SecretStore::new(&db, &dir);
+    vault.create("TOKEN", "private-secret-value", vec![], "test", 1).unwrap();
+    vault.create("OTHER", "another-private-value", vec![], "test", 1).unwrap();
+    vault.create("SHORT", "Q", vec![], "test", 1).unwrap();
     let core = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
-    let request = json!({"id":1,"op":"http.request","method":"POST","url":format!("{origin}/api/services/automation/turn_off"),"headers":{"Authorization":"${secret:TOKEN}"},"body":"{\"entity_id\":\"automation.limit\",\"brightness\":42,\"code\":\"private-secret-value\"}"});
+    let entities: Vec<_> = (0..21).map(|i| format!("automation.item{i}")).collect();
+    let mut body = json!({"entity_id":entities,"brightness":42,"message":"safe words","bidi":"abc\u{202e}def","nested":{"label":"visible"},"nested_secret":{"label":"private-secret-value"},"list":[1,true],"code":"prefix another-private-value suffix","tail":format!("{}private-secret-value", "x".repeat(205)),"tiny":"fooQbar","max":"z".repeat(200),"long":"x".repeat(205)}).to_string();
+    body.pop();
+    body.push_str(",\"huge\":18446744073709551617,\"enormous\":1e1000}");
+    let request = json!({"id":1,"op":"http.request","method":"POST","url":format!("{origin}/api/private/ab123456789012345?mode=secret-value&state=1"),"headers":{"Authorization":"${secret:TOKEN}"},"body":body});
     assert_eq!(pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await["pending_approval"], true);
     let item = db.list_attention(true).unwrap().pop().unwrap();
     assert!(item.title.starts_with("Nova pide permiso: "));
-    let detail: Value = serde_json::from_str(item.detail.as_deref().unwrap()).unwrap();
-    assert_eq!(detail["method"], "POST");
-    assert_eq!(detail["host"], origin);
-    assert_eq!(detail["path"], "/api/services/automation/turn_off");
-    assert_eq!(detail["entity_ids"], json!(["automation.limit"]));
-    assert_eq!(detail["data"]["brightness"], 42);
-    assert!(!detail.to_string().contains("private-secret-value"));
-    assert!(!detail.to_string().contains("Authorization"));
+    assert!(item.title.contains("21"));
+    let detail = item.detail.as_deref().unwrap();
+    for expected in ["POST", "api/private/ab12…", "mode", "state", "automation.item0", "automation.item20", "brightness: 42", "huge: 18446744073709551617", "enormous: 1e1000", "bidi: abc�def", "message: safe words", "nested:", "visible", "list:", "code: (contiene un secreto)", "nested_secret: (contiene un secreto)", "tail: (contiene un secreto)", "tiny: (contiene un secreto)", "…(205 caracteres)", "incompleto: true"] { assert!(detail.contains(expected), "{expected}: {detail}"); }
+    assert!(detail.contains(&format!("max: {}", "z".repeat(200))));
+    assert!(!detail.contains("…(200 caracteres)"));
+    for private in ["private-secret-value", "another-private-value", "fooQbar", "secret-value", "Authorization"] { assert!(!detail.contains(private), "{detail}"); }
     core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_action_notice_body_and_unreadable_vault() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let db = Store::open(dir.join("core.db")).unwrap();
+    SecretStore::new(&db, &dir).create("TOKEN", "private-value", vec![], "test", 1).unwrap();
+    let core = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let mut request = json!({"id":1,"op":"http.request","method":"POST","url":format!("{origin}/path"),"headers":{"Authorization":"${secret:TOKEN}"},"body":"raw payload"});
+    assert_eq!(pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await["pending_approval"], true);
+    let item = db.list_attention(true).unwrap().pop().unwrap();
+    let detail = item.detail.unwrap();
+    assert!(detail.contains("cuerpo: raw payload"), "{detail}");
+    assert!(detail.contains("11 caracteres"), "{detail}");
+    request["body"] = json!("{\"safe\":\"visible\",\"secret\":\"private-value\",\"safe\":\"other\",\"nested\":{\"a\":1,\"a\":2}}");
+    assert_eq!(pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await["pending_approval"], true);
+    let duplicate = db.list_attention(true).unwrap().into_iter().find(|item| item.id != item_id(&db, "raw payload")).unwrap();
+    let detail = duplicate.detail.unwrap();
+    assert!(detail.contains("safe: visible"), "{detail}");
+    assert!(detail.contains("safe: other"), "{detail}");
+    assert!(detail.contains("nested: {\"a\":1,\"a\":2}"), "{detail}");
+    assert!(detail.contains("secret: (contiene un secreto)"), "{detail}");
+    std::fs::rename(dir.join("secrets.key"), dir.join("saved.key")).unwrap();
+    request["body"] = json!("private-value");
+    assert_eq!(pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await["pending_approval"], true);
+    let item = db.list_attention(true).unwrap().into_iter().find(|item| item.detail.as_deref().is_some_and(|detail| detail.contains("(texto no mostrado)"))).unwrap();
+    let detail = item.detail.unwrap();
+    assert!(detail.contains("(texto no mostrado)"), "{detail}");
+    assert!(detail.contains("13 caracteres"), "{detail}");
+    assert!(!detail.contains("private-value"));
+    core.shutdown().await;
+}
+
+fn item_id(db: &Store, text: &str) -> i64 {
+    db.list_attention(true).unwrap().into_iter().find(|item| item.detail.as_deref().is_some_and(|detail| detail.contains(text))).unwrap().id
 }
 
 #[tokio::test(flavor = "multi_thread")]

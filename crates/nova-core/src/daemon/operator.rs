@@ -617,7 +617,7 @@ pub(super) mod server {
                     };
                     if verdict.decision == Decision::Hold || check_failed {
                         shared.lock().map_err(|_| ()).and_then(|guard| {
-                            let id = super::super::pending_actions::hold(&guard.0, &value, &verdict.summary, now()).map_err(|_| ())?;
+                            let id = super::super::pending_actions::hold(&guard.0, dir, &value, &verdict.summary, now()).map_err(|_| ())?;
                             if let Ok(item) = guard.0.get_attention(id) { crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]); }
                             Ok(Some(id))
                         })
