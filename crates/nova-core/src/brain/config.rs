@@ -145,7 +145,9 @@ fn write_mcp_with_proxy(env: &BrainEnv, nova: &Path, token: Option<&str>, proxy:
                             let entry = if server.kind == "local" {
                                 serde_json::json!({"command": nova, "args": ["--state-dir", state.join("brain/ipc"), "mcp-relay", server.id], "exposure": "deferred", "description": description})
                             } else if server.kind == "remote" {
-                                if server.headers.is_empty() {
+                                let home = db.get_setting("approvals.home_assistant");
+                                let guarded = home.as_ref().map(|setting| server.url.as_deref().is_none_or(|url| crate::services::action_policy::guard_home_assistant_mcp(url, setting.as_deref()))).unwrap_or(true);
+                                if server.headers.is_empty() && !guarded {
                                     serde_json::json!({"type": "http", "url": server.url, "headers": {}, "exposure": "deferred", "description": description})
                                 } else {
                                     if let Err(error)=store.resolved(&server.id) { eprintln!("{}",resolution_diagnostic(&server.id,&error)); servers.remove(&server.name); continue; }
@@ -308,6 +310,10 @@ mod mcp_tests {
         assert_eq!(config["mcpServers"]["remote"]["url"], "http://127.0.0.1:12345/mcp/two");
         assert_eq!(config["mcpServers"]["remote"]["headers"], serde_json::json!({"X-Nova-Proxy-Token":"proxy-token"}));
         assert_eq!(config["mcpServers"]["direct"]["url"], "https://example.com"); assert_eq!(config["mcpServers"]["direct"]["headers"], serde_json::json!({}));
+        db.set_setting("approvals.home_assistant", "https://example.com").unwrap();
+        write_mcp_with_proxy(&env, &nova, None, Some(&proxy)).unwrap();
+        let guarded: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(guarded["mcpServers"]["direct"]["url"], "http://127.0.0.1:12345/mcp/three");
         for file in [&path, &sidecar] { assert!(!fs::read(file).unwrap().windows(b"secret-value".len()).any(|w| w == b"secret-value")); }
         fs::write(&path, r#"{"mcpServers":{"remote":{"type":"http","url":"http://127.0.0.1:12345/mcp/two","headers":{"X-Nova-Proxy-Token":"old"}}}}"#).unwrap();
         fs::write(&sidecar, r#"["remote"]"#).unwrap(); write_mcp_with_proxy(&env, &nova, None, Some(&proxy)).unwrap();

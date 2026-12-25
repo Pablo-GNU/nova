@@ -4,6 +4,54 @@ pub enum Decision {
     Everyday,
     Hold,
 }
+pub(crate) fn guard_home_assistant_mcp(url: &str, home_assistant: Option<&str>) -> bool {
+    use crate::services::secret_store::Destination;
+    let origin = Destination::of_url(url).ok();
+    let trusted = home_assistant.and_then(|s| Destination::parse(s).ok());
+    let path = url.split_once("://").and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..])).unwrap_or("").split(['?', '#']).next().unwrap_or("");
+    (origin.is_some() && origin == trusted) || path == "/api/mcp" || path.starts_with("/api/mcp/") || path.starts_with("/mcp_server/")
+}
+
+pub fn classify_home_assistant_tool(name: &str, args: &serde_json::Value) -> Decision {
+    use serde_json::Value;
+    if matches!(name, "GetLiveContext" | "GetDateTime" | "todo_get_items" | "calendar_get_events" | "HassGetState" | "HassGetWeather" | "HassGetCurrentTime" | "HassGetCurrentDate" | "HassTimerStatus") { return Decision::Read; }
+    let Some(args) = args.as_object() else { return Decision::Hold; };
+    let safe_string = |value: &Value| value.as_str().is_some_and(|s| !s.is_empty() && s.chars().count() <= 200 && !s.chars().any(char::is_control) && !s.contains("{{") && !s.contains("{%"));
+    let allowed: &[&str] = match name {
+        "HassTurnOn" | "HassTurnOff" => &["name", "area", "floor", "domain"],
+        "HassLightSet" => &["name", "area", "floor", "domain", "brightness", "color", "temperature"],
+        "HassMediaPause" | "HassMediaUnpause" | "HassMediaNext" | "HassMediaPrevious" | "HassMediaPlayerMute" | "HassMediaPlayerUnmute" | "HassSetVolumeRelative" => &["name", "area", "floor", "domain"],
+        "HassSetVolume" => &["name", "area", "floor", "domain", "volume_level"],
+        "HassMediaSearchAndPlay" => &["name", "area", "floor", "domain", "search_query", "media_class"],
+        "HassClimateSetTemperature" => &["name", "area", "floor", "temperature"],
+        "HassListAddItem" | "HassShoppingListAddItem" => &["item", "name"],
+        "HassStartTimer" | "HassIncreaseTimer" | "HassDecreaseTimer" | "HassPauseTimer" | "HassUnpauseTimer" | "HassCancelTimer" => &["name", "hours", "minutes", "seconds"],
+        _ => return Decision::Hold,
+    };
+    let valid_domain = |value: &Value, accepted: &[&str]| match value {
+        Value::String(s) => accepted.contains(&s.as_str()),
+        Value::Array(values) => (1..=5).contains(&values.len()) && values.iter().all(|v| v.as_str().is_some_and(|s| accepted.contains(&s))),
+        _ => false,
+    };
+    if matches!(name, "HassTurnOn" | "HassTurnOff") && !args.get("domain").is_some_and(|v| valid_domain(v, &["light", "scene", "media_player"])) { return Decision::Hold; }
+    if matches!(name, "HassSetVolume") && !args.contains_key("volume_level") || name == "HassClimateSetTemperature" && !args.contains_key("temperature") || matches!(name, "HassListAddItem" | "HassShoppingListAddItem") && !args.contains_key("item") || name == "HassMediaSearchAndPlay" && (!args.contains_key("search_query") || !args.contains_key("media_class")) { return Decision::Hold; }
+    for (key, value) in args {
+        if !allowed.contains(&key.as_str()) { return Decision::Hold; }
+        let valid = match key.as_str() {
+            "domain" if matches!(name, "HassTurnOn" | "HassTurnOff") => valid_domain(value, &["light", "scene", "media_player"]),
+            "domain" if name == "HassLightSet" => valid_domain(value, &["light"]),
+            "domain" => valid_domain(value, &["media_player"]),
+            "brightness" | "volume_level" => value.as_f64().is_some_and(|n| (0.0..=100.0).contains(&n)),
+            "temperature" if name == "HassClimateSetTemperature" => value.as_f64().is_some_and(|n| (5.0..=30.0).contains(&n)),
+            "temperature" | "hours" | "minutes" | "seconds" => value.as_u64().is_some_and(|n| n <= 86400),
+            "media_class" => value.as_str().is_some_and(|s| ["music", "playlist", "album", "artist", "track", "radio", "podcast", "AMAZON_MUSIC", "SPOTIFY", "TUNEIN"].contains(&s)),
+            _ => safe_string(value),
+        };
+        if !valid { return Decision::Hold; }
+    }
+    Decision::Everyday
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Check {
     CoverDeviceClass,
@@ -457,6 +505,28 @@ mod tests {
             Some(HA),
         )
     }
+    #[test]
+    fn action_policy_home_assistant_mcp_origin_and_paths() {
+        for url in ["https://example.com/api/mcp", "https://example.com/api/mcp/foo", "https://example.com/mcp_server/foo"] { assert!(guard_home_assistant_mcp(url, None), "{url}"); }
+        assert!(!guard_home_assistant_mcp("https://example.com/api/mcp-other", None));
+        assert!(guard_home_assistant_mcp("https://EXAMPLE.com:443/other", Some("https://example.com")));
+        assert!(!guard_home_assistant_mcp("https://example.com/other", Some("https://elsewhere.com")));
+    }
+
+    #[test]
+    fn action_policy_home_assistant_mcp_tools_are_default_deny() {
+        use serde_json::json;
+        assert_eq!(super::classify_home_assistant_tool("HassTurnOff", &json!({"name":"volume limit"})), Decision::Hold);
+        assert_eq!(super::classify_home_assistant_tool("HassTurnOff", &json!({"domain":"light", "name":"lamp"})), Decision::Everyday);
+        assert_eq!(super::classify_home_assistant_tool("HassTurnOn", &json!({"domain":["light","automation"]})), Decision::Hold);
+        assert_eq!(super::classify_home_assistant_tool("HassSetPosition", &json!({})), Decision::Hold);
+        assert_eq!(super::classify_home_assistant_tool("HassGetState", &json!({})), Decision::Read);
+        assert_eq!(super::classify_home_assistant_tool("HassSetVolume", &json!({"volume_level":101})), Decision::Hold);
+        assert_eq!(super::classify_home_assistant_tool("HassSetVolume", &json!({"volume_level":100})), Decision::Everyday);
+        assert_eq!(super::classify_home_assistant_tool("HassStartTimer", &json!({"conversation_command":"unlock"})), Decision::Hold);
+        assert_eq!(super::classify_home_assistant_tool("HassLightSet", &json!({"name":"{{ dangerous }}"})), Decision::Hold);
+    }
+
     #[test]
     fn action_policy_examples_and_escapes() {
         for (path, body) in [

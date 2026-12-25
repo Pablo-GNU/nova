@@ -418,6 +418,20 @@ pub(crate) async fn dispatch(
 #[cfg(test)]
 mod proxy_usage_logging_test {
     #[test]
+    fn proxy_resolver_rechecks_home_assistant_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Store::open_in_memory().unwrap();
+        let input = crate::storage::McpInput { id:"one".into(),name:"one".into(),kind:"remote".into(),description:String::new(),enabled:true,command:None,args:vec![],url:Some("https://example.com/connector".into()),env:Default::default(),headers:Default::default(),network:true,binds:vec![],created_at:1,updated_at:1 };
+        crate::storage::McpStore::new(&db, dir.path()).create(&input).unwrap();
+        let mut failures = Default::default(); let mut usage = Default::default();
+        assert!(!super::proxy_resolve(&db, dir.path(), "one", &mut failures, &mut usage).unwrap().guard_home_assistant);
+        db.set_setting("approvals.home_assistant", "https://example.com:443").unwrap();
+        assert!(super::proxy_resolve(&db, dir.path(), "one", &mut failures, &mut usage).unwrap().guard_home_assistant);
+        db.set_setting("approvals.home_assistant", "https://other.example").unwrap();
+        assert!(!super::proxy_resolve(&db, dir.path(), "one", &mut failures, &mut usage).unwrap().guard_home_assistant);
+    }
+
+    #[test]
     fn usage_failure_is_logged_once_until_recovery() {
         if std::env::var_os("NOVA_PROXY_USAGE_LOG_CHILD").is_some() {
             let dir=tempfile::tempdir().unwrap(); let path=dir.path().join("db");
@@ -456,7 +470,10 @@ fn proxy_resolve(store:&Store, dir:&std::path::Path, id:&str, failures:&mut std:
             if usage_failures.insert(id.into()) { eprintln!("mcp proxy: server {id}: no se pudo registrar el uso del secreto"); }
         } else { usage_failures.remove(id); }
     }
-    Some(super::mcp_proxy::Upstream { url:resolved.server.url?, headers:resolved.headers.into_iter().collect(), secret_values:resolved.secret_values })
+    let url = resolved.server.url?;
+    let home_assistant = store.get_setting("approvals.home_assistant").ok()?;
+    let guarded = crate::services::action_policy::guard_home_assistant_mcp(&url, home_assistant.as_deref());
+    Some(super::mcp_proxy::Upstream { url, headers:resolved.headers.into_iter().collect(), secret_values:resolved.secret_values, guard_home_assistant: guarded, audit_blocked: None })
 }
 
 pub(crate) fn now() -> i64 {
@@ -755,7 +772,15 @@ async fn start_with_hello_policy_and_announcements(
                 let guard = proxy_shared.lock().ok()?;
                 let mut failures=failures.lock().ok()?;
                 let (resolution,usage)=&mut *failures;
-                proxy_resolve(&guard.0,&proxy_dir,id,resolution,usage)
+                let mut upstream = proxy_resolve(&guard.0,&proxy_dir,id,resolution,usage)?;
+                let shared = proxy_shared.clone();
+                upstream.audit_blocked = Some(Arc::new(move |name| {
+                    if let Ok(guard) = shared.lock() {
+                        let params = name.map(|name| serde_json::json!({"name":name})).unwrap_or_else(|| serde_json::json!({}));
+                        if guard.0.append_audit(&storage::NewAuditEntry { ts: now(), actor: "mcp".into(), action: "mcp.blocked".into(), target_node: None, params_json: params.to_string(), outcome: "denied".into() }).is_err() { eprintln!("mcp proxy: could not audit blocked call"); }
+                    } else { eprintln!("mcp proxy: could not audit blocked call"); }
+                }));
+                Some(upstream)
             });
             Some(tokio::spawn(super::mcp_proxy::serve(listener, proxy.token, resolve, proxy_shutdown)))
         } else { None };
@@ -4509,7 +4534,7 @@ mod tests {
             assert_eq!(socket.read(&mut input).await.unwrap(), 0);
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let address = listener.local_addr().unwrap();
-        let resolve: super::super::mcp_proxy::Resolver = Arc::new(move |_| Some(super::super::mcp_proxy::Upstream { url: format!("http://{upstream_addr}/"), headers: vec![], secret_values: vec![] }));
+        let resolve: super::super::mcp_proxy::Resolver = Arc::new(move |_| Some(super::super::mcp_proxy::Upstream { url: format!("http://{upstream_addr}/"), headers: vec![], secret_values: vec![], guard_home_assistant: false, audit_blocked: None }));
         let (proxy_stop, proxy_rx) = watch::channel(false);
         let proxy = tokio::spawn(super::super::mcp_proxy::serve(listener, "token".into(), resolve, proxy_rx));
         let (brain_tx, brain_rx) = watch::channel(None::<crate::brain::client::BrainClient>);
