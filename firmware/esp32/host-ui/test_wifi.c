@@ -1,5 +1,6 @@
 #include "ui/wifi_setup.h"
 #include "ui/wifi_view.h"
+#include "ui/comic_assets.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -96,8 +97,8 @@ static void test_spanish_lower_row(void)
     wifi_setup_init(&s);
     wifi_setup_scan_result(&s, NULL, 0);
     button(&s, WIFI_BUTTON_OTHER);
-    wifi_setup_touch(&s, WIFI_DOWN, 304, 326, &a);
-    wifi_setup_touch(&s, WIFI_UP, 304, 326, &a);
+    wifi_setup_touch(&s, WIFI_DOWN, 304, 206, &a);
+    wifi_setup_touch(&s, WIFI_UP, 304, 206, &a);
     assert(s.ssid_len == 2);
     assert(memcmp(s.ssid, "ñ", 2) == 0);
 }
@@ -171,11 +172,17 @@ static void test_keyboard_coverage(void)
 {
     wifi_setup s;
     wifi_action a;
+    wifi_rect r;
     wifi_setup_init(&s);
+    s.screen = WIFI_PASSWORD;
+    assert(wifi_setup_field_rect(&s, &r) && r.y == 48 && r.h == 48);
+    assert(wifi_setup_button_rect(&s, WIFI_BUTTON_SHOW, &r) && r.y == 48 && r.h == 48);
+    assert(wifi_setup_button_rect(&s, WIFI_BUTTON_CANCEL, &r) && r.y == 332 && r.h == 48);
+    assert(wifi_setup_button_rect(&s, WIFI_BUTTON_CONFIRM, &r) && r.y == 332 && r.h == 48);
     s.screen = WIFI_NAME;
     for (unsigned page = 0; page < 6; page++) {
         set_page(&s, page);
-        for (int y = 260; y < 436; y++) {
+        for (int y = 134; y < 326; y++) {
             for (int x = 0; x < 320; x++) {
                 wifi_setup_touch(&s, WIFI_DOWN, x, y, &a);
                 assert(s.pressed >= 200 && s.pressed < 232);
@@ -195,6 +202,7 @@ static void test_keyboard_glyphs(void)
         set_page(&s, page);
         for (size_t i = 0; i < wifi_setup_key_count(&s); i++) {
             assert(wifi_setup_key_at(&s, i, &k));
+            assert(k.rect.w >= 32 && k.rect.h >= 44);
             if (k.kind != WIFI_KEY_CHAR) {
                 continue;
             }
@@ -210,6 +218,11 @@ static void test_keyboard_glyphs(void)
             while (*p) {
                 cp = (cp << 6) | (*p++ & 63);
             }
+            int found = 0;
+            for (unsigned g = 0; g < comic_font_key.count; g++) {
+                found |= comic_font_key.glyphs[g].codepoint == cp;
+            }
+            assert(found);
             for (int f = UI_FONT_16; f <= UI_FONT_32; f++) {
                 if (cp != '?') {
                     assert(ui_glyph((ui_font)f, cp) != ui_glyph((ui_font)f, '?'));

@@ -4,12 +4,13 @@
 #include <string.h>
 
 static uint16_t pixels[320 * 480];
+static int gentleman;
 
 static int frame(const wifi_setup *s)
 {
     ui_canvas c;
     ui_canvas_init(&c, pixels);
-    wifi_view_draw(&c, s, 0);
+    wifi_view_draw_themed(&c, s, 0, gentleman);
     for (size_t i = 0; i < 320 * 480; i++) {
         unsigned v = pixels[i];
         unsigned char rgb[3] = {
@@ -36,6 +37,25 @@ int main(int argc, char **argv)
     };
     wifi_setup s;
     wifi_setup_init(&s);
+    if (argc == 2 && !strcmp(argv[1], "gentle")) {
+        gentleman = 1;
+        s.screen = WIFI_LIST;
+        s.count = 1;
+        memcpy(s.aps[0].ssid, "Casa", 4);
+        s.aps[0].ssid_len = 4;
+        s.aps[0].rssi = -50;
+        s.aps[0].security = WIFI_SECURED;
+        if (!frame(&s)) {
+            return 1;
+        }
+        s.screen = WIFI_PASSWORD;
+        name(&s, "Casa");
+        if (!frame(&s)) {
+            return 1;
+        }
+        s.screen = WIFI_ERROR;
+        return frame(&s) ? 0 : 1;
+    }
     if (argc == 2 && !strcmp(argv[1], "keyboard")) {
         s.screen = WIFI_PASSWORD;
         name(&s, "Casa");

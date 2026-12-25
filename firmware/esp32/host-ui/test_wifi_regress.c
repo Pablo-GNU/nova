@@ -111,7 +111,7 @@ static void test_qwerty(void)
     check(wifi_setup_key_at(&s, 0, &k) && !strcmp(k.text, "q"), "QWERTY first key");
     check(wifi_setup_key_at(&s, 10, &k) && !strcmp(k.text, "a") && k.rect.x == 0,
           "Spanish QWERTY aligned second row");
-    check(wifi_setup_key_at(&s, 20, &k) && k.kind == WIFI_KEY_SHIFT && k.rect.w == 48,
+    check(wifi_setup_key_at(&s, 20, &k) && k.kind == WIFI_KEY_SHIFT && k.rect.w == 32,
           "QWERTY shift position");
     tap(&s, k.rect);
     check(s.page == 1 && wifi_setup_key_at(&s, 0, &k) && !strcmp(k.text, "Q"),

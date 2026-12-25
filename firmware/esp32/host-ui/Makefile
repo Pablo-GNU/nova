@@ -18,10 +18,15 @@ build/test_comic_draw: test_comic_draw.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
 	mkdir -p build
 	$(CC) $(CFLAGS) $(COMIC_CFLAGS) test_comic_draw.c $(COMIC) $(UI) -o $@
 
-WIFI = ../components/ui/wifi_setup.c ../components/ui/wifi_view.c
+WIFI = ../components/ui/wifi_setup.c ../components/ui/wifi_view.c ../components/ui/comic_draw.c ../components/ui/assets/comic_fonts.c ../components/ui/assets/comic_icons.c
 WIFI_HEADERS = ../components/ui/include/ui/wifi_setup.h ../components/ui/include/ui/wifi_view.h
 
-test: build/test_comic_view build/test_comic_draw build/test_boot_button build/test_voice_status build/test_voice_play build/test_audio_io_policy build/test_voice_view build/test_audio_buf build/test_screen_policy build/test_bound_record build/test_pair_policy build/test_lan build/test_pair_view build/test_record build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+build/test_settings_view: test_settings_view.c ../components/ui/settings_view.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
+	mkdir -p build
+	$(CC) $(CFLAGS) $(COMIC_CFLAGS) test_settings_view.c ../components/ui/settings_view.c $(COMIC) $(UI) -o $@
+
+test: build/test_settings_view build/test_comic_view build/test_comic_draw build/test_boot_button build/test_voice_status build/test_voice_play build/test_audio_io_policy build/test_voice_view build/test_audio_buf build/test_screen_policy build/test_bound_record build/test_pair_policy build/test_lan build/test_pair_view build/test_record build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+	./build/test_settings_view
 	./build/test_comic_view
 	./build/test_comic_draw
 	./build/test_boot_button
@@ -120,6 +125,10 @@ build/test_draw: test_draw.c $(UI) $(HEADERS)
 	mkdir -p build
 	$(CC) $(CFLAGS) test_draw.c $(UI) -o $@
 
+build/settings_shots: settings_shots.c ../components/ui/settings_view.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
+	mkdir -p build
+	$(CC) $(CFLAGS) $(COMIC_CFLAGS) settings_shots.c ../components/ui/settings_view.c $(COMIC) $(UI) -o $@
+
 build/comic_shots: comic_shots.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
 	mkdir -p build
 	$(CC) $(CFLAGS) $(COMIC_CFLAGS) comic_shots.c $(COMIC) $(UI) -o $@
@@ -144,7 +153,9 @@ build/voice_shots: voice_shots.c $(UI) ../components/ui/voice_view.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $^ -o $@
 
-shots: build/comic_shots build/shots build/wifi_shots build/idle_shots build/pair_shots build/voice_shots
+shots: build/settings_shots build/comic_shots build/shots build/wifi_shots build/idle_shots build/pair_shots build/voice_shots
 	python3 -I png.py
 	python3 -I wifi_keyboard_shots.py
+	python3 -I wifi_comic_sheet.py
 	python3 -I comic_shots.py
+	python3 -I settings_shots.py

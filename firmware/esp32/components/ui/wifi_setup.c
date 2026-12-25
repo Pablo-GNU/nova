@@ -136,7 +136,7 @@ int wifi_setup_can_confirm(const wifi_setup *s)
 int wifi_setup_field_rect(const wifi_setup *s, wifi_rect *r)
 {
     if (s->screen != WIFI_NAME && s->screen != WIFI_PASSWORD) return 0;
-    *r = (wifi_rect){0, 60, s->screen == WIFI_PASSWORD ? 240 : 320, 48};
+    *r = (wifi_rect){0, 48, s->screen == WIFI_PASSWORD ? 230 : 320, 48};
     return 1;
 }
 
@@ -188,15 +188,15 @@ int wifi_setup_button_rect(const wifi_setup *s, wifi_button b, wifi_rect *r)
         return wifi_setup_row_rect(s, s->count, r);
     case WIFI_BUTTON_SHOW:
         ok = s->screen == WIFI_PASSWORD;
-        v = (wifi_rect){240, 60, 80, 48};
+        v = (wifi_rect){230, 48, 90, 48};
         break;
     case WIFI_BUTTON_CANCEL:
         ok = s->screen == WIFI_PASSWORD || s->screen == WIFI_NAME;
-        v = (wifi_rect){0, 200, 150, 48};
+        v = (wifi_rect){0, 332, 160, 48};
         break;
     case WIFI_BUTTON_CONFIRM:
         ok = s->screen == WIFI_PASSWORD || s->screen == WIFI_NAME;
-        v = (wifi_rect){160, 200, 160, 48};
+        v = (wifi_rect){160, 332, 160, 48};
         break;
     case WIFI_BUTTON_RETRY:
         ok = s->screen == WIFI_ERROR;
@@ -266,32 +266,32 @@ int wifi_setup_key_at(const wifi_setup *s, size_t i, wifi_key *k)
     }
     memset(k, 0, sizeof *k);
     if (i < 10) {
-        k->rect = (wifi_rect){(int)i * 32, 260, 32, 44};
+        k->rect = (wifi_rect){(int)i * 32, 134, 32, 48};
     } else if (i < 20) {
-        k->rect = (wifi_rect){(int)(i - 10) * 32, 304, 32, 44};
+        k->rect = (wifi_rect){(int)(i - 10) * 32, 182, 32, 48};
     } else if (i == 20) {
-        k->rect = (wifi_rect){0, 348, 48, 44};
+        k->rect = (wifi_rect){0, 230, 32, 48};
         k->kind = WIFI_KEY_SHIFT;
         k->page = s->page ^ 1u;
         return 1;
     } else if (i < 28) {
-        k->rect = (wifi_rect){48 + (int)(i - 21) * 32, 348, 32, 44};
+        k->rect = (wifi_rect){32 + (int)(i - 21) * 32, 230, 32, 48};
     } else if (i == 28) {
-        k->rect = (wifi_rect){272, 348, 48, 44};
+        k->rect = (wifi_rect){256, 230, 64, 48};
         k->kind = WIFI_KEY_DELETE;
         return 1;
     } else if (i == 29) {
-        k->rect = (wifi_rect){0, 392, 80, 44};
+        k->rect = (wifi_rect){0, 278, 64, 48};
         k->kind = WIFI_KEY_MODE;
         k->page = s->page < PAGE_SYMBOLS ? PAGE_SYMBOLS : s->letter_page;
         return 1;
     } else if (i == 30) {
-        k->rect = (wifi_rect){80, 392, 176, 44};
+        k->rect = (wifi_rect){64, 278, 192, 48};
         k->kind = WIFI_KEY_SPACE;
         memcpy(k->text, " ", 2);
         return 1;
     } else {
-        k->rect = (wifi_rect){256, 392, 64, 44};
+        k->rect = (wifi_rect){256, 278, 64, 48};
         if (s->page == PAGE_SYMBOLS || s->page == PAGE_MORE) {
             k->kind = WIFI_KEY_CHAR;
             memcpy(k->text, ".", 2);
