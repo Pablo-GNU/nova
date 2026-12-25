@@ -43,6 +43,14 @@ Verify the chip and image before writing; do not burn eFuses. Flashing overwrite
 4. The board displays `Emparejada` and its node ID. Tap `Aceptar` or wait ten seconds.
    `Cambiar wifi` remains available to select another network.
 
+## Display
+
+GPIO41 controls the display backlight. LEDC low-speed timer 0 and channel 0 drive it
+at 20 kHz from the crystal clock, with a 10-bit squared brightness curve. The backlight
+stays off until the first frame is flushed. PWM dims the backlight; display sleep is a
+separate operation and callers should redraw after wake. Screen power policy is not yet
+connected to the application, so automatic dimming and sleep are not active yet.
+
 ## Audio
 
 The ES8311 codec is at I²C `0x18` on the shared touch bus, SDA38/SCL39. Audio uses

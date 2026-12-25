@@ -1,6 +1,7 @@
 #include "panel.h"
 #include <string.h>
 #include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
 #include "esp_check.h"
@@ -80,6 +81,7 @@ static const init_cmd init_table[] = {
 
 static spi_device_handle_t lcd;
 static uint8_t *dma;
+static bool first_image;
 
 static esp_err_t command(uint8_t cmd, const void *data, size_t length)
 {
@@ -99,6 +101,24 @@ esp_err_t panel_init(void)
     gpio_config_t c = {.pin_bit_mask = 1ULL << 41, .mode = GPIO_MODE_OUTPUT};
     ESP_RETURN_ON_ERROR(gpio_config(&c), "panel", "backlight");
     ESP_RETURN_ON_ERROR(gpio_set_level(41, 0), "panel", "backlight off");
+    ledc_timer_config_t timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_10_BIT,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = 20000,
+        .clk_cfg = LEDC_USE_XTAL_CLK,
+    };
+    ESP_RETURN_ON_ERROR(ledc_timer_config(&timer), "panel", "backlight timer");
+    ledc_channel_config_t channel = {
+        .gpio_num = 41,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = 0,
+    };
+    ESP_RETURN_ON_ERROR(ledc_channel_config(&channel), "panel", "backlight channel");
+    ESP_RETURN_ON_ERROR(panel_backlight(0), "panel", "backlight off");
+    first_image = false;
     spi_bus_config_t b = {
         .data0_io_num = 11, .data1_io_num = 13, .data2_io_num = 14,
         .data3_io_num = 9, .sclk_io_num = 12, .max_transfer_sz = 2560,
@@ -117,7 +137,38 @@ esp_err_t panel_init(void)
                                     init_table[i].len), "panel", "init");
         if (init_table[i].delay_ms) vTaskDelay(pdMS_TO_TICKS(init_table[i].delay_ms));
     }
-    return gpio_set_level(41, 1);
+    return ESP_OK;
+}
+
+esp_err_t panel_backlight(unsigned percent)
+{
+    if (percent > 100) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (percent == 0) {
+        return ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
+    }
+    uint32_t duty = (percent * percent * 1023U + 5000U) / 10000U;
+    if (duty == 0) {
+        duty = 1;
+    }
+    ESP_RETURN_ON_ERROR(ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty),
+                        "panel", "backlight duty");
+    return ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+}
+
+esp_err_t panel_sleep(int on)
+{
+    if (!lcd) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (on) {
+        ESP_RETURN_ON_ERROR(command(0x28, NULL, 0), "panel", "display off");
+        return command(0x10, NULL, 0);
+    }
+    ESP_RETURN_ON_ERROR(command(0x11, NULL, 0), "panel", "sleep out");
+    vTaskDelay(pdMS_TO_TICKS(120) + 1);
+    return command(0x29, NULL, 0);
 }
 
 esp_err_t panel_flush(ui_canvas *canvas)
@@ -151,5 +202,9 @@ esp_err_t panel_flush(ui_canvas *canvas)
         ESP_RETURN_ON_ERROR(spi_device_polling_transmit(lcd, &t.base), "panel", "flush");
     }
     canvas->dirty_count = 0;
+    if (!first_image) {
+        ESP_RETURN_ON_ERROR(panel_backlight(100), "panel", "backlight on");
+        first_image = true;
+    }
     return ESP_OK;
 }
