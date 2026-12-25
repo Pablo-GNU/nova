@@ -2,15 +2,23 @@ SHELL = /bin/bash
 CC = gcc
 CFLAGS = -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-omit-frame-pointer
 CJSON_DIR ?= ../../../target/esp-spike/esp-idf/components/json/cJSON
+WOLFSSL_DIR ?= ../../../target/esp-spike/wolfssl
+WOLFSSL_BUILD ?= ../../../target/esp-spike/build
 INCLUDES = -I../components/nova/include -I$(CJSON_DIR)
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 export CARGO_BUILD_JOBS = 2
 
 .PHONY: test interop
 
-test: build/test build/test_parse
+test: build/test build/test_parse build/test_identity
 	./build/test
 	./build/test_parse
+	./build/test_identity
+
+build/test_identity: test_identity.c ../components/nova/identity.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
+		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -o $@
 
 build/test_parse: test_parse.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
 	mkdir -p build

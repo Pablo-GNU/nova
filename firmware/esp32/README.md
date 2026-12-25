@@ -4,6 +4,8 @@ The C11 frame codec, message builders, parser and bounded chunk reader are in
 `components/nova`. Builders use caller-owned buffers; capacities include the
 terminating NUL and returned lengths exclude it. ULIDs use caller entropy.
 The reader uses caller-owned storage and drains oversized messages.
+The portable identity module generates ML-DSA-87 keys, SPKI fingerprints and CSRs.
+On ESP32, enable radio or bootloader entropy before initializing the identity RNG.
 
 Run Linux sanitizer checks with `make -C firmware/esp32/host test` and verify
 C messages with nova-proto using `make -C firmware/esp32/host interop`.
