@@ -174,9 +174,31 @@ async fn handle_inner(req: Request<Incoming>, ctx: Arc<Ctx>) -> Response<ProxyBo
     let oversized = Arc::new(AtomicBool::new(false));
     let body: ProxyBody = if (upstream.guard_home_assistant || untrusted_user) && parts.method == Method::POST {
         let mut types = parts.headers.get_all(hyper::header::CONTENT_TYPE).iter();
-        let content_type_ok = types.next().and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(';').next().is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))) && types.next().is_none();
+        let content_type_ok = types.next().and_then(|v| v.to_str().ok()).is_some_and(|v| {
+            let mut parts = v.split(';');
+            parts.next().is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
+                && parts.all(|part| {
+                    let Some((name, value)) = part.trim().split_once('=') else { return false; };
+                    if !name.trim().eq_ignore_ascii_case("charset") { return true; }
+                    let value = value.trim();
+                    let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+                        .unwrap_or(value);
+                    value.eq_ignore_ascii_case("utf-8")
+                })
+        }) && types.next().is_none();
         if parts.headers.contains_key(hyper::header::TRANSFER_ENCODING) || !content_type_ok { audit_untrusted(); return fixed(StatusCode::BAD_REQUEST, "invalid request"); }
-        let bytes = match Limited::new(body, 1024 * 1024).collect().await { Ok(body) => body.to_bytes(), Err(_) => { audit_untrusted(); return fixed(StatusCode::PAYLOAD_TOO_LARGE, "request too large"); } };
+        let bytes = match tokio::time::timeout(ctx.header_timeout,
+            Limited::new(body, 1024 * 1024).collect()).await {
+            Ok(Ok(body)) => body.to_bytes(),
+            Ok(Err(_)) => {
+                audit_untrusted();
+                return fixed(StatusCode::PAYLOAD_TOO_LARGE, "request too large");
+            }
+            Err(_) => {
+                audit_untrusted();
+                return fixed(StatusCode::REQUEST_TIMEOUT, "request timed out");
+            }
+        };
         let Some(value) = unique_json(&bytes) else { audit_untrusted(); return fixed(StatusCode::BAD_REQUEST, "invalid request"); };
         let Some(object) = value.as_object() else { audit_untrusted(); return fixed(StatusCode::BAD_REQUEST, "invalid request"); };
         match object.get("method") {
@@ -303,6 +325,90 @@ mod tests {
             let mut data = Vec::new(); socket.read_to_end(&mut data).await.unwrap(); String::from_utf8_lossy(&data).into_owned()
         }).await.expect("request timed out")
     }
+    #[tokio::test]
+    async fn proxy_guard_rejects_non_utf8_charset_and_audits() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let remote = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = upstream.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+            }
+        });
+        for guarded in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let audits = Arc::new(Mutex::new(Vec::new()));
+            let seen = audits.clone();
+            let resolve: Resolver = Arc::new(move |_| {
+                let seen = seen.clone();
+                Some(Upstream { url: format!("http://{upstream_addr}/"), headers: vec![],
+                    secret_values: vec![], guard_home_assistant: guarded,
+                    audit_blocked: Some(Arc::new(move |name| {
+                        seen.lock().unwrap().push(name.map(str::to_owned));
+                    })) })
+            });
+            let (stop, rx) = watch::channel(false);
+            let server = tokio::spawn(serve_with_timeout_and_trust(listener, "token".into(),
+                resolve, rx, Duration::from_secs(2), Arc::new(|| false)));
+            for (content_type, status) in [
+                ("application/json; charset=iso-8859-1", "400"),
+                ("application/json; CHARSET=\"UTF-16\"", "400"),
+                ("application/json; charset=utf-8", "200"),
+                ("application/json; CHARSET=\"UtF-8\"", "200"),
+                ("application/json", "200"),
+            ] {
+                let body = br#"{"method":"ping"}"#;
+                let request = format!("POST /mcp/a HTTP/1.1\r\nHost: local\r\n\
+                    X-Nova-Proxy-Token: token\r\nContent-Type: {content_type}\r\n\
+                    Content-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(),
+                    std::str::from_utf8(body).unwrap());
+                let response = raw_request(addr, request.as_bytes()).await;
+                assert!(response.starts_with(&format!("HTTP/1.1 {status}")), "{response}");
+            }
+            assert_eq!(&*audits.lock().unwrap(), &[None, None]);
+            stop.send(true).unwrap();
+            server.await.unwrap();
+        }
+        remote.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_guard_times_out_incomplete_body_and_audits() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for guarded in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let audits = Arc::new(Mutex::new(Vec::new()));
+            let seen = audits.clone();
+            let resolve: Resolver = Arc::new(move |_| {
+                let seen = seen.clone();
+                Some(Upstream { url: "http://127.0.0.1:1/".into(), headers: vec![],
+                    secret_values: vec![], guard_home_assistant: guarded,
+                    audit_blocked: Some(Arc::new(move |name| {
+                        seen.lock().unwrap().push(name.map(str::to_owned));
+                    })) })
+            });
+            let (stop, rx) = watch::channel(false);
+            let server = tokio::spawn(serve_with_timeout_and_trust(listener, "token".into(),
+                resolve, rx, Duration::from_millis(100), Arc::new(|| false)));
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            socket.write_all(b"POST /mcp/a HTTP/1.1\r\nHost: local\r\n\
+                X-Nova-Proxy-Token: token\r\nContent-Type: application/json\r\n\
+                Content-Length: 100\r\nConnection: close\r\n\r\n{").await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut response))
+                .await.expect("body timeout").unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 408"));
+            assert_eq!(&*audits.lock().unwrap(), &[None]);
+            stop.send(true).unwrap();
+            server.await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn proxy_untrusted_user_tools_refused_and_trusted_streams() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

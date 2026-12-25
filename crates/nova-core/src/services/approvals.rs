@@ -6,6 +6,22 @@ pub fn may_approve(store: &Store, node_id: &str) -> bool {
         && matches!(store.get_setting(&format!("approvals.device.{node_id}")), Ok(Some(value)) if value == "1")
 }
 
+pub(crate) fn origin_still_trusted(store: &Store, origin: &super::turn_origin::TurnOrigin) -> bool {
+    origin.trusted && (origin.actor_id == "operator" || may_approve(store, &origin.actor_id))
+}
+
+pub(crate) fn effective_origin(
+    client: Option<&crate::brain::client::BrainClient>,
+    shared: &crate::daemon::serve::Shared,
+) -> super::turn_origin::TurnOrigin {
+    let mut origin = client.map(|client| client.effective_origin()).unwrap_or_else(|| {
+        super::turn_origin::TurnOrigin { actor_id: "unknown".into(), trusted: false }
+    });
+    origin.trusted = shared.lock().ok()
+        .is_some_and(|guard| origin_still_trusted(&guard.0, &origin));
+    origin
+}
+
 pub fn refuse_unless_approver(store: &Store, node_id: &str) -> Result<(), super::ServiceError> {
     if may_approve(store, node_id) {
         Ok(())

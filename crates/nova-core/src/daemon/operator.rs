@@ -344,10 +344,11 @@ pub(super) mod server {
                             let _ = write_json(&mut writer, &serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"forbidden","message":"operation not allowed on brain socket"}})).await;
                             break;
                         }
-                        let origin = brain_override.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                            .or_else(|| brain.borrow().clone())
-                            .map(|client| client.effective_origin())
-                            .unwrap_or_else(|| crate::services::turn_origin::TurnOrigin { actor_id: "unknown".into(), trusted: false });
+                        let client = brain_override.lock().unwrap_or_else(|e| e.into_inner())
+                            .clone().or_else(|| brain.borrow().clone());
+                        let origin = crate::services::approvals::effective_origin(
+                            client.as_ref(), &shared,
+                        );
                         let op_name = value.get("op").and_then(Value::as_str).unwrap_or("");
                         let action = value.get("action").and_then(Value::as_str);
                         if !crate::services::turn_origin::brain_operation_allowed(op_name, action, origin.trusted) {
@@ -397,7 +398,16 @@ pub(super) mod server {
                             (Ok(executable), Ok(args)) => {
                                 if let Ok(guard)=shared.lock() { record_local_secret_usage(&guard.0,&state_dir,&server_view); }
                                 let watch = brain.clone(); let client_override = brain_override.clone();
-                                let trusted = Arc::new(move || matches!(access, Access::Full) || client_override.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| watch.borrow().clone()).is_some_and(|client| client.effective_origin().trusted));
+                                let trust_shared = shared.clone();
+                                let trusted = Arc::new(move || {
+                                    if matches!(access, Access::Full) { return true; }
+                                    let client = client_override.lock()
+                                        .unwrap_or_else(|e| e.into_inner()).clone()
+                                        .or_else(|| watch.borrow().clone());
+                                    crate::services::approvals::effective_origin(
+                                        client.as_ref(), &trust_shared,
+                                    ).trusted
+                                });
                                 let audit_shared = shared.clone();
                                 let audit = Arc::new(move |name: Option<&str>| super::super::serve::audit_mcp_blocked(&audit_shared, name));
                                 match super::super::mcp_relay::relay_filtered(&executable, &args, &mut reader, &mut writer, shutdown.clone(), &id, trusted, audit).await {
