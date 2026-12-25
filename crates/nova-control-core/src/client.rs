@@ -166,6 +166,30 @@ fn route_turn_event(envelope: &Envelope, pending: &mut HashMap<String, Reply>, t
     }
 }
 
+fn route_quiet(
+    envelope: &Envelope,
+    tx: &broadcast::Sender<nova_proto::ControlQuietChanged>,
+) -> bool {
+    if let Message::ControlQuietChanged(change) = &envelope.message {
+        if envelope.r#ref.is_none() && envelope.refusal().is_none() {
+            let _ = tx.send(change.clone());
+        }
+        return true;
+    }
+    false
+}
+
+fn quiet_unsupported(message: &Message, minor: u64) -> bool {
+    minor < nova_proto::QUIET_MINOR
+        && matches!(
+            message,
+            Message::ControlQuietGet(_)
+                | Message::ControlQuietSetManual(_)
+                | Message::ControlQuietScheduleSave(_)
+                | Message::ControlQuietScheduleRemove(_)
+        )
+}
+
 fn route_style(envelope: &Envelope, tx: &broadcast::Sender<nova_proto::ControlStyleChanged>) -> bool {
     if let Message::ControlStyleChanged(change) = &envelope.message {
         if envelope.r#ref.is_none() && envelope.refusal().is_none() { let _ = tx.send(change.clone()); }
@@ -410,6 +434,7 @@ pub struct ControlClient {
     conversation: broadcast::Sender<nova_proto::ControlConversationChanged>,
     settings: broadcast::Sender<nova_proto::ControlSettingsChanged>,
     style: broadcast::Sender<nova_proto::ControlStyleChanged>,
+    quiet: broadcast::Sender<nova_proto::ControlQuietChanged>,
     brain_model: broadcast::Sender<nova_proto::ControlBrainModel>,
     presence: mpsc::Sender<bool>,
     voice: broadcast::Sender<VoiceEvent>,
@@ -491,6 +516,7 @@ impl ControlClient {
         let (conversation, _) = broadcast::channel(64);
         let (settings, _) = broadcast::channel(64);
         let (style, _) = broadcast::channel(64);
+        let (quiet, _) = broadcast::channel(64);
         let (brain_model, _) = broadcast::channel(64);
         let (presence, presence_rx) = mpsc::channel(64);
         let (voice, _) = broadcast::channel(256);
@@ -507,7 +533,7 @@ impl ControlClient {
             cancel_rx,
             state_tx,
             receiver,
-            (attention.clone(), desktop_tx, schedule_tx, email_tx, mcp_tx, secrets_tx, outgoing.clone(), chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), style.clone(), brain_model.clone(), presence_rx, voice.clone(), voice_rx, voice_epoch_tx),
+            (attention.clone(), desktop_tx, schedule_tx, email_tx, mcp_tx, secrets_tx, outgoing.clone(), chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), style.clone(), quiet.clone(), brain_model.clone(), presence_rx, voice.clone(), voice_rx, voice_epoch_tx),
         ));
         Ok(Self {
             device_id,
@@ -528,6 +554,7 @@ impl ControlClient {
             conversation,
             settings,
             style,
+            quiet,
             brain_model,
             presence,
             voice,
@@ -676,6 +703,61 @@ impl ControlClient {
             if let Message::ControlBrainModelResult(result) = reply { return Ok(result); }
         }
         Err(ClientError::Protocol("unexpected brain model reply".into()))
+    }
+
+    /// Read the do not disturb state of this device.
+    pub async fn quiet_get(&self) -> Result<nova_proto::QuietSnapshot, ClientError> {
+        self.quiet_request(Message::ControlQuietGet(nova_proto::ControlQuietGet {})).await
+    }
+
+    /// Set manual quiet mode for the selected targets.
+    pub async fn quiet_set(
+        &self,
+        targets: Vec<nova_proto::QuietTarget>,
+        on: bool,
+    ) -> Result<nova_proto::QuietSnapshot, ClientError> {
+        self.quiet_request(Message::ControlQuietSetManual(nova_proto::ControlQuietSetManual {
+            targets,
+            on,
+        })).await
+    }
+
+    /// Save a quiet schedule.
+    pub async fn quiet_schedule_save(
+        &self,
+        schedule: nova_proto::QuietScheduleWire,
+    ) -> Result<nova_proto::QuietSnapshot, ClientError> {
+        self.quiet_request(Message::ControlQuietScheduleSave(
+            nova_proto::ControlQuietScheduleSave { schedule },
+        )).await
+    }
+
+    /// Remove a quiet schedule by its stable ID.
+    pub async fn quiet_schedule_remove(
+        &self,
+        id: String,
+    ) -> Result<nova_proto::QuietSnapshot, ClientError> {
+        self.quiet_request(Message::ControlQuietScheduleRemove(
+            nova_proto::ControlQuietScheduleRemove { id },
+        )).await
+    }
+
+    async fn quiet_request(
+        &self,
+        message: Message,
+    ) -> Result<nova_proto::QuietSnapshot, ClientError> {
+        if let Some(code) = Envelope::new("", "", None, message.clone()).refusal() {
+            return Err(refusal_error(code));
+        }
+        match self.request(message).await? {
+            Message::ControlQuietResult(result) if !result.ok => Err(ClientError::Core {
+                code: result.code.unwrap_or_else(|| "unknown".into()),
+                message: result.message.unwrap_or_default(),
+            }),
+            Message::ControlQuietResult(result) => result.snapshot
+                .ok_or_else(|| ClientError::Protocol("unexpected quiet reply".into())),
+            _ => Err(ClientError::Protocol("unexpected quiet reply".into())),
+        }
     }
 
     /// Read the core-wide avatar style.
@@ -1112,6 +1194,11 @@ impl ControlClient {
     /// Subscribe to unsolicited brain model changes.
     pub fn subscribe_brain_model(&self) -> broadcast::Receiver<nova_proto::ControlBrainModel> {
         self.brain_model.subscribe()
+    }
+
+    /// Subscribe to unsolicited quiet state changes.
+    pub fn subscribe_quiet(&self) -> broadcast::Receiver<nova_proto::ControlQuietChanged> {
+        self.quiet.subscribe()
     }
 
     pub fn subscribe_style(&self) -> broadcast::Receiver<nova_proto::ControlStyleChanged> {
@@ -1638,6 +1725,7 @@ async fn run(
         broadcast::Sender<nova_proto::ControlConversationChanged>,
         broadcast::Sender<nova_proto::ControlSettingsChanged>,
         broadcast::Sender<nova_proto::ControlStyleChanged>,
+        broadcast::Sender<nova_proto::ControlQuietChanged>,
         broadcast::Sender<nova_proto::ControlBrainModel>,
         mpsc::Receiver<bool>,
         broadcast::Sender<VoiceEvent>,
@@ -1645,7 +1733,7 @@ async fn run(
         watch::Sender<Option<u64>>,
     ),
 ) {
-    let (attention, desktop, schedule, email, mcp, secrets, outgoing, chat_push, turns, conversation, settings, style, brain_model, mut presence_rx, voice, mut voice_rx, voice_epoch) = channels;
+    let (attention, desktop, schedule, email, mcp, secrets, outgoing, chat_push, turns, conversation, settings, style, quiet, brain_model, mut presence_rx, voice, mut voice_rx, voice_epoch) = channels;
     let mut epoch = 0u64;
     let mut attempt = 0u32;
     loop {
@@ -1817,6 +1905,12 @@ async fn run(
                         req = rx.recv() => match req {
                             None => { renewer.disconnected(renewal_now()); return; },
                             Some(req) if req.reply.is_closed() => {},
+                            Some(req) if quiet_unsupported(&req.message, accepted_minor) => {
+                                req.reply.fail(ClientError::Core {
+                                    code: "unsupported".into(),
+                                    message: "quiet requires protocol minor 15".into(),
+                                });
+                            },
                             Some(req) if accepted_minor < nova_proto::SECRETS_MINOR && matches!(req.message, Message::ControlSecretList(_) | Message::ControlSecretUpsert(_) | Message::ControlSecretDelete(_)) => {
                                 req.reply.fail(ClientError::SecretsUnsupported);
                             },
@@ -2008,6 +2102,7 @@ async fn run(
                                 if route_voice(&env, &voice, &mut speak_stream, &mut voice_refs) { continue; }
                                 if route_settings(&env, &settings) { continue; }
                                 if route_style(&env, &style) { continue; }
+                                if route_quiet(&env, &quiet) { continue; }
                                 if route_brain_model(&env, &brain_model) { continue; }
                                 if let Message::ControlConversationChanged(change) = &env.message {
                                     if env.r#ref.is_none() && env.refusal().is_none() { let _ = conversation.send(change.clone()); }
@@ -2292,7 +2387,7 @@ mod tests {
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
         let (turns, mut events) = broadcast::channel(4);
-        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, mcp: watch::channel(vec![]).1, secrets: watch::channel(SecretSnapshot::default()).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, style: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, mcp: watch::channel(vec![]).1, secrets: watch::channel(SecretSnapshot::default()).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, style: broadcast::channel(1).0, quiet: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let mut stream = client.ask_with_turns("hello", None).await;
         let request = rx.recv().await.unwrap();
         let id = request.id.unwrap();
@@ -2324,7 +2419,7 @@ mod tests {
             chat_push: broadcast::channel(1).0,
             turns: broadcast::channel(1).0,
             conversation: broadcast::channel(1).0,
-            settings: broadcast::channel(1).0, style: broadcast::channel(1).0, brain_model: broadcast::channel(1).0,
+            settings: broadcast::channel(1).0, style: broadcast::channel(1).0, quiet: broadcast::channel(1).0, brain_model: broadcast::channel(1).0,
             presence: mpsc::channel(1).0,
             voice: broadcast::channel(1).0,
             voice_cmds: mpsc::channel(1).0,
@@ -2456,6 +2551,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quiet_requests_and_push_routing() {
+        use nova_proto::*;
+        let (client, mut requests, _) = chat_test_client();
+        let snapshot = QuietSnapshot {
+            version: 1,
+            tz: "Europe/Madrid".into(),
+            schedules: vec![],
+            manual: vec![],
+            skips: vec![],
+            state: QuietState {
+                active: false,
+                source: QuietSource::None,
+                schedule_name: None,
+                until_ms: None,
+            },
+            revision: 1,
+        };
+        let schedule = QuietScheduleWire {
+            id: "stable".into(),
+            name: "Noche".into(),
+            days: vec![1, 3],
+            start: "00:00".into(),
+            end: "07:30".into(),
+            devices: vec![QuietTarget::Kind(QuietKind::Phone)],
+            enabled: true,
+        };
+        let targets = vec![QuietTarget::Device("phone".into())];
+        let mut changes = client.subscribe_quiet();
+        let push = Envelope::new("push", "core", None, Message::ControlQuietChanged(
+            ControlQuietChanged { snapshot: snapshot.clone() },
+        ));
+        assert!(route_quiet(&push, &client.quiet));
+        assert_eq!(changes.recv().await.unwrap().snapshot, snapshot);
+        let referenced = Envelope::new("push", "core", Some("ref".into()), push.message.clone());
+        assert!(route_quiet(&referenced, &client.quiet));
+        assert!(changes.try_recv().is_err());
+        let expected = vec![
+            Message::ControlQuietGet(ControlQuietGet {}),
+            Message::ControlQuietSetManual(ControlQuietSetManual {
+                targets: targets.clone(),
+                on: true,
+            }),
+            Message::ControlQuietScheduleSave(ControlQuietScheduleSave {
+                schedule: schedule.clone(),
+            }),
+            Message::ControlQuietScheduleRemove(ControlQuietScheduleRemove { id: "stable".into() }),
+            Message::ControlQuietGet(ControlQuietGet {}),
+            Message::ControlQuietGet(ControlQuietGet {}),
+        ];
+        let server = async {
+            for (index, message) in expected.into_iter().enumerate() {
+                let request = requests.recv().await.unwrap();
+                assert_eq!(request.message, message);
+                let Reply::Single(tx) = request.reply else { panic!() };
+                let reply = match index {
+                    4 => Message::ControlQuietResult(ControlQuietResult {
+                        ok: false,
+                        snapshot: None,
+                        code: Some("invalid".into()),
+                        message: Some("Horario inválido".into()),
+                    }),
+                    5 => Message::ControlStyleGet(ControlStyleGet {}),
+                    _ => Message::ControlQuietResult(ControlQuietResult {
+                        ok: true,
+                        snapshot: Some(snapshot.clone()),
+                        code: None,
+                        message: None,
+                    }),
+                };
+                tx.send(Ok(reply)).unwrap();
+            }
+        };
+        let calls = async {
+            assert_eq!(client.quiet_get().await.unwrap(), snapshot);
+            assert_eq!(client.quiet_set(targets, true).await.unwrap(), snapshot);
+            assert_eq!(client.quiet_schedule_save(schedule).await.unwrap(), snapshot);
+            assert_eq!(client.quiet_schedule_remove("stable".into()).await.unwrap(), snapshot);
+            assert_eq!(client.quiet_get().await.unwrap_err(), ClientError::Core {
+                code: "invalid".into(),
+                message: "Horario inválido".into(),
+            });
+            assert_eq!(client.quiet_get().await.unwrap_err(),
+                ClientError::Protocol("unexpected quiet reply".into()));
+        };
+        tokio::join!(server, calls);
+    }
+
+    #[test]
+    fn quiet_minor_gate() {
+        let message = Message::ControlQuietGet(nova_proto::ControlQuietGet {});
+        assert!(quiet_unsupported(&message, nova_proto::QUIET_MINOR - 1));
+        assert!(!quiet_unsupported(&message, nova_proto::QUIET_MINOR));
+        assert!(!quiet_unsupported(
+            &Message::ControlStyleGet(nova_proto::ControlStyleGet {}),
+            nova_proto::QUIET_MINOR - 1,
+        ));
+    }
+
+    #[tokio::test]
     async fn style_requests_and_push_routing() {
         use nova_proto::StyleAvatar;
         let (client, mut requests, _) = chat_test_client();
@@ -2510,7 +2704,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, style: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, secrets: watch::channel(SecretSnapshot::default()).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1 };
+        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, style: broadcast::channel(1).0, quiet: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, secrets: watch::channel(SecretSnapshot::default()).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1 };
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
         let new: nova_proto::Value = r#"{"id":"new"}"#.parse().unwrap();
         let old: nova_proto::Value = r#"{"id":"old","messages":[{"role":"user","text":"hi"},{"role":"assistant","text":"hello"}]}"#.parse().unwrap();
@@ -2543,7 +2737,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, style: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, secrets: watch::channel(SecretSnapshot::default()).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1 };
+        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, style: broadcast::channel(1).0, quiet: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, secrets: watch::channel(SecretSnapshot::default()).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1 };
         let id: nova_proto::Value = r#"{"id":"i"}"#.parse().unwrap();
         let switch: nova_proto::Value = r#"{"id":"i","messages":[]}"#.parse().unwrap();
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
