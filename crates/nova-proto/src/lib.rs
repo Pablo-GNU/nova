@@ -27,12 +27,46 @@ use serde::{Deserialize, Serialize};
 /// JSON value used by extensible protocol payloads.
 pub use serde_json::Value;
 
+fn valid_quiet_target(target: &QuietTarget) -> bool {
+    match target {
+        QuietTarget::All => true,
+        QuietTarget::Kind(kind) => *kind != QuietKind::Unknown,
+        QuietTarget::Device(id) => id.len() <= 64,
+        QuietTarget::Unknown => false,
+    }
+}
+
+fn valid_quiet_schedule(schedule: &QuietScheduleWire) -> bool {
+    schedule.id.len() <= 64
+        && (1..=60).contains(&schedule.name.chars().count())
+        && schedule.devices.len() <= 50
+        && schedule.devices.iter().all(valid_quiet_target)
+}
+
+fn valid_quiet_snapshot(snapshot: &QuietSnapshot) -> bool {
+    snapshot.tz.len() <= 64
+        && snapshot.schedules.len() <= 20
+        && snapshot.manual.len() <= 50
+        && snapshot.skips.len() <= 100
+        && snapshot.schedules.iter().all(valid_quiet_schedule)
+        && snapshot.manual.iter().all(|r| valid_quiet_target(&r.target))
+        && snapshot.skips.iter().all(|s| {
+            s.schedule_id.len() <= 64 && valid_quiet_target(&s.target)
+        })
+        && snapshot.state.schedule_name.as_ref().is_none_or(|name| {
+            (1..=60).contains(&name.chars().count())
+        })
+        && snapshot.state.source != QuietSource::Unknown
+}
+
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.14).
+/// Highest minor version this crate speaks (wire 1.15).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 14;
+pub const PROTOCOL_MINOR: u64 = 15;
+/// Minimum negotiated minor for quiet mode messages.
+pub const QUIET_MINOR: u64 = 15;
 /// Minimum negotiated minor for shared avatar style messages.
 pub const STYLE_MINOR: u64 = 14;
 /// Minimum negotiated minor for secret control messages.
@@ -271,6 +305,15 @@ impl Envelope {
                 || r.selected.as_ref().and_then(Option::as_ref).is_some_and(|c| c.provider.is_empty() || c.model.is_empty() || !valid_brain_model(c))
                 || r.models.iter().any(|m| m.provider.is_empty() || m.id.is_empty())
                 || r.levels.iter().any(|level| !matches!(level.as_str(), "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")),
+            Message::ControlQuietSetManual(r) => {
+                r.targets.len() > 50 || r.targets.iter().any(|t| !valid_quiet_target(t))
+            }
+            Message::ControlQuietScheduleSave(r) => !valid_quiet_schedule(&r.schedule),
+            Message::ControlQuietScheduleRemove(r) => r.id.len() > 64,
+            Message::ControlQuietResult(r) => {
+                r.snapshot.as_ref().is_some_and(|s| !valid_quiet_snapshot(s))
+            }
+            Message::ControlQuietChanged(r) => !valid_quiet_snapshot(&r.snapshot),
             Message::ControlStyleSet(r) => r.avatar == StyleAvatar::Unknown,
             Message::ControlSettingsSet(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),
             Message::ControlSettingsResult(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),

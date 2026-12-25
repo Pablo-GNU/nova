@@ -160,6 +160,16 @@ messages! {
     ControlScheduleRuns(ControlScheduleRuns) = "control.schedule.runs" ["id", "limit"],
     ControlScheduleResult(ControlScheduleResult) = "control.schedule.result" ["ok", "tasks", "task", "runs", "error"],
     ControlScheduleChanged(ControlScheduleChanged) = "control.schedule.changed" ["tasks"],
+    ControlQuietGet(ControlQuietGet) = "control.quiet.get" [],
+    ControlQuietSetManual(ControlQuietSetManual) = "control.quiet.set_manual"
+        ["targets", "on"],
+    ControlQuietScheduleSave(ControlQuietScheduleSave) = "control.quiet.schedule.save"
+        ["schedule"],
+    ControlQuietScheduleRemove(ControlQuietScheduleRemove) = "control.quiet.schedule.remove"
+        ["id"],
+    ControlQuietResult(ControlQuietResult) = "control.quiet.result"
+        ["ok", "snapshot", "code", "message"],
+    ControlQuietChanged(ControlQuietChanged) = "control.quiet.changed" ["snapshot"],
     ControlStyleGet(ControlStyleGet) = "control.style.get" [],
     ControlStyleSet(ControlStyleSet) = "control.style.set" ["avatar"],
     ControlStyleResult(ControlStyleResult) = "control.style.result" ["avatar"],
@@ -1048,6 +1058,109 @@ pub struct ControlScheduleResult {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlScheduleChanged { pub tasks: Vec<ScheduleTask> }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuietKind {
+    Terminal,
+    Desktop,
+    Phone,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuietTarget {
+    All,
+    Kind(QuietKind),
+    Device(String),
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietScheduleWire {
+    pub id: String,
+    pub name: String,
+    pub days: Vec<u8>,
+    pub start: String,
+    pub end: String,
+    pub devices: Vec<QuietTarget>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietManualRule {
+    pub target: QuietTarget,
+    pub on: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietSkip {
+    pub schedule_id: String,
+    pub target: QuietTarget,
+    pub until_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuietSource {
+    Manual,
+    Schedule,
+    None,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietState {
+    pub active: bool,
+    pub source: QuietSource,
+    pub schedule_name: Option<String>,
+    pub until_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietSnapshot {
+    pub version: u8,
+    pub tz: String,
+    pub schedules: Vec<QuietScheduleWire>,
+    pub manual: Vec<QuietManualRule>,
+    pub skips: Vec<QuietSkip>,
+    pub state: QuietState,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlQuietGet {}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlQuietSetManual {
+    pub targets: Vec<QuietTarget>,
+    pub on: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlQuietScheduleSave {
+    pub schedule: QuietScheduleWire,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlQuietScheduleRemove {
+    pub id: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlQuietResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<QuietSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlQuietChanged {
+    pub snapshot: QuietSnapshot,
+}
 
 /// The shared visual avatar; unknown values are tolerated on receipt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
