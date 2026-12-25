@@ -63,6 +63,24 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
         {"name":"fs_read","description":"Read a bounded range of a node file as UTF-8 or base64.","inputSchema":{"type":"object","properties":{"node":node,"path":path,"offset":{"type":"integer","minimum":0,"description":"Byte offset; default 0."},"length":{"type":"integer","minimum":1,"maximum":MAX_READ,"description":format!("Maximum bytes to read; default and maximum {MAX_READ} bytes.")}},"required":["node","path"],"additionalProperties":false}}
     ]);
     let list = list.as_array_mut().unwrap();
+    let quiet_description = "Use only when the user asks: activa el modo no molestar, no me molestes, quita el modo no molestar, ya puedes avisarme. If no device is named target all. Manual on stays until turned off regardless of schedules. Schedules may differ per device; days 1 = Monday through 7 = Sunday. Confirm in one short sentence what is now silent.";
+    let targets = json!({"type":"array","items":{"type":"string"},"minItems":1});
+    let string = json!({"type":"string"});
+    for (name, properties, required) in [
+        ("quiet_get", json!({}), json!([])),
+        ("quiet_set", json!({"targets":targets,"on":{"type":"boolean"}}),
+            json!(["targets","on"])),
+        ("quiet_schedule_save", json!({"id":string,"name":string,
+            "days":{"type":"array","items":{"type":"integer","minimum":1,"maximum":7}},
+            "start":string,"end":string,"targets":targets,"enabled":{"type":"boolean"}}),
+            json!(["id","name","days","start","end","targets","enabled"])),
+        ("quiet_schedule_remove", json!({"id":string}), json!(["id"])),
+    ] {
+        let description = format!("{quiet_description} For schedules an empty id creates; otherwise read first with quiet_get.");
+        list.push(json!({"name":name,"description":description,"inputSchema":{
+            "type":"object","properties":properties,"required":required,
+            "additionalProperties":false}}));
+    }
     list.push(json!({"name":"style_get","description":"Read the shared avatar style when the user asks about its look or avatar.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}));
     list.push(json!({"name":"style_set","description":"Only use when the user asks to change the style, avatar or look: estilo, avatar, pon a Gentleman, pon el mío / PabloGNU. Changes the shared avatar, not the persona.","inputSchema":{"type":"object","properties":{"avatar":{"type":"string","enum":["pablo","gentleman"]}},"required":["avatar"],"additionalProperties":false}}));
     list.push(json!({"name":"attention_list","description":"List pending items, or all items with all=true, and counts computed from open items. Kinds: needs_you (a question or authorization is waiting), failed, finished, and notice (the agent reported something).","inputSchema":{"type":"object","properties":{"all":{"type":"boolean","description":"Include resolved items; default false. Counts still describe open items."}},"additionalProperties":false}}));
@@ -721,6 +739,56 @@ fn desktop_error(error: String) -> String {
     }
 }
 
+fn quiet_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
+    let args = args.as_object().ok_or("arguments must be an object")?;
+    let (op, keys): (&str, &[&str]) = match name {
+        "quiet_get" => ("quiet.get", &[]),
+        "quiet_set" => ("quiet.set", &["targets", "on"]),
+        "quiet_schedule_save" => ("quiet.schedule_save",
+            &["id", "name", "days", "start", "end", "targets", "enabled"]),
+        "quiet_schedule_remove" => ("quiet.schedule_remove", &["id"]),
+        _ => return Err("unknown tool".into()),
+    };
+    for key in args.keys() {
+        if !keys.contains(&key.as_str()) { return Err(format!("unknown argument: {key}")); }
+    }
+    for key in keys {
+        if !args.contains_key(*key) { return Err(format!("missing argument: {key}")); }
+    }
+    for (key, value) in args {
+        let valid = match key.as_str() {
+            "id" | "name" | "start" | "end" => value.is_string(),
+            "on" | "enabled" => value.is_boolean(),
+            "targets" => value.as_array().is_some_and(|a| {
+                !a.is_empty() && a.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+            }),
+            "days" => value.as_array().is_some_and(|a| {
+                !a.is_empty() && a.iter().all(|v| v.as_u64().is_some_and(|n| (1..=7).contains(&n)))
+            }),
+            _ => false,
+        };
+        if !valid { return Err(format!("invalid argument: {key}")); }
+    }
+    let mut request = json!({"id":1,"actor":"mcp","op":op});
+    if name == "quiet_schedule_save" {
+        request["schedule"] = json!(args);
+    } else {
+        for (key, value) in args { request[key] = value.clone(); }
+    }
+    let mut operator = super::Operator::connect(dir, &request).map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    operator.reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    let mut response: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    if response["ok"] != true {
+        return Err(response["error"]["message"].as_str()
+            .unwrap_or("quiet request failed").to_owned());
+    }
+    let object = response.as_object_mut().ok_or("invalid operator response")?;
+    object.remove("id");
+    object.remove("ok");
+    Ok(response)
+}
+
 fn style_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
     let args = args.as_object().ok_or("arguments must be an object")?;
     let mut request = json!({"id":1,"actor":"mcp","op":if name == "style_get" { "style.get" } else { "style.set" }});
@@ -822,6 +890,7 @@ fn handle(
                     | "attention_list"
                     | "attention_resolve"
                     | "style_get" | "style_set"
+                    | "quiet_get" | "quiet_set" | "quiet_schedule_save" | "quiet_schedule_remove"
                     | "schedule_list" | "schedule_create" | "schedule_update" | "schedule_delete" | "schedule_enable" | "schedule_run_now" | "schedule_runs"
                     | "email_accounts" | "email_search" | "email_read" | "email_send" | "email_reply" | "email_delete"
                     | "file_send" | "file_fetch" | "secret_list" | "secret_propose" | "http_request"
@@ -875,6 +944,8 @@ fn handle(
                     Ok(token) if !token.is_empty() => email_call(dir, name, args, &token),
                     _ => Err("tool unavailable".into()),
                 }
+            } else if name.starts_with("quiet_") {
+                quiet_call(dir, name, args)
             } else if name.starts_with("style_") {
                 style_call(dir, name, args)
             } else if name.starts_with("schedule_") {

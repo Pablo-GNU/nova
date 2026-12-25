@@ -44,6 +44,14 @@ enum Command {
     Approvals { #[command(subcommand)] command: ApprovalsCommand },
     /// Show or change the shared avatar style
     Style { #[command(subcommand)] command: Option<StyleCommand> },
+    /// Manage quiet mode and its schedules
+    Quiet {
+        /// Print raw JSON
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        command: Option<QuietCommand>,
+    },
     /// Relay a local MCP server through the core operator socket
     McpRelay {
         /// Server identifier
@@ -149,6 +157,66 @@ enum StyleCommand {
     /// Set the shared avatar
     Set { #[arg(value_parser = ["pablo", "gentleman"])] avatar: String },
 }
+#[derive(Subcommand)]
+enum QuietCommand {
+    /// Show quiet mode status
+    Status,
+    /// Turn quiet mode on for targets (default: all)
+    On { targets: Vec<String> },
+    /// Turn quiet mode off for targets (default: all)
+    Off { targets: Vec<String> },
+    /// Manage weekly schedules
+    Schedule { #[command(subcommand)] command: QuietScheduleCommand },
+}
+
+#[derive(clap::Args, Default)]
+struct QuietFields {
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long, value_parser = validate_days)]
+    days: Option<String>,
+    #[arg(long)]
+    from: Option<String>,
+    #[arg(long)]
+    to: Option<String>,
+    #[arg(long)]
+    devices: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum QuietScheduleCommand {
+    /// Add a schedule
+    Add { #[command(flatten)] fields: QuietFields },
+    /// Edit only the supplied fields
+    Edit { id: String, #[command(flatten)] fields: QuietFields },
+    /// Enable a schedule
+    Enable { id: String },
+    /// Disable a schedule
+    Disable { id: String },
+    /// Remove a schedule
+    Remove { id: String },
+}
+
+fn validate_days(value: &str) -> Result<String, String> {
+    parse_days(value)?;
+    Ok(value.to_owned())
+}
+
+fn parse_days(value: &str) -> Result<Vec<u8>, String> {
+    value.split(',').map(|day| {
+        match day.trim().to_lowercase().as_str() {
+            "lun" | "lún" | "1" => Ok(1),
+            "mar" | "már" | "2" => Ok(2),
+            "mie" | "mié" | "3" => Ok(3),
+            "jue" | "jué" | "4" => Ok(4),
+            "vie" | "vié" | "5" => Ok(5),
+            "sab" | "sáb" | "6" => Ok(6),
+            "dom" | "dóm" | "7" => Ok(7),
+            _ => Err(format!("día inválido: {day}")),
+        }
+    }).collect()
+}
+
 #[derive(Subcommand)]
 enum SpeechCommand {
     /// Transcribe a WAV file
@@ -299,6 +367,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let command = match command {
         Command::Approvals { command } => return approvals(&dir, command),
         Command::Style { command } => return style(&dir, command),
+        Command::Quiet { json, command } => return quiet(&dir, json, command),
         Command::McpRelay { server } => return mcp_relay(&dir, &server),
         Command::Speech { command } => return speech(&dir, command),
         Command::Mcp {
@@ -1362,6 +1431,118 @@ fn style(dir: &std::path::Path, command: Option<StyleCommand>) -> Result<i32, Bo
     if response["ok"] != true { return Err(response["error"]["message"].as_str().unwrap_or("style request failed").to_owned().into()); }
     let avatar = response["avatar"].as_str().ok_or("invalid style response")?;
     stdoutln!("{avatar}");
+    Ok(0)
+}
+
+#[cfg(unix)]
+fn quiet_request(
+    dir: &std::path::Path,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use std::io::BufRead;
+    let mut operator = Operator::connect(dir, &request)?;
+    let mut line = String::new();
+    operator.reader.read_line(&mut line)?;
+    let response: serde_json::Value = serde_json::from_str(&line)?;
+    if response["ok"] != true {
+        return Err(response["error"]["message"].as_str()
+            .unwrap_or("quiet request failed").to_owned().into());
+    }
+    Ok(response)
+}
+
+#[cfg(unix)]
+fn quiet(
+    dir: &std::path::Path,
+    json_output: bool,
+    command: Option<QuietCommand>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let get = || quiet_request(dir, json!({"id":1,"actor":"operator","op":"quiet.get"}));
+    let response = match command {
+        None | Some(QuietCommand::Status) => get()?,
+        Some(QuietCommand::On { targets }) => quiet_request(dir, json!({
+            "id":1,"actor":"operator","op":"quiet.set","on":true,
+            "targets":if targets.is_empty() { vec!["all".to_owned()] } else { targets }
+        }))?,
+        Some(QuietCommand::Off { targets }) => quiet_request(dir, json!({
+            "id":1,"actor":"operator","op":"quiet.set","on":false,
+            "targets":if targets.is_empty() { vec!["all".to_owned()] } else { targets }
+        }))?,
+        Some(QuietCommand::Schedule { command }) => {
+            let (id, fields, enabled, add) = match command {
+                QuietScheduleCommand::Remove { id } => {
+                    let response = quiet_request(dir, json!({
+                        "id":id,"actor":"operator","op":"quiet.schedule_remove"
+                    }))?;
+                    return quiet_print(&response, json_output);
+                }
+                QuietScheduleCommand::Add { fields } => (String::new(), fields, None, true),
+                QuietScheduleCommand::Edit { id, fields } => (id, fields, None, false),
+                QuietScheduleCommand::Enable { id } => (id, QuietFields::default(), Some(true), false),
+                QuietScheduleCommand::Disable { id } => {
+                    (id, QuietFields::default(), Some(false), false)
+                }
+            };
+            let mut schedule = if add {
+                json!({"id":"","enabled":true,"targets":["all"]})
+            } else {
+                let current = get()?;
+                current["quiet"]["schedules"].as_array().ok_or("invalid quiet response")?
+                    .iter().find(|item| item["id"] == id).cloned()
+                    .ok_or("horario no encontrado")?
+            };
+            if let Some(value) = fields.name { schedule["name"] = json!(value); }
+            if let Some(value) = fields.days { schedule["days"] = json!(parse_days(&value)?); }
+            if let Some(value) = fields.from { schedule["start"] = json!(value); }
+            if let Some(value) = fields.to { schedule["end"] = json!(value); }
+            if let Some(value) = fields.devices {
+                schedule["targets"] = json!(value.split(',').collect::<Vec<_>>());
+            }
+            if let Some(value) = enabled { schedule["enabled"] = json!(value); }
+            for key in ["name", "days", "start", "end"] {
+                if schedule.get(key).is_none() {
+                    return Err(format!("falta el campo {key}").into());
+                }
+            }
+            quiet_request(dir, json!({"id":1,"actor":"operator",
+                "op":"quiet.schedule_save","schedule":schedule}))?
+        }
+    };
+    quiet_print(&response, json_output)
+}
+
+#[cfg(unix)]
+fn quiet_print(response: &serde_json::Value, json_output: bool)
+    -> Result<i32, Box<dyn std::error::Error>>
+{
+    if json_output {
+        stdoutln!("{response}");
+        return Ok(0);
+    }
+    let quiet = &response["quiet"];
+    let devices = quiet["devices"].as_array().ok_or("invalid quiet response")?;
+    let schedules = quiet["schedules"].as_array().ok_or("invalid quiet response")?;
+    stdoutln!("DISPOSITIVO\tESTADO\tMOTIVO\tHASTA");
+    for device in devices {
+        let reason = match device["source"].as_str() {
+            Some("manual") => "manual",
+            Some("schedule") => "horario",
+            _ => "ninguno",
+        };
+        stdoutln!("{}\t{}\t{}\t{}", safe(device["name"].as_str().unwrap_or("")),
+            if device["active"] == true { "silencio" } else { "activo" }, reason,
+            safe(device["until"].as_str().unwrap_or("-")));
+    }
+    stdoutln!("\nHORARIOS");
+    for schedule in schedules {
+        stdoutln!("{}\t{}\t{}\t{}–{}\t{}\t{}",
+            safe(schedule["id"].as_str().unwrap_or("")),
+            safe(schedule["name"].as_str().unwrap_or("")), schedule["days"],
+            safe(schedule["start"].as_str().unwrap_or("")),
+            safe(schedule["end"].as_str().unwrap_or("")), schedule["targets"],
+            if schedule["enabled"] == true { "activado" } else { "desactivado" });
+    }
     Ok(0)
 }
 

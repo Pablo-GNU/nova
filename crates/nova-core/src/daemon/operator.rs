@@ -18,6 +18,8 @@ pub enum Op {
     Desktop,
     Schedule,
     Approvals,
+    #[serde(rename = "quiet.get")]
+    QuietGet,
     #[serde(rename = "style.get")]
     StyleGet,
     #[serde(rename = "style.set")]
@@ -275,7 +277,7 @@ pub(super) mod server {
     fn brain_allowed(op: Option<Op>, value: &Value) -> bool {
         let action = value["action"].as_str();
         match op {
-            Some(Op::NodeList | Op::Inventory | Op::McpRun | Op::SecretList | Op::SecretPropose | Op::HttpRequest | Op::StyleGet | Op::StyleSet) => true,
+            Some(Op::NodeList | Op::Inventory | Op::McpRun | Op::SecretList | Op::SecretPropose | Op::HttpRequest | Op::StyleGet | Op::StyleSet | Op::QuietGet) => true,
             Some(Op::Fs) => matches!(action, Some("list" | "stat" | "read")),
             Some(Op::Session) => matches!(action, Some("list" | "read" | "open" | "send" | "answer" | "close")),
             Some(Op::Attention) => matches!(action, Some("list" | "resolve" | "dismiss")),
@@ -491,6 +493,11 @@ pub(super) mod server {
                         let _ = write_json(&mut writer, &result).await;
                         break;
                     }
+                    if op == Some(Op::QuietGet) {
+                        let response = quiet_get(&value, &shared);
+                        let _ = write_json(&mut writer, &response).await;
+                        break;
+                    }
                     if matches!(op, Some(Op::StyleGet | Op::StyleSet)) {
                         let result = if op == Some(Op::StyleGet) {
                             Ok(super::super::serve::style_get(&shared))
@@ -682,6 +689,64 @@ pub(super) mod server {
             None=>audit("cancelled",sent.load(std::sync::atomic::Ordering::Relaxed)),
             Some(Ok(reply))=>{audit(&reply.status.to_string(),true);let _=write_http_reply(writer,&serde_json::json!({"id":id,"ok":true,"status":reply.status,"headers":reply.headers,"body":reply.body,"encoding":reply.encoding,"truncated":reply.truncated}),shutdown).await;},
             Some(Err(error))=>{let used=!matches!(error,Failure::Connect(_)|Failure::Timeout{sent:false});let outcome=match &error {Failure::Timeout{..}=>"timeout".to_owned(),Failure::Encoding(status)=>status.to_string(),_=>"error".to_owned()};audit(&outcome,used);let _=write_http_reply(writer,&fail("failed",&error.message()),shutdown).await;}
+        }
+    }
+
+    fn quiet_get(request: &Value, shared: &Shared) -> Value {
+        use crate::daemon::quiet_ops;
+        use crate::services::quiet::{self, Kind, Source, Target};
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let invalid = || serde_json::json!({"id":id,"ok":false,
+            "error":{"code":"invalid","message":"invalid quiet request"}});
+        if request.as_object().is_none_or(|obj| {
+            obj.keys().any(|key| !matches!(key.as_str(), "id" | "op" | "actor"))
+        }) {
+            return invalid();
+        }
+        let result = (|| -> Result<Value, crate::services::ServiceError> {
+            let guard = shared.lock().map_err(|_| crate::services::ServiceError {
+                code: "internal".into(), message: "Almacenamiento no disponible".into(),
+            })?;
+            let (revision, config) = quiet_ops::load(&guard.0)?;
+            let target = |target: &Target| -> String {
+                match target {
+                    Target::All => "all".into(),
+                    Target::Kind(Kind::Terminal) => "terminals".into(),
+                    Target::Kind(Kind::Desktop) => "computers".into(),
+                    Target::Kind(Kind::Phone) => "phones".into(),
+                    Target::Device(id) => id.clone(),
+                }
+            };
+            let schedules: Vec<Value> = config.schedules.iter().map(|s| serde_json::json!({
+                "id":s.id,"name":s.name,"days":s.days,"start":s.start,"end":s.end,
+                "targets":s.devices.iter().map(&target).collect::<Vec<_>>(),"enabled":s.enabled
+            })).collect();
+            let manual: Vec<Value> = config.manual.iter().map(|r| {
+                serde_json::json!({"target":target(&r.target),"on":r.on})
+            }).collect();
+            let now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
+            let devices: Vec<Value> = guard.0.list_nodes()?.into_iter().filter_map(|node| {
+                let kind = quiet_ops::kind_of(&node)?;
+                let status = quiet::status(&config, &node.id, kind, now);
+                let (source, schedule) = match status.source {
+                    Source::Manual => ("manual", None),
+                    Source::Schedule(name) => ("schedule", Some(name)),
+                    Source::None => ("none", None),
+                };
+                let kind = match kind {
+                    Kind::Terminal => "terminal", Kind::Desktop => "computer", Kind::Phone => "phone",
+                };
+                Some(serde_json::json!({"id":node.id,"name":node.display_name,"kind":kind,
+                    "active":status.active,"source":source,"schedule":schedule,
+                    "until":status.until.map(|time| time.to_rfc3339())}))
+            }).collect();
+            Ok(serde_json::json!({"revision":revision,"tz":"Europe/Madrid",
+                "schedules":schedules,"manual":manual,"devices":devices}))
+        })();
+        match result {
+            Ok(quiet) => serde_json::json!({"id":id,"ok":true,"quiet":quiet}),
+            Err(error) => serde_json::json!({"id":id,"ok":false,
+                "error":{"code":error.code,"message":error.message}}),
         }
     }
 

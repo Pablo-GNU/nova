@@ -2528,6 +2528,22 @@ async fn brain_options_without_brain_reports_unavailable() {
 }
 
 #[tokio::test]
+async fn quiet_operator_initial_state() {
+    use serde_json::json;
+    let (tmp, _store, server, _client) = chat_fixture().await;
+    let path = tmp.path().join("state/operator.sock");
+    let response = desktop_call(&path, json!({"id":1,"op":"quiet.get"})).await;
+    assert_eq!(response["id"], 1);
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["quiet"]["revision"], 0);
+    assert_eq!(response["quiet"]["tz"], "Europe/Madrid");
+    assert_eq!(response["quiet"]["schedules"], json!([]));
+    assert_eq!(response["quiet"]["manual"], json!([]));
+    assert!(response["quiet"]["devices"].is_array());
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn style_operator_order_and_reconnect() {
     use serde_json::json;
     use nova_proto::{ControlStyleGet, StyleAvatar};

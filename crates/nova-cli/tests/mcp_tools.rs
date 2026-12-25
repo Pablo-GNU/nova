@@ -118,6 +118,25 @@ fn style_tools_list_and_dispatch() {
 }
 
 #[test]
+fn quiet_tools_dispatch() {
+    let schedule = json!({"id":"","name":"Noche","days":[1,3,5],"start":"00:00",
+        "end":"07:30","targets":["terminals"],"enabled":true});
+    for (name, args, expected) in [
+        ("quiet_get", json!({}), json!({"id":1,"actor":"mcp","op":"quiet.get"})),
+        ("quiet_set", json!({"targets":["all"],"on":true}),
+            json!({"id":1,"actor":"mcp","op":"quiet.set","targets":["all"],"on":true})),
+        ("quiet_schedule_save", schedule.clone(),
+            json!({"id":1,"actor":"mcp","op":"quiet.schedule_save","schedule":schedule})),
+        ("quiet_schedule_remove", json!({"id":"s1"}),
+            json!({"id":"s1","actor":"mcp","op":"quiet.schedule_remove"})),
+    ] {
+        let (result, request) = run(name, args, Some(json!({"id":1,"ok":true,"quiet":{}})));
+        assert_eq!(request.unwrap(), expected);
+        assert_eq!(result["structuredContent"]["quiet"], json!({}));
+    }
+}
+
+#[test]
 fn secret_tools_token_gate() {
     for token in [None, Some(""), Some("test-token")] {
         let dir = tempfile::tempdir().unwrap();
