@@ -68,7 +68,13 @@ const layoutSource = source.slice(source.indexOf('function wholeLines('), source
 const layout = {frame: measuredFrame, requireFrame() {}, getComputedStyle: () => ({lineHeight: '20', paddingTop: '0', paddingBottom: '0'}),
   relayout() { layout.prepareLines(measuredFrame); }};
 vm.runInNewContext(layoutSource, layout);
+const svgThought = {attributes:new Set(['hidden']), removeAttribute(name) { this.attributes.delete(name); }, setAttribute(name) { this.attributes.add(name); }};
+const originalQuery = measuredFrame.querySelector;
+measuredFrame.querySelector = selector => selector === '.thought' ? svgThought : originalQuery(selector);
+layout.setState('thinking');
+assert(!svgThought.attributes.has('hidden'), 'thinking removes the SVG hidden attribute');
 layout.setState('speaking');
+assert(svgThought.attributes.has('hidden'), 'speaking hides the SVG thought');
 assert.equal(measuredSpan.scrollTop, 80, 'post-delta state relayout preserves the visible balloon scroll');
 measuredSpan.scrollTop = 30;
 layout.setState('speaking');

@@ -53,6 +53,7 @@ class Element {
  assert.doesNotMatch(css,/#message table\{[^}]*white-space:nowrap/);
  e.message.tables=[];view.dispatch({type:'chat-event',payload:{kind:'final',text:'plain'}});await wait();assert.deepEqual(calls.at(-1),[340,362]);
  e.avatar.handlers.click();await wait();assert.deepEqual(calls.at(-1),[180,200]);
+ view.dispatch({type:'attention-changed',payload:{item:{id:1,resolved_at:1}}});
  view.dispatch({type:'presence',active:true});await wait();assert.deepEqual(calls.at(-1),[180,264]);
  console.log('avatar markdown, table sizing and resize retry passed');
 })().catch(e=>{console.error(e);process.exitCode=1});

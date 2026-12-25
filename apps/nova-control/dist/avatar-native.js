@@ -38,12 +38,12 @@
       }
     };
     async function refresh() {
-      if (loading && registered.size === 8) { refreshRequested = true; return; }
+      if (loading && registered.size === 9) { refreshRequested = true; return; }
       loading = true;
       let attempt = 0;
       for (;;) {
       try {
-        for (const type of ['chat-event', 'nova-push', 'attention-changed', 'pairing', 'conn-state', 'main-visible', 'widget-visible', 'conversation-sync']) {
+        for (const type of ['chat-event', 'nova-push', 'attention-changed', 'pairing', 'conn-state', 'main-visible', 'widget-visible', 'conversation-sync', 'voice-state']) {
           if (!registered.has(type)) {
             await listen(type, event => receive(type, event.payload));
             registered.add(type);

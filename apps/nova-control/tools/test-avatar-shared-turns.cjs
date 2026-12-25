@@ -9,11 +9,18 @@ class Element {
   const ids=['stage','avatar','bubble','message','choices','badge','input','feedback','pablo','gentle','tail','tails','attention-icon','bubble-title','form','open-main'];
   const e=Object.fromEntries(ids.map(id=>[id,new Element()]));e.bubble.hidden=true;
   const doc=new Element();doc.getElementById=id=>e[id];doc.createElement=()=>new Element();
+  const storageHandlers={}; let theme='linux-1';
+  global.window={addEventListener:(type,fn)=>{storageHandlers[type]=fn;}};
+  global.localStorage={getItem:()=>theme};
   const calls=[];const view=mount(doc,{send:async text=>{calls.push(text);return String(calls.length)}});
   const dispatch=payload=>view.dispatch({type:'chat-event',payload});
   const send=async text=>{e.input.value=text;await e.form.handlers.submit({preventDefault(){}})};
   await send('uno');
   dispatch({kind:'started',chat_id:'1',version:1,messages:[{role:'user',chat_id:'1',text:'uno'}]});
+  assert.equal(view.getState().state,'thinking','a started request is thinking before the first reply text');
+  theme='gentleman'; storageHandlers.storage({key:'nova.avatar'});
+  assert.equal(view.getState().state,'thinking','changing the character preserves thinking');
+  assert.equal(e.gentle.hidden,false); assert.equal(e.pablo.hidden,true);
   dispatch({kind:'delta',chat_id:'1',version:2,text:'Hola',messages:[{role:'user',chat_id:'1',text:'uno'},{role:'assistant',chat_id:'1',text:'Hola'}]});
   assert.equal(e.input.disabled,false);await send('dos');assert.deepEqual(calls,['uno','dos']);
   dispatch({kind:'queued',chat_id:'2',version:3,position:1,messages:[{role:'user',chat_id:'1',text:'uno'},{role:'assistant',chat_id:'1',text:'Hola'},{role:'user',chat_id:'2',text:'dos'}]});

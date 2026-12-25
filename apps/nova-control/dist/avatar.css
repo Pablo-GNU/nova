@@ -10,4 +10,11 @@ html,body{border:0;outline:0;box-shadow:none;background:none}
 #badge svg{width:26px;height:15px;fill:var(--ink);shape-rendering:crispEdges}
 #attention-icon{display:none;position:absolute;z-index:5;font:bold 29px monospace;color:#fff;text-shadow:2px 2px var(--ink);pointer-events:none}
 [data-state=attention] #attention-icon{display:block;animation:shake .5s steps(2) infinite}
+/* The thinking pose remains distinct even when animation is disabled. */
+[data-state=thinking] .sprite{transform:rotate(-7deg);transform-origin:50% 60%;animation:ponder 1.4s steps(4) infinite}
+[data-state=thinking] .thought{display:block;position:absolute;right:55px;bottom:162px;width:120px;height:90px;padding:0;border:0;border-radius:0;background:none;z-index:4;overflow:visible}
+#stage:has(.balloon:not([hidden]))[data-state=thinking] .thought{display:block}
+.thought path,.thought circle{fill:var(--paper);stroke:var(--ink);stroke-width:4}.thought text{font:bold 30px monospace;fill:var(--ink)}
+@keyframes ponder{50%{transform:rotate(-12deg)}}
+#avatar-status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}

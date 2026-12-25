@@ -419,8 +419,10 @@ function setState(state) {
   requireFrame();
   frame.classList.remove('thinking', 'speaking', 'idle');
   frame.classList.add(state);
+  const status = frame.querySelector('#avatar-status');
+  if (status) status.textContent = state === 'thinking' ? 'Nova está pensando' : state === 'speaking' ? 'Nova está hablando' : '';
   const thought = frame.querySelector('.thought');
-  if (thought) thought.hidden = state !== 'thinking';
+  if (thought) { if (state === 'thinking') thought.removeAttribute('hidden'); else thought.setAttribute('hidden', ''); }
   relayout();
 }
 function setTheme(theme) {

@@ -28,6 +28,7 @@ const led = document.getElementById('connection');
 let online = false;
 const turns = new Map(), ownIds = new Set();
 let runningId = null, lastVersion = -1, localSeq = 0, sending = 0;
+let voicePending = false, audioPlaying = false;
 let changingConversation = false, initialSnapshotReady = false, conversationUncertain = false, mutationEvents = [];
 let connectionState = 'Conectando';
 let syncRequested = false, syncing = false;
@@ -253,6 +254,10 @@ function showError(message) {
 }
 let voiceHeld = null, voiceToken = 0;
 function voiceState(value) {
+  audioPlaying = value.state === 'speaking';
+  if (value.state === 'transcribing') voicePending = true;
+  if (value.state === 'error' || value.state === 'idle') voicePending = false;
+  if (initialSnapshotReady) renderAll();
   if (!mic || !voiceStatus) return;
   const state = ['listening', 'transcribing', 'speaking'].includes(value.state) ? value.state : 'idle';
   mic.classList.remove('voice-idle', 'voice-listening', 'voice-transcribing', 'voice-speaking');
@@ -292,8 +297,9 @@ function endVoice(source, cancel, pointerId) {
   if (source === 'pointer' && mic.hasPointerCapture(voiceHeld.pointerId)) mic.releasePointerCapture(voiceHeld.pointerId);
   voiceHeld = null;
   mic.classList.remove('voice-held');
-  if (cancel) voiceCommand('voice_listen_cancel', token);
-  else voiceCommand('voice_listen_stop', token);
+  if (cancel) { voicePending = false; voiceCommand('voice_listen_cancel', token); }
+  else { voicePending = true; voiceCommand('voice_listen_stop', token); }
+  renderAll();
 }
 if (mic) {
   mic.addEventListener('pointerdown', event => { if (event.button !== 0) return; event.preventDefault(); startVoice('pointer', event.pointerId); });
@@ -322,6 +328,7 @@ form.addEventListener('submit', async event => {
   }
   input.value = '';
   sending++;
+  renderAll();
   controls();
   try {
     const id = await invoke('chat_send', {text, attachments: selectedAttachments.map(item => item.id)});
@@ -336,6 +343,7 @@ form.addEventListener('submit', async event => {
     showError(error);
   } finally {
     sending--;
+    renderAll();
     controls();
   }
 });
@@ -415,14 +423,16 @@ function upsert(value) {
   if (!turn) { turn = {id: value.chat_id, own: ownIds.has(value.chat_id)}; turns.set(value.chat_id, turn); changed = true; }
   if (value.origin) turn.origin = value.origin;
   if (value.kind === 'queued') { changed ||= turn.status !== 'queued' || turn.position !== value.position; turn.status = 'queued'; turn.position = value.position; }
-  else if (value.kind === 'started') { changed ||= turn.status !== 'running'; turn.status = 'running'; turn.position = null; runningId = value.chat_id; }
-  else if (value.kind === 'delta') { changed ||= turn.status !== 'running'; turn.status = 'running'; runningId = value.chat_id; if (!matched) turn.assistant = (turn.assistant || '') + (value.text || ''); }
+  else if (value.kind === 'started') { changed ||= turn.status !== 'running'; turn.status = 'running'; turn.position = null; turn.gestureText = false; turn.gestureTool = false; voicePending = false; runningId = value.chat_id; }
+  else if (value.kind === 'tool') { turn.status = 'running'; turn.gestureTool = true; turn.gestureText = false; runningId = value.chat_id; changed = true; }
+  else if (value.kind === 'delta') { changed ||= turn.status !== 'running' || turn.gestureTool || !turn.gestureText; turn.status = 'running'; turn.gestureTool = false; if (value.text) turn.gestureText = true; voicePending = false; runningId = value.chat_id; if (!matched) turn.assistant = (turn.assistant || '') + (value.text || ''); }
   else if (value.kind === 'final') {
     turn.assistant = value.aborted && !value.text ? 'Detenido' : value.text;
     turn.status = 'done'; if (runningId === value.chat_id) runningId = null;
     if (!turn.asks && value.asks) turn.asks = registerAsks(value.asks);
     changed = true;
   } else if (value.kind === 'error' || value.kind === 'cancelled') {
+    voicePending = false; audioPlaying = false;
     turn.assistant = value.code === 'cancelled' || value.kind === 'cancelled' ? 'Detenido' : String(value.message);
     turn.status = 'done'; if (runningId === value.chat_id) runningId = null; changed = true;
   }
@@ -444,7 +454,8 @@ function renderAll(followUserId = null) {
       else Comic.addHistory({who: 'nova', text: t.assistant || '', attachments: novaAttachments.get(t) || [], ...asks});
     }
   }
-  Comic.setState(runningId ? 'speaking' : 'idle');
+  const running = turns.get(runningId);
+  Comic.setState(window.AvatarGesture.gesture({pending:online && (sending > 0 || voicePending || all.some(t => t.own && t.status === 'pending')), running:online && !!runningId, text:running?.gestureText ?? !!running?.assistant, tool:running?.gestureTool, audio:online && audioPlaying}));
 }
 function chatEvent(value) {
   const result = upsert(value);
@@ -472,6 +483,8 @@ function pushEvent(value) { chatEvent({...value, origin: 'push'}); }
 function connection(value) {
   online = value.state === 'Conectado';
   connectionState = value.state;
+  if (!online) { voicePending = false; audioPlaying = false; }
+  if (initialSnapshotReady) renderAll();
   led.title = value.reason || '';
   led.dataset.state = online ? 'connected' : value.state === 'Conectando' ? 'connecting' : 'offline';
   controls();

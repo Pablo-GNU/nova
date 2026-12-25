@@ -1,32 +1,37 @@
 (function (root, factory) {
-  const api = factory();
+  const api = factory(typeof module === 'object' && module.exports ? require('./avatar-gesture.js') : root.AvatarGesture);
   if (typeof module === 'object' && module.exports) module.exports = api;
   if (root) root.Avatar = api;
-})(typeof window === 'undefined' ? null : window, function () {
+})(typeof window === 'undefined' ? null : window, function (gestureApi) {
   'use strict';
   function reduceAvatar(previous, event) {
     const s = previous || {state:'idle', lastMessage:'', asks:[], badgeCount:0};
     let {state, lastMessage, asks} = s;
+    let activity = {...s.activity};
     const value = event.payload || {};
-    if (event.type === 'presence') state = event.active ? 'thinking' : (asks.length ? 'attention' : 'idle');
+    if (event.type === 'presence') activity.pending = !!event.active;
+    if (event.type === 'voice-state') { activity.audio = value.state === 'speaking'; if (value.state === 'error') activity = {}; }
+    if (event.type === 'conn-state' && value.state !== 'Conectado') activity = {};
     if (event.type === 'chat-event' || event.type === 'nova-push') {
-      if (value.kind === 'delta') { lastMessage = (s.streamId === value.chat_id && s.streamType === event.type ? lastMessage : '') + (value.text || ''); state = 'speaking'; }
-      if (value.kind === 'tool') state = 'thinking';
+      if (value.kind === 'started') Object.assign(activity, {pending:false, running:true, text:false, tool:false});
+      if (value.kind === 'delta') { lastMessage = (s.streamId === value.chat_id && s.streamType === event.type ? lastMessage : '') + (value.text || ''); Object.assign(activity, {pending:false, running:true, tool:false}); if (value.text) activity.text = true; }
+      if (value.kind === 'tool') Object.assign(activity, {pending:false, running:true, text:false, tool:true});
       if (value.kind === 'final') {
         lastMessage = value.aborted && !value.text ? 'Detenido' : (value.text || '');
         if (event.type === 'nova-push' && Array.isArray(value.asks)) {
           asks = asks.slice();
           for (const ask of value.asks) if (ask && Array.isArray(ask.options) && ask.options.length && Number.isSafeInteger(ask.attention_id) && !asks.some(a => a.attention_id === ask.attention_id)) asks.push(ask);
         }
-        state = asks.length ? 'attention' : 'idle';
+        Object.assign(activity, {pending:false, running:false, text:false, tool:false});
       }
-      if (value.kind === 'error' || value.kind === 'cancelled') { lastMessage = value.code === 'cancelled' || value.kind === 'cancelled' ? 'Detenido' : String(value.message || ''); state = asks.length ? 'attention' : 'idle'; }
+      if (value.kind === 'error' || value.kind === 'cancelled') { lastMessage = value.code === 'cancelled' || value.kind === 'cancelled' ? 'Detenido' : String(value.message || ''); activity = {}; }
     }
     if (event.type === 'attention-changed' && value.item && value.item.resolved_at != null) {
       asks = asks.filter(a => a.attention_id !== value.item.id);
-      if (state === 'attention' && !asks.length) state = 'idle';
     }
-    return {state, lastMessage, asks, badgeCount:asks.length, streamId:value.chat_id, streamType:event.type};
+    state = gestureApi.gesture({...activity, attention:asks.length > 0});
+    const chat = event.type === 'chat-event' || event.type === 'nova-push';
+    return {state, lastMessage, asks, activity, badgeCount:asks.length, streamId:chat ? value.chat_id : s.streamId, streamType:chat ? event.type : s.streamType};
   }
   function stateLabel(state) {
     return 'Nova · ' + ({idle:'Reposo', thinking:'Pensando', speaking:'Respondiendo', attention:'Atención'}[state] || 'Reposo');
@@ -207,6 +212,8 @@
     }
     function render() {
       stage.dataset.state=state.state;
+      const status=doc.getElementById('avatar-status');
+      if (status) status.textContent=state.state === 'thinking' ? 'Nova está pensando' : state.state === 'speaking' ? 'Nova está hablando' : '';
       if (typeof window !== 'undefined' && window.Comic) message.innerHTML=window.Comic.renderMarkdown(state.lastMessage);
       else message.textContent=state.lastMessage;
       doc.getElementById('bubble-title').textContent=stateLabel(state.state);
@@ -243,7 +250,7 @@
     doc.addEventListener('pointercancel',e=>{if(pointer && pointer.id===e.pointerId) {pointer=null; suppressDragClick=false;}});
     avatar.addEventListener('click',e=>{if(suppressDragClick && e && e.detail!==0){suppressDragClick=false;e.preventDefault();e.stopPropagation();return;}suppressDragClick=false;awaitingAvatarClick=false;bubble.hidden=!bubble.hidden;showTail(!bubble.hidden);avatar.setAttribute('aria-expanded',String(!bubble.hidden));if(!bubble.hidden){showDeferred();unread=0;updateBadge();render();input.focus();}else layout();});
     doc.getElementById('open-main').addEventListener('click',async()=>{feedback.textContent='';try{await transport.openMain();}catch(error){feedback.textContent=String(error);}});
-    form.addEventListener('submit',async e=>{e.preventDefault();const text=input.value.trim();if(!text || input.disabled)return;feedback.textContent='';try{const id=await controller.send(text);if(typeof id==='string') ownIds.add(id);queueCaption();if(input.value.trim()===text)input.value='';flushDeferred();}catch(error){feedback.textContent=String(error);}});
+    form.addEventListener('submit',async e=>{e.preventDefault();const text=input.value.trim();if(!text || input.disabled)return;feedback.textContent='';state=reduceAvatar(state,{type:'presence',active:true});render();try{const id=await controller.send(text);if(typeof id==='string') ownIds.add(id);queueCaption();if(input.value.trim()===text)input.value='';flushDeferred();}catch(error){state=reduceAvatar(state,{type:'presence',active:false});render();feedback.textContent=String(error);}});
     doc.addEventListener('contextmenu',e=>e.preventDefault()); doc.addEventListener('dragstart',e=>e.preventDefault());
     doc.addEventListener('wheel',e=>{if(e.ctrlKey)e.preventDefault();},{passive:false});
     doc.addEventListener('keydown',e=>{const key=e.key.toLowerCase();if(key==='escape'&&!bubble.hidden){bubble.hidden=true;showTail(false);avatar.setAttribute('aria-expanded','false');layout();avatar.focus();}if(key==='f5'||key==='f12'||(e.ctrlKey&&(['r','p','f','+','-','=','0'].includes(key)||(e.shiftKey&&['i','j','c'].includes(key)))))e.preventDefault();});
@@ -301,6 +308,7 @@
         if (deferPush) {
           deferMessage(state.lastMessage,payload.asks);
           state.lastMessage=previous.lastMessage;
+          state.activity=previous.activity;
           state.state=previous.state;
           state.streamId=previous.streamId; state.streamType=previous.streamType;
         } else if (bubble.hidden) {
@@ -312,7 +320,6 @@
         if (busy() || deferred.length) {
           deferMessage(state.lastMessage,[]);
           state.lastMessage=previous.lastMessage;
-          state.state=previous.state;
           state.streamId=previous.streamId; state.streamType=previous.streamType;
         } else openBubble();
       }

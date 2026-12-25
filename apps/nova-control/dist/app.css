@@ -47,6 +47,10 @@ button{cursor:pointer!important}
 .gentle .stage .nova-line{width:auto;right:7%}
 .narrow.gentle .stage .nova-line{right:16px}
 .thinking .thought,.narrow .thought{width:160px;height:120px}
+#avatar-status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.thinking .art{transform:rotate(-7deg);transform-origin:50% 60%;animation:ponder 1.4s steps(4) infinite}
+@keyframes ponder{50%{transform:rotate(-12deg)}}
+@media(prefers-reduced-motion:reduce){.thinking .art{animation:none}}
 /* History occupies the space left by the stage; auto margin bottom-aligns short chats. */
 .stage{flex:0 0 min(420px, 60%)}
 .history-scroll{flex:1 1 0%;min-height:0;height:auto;padding:48px 54px 8px 12px;mask-image:linear-gradient(to bottom,transparent 0,#000 32px,#000 100%)}
