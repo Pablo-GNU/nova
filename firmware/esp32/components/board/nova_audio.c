@@ -20,6 +20,7 @@ static void (*played_callback)(void *, uint32_t, int);
 static void *callback_ctx;
 static int requested;
 static int restart;
+static uint32_t listen_no_speech_ms;
 static int capturing;
 static int stop_pending;
 static int16_t block[AUDIO_FRAME_SAMPLES];
@@ -123,16 +124,19 @@ void nova_audio_prelisten(void)
     }
 }
 
-void nova_audio_mic(int on)
+void nova_audio_mic(int on, uint32_t no_speech_ms)
 {
     prelisten_action action = prelisten_event(&prelisten,
         on ? PRELISTEN_ACCEPT : PRELISTEN_CANCEL, now_ms(), capture_healthy());
     requested = !!on;
+    if (on) {
+        listen_no_speech_ms = no_speech_ms;
+    }
     if (on && action == PRELISTEN_ADOPT) {
         restart = 0;
         block_used = 0;
         draining_prelisten = 1;
-        nova_endpoint_reset(endpoint);
+        nova_endpoint_start(endpoint, listen_no_speech_ms);
     } else if (on) {
         draining_prelisten = 0;
         restart = 1;
@@ -174,7 +178,7 @@ int nova_audio_step(void (*samples)(void *, const int16_t *, size_t), nova_audio
     if (requested && restart && !stop_pending) {
         restart = 0;
         block_used = 0;
-        nova_endpoint_reset(endpoint);
+        nova_endpoint_start(endpoint, listen_no_speech_ms);
         stop_pending = 1;
         if (audio_capture_start() == ESP_OK) {
             capturing = 1;
@@ -250,7 +254,7 @@ void nova_audio_play_stop(void *ctx)
 
 void nova_audio_release(void)
 {
-    nova_audio_mic(0);
+    nova_audio_mic(0, 0);
     stop_capture();
     voice_play_stop(&playback);
 }

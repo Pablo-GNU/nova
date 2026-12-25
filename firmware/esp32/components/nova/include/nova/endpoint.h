@@ -16,6 +16,7 @@ typedef struct {
     uint64_t floor;
     uint32_t samples;
     uint32_t blocks;
+    uint32_t no_speech_blocks;
     uint32_t silence;
     uint32_t history;
     uint32_t energies[10];
@@ -31,6 +32,8 @@ typedef struct {
 /* The board resets and feeds captured audio for each utterance.
  * HEARD calls nova_voice_end(v, 1); NOTHING calls nova_voice_end(v, 0).
  * CONTINUE keeps capturing. */
+/* no_speech_ms is rounded up to 20 ms blocks. Reset uses 6000 ms. */
+void nova_endpoint_start(nova_endpoint_t *endpoint, uint32_t no_speech_ms);
 void nova_endpoint_reset(nova_endpoint_t *endpoint);
 nova_endpoint_result nova_endpoint_feed(nova_endpoint_t *endpoint, const int16_t *samples,
                                         size_t count);

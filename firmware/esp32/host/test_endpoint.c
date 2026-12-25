@@ -106,9 +106,44 @@ static void check(const char *name, nova_endpoint_result expected, unsigned last
            first ? (long)(first / 16) - (long)last_speech * 20 : -1L);
 }
 
+static void test_listen_limits(void)
+{
+    nova_endpoint_t endpoint;
+    signal_blocks(0, 350, 0, 0, 0);
+    nova_endpoint_start(&endpoint, 3000);
+    if (nova_endpoint_feed(&endpoint, audio, 149 * BLOCK) != NOVA_ENDPOINT_CONTINUE ||
+        nova_endpoint_feed(&endpoint, audio, BLOCK) != NOVA_ENDPOINT_NOTHING) {
+        fprintf(stderr, "follow-up silence must end at 3 seconds\n");
+        failures++;
+    }
+    nova_endpoint_start(&endpoint, 6000);
+    if (nova_endpoint_feed(&endpoint, audio, 299 * BLOCK) != NOVA_ENDPOINT_CONTINUE ||
+        nova_endpoint_feed(&endpoint, audio, BLOCK) != NOVA_ENDPOINT_NOTHING) {
+        fprintf(stderr, "ordinary silence must end at 6 seconds\n");
+        failures++;
+    }
+    nova_endpoint_start(&endpoint, 3000);
+    nova_endpoint_reset(&endpoint);
+    if (nova_endpoint_feed(&endpoint, audio, 299 * BLOCK) != NOVA_ENDPOINT_CONTINUE ||
+        nova_endpoint_feed(&endpoint, audio, BLOCK) != NOVA_ENDPOINT_NOTHING) {
+        fprintf(stderr, "reset must restore the 6 second limit\n");
+        failures++;
+    }
+    signal_blocks(0, 140, 25, 0, 0);
+    signal_blocks(140, 190, 25, 240, 0);
+    signal_blocks(190, 270, 25, 0, 0);
+    nova_endpoint_start(&endpoint, 3000);
+    if (nova_endpoint_feed(&endpoint, audio, 190 * BLOCK) != NOVA_ENDPOINT_CONTINUE ||
+        nova_endpoint_feed(&endpoint, audio + 190 * BLOCK, 80 * BLOCK) != NOVA_ENDPOINT_HEARD) {
+        fprintf(stderr, "follow-up speech starting at 2.8 seconds must finish normally\n");
+        failures++;
+    }
+}
+
 int main(void)
 {
     nova_endpoint_t endpoint;
+    test_listen_limits();
     random_state = 1;
     signal_blocks(0, 350, 0, 0, 0);
     check("silence", NOVA_ENDPOINT_NOTHING, 0, 350 * BLOCK, 6 * RATE, 6 * RATE);

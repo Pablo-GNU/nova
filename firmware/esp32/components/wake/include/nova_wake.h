@@ -5,8 +5,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* This cutoff belongs to model/wake.tflite. */
-#define NOVA_WAKE_CUTOFF 250
+/* Tuned with the user's voice on 2026-12-25 for model/wake.tflite.
+ * Measure again when the model changes. */
+#define NOVA_WAKE_CUTOFF 212
 #define NOVA_WAKE_WINDOW 5
 
 typedef struct {

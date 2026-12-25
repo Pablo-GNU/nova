@@ -7,7 +7,8 @@
 #define START_WINDOW_BLOCKS 10u
 #define START_LOUD_BLOCKS 5u
 #define END_SILENCE_BLOCKS 60u
-#define NOTHING_BLOCKS 300u
+#define DEFAULT_NO_SPEECH_MS 6000u
+#define BLOCK_MS 20u
 #define INITIAL_FLOOR_ENERGY 100u
 /* Board room RMS 10.1-24.2, peaks 132; voice RMS 302-515, final block 150. */
 #define MIN_START_ENERGY 2500u
@@ -23,10 +24,16 @@
 #define FLOOR_UP_DIVISOR 32u
 #define FLOOR_DOWN_DIVISOR 8u
 
-void nova_endpoint_reset(nova_endpoint_t *endpoint)
+void nova_endpoint_start(nova_endpoint_t *endpoint, uint32_t no_speech_ms)
 {
     memset(endpoint, 0, sizeof *endpoint);
     endpoint->floor = INITIAL_FLOOR_ENERGY;
+    endpoint->no_speech_blocks = no_speech_ms / BLOCK_MS + (no_speech_ms % BLOCK_MS != 0);
+}
+
+void nova_endpoint_reset(nova_endpoint_t *endpoint)
+{
+    nova_endpoint_start(endpoint, DEFAULT_NO_SPEECH_MS);
 }
 
 static int steady(nova_endpoint_t *endpoint, uint32_t energy)
@@ -127,7 +134,7 @@ static void process_block(nova_endpoint_t *endpoint)
             endpoint->floor -= (endpoint->floor - energy) / FLOOR_DOWN_DIVISOR;
         }
     }
-    if (endpoint->blocks >= NOTHING_BLOCKS) {
+    if (endpoint->blocks >= endpoint->no_speech_blocks) {
         endpoint->result = NOVA_ENDPOINT_NOTHING;
     }
 }
