@@ -18,6 +18,7 @@
 #include "store.h"
 #include "touch.h"
 #include "wifi.h"
+#include "ui/boot_button.h"
 #include "ui/bound_record.h"
 #include "ui/idle_view.h"
 #include "ui/record.h"
@@ -51,9 +52,7 @@ typedef struct {
     int volume_dirty;
     int bound;
     int test_hidden;
-    int boot_down;
-    int boot_latched;
-    uint64_t boot_at_ms;
+    boot_button boot;
     int test_waiting;
     int test_owns_pause;
     uint64_t test_wait_at;
@@ -388,14 +387,14 @@ static void initialize_app(app_state *app, uint64_t now)
 static int update_boot_button(app_state *app, uint64_t now)
 {
     if (!boot_available) return 0;
-    if (gpio_get_level(0)) {
-        app->boot_down = 0;
-        app->boot_latched = 0;
-    } else if (!app->boot_down) {
-        app->boot_down = 1;
-        app->boot_at_ms = now;
-    } else if (!app->boot_latched && now - app->boot_at_ms >= 2000) {
-        app->boot_latched = 1;
+    boot_action action = boot_button_update(&app->boot, !gpio_get_level(0), now);
+    if (action == BOOT_SHORT) {
+        screen_choice screen = screen_policy_choose(&app->screen, app->setup_visible, now);
+        if (voice_visible(app, screen)) {
+            handle_voice_button(app, VOICE_BUTTON_ACTION, now);
+            return 1;
+        }
+    } else if (action == BOOT_HOLD) {
         if (app->test_state != AUDIO_TEST_IDLE || app->test_waiting) {
             return 0;
         }

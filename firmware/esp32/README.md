@@ -8,11 +8,15 @@ listening or thinking to stop the turn, or **Parar** while Nova is speaking to
 interrupt it. The Wi-Fi button remains available; opening Wi-Fi setup cancels an
 active listen. The screen shows the reply, or the transcript if no reply is available.
 
-Hold BOOT for two seconds to run the local sound test. The voice service first releases
+A short BOOT press, released within two seconds, performs the same action as the
+central voice button when the voice screen is visible. Hold BOOT for two seconds to
+run the local sound test. The voice service first releases
 the audio hardware; the test records and plays back a short sample. It can be cancelled
 from the screen. The voice service resumes after the test or an error.
 
-This voice and sound-test integration has **not yet been verified on real hardware**.
+On 2026-12-25 the user connected Wi-Fi from the screen, paired with the live core,
+and completed a spoken turn. The sound test with the service paused, short BOOT press,
+reconnection, and long runs remain unverified on hardware.
 
 The C11 frame codec, message builders, parser and bounded chunk reader are in
 `components/nova`. Builders use caller-owned buffers; capacities include the
