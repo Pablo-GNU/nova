@@ -8,7 +8,10 @@ available, replace the port placeholder and flash it with:
 python -m esptool --chip esp32s3 --port PORT write_flash 0x0 firmware/esp32/build/nova-terminal-merged.bin
 ```
 
-The merged image includes the NVS region: flashing it overwrites stored Wi-Fi settings.
+The partition layout has changed: this version requires a one-off full flash. The merged
+image includes the NVS region, so flashing it overwrites stored Wi-Fi settings.
+NVS occupies `0x9000`–`0x1bfff`, PHY data `0x1c000`–`0x1cfff`, and OTA metadata
+`0x1d000`–`0x1efff`. The application slots start at `0x20000` and `0x420000`.
 To update just the first application slot without overwriting NVS, use:
 
 ```sh
@@ -18,7 +21,7 @@ python -m esptool --chip esp32s3 --port PORT write_flash 0x20000 firmware/esp32/
 If OTA metadata selects another slot, erase only the OTA metadata to boot the first slot:
 
 ```sh
-python -m esptool --chip esp32s3 --port PORT erase_region 0xf000 0x2000
+python -m esptool --chip esp32s3 --port PORT erase_region 0x1d000 0x2000
 ```
 
 To restore a verified full factory backup, verify its integrity before writing it at zero:
