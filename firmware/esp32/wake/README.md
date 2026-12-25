@@ -1,6 +1,6 @@
 # Wake-word data preparation
 
-These commands generate synthetic audio and features; they do not train a model.
+The commands below generate synthetic audio, features and a wake-word model.
 Run from the repository root with the prepared `target/wake/tts`, `src/psg`, `voices`,
 and `models` inputs. The English checkpoint must match the pinned official release SHA-256;
 loading uses PyTorch weights-only mode and a restricted explicit allowlist. Do not replace
@@ -8,20 +8,34 @@ this with unrestricted pickle loading. The Spanish ONNX voices and the checkpoin
 are read in place. No downloaded data is modified.
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/target/wake/src/psg" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 target/wake/tts/bin/python firmware/esp32/wake/generate.py --positive 300 --near-miss 150 --seed 42 --output target/wake/run/example
+CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/target/wake/src/psg" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 XDG_CACHE_HOME="$PWD/target/wake/run/example/cache" target/wake/tts/bin/python firmware/esp32/wake/generate.py --positive 360 --near-miss 150 --seed 42 --output target/wake/run/example --device cpu
 ```
 
-The output path must be inside `target/wake/run`. The command refuses to overwrite an existing
-`clips` or `listen` directory. Choose a new output directory to rerun. Clip names include the
-phrase token, source and voice/speaker. All clips from a Spanish voice or a LibriTTS speaker
-are assigned to the same split, including near misses. The two `ald` variants are kept together.
-The English generator uses a single speaker per clip, not blended speakers. Audio is resampled
-to 16 kHz mono PCM16, with randomized synthesis parameters and small speed/pitch changes.
-Rejected clips are counted in the final JSON report; the requested counts are accepted clips.
+Output must be inside `target/wake/run`. Use `--resume` with the same counts and seed to continue;
+valid clips are kept, damaged clips are regenerated, and incomplete `.partial` files are ignored.
+`--max-new 100` bounds each invocation and can be repeated with `--resume`. WAVs and progress
+metadata are written atomically. Random choices and speaker assignment are derived from seed and
+clip index, and each ONNX voice session is seeded per clip; exact output also depends on the
+installed runtime. Existing `try2` clips predate this per-clip session change. CPU is the default;
+do not use `--device cuda` while the host GPU issue is investigated.
 
-Listen to `target/wake/run/finished/listen/`: it contains three examples of each positive phrase
-from each source type from the latest smoke run. Synthetic pronunciation needs human review,
-especially the Spanish-like phonemes used with the English generator.
+Sources are Spanish Piper (35%), other-language Piper with Spanish-like phonemes (30%), and the
+LibriTTS generator (35%). Clip names retain phrase, source and voice/speaker. Splits are by voice
+or LibriTTS speaker; multiple qualities of one voice stay together. The generator uses a single
+LibriTTS speaker per clip. Audio is 16 kHz mono PCM16 with randomized synthesis and speed/pitch;
+rejections and CPU timing are reported. Counts are accepted clips.
+
+The 27 checked listening examples are in `target/wake/run/try2/listen/`. Run the CPU-only checker
+on a fresh report path, optionally selecting the listening examples:
+
+```sh
+CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1 HF_HOME="$PWD/target/wake/hf" HF_HUB_OFFLINE=1 XDG_CACHE_HOME="$PWD/target/wake/run/try2/cache" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 target/wake/stt/bin/python firmware/esp32/wake/check_clips.py --run target/wake/run/try2 --count 20 --select-listen --resume
+```
+
+The checker uses locally cached faster-whisper large-v3-turbo, Spanish, CPU int8 and two threads.
+It saves results after each transcript; `--phrase`, `--source`, and `--report` permit bounded runs.
+Its permissive edit-distance measure is a screening proxy, not evidence that a clip sounds right.
+Listen manually before full generation.
 
 For later real recordings, use `<speaker>_<phrase>_<distance>_<n>.wav` with phrase tokens
 `hola-nova`, `hey-nova`, and `oye-nova`, for example `speaker1_oye-nova_2m_1.wav`. The generator's
@@ -30,12 +44,16 @@ clip names are a separate format. These recordings must be 16 kHz mono PCM16.
 Full generation (45,000 clips; run later):
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/target/wake/src/psg" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 target/wake/tts/bin/python firmware/esp32/wake/generate.py --positive 30000 --near-miss 15000 --seed 42 --output target/wake/run/full
+CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/target/wake/src/psg" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 XDG_CACHE_HOME="$PWD/target/wake/run/full-pronunciation/cache" target/wake/tts/bin/python firmware/esp32/wake/generate.py --positive 30000 --near-miss 15000 --seed 42 --output target/wake/run/full-pronunciation --device cpu
 ```
 
-The smoke run extrapolates to roughly 33 minutes of generation and 1.08 GB of WAV data; hardware
-load, initialization, rejection and differing clip lengths can change both figures. This is not
-a model-quality measurement.
+The 510-clip CPU smoke measured about 49, 35 and 110 process CPU seconds per 1,000 Spanish,
+romance and LibriTTS clips respectively, excluding startup and some retries from earlier resumed
+chunks. A subsequent 20-clip benchmark using per-clip ONNX sessions measured approximately 302,
+273 and 122 CPU seconds per 1,000 clips respectively; this small sample suggests roughly 2 hours
+53 minutes of aggregate CPU for 45,000 clips, not a wall-clock estimate. `evaluate.py` currently
+accepts only the older `spanish` and `libritts` source labels; its parser must be updated before
+evaluating `romance` clips.
 
 ## Feature preparation
 
@@ -98,7 +116,7 @@ are disabled. Use `--resume` to restore a checkpoint, noting that phase lengths 
 Smoke commands (choose a fresh experiment and output name before repeating):
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 XDG_CACHE_HOME="$PWD/target/wake/run/finished/cache" CUDA_CACHE_PATH="$PWD/target/wake/run/finished/cache/cuda" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 target/wake/venv/bin/python firmware/esp32/wake/train.py --run target/wake/run/finished --experiment smoke3 --steps 1000 --batch-size 64 --seed 42
+CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1 XDG_CACHE_HOME="$PWD/target/wake/run/finished/cache" CUDA_CACHE_PATH="$PWD/target/wake/run/finished/cache/cuda" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 target/wake/venv/bin/python firmware/esp32/wake/train.py --run target/wake/run/finished --experiment smoke3 --steps 1000 --batch-size 64 --seed 42
 PYTHONDONTWRITEBYTECODE=1 XDG_CACHE_HOME="$PWD/target/wake/run/finished/cache" TF_FORCE_GPU_ALLOW_GROWTH=true CUDA_VISIBLE_DEVICES=-1 OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 target/wake/venv/bin/python firmware/esp32/wake/evaluate.py --model target/wake/run/finished/trained_models/smoke3/tflite_stream_state_internal_quant/stream_state_internal_quant.tflite --run target/wake/run/finished --ambient-hours 0.2 --output target/wake/run/finished/evaluation_smoke3.json
 ```
 
@@ -118,12 +136,11 @@ The smoke model was marked unqualified and the held-out 0.2-hour evaluation did 
 After background preparation finishes and the samples are approved, the proposed full schedule is:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 XDG_CACHE_HOME="$PWD/target/wake/run/full/cache" CUDA_CACHE_PATH="$PWD/target/wake/run/full/cache/cuda" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 target/wake/venv/bin/python firmware/esp32/wake/train.py --run target/wake/run/full --steps 10000,5000 --learning-rates 0.001,0.0003 --batch-size 64 --seed 42 --ambient-seconds 1800
+CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1 XDG_CACHE_HOME="$PWD/target/wake/run/full/cache" CUDA_CACHE_PATH="$PWD/target/wake/run/full/cache/cuda" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 target/wake/venv/bin/python firmware/esp32/wake/train.py --run target/wake/run/full --steps 10000,5000 --learning-rates 0.001,0.0003 --batch-size 64 --seed 42 --ambient-seconds 1800
 ```
 
-Extrapolating the 224.65-second smoke transaction gives roughly 56 minutes for 15,000 steps,
-including validation every 1,000 steps; initialization, contention and dataset size can change it.
-The long run has not been launched.
+The earlier GPU smoke is not a valid CPU timing estimate. The long run has not been launched;
+measure a CPU-only training run before estimating its duration.
 
 ## Sources and licenses
 
@@ -148,3 +165,9 @@ conditions before use. Some ready-made negatives include non-commercial-only mat
   `claude` Apache-2.0. `ald-x_low` is trained on synthetic `ald-medium` speech and Tatoeba
   sentences; its card states no license, so sentence and model terms need separate review.
   These are dataset-card statements, not necessarily licenses for each model or base model.
+* Added Piper voice datasets, according to their model cards: Catalan `upc_ona` (both qualities)
+  and `upc_pau`: CC BY-SA 3.0 ES; Greek `joy`: CC BY-NC 4.0 (non-commercial), and both
+  `rapunzelina` qualities: CC0; Italian `paola`: CC0, `serena`: CC BY 4.0, `riccardo`: card says
+  to consult the M-AILABS source URL (terms unverified); Brazilian Portuguese `cadu`, `faber`,
+  and `jeff`: CC0, `edresson`: CC BY 4.0; Portugal Portuguese `tugão`: CC0; Romanian `mihai`:
+  CC0. Model/base-model rights may differ. None was excluded as forbidding personal use.
