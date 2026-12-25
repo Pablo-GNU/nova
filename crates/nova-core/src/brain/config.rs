@@ -145,15 +145,9 @@ fn write_mcp_with_proxy(env: &BrainEnv, nova: &Path, token: Option<&str>, proxy:
                             let entry = if server.kind == "local" {
                                 serde_json::json!({"command": nova, "args": ["--state-dir", state.join("brain/ipc"), "mcp-relay", server.id], "exposure": "deferred", "description": description})
                             } else if server.kind == "remote" {
-                                let home = db.get_setting("approvals.home_assistant");
-                                let guarded = home.as_ref().map(|setting| server.url.as_deref().is_none_or(|url| crate::services::action_policy::guard_home_assistant_mcp(url, setting.as_deref()))).unwrap_or(true);
-                                if server.headers.is_empty() && !guarded {
-                                    serde_json::json!({"type": "http", "url": server.url, "headers": {}, "exposure": "deferred", "description": description})
-                                } else {
-                                    if let Err(error)=store.resolved(&server.id) { eprintln!("{}",resolution_diagnostic(&server.id,&error)); servers.remove(&server.name); continue; }
-                                    let Some(proxy) = proxy else { eprintln!("mcp: proxy no disponible; se omite {}", server.name); servers.remove(&server.name); continue; };
-                                    serde_json::json!({"type": "http", "url": format!("http://127.0.0.1:{}/mcp/{}", proxy.port, server.id), "headers": {"X-Nova-Proxy-Token": proxy.token}, "exposure": "deferred", "description": description})
-                                }
+                                if let Err(error)=store.resolved(&server.id) { eprintln!("{}",resolution_diagnostic(&server.id,&error)); servers.remove(&server.name); continue; }
+                                let Some(proxy) = proxy else { eprintln!("mcp: proxy no disponible; se omite {}", server.name); servers.remove(&server.name); continue; };
+                                serde_json::json!({"type": "http", "url": format!("http://127.0.0.1:{}/mcp/{}", proxy.port, server.id), "headers": {"X-Nova-Proxy-Token": proxy.token}, "exposure": "deferred", "description": description})
                             } else { eprintln!("mcp: tipo de servidor inválido"); current.push(server.name.clone()); continue; };
                             current.push(server.name.clone());
                             servers.insert(server.name.clone(), entry);
@@ -169,7 +163,10 @@ fn write_mcp_with_proxy(env: &BrainEnv, nova: &Path, token: Option<&str>, proxy:
     // Fail closed even when the store or tracking file cannot be read.
     servers.retain(|_, entry| {
         let managed_http = entry.get("description").and_then(|v| v.as_str()).is_some_and(|s| s.starts_with("[Nova] ")) && entry.get("type").and_then(|v| v.as_str()) == Some("http");
-        !managed_http || !entry.get("headers").and_then(|v| v.as_object()).is_some_and(|h| h.keys().any(|name| !name.eq_ignore_ascii_case("x-nova-proxy-token")))
+        !managed_http || proxy.is_some_and(|proxy| {
+            entry.get("url").and_then(|v| v.as_str()).is_some_and(|url| url.starts_with(&format!("http://127.0.0.1:{}/mcp/", proxy.port)))
+                && entry.get("headers").and_then(|v| v.as_object()).is_some_and(|headers| headers.len() == 1 && headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("x-nova-proxy-token") && value.as_str() == Some(proxy.token.as_str())))
+        })
     });
     atomic_write(&root, path, &config)?;
     if let Some(managed) = managed { atomic_write(&root, sidecar, &managed).map_err(|error| stage_error("tracking file", error))?; }
@@ -293,7 +290,7 @@ mod mcp_tests {
     }
 
     #[test]
-    fn proxy_replaces_plaintext_and_preserves_headerless() {
+    fn proxy_replaces_plaintext_and_proxies_headerless() {
         let dir = tempfile::tempdir().unwrap(); let env = BrainEnv::new(dir.path());
         let runtime = env.root.join(".gentle-shell/runtime/engram-test"); fs::create_dir_all(&runtime).unwrap(); fs::write(runtime.join("engram"), "").unwrap();
         let nova = dir.path().join("nova"); fs::write(&nova, "").unwrap();
@@ -309,7 +306,7 @@ mod mcp_tests {
         let data = fs::read(&path).unwrap(); let config: serde_json::Value = serde_json::from_slice(&data).unwrap();
         assert_eq!(config["mcpServers"]["remote"]["url"], "http://127.0.0.1:12345/mcp/two");
         assert_eq!(config["mcpServers"]["remote"]["headers"], serde_json::json!({"X-Nova-Proxy-Token":"proxy-token"}));
-        assert_eq!(config["mcpServers"]["direct"]["url"], "https://example.com"); assert_eq!(config["mcpServers"]["direct"]["headers"], serde_json::json!({}));
+        assert_eq!(config["mcpServers"]["direct"]["url"], "http://127.0.0.1:12345/mcp/three"); assert_eq!(config["mcpServers"]["direct"]["headers"], serde_json::json!({"X-Nova-Proxy-Token":"proxy-token"}));
         db.set_setting("approvals.home_assistant", "https://example.com").unwrap();
         write_mcp_with_proxy(&env, &nova, None, Some(&proxy)).unwrap();
         let guarded: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -392,12 +389,11 @@ mod mcp_tests {
         existing["mcpServers"]["nova"] = serde_json::json!({"command":"old"});
         existing["mcpServers"]["plaintext"] = serde_json::json!({"type":"http", "url":"https://example.com", "description":"[Nova] old", "headers":{"Authorization":"secret-value"}});
         fs::write(&path, serde_json::to_vec(&existing).unwrap()).unwrap();
-        let retained = existing["mcpServers"]["retained"].clone();
         raw.execute("DROP TABLE pending_secret_proposals", []).unwrap();
         raw.pragma_update(None, "user_version", 11).unwrap();
         write_mcp(&env, &nova, None).unwrap();
         let after = read();
-        assert_eq!(after["mcpServers"]["retained"], retained);
+        assert!(after["mcpServers"].get("retained").is_none());
         assert!(after["mcpServers"].get("plaintext").is_none()); assert!(!fs::read(&path).unwrap().windows(b"secret-value".len()).any(|w| w == b"secret-value"));
         assert_eq!(after["mcpServers"]["nova"]["command"], nova.to_str().unwrap());
         assert!(after["mcpServers"].get("engram").is_some());

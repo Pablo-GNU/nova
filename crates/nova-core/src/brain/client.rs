@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -263,7 +263,7 @@ fn scheduled_origin() -> TurnOrigin { TurnOrigin { actor_id: "schedule".into(), 
 struct OriginGuard { origin: Arc<Mutex<BrainOrigin>>, turn: u64 }
 impl Drop for OriginGuard {
     fn drop(&mut self) {
-        self.origin.lock().unwrap_or_else(|e| e.into_inner()).end(self.turn, Instant::now());
+        self.origin.lock().unwrap_or_else(|e| e.into_inner()).end(self.turn, tokio::time::Instant::now().into_std());
     }
 }
 
@@ -763,7 +763,7 @@ impl BrainClient {
     }
 
     pub fn effective_origin(&self) -> TurnOrigin {
-        self.origin.lock().unwrap_or_else(|e| e.into_inner()).effective(Instant::now())
+        self.origin.lock().unwrap_or_else(|e| e.into_inner()).effective(tokio::time::Instant::now().into_std())
     }
 
     pub async fn try_ask_when_idle(&self, message: &str, timeout: Duration) -> Result<AskOutcome, BrainError> {
@@ -843,7 +843,7 @@ impl BrainClient {
             }
         }
         let turn = self.next_turn.fetch_add(1, Ordering::Relaxed);
-        self.origin.lock().unwrap_or_else(|e| e.into_inner()).begin(turn, origin, Instant::now());
+        self.origin.lock().unwrap_or_else(|e| e.into_inner()).begin(turn, origin, tokio::time::Instant::now().into_std());
         let _origin_guard = OriginGuard { origin: self.origin.clone(), turn };
         if let Some(guard) = scheduled_guard.as_mut() { guard.abort_on_drop = true; }
         let mut events = self.subscribe();

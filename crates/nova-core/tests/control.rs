@@ -5060,6 +5060,152 @@ async fn pending_non_chat_id_rejects_chat_and_non_chat_duplicates() {
 }
 
 #[tokio::test]
+async fn unapproved_control_turn_refuses_brain_actions_and_allows_reads() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, mut control, mut node) = session_fixture().await;
+        store.set_setting("approvals.device.control", "0").unwrap();
+        let (stream, fake) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(stream);
+        server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+        let (reader, _writer) = tokio::io::split(fake);
+        let mut lines = BufReader::new(reader).lines();
+        send_turn(&mut control, "unapproved-origin", None).await;
+        let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(prompt["type"], "prompt");
+        let socket = tmp.path().join("state/brain/ipc/operator.sock");
+        let cases = [
+            ("session", "open", json!({"id":1,"op":"session","action":"open","node":"node","cwd":"/tmp","prompt":"hello"})),
+            ("email", "send_request", json!({"id":2,"op":"email","action":"send_request"})),
+            ("file", "send", json!({"id":3,"op":"file","action":"send"})),
+            ("desktop", "open", json!({"id":4,"op":"desktop","action":"open","node":"node"})),
+            ("secret.propose", "", json!({"id":5,"op":"secret.propose","kind":"destination"})),
+        ];
+        for (op, action, request) in cases {
+            let response = desktop_call(&socket, request.clone()).await;
+            assert_eq!(response, json!({"id":request["id"],"ok":false,"error":{"code":"forbidden","message":"Desde este dispositivo no puedo hacer eso. Pídemelo desde el móvil o el PC."}}));
+            let audit = store.list_audit().unwrap().last().unwrap().clone();
+            assert_eq!(audit.actor, "mcp"); assert_eq!(audit.action, "action.refused"); assert_eq!(audit.outcome, "denied");
+            assert_eq!(serde_json::from_str::<Value>(&audit.params_json).unwrap(), json!({"op":op,"action":if action.is_empty() { Value::Null } else { json!(action) },"origin":"control"}));
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(100), node.next()).await.is_err(), "refused action reached node");
+        let list = tokio::spawn({ let socket = socket.clone(); async move { desktop_call(&socket, json!({"id":6,"op":"session","action":"list","node":"node"})).await } });
+        let Event::Message(request) = node.next().await.unwrap() else { panic!("expected node request") };
+        assert!(matches!(request.message, Message::SessionList(_)));
+        node.send(&Envelope::new("list-reply", "node", Some(request.id), Message::SessionListResult(nova_proto::SessionListResult { sessions: vec![] }))).await.unwrap();
+        assert_eq!(list.await.unwrap()["ok"], true);
+        assert_eq!(desktop_call(&socket, json!({"id":7,"op":"style.set","avatar":"gentleman"})).await["ok"], true);
+        assert!(desktop_call(&socket, json!({"id":8,"op":"schedule","action":"create","name":"test","instruction":"test","cron":"0 0 * * *"})).await["attention_id"].is_number());
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn approving_control_turn_keeps_brain_socket_behaviour() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, mut control, mut node) = session_fixture().await;
+        store.set_setting("approvals.device.control", "1").unwrap();
+        let (stream, fake) = tokio::io::duplex(8192); let (reader, writer) = tokio::io::split(stream);
+        server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+        let (reader, _writer) = tokio::io::split(fake); let mut lines = BufReader::new(reader).lines();
+        send_turn(&mut control, "approved-origin", None).await;
+        let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap(); assert_eq!(prompt["type"], "prompt");
+        let brain_socket = tmp.path().join("state/brain/ipc/operator.sock");
+        let full_socket = tmp.path().join("state/operator.sock");
+        let open = tokio::spawn({ let socket = brain_socket.clone(); async move { desktop_call(&socket, json!({"id":1,"op":"session","action":"open","node":"node","cwd":"/tmp","prompt":"hello"})).await } });
+        let Event::Message(request) = node.next().await.unwrap() else { panic!("expected node request") };
+        assert_eq!(request.message.type_name(), "session.open");
+        let reply = nova_proto::decode_frame(&json!({"v":1,"id":"result","node":"node","type":"session.open.result","ref":request.id,"payload":{"session":"s"}}).to_string()).unwrap();
+        node.send(&reply).await.unwrap(); assert_eq!(open.await.unwrap(), json!({"id":1,"ok":true,"result":{"session":"s"}}));
+        for request in [json!({"id":2,"op":"email","action":"send_request","actor":"mcp"}), json!({"id":3,"op":"file","action":"send","actor":"mcp"}), json!({"id":4,"op":"desktop","action":"open","node":"missing","actor":"mcp"}), json!({"id":5,"op":"secret.propose","kind":"destination","actor":"mcp"})] {
+            let brain = desktop_call(&brain_socket, request.clone()).await;
+            let full = desktop_call(&full_socket, request).await;
+            assert_eq!(brain, full);
+        }
+        assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "action.refused"));
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn scheduled_turn_refuses_brain_session_open() {
+    use serde_json::{json, Value}; use tokio::io::{AsyncBufReadExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, _control, mut node) = session_fixture().await;
+        let (stream, fake) = tokio::io::duplex(8192); let (reader, writer) = tokio::io::split(stream);
+        server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+        let (reader, _writer) = tokio::io::split(fake); let mut lines = BufReader::new(reader).lines();
+        let dir = tmp.path().join("state");
+        let created = desktop_call(&dir.join("operator.sock"), json!({"id":1,"op":"schedule","action":"create","name":"test","instruction":"test","cron":"0 0 * * *"})).await;
+        assert_eq!(created["ok"], true);
+        assert_eq!(desktop_call(&dir.join("operator.sock"), json!({"id":2,"op":"schedule","action":"run_now","task_id":created["task"]["id"]})).await["ok"], true);
+        let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap(); assert_eq!(prompt["type"], "prompt");
+        let reply = desktop_call(&dir.join("brain/ipc/operator.sock"), json!({"id":3,"op":"session","action":"open","node":"node","cwd":"/tmp","prompt":"hello"})).await;
+        assert_eq!(reply, json!({"id":3,"ok":false,"error":{"code":"forbidden","message":"Desde este dispositivo no puedo hacer eso. Pídemelo desde el móvil o el PC."}}));
+        let audit = store.list_audit().unwrap().last().unwrap().clone(); assert_eq!(audit.action, "action.refused"); assert_eq!(serde_json::from_str::<Value>(&audit.params_json).unwrap()["origin"], "schedule");
+        assert!(tokio::time::timeout(Duration::from_millis(100), node.next()).await.is_err());
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn operator_ask_turn_allows_brain_session_open() {
+    use serde_json::{json, Value}; use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, _control, mut node) = session_fixture().await;
+        let (stream, fake) = tokio::io::duplex(8192); let (reader, writer) = tokio::io::split(stream);
+        server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+        let (reader, _writer) = tokio::io::split(fake); let mut lines = BufReader::new(reader).lines();
+        let dir = tmp.path().join("state");
+        let mut ask = tokio::net::UnixStream::connect(dir.join("operator.sock")).await.unwrap();
+        ask.write_all(b"{\"id\":1,\"op\":\"brain.ask\",\"message\":\"hello\"}\n").await.unwrap();
+        let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap(); assert_eq!(prompt["type"], "prompt");
+        let open = tokio::spawn({ let socket = dir.join("brain/ipc/operator.sock"); async move { desktop_call(&socket, json!({"id":2,"op":"session","action":"open","node":"node","cwd":"/tmp","prompt":"hello"})).await } });
+        let Event::Message(request) = node.next().await.unwrap() else { panic!("expected node request") }; assert_eq!(request.message.type_name(), "session.open");
+        let reply = nova_proto::decode_frame(&json!({"v":1,"id":"result","node":"node","type":"session.open.result","ref":request.id,"payload":{"session":"s"}}).to_string()).unwrap();
+        node.send(&reply).await.unwrap(); assert_eq!(open.await.unwrap(), json!({"id":2,"ok":true,"result":{"session":"s"}}));
+        assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "action.refused"));
+        drop(ask); server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn late_terminal_tool_call_stays_refused_during_pc_turn_then_expires() {
+    use serde_json::{json, Value}; use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut terminal, mut node) = session_fixture().await;
+    let mut pc = second_control(&tmp, &store, &server).await;
+    store.set_setting("approvals.device.control", "0").unwrap();
+    store.set_setting("approvals.device.control-b", "1").unwrap();
+    let (stream, fake) = tokio::io::duplex(8192); let (reader, writer) = tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+    let (reader, mut writer) = tokio::io::split(fake); let mut lines = BufReader::new(reader).lines();
+    tokio::time::pause();
+    send_turn(&mut terminal, "terminal-origin", None).await;
+    let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    writer.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"handled"}})).as_bytes()).await.unwrap();
+    let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    writer.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"done"}})).as_bytes()).await.unwrap();
+    loop { if let Event::Message(reply) = next_reply(&mut terminal).await { if matches!(reply.message, Message::ControlTextReply(ref r) if r.text.as_deref() == Some("done")) { break; } } }
+    pc.send(&Envelope::new("pc-origin", "control-b", None, Message::ControlTextInput(nova_proto::ControlTextInput { attachments: Vec::new(), text: "pc-origin".into(), timeout_secs: None }))).await.unwrap();
+    let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap(); assert_eq!(prompt["type"], "prompt");
+    let socket = tmp.path().join("state/brain/ipc/operator.sock");
+    let make = |id| json!({"id":id,"op":"session","action":"open","node":"node","cwd":"/tmp","prompt":"hello"});
+    let refused = desktop_call(&socket, make(1)).await;
+    assert_eq!(refused, json!({"id":1,"ok":false,"error":{"code":"forbidden","message":"Desde este dispositivo no puedo hacer eso. Pídemelo desde el móvil o el PC."}}));
+    let audit = store.list_audit().unwrap().last().unwrap().clone(); assert_eq!(serde_json::from_str::<Value>(&audit.params_json).unwrap()["origin"], "control");
+    tokio::time::advance(Duration::from_secs(11)).await;
+    let mut open = tokio::spawn({ let socket = socket.clone(); async move { desktop_call(&socket, make(2)).await } });
+    let request = tokio::select! { result = &mut open => panic!("expected node request, got {:?}", result.unwrap()), event = node.next() => match event.unwrap() { Event::Message(request) => request, _ => panic!("expected node request") } };
+    assert_eq!(request.message.type_name(), "session.open");
+    let reply = nova_proto::decode_frame(&json!({"v":1,"id":"result","node":"node","type":"session.open.result","ref":request.id,"payload":{"session":"s"}}).to_string()).unwrap();
+    node.send(&reply).await.unwrap(); assert_eq!(open.await.unwrap(), json!({"id":2,"ok":true,"result":{"session":"s"}}));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn control_sessions_success_and_unknown_node() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, mut control, mut node) = session_fixture().await;

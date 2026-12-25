@@ -782,7 +782,9 @@ async fn start_with_hello_policy_and_announcements(
                 }));
                 Some(upstream)
             });
-            Some(tokio::spawn(super::mcp_proxy::serve(listener, proxy.token, resolve, proxy_shutdown)))
+            let proxy_brain = brain_sources.clone();
+            let trusted = Arc::new(move || resolve_brain(&proxy_brain).is_some_and(|client| client.effective_origin().trusted));
+            Some(tokio::spawn(super::mcp_proxy::serve_with_trust(listener, proxy.token, resolve, proxy_shutdown, trusted)))
         } else { None };
         let executor = super::scheduler::BrainExecutor {
             brain: Arc::new(brain_sources.clone()),

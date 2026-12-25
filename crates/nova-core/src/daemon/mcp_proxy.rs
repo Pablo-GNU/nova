@@ -12,15 +12,25 @@ type BoxError = Box<dyn Error + Send + Sync>;
 type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
 struct AbortOnDrop(JoinHandle<()>);
 impl Drop for AbortOnDrop { fn drop(&mut self) { self.0.abort(); } }
-struct Ctx { token: String, resolve: Resolver, permits: Arc<Semaphore>, waiting: Mutex<HashMap<String, Weak<Semaphore>>>, waiting_logs: Mutex<HashMap<String, std::time::Instant>>, header_timeout: Duration }
+struct Ctx { token: String, resolve: Resolver, trusted: Arc<dyn Fn() -> bool + Send + Sync>, permits: Arc<Semaphore>, waiting: Mutex<HashMap<String, Weak<Semaphore>>>, waiting_logs: Mutex<HashMap<String, std::time::Instant>>, header_timeout: Duration }
 
+#[cfg(test)]
 pub(crate) async fn serve(listener: TcpListener, token: String, resolve: Resolver, shutdown: watch::Receiver<bool>) {
     serve_with_timeout(listener, token, resolve, shutdown, Duration::from_secs(120)).await;
 }
 
-async fn serve_with_timeout(listener: TcpListener, token: String, resolve: Resolver, mut shutdown: watch::Receiver<bool>, header_timeout: Duration) {
+pub(crate) async fn serve_with_trust(listener: TcpListener, token: String, resolve: Resolver, shutdown: watch::Receiver<bool>, trusted: Arc<dyn Fn() -> bool + Send + Sync>) {
+    serve_with_timeout_and_trust(listener, token, resolve, shutdown, Duration::from_secs(120), trusted).await;
+}
+
+#[cfg(test)]
+async fn serve_with_timeout(listener: TcpListener, token: String, resolve: Resolver, shutdown: watch::Receiver<bool>, header_timeout: Duration) {
+    serve_with_timeout_and_trust(listener, token, resolve, shutdown, header_timeout, Arc::new(|| true)).await;
+}
+
+async fn serve_with_timeout_and_trust(listener: TcpListener, token: String, resolve: Resolver, mut shutdown: watch::Receiver<bool>, header_timeout: Duration, trusted: Arc<dyn Fn() -> bool + Send + Sync>) {
     if *shutdown.borrow() { return; }
-    let ctx = Arc::new(Ctx { token, resolve, permits: Arc::new(Semaphore::new(64)), waiting: Mutex::new(HashMap::new()), waiting_logs: Mutex::new(HashMap::new()), header_timeout });
+    let ctx = Arc::new(Ctx { token, resolve, trusted, permits: Arc::new(Semaphore::new(64)), waiting: Mutex::new(HashMap::new()), waiting_logs: Mutex::new(HashMap::new()), header_timeout });
     let mut connections = JoinSet::new();
     let connection_permits = Arc::new(Semaphore::new(64));
     let mut connection_log: Option<std::time::Instant> = None;
@@ -92,6 +102,10 @@ fn blocked_call(id: &serde_json::Value, name: &str, args: &serde_json::Value) ->
         " Si es una luz, una escena o un reproductor, repite la llamada indicando domain."
     } else { "" };
     let text = format!("Esta acción necesita la aprobación del usuario y NO se ha hecho. Pídela con la herramienta http_request de Nova al servicio de Home Assistant con su entity_id: quedará pendiente en el móvil y en el PC. No busques otra vía.{hint}");
+    blocked_response(id, &text)
+}
+
+fn blocked_response(id: &serde_json::Value, text: &str) -> Response<ProxyBody> {
     let body = serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"isError":true,"content":[{"type":"text","text":text}]}}).to_string();
     Response::builder().status(StatusCode::OK).header(hyper::header::CONTENT_TYPE, "application/json").body(Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed_unsync()).unwrap()
 }
@@ -147,27 +161,30 @@ async fn handle_inner(req: Request<Incoming>, ctx: Arc<Ctx>) -> Response<ProxyBo
     }
     let (parts, body) = req.into_parts();
     let oversized = Arc::new(AtomicBool::new(false));
-    let body: ProxyBody = if upstream.guard_home_assistant && parts.method == Method::POST {
+    let untrusted_user = !upstream.guard_home_assistant && !(ctx.trusted)();
+    let audit_untrusted = || { if untrusted_user { if let Some(audit) = &upstream.audit_blocked { audit(None); } } };
+    let body: ProxyBody = if (upstream.guard_home_assistant || untrusted_user) && parts.method == Method::POST {
         let mut types = parts.headers.get_all(hyper::header::CONTENT_TYPE).iter();
         let content_type_ok = types.next().and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(';').next().is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))) && types.next().is_none();
-        if parts.headers.contains_key(hyper::header::TRANSFER_ENCODING) || !content_type_ok { return fixed(StatusCode::BAD_REQUEST, "invalid request"); }
-        let bytes = match Limited::new(body, 1024 * 1024).collect().await { Ok(body) => body.to_bytes(), Err(_) => return fixed(StatusCode::PAYLOAD_TOO_LARGE, "request too large") };
-        let Some(value) = unique_json(&bytes) else { return fixed(StatusCode::BAD_REQUEST, "invalid request"); };
-        let Some(object) = value.as_object() else { return fixed(StatusCode::BAD_REQUEST, "invalid request"); };
+        if parts.headers.contains_key(hyper::header::TRANSFER_ENCODING) || !content_type_ok { audit_untrusted(); return fixed(StatusCode::BAD_REQUEST, "invalid request"); }
+        let bytes = match Limited::new(body, 1024 * 1024).collect().await { Ok(body) => body.to_bytes(), Err(_) => { audit_untrusted(); return fixed(StatusCode::PAYLOAD_TOO_LARGE, "request too large"); } };
+        let Some(value) = unique_json(&bytes) else { audit_untrusted(); return fixed(StatusCode::BAD_REQUEST, "invalid request"); };
+        let Some(object) = value.as_object() else { audit_untrusted(); return fixed(StatusCode::BAD_REQUEST, "invalid request"); };
         match object.get("method") {
             None if object.contains_key("id") && (object.contains_key("result") || object.contains_key("error")) => (),
             Some(serde_json::Value::String(method)) if method == "tools/call" => {
                 let params = object.get("params").and_then(|v| v.as_object());
                 let name = params.and_then(|p| p.get("name")).and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.and_then(|p| p.get("arguments")).unwrap_or(&serde_json::Value::Null);
-                if crate::services::action_policy::classify_home_assistant_tool(name, args) == crate::services::action_policy::Decision::Hold {
+                if untrusted_user || crate::services::action_policy::classify_home_assistant_tool(name, args) == crate::services::action_policy::Decision::Hold {
                     let safe = (!name.is_empty() && name.len() <= 200 && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')).then_some(name);
                     if let Some(audit) = &upstream.audit_blocked { audit(safe); }
-                    return blocked_call(object.get("id").unwrap_or(&serde_json::Value::Null), name, args);
+                    let id = object.get("id").unwrap_or(&serde_json::Value::Null);
+                    return if untrusted_user { blocked_response(id, crate::services::turn_origin::REFUSAL) } else { blocked_call(id, name, args) };
                 }
             }
             Some(serde_json::Value::String(method)) if method.starts_with("notifications/") || matches!(method.as_str(), "initialize" | "ping" | "tools/list" | "resources/list" | "resources/templates/list" | "resources/read" | "prompts/list" | "prompts/get" | "logging/setLevel" | "completion/complete") => (),
-            _ => return fixed(StatusCode::FORBIDDEN, "method refused"),
+            _ => { audit_untrusted(); return fixed(StatusCode::FORBIDDEN, "method refused"); },
         }
         Full::new(bytes).map_err(|never| match never {}).boxed_unsync()
     } else {
@@ -277,6 +294,39 @@ mod tests {
             let mut data = Vec::new(); socket.read_to_end(&mut data).await.unwrap(); String::from_utf8_lossy(&data).into_owned()
         }).await.expect("request timed out")
     }
+    #[tokio::test]
+    async fn proxy_untrusted_user_tools_refused_and_trusted_streams() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap(); let address = upstream.local_addr().unwrap();
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let remote = tokio::spawn(async move {
+            loop { let Ok((mut socket, _)) = upstream.accept().await else { break; }; let tx = seen_tx.clone(); tokio::spawn(async move {
+                let mut all = Vec::new(); let mut buf = [0; 4096];
+                loop { let n = socket.read(&mut buf).await.unwrap(); if n == 0 { break; } all.extend_from_slice(&buf[..n]); if let Some(pos) = all.windows(4).position(|w| w == b"\r\n\r\n") { let head = String::from_utf8_lossy(&all[..pos]).to_ascii_lowercase(); let len = head.lines().find_map(|s| s.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0); if all.len() >= pos + 4 + len { tx.send(all[pos+4..pos+4+len].to_vec()).unwrap(); break; } } }
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+            }); }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
+        let audit = Arc::new(Mutex::new(Vec::new())); let audit_calls = audit.clone();
+        let resolve: Resolver = Arc::new(move |_| { let audit = audit_calls.clone(); Some(Upstream { url: format!("http://{address}/"), headers: vec![], secret_values: vec![], guard_home_assistant: false, audit_blocked: Some(Arc::new(move |name| audit.lock().unwrap().push(name.map(str::to_owned)))) }) });
+        let trusted = Arc::new(AtomicBool::new(false)); let flag = trusted.clone();
+        let (stop, rx) = watch::channel(false); let server = tokio::spawn(serve_with_trust(listener, "token".into(), resolve, rx, Arc::new(move || flag.load(Ordering::SeqCst))));
+        let send = |body: &'static [u8]| async move { let mut req = format!("POST /mcp/a HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).into_bytes(); req.extend(body); raw_request(addr, &req).await };
+        let call = br#"{ "jsonrpc":"2.0", "id":7, "method":"tools/call", "params":{"name":"example"} }"#;
+        let response = send(call).await;
+        let json: serde_json::Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(json, serde_json::json!({"jsonrpc":"2.0","id":7,"result":{"isError":true,"content":[{"type":"text","text":crate::services::turn_origin::REFUSAL}]}}));
+        assert!(seen_rx.try_recv().is_err()); assert_eq!(&*audit.lock().unwrap(), &[Some("example".to_owned())]);
+        for malformed in [br#"[]"#.as_slice(), br#"{"method":"ping","method":"tools/call"}"#, br#"not json"#] { assert!(!send(malformed).await.starts_with("HTTP/1.1 200")); }
+        assert_eq!(&*audit.lock().unwrap(), &[Some("example".to_owned()), None, None, None]);
+        assert!(seen_rx.try_recv().is_err());
+        let list = br#"{"jsonrpc":"2.0","id":8,"method":"tools/list"}"#;
+        assert!(send(list).await.starts_with("HTTP/1.1 200")); assert_eq!(seen_rx.recv().await.unwrap(), list);
+        trusted.store(true, Ordering::SeqCst);
+        assert!(send(call).await.starts_with("HTTP/1.1 200")); assert_eq!(seen_rx.recv().await.unwrap(), call);
+        stop.send(true).unwrap(); server.await.unwrap(); remote.abort();
+    }
+
     #[tokio::test]
     async fn proxy_guards_home_assistant_tool_calls() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
