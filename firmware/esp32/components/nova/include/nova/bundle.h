@@ -30,8 +30,7 @@ typedef struct nova_bundle {
     size_t client_cert_len;
 } nova_bundle;
 
-/* Incomplete: client chain, time, identity and key checks are not yet implemented.
- * Do not use for pairing. A successful result owns its fields; free before reuse. */
+/* A successful result owns its fields; free it before reusing the output. */
 int nova_bundle_verify(const uint8_t *bundle, size_t bundle_len,
     const uint8_t *sig, size_t sig_len, const char *nonce_hex,
     const char own_fingerprint[97], int64_t now, nova_bundle *out);

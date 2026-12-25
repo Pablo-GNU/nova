@@ -10,7 +10,7 @@ export CARGO_BUILD_JOBS = 2
 
 .PHONY: test interop
 
-test: build/test build/test_parse build/test_identity build/test_bundle
+test: build/test build/test_parse build/test_identity build/test_bundle build/bundle-cases.txt
 	./build/test
 	./build/test_parse
 	./build/test_identity
@@ -20,6 +20,9 @@ build/test_bundle: test_bundle.c ../components/nova/bundle.c ../components/nova/
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
 		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
+
+build/bundle-cases.txt: build/identity_msgs interop/src/bin/bundle.rs interop/Cargo.lock
+	set -o pipefail; ./build/identity_msgs | cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin bundle -- make > $@
 
 build/test_identity: test_identity.c ../components/nova/identity.c
 	mkdir -p build

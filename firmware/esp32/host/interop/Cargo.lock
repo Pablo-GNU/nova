@@ -263,8 +263,10 @@ dependencies = [
  "nova-pair",
  "nova-pki",
  "nova-proto",
+ "rcgen",
  "rustls-pki-types",
  "serde_json",
+ "time",
 ]
 
 [[package]]

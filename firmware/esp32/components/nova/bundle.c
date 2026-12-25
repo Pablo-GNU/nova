@@ -1,5 +1,6 @@
 #include "nova/bundle.h"
 #include "json_internal.h"
+#include "cert_internal.h"
 
 #include <string.h>
 #ifndef WOLFSSL_USER_SETTINGS
@@ -8,6 +9,7 @@
 #include <wolfssl/wolfcrypt/asn.h>
 #include <wolfssl/wolfcrypt/memory.h>
 #include <wolfssl/wolfcrypt/oid_sum.h>
+#include <wolfssl/wolfcrypt/sha512.h>
 #include <wolfssl/wolfcrypt/wc_mldsa.h>
 
 #define TEMP DYNAMIC_TYPE_TMP_BUFFER
@@ -73,6 +75,18 @@ static int decode_hex(const char *s, uint8_t **out, size_t *len)
     return 0;
 }
 
+static int load_public_key(wc_MlDsaKey *key, const DecodedCert *cert)
+{
+    word32 index = 0;
+    if (cert->keyOID != ML_DSA_LEVEL5k || wc_MlDsaKey_SetParams(key, WC_ML_DSA_87)) {
+        return -1;
+    }
+    if (cert->pubKeySize == 2592) {
+        return wc_MlDsaKey_ImportPubRaw(key, cert->publicKey, cert->pubKeySize);
+    }
+    return wc_MlDsaKey_PublicKeyDecode(key, cert->publicKey, cert->pubKeySize, &index);
+}
+
 static int signature_ok(const uint8_t *ca, size_t ca_len, const uint8_t *sig,
     size_t sig_len, const uint8_t *bundle, size_t bundle_len)
 {
@@ -83,7 +97,6 @@ static int signature_ok(const uint8_t *ca, size_t ca_len, const uint8_t *sig,
     int initialized = 0;
     int result = 0;
     int valid = 0;
-    word32 index = 0;
     if (sig_len != WC_MLDSA_87_SIG_SIZE || ca_len == 0) {
         return 0;
     }
@@ -104,15 +117,7 @@ static int signature_ok(const uint8_t *ca, size_t ca_len, const uint8_t *sig,
         goto done;
     }
     initialized = 2;
-    if (wc_MlDsaKey_SetParams(key, WC_ML_DSA_87) != 0) {
-        goto done;
-    }
-    if (cert->pubKeySize == 2592) {
-        if (wc_MlDsaKey_ImportPubRaw(key, cert->publicKey, cert->pubKeySize) != 0) {
-            goto done;
-        }
-    } else if (wc_MlDsaKey_PublicKeyDecode(key, cert->publicKey,
-            cert->pubKeySize, &index) != 0) {
+    if (load_public_key(key, cert) != 0) {
         goto done;
     }
     memcpy(msg, domain, sizeof(domain));
@@ -134,23 +139,212 @@ done:
     return result;
 }
 
-static int check_client_certificate(const uint8_t *der, size_t len)
+static int date_digits(const unsigned char *p, int n)
 {
-    DecodedCert *cert;
-    int ret;
-    if (len == 0) {
+    int value = 0;
+    for (int i = 0; i < n; i++) {
+        if (p[i] < '0' || p[i] > '9') {
+            return -1;
+        }
+        value = value * 10 + p[i] - '0';
+    }
+    return value;
+}
+
+static int date_seconds(const unsigned char *p, int n, int64_t *out)
+{
+    static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int year;
+    int month;
+    int day;
+    int hour;
+    int minute;
+    int second;
+    int era;
+    int yoe;
+    int doy;
+    int doe;
+    int leap;
+    int year_digits;
+    if (p == NULL || (n != 15 && n != 17) || p[1] != n - 2 || p[n - 1] != 'Z') {
         return -1;
+    }
+    year_digits = p[0] == 0x17 && n == 15 ? 2 : p[0] == 0x18 && n == 17 ? 4 : 0;
+    if (year_digits == 0) {
+        return -1;
+    }
+    p += 2;
+    year = date_digits(p, year_digits);
+    if (year < 0) {
+        return -1;
+    }
+    if (year_digits == 2) {
+        year += year >= 50 ? 1900 : 2000;
+    }
+    p += year_digits;
+    month = date_digits(p, 2);
+    day = date_digits(p + 2, 2);
+    hour = date_digits(p + 4, 2);
+    minute = date_digits(p + 6, 2);
+    second = date_digits(p + 8, 2);
+    leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    if (month < 1 || month > 12 || day < 1 ||
+        day > days[month - 1] + (month == 2 && leap) || hour < 0 || hour > 23 ||
+        minute < 0 || minute > 59 || second < 0 || second > 59) {
+        return -1;
+    }
+    year -= month <= 2;
+    era = year / 400;
+    yoe = year - era * 400;
+    doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    *out = ((int64_t)era * 146097 + doe - 719468) * 86400 +
+        hour * 3600 + minute * 60 + second;
+    return 0;
+}
+
+static int identity_matches(const DecodedCert *cert, const char *node, const char *role)
+{
+    static const char id_prefix[] = "urn:nova:id:";
+    static const char role_prefix[] = "urn:nova:role:";
+    size_t n = strlen(node);
+    int ids = 0;
+    int roles = 0;
+    if (n == 0 || n > 128 || strcmp(role, "control") != 0) {
+        return 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char c = node[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+            return 0;
+        }
+    }
+    for (const DNS_entry *entry = cert->altNames; entry != NULL; entry = entry->next) {
+        if (entry->type != ASN_URI_TYPE || entry->len < 0) {
+            continue;
+        }
+        if ((size_t)entry->len >= sizeof(id_prefix) - 1 &&
+            memcmp(entry->name, id_prefix, sizeof(id_prefix) - 1) == 0) {
+            ids++;
+            if ((size_t)entry->len != sizeof(id_prefix) - 1 + n ||
+                memcmp(entry->name + sizeof(id_prefix) - 1, node, n) != 0) {
+                return 0;
+            }
+        }
+        if ((size_t)entry->len >= sizeof(role_prefix) - 1 &&
+            memcmp(entry->name, role_prefix, sizeof(role_prefix) - 1) == 0) {
+            roles++;
+            if ((size_t)entry->len != sizeof(role_prefix) - 1 + 7 ||
+                memcmp(entry->name + sizeof(role_prefix) - 1, "control", 7) != 0) {
+                return 0;
+            }
+        }
+    }
+    return ids == 1 && roles == 1;
+}
+
+int nova_check_client_certificate(const uint8_t *der, size_t len, const uint8_t *ca,
+    size_t ca_len, const char *node_id, const char *role, const char *fingerprint, int64_t now)
+{
+    static const char hex[] = "0123456789abcdef";
+    DecodedCert *cert = NULL;
+    DecodedCert *issuer = NULL;
+    wc_MlDsaKey *key = NULL;
+    unsigned char *spki = NULL;
+    unsigned char digest[48];
+    char computed[97];
+    int64_t before;
+    int64_t after;
+    int initialized = 0;
+    int valid = 0;
+    int n;
+    int ret = NOVA_BUNDLE_CHAIN;
+    if (!der || !len || len > NOVA_BUNDLE_MAX_SIZE || !ca || !ca_len ||
+        ca_len > NOVA_BUNDLE_MAX_SIZE || !node_id || !role || !fingerprint) {
+        return ret;
     }
     cert = XMALLOC(sizeof(*cert), NULL, TEMP);
-    if (cert == NULL) {
-        return -1;
+    issuer = XMALLOC(sizeof(*issuer), NULL, TEMP);
+    key = XMALLOC(sizeof(*key), NULL, TEMP);
+    spki = XMALLOC(2614, NULL, TEMP);
+    if (!cert || !issuer || !key || !spki) {
+        goto done;
     }
     wc_InitDecodedCert(cert, der, (word32)len, NULL);
-    /* Chain, validity, identity and key checks are added next; do not use for pairing
-     * before then. */
-    ret = wc_ParseCert(cert, CERT_TYPE, NO_VERIFY, NULL);
-    wc_FreeDecodedCert(cert);
+    wc_InitDecodedCert(issuer, ca, (word32)ca_len, NULL);
+    initialized = 1;
+    if (wc_ParseCert(cert, CERT_TYPE, NO_VERIFY, NULL) != 0 || cert->criticalExt ||
+        wc_ParseCert(issuer, CERT_TYPE, NO_VERIFY, NULL) != 0 ||
+        !issuer->isCA || cert->isCA || cert->signatureOID != CTC_ML_DSA_87 ||
+        cert->keyOID != ML_DSA_LEVEL5k || !cert->extExtKeyUsageSet ||
+        !(cert->extExtKeyUsage & EXTKEYUSE_CLIENT_AUTH) ||
+        memcmp(cert->issuerHash, issuer->subjectHash, sizeof(cert->issuerHash)) ||
+        cert->sigIndex <= cert->certBegin || cert->sigIndex > len ||
+        cert->sigLength != WC_MLDSA_87_SIG_SIZE) {
+        goto done;
+    }
+    memset(key, 0, sizeof(*key));
+    if (wc_MlDsaKey_Init(key, NULL, INVALID_DEVID) != 0) {
+        goto done;
+    }
+    initialized = 2;
+    if (load_public_key(key, issuer) != 0 ||
+        wc_MlDsaKey_VerifyCtx(key, cert->signature, cert->sigLength, NULL, 0,
+            der + cert->certBegin, cert->sigIndex - cert->certBegin, &valid) != 0 || !valid) {
+        goto done;
+    }
+    if (date_seconds(cert->beforeDate, cert->beforeDateLen, &before) ||
+        date_seconds(cert->afterDate, cert->afterDateLen, &after)) {
+        goto done;
+    }
+    ret = NOVA_BUNDLE_NOT_YET_VALID;
+    if (now < before) {
+        goto done;
+    }
+    ret = NOVA_BUNDLE_EXPIRED;
+    if (now > after) {
+        goto done;
+    }
+    ret = NOVA_BUNDLE_IDENTITY;
+    if (!identity_matches(cert, node_id, role)) {
+        goto done;
+    }
+    ret = NOVA_BUNDLE_KEY;
+    wc_MlDsaKey_Free(key);
+    initialized = 1;
+    memset(key, 0, sizeof(*key));
+    if (wc_MlDsaKey_Init(key, NULL, INVALID_DEVID) != 0) {
+        goto done;
+    }
+    initialized = 2;
+    if (load_public_key(key, cert) != 0) {
+        goto done;
+    }
+    n = wc_MlDsaKey_PublicKeyToDer(key, spki, 2614, 1);
+    if (n <= 0 || wc_Sha384Hash(spki, (word32)n, digest) != 0) {
+        goto done;
+    }
+    for (size_t i = 0; i < sizeof(digest); i++) {
+        computed[2 * i] = hex[digest[i] >> 4];
+        computed[2 * i + 1] = hex[digest[i] & 15];
+    }
+    computed[96] = '\0';
+    if (strcmp(computed, fingerprint) != 0) {
+        goto done;
+    }
+    ret = 0;
+done:
+    if (initialized >= 2) {
+        wc_MlDsaKey_Free(key);
+    }
+    if (initialized >= 1) {
+        wc_FreeDecodedCert(cert);
+        wc_FreeDecodedCert(issuer);
+    }
     XFREE(cert, NULL, TEMP);
+    XFREE(issuer, NULL, TEMP);
+    XFREE(key, NULL, TEMP);
+    XFREE(spki, NULL, TEMP);
     return ret;
 }
 
@@ -184,7 +378,6 @@ int nova_bundle_verify(const uint8_t *bundle, size_t bundle_len,
     cJSON *root = NULL;
     nova_bundle result = {0};
     int ret = NOVA_BUNDLE_MALFORMED;
-    (void)now;
     if (out != NULL) {
         memset(out, 0, sizeof(*out));
     }
@@ -248,10 +441,13 @@ int nova_bundle_verify(const uint8_t *bundle, size_t bundle_len,
     if (decode_hex(fields[5]->valuestring, &result.client_cert, &result.client_cert_len) != 0) {
         goto done;
     }
-    ret = NOVA_BUNDLE_CHAIN;
-    if (check_client_certificate(result.client_cert, result.client_cert_len) != 0) {
+    ret = nova_check_client_certificate(result.client_cert, result.client_cert_len,
+        result.ca_cert, result.ca_cert_len, fields[0]->valuestring, fields[1]->valuestring,
+        own_fingerprint, now);
+    if (ret != 0) {
         goto done;
     }
+    ret = NOVA_BUNDLE_MALFORMED;
     result.node_id = copy_string(fields[0]->valuestring);
     if (result.node_id == NULL) {
         goto done;

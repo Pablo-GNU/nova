@@ -10,8 +10,7 @@ On ESP32, enable radio or bootloader entropy before initializing the identity RN
 Run Linux sanitizer checks with `make -C firmware/esp32/host test` and verify
 C messages with nova-proto using `make -C firmware/esp32/host interop`.
 Interop also checks device CSRs and issued client certificates against nova-pki.
-Bundle parsing and signature checks are in progress: do not use them for pairing until
-client certificate chain, time, identity and key checks are implemented.
+The portable bundle validator checks signatures, certificate chains, time and identity.
 Interop needs an offline Cargo cache and `~/.cargo/bin`.
 The parser uses ESP-IDF's cJSON; set `CJSON_DIR` to override its location.
 Input is length-delimited; nesting is limited to 32. Identifier fields and
