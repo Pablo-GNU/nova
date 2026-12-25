@@ -1,0 +1,822 @@
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision {
+    Read,
+    Everyday,
+    Hold,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Check {
+    CoverDeviceClass,
+}
+#[derive(Debug)]
+pub struct Verdict {
+    pub decision: Decision,
+    pub summary: String,
+    pub checks: Vec<Check>,
+}
+/// Classifies the request only; callers must enforce all checks and secret rules.
+pub fn classify_http(
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    home_assistant: Option<&str>,
+    headers: &[&str],
+) -> Verdict {
+    use crate::services::secret_store::Destination;
+    let origin = Destination::of_url(url).ok();
+    let path = url.split_once("://").and_then(|(_, rest)| {
+        let i = rest.find(['/', '?', '#'])?;
+        rest[i..].starts_with('/').then_some(&rest[i..])
+    });
+    let clean_path = path.map(|s| s.split('?').next().unwrap_or(""));
+    let summary = match (origin.as_ref(), clean_path) {
+        (Some(host), Some(path))
+            if path.len() <= 80 && known_notice_path(path) && path.split('/').all(safe_segment) =>
+        {
+            format!(
+                "Enviar una orden {} a {}{}",
+                if !method.is_empty() && method.bytes().all(|c| c.is_ascii_uppercase()) {
+                    method
+                } else {
+                    "HTTP"
+                },
+                host,
+                path
+            )
+        }
+        (Some(host), _) => format!("Enviar una orden HTTP a una dirección de {host}"),
+        _ => "Enviar una petición HTTP".to_owned(),
+    };
+    let summary = action_summary(clean_path, body).unwrap_or(summary);
+    let verdict = |decision, checks| Verdict {
+        decision,
+        summary: summary.clone(),
+        checks,
+    };
+    if origin.is_none()
+        || url.contains('#')
+        || url.contains('\\')
+        || url.chars().any(|c| c.is_control())
+        || headers.iter().any(|h| {
+            [
+                "x-http-method-override",
+                "x-method-override",
+                "x-http-method",
+            ]
+            .iter()
+            .any(|name| h.eq_ignore_ascii_case(name))
+        })
+    {
+        return verdict(Decision::Hold, vec![]);
+    }
+    let trusted = home_assistant.and_then(|s| Destination::parse(s).ok());
+    if matches!(method, "GET" | "HEAD") {
+        if body.is_some() {
+            return verdict(Decision::Hold, vec![]);
+        }
+        if trusted.is_some() && origin == trusted && !safe_ha_read(path) {
+            return verdict(Decision::Hold, vec![]);
+        }
+        return verdict(Decision::Read, vec![]);
+    }
+    if method != "POST" || origin.is_none() || origin != trusted {
+        return verdict(Decision::Hold, vec![]);
+    }
+    let Some(path) = path else {
+        return verdict(Decision::Hold, vec![]);
+    };
+    let Some(rest) = path.strip_prefix("/api/services/") else {
+        return verdict(Decision::Hold, vec![]);
+    };
+    let Some((domain, service)) = rest.split_once('/') else {
+        return verdict(Decision::Hold, vec![]);
+    };
+    if !domain
+        .bytes()
+        .chain(service.bytes())
+        .all(|c| c.is_ascii_lowercase() || c == b'_')
+        || domain.is_empty()
+        || service.is_empty()
+    {
+        return verdict(Decision::Hold, vec![]);
+    }
+    let keys: &[&str] = match (domain, service) {
+        ("light", "turn_on") => &[
+            "brightness",
+            "brightness_pct",
+            "color_name",
+            "rgb_color",
+            "color_temp_kelvin",
+            "transition",
+        ],
+        ("light", "turn_off" | "toggle") => &["transition"],
+        ("scene", "turn_on") => &["transition"],
+        (
+            "media_player",
+            "turn_on"
+            | "turn_off"
+            | "volume_up"
+            | "volume_down"
+            | "media_play"
+            | "media_pause"
+            | "media_play_pause"
+            | "media_stop"
+            | "media_next_track"
+            | "media_previous_track",
+        ) => &[],
+        ("media_player", "volume_set") => &["volume_level"],
+        ("media_player", "volume_mute") => &["is_volume_muted"],
+        ("media_player", "select_source") => &["source"],
+        ("media_player", "shuffle_set") => &["shuffle"],
+        ("media_player", "repeat_set") => &["repeat"],
+        ("media_player", "play_media") => &["media_content_type", "media_content_id"],
+        (
+            "cover",
+            "open_cover" | "close_cover" | "stop_cover" | "open_cover_tilt" | "close_cover_tilt"
+            | "stop_cover_tilt",
+        ) => &[],
+        ("cover", "set_cover_position") => &["position"],
+        ("cover", "set_cover_tilt_position") => &["tilt_position"],
+        ("climate", "set_temperature") => &["temperature"],
+        ("climate", "set_hvac_mode") => &["hvac_mode"],
+        ("climate", "set_fan_mode") => &["fan_mode"],
+        ("climate", "set_preset_mode") => &["preset_mode"],
+        ("climate", "turn_on" | "turn_off") => &[],
+        ("shopping_list", "add_item") => &["name"],
+        ("todo", "add_item") => &["item", "description", "due_date", "due_datetime"],
+        _ => return verdict(Decision::Hold, vec![]),
+    };
+    let Some(bytes) = body.filter(|b| b.len() < 16 * 1024) else {
+        return verdict(Decision::Hold, vec![]);
+    };
+    if bytes.windows(2).any(|w| w == b"{{" || w == b"{%") {
+        return verdict(Decision::Hold, vec![]);
+    }
+    let Some(obj) = parse_object(bytes) else {
+        return verdict(Decision::Hold, vec![]);
+    };
+    fn contains_template(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::String(s) => s.contains("{{") || s.contains("{%"),
+            serde_json::Value::Array(a) => a.iter().any(contains_template),
+            serde_json::Value::Object(_) => true,
+            _ => false,
+        }
+    }
+    if obj.iter().any(|(k, v)| {
+        (k != "entity_id" && !keys.contains(&k.as_str()))
+            || contains_template(v)
+            || v.as_array()
+                .is_some_and(|a| a.iter().any(|v| v.is_array() || v.is_object()))
+    }) {
+        return verdict(Decision::Hold, vec![]);
+    }
+    let valid_entity = |v: &serde_json::Value| {
+        v.as_str().is_some_and(|s| {
+            s.strip_prefix(domain)
+                .and_then(|s| s.strip_prefix('.'))
+                .is_some_and(|id| {
+                    !id.is_empty()
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+                })
+        })
+    };
+    match obj.get("entity_id") {
+        Some(v) if valid_entity(v) => (),
+        Some(serde_json::Value::Array(a))
+            if (1..=20).contains(&a.len()) && a.iter().all(valid_entity) =>
+        {
+            ()
+        }
+        None if domain == "shopping_list" => (),
+        _ => return verdict(Decision::Hold, vec![]),
+    }
+    if obj
+        .iter()
+        .any(|(key, value)| key != "entity_id" && !valid_data(key, value))
+    {
+        return verdict(Decision::Hold, vec![]);
+    }
+    let required: &[&str] = match (domain, service) {
+        ("media_player", "volume_set") => &["volume_level"],
+        ("media_player", "volume_mute") => &["is_volume_muted"],
+        ("media_player", "select_source") => &["source"],
+        ("media_player", "shuffle_set") => &["shuffle"],
+        ("media_player", "repeat_set") => &["repeat"],
+        ("media_player", "play_media") => &["media_content_type", "media_content_id"],
+        ("cover", "set_cover_position") => &["position"],
+        ("cover", "set_cover_tilt_position") => &["tilt_position"],
+        ("climate", "set_temperature") => &["temperature"],
+        ("climate", "set_hvac_mode") => &["hvac_mode"],
+        ("climate", "set_fan_mode") => &["fan_mode"],
+        ("climate", "set_preset_mode") => &["preset_mode"],
+        ("shopping_list", "add_item") => &["name"],
+        ("todo", "add_item") => &["item"],
+        _ => &[],
+    };
+    if required.iter().any(|key| !obj.contains_key(*key)) {
+        return verdict(Decision::Hold, vec![]);
+    }
+    if domain == "media_player"
+        && service == "play_media"
+        && !obj
+            .get("media_content_type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| {
+                [
+                    "music",
+                    "playlist",
+                    "album",
+                    "artist",
+                    "track",
+                    "radio",
+                    "podcast",
+                    "AMAZON_MUSIC",
+                    "SPOTIFY",
+                    "TUNEIN",
+                ]
+                .contains(&s)
+            })
+    {
+        return verdict(Decision::Hold, vec![]);
+    }
+    verdict(
+        Decision::Everyday,
+        if domain == "cover" {
+            vec![Check::CoverDeviceClass]
+        } else {
+            vec![]
+        },
+    )
+}
+
+fn valid_data(key: &str, value: &serde_json::Value) -> bool {
+    let number = |lo, hi| value.as_f64().is_some_and(|v| (lo..=hi).contains(&v));
+    let string = || {
+        value.as_str().is_some_and(|s| {
+            !s.is_empty() && s.chars().count() <= 200 && !s.chars().any(char::is_control)
+        })
+    };
+    match key {
+        "brightness" => value.as_u64().is_some_and(|v| v <= 255),
+        "brightness_pct" | "position" | "tilt_position" => number(0.0, 100.0),
+        "volume_level" => number(0.0, 1.0),
+        "temperature" => number(5.0, 30.0),
+        "transition" => number(0.0, 300.0),
+        "color_temp_kelvin" => number(1000.0, 12000.0),
+        "is_volume_muted" | "shuffle" => value.is_boolean(),
+        "rgb_color" => value.as_array().is_some_and(|a| {
+            a.len() == 3 && a.iter().all(|v| v.as_u64().is_some_and(|n| n <= 255))
+        }),
+        "hvac_mode" => value.as_str().is_some_and(|s| {
+            [
+                "off",
+                "heat",
+                "cool",
+                "heat_cool",
+                "auto",
+                "dry",
+                "fan_only",
+            ]
+            .contains(&s)
+        }),
+        "repeat" => value
+            .as_str()
+            .is_some_and(|s| ["off", "one", "all"].contains(&s)),
+        "color_name" | "source" | "media_content_type" | "media_content_id" | "fan_mode"
+        | "preset_mode" | "name" | "item" | "description" | "due_date" | "due_datetime" => string(),
+        _ => false,
+    }
+}
+
+fn safe_ha_read(path: Option<&str>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    let (path, query) = path
+        .split_once('?')
+        .map_or((path, None), |(p, q)| (p, Some(q)));
+    if path.contains('%') || path.contains("//") || path.contains("..") {
+        return false;
+    }
+    let prefix = |p: &str| path == p || path.strip_prefix(p).is_some_and(|s| s.starts_with('/'));
+    let queryable =
+        prefix("/api/history/period") || prefix("/api/logbook") || prefix("/api/calendars");
+    if query.is_some() && !queryable {
+        return false;
+    }
+    queryable
+        || matches!(
+            path,
+            "/api/" | "/api/config" | "/api/states" | "/api/services" | "/api/events"
+        )
+        || path.strip_prefix("/api/states/").is_some_and(|entity| {
+            !entity.is_empty()
+                && !entity.contains('/')
+                && entity
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'.')
+        })
+}
+
+fn known_notice_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/" | "/api/config" | "/api/states" | "/api/services" | "/api/events"
+    ) || path
+        .strip_prefix("/api/services/")
+        .and_then(|s| s.split_once('/'))
+        .is_some_and(|(domain, service)| {
+            [
+                "automation",
+                "script",
+                "switch",
+                "lock",
+                "cover",
+                "alarm_control_panel",
+                "light",
+                "scene",
+                "media_player",
+                "climate",
+                "shopping_list",
+                "todo",
+            ]
+            .contains(&domain)
+                && [
+                    "turn_on",
+                    "turn_off",
+                    "toggle",
+                    "unlock",
+                    "lock",
+                    "open_cover",
+                    "close_cover",
+                    "play_media",
+                    "volume_set",
+                    "set_temperature",
+                    "add_item",
+                ]
+                .contains(&service)
+        })
+}
+
+fn safe_segment(segment: &str) -> bool {
+    if segment.len() > 24
+        || !segment
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-".contains(&c))
+    {
+        return false;
+    }
+    let digits = segment.bytes().filter(u8::is_ascii_digit).count();
+    !(segment.len() >= 12 && (digits >= 4 || segment.bytes().all(|c| c.is_ascii_hexdigit())))
+}
+
+fn action_summary(path: Option<&str>, body: Option<&[u8]>) -> Option<String> {
+    let path = path?;
+    let (domain, service) = path.strip_prefix("/api/services/")?.split_once('/')?;
+    let noun = match domain {
+        "automation" => "automatización",
+        "script" => "script",
+        "switch" => "interruptor",
+        "lock" => "cerradura",
+        "cover" => "persiana",
+        "alarm_control_panel" => "alarma",
+        _ => return None,
+    };
+    let verb = match service {
+        "turn_on" => "Activar",
+        "turn_off" => "Desactivar",
+        "lock" if domain == "lock" => "Cerrar",
+        "unlock" if domain == "lock" => "Abrir",
+        "open_cover" if domain == "cover" => "Abrir",
+        "close_cover" if domain == "cover" => "Cerrar",
+        _ => return None,
+    };
+    let object = parse_object(body?)?;
+    let entity = object.get("entity_id")?.as_str()?;
+    let id = entity.strip_prefix(domain)?.strip_prefix('.')?;
+    if id.is_empty() || !safe_segment(id) {
+        return None;
+    }
+    Some(format!(
+        "{verb} {} {noun} «{id}»",
+        if domain == "script" || domain == "switch" {
+            "el"
+        } else {
+            "la"
+        }
+    ))
+}
+
+fn parse_object(bytes: &[u8]) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
+    use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+    struct Object;
+    impl<'de> Visitor<'de> for Object {
+        type Value = std::collections::BTreeMap<String, serde_json::Value>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object without duplicate keys")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut out = Self::Value::new();
+            while let Some((key, value)) = map.next_entry::<String, serde_json::Value>()? {
+                if out.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate key"));
+                }
+            }
+            Ok(out)
+        }
+    }
+    struct Unique(std::collections::BTreeMap<String, serde_json::Value>);
+    impl<'de> Deserialize<'de> for Unique {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_map(Object).map(Unique)
+        }
+    }
+    serde_json::from_slice::<Unique>(bytes).ok().map(|u| u.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn classify_http(
+        method: &str,
+        url: &str,
+        body: Option<&[u8]>,
+        home_assistant: Option<&str>,
+    ) -> Verdict {
+        super::classify_http(method, url, body, home_assistant, &[])
+    }
+    const HA: &str = "https://ha.example.test";
+    fn classify(path: &str, body: &str) -> Verdict {
+        classify_http(
+            "POST",
+            &format!("{HA}{path}"),
+            Some(body.as_bytes()),
+            Some(HA),
+        )
+    }
+    #[test]
+    fn action_policy_examples_and_escapes() {
+        for (path, body) in [
+            (
+                "/api/services/light/turn_on",
+                r#"{"entity_id":"light.lamp"}"#,
+            ),
+            (
+                "/api/services/scene/turn_on",
+                r#"{"entity_id":"scene.evening"}"#,
+            ),
+            (
+                "/api/services/media_player/play_media",
+                r#"{"entity_id":"media_player.speaker","media_content_type":"music","media_content_id":"album"}"#,
+            ),
+            (
+                "/api/services/climate/set_temperature",
+                r#"{"entity_id":"climate.room","temperature":20}"#,
+            ),
+            (
+                "/api/services/shopping_list/add_item",
+                r#"{"name":"bread"}"#,
+            ),
+            (
+                "/api/services/todo/add_item",
+                r#"{"entity_id":"todo.list","item":"bread"}"#,
+            ),
+        ] {
+            assert_eq!(classify(path, body).decision, Decision::Everyday, "{path}");
+        }
+        for (path, body) in [
+            (
+                "/api/services/automation/turn_off",
+                r#"{"entity_id":"automation.limit"}"#,
+            ),
+            (
+                "/api/services/switch/turn_off",
+                r#"{"entity_id":"switch.x"}"#,
+            ),
+            (
+                "/api/services/script/turn_on",
+                r#"{"entity_id":"script.x"}"#,
+            ),
+            (
+                "/api/services/homeassistant/turn_off",
+                r#"{"entity_id":"light.x"}"#,
+            ),
+            (
+                "/api/services/input_boolean/turn_off",
+                r#"{"entity_id":"input_boolean.x"}"#,
+            ),
+            ("/api/services/lock/unlock", r#"{"entity_id":"lock.x"}"#),
+            (
+                "/api/services/alarm_control_panel/turn_off",
+                r#"{"entity_id":"alarm_control_panel.x"}"#,
+            ),
+            (
+                "/api/services/light/turn_off",
+                r#"{"entity_id":"automation.x"}"#,
+            ),
+            (
+                "/api/services/light/turn_off",
+                r#"{"entity_id":["light.x","automation.x"]}"#,
+            ),
+            ("/api/services/light/turn_off", r#"{"entity_id":"all"}"#),
+            (
+                "/api/services/light/turn_off",
+                r#"{"entity_id":"light.x","area_id":"x"}"#,
+            ),
+            (
+                "/api/services/media_player/play_media",
+                r#"{"entity_id":"media_player.x","media_content_type":"custom"}"#,
+            ),
+            ("/api/states/light.x", r#"{}"#),
+            ("/api/config/x", r#"{}"#),
+            (
+                "/api/services/light/turn_on/../../automation/turn_off",
+                r#"{}"#,
+            ),
+            ("/api/services/light/%2e", r#"{}"#),
+            ("/api/services/Light/turn_on", r#"{}"#),
+            (
+                "/api/services/light/turn_on?return_response",
+                r#"{"entity_id":"light.x"}"#,
+            ),
+            ("/api/services/light/turn_on", "entity_id=light.x"),
+            ("/api/services/light/turn_on", r#"{} {}"#),
+            (
+                "/api/services/light/turn_on",
+                r#"{"entity_id":"light.x","entity_id":"light.y"}"#,
+            ),
+            (
+                "/api/services/climate/set_temperature",
+                r#"{"entity_id":"climate.x","temperature":45}"#,
+            ),
+        ] {
+            assert_eq!(
+                classify(path, body).decision,
+                Decision::Hold,
+                "{path}: {body}"
+            );
+        }
+        assert_eq!(
+            classify("/api/services/light/turn_on", &" ".repeat(17 * 1024)).decision,
+            Decision::Hold
+        );
+        let cover = classify(
+            "/api/services/cover/open_cover",
+            r#"{"entity_id":"cover.garage"}"#,
+        );
+        assert_eq!(cover.decision, Decision::Everyday);
+        assert!(cover.checks.contains(&Check::CoverDeviceClass));
+        for method in ["PUT", "DELETE"] {
+            assert_eq!(
+                classify_http(
+                    method,
+                    "https://ha.example.test/api/services/light/turn_on",
+                    Some(br#"{"entity_id":"light.x"}"#),
+                    Some(HA)
+                )
+                .decision,
+                Decision::Hold
+            );
+        }
+        assert_eq!(
+            classify_http(
+                "POST",
+                "https://other.example.test/api/services/light/turn_on",
+                Some(br#"{"entity_id":"light.x"}"#),
+                Some(HA)
+            )
+            .decision,
+            Decision::Hold
+        );
+        assert_eq!(
+            classify_http(
+                "POST",
+                "https://ha.example.test/api/services/light/turn_on",
+                Some(br#"{"entity_id":"light.x"}"#),
+                None
+            )
+            .decision,
+            Decision::Hold
+        );
+        assert_eq!(
+            classify_http("GET", HA, None, None).decision,
+            Decision::Read
+        );
+        assert_eq!(
+            classify_http("GET", HA, Some(b"x"), None).decision,
+            Decision::Hold
+        );
+        assert_eq!(
+            classify_http("HEAD", HA, None, None).decision,
+            Decision::Read
+        );
+        assert_eq!(
+            classify_http("HEAD", HA, Some(b"x"), None).decision,
+            Decision::Hold
+        );
+        assert_eq!(
+            classify_http(
+                "POST",
+                "https://HA.EXAMPLE.TEST:443/api/services/light/turn_on",
+                Some(br#"{"entity_id":"light.x"}"#),
+                Some(HA)
+            )
+            .decision,
+            Decision::Everyday
+        );
+        assert_eq!(
+            classify(
+                "/api/services/light/turn_on",
+                r#"{"entity_id":"light.x","color_name":"\u007b\u007bx"}"#
+            )
+            .decision,
+            Decision::Hold
+        );
+        assert_eq!(
+            classify(
+                "/api/services/automation/turn_off",
+                r#"{"entity_id":"automation.limite_volumen_alexa"}"#
+            )
+            .summary,
+            "Desactivar la automatización «limite_volumen_alexa»"
+        );
+    }
+    #[test]
+    fn action_policy_typed_values_and_required_keys() {
+        for (path, body) in [
+            (
+                "/api/services/light/turn_on",
+                r#"{"entity_id":"light.x","brightness":"bright"}"#,
+            ),
+            (
+                "/api/services/light/turn_on",
+                r#"{"entity_id":"light.x","brightness":256}"#,
+            ),
+            (
+                "/api/services/light/turn_on",
+                r#"{"entity_id":"light.x","brightness_pct":101}"#,
+            ),
+            (
+                "/api/services/light/turn_on",
+                r#"{"entity_id":"light.x","rgb_color":[0,1,256]}"#,
+            ),
+            (
+                "/api/services/light/turn_on",
+                r#"{"entity_id":"light.x","color_temp_kelvin":999}"#,
+            ),
+            (
+                "/api/services/light/turn_off",
+                r#"{"entity_id":"light.x","transition":301}"#,
+            ),
+            (
+                "/api/services/media_player/volume_set",
+                r#"{"entity_id":"media_player.x"}"#,
+            ),
+            (
+                "/api/services/media_player/volume_set",
+                r#"{"entity_id":"media_player.x","volume_level":1.1}"#,
+            ),
+            (
+                "/api/services/media_player/volume_mute",
+                r#"{"entity_id":"media_player.x","is_volume_muted":"true"}"#,
+            ),
+            (
+                "/api/services/media_player/repeat_set",
+                r#"{"entity_id":"media_player.x","repeat":"unsafe"}"#,
+            ),
+            (
+                "/api/services/media_player/play_media",
+                r#"{"entity_id":"media_player.x","media_content_type":"music"}"#,
+            ),
+            (
+                "/api/services/cover/set_cover_position",
+                r#"{"entity_id":"cover.x"}"#,
+            ),
+            (
+                "/api/services/climate/set_hvac_mode",
+                r#"{"entity_id":"climate.x","hvac_mode":"unsafe"}"#,
+            ),
+            ("/api/services/shopping_list/add_item", r#"{}"#),
+            ("/api/services/todo/add_item", r#"{"entity_id":"todo.x"}"#),
+        ] {
+            assert_eq!(
+                classify(path, body).decision,
+                Decision::Hold,
+                "{path}: {body}"
+            );
+        }
+        assert_eq!(
+            classify(
+                "/api/services/light/turn_on",
+                r#"{"entity_id":"light.x","brightness":255,"rgb_color":[0,127,255]}"#
+            )
+            .decision,
+            Decision::Everyday
+        );
+    }
+    #[test]
+    fn action_policy_override_headers() {
+        for header in [
+            "x-http-method-override",
+            "X-Method-Override",
+            "X-HTTP-Method",
+        ] {
+            assert_eq!(
+                super::classify_http(
+                    "GET",
+                    "https://other.example.test/",
+                    None,
+                    Some(HA),
+                    &[header]
+                )
+                .decision,
+                Decision::Hold
+            );
+        }
+        assert_eq!(
+            super::classify_http(
+                "GET",
+                "https://other.example.test/",
+                None,
+                Some(HA),
+                &["Accept"]
+            )
+            .decision,
+            Decision::Read
+        );
+    }
+    #[test]
+    fn action_policy_safe_reads_and_summary() {
+        for path in [
+            "/api/",
+            "/api/config",
+            "/api/states",
+            "/api/states/light.x",
+            "/api/history/period?x=%20",
+            "/api/logbook?x=%20",
+            "/api/calendars?x=%20",
+            "/api/services",
+            "/api/events",
+        ] {
+            assert_eq!(
+                classify_http("GET", &format!("{HA}{path}"), None, Some(HA)).decision,
+                Decision::Read,
+                "{path}"
+            );
+        }
+        for path in [
+            "/api/webhook/x",
+            "/api/states/%6cight.x",
+            "/api/config/evil",
+            "/api/services?x=%20",
+            "/api/events#fragment",
+        ] {
+            assert_eq!(
+                classify_http("GET", &format!("{HA}{path}"), None, Some(HA)).decision,
+                Decision::Hold,
+                "{path}"
+            );
+        }
+        for url in [
+            "https://user@ha.example.test/api/",
+            "https://ha.example.test/api/#fragment",
+            "https://ha.example.test/api/\\\\x",
+        ] {
+            assert_eq!(
+                classify_http("GET", url, None, Some(HA)).decision,
+                Decision::Hold,
+                "{url}"
+            );
+        }
+        let notice = classify_http(
+            "POST",
+            "https://other.example.test/secret?password=secret",
+            None,
+            Some(HA),
+        )
+        .summary;
+        assert!(!notice.contains("password"));
+        let notice = classify_http(
+            "POST",
+            "https://other.example.test/012345678901234567890123456789",
+            None,
+            Some(HA),
+        )
+        .summary;
+        assert!(!notice.contains("012345678901234567890123456789"));
+    }
+    #[test]
+    fn action_policy_fixed_seed_other_domains_never_everyday() {
+        let mut seed = 0x12345678u32;
+        for _ in 0..1000 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let domain = format!("domain_{seed:x}");
+            let path = format!("/api/services/{domain}/turn_on");
+            let body = format!(r#"{{"entity_id":"{domain}.x"}}"#);
+            assert_ne!(classify(&path, &body).decision, Decision::Everyday);
+        }
+    }
+}

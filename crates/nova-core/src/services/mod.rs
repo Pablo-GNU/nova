@@ -1,3 +1,5 @@
+pub mod action_policy;
+pub mod approvals;
 #[allow(dead_code)] // wired in T9a4
 pub(crate) mod announcer;
 pub mod attachment_retention;

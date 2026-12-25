@@ -556,6 +556,7 @@ async fn start_with_hello_policy_and_announcements(
     let key = nova_pki::PkiKey::load(&config.state_dir.join("server/server.key"))?;
     let tls = nova_pki::server_config(&ca, vec![cert.into()], &key)?;
     let store = Store::open(config.state_dir.join("core.db"))?;
+    crate::services::approvals::initialize(&store)?;
     for warning in store.warnings() {
         eprintln!("store: {warning}");
     }
