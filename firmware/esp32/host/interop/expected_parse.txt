@@ -1,0 +1,12 @@
+id node req hello_ack 1 15 123 13 voice 30
+id node req heartbeat 124
+id node req listen.accept 1 pcm16 16000 20 30
+id node req listen.reject busy
+id node req listen.end 1 limit
+id node req transcript 1 hola 1 stt
+id node req speak.start 2 3 pcm16 16000 hola
+id node req speak.end 3 0
+id node req text.reply req final 2 hola 0
+id node req turn.event conv 2 node delta hola 1
+id node req error busy busy now req
+id node req other
