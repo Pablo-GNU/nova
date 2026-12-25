@@ -85,7 +85,8 @@ pub fn brain_operation_allowed(op: &str, action: Option<&str>, trusted: bool) ->
         || matches!(
             (op, action),
             (
-                "node.list" | "inventory" | "secret.list" | "style.get" | "style.set" | "http.request" | "mcp.run",
+                "node.list" | "inventory" | "secret.list" | "style.get" | "style.set"
+                    | "quiet.get" | "quiet.set" | "http.request" | "mcp.run",
                 _
             )
                 | ("fs", Some("list" | "stat" | "read"))
@@ -146,6 +147,8 @@ mod tests {
             ("secret.list", None),
             ("style.get", None),
             ("style.set", None),
+            ("quiet.get", None),
+            ("quiet.set", None),
             ("http.request", None),
             ("mcp.run", None),
             ("fs", Some("list")),
@@ -165,6 +168,8 @@ mod tests {
             ("email", Some("read")),
         ];
         let denied = [
+            ("quiet.schedule_save", None),
+            ("quiet.schedule_remove", None),
             ("node.add", None),
             ("node.approve", None),
             ("node.revoke", None),
