@@ -18,6 +18,7 @@
 #include "nova_audio.h"
 #include "nova_net.h"
 #include "renewal.h"
+#include "speech_total.h"
 #include "wake_service.h"
 
 static nova_link *link;
@@ -51,6 +52,10 @@ static int (*load_credentials)(void *, nova_link_credentials *);
 static void (*release_credentials)(void *, nova_link_credentials *);
 static int suppress_audio;
 static int pause_delivery;
+static speech_total_state speech_state;
+static uint32_t speech_stream;
+static uint32_t speech_stream_reply;
+static int speech_stream_valid;
 
 static uint64_t ticks_ms(void *ctx)
 {
@@ -104,6 +109,18 @@ static void voice_mic(void *ctx, int on)
 static void voice_play_start(void *ctx, uint32_t stream)
 {
     if (!suppress_audio) {
+        uint32_t played;
+        uint32_t total;
+        uint64_t out_played;
+        uint64_t out_total;
+        if (speech_stream_valid) {
+            nova_audio_speech_progress(&played, &total);
+            speech_total_update(&speech_state, speech_stream_reply, speech_stream, played, total,
+                                &out_played, &out_total);
+        }
+        speech_stream = stream;
+        speech_stream_reply = nova_voice_status(voice)->reply_serial;
+        speech_stream_valid = 1;
         nova_audio_play_start(ctx, stream);
     }
 }
@@ -207,6 +224,18 @@ static void publish(nova_link_state state, nova_link_reason reason)
     next.style_failed = atomic_load(&style_failed);
     copy_text(next.transcript, sizeof(next.transcript), info->transcript);
     copy_text(next.reply, sizeof(next.reply), info->reply);
+    uint32_t played = 0;
+    uint32_t total = 0;
+    next.speech_reply = info->reply_serial;
+    if (speech_stream_valid && info->state == NOVA_VOICE_SPEAKING) {
+        speech_stream_reply = info->reply_serial;
+    }
+    if (speech_stream_valid && speech_stream_reply == info->reply_serial) {
+        nova_audio_speech_progress(&played, &total);
+    }
+    speech_total_update(&speech_state, info->reply_serial,
+                        speech_stream_valid ? speech_stream : 0, played, total,
+                        &next.speech_played, &next.speech_total);
     int link_changed = published.link_state != next.link_state ||
         published.link_reason != next.link_reason;
     int voice_changed_state = published.voice_state != next.voice_state ||
@@ -216,13 +245,11 @@ static void publish(nova_link_state state, nova_link_reason reason)
         published.gentleman != next.gentleman || published.style_known != next.style_known ||
         published.style_failed != next.style_failed ||
         strcmp(published.transcript, next.transcript) || strcmp(published.reply, next.reply);
-    if (changed) {
-        next.change = published.change + 1;
-        published = next;
-        xSemaphoreTake(snapshot_lock, portMAX_DELAY);
-        snapshot = next;
-        xSemaphoreGive(snapshot_lock);
-    }
+    next.change = published.change + (changed ? 1 : 0);
+    published = next;
+    xSemaphoreTake(snapshot_lock, portMAX_DELAY);
+    snapshot = next;
+    xSemaphoreGive(snapshot_lock);
     if (link_changed) {
         ESP_LOGI("nova-service", "link state=%d reason=%d", (int)state, (int)reason);
     }

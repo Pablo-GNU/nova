@@ -27,6 +27,11 @@ static int16_t block[AUDIO_FRAME_SAMPLES];
 static size_t block_used;
 static prelisten_state prelisten;
 static int draining_prelisten;
+static uint32_t speech_received;
+static uint32_t speech_stream;
+static int speech_ended;
+static int speech_begun;
+static int speech_finished;
 
 static uint64_t now_ms(void)
 {
@@ -42,7 +47,11 @@ static int capture_healthy(void)
 static int driver_begin(void *ctx)
 {
     (void)ctx;
-    return audio_play_begin() == ESP_OK ? 0 : -1;
+    int result = audio_play_begin() == ESP_OK ? 0 : -1;
+    if (!result && playback.count && playback.streams[0].id == speech_stream) {
+        speech_begun = 1;
+    }
+    return result;
 }
 
 static size_t driver_write(void *ctx, const int16_t *samples, size_t count)
@@ -81,6 +90,9 @@ static int driver_cancel(void *ctx)
 static void driver_finished(void *ctx, uint32_t stream, int ok)
 {
     (void)ctx;
+    if (stream == speech_stream && ok) {
+        speech_finished = 1;
+    }
     played_callback(callback_ctx, stream, ok);
 }
 
@@ -231,19 +243,34 @@ int nova_audio_step(void (*samples)(void *, const int16_t *, size_t), nova_audio
 void nova_audio_play_start(void *ctx, uint32_t stream)
 {
     (void)ctx;
+    speech_received = 0;
+    speech_stream = stream;
+    speech_ended = 0;
+    speech_begun = 0;
+    speech_finished = 0;
     voice_play_start(&playback, stream);
 }
 
 void nova_audio_play(void *ctx, const int16_t *samples, size_t count)
 {
     (void)ctx;
+    speech_received += (uint32_t)count;
     voice_play_write(&playback, samples, count);
 }
 
 void nova_audio_play_end(void *ctx)
 {
     (void)ctx;
+    speech_ended = 1;
     voice_play_end(&playback);
+}
+
+void nova_audio_speech_progress(uint32_t *played, uint32_t *total)
+{
+    uint32_t value = speech_finished ? speech_received :
+        speech_begun ? audio_play_played() : 0;
+    *played = value < speech_received ? value : speech_received;
+    *total = speech_ended ? speech_received : 0;
 }
 
 void nova_audio_play_stop(void *ctx)

@@ -20,6 +20,7 @@ void nova_audio_play_start(void *ctx, uint32_t stream);
 void nova_audio_play(void *ctx, const int16_t *samples, size_t count);
 void nova_audio_play_end(void *ctx);
 void nova_audio_play_stop(void *ctx);
+void nova_audio_speech_progress(uint32_t *played, uint32_t *total);
 void nova_audio_release(void);
 int nova_audio_idle(void);
 

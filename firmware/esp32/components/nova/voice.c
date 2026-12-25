@@ -249,6 +249,7 @@ static void prepare_listen(nova_voice *voice)
 {
     voice->info.transcript[0] = 0;
     voice->info.reply[0] = 0;
+    voice->info.reply_serial++;
     voice->stream_id = 0;
     voice->turn_open = 0;
     voice->notice_final_wait = 0;
@@ -413,6 +414,9 @@ static void handle_speak_start(nova_voice *voice, const nova_msg_t *parsed)
     voice->speak_progress_ms = voice->config.ticks_ms(voice->config.ctx);
     voice->speak_drain_ms = 0;
     nova_stream_init(&voice->speak_frames, voice->speak_id);
+    if (!voice->speak_turn_id) {
+        voice->info.reply_serial++;
+    }
     if (!voice->info.reply[0] && (voice->speak_turn_id || !voice->turn_open)) {
         append_text(voice->info.reply, sizeof(voice->info.reply), parsed->data.speak_start.text);
     }
@@ -617,6 +621,7 @@ static void handle_text_reply(nova_voice *voice, const nova_msg_t *parsed)
         if (parsed->data.text_reply.text.present) {
             if (!strcmp(parsed->data.text_reply.kind, "final")) {
                 voice->info.reply[0] = 0;
+                voice->info.reply_serial++;
             }
             if (!strcmp(parsed->data.text_reply.kind, "final") ||
                 !strcmp(parsed->data.text_reply.kind, "delta")) {
@@ -668,6 +673,7 @@ static void handle_turn_event(nova_voice *voice, const nova_msg_t *parsed)
         }
         if (!strcmp(kind, "final") && parsed->data.turn_event.text.present) {
             voice->info.reply[0] = 0;
+            voice->info.reply_serial++;
             append_text(voice->info.reply, sizeof(voice->info.reply),
                 parsed->data.turn_event.text.value);
         }

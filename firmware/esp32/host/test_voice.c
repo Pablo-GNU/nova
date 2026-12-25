@@ -801,8 +801,11 @@ static void test_turn_final(void)
         "{\"v\":1,\"id\":\"b\",\"node\":\"core\",\"ref\":\"voice-9\","
         "\"type\":\"control.text.reply\",\"payload\":{\"ref\":\"voice-9\","
         "\"kind\":\"delta\",\"text\":\"lo\"}}";
+    uint32_t serial = nova_voice_status(voice)->reply_serial;
+    assert(serial != 0);
     nova_voice_message(voice, 1, (const uint8_t *)delta1, strlen(delta1));
     nova_voice_message(voice, 1, (const uint8_t *)delta2, strlen(delta2));
+    assert(nova_voice_status(voice)->reply_serial == serial);
     assert(strcmp(nova_voice_status(voice)->reply, "hello") == 0);
     nova_voice_message(voice, 1, (const uint8_t *)reply, strlen(reply));
     assert(strcmp(nova_voice_status(voice)->reply, "hello") == 0);
@@ -1314,6 +1317,7 @@ static void test_speak_start(void)
     nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
     assert(fixture.started == 1);
     assert(fixture.stream == 22);
+    assert(nova_voice_status(voice)->reply_serial == 1);
     assert(nova_voice_status(voice)->state == NOVA_VOICE_SPEAKING);
     assert(strcmp(nova_voice_status(voice)->reply, "hello") == 0);
     nova_voice_free(voice);

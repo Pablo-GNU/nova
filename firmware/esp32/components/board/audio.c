@@ -47,6 +47,7 @@ static _Atomic int cancel_armed;
 static _Atomic int ready;
 static _Atomic int capturing;
 static _Atomic int playing;
+static atomic_uint play_played;
 static _Atomic int play_result = AUDIO_PLAY_FINISHED;
 static _Atomic int capture_failed;
 static _Atomic uint32_t io_retries;
@@ -168,6 +169,7 @@ static esp_err_t process_command(audio_device *device, audio_command command)
         }
         if (!audio_ring_init(&play_ring, play_storage, PLAY_CAPACITY)) return ESP_ERR_INVALID_STATE;
         audio_playback_init(&playback, &play_ring, PLAY_PREBUFFER);
+        atomic_store(&play_played, 0);
         atomic_store(&play_result, AUDIO_PLAY_PENDING);
         device->drain_at = 0;
         atomic_store(&playing, 1);
@@ -263,6 +265,7 @@ static esp_err_t capture_block(audio_device *device, int16_t *stereo, int16_t *m
 static esp_err_t playback_block(audio_device *device, int16_t *mono, int16_t *stereo,
                                 audio_io_policy *policy)
 {
+    size_t rendered = 0;
     memset(mono, 0, AUDIO_BLOCK * sizeof *mono);
     if (device->cancel_fade == 1) {
         for (size_t i = 0; i < AUDIO_BLOCK; i++) {
@@ -270,7 +273,7 @@ static esp_err_t playback_block(audio_device *device, int16_t *mono, int16_t *st
             mono[i] = (int16_t)((int32_t)device->last_sample * scale / (int32_t)AUDIO_BLOCK);
         }
     } else if (atomic_load(&playing) && !device->drain_at) {
-        (void)audio_playback_render(&playback, mono, AUDIO_BLOCK);
+        rendered = audio_playback_render(&playback, mono, AUDIO_BLOCK);
         if (playback.started && !device->amp_on && !atomic_load(&cancel_requested) &&
             !atomic_load(&cancel_armed)) {
             esp_err_t error = gpio_set_level(1, 0);
@@ -286,6 +289,7 @@ static esp_err_t playback_block(audio_device *device, int16_t *mono, int16_t *st
     audio_mono_to_stereo(stereo, mono, AUDIO_BLOCK);
     esp_err_t error = transfer_block(device->tx, stereo, 1, policy);
     if (error != ESP_OK) return error;
+    atomic_fetch_add(&play_played, (unsigned)rendered);
     if (device->cancel_fade == 1) {
         device->cancel_fade = 2;
         device->drain_at = esp_timer_get_time() + DMA_DRAIN_US;
@@ -516,6 +520,11 @@ esp_err_t audio_play_cancel(void)
     atomic_store(&cancel_requested, 1);
     xSemaphoreGive(command_state_lock);
     return error;
+}
+
+uint32_t audio_play_played(void)
+{
+    return atomic_load(&play_played);
 }
 
 audio_play_result audio_play_done(void)

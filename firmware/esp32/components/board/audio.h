@@ -36,6 +36,7 @@ size_t audio_play_write(const int16_t *samples, size_t count);
 void audio_play_end(void);
 esp_err_t audio_play_cancel(void);
 audio_play_result audio_play_done(void);
+uint32_t audio_play_played(void);
 void audio_set_volume(unsigned volume);
 unsigned audio_level(void);
 audio_stats audio_get_stats(void);

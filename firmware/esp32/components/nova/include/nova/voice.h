@@ -48,6 +48,7 @@ typedef struct {
     int follow_up;
     char transcript[NOVA_TEXT_SIZE];
     char reply[NOVA_TEXT_SIZE];
+    uint32_t reply_serial;
 } nova_voice_info;
 
 nova_voice *nova_voice_new(const nova_voice_config *config);

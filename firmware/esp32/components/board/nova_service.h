@@ -21,6 +21,9 @@ typedef struct {
     unsigned level;
     char transcript[NOVA_SERVICE_TEXT_SIZE];
     char reply[NOVA_SERVICE_TEXT_SIZE];
+    uint64_t speech_played;
+    uint64_t speech_total;
+    uint32_t speech_reply;
     uint32_t change;
 } nova_service_info;
 
