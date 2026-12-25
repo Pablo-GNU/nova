@@ -649,6 +649,9 @@ pub(super) mod server {
                 }
                 Err(error) => {
                     let message = if error == super::super::pending_actions::CLEAR_SECRET { super::super::pending_actions::CLEAR_SECRET }
+                    else if error == super::super::pending_actions::VAULT_UNREADABLE {
+                        super::super::pending_actions::VAULT_UNREADABLE
+                    }
                     else if error == super::super::pending_actions::QUEUE_FULL { super::super::pending_actions::QUEUE_FULL }
                     else { eprintln!("pending action: could not store approval request"); "No se pudo guardar la solicitud de aprobación" };
                     let _ = write_http_reply(writer, &fail("failed", message), shutdown).await; return;

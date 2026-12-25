@@ -584,6 +584,10 @@ mod tests {
         assert_eq!(super::classify_home_assistant_tool("HassGetState", &json!({})), Decision::Read);
         assert_eq!(super::classify_home_assistant_tool("HassSetVolume", &json!({"volume_level":101})), Decision::Hold);
         assert_eq!(super::classify_home_assistant_tool("HassSetVolume", &json!({"volume_level":100})), Decision::Everyday);
+        assert_eq!(
+            super::classify_home_assistant_tool("HassSetVolume", &json!({"volume_level":90})),
+            Decision::Everyday
+        );
         assert_eq!(super::classify_home_assistant_tool("HassStartTimer", &json!({"conversation_command":"unlock"})), Decision::Hold);
         assert_eq!(super::classify_home_assistant_tool("HassLightSet", &json!({"name":"{{ dangerous }}"})), Decision::Hold);
     }
@@ -693,6 +697,13 @@ mod tests {
         assert_eq!(
             classify("/api/services/light/turn_on", &" ".repeat(17 * 1024)).decision,
             Decision::Hold
+        );
+        assert_eq!(
+            classify(
+                "/api/services/media_player/volume_set",
+                r#"{"entity_id":"media_player.speaker","volume_level":0.9}"#,
+            ).decision,
+            Decision::Everyday
         );
         let cover = classify(
             "/api/services/cover/open_cover",

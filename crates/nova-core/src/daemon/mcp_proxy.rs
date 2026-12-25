@@ -164,13 +164,14 @@ async fn handle_inner(req: Request<Incoming>, ctx: Arc<Ctx>) -> Response<ProxyBo
         return fixed(StatusCode::SERVICE_UNAVAILABLE, "busy");
     };
     const LIMIT: usize = 16 * 1024 * 1024;
+    let untrusted_user = !upstream.guard_home_assistant && !(ctx.trusted)();
+    let audit_untrusted = || { if upstream.guard_home_assistant || untrusted_user { if let Some(audit) = &upstream.audit_blocked { audit(None); } } };
     if req.headers().get(hyper::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| n > LIMIT as u64) {
+        audit_untrusted();
         return fail(&id, "request too large", StatusCode::PAYLOAD_TOO_LARGE);
     }
     let (parts, body) = req.into_parts();
     let oversized = Arc::new(AtomicBool::new(false));
-    let untrusted_user = !upstream.guard_home_assistant && !(ctx.trusted)();
-    let audit_untrusted = || { if untrusted_user { if let Some(audit) = &upstream.audit_blocked { audit(None); } } };
     let body: ProxyBody = if (upstream.guard_home_assistant || untrusted_user) && parts.method == Method::POST {
         let mut types = parts.headers.get_all(hyper::header::CONTENT_TYPE).iter();
         let content_type_ok = types.next().and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(';').next().is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))) && types.next().is_none();
@@ -374,7 +375,12 @@ mod tests {
             }); }
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
-        let resolve: Resolver = Arc::new(move |_| Some(Upstream { url: format!("http://{address}/api/mcp"), headers: vec![], secret_values: vec![], guard_home_assistant: true, audit_blocked: None }));
+        let audits = Arc::new(Mutex::new(Vec::new()));
+        let seen_audits = audits.clone();
+        let resolve: Resolver = Arc::new(move |_| {
+            let seen = seen_audits.clone();
+            Some(Upstream { url: format!("http://{address}/api/mcp"), headers: vec![], secret_values: vec![], guard_home_assistant: true, audit_blocked: Some(Arc::new(move |name| seen.lock().unwrap().push(name.map(str::to_owned)))) })
+        });
         let (stop, rx) = watch::channel(false); let server = tokio::spawn(serve(listener, "token".into(), resolve, rx));
         let send = |body: Vec<u8>, content_type: &'static str| async move { let mut req = format!("POST /mcp/a HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).into_bytes(); req.extend(body); raw_request(addr, &req).await };
         let blocked = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"HassTurnOff","arguments":{"name":"limit"}}}"#;
@@ -384,6 +390,8 @@ mod tests {
         assert!(!send(vec![b'x'; 1024*1024+1], "application/json").await.starts_with("HTTP/1.1 200"));
         let chunked = b"POST /mcp/a HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
         assert!(!raw_request(addr, chunked).await.starts_with("HTTP/1.1 200"));
+        assert!(!send(br#"{"method":"dangerous"}"#.to_vec(), "application/json").await.starts_with("HTTP/1.1 200"));
+        assert_eq!(&*audits.lock().unwrap(), &[Some("HassTurnOff".to_owned()), None, None, None, None, None, None, None, None]);
         assert!(seen_rx.try_recv().is_err());
         for body in [br#"{ "jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"HassTurnOff","arguments":{"domain":"light"}} }"#.as_slice(), br#"{"jsonrpc":"2.0","id":3,"method":"initialize"}"#, br#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#] {
             assert!(send(body.to_vec(), "application/json").await.starts_with("HTTP/1.1 200"));

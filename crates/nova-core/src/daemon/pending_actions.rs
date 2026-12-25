@@ -289,6 +289,25 @@ fn notice_detail(request: &Value, secrets: &Result<Vec<String>, String>) -> (Str
 mod notice_tests {
     use super::*;
 
+    #[test]
+    fn pending_unreadable_vault_has_distinct_refusal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        crate::services::secret_store::SecretStore::new(&store, tmp.path()).create("TOKEN", "private-value", vec![], "test", 1).unwrap();
+        let request = json!({"method":"POST", "url":"http://localhost:12345/path", "headers":{"Authorization":"${secret:TOKEN}"}});
+        let unreadable = tempfile::tempdir().unwrap();
+        let before = store.list_attention(true).unwrap().len();
+        assert_eq!(
+            hold(&store, unreadable.path(), &request, "test", 1).unwrap_err(),
+            "No puedo comprobar los secretos guardados, así que no preparo esta acción."
+        );
+        assert_eq!(store.list_attention(true).unwrap().len(), before);
+        let audit = store.list_audit().unwrap();
+        let refusal = audit.iter().find(|row| row.action == "action.refused").unwrap();
+        assert_eq!(refusal.params_json, "{}");
+        assert_eq!(refusal.outcome, "denied");
+    }
+
     #[tokio::test]
     async fn approved_action_waits_until_permit_is_released() {
         use std::{sync::{Arc, Mutex}, time::Duration};
@@ -379,6 +398,8 @@ mod notice_tests {
 }
 
 pub(crate) const CLEAR_SECRET: &str = "La orden contiene un secreto escrito en claro; usa una referencia al secreto.";
+pub(crate) const VAULT_UNREADABLE: &str =
+    "No puedo comprobar los secretos guardados, así que no preparo esta acción.";
 pub(crate) const QUEUE_FULL: &str = "Hay demasiadas acciones esperando tu aprobación. Revisa los avisos.";
 
 fn contains_plain_secret(request: &super::http_request::Request, secrets: &[String]) -> bool {
@@ -410,9 +431,17 @@ fn contains_plain_secret(request: &super::http_request::Request, secrets: &[Stri
 pub(crate) fn hold(store: &Store, dir: &std::path::Path, request: &Value, summary: &str, now: i64) -> Result<i64, String> {
     let secrets = vault_values(store, dir);
     let parsed = super::http_request::parse(request).map_err(|_| "Solicitud inválida".to_owned())?;
-    if secrets.as_ref().map(|secrets| contains_plain_secret(&parsed, secrets)).unwrap_or(true) {
+    let refusal = match &secrets {
+        Err(_) => {
+            eprintln!("pending action: vault unreadable");
+            Some(VAULT_UNREADABLE)
+        }
+        Ok(list) if contains_plain_secret(&parsed, list) => Some(CLEAR_SECRET),
+        Ok(_) => None,
+    };
+    if let Some(message) = refusal {
         if store.append_audit(&NewAuditEntry { ts: now, actor: "mcp".into(), action: "action.refused".into(), target_node: None, params_json: "{}".into(), outcome: "denied".into() }).is_err() { eprintln!("pending action: could not record refusal"); }
-        return Err(CLEAR_SECRET.into());
+        return Err(message.into());
     }
     store.transaction(|store| {
         let (detail, entity_count) = notice_detail(request, &secrets);

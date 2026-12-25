@@ -190,7 +190,10 @@ async fn filter_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 if !streaming {
                     if start_trusted == Some(true) && trusted() && !oversized {
                         writer.write_all(&line).await?;
-                    } else if oversized { audit(None); }
+                    } else if oversized {
+                        audit(None);
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "message too large"));
+                    }
                     else {
                         let value = super::mcp_proxy::unique_json(&line);
                         let object = value.as_ref().and_then(|v| v.as_object());
@@ -247,6 +250,39 @@ mod tests {
         writer.write_all(b"{\"id\":11,\"method\":3,\"result\":{}}\n").await.unwrap(); reader.read_line(&mut line).await.unwrap();
         let error: serde_json::Value = serde_json::from_str(&line).unwrap(); assert_eq!(error["id"], 11); assert!(error["error"].is_object());
         writer.shutdown().await.unwrap(); drop(reader); task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_oversized_untrusted_line_closes_without_output() {
+        use std::sync::{Arc, Mutex};
+        let (client, core) = tokio::io::duplex(8192);
+        let (read, write) = tokio::io::split(core);
+        let (_tx, rx) = watch::channel(false);
+        let audits = Arc::new(Mutex::new(Vec::new()));
+        let seen = audits.clone();
+        let task = tokio::spawn(async move {
+            relay_filtered(
+                std::path::Path::new("/bin/cat"), &[], read, write, rx,
+                &serde_json::json!(1), Arc::new(|| false),
+                Arc::new(move |name| seen.lock().unwrap().push(name.map(str::to_owned))),
+            ).await
+        });
+        let (reader, mut writer) = tokio::io::split(client);
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true);
+        writer.write_all(&vec![b'x'; 1024 * 1024 + 1]).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        line.clear();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await.unwrap().unwrap(), 0);
+        assert!(line.is_empty());
+        let exit = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap()
+            .unwrap().unwrap();
+        assert!(exit.client_ended);
+        assert!(!exit.stalled);
+        assert_eq!(&*audits.lock().unwrap(), &[None]);
     }
 
     #[tokio::test]

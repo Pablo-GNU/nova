@@ -256,7 +256,10 @@ async fn pending_action_notice_body_and_unreadable_vault() {
     std::fs::rename(dir.join("secrets.key"), dir.join("saved.key")).unwrap();
     request["body"] = json!("private-value");
     let reply = pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await;
-    assert_eq!(reply["error"]["message"], "La orden contiene un secreto escrito en claro; usa una referencia al secreto.");
+    assert_eq!(
+        reply["error"]["message"],
+        "No puedo comprobar los secretos guardados, así que no preparo esta acción."
+    );
     assert_eq!(db.list_pending_actions().unwrap().len(), 2);
     core.shutdown().await;
 }
