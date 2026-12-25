@@ -496,6 +496,12 @@ async fn pending_action_control_approval_executes_original_once() {
     assert!(received.starts_with("post /api/services/automation/turn_off http/1.1"));
     assert!(received.contains("authorization: bearer private-value"));
     peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    for (client, reference) in [(&mut control, "allow-one"), (&mut other, "allow-two")] {
+        loop {
+            let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), client.next()).await.unwrap().unwrap() else { continue };
+            if reply.r#ref.as_deref() == Some(reference) { assert!(!format!("{reply:?}").contains("private-value")); break; }
+        }
+    }
     assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -506,6 +512,9 @@ async fn pending_action_control_approval_executes_original_once() {
     assert_eq!(store.get_attention(id).unwrap().resolution.as_deref(), Some("allowed"));
     assert_eq!(store.list_audit().unwrap().iter().filter(|row| row.action == "action.executed").count(), 1);
     assert!(store.list_attention(true).unwrap().iter().any(|item| item.kind == "notice" && item.title.starts_with("Hecho:")));
+    assert!(!std::fs::read(dir.join("core.db")).unwrap().windows(b"private-value".len()).any(|bytes| bytes == b"private-value"));
+    assert!(!format!("{:?}", store.list_attention(false).unwrap()).contains("private-value"));
+    assert!(!format!("{:?}", store.list_audit().unwrap()).contains("private-value"));
     server.shutdown().await;
 }
 

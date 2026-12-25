@@ -144,7 +144,7 @@ fn secret_tools_token_gate() {
             let tool = tools.iter().find(|t| t["name"] == "http_request").unwrap();
             assert_eq!(tool["inputSchema"], json!({"type":"object","properties":{"method":{"type":"string","enum":["GET","HEAD","POST","PUT","PATCH","DELETE"]},"url":{"type":"string"},"headers":{"type":"object","additionalProperties":{"type":"string"}},"body":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":120}},"required":["method","url","headers"],"additionalProperties":false}));
             let description = tool["description"].as_str().unwrap();
-            for phrase in ["${secret:NAME}", "header values only", "masked", "secret_list", "secret_propose", "redirects", "non-GET", "untrusted", "ordinary tools"] { assert!(description.contains(phrase), "{phrase}"); }
+            for phrase in ["${secret:NAME}", "header values only", "masked", "secret_list", "secret_propose", "redirects", "non-GET", "untrusted", "ordinary tools", "pending_approval", "NOT been done", "do not repeat, split, or seek another way"] { assert!(description.contains(phrase), "{phrase}"); }
         }
         for response in &lines[1..] { assert_eq!(response["result"]["isError"], true); assert_eq!(response["result"]["content"][0]["text"], "tool unavailable"); }
         assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
@@ -174,6 +174,9 @@ fn secret_tools_forward_and_validate() {
 
 #[test]
 fn http_request_forward_results_and_errors() {
+    let pending = json!({"pending_approval":true,"message":"Pendiente de tu aprobación en el móvil o en el PC. Todavía no se ha hecho."});
+    let (result, _) = run("http_request", json!({"method":"POST","url":"https://example.com/","headers":{"Authorization":"${secret:TOKEN}"}}), Some(json!({"id":1,"ok":true,"pending_approval":true,"message":pending["message"]})));
+    assert_eq!(result["structuredContent"], pending);
     let data = json!({"status":404,"headers":{"content-type":"text/plain"},"body":"missing","encoding":"utf-8","truncated":false});
     for args in [json!({"method":"POST","url":"https://example.com/","headers":{"Authorization":"Bearer ${secret:TOKEN}"},"body":"hello","timeout_secs":120}), json!({"method":"GET","url":"https://example.com/","headers":{}})] {
         let mut response = data.clone(); response["id"] = json!(1); response["ok"] = json!(true);

@@ -17,6 +17,7 @@ pub enum Op {
     Fs,
     Desktop,
     Schedule,
+    Approvals,
     #[serde(rename = "style.get")]
     StyleGet,
     #[serde(rename = "style.set")]
@@ -286,7 +287,7 @@ pub(super) mod server {
                 Some("act") => matches!(value["request"]["type"].as_str(), Some("desktop.screenshot" | "desktop.pointer.move" | "desktop.pointer.click" | "desktop.pointer.scroll" | "desktop.key" | "desktop.type" | "desktop.launch" | "desktop.exec")),
                 _ => false,
             },
-            Some(Op::NodeAdd | Op::NodeApprove | Op::NodeRevoke | Op::Exec | Op::BrainAsk | Op::Speech) | None => false,
+            Some(Op::NodeAdd | Op::NodeApprove | Op::NodeRevoke | Op::Exec | Op::BrainAsk | Op::Speech | Op::Approvals) | None => false,
         }
     }
 
@@ -457,6 +458,11 @@ pub(super) mod server {
                         let _=write_json(&mut writer,&response).await;
                         break;
                     }
+                    if op == Some(Op::Approvals) {
+                        let result = approvals_request(&value, &shared);
+                        let _ = write_json(&mut writer, &result).await;
+                        break;
+                    }
                     if matches!(op, Some(Op::StyleGet | Op::StyleSet)) {
                         let result = if op == Some(Op::StyleGet) {
                             Ok(super::super::serve::style_get(&shared))
@@ -595,18 +601,29 @@ pub(super) mod server {
         let actor=value["actor"].as_str().unwrap_or("operator");
         if actor != "operator" {
             use crate::services::action_policy::{classify_http, Decision};
-            let held = shared.lock().map_err(|_| ()).and_then(|guard| {
+            let verdict = shared.lock().map_err(|_| ()).and_then(|guard| {
                 let origin = guard.0.get_setting("approvals.home_assistant").map_err(|_| ())?;
                 let headers: Vec<&str> = request.headers.iter().map(|(name, _)| name.as_str()).collect();
-                let verdict = classify_http(request.method.as_str(), &request.url, request.body.as_deref().map(str::as_bytes), origin.as_deref(), &headers);
-                if verdict.decision == Decision::Hold || !verdict.checks.is_empty() {
-                    let id = super::super::pending_actions::hold(&guard.0, &value, &verdict.summary, now()).map_err(|_| ())?;
-                    if let Ok(item) = guard.0.get_attention(id) { crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]); }
-                    Ok(Some(id))
-                } else {
-                    Ok(None)
-                }
+                Ok(classify_http(request.method.as_str(), &request.url, request.body.as_deref().map(str::as_bytes), origin.as_deref(), &headers))
             });
+            let held = match verdict {
+                Err(()) => Err(()),
+                Ok(verdict) => {
+                    let check_failed = if verdict.checks.is_empty() { false } else {
+                        match permits.try_acquire() {
+                            Ok(_permit) => !http_request::safe_cover_classes(shared, dir, &request).await,
+                            Err(_) => true,
+                        }
+                    };
+                    if verdict.decision == Decision::Hold || check_failed {
+                        shared.lock().map_err(|_| ()).and_then(|guard| {
+                            let id = super::super::pending_actions::hold(&guard.0, &value, &verdict.summary, now()).map_err(|_| ())?;
+                            if let Ok(item) = guard.0.get_attention(id) { crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]); }
+                            Ok(Some(id))
+                        })
+                    } else { Ok(None) }
+                }
+            };
             match held {
                 Ok(Some(_)) => {
                     let reply = serde_json::json!({"id":id,"ok":true,"pending_approval":true,"message":"Pendiente de tu aprobación en el móvil o en el PC. Todavía no se ha hecho."});
@@ -637,6 +654,48 @@ pub(super) mod server {
             None=>audit("cancelled",sent.load(std::sync::atomic::Ordering::Relaxed)),
             Some(Ok(reply))=>{audit(&reply.status.to_string(),true);let _=write_http_reply(writer,&serde_json::json!({"id":id,"ok":true,"status":reply.status,"headers":reply.headers,"body":reply.body,"encoding":reply.encoding,"truncated":reply.truncated}),shutdown).await;},
             Some(Err(error))=>{let used=!matches!(error,Failure::Connect(_)|Failure::Timeout{sent:false});let outcome=match &error {Failure::Timeout{..}=>"timeout".to_owned(),Failure::Encoding(status)=>status.to_string(),_=>"error".to_owned()};audit(&outcome,used);let _=write_http_reply(writer,&fail("failed",&error.message()),shutdown).await;}
+        }
+    }
+
+    fn approvals_request(request: &Value, shared: &Shared) -> Value {
+        use crate::services::secret_store::Destination;
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let fail = |code: &str, message: &str| serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}});
+        if request["actor"].as_str().unwrap_or("operator") != "operator" { return fail("forbidden", "Solo el operador puede cambiar las aprobaciones"); }
+        let guard = match shared.lock() { Ok(guard) => guard, Err(_) => return fail("internal", "Almacenamiento no disponible") };
+        let action = request["action"].as_str().unwrap_or("");
+        let result = guard.0.transaction(|store| -> storage::Result<Value> {
+            match action {
+                "devices" => {
+                    let devices: Vec<Value> = store.list_nodes_by_role(Role::Control)?.iter().map(|node| serde_json::json!({"id":node.id,"name":node.display_name,"approved":crate::services::approvals::may_approve(store, &node.id)})).collect();
+                    Ok(serde_json::json!({"devices":devices}))
+                }
+                "allow" | "deny" => {
+                    let node = request["node"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| storage::Error::InvalidState("Falta el dispositivo".into()))?;
+                    let device = store.get_node(node)?;
+                    if device.role != Role::Control || device.status == NodeStatus::Revoked || (action == "allow" && device.os.eq_ignore_ascii_case("esp32")) { return Err(storage::Error::InvalidState("Dispositivo no disponible".into())); }
+                    store.set_setting(&format!("approvals.device.{node}"), if action == "allow" { "1" } else { "0" })?;
+                    store.append_audit(&storage::NewAuditEntry { ts:now(), actor:"operator".into(), action:format!("approvals.{action}"), target_node:Some(node.into()), params_json:"{}".into(), outcome:"ok".into() })?;
+                    Ok(serde_json::json!({"node":node,"approved":action == "allow"}))
+                }
+                "home_assistant" => {
+                    if let Some(origin) = request.get("origin") {
+                        let origin = origin.as_str().ok_or_else(|| storage::Error::InvalidState("Destino inválido".into()))?;
+                        let origin = if origin == "off" { String::new() } else { Destination::parse(origin).map_err(storage::Error::InvalidState)?.to_string() };
+                        store.set_setting("approvals.home_assistant", &origin)?;
+                        store.append_audit(&storage::NewAuditEntry { ts:now(), actor:"operator".into(), action:"approvals.home_assistant".into(), target_node:None, params_json:serde_json::json!({"origin":origin}).to_string(), outcome:"ok".into() })?;
+                    }
+                    let origin = store.get_setting("approvals.home_assistant")?.filter(|s| !s.is_empty());
+                    Ok(serde_json::json!({"origin":origin}))
+                }
+                _ => Err(storage::Error::InvalidState("Acción desconocida".into())),
+            }
+        });
+        match result {
+            Ok(mut value) => { value["id"] = id; value["ok"] = true.into(); value }
+            Err(storage::Error::InvalidState(message)) => fail("invalid", &message),
+            Err(storage::Error::NotFound { .. }) => fail("not_found", "Dispositivo no encontrado"),
+            Err(_) => fail("internal", "Error de almacenamiento"),
         }
     }
 

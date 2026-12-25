@@ -13,6 +13,37 @@ use std::{
 };
 
 #[tokio::test(flavor = "multi_thread")]
+async fn approvals_operator_settings_and_brain_refusal() {
+    use serde_json::{json, Value};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    store.insert_node(&Node { id:"phone".into(), display_name:"Phone".into(), parent_id:None, os:"android".into(), user:"u".into(), host:"h".into(), fingerprint:"fingerprint".into(), role:Role::Control, status:NodeStatus::Offline, bound_at:1, last_seen:None, client_version:None, inventory_json:None }).unwrap();
+    store.insert_node(&Node { id:"terminal".into(), display_name:"Terminal".into(), parent_id:None, os:"esp32".into(), user:"u".into(), host:"h".into(), fingerprint:"terminal-fp".into(), role:Role::Control, status:NodeStatus::Offline, bound_at:1, last_seen:None, client_version:None, inventory_json:None }).unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let call = |socket: &str, request: Value| -> Value {
+        let mut stream = UnixStream::connect(dir.join(socket)).unwrap();
+        writeln!(stream, "{request}").unwrap();
+        let mut line = String::new(); BufReader::new(stream).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    assert_eq!(call("operator.sock", json!({"id":0,"op":"approvals","action":"allow","node":"terminal"}))["ok"], false);
+    assert_eq!(call("operator.sock", json!({"id":1,"op":"approvals","action":"deny","node":"phone"}))["ok"], true);
+    assert_eq!(store.get_setting("approvals.device.phone").unwrap().as_deref(), Some("0"));
+    assert_eq!(call("operator.sock", json!({"id":2,"op":"approvals","action":"allow","node":"phone"}))["ok"], true);
+    assert_eq!(store.get_setting("approvals.device.phone").unwrap().as_deref(), Some("1"));
+    assert_eq!(call("operator.sock", json!({"id":3,"op":"approvals","action":"home_assistant","origin":"https://EXAMPLE.com:443"}))["origin"], "https://example.com:443");
+    assert_eq!(call("operator.sock", json!({"id":4,"op":"approvals","action":"home_assistant","origin":"https://example.com/path"}))["ok"], false);
+    assert_eq!(store.get_setting("approvals.home_assistant").unwrap().as_deref(), Some("https://example.com:443"));
+    assert_eq!(call("brain/ipc/operator.sock", json!({"id":5,"op":"approvals","action":"deny","node":"phone"}))["error"]["code"], "forbidden");
+    assert_eq!(call("operator.sock", json!({"id":6,"op":"approvals","actor":"mcp","action":"deny","node":"phone"}))["error"]["code"], "forbidden");
+    assert_eq!(store.get_setting("approvals.device.phone").unwrap().as_deref(), Some("1"));
+    assert!(store.list_audit().unwrap().iter().any(|entry| entry.action.starts_with("approvals.")));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn brain_socket_mcp_refuses_missing_server() {
     let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], 100).unwrap();

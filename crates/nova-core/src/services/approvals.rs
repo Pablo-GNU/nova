@@ -2,7 +2,7 @@ use crate::storage::Store;
 
 pub fn may_approve(store: &Store, node_id: &str) -> bool {
     use crate::storage::{NodeStatus, Role};
-    store.get_node(node_id).is_ok_and(|node| node.role == Role::Control && node.status != NodeStatus::Revoked)
+    store.get_node(node_id).is_ok_and(|node| node.role == Role::Control && node.status != NodeStatus::Revoked && !node.os.eq_ignore_ascii_case("esp32"))
         && matches!(store.get_setting(&format!("approvals.device.{node_id}")), Ok(Some(value)) if value == "1")
 }
 

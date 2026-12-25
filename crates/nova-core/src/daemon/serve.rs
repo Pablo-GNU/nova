@@ -557,6 +557,7 @@ async fn start_with_hello_policy_and_announcements(
     let tls = nova_pki::server_config(&ca, vec![cert.into()], &key)?;
     let store = Store::open(config.state_dir.join("core.db"))?;
     crate::services::approvals::initialize(&store)?;
+    super::pending_actions::recover(&store, now())?;
     for warning in store.warnings() {
         eprintln!("store: {warning}");
     }
@@ -856,6 +857,11 @@ async fn start_with_hello_policy_and_announcements(
                             Ok(expired) if !expired.is_empty() => crate::services::attention::broadcast_change(&guard.0, &guard.8, None, expired),
                             Ok(_) => (),
                             Err(error) => eprintln!("schedule confirmation expiry: {error}"),
+                        }
+                        match super::pending_actions::expire(&guard.0, now()) {
+                            Ok(expired) if !expired.is_empty() => crate::services::attention::broadcast_change(&guard.0, &guard.8, None, expired),
+                            Ok(_) => (),
+                            Err(error) => eprintln!("action approval expiry: {error}"),
                         }
                     }
                 }
@@ -1290,6 +1296,7 @@ impl Drop for DispatchGuard {
 fn schedule_maintenance(store: &Store, at: i64) -> storage::Result<(usize, Vec<i64>)> {
     let pruned = store.prune_scheduled_runs(at)?;
     let mut expired = super::schedule_ops::expire_confirmations(store, at)?;
+    expired.extend(super::pending_actions::expire(store, at)?);
     match super::secret_proposals::expire(store, at) {
         Ok(ids) => expired.extend(ids),
         Err(error) => {

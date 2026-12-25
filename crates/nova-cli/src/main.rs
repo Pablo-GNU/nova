@@ -40,6 +40,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Manage approving devices and the trusted Home Assistant origin
+    Approvals { #[command(subcommand)] command: ApprovalsCommand },
     /// Show or change the shared avatar style
     Style { #[command(subcommand)] command: Option<StyleCommand> },
     /// Relay a local MCP server through the core operator socket
@@ -130,6 +132,17 @@ enum Command {
         #[command(subcommand)]
         command: NodeCommand,
     },
+}
+#[derive(Subcommand)]
+enum ApprovalsCommand {
+    /// List approving control devices
+    Devices,
+    /// Allow a control device to approve actions
+    Allow { node: String },
+    /// Deny a control device approval authority
+    Deny { node: String },
+    /// Show, set or disable the trusted Home Assistant origin
+    HomeAssistant { origin: Option<String> },
 }
 #[derive(Subcommand)]
 enum StyleCommand {
@@ -284,6 +297,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         },
     }
     let command = match command {
+        Command::Approvals { command } => return approvals(&dir, command),
         Command::Style { command } => return style(&dir, command),
         Command::McpRelay { server } => return mcp_relay(&dir, &server),
         Command::Speech { command } => return speech(&dir, command),
@@ -1308,6 +1322,32 @@ fn mcp_relay(dir: &std::path::Path, server: &str) -> Result<i32, Box<dyn std::er
 struct Operator {
     reader: std::io::BufReader<std::os::unix::net::UnixStream>,
 }
+#[cfg(unix)]
+fn approvals(dir: &std::path::Path, command: ApprovalsCommand) -> Result<i32, Box<dyn std::error::Error>> {
+    let (request, action) = match command {
+        ApprovalsCommand::Devices => (serde_json::json!({"id":1,"op":"approvals","action":"devices"}), "devices"),
+        ApprovalsCommand::Allow { node } => (serde_json::json!({"id":1,"op":"approvals","action":"allow","node":node}), "change"),
+        ApprovalsCommand::Deny { node } => (serde_json::json!({"id":1,"op":"approvals","action":"deny","node":node}), "change"),
+        ApprovalsCommand::HomeAssistant { origin } => {
+            let mut request = serde_json::json!({"id":1,"op":"approvals","action":"home_assistant"});
+            if let Some(origin) = origin { request["origin"] = origin.into(); }
+            (request, "origin")
+        }
+    };
+    let mut operator = Operator::connect(dir, &request)?;
+    let response = operator.read()?;
+    match action {
+        "origin" => stdoutln!("{}", safe(response["origin"].as_str().unwrap_or("off"))),
+        "devices" => {
+            for device in response["devices"].as_array().ok_or("invalid device response")? {
+                stdoutln!("{}\t{}\t{}", safe(device["id"].as_str().unwrap_or("")), safe(device["name"].as_str().unwrap_or("")), if device["approved"] == true { "allow" } else { "deny" });
+            }
+        }
+        _ => stdoutln!("{}: {}", safe(response["node"].as_str().unwrap_or("")), if response["approved"] == true { "allow" } else { "deny" }),
+    }
+    Ok(0)
+}
+
 #[cfg(unix)]
 fn style(dir: &std::path::Path, command: Option<StyleCommand>) -> Result<i32, Box<dyn std::error::Error>> {
     use std::io::BufRead;

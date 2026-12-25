@@ -9,6 +9,33 @@ use nova_core::{
 use std::{process::Command, time::Duration};
 
 #[tokio::test(flavor = "multi_thread")]
+async fn approvals_cli_home_assistant_and_devices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    store.insert_node(&Node { id:"phone".into(), display_name:"Phone".into(), parent_id:None, os:"android".into(), user:"u".into(), host:"h".into(), fingerprint:"fingerprint".into(), role:Role::Control, status:NodeStatus::Offline, bound_at:1, last_seen:None, client_version:None, inventory_json:None }).unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_nova")).arg("--state-dir").arg(&dir).args(args).output().unwrap();
+    for (args, expected) in [(vec!["approvals", "home-assistant", "https://EXAMPLE.com"], "https://example.com:443\n"), (vec!["approvals", "home-assistant"], "https://example.com:443\n"), (vec!["approvals", "home-assistant", "off"], "off\n"), (vec!["approvals", "home-assistant"], "off\n")] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.stdout, expected.as_bytes());
+        assert!(output.stderr.is_empty());
+    }
+    let output = run(&["approvals", "devices"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"phone\tPhone\tallow\n");
+    assert_eq!(run(&["approvals", "deny", "phone"]).stdout, b"phone: deny\n");
+    assert_eq!(run(&["approvals", "devices"]).stdout, b"phone\tPhone\tdeny\n");
+    assert_eq!(run(&["approvals", "allow", "phone"]).stdout, b"phone: allow\n");
+    let invalid = run(&["approvals", "home-assistant", "https://example.com/path"]);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(invalid.stdout.is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn style_cli_get_set_and_invalid() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");

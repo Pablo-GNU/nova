@@ -227,14 +227,19 @@ impl Failure {
     }
 }
 pub(crate) async fn execute(r: &Request, s: Resolved, sent: &std::sync::atomic::AtomicBool) -> Result<Reply, Failure> {
+    execute_bounded(r, s, sent, 262144).await
+}
+
+pub(crate) async fn execute_bounded(
+    r: &Request,
+    s: Resolved,
+    sent: &std::sync::atomic::AtomicBool,
+    limit: usize,
+) -> Result<Reply, Failure> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use http_body_util::{BodyExt, Full};
-    use hyper::{
-        body::Bytes,
-        header::{HeaderValue, ACCEPT_ENCODING, CONTENT_ENCODING, HOST},
-    };
+    use hyper::{body::Bytes, header::{HeaderValue, ACCEPT_ENCODING, CONTENT_ENCODING, HOST}};
     use hyper_util::rt::TokioIo;
-    const LIMIT: usize = 262144;
     struct Driver(tokio::task::JoinHandle<()>);
     impl Drop for Driver {
         fn drop(&mut self) {
@@ -309,7 +314,7 @@ pub(crate) async fn execute(r: &Request, s: Resolved, sent: &std::sync::atomic::
         let status = response.status().as_u16();
         let mut body = response.into_body();
         let mut bytes = Vec::new();
-        let cap = LIMIT.saturating_add(secrets.iter().map(Vec::len).max().unwrap_or(0).max(1));
+        let cap = if limit == 65536 { limit } else { limit.saturating_add(secrets.iter().map(Vec::len).max().unwrap_or(0).max(1)) };
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|_| Failure::Unknown)?;
             if let Ok(data) = frame.into_data() {
@@ -320,10 +325,10 @@ pub(crate) async fn execute(r: &Request, s: Resolved, sent: &std::sync::atomic::
                 }
             }
         }
-        let truncated = bytes.len() > LIMIT;
+        let truncated = bytes.len() > limit || (limit == 65536 && bytes.len() == limit);
         let mut masked = mask(&bytes);
         if truncated {
-            masked.truncate(LIMIT);
+            masked.truncate(limit);
             for secret in &secrets {
                 let max = secret.len().saturating_sub(1).min(masked.len());
                 for n in (1..=max).rev() {
@@ -359,6 +364,31 @@ pub(crate) async fn execute(r: &Request, s: Resolved, sent: &std::sync::atomic::
         Ok(result) => result,
         Err(_) => Err(Failure::Timeout { sent: sent.load(std::sync::atomic::Ordering::Relaxed) }),
     }
+}
+
+/// Resolve each cover state within one bounded deadline; uncertainty is not safe.
+pub(crate) async fn safe_cover_classes(store: &crate::daemon::serve::Shared, dir: &std::path::Path, request: &Request) -> bool {
+    let body = match request.body.as_deref().and_then(|body| serde_json::from_str::<Value>(body).ok()) { Some(body) => body, None => return false };
+    let entities: Vec<&str> = match &body["entity_id"] {
+        Value::String(id) => vec![id],
+        Value::Array(ids) => match ids.iter().map(Value::as_str).collect::<Option<Vec<_>>>() { Some(ids) => ids, None => return false },
+        _ => return false,
+    };
+    if entities.is_empty() || entities.len() > 20 { return false; }
+    let check = async {
+        let mut safe = true;
+        for id in entities {
+            if !id.starts_with("cover.") || !id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'.') { return false; }
+            let state_request = Request { method: Method::GET, url: format!("{}/api/states/{id}", request.origin), origin: request.origin.clone(), headers: request.headers.clone(), body: None, timeout: Duration::from_secs(5) };
+            let resolved = match store.lock().ok().and_then(|guard| resolve(&guard.0, dir, &state_request).ok()) { Some(resolved) => resolved, None => return false };
+            let sent = std::sync::atomic::AtomicBool::new(false);
+            let reply = match execute_bounded(&state_request, resolved, &sent, 65536).await { Ok(reply) if reply.status == 200 && !reply.truncated && reply.encoding == "utf-8" => reply, _ => return false };
+            let body: Value = match serde_json::from_str(&reply.body) { Ok(body) => body, Err(_) => return false };
+            safe &= matches!(body["attributes"]["device_class"].as_str(), Some("blind" | "curtain" | "shade" | "shutter" | "awning"));
+        }
+        safe
+    };
+    tokio::time::timeout(Duration::from_secs(5), check).await.unwrap_or(false)
 }
 
 #[cfg(test)]

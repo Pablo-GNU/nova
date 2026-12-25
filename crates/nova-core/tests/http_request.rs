@@ -79,6 +79,123 @@ async fn pending_action_http_classification_dedup_and_limit() {
     core.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_action_cover_device_class_checks() {
+    use std::time::Duration;
+    for (classes, status, expected) in [
+        (vec![Some("blind")], 200, true),
+        (vec![Some("garage")], 200, false),
+        (vec![Some("gate")], 200, false),
+        (vec![Some("door")], 200, false),
+        (vec![None], 200, false),
+        (vec![Some("blind"), Some("garage")], 200, false),
+        (vec![Some("blind")], 500, false),
+        (vec![Some("blind")], 201, false),
+        (vec![Some("blind")], 0, false),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+        let db = Store::open(dir.join("core.db")).unwrap();
+        SecretStore::new(&db, &dir).create("TOKEN", "private-value", vec![Destination::parse(&origin).unwrap()], "test", 1).unwrap();
+        db.set_setting("approvals.home_assistant", &origin).unwrap();
+        let core = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+        let entities: Vec<String> = (0..classes.len()).map(|i| format!("cover.item{i}")).collect();
+        let request = json!({"id":1,"op":"http.request","method":"POST","url":format!("{origin}/api/services/cover/open_cover"),"headers":{"Authorization":"Bearer ${secret:TOKEN}"},"body":json!({"entity_id":entities}).to_string()});
+        let server = async {
+            for class in &classes {
+                let (mut peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+                let mut bytes=[0;4096]; let n=peer.read(&mut bytes).await.unwrap();
+                let text=String::from_utf8_lossy(&bytes[..n]).to_ascii_lowercase();
+                assert!(text.starts_with("get /api/states/cover.item"));
+                assert!(text.contains("authorization: bearer private-value"));
+                if status == 0 { tokio::time::sleep(Duration::from_secs(6)).await; break; }
+                let body = if status == 201 { json!({"attributes":{"device_class":class},"padding":"x".repeat(70000)}).to_string() } else { json!({"attributes":{"device_class":class}}).to_string() };
+                let code = if status == 201 { 200 } else { status };
+                let _ = peer.write_all(format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await;
+                if status != 200 { break; }
+            }
+            if expected {
+                let (mut peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+                let mut bytes=[0;4096]; let n=peer.read(&mut bytes).await.unwrap();
+                assert!(String::from_utf8_lossy(&bytes[..n]).starts_with("POST /api/services/cover/open_cover"));
+                peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            }
+        };
+        let client = async {
+            let mut client=UnixStream::connect(dir.join("brain/ipc/operator.sock")).await.unwrap();
+            client.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let mut line=String::new();
+            tokio::time::timeout(Duration::from_secs(8), BufReader::new(client).read_line(&mut line)).await.unwrap().unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let (_, reply) = tokio::join!(server, client);
+        if expected { assert_eq!(reply["status"], 200); assert!(db.list_pending_actions().unwrap().is_empty()); }
+        else { assert_eq!(reply["pending_approval"], true); assert_eq!(db.list_pending_actions().unwrap().len(), 1); }
+        assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+        core.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_action_notice_details_hide_sensitive_body_strings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let db = Store::open(dir.join("core.db")).unwrap();
+    let core = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let request = json!({"id":1,"op":"http.request","method":"POST","url":format!("{origin}/api/services/automation/turn_off"),"headers":{"Authorization":"${secret:TOKEN}"},"body":"{\"entity_id\":\"automation.limit\",\"brightness\":42,\"code\":\"private-secret-value\"}"});
+    assert_eq!(pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await["pending_approval"], true);
+    let item = db.list_attention(true).unwrap().pop().unwrap();
+    assert!(item.title.starts_with("Nova pide permiso: "));
+    let detail: Value = serde_json::from_str(item.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["method"], "POST");
+    assert_eq!(detail["host"], origin);
+    assert_eq!(detail["path"], "/api/services/automation/turn_off");
+    assert_eq!(detail["entity_ids"], json!(["automation.limit"]));
+    assert_eq!(detail["data"]["brightness"], 42);
+    assert!(!detail.to_string().contains("private-secret-value"));
+    assert!(!detail.to_string().contains("Authorization"));
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_action_restart_recovers_and_expires() {
+    use nova_core::storage::Attention;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let db = Store::open(dir.join("core.db")).unwrap();
+    let mut ids = Vec::new();
+    for (index, expires) in [(0, now - 1), (1, now + 3600), (2, now + 3600)] {
+        let marker = format!("nova.action.restart{index}");
+        let item = Attention { id:0, node:"core".into(), session:marker.clone(), kind:"needs_you".into(), title:"summary".into(), cwd:marker.clone(), detail:None, question_id:Some(marker), options:Some(vec!["Permitir".into(),"Rechazar".into()]), since:now, created_at:now, updated_at:now, resolved_at:None, resolution:None };
+        let id = db.upsert_attention(&item).unwrap().0.id;
+        db.insert_pending_action(id, "{}", "summary", now, expires).unwrap();
+        ids.push(id);
+    }
+    assert!(db.claim_pending_action(ids[1]).unwrap());
+    db.resolve_attention(ids[1], "allowed", now).unwrap();
+    drop(db);
+    let core = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let db = Store::open(dir.join("core.db")).unwrap();
+    assert!(db.pending_action(ids[0]).unwrap().is_none());
+    assert_eq!(db.get_attention(ids[0]).unwrap().resolution.as_deref(), Some("expired"));
+    assert!(db.pending_action(ids[1]).unwrap().is_none());
+    assert!(db.list_attention(true).unwrap().iter().any(|item| item.kind == "notice" && item.title == "No se sabe si se completó: summary"));
+    assert_eq!(db.pending_action(ids[2]).unwrap().unwrap().state, "pending");
+    let audit = db.list_audit().unwrap();
+    assert_eq!(audit.iter().filter(|row| row.action == "action.expired").count(), 1);
+    assert_eq!(audit.iter().filter(|row| row.action == "action.unknown").count(), 1);
+    core.shutdown().await;
+}
+
 #[test]
 fn missing_key_http_logs_safe_category() {
     if std::env::var_os("NOVA_HTTP_LOG_TEST_CHILD").is_some() {

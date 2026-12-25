@@ -321,7 +321,7 @@ fn safe_ha_read(path: Option<&str>) -> bool {
         })
 }
 
-fn known_notice_path(path: &str) -> bool {
+pub(crate) fn known_notice_path(path: &str) -> bool {
     matches!(
         path,
         "/api/" | "/api/config" | "/api/states" | "/api/services" | "/api/events"
@@ -361,7 +361,7 @@ fn known_notice_path(path: &str) -> bool {
         })
 }
 
-fn safe_segment(segment: &str) -> bool {
+pub(crate) fn safe_segment(segment: &str) -> bool {
     if segment.len() > 24
         || !segment
             .bytes()

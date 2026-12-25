@@ -13,6 +13,30 @@ fn request_identity(request: &Value) -> Value {
     request
 }
 
+fn notice_detail(request: &Value) -> Value {
+    use crate::services::action_policy::{known_notice_path, safe_segment};
+    let parsed = super::http_request::parse(request).ok();
+    let method = parsed.as_ref().map(|r| r.method.as_str()).unwrap_or("HTTP");
+    let host = parsed.as_ref().map(|r| r.origin.to_string()).unwrap_or_default();
+    let path = parsed.as_ref().and_then(|r| r.url.split_once("://")).and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..])).map(|s| s.split(['?', '#']).next().unwrap_or(""));
+    let path = path.filter(|path| path.len() <= 80 && known_notice_path(path) && path.split('/').all(safe_segment));
+    let body = parsed.as_ref().and_then(|r| r.body.as_deref()).and_then(|body| serde_json::from_str::<Value>(body).ok());
+    let mut entities = Vec::new();
+    let mut data = serde_json::Map::new();
+    if let Some(fields) = body.as_ref().and_then(Value::as_object) {
+        if let Some(value) = fields.get("entity_id") {
+            let list: Vec<&str> = match value { Value::String(s) => vec![s], Value::Array(values) => values.iter().filter_map(Value::as_str).collect(), _ => vec![] };
+            for id in list.into_iter().take(20) {
+                if id.len() <= 60 && id.split('.').all(|part| !part.is_empty() && safe_segment(part)) { entities.push(id.to_owned()); }
+            }
+        }
+        for (key, value) in fields {
+            if key != "entity_id" && safe_segment(key) && (value.is_number() || value.is_boolean()) { data.insert(key.clone(), value.clone()); }
+        }
+    }
+    json!({"method":method,"host":host,"path":path,"entity_ids":entities,"data":data})
+}
+
 /// Stores the request and creates the approval item. Sends nothing.
 pub(crate) fn hold(store: &Store, request: &Value, summary: &str, now: i64) -> Result<i64, String> {
     store.transaction(|store| {
@@ -40,9 +64,9 @@ pub(crate) fn hold(store: &Store, request: &Value, summary: &str, now: i64) -> R
             node: "core".into(),
             session: marker.clone(),
             kind: "needs_you".into(),
-            title: summary.into(),
+            title: format!("Nova pide permiso: {summary}"),
             cwd: marker.clone(),
-            detail: None,
+            detail: Some(notice_detail(request).to_string()),
             question_id: Some(marker),
             options: Some(vec!["Permitir".into(), "Rechazar".into()]),
             since: now,
@@ -118,6 +142,41 @@ pub(crate) fn finish(store: &Store, attention_id: i64, summary: &str, outcome: &
         store.upsert_attention(&notice)?;
         Ok(())
     })
+}
+
+/// Expire only unclaimed actions; execution is never started by maintenance.
+pub(crate) fn expire(store: &Store, now: i64) -> Result<Vec<i64>, Error> {
+    store.transaction(|store| {
+        let mut expired = Vec::new();
+        for row in store.list_pending_actions()? {
+            if row.state != "pending" || now < row.expires_at { continue; }
+            store.delete_pending_action(row.attention_id)?;
+            let item = store.get_attention(row.attention_id)?;
+            if item.resolved_at.is_none() {
+                store.resolve_attention(row.attention_id, "expired", now)?;
+                expired.push(row.attention_id);
+            }
+            store.append_audit(&NewAuditEntry { ts: now, actor: "core".into(), action: "action.expired".into(), target_node: None, params_json: json!({"attention_id":row.attention_id}).to_string(), outcome: "ok".into() })?;
+        }
+        Ok(expired)
+    })
+}
+
+/// A previously claimed action has an unknown outcome and must never be retried.
+pub(crate) fn recover(store: &Store, now: i64) -> Result<(), Error> {
+    store.transaction(|store| {
+        for row in store.list_pending_actions()? {
+            if row.state != "executing" { continue; }
+            store.delete_pending_action(row.attention_id)?;
+            store.append_audit(&NewAuditEntry { ts: now, actor: "core".into(), action: "action.unknown".into(), target_node: None, params_json: json!({"attention_id":row.attention_id}).to_string(), outcome: "unknown".into() })?;
+            let marker = format!("{PREFIX}outcome.{}", row.attention_id);
+            let item = Attention { id: 0, node: "core".into(), session: marker.clone(), kind: "notice".into(), title: format!("No se sabe si se completó: {}", row.summary), cwd: marker, detail: None, question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None };
+            store.upsert_attention(&item)?;
+        }
+        Ok(())
+    })?;
+    expire(store, now)?;
+    Ok(())
 }
 
 pub(crate) async fn run(shared: crate::daemon::serve::Shared, dir: std::path::PathBuf, request: Value, attention_id: i64, permits: std::sync::Arc<tokio::sync::Semaphore>) {
