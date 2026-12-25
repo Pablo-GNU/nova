@@ -2554,8 +2554,10 @@ static void test_completed_transcript_notice_returns_idle(void)
         nova_voice *voice = overlap_open_turn(&fixture);
         overlap_message(voice, transcripts[i]);
         overlap_message(voice, overlap_notice);
+        assert(nova_voice_status(voice)->notice == 1);
         overlap_message(voice, overlap_notice_end);
         nova_voice_played(voice, 22, 1);
+        assert(nova_voice_status(voice)->notice == 0);
         if (nova_voice_status(voice)->state != NOVA_VOICE_IDLE ||
             nova_voice_status(voice)->reason != NOVA_VOICE_REASON_NONE) {
             fprintf(stderr, "completed transcript notice case %zu did not return idle\n", i);

@@ -15,6 +15,7 @@ typedef struct {
     nova_voice_reason voice_reason;
     int muted;
     int follow_up;
+    int notice;
     int gentleman;
     int style_known;
     int style_failed;

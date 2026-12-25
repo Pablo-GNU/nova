@@ -18,6 +18,10 @@ static int frame(int gentleman, comic_screen screen, uint64_t now_ms, const char
     view.level = 3;
     view.body = body;
     view.first_line = first_line;
+    if (screen == COMIC_NIGHT) {
+        view.time = "12:34";
+        view.date = "Viernes, 25 de diciembre";
+    }
     comic_view_draw(&c, &view, now_ms);
     for (size_t i = 0; i < 320 * 480; i++) {
         uint16_t value = pixels[i];

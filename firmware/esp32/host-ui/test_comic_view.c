@@ -271,8 +271,60 @@ static void talking_composition_test(void)
     }
 }
 
+static void night_brightness_test(void)
+{
+    static uint16_t pixels[320 * 480];
+    ui_canvas canvas;
+    ui_canvas_init(&canvas, pixels);
+    comic_view view = {0};
+    view.screen = COMIC_NIGHT;
+    view.time = "12:34";
+    comic_view_draw(&canvas, &view, 0);
+    int bright = 0;
+    for (size_t i = 0; i < 320 * 480; i++) {
+        if (pixels[i] == 0xffff) {
+            bright++;
+        }
+    }
+    assert(bright > 100);
+}
+
+static void night_spacing_test(void)
+{
+    static uint16_t clock_pixels[320 * 480];
+    static uint16_t date_pixels[320 * 480];
+    ui_canvas clock_canvas;
+    ui_canvas date_canvas;
+    ui_canvas_init(&clock_canvas, clock_pixels);
+    ui_canvas_init(&date_canvas, date_pixels);
+    comic_view view = {0};
+    view.screen = COMIC_NIGHT;
+    view.time = "12:34";
+    view.date = "";
+    comic_view_draw(&clock_canvas, &view, 0);
+    view.time = "";
+    view.date = "Viernes, 25 de diciembre";
+    comic_view_draw(&date_canvas, &view, 0);
+    int clock_bottom = -1;
+    int date_top = 480;
+    for (int y = 0; y < 480; y++) {
+        for (int x = 0; x < 320; x++) {
+            if (clock_pixels[y * 320 + x]) {
+                clock_bottom = y;
+            }
+            if (date_pixels[y * 320 + x] && date_top == 480) {
+                date_top = y;
+            }
+        }
+    }
+    assert(clock_bottom >= 0 && date_top < 480);
+    assert(date_top - clock_bottom - 1 >= 14);
+}
+
 int main(void)
 {
+    night_spacing_test();
+    night_brightness_test();
     scroll_test();
     talking_composition_test();
     empty_defaults_test();

@@ -86,6 +86,16 @@ def main():
     path = pathlib.Path("build/scroll-sheet.png")
     path.write_bytes(png)
     print(path)
+    rows = []
+    for row in range(480):
+        rows.append(b"\0" + data[10 * frame_size + row * 960:
+                                  10 * frame_size + (row + 1) * 960])
+    png = (b"\x89PNG\r\n\x1a\n" +
+           chunk(b"IHDR", struct.pack(">IIBBBBB", 320, 480, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+    path = pathlib.Path("build/night-sheet.png")
+    path.write_bytes(png)
+    print(path)
     # Speaking frames are grouped as hood thinking/speaking, then gentleman.
     # Crop the face at display coordinates [100, 220) x [225, 345).
     width = 3 * 120 * 3

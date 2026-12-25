@@ -219,6 +219,7 @@ static void publish(nova_link_state state, nova_link_reason reason)
     next.voice_reason = info->reason;
     next.muted = info->muted;
     next.follow_up = info->follow_up;
+    next.notice = info->notice;
     next.gentleman = style_gentleman;
     next.style_known = style_known;
     next.style_failed = atomic_load(&style_failed);
@@ -240,7 +241,7 @@ static void publish(nova_link_state state, nova_link_reason reason)
         published.link_reason != next.link_reason;
     int voice_changed_state = published.voice_state != next.voice_state ||
         published.voice_reason != next.voice_reason || published.muted != next.muted ||
-        published.follow_up != next.follow_up;
+        published.follow_up != next.follow_up || published.notice != next.notice;
     int changed = link_changed || voice_changed_state ||
         published.gentleman != next.gentleman || published.style_known != next.style_known ||
         published.style_failed != next.style_failed ||

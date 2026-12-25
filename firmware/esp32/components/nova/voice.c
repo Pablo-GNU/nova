@@ -67,11 +67,14 @@ struct nova_voice {
 
 static void set_state(nova_voice *voice, nova_voice_state state, nova_voice_reason reason)
 {
-    if (voice->info.state == state && voice->info.reason == reason) {
+    int notice = state == NOVA_VOICE_SPEAKING && voice->speak_turn_id == 0;
+    if (voice->info.state == state && voice->info.reason == reason &&
+        voice->info.notice == notice) {
         return;
     }
     voice->info.state = state;
     voice->info.reason = reason;
+    voice->info.notice = notice;
     if (state != NOVA_VOICE_IDLE || reason != NOVA_VOICE_REASON_NONE) {
         voice->follow_wait = 0;
     }

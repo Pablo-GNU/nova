@@ -168,10 +168,11 @@ void comic_view_draw(ui_canvas *c, const comic_view *v, uint64_t now_ms)
         body = s->body;
     }
     if (v->screen == COMIC_NIGHT) {
-        ui_rect(c, 0, 0, 320, 480, RGB(24, 24, 24));
-        avatar(c, v, now_ms);
-        comic_text_center(c, 15, 65, 290, &comic_font_clock,
-                          v->time ? v->time : title, RGB(92, 88, 83));
+        ui_rect(c, 0, 0, 320, 480, RGB(0, 0, 0));
+        comic_text_center(c, 15, 190, 290, &comic_font_clock,
+                          v->time ? v->time : title, RGB(255, 255, 255));
+        comic_text_center(c, 15, 282, 290, &comic_font_body,
+                          v->date ? v->date : "", RGB(255, 255, 255));
         return;
     }
     comic_background(c, t, 0, 480);

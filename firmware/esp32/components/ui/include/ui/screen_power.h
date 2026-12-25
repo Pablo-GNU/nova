@@ -38,3 +38,13 @@ typedef struct {
  * voice_active denotes a user-started turn, including its follow-up.
  */
 screen_power_output screen_power_tick(screen_power *state, const screen_power_input *input);
+
+typedef struct {
+    uint64_t next_ms;
+    bool failed;
+} screen_panel_retry;
+
+/* A failed panel remains bright; retry recovery no more often than every five seconds. */
+bool screen_panel_retry_failed(screen_panel_retry *state, uint64_t now_ms);
+bool screen_panel_retry_due(screen_panel_retry *state, uint64_t now_ms);
+void screen_panel_retry_recovered(screen_panel_retry *state);

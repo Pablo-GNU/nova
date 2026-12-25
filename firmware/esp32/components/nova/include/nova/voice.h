@@ -46,6 +46,7 @@ typedef struct {
     nova_voice_reason reason;
     int muted;
     int follow_up;
+    int notice;
     char transcript[NOVA_TEXT_SIZE];
     char reply[NOVA_TEXT_SIZE];
     uint32_t reply_serial;

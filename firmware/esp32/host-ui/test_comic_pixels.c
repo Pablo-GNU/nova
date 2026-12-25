@@ -39,9 +39,9 @@ static const uint64_t expected[] = {
     UINT64_C(0xb5975c5fd7f42b47), /* voice-0-9-0 */
     UINT64_C(0xb5975c5fd7f42b47), /* voice-0-9-200 */
     UINT64_C(0xb5975c5fd7f42b47), /* voice-0-9-934 */
-    UINT64_C(0x3a110033ee002ecc), /* voice-0-10-0 */
-    UINT64_C(0x3a110033ee002ecc), /* voice-0-10-200 */
-    UINT64_C(0x3a110033ee002ecc), /* voice-0-10-934 */
+    UINT64_C(0x2bbaccfc1224e2b9), /* night-hood-0 */
+    UINT64_C(0x2bbaccfc1224e2b9), /* night-hood-200 */
+    UINT64_C(0x2bbaccfc1224e2b9), /* night-hood-934 */
     UINT64_C(0x838fe978faf6d33f), /* voice-1-0-0 */
     UINT64_C(0x838fe978faf6d33f), /* voice-1-0-200 */
     UINT64_C(0x838fe978faf6d33f), /* voice-1-0-934 */
@@ -72,9 +72,9 @@ static const uint64_t expected[] = {
     UINT64_C(0x997c61d07d061cd1), /* voice-1-9-0 */
     UINT64_C(0x997c61d07d061cd1), /* voice-1-9-200 */
     UINT64_C(0x997c61d07d061cd1), /* voice-1-9-934 */
-    UINT64_C(0x5944d4f4ad6840e4), /* voice-1-10-0 */
-    UINT64_C(0x5944d4f4ad6840e4), /* voice-1-10-200 */
-    UINT64_C(0x5944d4f4ad6840e4), /* voice-1-10-934 */
+    UINT64_C(0x2bbaccfc1224e2b9), /* night-gentle-0 */
+    UINT64_C(0x2bbaccfc1224e2b9), /* night-gentle-200 */
+    UINT64_C(0x2bbaccfc1224e2b9), /* night-gentle-934 */
     UINT64_C(0x0eb9aeb22c5d53cd), /* reply-1 */
     UINT64_C(0x0eb9aeb22c5d53cd), /* reply-2 */
     UINT64_C(0x87e8ffe0ae8cf04f), /* settings-0 */

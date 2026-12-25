@@ -1,5 +1,29 @@
 #include "ui/screen_power.h"
 
+bool screen_panel_retry_failed(screen_panel_retry *state, uint64_t now_ms)
+{
+    if (state->failed) {
+        return false;
+    }
+    state->failed = true;
+    state->next_ms = now_ms + 5000;
+    return true;
+}
+
+bool screen_panel_retry_due(screen_panel_retry *state, uint64_t now_ms)
+{
+    if (!state->failed || now_ms < state->next_ms) {
+        return false;
+    }
+    state->next_ms = now_ms + 5000;
+    return true;
+}
+
+void screen_panel_retry_recovered(screen_panel_retry *state)
+{
+    state->failed = false;
+}
+
 static bool recent(uint64_t now, uint64_t then, uint64_t duration)
 {
     return now >= then && now - then < duration;

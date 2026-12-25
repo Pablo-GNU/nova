@@ -7,8 +7,25 @@ static screen_power_output tick(screen_power *s, screen_power_input *i, uint64_t
     return screen_power_tick(s, i);
 }
 
+static void retry_test(void)
+{
+    screen_panel_retry retry = {0};
+    assert(!screen_panel_retry_due(&retry, 100));
+    assert(screen_panel_retry_failed(&retry, 100));
+    assert(!screen_panel_retry_failed(&retry, 101));
+    assert(!screen_panel_retry_due(&retry, 5099));
+    assert(screen_panel_retry_due(&retry, 5100));
+    assert(!screen_panel_retry_due(&retry, 5101));
+    assert(!screen_panel_retry_due(&retry, 10099));
+    assert(screen_panel_retry_due(&retry, 10100));
+    screen_panel_retry_recovered(&retry);
+    assert(!screen_panel_retry_due(&retry, 20000));
+    assert(screen_panel_retry_failed(&retry, 20000));
+}
+
 int main(void)
 {
+    retry_test();
     screen_power s = {0};
     screen_power_input i = {.clock_valid = true};
     assert(tick(&s, &i, 59999).level == SCREEN_ON);

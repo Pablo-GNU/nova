@@ -30,6 +30,7 @@
 #include "ui/net_policy.h"
 #include "ui/pair_view.h"
 #include "ui/screen_policy.h"
+#include "ui/screen_power.h"
 #include "ui/settings_view.h"
 #include "ui/wifi_setup.h"
 #include "ui/wifi_view.h"
@@ -89,7 +90,9 @@ typedef struct {
     uint64_t page_at;
     uint64_t last_activity;
     comic_hit comic_pressed;
-    int wake_touch;
+    int consume_touch;
+    int quiet;
+    screen_power power;
 } app_state;
 
 static void wipe(void *data, size_t size)
@@ -390,17 +393,15 @@ static void handle_touch(app_state *app, wifi_touch_phase phase, int x, int y, u
             }
         } else if (phase == WIFI_DOWN) {
             comic_view view = current_comic_view(app, now);
-            app->wake_touch = view.screen == COMIC_NIGHT;
             app->last_activity = now;
-            app->comic_pressed = app->wake_touch ? COMIC_HIT_NONE : comic_view_hit(&view, x, y);
+            app->comic_pressed = comic_view_hit(&view, x, y);
         } else if (phase == WIFI_UP) {
             comic_view view = current_comic_view(app, now);
             comic_hit hit = comic_view_hit(&view, x, y);
-            if (!app->wake_touch && hit == app->comic_pressed) {
+            if (hit == app->comic_pressed) {
                 handle_comic_button(app, hit, now);
             }
             app->comic_pressed = COMIC_HIT_NONE;
-            app->wake_touch = 0;
         }
     } else if (screen == SCREEN_WIFI) {
         if (phase == WIFI_DOWN) {
@@ -563,7 +564,11 @@ static void initialize_app(app_state *app, uint64_t now)
 static int update_boot_button(app_state *app, uint64_t now)
 {
     if (!boot_available) return 0;
+    int was_down = app->boot.stable_down;
     boot_action action = boot_button_update(&app->boot, !gpio_get_level(0), now);
+    if (!was_down && app->boot.stable_down) {
+        app->last_activity = now;
+    }
     if (action == BOOT_SHORT) {
         app->settings_visible = 0;
         screen_choice screen = screen_policy_choose(&app->screen, app->setup_visible, now);
@@ -644,9 +649,6 @@ static int update_voice(app_state *app, uint64_t now)
         }
     }
     memcpy(app->transcript, app->voice_info.transcript, sizeof app->transcript);
-    if (app->voice_info.voice_state != NOVA_VOICE_IDLE) {
-        app->last_activity = now;
-    }
     if (!app->voice_seen || previous != app->voice_info.change) {
         app->voice_seen = 1;
         app->notice_at = now;
@@ -696,6 +698,19 @@ static void update_test_pause(app_state *app, uint64_t now)
     }
 }
 
+static int panel_ok(esp_err_t error, screen_panel_retry *retry, uint64_t now)
+{
+    if (error == ESP_OK) {
+        return 1;
+    }
+    if (screen_panel_retry_failed(retry, now)) {
+        ESP_LOGE(TAG, "Panel operation failed: %s", esp_err_to_name(error));
+        (void)panel_sleep(0);
+        (void)panel_backlight(100);
+    }
+    return 0;
+}
+
 static void ui_task(void *arg)
 {
     (void)arg;
@@ -730,6 +745,13 @@ static void ui_task(void *arg)
     screen_choice last_screen = SCREEN_WIFI;
     audio_test_state last_test = AUDIO_TEST_IDLE;
     uint64_t error_at = 0;
+    uint64_t level_at = (uint64_t)animation_at / 1000;
+    uint64_t level_ms[3] = {0};
+    screen_level level = SCREEN_ON;
+    screen_panel_retry panel_retry = {0};
+    int sleeping = 0;
+    int apply_light = 0;
+    char dim_clock[6] = {0};
     for (;;) {
         int64_t now_us = esp_timer_get_time();
         uint64_t now = (uint64_t)now_us / 1000;
@@ -752,7 +774,71 @@ static void ui_task(void *arg)
         int y = 0;
         wifi_touch_phase phase;
         esp_err_t error = touch_poll(&event, &phase, &x, &y);
-        if (error == ESP_OK && event &&
+        if (update_boot_button(&app, now)) dirty = 1;
+        int touch_edge = error == ESP_OK && event && phase == WIFI_DOWN;
+        screen_power_input power_input = {0};
+        power_input.now_ms = now;
+        power_input.last_activity_ms = app.last_activity;
+        power_input.touch = touch_edge;
+        power_input.voice_active = !app.voice_info.notice &&
+            (app.voice_info.voice_state == NOVA_VOICE_LISTENING ||
+             app.voice_info.voice_state == NOVA_VOICE_THINKING ||
+             app.voice_info.voice_state == NOVA_VOICE_SPEAKING);
+        power_input.attention = app.voice_info.notice;
+        power_input.needs_user = app.setup_visible || !app.bound ||
+            app.voice_status.screen == VOICE_ERROR ||
+            app.voice_info.link_state != NOVA_LINK_CONNECTED;
+        power_input.quiet = app.quiet;
+        power_input.clock_valid = app.clock_valid;
+        screen_power_output power = screen_power_tick(&app.power, &power_input);
+        if (power.consume_touch) {
+            app.consume_touch = 1;
+        }
+        if (touch_edge) {
+            app.last_activity = now;
+        }
+        if (screen_panel_retry_due(&panel_retry, now)) {
+            esp_err_t wake_error = panel_sleep(0);
+            esp_err_t light_error = panel_backlight(100);
+            if (wake_error == ESP_OK && light_error == ESP_OK) {
+                screen_panel_retry_recovered(&panel_retry);
+                sleeping = 0;
+                dirty = 1;
+            }
+        }
+        if (!panel_retry.failed && power.level != level) {
+            level_ms[level] += now - level_at;
+            level_at = now;
+            level = power.level;
+            const char *reason = power_input.touch ? "touch" :
+                power_input.voice_active ? "voice" : power_input.attention ? "attention" :
+                power_input.needs_user ? "needs_user" : power_input.quiet ? "quiet" : "idle";
+            ESP_LOGI(TAG, "screen level=%d reason=%s", (int)level, reason);
+            if (level == SCREEN_OFF) {
+                if (panel_ok(panel_backlight(0), &panel_retry, now) &&
+                    panel_ok(panel_sleep(1), &panel_retry, now)) {
+                    sleeping = 1;
+                }
+            } else {
+                if (sleeping && panel_ok(panel_sleep(0), &panel_retry, now)) {
+                    sleeping = 0;
+                }
+                dirty = 1;
+                apply_light = 1;
+            }
+        }
+        if (panel_retry.failed && level != SCREEN_ON) {
+            level_ms[level] += now - level_at;
+            level_at = now;
+            level = SCREEN_ON;
+            apply_light = 0;
+            dirty = 1;
+        }
+        if (error == ESP_OK && event && app.consume_touch) {
+            if (phase == WIFI_UP) {
+                app.consume_touch = 0;
+            }
+        } else if (error == ESP_OK && event &&
             (phase != WIFI_MOVE || x != last_x || y != last_y)) {
             int was_settings = app.settings_visible;
             settings_hit old_pressed = app.settings_pressed;
@@ -768,7 +854,6 @@ static void ui_task(void *arg)
             last_x = x;
             last_y = y;
         }
-        if (update_boot_button(&app, now)) dirty = 1;
         if (app.settings_visible && now - app.settings_activity >= 60000) {
             app.settings_visible = 0;
             dirty = 1;
@@ -826,6 +911,13 @@ static void ui_task(void *arg)
         }
         if (now_us - heap_at >= 60000000) {
             heap_at = now_us;
+            level_ms[level] += now - level_at;
+            level_at = now;
+            ESP_LOGI(TAG, "screen seconds on=%u dim=%u off=%u",
+                     (unsigned)(level_ms[SCREEN_ON] / 1000),
+                     (unsigned)(level_ms[SCREEN_DIM] / 1000),
+                     (unsigned)(level_ms[SCREEN_OFF] / 1000));
+            memset(level_ms, 0, sizeof level_ms);
             ESP_LOGI(TAG, "comic frames=%u full_draw_ms=%u full_flush_ms=%u "
                      "anim_draw_ms=%u anim_flush_ms=%u", frames,
                      (unsigned)((full_draw_us + 999) / 1000),
@@ -838,13 +930,18 @@ static void ui_task(void *arg)
             anim_draw_us = 0;
             anim_flush_us = 0;
         }
-        if (app.settings_visible) {
+        if (level == SCREEN_DIM) {
+            dirty = apply_light || strcmp(dim_clock, app.clock_text);
+        } else if (level == SCREEN_OFF) {
+            dirty = 0;
+        }
+        if (level == SCREEN_ON && app.settings_visible) {
             int changed = !settings_drawn || last_settings.volume != app.volume ||
                 last_settings.muted != app.muted || last_settings.gentleman != app.gentleman ||
                 last_settings.style_failed != app.voice_info.style_failed ||
                 last_settings.pressed != app.settings_pressed ||
                 strcmp(last_settings_network, app.network_name);
-            dirty = changed;
+            dirty = dirty || changed;
         } else {
             settings_drawn = 0;
         }
@@ -859,13 +956,24 @@ static void ui_task(void *arg)
                 settings_drawn = 1;
             }
             int64_t started = esp_timer_get_time();
-            draw_screen(&canvas, &app, now, tick);
+            if (level == SCREEN_DIM) {
+                comic_view night = {0};
+                night.screen = COMIC_NIGHT;
+                night.time = app.clock_text;
+                night.date = app.date_text;
+                comic_view_draw(&canvas, &night, 0);
+                memcpy(dim_clock, app.clock_text, sizeof dim_clock);
+            } else {
+                draw_screen(&canvas, &app, now, tick);
+            }
             int64_t drawn = esp_timer_get_time();
             error = panel_flush(&canvas);
             int64_t flushed = esp_timer_get_time();
-            if (error != ESP_OK) {
-                ESP_LOGE(TAG, "Panel flush failed: %s", esp_err_to_name(error));
+            if (panel_ok(error, &panel_retry, now) && apply_light && !panel_retry.failed) {
+                panel_ok(panel_backlight(level == SCREEN_DIM ? SCREEN_DIM_PERCENT : 100),
+                         &panel_retry, now);
             }
+            apply_light = 0;
             if (comic_visible) {
                 frames++;
                 uint64_t drawing = (uint64_t)(drawn - started);
@@ -881,7 +989,8 @@ static void ui_task(void *arg)
             }
             app.scroll_dirty = 0;
             dirty = 0;
-        } else if (comic_visible && (app.scroll_dirty || now - comic_frame_at >= 83)) {
+        } else if (level == SCREEN_ON && comic_visible &&
+                   (app.scroll_dirty || now - comic_frame_at >= 83)) {
             int64_t started = esp_timer_get_time();
             uint64_t comic_now = now - app.page_at;
             int changed = comic_view_animate(&canvas, &comic, comic_before, comic_now);
@@ -906,9 +1015,7 @@ static void ui_task(void *arg)
                 int64_t drawn = esp_timer_get_time();
                 error = panel_flush(&canvas);
                 int64_t flushed = esp_timer_get_time();
-                if (error != ESP_OK) {
-                    ESP_LOGE(TAG, "Panel flush failed: %s", esp_err_to_name(error));
-                }
+                panel_ok(error, &panel_retry, now);
                 frames++;
                 uint64_t drawing = (uint64_t)(drawn - started);
                 uint64_t flushing = (uint64_t)(flushed - drawn);
@@ -920,7 +1027,7 @@ static void ui_task(void *arg)
                 }
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(15));
+        vTaskDelay(pdMS_TO_TICKS(level == SCREEN_ON ? 15 : 50));
     }
 }
 

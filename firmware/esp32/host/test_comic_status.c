@@ -22,9 +22,9 @@ int main(void)
     in.clock_valid = 1;
     in.hour = 23;
     in.idle_ms = 60000;
-    assert(comic_status_map(&in).screen == COMIC_NIGHT);
+    assert(comic_status_map(&in).screen == COMIC_IDLE);
     in.hour = 6;
-    assert(comic_status_map(&in).screen == COMIC_NIGHT);
+    assert(comic_status_map(&in).screen == COMIC_IDLE);
     in.hour = 7;
     assert(comic_status_map(&in).screen == COMIC_IDLE);
     in.hour = 23;
