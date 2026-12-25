@@ -199,8 +199,11 @@ async fn filter_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                         let object = value.as_ref().and_then(|v| v.as_object());
                         let method = object.and_then(|v| v.get("method")).and_then(|v| v.as_str());
                         let allowed = object.is_some_and(|v| method.is_some_and(super::mcp_proxy::allowed_method) || (!v.contains_key("method") && v.contains_key("id") && (v.contains_key("result") || v.contains_key("error"))));
-                        if allowed { writer.write_all(&line).await?; }
-                        else {
+                        if allowed {
+                            let mut serialized = serde_json::to_vec(value.as_ref().unwrap())?;
+                            serialized.push(b'\n');
+                            writer.write_all(&serialized).await?;
+                        } else {
                             let id = object.and_then(|v| v.get("id"));
                             let name = object.and_then(|v| v.get("params")).and_then(|v| v.get("name")).and_then(|v| v.as_str()).filter(|name| !name.is_empty() && name.len() <= 200 && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'));
                             audit(name);
@@ -225,6 +228,22 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     #[tokio::test]
+    async fn relay_untrusted_json_has_no_carriage_returns() {
+        let input = concat!(
+            "{\"method\":\"ping\",\"params\":[\r",
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\"}\r]}\n",
+        );
+        let mut reader = input.as_bytes();
+        let mut output = Vec::new();
+        let (replies, _rx) = tokio::sync::mpsc::channel(1);
+        filter_input(&mut reader, &mut output, replies, std::sync::Arc::new(|| false),
+            std::sync::Arc::new(|_| {})).await.unwrap();
+        assert!(!output.contains(&b'\r'));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&output).unwrap()["method"],
+            "ping");
+    }
+
+    #[tokio::test]
     async fn relay_filters_each_call_and_preserves_partial_trusted_lines() {
         use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
         let (client, core) = tokio::io::duplex(8192); let (read, write) = tokio::io::split(core);
@@ -240,7 +259,10 @@ mod tests {
         assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), serde_json::json!({"jsonrpc":"2.0","id":7,"result":{"isError":true,"content":[{"type":"text","text":crate::services::turn_origin::REFUSAL}]}}));
         assert_eq!(&*audits.lock().unwrap(), &[Some("write".to_owned())]); line.clear();
         let list = b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/list\"}\n";
-        writer.write_all(list).await.unwrap(); reader.read_line(&mut line).await.unwrap(); assert_eq!(line.as_bytes(), list); line.clear();
+        writer.write_all(list).await.unwrap(); reader.read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(list).unwrap());
+        line.clear();
         trusted.store(true, Ordering::SeqCst);
         let call = b"{ \"jsonrpc\": \"2.0\", \"id\": 9, \"method\": \"tools/call\" }\n";
         writer.write_all(call).await.unwrap(); reader.read_line(&mut line).await.unwrap(); assert_eq!(line.as_bytes(), call); line.clear();
