@@ -38,10 +38,16 @@ impl std::fmt::Debug for Event {
 }
 
 enum State {
-    Pending { id: RequestId, since: Instant, controller: String },
-    Active { id: SessionId, hash: [u8; 32], since: Instant, last_activity: Instant, controller: String, running_execs: usize },
+    Pending { id: RequestId, since: Instant, controller: String, owner_turn: Option<u64> },
+    Active {
+        id: SessionId, hash: [u8; 32], since: Instant, last_activity: Instant,
+        controller: String, running_execs: usize, owner_turn: Option<u64>,
+    },
 }
-pub struct QueueEntry { pub ticket: RequestId, pub node: String, pub controller: String, pub actor_kind: String, pub since: Instant }
+pub struct QueueEntry {
+    pub ticket: RequestId, pub node: String, pub controller: String, pub actor_kind: String,
+    pub since: Instant, pub owner_turn: Option<u64>,
+}
 pub struct DesktopSessions { nodes: HashMap<String, State>, queues: HashMap<String, VecDeque<QueueEntry>>, promotions: Vec<Event>, next_id: u64, idle_limit: Duration, pending_limit: Duration }
 
 impl Default for DesktopSessions {
@@ -61,21 +67,35 @@ impl DesktopSessions {
         self.request_or_queue(node, controller_label, actor_kind, now)
     }
     pub fn request_or_queue(&mut self, node: &str, controller_label: &str, actor_kind: &str, now: Instant) -> Result<(RequestId, Event), Error> {
+        self.request_or_queue_owned(node, controller_label, actor_kind, None, now)
+    }
+    pub fn request_or_queue_owned(
+        &mut self, node: &str, controller_label: &str, actor_kind: &str,
+        owner_turn: Option<u64>, now: Instant,
+    ) -> Result<(RequestId, Event), Error> {
         let id = self.next_id();
         let controller_label: String = controller_label.chars().take(200).collect();
         if self.nodes.contains_key(node) {
             let queue = self.queues.entry(node.into()).or_default();
-            queue.push_back(QueueEntry { ticket: id, node: node.into(), controller: controller_label, actor_kind: actor_kind.into(), since: now });
+            queue.push_back(QueueEntry {
+                ticket: id, node: node.into(), controller: controller_label,
+                actor_kind: actor_kind.into(), since: now, owner_turn,
+            });
             return Ok((id, Event::Queued { node: node.into(), request_id: id, position: queue.len() }));
         }
-        self.nodes.insert(node.into(), State::Pending { id, since: now, controller: controller_label.clone() });
+        self.nodes.insert(node.into(), State::Pending {
+            id, since: now, controller: controller_label.clone(), owner_turn,
+        });
         Ok((id, Event::Requested { node: node.into(), request_id: id, controller_label, actor_kind: actor_kind.into() }))
     }
     fn promote(&mut self, node: &str, now: Instant) {
         let entry = self.queues.get_mut(node).and_then(VecDeque::pop_front);
         if self.queues.get(node).is_some_and(VecDeque::is_empty) { self.queues.remove(node); }
         if let Some(entry) = entry {
-            self.nodes.insert(node.into(), State::Pending { id: entry.ticket, since: now, controller: entry.controller.clone() });
+            self.nodes.insert(node.into(), State::Pending {
+                id: entry.ticket, since: now, controller: entry.controller.clone(),
+                owner_turn: entry.owner_turn,
+            });
             self.promotions.push(Event::Requested { node: node.into(), request_id: entry.ticket, controller_label: entry.controller, actor_kind: entry.actor_kind });
         }
     }
@@ -94,8 +114,13 @@ impl DesktopSessions {
         Ok(Event::Cancelled { node, request_id: ticket })
     }
     pub fn answer(&mut self, request_id: RequestId, accept: bool, now: Instant) -> Result<Event, Error> {
-        let (node, since, controller) = self.nodes.iter().find_map(|(node, state)| match state {
-            State::Pending { id, since, controller } if *id == request_id => Some((node.clone(), *since, controller.clone())), _ => None,
+        let (node, since, controller, owner_turn) = self.nodes.iter().find_map(|(node, state)| {
+            match state {
+                State::Pending { id, since, controller, owner_turn } if *id == request_id => {
+                    Some((node.clone(), *since, controller.clone(), *owner_turn))
+                }
+                _ => None,
+            }
         }).ok_or(Error::NoRequest)?;
         if now.saturating_duration_since(since) > self.pending_limit {
             self.nodes.remove(&node);
@@ -112,8 +137,51 @@ impl DesktopSessions {
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let hash = Sha256::digest(token.as_bytes()).into();
         let id = self.next_id();
-        self.nodes.insert(node.clone(), State::Active { id, hash, since: now, last_activity: now, controller, running_execs: 0 });
+        self.nodes.insert(node.clone(), State::Active {
+            id, hash, since: now, last_activity: now, controller, running_execs: 0, owner_turn,
+        });
         Ok(Event::Accepted { node, request_id, session_id: id, token })
+    }
+    /// `None` is a trusted caller; `Some(turn)` an untrusted caller during that turn.
+    pub fn owned_by(&self, node: &str, turn: Option<u64>) -> bool {
+        matches!(self.nodes.get(node), Some(State::Active { owner_turn, .. })
+            if turn.is_none() || *owner_turn == turn)
+    }
+    pub fn ticket_owned_by(&self, ticket: RequestId, turn: Option<u64>) -> bool {
+        let pending = self.nodes.values().any(|state| {
+            matches!(state, State::Pending { id, owner_turn, .. }
+                if *id == ticket && (turn.is_none() || *owner_turn == turn))
+        });
+        pending || self.queues.values().flatten().any(|entry| {
+            entry.ticket == ticket && (turn.is_none() || entry.owner_turn == turn)
+        })
+    }
+    /// Ends everything opened by an untrusted turn.
+    pub fn close_owned(&mut self, turn: u64, now: Instant) -> Vec<Event> {
+        let mut events = Vec::new();
+        let queued: Vec<_> = self.queues.values().flatten()
+            .filter(|entry| entry.owner_turn == Some(turn))
+            .map(|entry| entry.ticket).collect();
+        for ticket in queued {
+            events.push(self.dequeue(ticket).expect("queued ticket exists"));
+        }
+        let nodes: Vec<_> = self.nodes.iter().filter_map(|(node, state)| {
+            let owner = match state {
+                State::Pending { owner_turn, .. } | State::Active { owner_turn, .. } => owner_turn,
+            };
+            (*owner == Some(turn)).then(|| node.clone())
+        }).collect();
+        for node in nodes {
+            let event = match self.nodes.remove(&node).expect("owned node exists") {
+                State::Pending { id, .. } => Event::Cancelled { node: node.clone(), request_id: id },
+                State::Active { id, .. } => Event::Closed {
+                    node: node.clone(), session_id: id, reason: CloseReason::Done,
+                },
+            };
+            events.push(event);
+            self.promote(&node, now);
+        }
+        events
     }
     /// Verify the exact active generation without refreshing its idle deadline.
     pub fn is_active(&self, node: &str, session_id: SessionId, now: Instant) -> bool {
@@ -145,7 +213,7 @@ impl DesktopSessions {
         let mut active = Vec::new();
         for (node, state) in &self.nodes {
             match state {
-                State::Pending { id, since, controller } => pending.push(nova_proto::ControlDesktopPending { request_id: *id, node: node.clone(), controller: controller.clone(), expires_ms: stamp(*since + self.pending_limit) }),
+                State::Pending { id, since, controller, .. } => pending.push(nova_proto::ControlDesktopPending { request_id: *id, node: node.clone(), controller: controller.clone(), expires_ms: stamp(*since + self.pending_limit) }),
                 State::Active { since, last_activity, controller, .. } => active.push(nova_proto::ControlDesktopActive { node: node.clone(), controller: controller.clone(), since_ms: stamp(*since), idle_expires_ms: stamp(*last_activity + self.idle_limit) }),
             }
         }
@@ -226,6 +294,64 @@ mod tests {
             Event::Accepted { session_id, token, .. } => (session_id, token),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn ownership_survives_queue_promotion_and_answer() {
+        let now = Instant::now();
+        let mut s = DesktopSessions::default();
+        let (first, _) = s.request_or_queue_owned("a", "one", "mcp", None, now).unwrap();
+        let (second, _) = s.request_or_queue_owned("a", "two", "mcp", Some(7), now).unwrap();
+        assert!(s.ticket_owned_by(first, None));
+        assert!(!s.ticket_owned_by(first, Some(7)));
+        assert!(s.ticket_owned_by(second, None));
+        assert!(s.ticket_owned_by(second, Some(7)));
+        assert!(!s.ticket_owned_by(second, Some(8)));
+        assert!(!s.owned_by("a", None));
+        s.answer(first, false, now).unwrap();
+        assert!(s.ticket_owned_by(second, Some(7)));
+        s.answer(second, true, now).unwrap();
+        assert!(!s.ticket_owned_by(second, None));
+        assert!(s.owned_by("a", None));
+        assert!(s.owned_by("a", Some(7)));
+        assert!(!s.owned_by("a", Some(8)));
+        assert!(!s.owned_by("missing", None));
+    }
+
+    #[test]
+    fn close_owned_removes_only_turn_and_promotes_remaining_queue() {
+        let now = Instant::now();
+        let mut s = DesktopSessions::default();
+        let (active, _) = s.request_or_queue_owned("a", "a", "mcp", Some(1), now).unwrap();
+        let session = match s.answer(active, true, now).unwrap() {
+            Event::Accepted { session_id, .. } => session_id,
+            _ => panic!("expected accepted"),
+        };
+        let (pending, _) = s.request_or_queue_owned("b", "b", "mcp", Some(1), now).unwrap();
+        let (a_own, _) = s.request_or_queue_owned("a", "a1", "mcp", Some(1), now).unwrap();
+        let (a_other, _) = s.request_or_queue_owned("a", "a2", "mcp", Some(2), now).unwrap();
+        let (b_other, _) = s.request_or_queue_owned("b", "b2", "mcp", Some(2), now).unwrap();
+        let (b_own, _) = s.request_or_queue_owned("b", "b1", "mcp", Some(1), now).unwrap();
+        let events = s.close_owned(1, now);
+        assert_eq!(events.len(), 4);
+        assert!(events.contains(&Event::Closed {
+            node: "a".into(), session_id: session, reason: CloseReason::Done,
+        }));
+        for (node, id) in [("b", pending), ("a", a_own), ("b", b_own)] {
+            assert!(events.contains(&Event::Cancelled { node: node.into(), request_id: id }));
+        }
+        assert_eq!(s.list().0, vec![("a".into(), a_other), ("b".into(), b_other)]);
+        assert!(s.queue().is_empty());
+        let promotions = s.take_promotions();
+        assert_eq!(promotions.len(), 2);
+        for id in [a_other, b_other] {
+            assert!(promotions.iter().any(|event| {
+                matches!(event, Event::Requested { request_id, .. } if *request_id == id)
+            }));
+        }
+        assert!(s.ticket_owned_by(a_other, Some(2)));
+        assert!(s.ticket_owned_by(b_other, Some(2)));
+        assert!(s.close_owned(1, now).is_empty());
     }
 
     #[test]

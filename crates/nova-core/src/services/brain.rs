@@ -94,13 +94,14 @@ pub async fn ask_with_images(
         Err(error("invalid", "invalid message or timeout_secs".into()))
     } else if let Some(client) = client {
         let origin = match actor {
-            Actor::Operator => crate::services::turn_origin::TurnOrigin::new("operator", true),
+            Actor::Operator => crate::services::turn_origin::TurnOrigin::new("operator", true)
+                .with_request(message),
             Actor::Control(id) => crate::services::turn_origin::TurnOrigin::new(
                 id.clone(),
                 shared.lock().ok().is_some_and(|guard| {
                     crate::services::approvals::may_approve(&guard.0, id)
                 }),
-            ),
+            ).with_request(message),
             _ => crate::services::turn_origin::TurnOrigin::new(actor.as_audit(), false),
         };
         let ask = client.ask_with_events(
@@ -284,10 +285,36 @@ mod tests {
             assert_eq!(prompt["type"], "prompt");
             assert_eq!(client.effective_origin().actor_id, id);
             assert_eq!(client.effective_origin().trusted, trusted);
+            let expected = if id == "mcp" { None } else { Some("hello") };
+            assert_eq!(client.effective_origin().request.as_deref(), expected);
             assert!(shared.try_lock().is_ok());
             task.abort();
             let _ = task.await;
         }
+    }
+
+    #[tokio::test]
+    async fn ask_origin_includes_wrapped_control_message() {
+        let shared = shared();
+        let (stream, peer) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(stream);
+        let client = BrainClient::new(reader, writer);
+        let mut lines = BufReader::new(peer).lines();
+        let task = tokio::spawn({
+            let client = client.clone();
+            async move {
+                let (events, _) = tokio::sync::mpsc::unbounded_channel();
+                let (_cancel, rx) = tokio::sync::oneshot::channel();
+                ask_with_images(
+                    &shared, Some(client), BrainStatus::Ready, &Actor::Control("phone".into()),
+                    "hola\n\n[Adjuntos: archivo]", Vec::new(), None, events, rx,
+                ).await
+            }
+        });
+        let _: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(client.effective_origin().request.as_deref(), Some("hola  [Adjuntos: archivo]"));
+        task.abort();
+        let _ = task.await;
     }
 
     #[tokio::test]
