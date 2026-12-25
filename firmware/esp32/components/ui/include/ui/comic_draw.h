@@ -18,6 +18,8 @@ int comic_text_box(ui_canvas *c, int x, int y, int w, int max_lines, const comic
                    const char *utf8, uint16_t color);
 int comic_text_lines(const comic_font *font, const char *text, int width,
                      uint64_t *offsets, int max);
+void comic_text_lines_draw(ui_canvas *c, int x, int y, int w, int first, int lines,
+                           const comic_font *font, const char *text, uint16_t color);
 int comic_text_page(const comic_font *font, const char *utf8, int w, int lines, int page,
                     size_t *start, size_t *end);
 void comic_text_page_draw(ui_canvas *c, int x, int y, int w, int lines,

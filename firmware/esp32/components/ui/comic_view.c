@@ -27,23 +27,6 @@ static const screen_text texts[] = {
     {"", "--:--", "", ""}
 };
 
-static int long_reply(const comic_view *v)
-{
-    if (!v || !v->body || (v->screen != COMIC_SPEAKING && v->screen != COMIC_NOTICE)) {
-        return 0;
-    }
-    return comic_text_page(&comic_font_body, v->body, 260, 3, 0, NULL, NULL) > 1;
-}
-
-int comic_view_pages(const comic_view *v)
-{
-    if (!long_reply(v)) {
-        return 1;
-    }
-    int pages = comic_text_page(&comic_font_body, v->body, 260, 3, 0, NULL, NULL);
-    return pages > 0 ? pages : 1;
-}
-
 comic_hit comic_view_hit(const comic_view *v, int x, int y)
 {
     if (!v || v->screen < COMIC_IDLE || v->screen > COMIC_NIGHT ||
@@ -61,14 +44,6 @@ comic_hit comic_view_hit(const comic_view *v, int x, int y)
     }
     if (y >= 380) {
         return COMIC_HIT_ACTION;
-    }
-    int top = (v->muted || v->screen == COMIC_MUTED) ? 92 : 56;
-    if (comic_view_pages(v) > 1) {
-        int bubble = x >= 15 && x < 305 && y >= top && y < top + 112;
-        int sticker = x >= 253 && x < 301 && y >= top + 89 && y < top + 137;
-        if (bubble || sticker) {
-            return COMIC_HIT_PAGE;
-        }
     }
     return COMIC_HIT_NONE;
 }
@@ -238,23 +213,16 @@ void comic_view_draw(ui_canvas *c, const comic_view *v, uint64_t now_ms)
     } else {
         comic_bubble(c, t, 15, bubble_y, 290, bubble_h, 183,
                      v->screen == COMIC_APPROVAL);
-        int pages = comic_view_pages(v);
+        comic_text(c, 30, bubble_y + 15, 260, &comic_font_label, s->tag, t->ink);
         if (v->screen == COMIC_SPEAKING || v->screen == COMIC_NOTICE) {
-            comic_text(c, 30, bubble_y + 15, 260, &comic_font_label, s->tag, t->ink);
-            unsigned selected = v->page < 0 ? 0u : (unsigned)v->page;
-            int page = (int)(((uint64_t)(selected % (unsigned)pages) +
-                              (now_ms / 6000) % (unsigned)pages) % (unsigned)pages);
-            comic_text_page_draw(c, 30, bubble_y + 31, 260, 3, &comic_font_body,
-                                 body, page, t->ink);
-            if (pages > 1) {
-                char label[32];
-                snprintf(label, sizeof(label), "%d/%d ›", page + 1, pages);
-                ui_rect(c, 253, bubble_y + 89, 48, 48, t->ink);
-                ui_rect(c, 255, bubble_y + 91, 44, 44, t->accent);
-                comic_text_center(c, 255, bubble_y + 102, 44, &comic_font_label, label, t->ink);
+            int count = comic_text_lines(&comic_font_body, body, 260, NULL, 0);
+            int max_first = count > 3 ? count - 3 : 0;
+            int first = v->first_line < 0 ? 0 : v->first_line;
+            if (first > max_first) {
+                first = max_first;
             }
-        } else {
-            comic_text(c, 30, bubble_y + 15, 260, &comic_font_label, s->tag, t->ink);
+            comic_text_lines_draw(c, 30, bubble_y + 31, 260, first, 3,
+                                  &comic_font_body, body, t->ink);
         }
         if (v->screen == COMIC_SPEAKING || v->screen == COMIC_NOTICE) {
             /* Reply text was drawn above. */
@@ -288,16 +256,54 @@ void comic_view_draw(ui_canvas *c, const comic_view *v, uint64_t now_ms)
     footer(c, v, t, s);
 }
 
+int comic_view_scroll(ui_canvas *c, const comic_view *v, uint64_t now_ms, int *y0, int *y1)
+{
+    if (!c || !c->pixels || !v ||
+        (v->screen != COMIC_SPEAKING && v->screen != COMIC_NOTICE)) {
+        return 0;
+    }
+    int top = (v->muted ? 92 : 56) + 31;
+    int bottom = top + 3 * comic_font_body.line_height + 4;
+    int old_left = c->clip_left;
+    int old_right = c->clip_right;
+    int old_top = c->clip_top;
+    int old_bottom = c->clip_bottom;
+    if (c->clip_left < 30) {
+        c->clip_left = 30;
+    }
+    if (c->clip_right > 290) {
+        c->clip_right = 290;
+    }
+    if (c->clip_top < top) {
+        c->clip_top = top;
+    }
+    if (c->clip_bottom > bottom) {
+        c->clip_bottom = bottom;
+    }
+    int visible = c->clip_left < c->clip_right && c->clip_top < c->clip_bottom;
+    if (visible) {
+        comic_view_draw(c, v, now_ms);
+    }
+    c->clip_left = old_left;
+    c->clip_right = old_right;
+    c->clip_top = old_top;
+    c->clip_bottom = old_bottom;
+    if (y0) {
+        *y0 = top;
+    }
+    if (y1) {
+        *y1 = bottom;
+    }
+    return visible;
+}
+
 int comic_view_animate(ui_canvas *c, const comic_view *v, uint64_t before_ms, uint64_t now_ms)
 {
     if (!c || !c->pixels || !v || v->screen < COMIC_IDLE || v->screen > COMIC_NIGHT) {
         return 0;
     }
     int pose_changed = pose(v, before_ms) != pose(v, now_ms);
-    int pages = comic_view_pages(v);
-    int page_changed = pages > 1 && (before_ms / 6000) % (unsigned)pages !=
-                                     (now_ms / 6000) % (unsigned)pages;
-    if (!pose_changed && !page_changed) {
+    if (!pose_changed) {
         return 0;
     }
     int left = 40;
@@ -319,13 +325,6 @@ int comic_view_animate(ui_canvas *c, const comic_view *v, uint64_t before_ms, ui
         right = 320;
         top = 200;
         bottom = 252;
-    } else if (page_changed) {
-        left = 0;
-        right = 320;
-        top = 52;
-        if (!pose_changed) {
-            bottom = 236;
-        }
     }
     int old_left = c->clip_left;
     int old_right = c->clip_right;

@@ -11,7 +11,7 @@ typedef enum {
 
 typedef enum {
     COMIC_HIT_NONE, COMIC_HIT_ACTION, COMIC_HIT_VOLUME, COMIC_HIT_MUTE,
-    COMIC_HIT_SETTINGS, COMIC_HIT_PAGE
+    COMIC_HIT_SETTINGS
 } comic_hit;
 
 typedef struct {
@@ -24,16 +24,16 @@ typedef struct {
     const char *date;
     unsigned volume;
     unsigned level;
-    int page;
+    int first_line;
     int pressed;
 } comic_view;
 
 void comic_view_draw(ui_canvas *c, const comic_view *v, uint64_t now_ms);
 /* Dirty rows, half-open: idle [208,236), listening [200,252), thinking [48,376),
- * talking [248,352), page [52,236); a simultaneous page and pose uses [52,352).
+ * talking [248,352).
  * Existing dirty rows are preserved. Returns zero when the frame is unchanged. */
 int comic_view_animate(ui_canvas *c, const comic_view *v, uint64_t before_ms, uint64_t now_ms);
+int comic_view_scroll(ui_canvas *c, const comic_view *v, uint64_t now_ms, int *y0, int *y1);
 comic_hit comic_view_hit(const comic_view *v, int x, int y);
-int comic_view_pages(const comic_view *v);
 
 #endif

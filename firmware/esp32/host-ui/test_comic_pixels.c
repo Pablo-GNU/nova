@@ -75,8 +75,8 @@ static const uint64_t expected[] = {
     UINT64_C(0x5944d4f4ad6840e4), /* voice-1-10-0 */
     UINT64_C(0x5944d4f4ad6840e4), /* voice-1-10-200 */
     UINT64_C(0x5944d4f4ad6840e4), /* voice-1-10-934 */
-    UINT64_C(0xbea0c5c98e5e068e), /* reply-1 */
-    UINT64_C(0xcf90f9e64b312c84), /* reply-2 */
+    UINT64_C(0x0eb9aeb22c5d53cd), /* reply-1 */
+    UINT64_C(0x0eb9aeb22c5d53cd), /* reply-2 */
     UINT64_C(0x87e8ffe0ae8cf04f), /* settings-0 */
     UINT64_C(0x836ec50d2b40c8ad), /* settings-1 */
     UINT64_C(0x1a7cf320f4e4da08), /* wifi-list */
@@ -141,7 +141,7 @@ int main(int argc, char **argv)
         comic_view view = {0};
         view.screen = COMIC_SPEAKING;
         view.body = reply;
-        view.page = page;
+        view.first_line = page * 3;
         comic_view_draw(&canvas, &view, 0);
         snprintf(name, sizeof(name), "reply-%d", page + 1);
         failed |= check(name, index++, print);

@@ -19,6 +19,20 @@ static void text_test(void)
     assert(start == 0 && end > start);
 }
 
+static void lines_draw_test(void)
+{
+    static uint16_t old_pixels[320 * 480];
+    static uint16_t new_pixels[320 * 480];
+    ui_canvas old_canvas;
+    ui_canvas new_canvas;
+    ui_canvas_init(&old_canvas, old_pixels);
+    ui_canvas_init(&new_canvas, new_pixels);
+    const char *text = "Mañana volveré a casa con muchas cosas para toda la familia.";
+    comic_text_page_draw(&old_canvas, 30, 80, 260, 3, &comic_font_body, text, 0, 0xffff);
+    comic_text_lines_draw(&new_canvas, 30, 80, 260, 0, 3, &comic_font_body, text, 0xffff);
+    assert(memcmp(old_pixels, new_pixels, sizeof(old_pixels)) == 0);
+}
+
 static void line_offsets_test(void)
 {
     uint64_t offsets[16] = {0};
@@ -219,6 +233,7 @@ int main(void)
     sparkle_test();
     text_test();
     line_offsets_test();
+    lines_draw_test();
     sprite_test();
     rendered_text_test();
     page_test();

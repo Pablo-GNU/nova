@@ -21,6 +21,8 @@
 #include "ui/boot_button.h"
 #include "ui/bound_record.h"
 #include "ui/comic_status.h"
+#include "ui/comic_draw.h"
+#include "ui/speech_scroll.h"
 #include "ui/idle_view.h"
 #include "ui/record.h"
 #include "ui/voice_view.h"
@@ -77,7 +79,13 @@ typedef struct {
     char clock_text[6];
     char date_text[64];
     int clock_valid;
-    int page;
+    speech_scroll scroll;
+    uint32_t scroll_reply;
+    int first_line;
+    int scroll_dirty;
+    uint64_t line_offsets[128];
+    size_t line_count;
+    uint64_t reply_chars;
     uint64_t page_at;
     uint64_t last_activity;
     comic_hit comic_pressed;
@@ -308,7 +316,7 @@ static comic_view current_comic_view(const app_state *app, uint64_t now)
         (app->clock_valid ? app->date_text : NULL);
     view.volume = app->volume;
     view.level = (app->voice_info.level * 3 + 99) / 100;
-    view.page = app->page;
+    view.first_line = app->first_line;
     view.pressed = app->comic_pressed == COMIC_HIT_ACTION;
     if (status.screen == COMIC_SPEAKING) {
         view.body = app->reply[0] ? app->reply : "";
@@ -336,10 +344,6 @@ static void handle_comic_button(app_state *app, comic_hit hit, uint64_t now)
         audio_set_volume(app->volume);
         app->volume_changed_ms = now;
         app->volume_dirty = 1;
-    } else if (hit == COMIC_HIT_PAGE) {
-        int pages = comic_view_pages(&view);
-        app->page = (app->page + (int)((now - app->page_at) / 6000 % pages) + 1) % pages;
-        app->page_at = now;
     }
 }
 
@@ -612,10 +616,32 @@ static int update_voice(app_state *app, uint64_t now)
         (void)store_save_style(app->gentleman);
         dirty = 1;
     }
+    if (app->scroll_reply != app->voice_info.speech_reply) {
+        app->scroll_reply = app->voice_info.speech_reply;
+        speech_scroll_reset(&app->scroll);
+        app->first_line = 0;
+        app->scroll_dirty = 1;
+    }
     if (strcmp(app->reply, app->voice_info.reply)) {
         memcpy(app->reply, app->voice_info.reply, sizeof app->reply);
-        app->page = 0;
-        app->page_at = now;
+        int lines = comic_text_lines(&comic_font_body, app->reply, 260, app->line_offsets, 128);
+        app->line_count = lines > 128 ? 128 : (size_t)lines;
+        app->reply_chars = 0;
+        for (const unsigned char *p = (const unsigned char *)app->reply; *p; p++) {
+            if ((*p & 0xc0) != 0x80) {
+                app->reply_chars++;
+            }
+        }
+        app->scroll_dirty = 1;
+    }
+    if (app->voice_info.voice_state == NOVA_VOICE_SPEAKING) {
+        int first = (int)speech_scroll_update(&app->scroll, app->line_count, app->line_offsets,
+                                              app->reply_chars, app->voice_info.speech_played,
+                                              app->voice_info.speech_total, 3);
+        if (first != app->first_line) {
+            app->first_line = first;
+            app->scroll_dirty = 1;
+        }
     }
     memcpy(app->transcript, app->voice_info.transcript, sizeof app->transcript);
     if (app->voice_info.voice_state != NOVA_VOICE_IDLE) {
@@ -853,11 +879,16 @@ static void ui_task(void *arg)
                 comic_before = now - app.page_at;
                 comic_frame_at = now;
             }
+            app.scroll_dirty = 0;
             dirty = 0;
-        } else if (comic_visible && now - comic_frame_at >= 83) {
+        } else if (comic_visible && (app.scroll_dirty || now - comic_frame_at >= 83)) {
             int64_t started = esp_timer_get_time();
             uint64_t comic_now = now - app.page_at;
             int changed = comic_view_animate(&canvas, &comic, comic_before, comic_now);
+            if (app.scroll_dirty) {
+                changed |= comic_view_scroll(&canvas, &comic, comic_now, NULL, NULL);
+                app.scroll_dirty = 0;
+            }
             comic_before = comic_now;
             comic_frame_at = now;
             if (changed) {

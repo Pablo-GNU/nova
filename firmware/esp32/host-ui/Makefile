@@ -152,9 +152,9 @@ build/settings_shots: settings_shots.c ../components/ui/settings_view.c $(COMIC)
 	mkdir -p build
 	$(CC) $(CFLAGS) $(COMIC_CFLAGS) settings_shots.c ../components/ui/settings_view.c $(COMIC) $(UI) -o $@
 
-build/comic_shots: comic_shots.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
+build/comic_shots: comic_shots.c ../components/ui/speech_scroll.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
 	mkdir -p build
-	$(CC) $(CFLAGS) $(COMIC_CFLAGS) comic_shots.c $(COMIC) $(UI) -o $@
+	$(CC) $(CFLAGS) $(COMIC_CFLAGS) comic_shots.c ../components/ui/speech_scroll.c $(COMIC) $(UI) -o $@
 
 build/shots: shots.c $(UI) $(HEADERS)
 	mkdir -p build

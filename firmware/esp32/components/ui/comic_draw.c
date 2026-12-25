@@ -244,6 +244,26 @@ int comic_text_lines(const comic_font *font, const char *text, int width,
     return count;
 }
 
+void comic_text_lines_draw(ui_canvas *canvas, int x, int y, int width, int first, int lines,
+                           const comic_font *font, const char *text, uint16_t color)
+{
+    if (!font || !text || width <= 0 || first < 0 || lines <= 0) {
+        return;
+    }
+    const char *cursor = text;
+    for (int i = 0; i < first && *cursor; i++) {
+        cursor = line_end(font, cursor, width);
+    }
+    for (int i = 0; i < lines && *cursor; i++) {
+        const char *next = line_end(font, cursor, width);
+        int64_t row = (int64_t)y + (int64_t)i * font->line_height;
+        if (row >= INT_MIN && row <= INT_MAX) {
+            draw_range(canvas, x, (int)row, width, font, cursor, next, color);
+        }
+        cursor = next;
+    }
+}
+
 int comic_text_page(const comic_font *font, const char *text, int width, int lines, int page,
                     size_t *start, size_t *end)
 {
