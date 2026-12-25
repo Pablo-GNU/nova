@@ -24,7 +24,7 @@
 #define CANCEL_GUARD_US 45000u
 #define CODEC_ADDRESS 0x18
 
-typedef enum { AUDIO_CAPTURE_START, AUDIO_CAPTURE_STOP, AUDIO_PLAY_BEGIN,
+typedef enum { AUDIO_CAPTURE_START, AUDIO_CAPTURE_PRELISTEN, AUDIO_CAPTURE_STOP, AUDIO_PLAY_BEGIN,
                AUDIO_PLAY_CANCEL } audio_command;
 
 typedef struct {
@@ -150,12 +150,12 @@ static void close_device(audio_device *device)
 
 static esp_err_t process_command(audio_device *device, audio_command command)
 {
-    if (command == AUDIO_CAPTURE_START) {
+    if (command == AUDIO_CAPTURE_START || command == AUDIO_CAPTURE_PRELISTEN) {
         atomic_store(&capturing, 0);
         if (!audio_ring_init(&capture_ring, capture_storage, CAPTURE_CAPACITY)) {
             return ESP_ERR_INVALID_STATE;
         }
-        device->discard = 20;
+        device->discard = command == AUDIO_CAPTURE_START ? 20 : 0;
         atomic_store(&capture_failed, 0);
         atomic_store(&level, 0);
         atomic_store(&capturing, 1);
@@ -450,6 +450,11 @@ static esp_err_t send_command(audio_command command)
 esp_err_t audio_capture_start(void)
 {
     return send_command(AUDIO_CAPTURE_START);
+}
+
+esp_err_t audio_capture_prelisten(void)
+{
+    return send_command(AUDIO_CAPTURE_PRELISTEN);
 }
 
 esp_err_t audio_capture_stop(void)

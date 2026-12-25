@@ -365,7 +365,9 @@ static void service_task(void *arg)
             !pausing && atomic_load(&network_up) && !atomic_load(&pause_requested) &&
             !atomic_load(&mute_requested) && nova_voice_status(voice)->state == NOVA_VOICE_IDLE &&
             !nova_voice_follow_waiting(voice) && nova_audio_idle()) {
-            (void)nova_voice_start(voice);
+            if (nova_voice_start(voice) == 1) {
+                nova_audio_prelisten();
+            }
         }
         if (!atomic_load(&pause_acknowledged)) {
             nova_audio_end end;

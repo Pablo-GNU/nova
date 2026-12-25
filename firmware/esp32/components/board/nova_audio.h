@@ -13,6 +13,7 @@ typedef enum {
 } nova_audio_end;
 
 esp_err_t nova_audio_init(void (*played)(void *, uint32_t, int), void *ctx);
+void nova_audio_prelisten(void);
 void nova_audio_mic(int on);
 int nova_audio_step(void (*samples)(void *, const int16_t *, size_t), nova_audio_end *end);
 void nova_audio_play_start(void *ctx, uint32_t stream);

@@ -161,7 +161,12 @@ build/test_date_text: test_date_text.c ../components/ui/date_text.c ../component
 	mkdir -p build
 	$(CC) $(CFLAGS) -I../components/ui/include $(filter %.c,$^) -o $@
 
-test: build/test_wake_features build/test_wake_decide build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+build/test_prelisten: test_prelisten.c ../components/board/prelisten.c ../components/board/prelisten.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -I../components/board $(filter %.c,$^) -o $@
+
+test: build/test_prelisten build/test_wake_features build/test_wake_decide build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+	./build/test_prelisten
 	./build/test_wake_features
 	./build/test_wake_decide
 	./build/test_mic_level

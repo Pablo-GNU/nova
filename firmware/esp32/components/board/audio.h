@@ -27,6 +27,7 @@ void audio_set_tap(void (*tap)(void *context, const int16_t *mono, size_t count)
 esp_err_t audio_init(void);
 int audio_is_ready(void);
 esp_err_t audio_capture_start(void);
+esp_err_t audio_capture_prelisten(void);
 esp_err_t audio_capture_stop(void);
 int audio_capture_failed(void);
 size_t audio_capture_read(int16_t *samples, size_t count, uint32_t timeout_ms);

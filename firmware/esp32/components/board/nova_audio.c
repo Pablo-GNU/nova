@@ -5,7 +5,9 @@
 
 #include "audio.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "nova/endpoint.h"
+#include "prelisten.h"
 #include "ui/voice_play.h"
 
 #define PLAY_SAMPLES 480000u
@@ -22,6 +24,19 @@ static int capturing;
 static int stop_pending;
 static int16_t block[AUDIO_FRAME_SAMPLES];
 static size_t block_used;
+static prelisten_state prelisten;
+static int draining_prelisten;
+
+static uint64_t now_ms(void)
+{
+    return (uint64_t)esp_timer_get_time() / 1000;
+}
+
+static int capture_healthy(void)
+{
+    return capturing && audio_is_ready() && !audio_capture_failed() &&
+        !audio_get_stats().capture_overflow;
+}
 
 static int driver_begin(void *ctx)
 {
@@ -97,15 +112,35 @@ esp_err_t nova_audio_init(void (*played)(void *, uint32_t, int), void *ctx)
     return ESP_OK;
 }
 
+void nova_audio_prelisten(void)
+{
+    if (requested || capturing || stop_pending || !endpoint) {
+        return;
+    }
+    if (audio_capture_prelisten() == ESP_OK) {
+        capturing = 1;
+        (void)prelisten_event(&prelisten, PRELISTEN_WAKE, now_ms(), 1);
+    }
+}
+
 void nova_audio_mic(int on)
 {
+    prelisten_action action = prelisten_event(&prelisten,
+        on ? PRELISTEN_ACCEPT : PRELISTEN_CANCEL, now_ms(), capture_healthy());
     requested = !!on;
-    if (on) {
+    if (on && action == PRELISTEN_ADOPT) {
+        restart = 0;
+        block_used = 0;
+        draining_prelisten = 1;
+        nova_endpoint_reset(endpoint);
+    } else if (on) {
+        draining_prelisten = 0;
         restart = 1;
         if (capturing) {
             stop_pending = 1;
         }
     } else {
+        draining_prelisten = 0;
         restart = 0;
         if (capturing) {
             stop_pending = 1;
@@ -128,7 +163,11 @@ int nova_audio_step(void (*samples)(void *, const int16_t *, size_t), nova_audio
         return -1;
     }
     *end = NOVA_AUDIO_END_NONE;
-    if (!requested && capturing) {
+    if (prelisten_event(&prelisten, PRELISTEN_POLL, now_ms(), capture_healthy()) ==
+        PRELISTEN_STOP) {
+        stop_pending = 1;
+    }
+    if (!requested && capturing && !prelisten.active) {
         stop_pending = 1;
     }
     stop_capture();
@@ -151,12 +190,15 @@ int nova_audio_step(void (*samples)(void *, const int16_t *, size_t), nova_audio
         stop_pending = 1;
         *end = NOVA_AUDIO_END_FAILED;
     }
-    while (capturing && requested && !stop_pending) {
+    unsigned frames = 0;
+    while (capturing && requested && !stop_pending && (!draining_prelisten || frames < 8)) {
         size_t count = audio_capture_read(block + block_used, AUDIO_FRAME_SAMPLES - block_used, 0);
         block_used += count;
         if (block_used != AUDIO_FRAME_SAMPLES) {
+            draining_prelisten = 0;
             break;
         }
+        frames++;
         samples(callback_ctx, block, AUDIO_FRAME_SAMPLES);
         nova_endpoint_result result = nova_endpoint_feed(endpoint, block, AUDIO_FRAME_SAMPLES);
         block_used = 0;
