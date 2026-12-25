@@ -8,7 +8,8 @@ HEADERS = ../components/ui/include/ui/draw.h ../components/ui/include/ui/font.h
 WIFI = ../components/ui/wifi_setup.c ../components/ui/wifi_view.c
 WIFI_HEADERS = ../components/ui/include/ui/wifi_setup.h ../components/ui/include/ui/wifi_view.h
 
-test: build/test_audio_io_policy build/test_voice_view build/test_audio_buf build/test_screen_policy build/test_bound_record build/test_pair_policy build/test_lan build/test_pair_view build/test_record build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+test: build/test_voice_play build/test_audio_io_policy build/test_voice_view build/test_audio_buf build/test_screen_policy build/test_bound_record build/test_pair_policy build/test_lan build/test_pair_view build/test_record build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+	./build/test_voice_play
 	./build/test_audio_io_policy
 	./build/test_voice_view
 	./build/test_audio_buf
@@ -25,6 +26,10 @@ test: build/test_audio_io_policy build/test_voice_view build/test_audio_buf buil
 	./build/test_wifi
 	./build/test_wifi_regress
 	./build/test_view
+
+build/test_voice_play: test_voice_play.c ../components/ui/voice_play.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $^ -o $@
 
 build/test_voice_view: test_voice_view.c $(UI) ../components/ui/voice_view.c
 	mkdir -p build
