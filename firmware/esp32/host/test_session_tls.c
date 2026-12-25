@@ -607,9 +607,11 @@ static void test_send(test_io *io, const material *root, const material *server,
     assert(message.type == NOVA_WS_TEXT && message.len == 5 && !message.skipped);
     assert(!memcmp(message.data, "world", 5));
     static const uint8_t ping[] = {0x89, 1, 'p', 0x81, 1, 'x'};
+    uint64_t activity = nova_session_activity(session);
     assert(wolfSSL_write(io->server, ping, sizeof(ping)) == sizeof(ping));
     assert(nova_session_poll(session, 100, &message) == 1);
     assert(message.type == NOVA_WS_TEXT && message.len == 1 && message.data[0] == 'x');
+    assert(nova_session_activity(session) == activity + 2);
     n = wolfSSL_read(io->server, frame, sizeof(frame));
     assert(n == 7 && frame[0] == 0x8a && frame[1] == 0x81);
     assert((frame[6] ^ frame[2]) == 'p');
@@ -804,6 +806,64 @@ static void test_fragmented(test_io *io, const material *root, const material *s
     }
     assert(result == 1 && message.type == NOVA_WS_TEXT && message.len == 4);
     assert(!memcmp(message.data, "abcd", 4));
+    nova_session_free(session);
+    free_server(io);
+    assert(live == baseline && client_live == 0);
+}
+
+static void test_step_send(test_io *io, const material *root, const material *server,
+    const material *client)
+{
+    uint8_t frame[32];
+    int error = 0;
+    size_t baseline = live;
+    assert(setup_server(io, root, server, server, client, WOLFSSL_ML_KEM_1024) == 0);
+    client_side = 1;
+    nova_session *session = open_session(io, root, client, "localhost", 100, 1000, &error);
+    assert(session && error == 0);
+    client_side = 0;
+    assert(nova_session_send_start(session, NOVA_WS_TEXT, (const uint8_t *)"hello", 5) == 0);
+    io->block_writes = 1;
+    uint64_t before = io->ticks;
+    assert(nova_session_send_step(session, 0) == 0);
+    assert(io->ticks == before);
+    io->block_writes = 0;
+    assert(nova_session_send_step(session, 0) == 1);
+    int n = wolfSSL_read(io->server, frame, sizeof(frame));
+    assert(n == 11 && frame[0] == 0x81 && frame[1] == 0x85);
+    for (size_t i = 0; i < 5; i++) {
+        assert((frame[6 + i] ^ frame[2 + i % 4]) == (uint8_t)"hello"[i]);
+    }
+    nova_session_free(session);
+    free_server(io);
+    assert(live == baseline && client_live == 0);
+}
+
+static void test_step_send_timeout(test_io *io, const material *root, const material *server,
+    const material *client)
+{
+    int error = 0;
+    size_t baseline = live;
+    nova_ws_message message;
+    assert(setup_server(io, root, server, server, client, WOLFSSL_ML_KEM_1024) == 0);
+    client_side = 1;
+    nova_session *session = open_session(io, root, client, "localhost", 10, 1000, &error);
+    assert(session && error == 0);
+    client_side = 0;
+    assert(nova_session_send_start(session, NOVA_WS_TEXT, (const uint8_t *)"hello", 5) == 0);
+    io->limit_writes = 1;
+    io->write_allow = 10;
+    uint64_t before = io->ticks;
+    assert(nova_session_send_step(session, 3) == 0);
+    assert(io->ticks - before == 3 && io->write_allow == 0);
+    assert(nova_session_poll(session, 0, &message) == NOVA_SESSION_PROTOCOL);
+    assert(nova_session_send(session, NOVA_WS_TEXT, (const uint8_t *)"x", 1) ==
+        NOVA_SESSION_PROTOCOL);
+    assert(nova_session_send_step(session, 3) == 0);
+    assert(nova_session_send_step(session, 4) == NOVA_SESSION_TIMEOUT);
+    io->limit_writes = 0;
+    assert(nova_session_send_step(session, 0) == NOVA_SESSION_TIMEOUT);
+    assert(nova_session_poll(session, 0, &message) == NOVA_SESSION_TIMEOUT);
     nova_session_free(session);
     free_server(io);
     assert(live == baseline && client_live == 0);
@@ -1212,6 +1272,8 @@ int main(void)
     test_transport_end(io, root, server, client);
     test_bad_record(io, root, server, client);
     test_blocked_close(io, root, server, client);
+    test_step_send(io, root, server, client);
+    test_step_send_timeout(io, root, server, client);
     test_partial_send(io, root, server, client);
     test_fragmented(io, root, server, client);
     test_ping_flood(io, root, server, client);

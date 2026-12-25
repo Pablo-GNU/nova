@@ -37,6 +37,11 @@ struct nova_session {
     size_t next_control_len;
     uint64_t control_progress;
     uint64_t transport_written;
+    uint64_t activity;
+    uint8_t *out;
+    size_t out_len;
+    size_t out_pos;
+    uint64_t out_started;
 };
 
 static int recv_data(void *ctx, uint8_t *buf, size_t len)
@@ -138,6 +143,10 @@ void nova_session_free(nova_session *s)
     if (s->rng_ready) {
         wc_FreeRng(&s->rng);
     }
+    if (s->out) {
+        nova_tls_wipe(s->out, s->out_len);
+        XFREE(s->out, NULL, TEMP);
+    }
     XFREE(s->ca, NULL, TEMP);
     XFREE(s->host, NULL, TEMP);
     nova_tls_wipe(s, sizeof(*s));
@@ -145,60 +154,6 @@ void nova_session_free(nova_session *s)
 }
 
 static int wait_tls(nova_session *s, int result);
-
-static int send_frame(nova_session *s, nova_ws_type type, const uint8_t *data, size_t len,
-    uint32_t timeout)
-{
-    uint8_t *frame;
-    size_t written;
-    size_t pos = 0;
-    int ret = 0;
-    if (!s) {
-        return NOVA_SESSION_PROTOCOL;
-    }
-    if (s->fatal) {
-        return s->fatal;
-    }
-    if ((!data && len) || len > NOVA_WS_MESSAGE_MAX) {
-        s->fatal = NOVA_SESSION_PROTOCOL;
-        return s->fatal;
-    }
-    frame = XMALLOC(len + 14, NULL, TEMP);
-    if (!frame) {
-        s->fatal = NOVA_SESSION_RESOURCE;
-        return s->fatal;
-    }
-    if (nova_ws_frame_write(&s->rng, type, data, len, frame, len + 14, &written)) {
-        XFREE(frame, NULL, TEMP);
-        s->fatal = NOVA_SESSION_RESOURCE;
-        return s->fatal;
-    }
-    s->tls.step = ticks(s);
-    s->tls.start = s->tls.step;
-    s->tls.total_ms = timeout;
-    while (pos < written) {
-        int n;
-        if (nova_tls_deadline(&s->tls)) {
-            ret = NOVA_SESSION_TIMEOUT;
-            break;
-        }
-        n = wolfSSL_write(s->ssl, frame + pos, (int)(written - pos));
-        if (n > 0) {
-            pos += (size_t)n;
-        } else {
-            ret = wait_tls(s, n);
-            if (ret) {
-                break;
-            }
-        }
-    }
-    if (ret) {
-        s->fatal = ret;
-    }
-    nova_tls_wipe(frame, written);
-    XFREE(frame, NULL, TEMP);
-    return ret;
-}
 
 static int queue_control(nova_session *s, nova_ws_type type, const uint8_t *data, size_t len)
 {
@@ -289,7 +244,7 @@ static int flush_control(nova_session *s, uint64_t start, uint32_t max_ms)
     return 0;
 }
 
-int nova_session_send(nova_session *s, nova_ws_type type, const uint8_t *data, size_t len)
+static int send_start(nova_session *s, nova_ws_type type, const uint8_t *data, size_t len)
 {
     if (!s) {
         return NOVA_SESSION_PROTOCOL;
@@ -297,25 +252,152 @@ int nova_session_send(nova_session *s, nova_ws_type type, const uint8_t *data, s
     if (s->fatal) {
         return s->fatal;
     }
-    if (type != NOVA_WS_TEXT && type != NOVA_WS_BINARY) {
-        s->fatal = NOVA_SESSION_PROTOCOL;
+    if (s->out) {
+        return NOVA_SESSION_PROTOCOL;
+    }
+    if ((type != NOVA_WS_TEXT && type != NOVA_WS_BINARY && type != NOVA_WS_CLOSE) ||
+        (!data && len) || len > NOVA_WS_MESSAGE_MAX) {
+        return NOVA_SESSION_PROTOCOL;
+    }
+    s->out = XMALLOC(len + 14, NULL, TEMP);
+    if (!s->out) {
+        s->fatal = NOVA_SESSION_RESOURCE;
         return s->fatal;
     }
-    uint64_t start = ticks(s);
-    int ret = flush_control(s, start, s->tls.step_ms);
+    if (nova_ws_frame_write(&s->rng, type, data, len, s->out, len + 14, &s->out_len)) {
+        XFREE(s->out, NULL, TEMP);
+        s->out = NULL;
+        s->fatal = NOVA_SESSION_RESOURCE;
+        return s->fatal;
+    }
+    s->out_pos = 0;
+    s->out_started = ticks(s);
+    return 0;
+}
+
+int nova_session_send_start(nova_session *s, nova_ws_type type, const uint8_t *data, size_t len)
+{
+    if (type != NOVA_WS_TEXT && type != NOVA_WS_BINARY) {
+        return s && s->fatal ? s->fatal : NOVA_SESSION_PROTOCOL;
+    }
+    return send_start(s, type, data, len);
+}
+
+static int send_sync(nova_session *s, nova_ws_type type, const uint8_t *data, size_t len)
+{
+    int ret = send_start(s, type, data, len);
     if (ret) {
-        if (ret == 1) {
-            s->fatal = NOVA_SESSION_TIMEOUT;
-            return s->fatal;
-        }
         return ret;
     }
-    uint64_t elapsed = ticks(s) - start;
-    if (elapsed >= s->tls.step_ms) {
+    ret = nova_session_send_step(s, s->tls.step_ms);
+    if (ret == 0) {
         s->fatal = NOVA_SESSION_TIMEOUT;
         return s->fatal;
     }
-    return send_frame(s, type, data, len, (uint32_t)(s->tls.step_ms - elapsed));
+    return ret == 1 ? 0 : ret;
+}
+
+int nova_session_send(nova_session *s, nova_ws_type type, const uint8_t *data, size_t len)
+{
+    if (s && !s->fatal && !s->out &&
+        ((type != NOVA_WS_TEXT && type != NOVA_WS_BINARY) || (!data && len) ||
+         len > NOVA_WS_MESSAGE_MAX)) {
+        s->fatal = NOVA_SESSION_PROTOCOL;
+        return s->fatal;
+    }
+    return send_sync(s, type, data, len);
+}
+
+int nova_session_send_step(nova_session *s, uint32_t max_ms)
+{
+    uint64_t start;
+    int control;
+    if (!s) {
+        return NOVA_SESSION_PROTOCOL;
+    }
+    if (s->fatal) {
+        return s->fatal;
+    }
+    if (!s->out) {
+        return NOVA_SESSION_PROTOCOL;
+    }
+    start = ticks(s);
+    uint64_t age = start - s->out_started;
+    if (age >= s->tls.step_ms) {
+        s->fatal = NOVA_SESSION_TIMEOUT;
+        return s->fatal;
+    }
+    if (max_ms > s->tls.step_ms - age) {
+        max_ms = (uint32_t)(s->tls.step_ms - age);
+    }
+    control = flush_control(s, start, max_ms);
+    if (control < 0) {
+        return control;
+    }
+    if (control == 1) {
+        if (ticks(s) - s->out_started >= s->tls.step_ms) {
+            s->fatal = NOVA_SESSION_TIMEOUT;
+            return s->fatal;
+        }
+        return 0;
+    }
+    for (;;) {
+        uint64_t now = ticks(s);
+        uint64_t elapsed = now - start;
+        uint64_t age = now - s->out_started;
+        int result;
+        int error;
+        uint64_t left;
+        if (age >= s->tls.step_ms) {
+            s->fatal = NOVA_SESSION_TIMEOUT;
+            return s->fatal;
+        }
+        if (max_ms && elapsed >= max_ms) {
+            return 0;
+        }
+        result = wolfSSL_write(s->ssl, s->out + s->out_pos, (int)(s->out_len - s->out_pos));
+        if (result > 0) {
+            s->out_pos += (size_t)result;
+            if (s->out_pos == s->out_len) {
+                nova_tls_wipe(s->out, s->out_len);
+                XFREE(s->out, NULL, TEMP);
+                s->out = NULL;
+                s->out_len = 0;
+                s->out_pos = 0;
+                return 1;
+            }
+            if (!max_ms) {
+                return 0;
+            }
+            continue;
+        }
+        error = wolfSSL_get_error(s->ssl, result);
+        if (error != WOLFSSL_ERROR_WANT_READ && error != WOLFSSL_ERROR_WANT_WRITE) {
+            s->fatal = s->transport_failed ? NOVA_SESSION_TRANSPORT : NOVA_SESSION_TLS;
+            return s->fatal;
+        }
+        if (!max_ms) {
+            return 0;
+        }
+        now = ticks(s);
+        elapsed = now - start;
+        age = now - s->out_started;
+        if (age >= s->tls.step_ms) {
+            s->fatal = NOVA_SESSION_TIMEOUT;
+            return s->fatal;
+        }
+        if (elapsed >= max_ms) {
+            return 0;
+        }
+        left = max_ms - elapsed;
+        if (left > s->tls.step_ms - age) {
+            left = s->tls.step_ms - age;
+        }
+        if (s->io.wait(s->io.io, error == WOLFSSL_ERROR_WANT_WRITE, (uint32_t)left) < 0) {
+            s->fatal = NOVA_SESSION_CANCELLED;
+            return s->fatal;
+        }
+    }
 }
 
 int nova_session_poll(nova_session *s, uint32_t max_ms, nova_ws_message *message)
@@ -327,6 +409,9 @@ int nova_session_poll(nova_session *s, uint32_t max_ms, nova_ws_message *message
     }
     if (s->fatal) {
         return s->fatal;
+    }
+    if (s->out) {
+        return NOVA_SESSION_PROTOCOL;
     }
     if (!message) {
         s->fatal = NOVA_SESSION_PROTOCOL;
@@ -367,6 +452,7 @@ int nova_session_poll(nova_session *s, uint32_t max_ms, nova_ws_message *message
                 return s->fatal;
             }
             if (ret == 1) {
+                s->activity++;
                 if (message->type == NOVA_WS_PING || message->type == NOVA_WS_CLOSE) {
                     ret = queue_control(s, message->type == NOVA_WS_PING ? NOVA_WS_PONG :
                         NOVA_WS_CLOSE, message->data, message->len);
@@ -429,6 +515,11 @@ int nova_session_poll(nova_session *s, uint32_t max_ms, nova_ws_message *message
     }
 }
 
+uint64_t nova_session_activity(const nova_session *s)
+{
+    return s ? s->activity : 0;
+}
+
 int nova_session_close(nova_session *s)
 {
     int ret;
@@ -438,24 +529,17 @@ int nova_session_close(nova_session *s)
     if (s->fatal) {
         return s->fatal;
     }
+    if (s->out) {
+        return NOVA_SESSION_PROTOCOL;
+    }
     uint64_t start = ticks(s);
-    ret = flush_control(s, start, s->tls.step_ms);
-    if (ret) {
-        if (ret == 1) {
-            s->fatal = NOVA_SESSION_TIMEOUT;
-            return s->fatal;
-        }
-        return ret;
-    }
-    uint64_t elapsed = ticks(s) - start;
-    if (elapsed >= s->tls.step_ms) {
-        s->fatal = NOVA_SESSION_TIMEOUT;
-        return s->fatal;
-    }
-    ret = send_frame(s, NOVA_WS_CLOSE, NULL, 0, (uint32_t)(s->tls.step_ms - elapsed));
+    ret = send_sync(s, NOVA_WS_CLOSE, NULL, 0);
     if (ret) {
         return ret;
     }
+    s->tls.start = start;
+    s->tls.step = start;
+    s->tls.total_ms = s->tls.step_ms;
     for (;;) {
         int result;
         if (nova_tls_deadline(&s->tls)) {

@@ -31,9 +31,16 @@ and wipes its own private-key buffer when finished. The session owns wolfSSL's
 private-key copy and frees it through wolfSSL's zeroing key cleanup. The ESP32 build
 uses `SINGLE_THREADED`: one task must own **all** wolfSSL operations, including pairing
 and every session; separate sessions do not make concurrent calls safe. The session
-API handles the WebSocket upgrade, bounded messages and control frames. Heartbeat
-and reconnection policy remain separate work. The Linux interop test starts a real
-nova-core daemon on loopback and checks hello/ack and rejection by another CA.
+API handles the WebSocket upgrade, bounded messages and control frames. Incremental
+sends permit a caller to bound each wait and incoming frame activity can be observed.
+`nova/link.h` is an **incomplete experimental** session-policy layer: it covers local
+availability states, connection, hello, heartbeat and basic backoff, but is not yet
+ready for application integration. Certificate validity bounds currently come from
+the credential callback and must match the verified certificate. The caller reports a
+successful application reply with `nova_link_reply_ok`. Unknown-message handling and
+policy-level real-core interop remain to be completed.
+The existing Linux session interop test starts a real nova-core daemon on loopback and
+checks hello/ack and rejection by another CA.
 Interop needs an offline Cargo cache and `~/.cargo/bin`.
 The parser uses ESP-IDF's cJSON; set `CJSON_DIR` to override its location.
 Input is length-delimited; protocol nesting is limited to 32 and pairing to 128.

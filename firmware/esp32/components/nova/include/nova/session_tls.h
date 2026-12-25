@@ -61,9 +61,17 @@ nova_session *nova_session_open(const nova_session_config *cfg, const nova_sessi
     int *error);
 /* Send a complete text or binary message. Fatal errors persist across calls. */
 int nova_session_send(nova_session *session, nova_ws_type type, const uint8_t *data, size_t len);
+/* Start a copied frame; advance it without exceeding max_ms on each step.
+ * Do not call another send, poll or close until it completes. */
+int nova_session_send_start(nova_session *session, nova_ws_type type,
+    const uint8_t *data, size_t len);
+/* Returns 1 when complete, 0 when pending, or a negative sticky error. */
+int nova_session_send_step(nova_session *session, uint32_t max_ms);
 /* Returns 1 for a message, 0 on timeout, or a negative error. A zero timeout never waits.
  * Message data is borrowed until the next poll; oversized messages have skipped set. */
 int nova_session_poll(nova_session *session, uint32_t max_ms, nova_ws_message *message);
+/* Counts complete incoming messages and control frames, including ignored pings. */
+uint64_t nova_session_activity(const nova_session *session);
 /* Send WebSocket close and TLS close_notify within one step timeout. */
 int nova_session_close(nova_session *session);
 void nova_session_free(nova_session *session);
