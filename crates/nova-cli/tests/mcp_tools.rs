@@ -128,7 +128,7 @@ fn quiet_tools_dispatch() {
         ("quiet_schedule_save", schedule.clone(),
             json!({"id":1,"actor":"mcp","op":"quiet.schedule_save","schedule":schedule})),
         ("quiet_schedule_remove", json!({"id":"s1"}),
-            json!({"id":"s1","actor":"mcp","op":"quiet.schedule_remove"})),
+            json!({"id":1,"actor":"mcp","op":"quiet.schedule_remove","schedule_id":"s1"})),
     ] {
         let (result, request) = run(name, args, Some(json!({"id":1,"ok":true,"quiet":{}})));
         assert_eq!(request.unwrap(), expected);

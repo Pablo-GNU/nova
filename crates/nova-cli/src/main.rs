@@ -1473,13 +1473,15 @@ fn quiet(
             let (id, fields, enabled, add) = match command {
                 QuietScheduleCommand::Remove { id } => {
                     let response = quiet_request(dir, json!({
-                        "id":id,"actor":"operator","op":"quiet.schedule_remove"
+                        "id":1,"actor":"operator","op":"quiet.schedule_remove","schedule_id":id
                     }))?;
                     return quiet_print(&response, json_output);
                 }
                 QuietScheduleCommand::Add { fields } => (String::new(), fields, None, true),
                 QuietScheduleCommand::Edit { id, fields } => (id, fields, None, false),
-                QuietScheduleCommand::Enable { id } => (id, QuietFields::default(), Some(true), false),
+                QuietScheduleCommand::Enable { id } => {
+                    (id, QuietFields::default(), Some(true), false)
+                }
                 QuietScheduleCommand::Disable { id } => {
                     (id, QuietFields::default(), Some(false), false)
                 }

@@ -63,7 +63,13 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
         {"name":"fs_read","description":"Read a bounded range of a node file as UTF-8 or base64.","inputSchema":{"type":"object","properties":{"node":node,"path":path,"offset":{"type":"integer","minimum":0,"description":"Byte offset; default 0."},"length":{"type":"integer","minimum":1,"maximum":MAX_READ,"description":format!("Maximum bytes to read; default and maximum {MAX_READ} bytes.")}},"required":["node","path"],"additionalProperties":false}}
     ]);
     let list = list.as_array_mut().unwrap();
-    let quiet_description = "Use only when the user asks: activa el modo no molestar, no me molestes, quita el modo no molestar, ya puedes avisarme. If no device is named target all. Manual on stays until turned off regardless of schedules. Schedules may differ per device; days 1 = Monday through 7 = Sunday. Confirm in one short sentence what is now silent.";
+    let quiet_description = concat!(
+        "Use only when the user asks: activa el modo no molestar, no me molestes, ",
+        "quita el modo no molestar, ya puedes avisarme. If no device is named target all. ",
+        "Manual on stays until turned off regardless of schedules. Schedules may differ per ",
+        "device; days 1 = Monday through 7 = Sunday. Confirm in one short sentence ",
+        "what is now silent."
+    );
     let targets = json!({"type":"array","items":{"type":"string"},"minItems":1});
     let string = json!({"type":"string"});
     for (name, properties, required) in [
@@ -76,7 +82,10 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
             json!(["id","name","days","start","end","targets","enabled"])),
         ("quiet_schedule_remove", json!({"id":string}), json!(["id"])),
     ] {
-        let description = format!("{quiet_description} For schedules an empty id creates; otherwise read first with quiet_get.");
+        let description = format!(
+            "{quiet_description} For schedules an empty id creates; otherwise read first \
+             with quiet_get."
+        );
         list.push(json!({"name":name,"description":description,"inputSchema":{
             "type":"object","properties":properties,"required":required,
             "additionalProperties":false}}));
@@ -772,6 +781,8 @@ fn quiet_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
     let mut request = json!({"id":1,"actor":"mcp","op":op});
     if name == "quiet_schedule_save" {
         request["schedule"] = json!(args);
+    } else if name == "quiet_schedule_remove" {
+        request["schedule_id"] = args["id"].clone();
     } else {
         for (key, value) in args { request[key] = value.clone(); }
     }

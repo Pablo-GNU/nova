@@ -83,7 +83,8 @@ fn quiet_cli_requests_and_output() {
     let (out, requests) = run(&["quiet", "schedule", "remove", "s1"], vec![reply()]);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(requests[0]["op"], "quiet.schedule_remove");
-    assert_eq!(requests[0]["id"], "s1");
+    assert_eq!(requests[0]["id"], 1);
+    assert_eq!(requests[0]["schedule_id"], "s1");
 }
 
 #[test]

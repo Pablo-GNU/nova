@@ -20,6 +20,12 @@ pub enum Op {
     Approvals,
     #[serde(rename = "quiet.get")]
     QuietGet,
+    #[serde(rename = "quiet.set")]
+    QuietSet,
+    #[serde(rename = "quiet.schedule_save")]
+    QuietScheduleSave,
+    #[serde(rename = "quiet.schedule_remove")]
+    QuietScheduleRemove,
     #[serde(rename = "style.get")]
     StyleGet,
     #[serde(rename = "style.set")]
@@ -278,6 +284,7 @@ pub(super) mod server {
         let action = value["action"].as_str();
         match op {
             Some(Op::NodeList | Op::Inventory | Op::McpRun | Op::SecretList | Op::SecretPropose | Op::HttpRequest | Op::StyleGet | Op::StyleSet | Op::QuietGet) => true,
+            Some(Op::QuietSet | Op::QuietScheduleSave | Op::QuietScheduleRemove) => true,
             Some(Op::Fs) => matches!(action, Some("list" | "stat" | "read")),
             Some(Op::Session) => matches!(action, Some("list" | "read" | "open" | "send" | "answer" | "close")),
             Some(Op::Attention) => matches!(action, Some("list" | "resolve" | "dismiss")),
@@ -498,6 +505,13 @@ pub(super) mod server {
                         let _ = write_json(&mut writer, &response).await;
                         break;
                     }
+                    if matches!(op, Some(
+                        Op::QuietSet | Op::QuietScheduleSave | Op::QuietScheduleRemove
+                    )) {
+                        let response = quiet_change(&value, &shared, op.unwrap());
+                        let _ = write_json(&mut writer, &response).await;
+                        break;
+                    }
                     if matches!(op, Some(Op::StyleGet | Op::StyleSet)) {
                         let result = if op == Some(Op::StyleGet) {
                             Ok(super::super::serve::style_get(&shared))
@@ -693,8 +707,6 @@ pub(super) mod server {
     }
 
     fn quiet_get(request: &Value, shared: &Shared) -> Value {
-        use crate::daemon::quiet_ops;
-        use crate::services::quiet::{self, Kind, Source, Target};
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let invalid = || serde_json::json!({"id":id,"ok":false,
             "error":{"code":"invalid","message":"invalid quiet request"}});
@@ -703,7 +715,21 @@ pub(super) mod server {
         }) {
             return invalid();
         }
-        let result = (|| -> Result<Value, crate::services::ServiceError> {
+        quiet_response(id, quiet_state(shared))
+    }
+
+    fn quiet_response(id: Value, result: Result<Value, crate::services::ServiceError>) -> Value {
+        match result {
+            Ok(quiet) => serde_json::json!({"id":id,"ok":true,"quiet":quiet}),
+            Err(error) => serde_json::json!({"id":id,"ok":false,
+                "error":{"code":error.code,"message":error.message}}),
+        }
+    }
+
+    fn quiet_state(shared: &Shared) -> Result<Value, crate::services::ServiceError> {
+        use crate::daemon::quiet_ops;
+        use crate::services::quiet::{self, Kind, Source, Target};
+        (|| -> Result<Value, crate::services::ServiceError> {
             let guard = shared.lock().map_err(|_| crate::services::ServiceError {
                 code: "internal".into(), message: "Almacenamiento no disponible".into(),
             })?;
@@ -742,12 +768,95 @@ pub(super) mod server {
             }).collect();
             Ok(serde_json::json!({"revision":revision,"tz":"Europe/Madrid",
                 "schedules":schedules,"manual":manual,"devices":devices}))
+        })()
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct QuietSetRequest {
+        id: Value,
+        op: String,
+        actor: Option<String>,
+        targets: Vec<String>,
+        on: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct QuietScheduleInput {
+        id: String,
+        name: String,
+        days: Vec<u8>,
+        start: String,
+        end: String,
+        targets: Vec<String>,
+        enabled: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct QuietSaveRequest {
+        id: Value,
+        op: String,
+        actor: Option<String>,
+        schedule: QuietScheduleInput,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct QuietRemoveRequest {
+        id: Value,
+        op: String,
+        actor: Option<String>,
+        schedule_id: String,
+    }
+
+    fn quiet_change(request: &Value, shared: &Shared, op: Op) -> Value {
+        use crate::daemon::quiet_ops;
+        use crate::services::{quiet::QuietSchedule, ServiceError};
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let invalid = || ServiceError {
+            code: "invalid".into(), message: "invalid quiet request".into(),
+        };
+        let result = (|| -> Result<(), ServiceError> {
+            let guard = shared.lock().map_err(|_| ServiceError {
+                code: "internal".into(), message: "Almacenamiento no disponible".into(),
+            })?;
+            let time = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
+            match op {
+                Op::QuietSet => {
+                    let r: QuietSetRequest = serde_json::from_value(request.clone())
+                        .map_err(|_| invalid())?;
+                    let _ = (r.id, r.op);
+                    let targets: Vec<_> = r.targets.iter().map(|t| quiet_ops::parse_target(t))
+                        .collect();
+                    quiet_ops::set_manual(&guard.0, &targets, r.on,
+                        r.actor.as_deref().unwrap_or("operator"), time)
+                }
+                Op::QuietScheduleSave => {
+                    let r: QuietSaveRequest = serde_json::from_value(request.clone())
+                        .map_err(|_| invalid())?;
+                    let _ = (r.id, r.op);
+                    let s = r.schedule;
+                    let schedule = QuietSchedule {
+                        id: s.id, name: s.name, days: s.days, start: s.start, end: s.end,
+                        devices: s.targets.iter().map(|t| quiet_ops::parse_target(t)).collect(),
+                        enabled: s.enabled,
+                    };
+                    quiet_ops::save_schedule(&guard.0, schedule,
+                        r.actor.as_deref().unwrap_or("operator"), time).map(|_| ())
+                }
+                Op::QuietScheduleRemove => {
+                    let r: QuietRemoveRequest = serde_json::from_value(request.clone())
+                        .map_err(|_| invalid())?;
+                    let _ = (r.id, r.op);
+                    quiet_ops::remove_schedule(&guard.0, &r.schedule_id,
+                        r.actor.as_deref().unwrap_or("operator"), time)
+                }
+                _ => Err(invalid()),
+            }
         })();
-        match result {
-            Ok(quiet) => serde_json::json!({"id":id,"ok":true,"quiet":quiet}),
-            Err(error) => serde_json::json!({"id":id,"ok":false,
-                "error":{"code":error.code,"message":error.message}}),
-        }
+        quiet_response(id, result.and_then(|_| quiet_state(shared)))
     }
 
     fn approvals_request(request: &Value, shared: &Shared) -> Value {

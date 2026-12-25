@@ -2544,6 +2544,103 @@ async fn quiet_operator_initial_state() {
 }
 
 #[tokio::test]
+async fn quiet_operator_changes() {
+    use serde_json::json;
+    let (tmp, _store, server, _client) = chat_fixture().await;
+    let path = tmp.path().join("state/operator.sock");
+    let on = desktop_call(&path, json!({"id":1,"op":"quiet.set",
+        "targets":["all"],"on":true})).await;
+    assert_eq!(on["ok"], true);
+    let devices = on["quiet"]["devices"].as_array().unwrap();
+    assert!(!devices.is_empty());
+    assert!(devices.iter().all(|d| d["active"] == true && d["source"] == "manual"));
+    let id = devices[0]["id"].as_str().unwrap();
+    let off = desktop_call(&path, json!({"id":2,"op":"quiet.set",
+        "targets":[id],"on":false})).await;
+    assert_eq!(off["ok"], true);
+    for device in off["quiet"]["devices"].as_array().unwrap() {
+        assert_eq!(device["active"], device["id"] != id);
+    }
+    let mut schedule = json!({"id":"","name":"night","days":[1,3,5],
+        "start":"00:00","end":"07:30","targets":["terminals"],"enabled":true});
+    let saved = desktop_call(&path, json!({"id":3,"op":"quiet.schedule_save",
+        "schedule":schedule})).await;
+    assert_eq!(saved["ok"], true);
+    schedule["id"] = saved["quiet"]["schedules"][0]["id"].clone();
+    let read = desktop_call(&path, json!({"id":4,"op":"quiet.get"})).await;
+    assert_eq!(read["quiet"]["schedules"][0], schedule);
+    schedule["name"] = json!("edited");
+    let edited = desktop_call(&path, json!({"id":5,"op":"quiet.schedule_save",
+        "schedule":schedule})).await;
+    assert_eq!(edited["quiet"]["schedules"][0], schedule);
+    let removed = desktop_call(&path, json!({"id":6,"op":"quiet.schedule_remove",
+        "schedule_id":schedule["id"]})).await;
+    assert_eq!(removed["ok"], true);
+    assert_eq!(removed["quiet"]["schedules"], json!([]));
+    let before = removed["quiet"].clone();
+    for (request, message) in [
+        (json!({"id":7,"op":"quiet.set","targets":["missing"],"on":true}),
+            "No conozco ese dispositivo"),
+        (json!({"id":7,"op":"quiet.schedule_remove","schedule_id":"missing"}),
+            "Ese horario no existe"),
+        (json!({"id":7,"op":"quiet.set","targets":["all"],"on":true,"extra":1}),
+            "invalid quiet request"),
+        (json!({"id":7,"op":"quiet.set","targets":["all"],"on":"true"}),
+            "invalid quiet request"),
+        (json!({"id":7,"op":"quiet.schedule_remove","schedule_id":1}),
+            "invalid quiet request"),
+        (json!({"id":7,"op":"quiet.schedule_save","schedule":{
+            "id":"","name":"","days":[1],"start":"00:00","end":"07:30",
+            "targets":["all"],"enabled":true}}), "Horario no válido"),
+        (json!({"id":7,"op":"quiet.schedule_save","schedule":{
+            "id":"","name":"night","days":[1],"start":"00:00","end":"07:30",
+            "targets":["all"],"enabled":true,"extra":1}}), "invalid quiet request"),
+    ] {
+        let response = desktop_call(&path, request).await;
+        assert_eq!(response["error"], json!({"code":"invalid","message":message}));
+        let state = desktop_call(&path, json!({"id":8,"op":"quiet.get"})).await;
+        assert_eq!(state["quiet"], before);
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn quiet_brain_untrusted_turn() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (tmp, _store, server, _control, _node) = session_fixture().await;
+    let (stream, fake) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+    let (reader, _writer) = tokio::io::split(fake);
+    let mut lines = BufReader::new(reader).lines();
+    let dir = tmp.path().join("state");
+    let full = dir.join("operator.sock");
+    let created = desktop_call(&full, json!({"id":1,"op":"schedule","action":"create",
+        "name":"test","instruction":"test","cron":"0 0 * * *"})).await;
+    assert_eq!(created["ok"], true);
+    let run = desktop_call(&full, json!({"id":2,"op":"schedule","action":"run_now",
+        "task_id":created["task"]["id"]})).await;
+    assert_eq!(run["ok"], true);
+    let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(prompt["type"], "prompt");
+    let brain = dir.join("brain/ipc/operator.sock");
+    assert_eq!(desktop_call(&brain, json!({"id":3,"op":"quiet.get"})).await["ok"], true);
+    assert_eq!(desktop_call(&brain, json!({"id":4,"op":"quiet.set",
+        "targets":["all"],"on":true})).await["ok"], true);
+    for request in [
+        json!({"id":5,"op":"quiet.schedule_save","schedule":{}}),
+        json!({"id":6,"op":"quiet.schedule_remove","schedule_id":"missing"}),
+    ] {
+        let reply = desktop_call(&brain, request).await;
+        assert_eq!(reply["error"]["code"], "forbidden");
+        assert_eq!(reply["error"]["message"],
+            "Desde este dispositivo no puedo hacer eso. Pídemelo desde el móvil o el PC.");
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn style_operator_order_and_reconnect() {
     use serde_json::json;
     use nova_proto::{ControlStyleGet, StyleAvatar};
