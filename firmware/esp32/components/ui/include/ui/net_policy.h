@@ -12,6 +12,7 @@ typedef struct {
     wifi_credentials pending;
     int has_saved;
     int setup_attempt;
+    int setup_online;
     uint32_t generation;
     unsigned backoff_seconds;
     uint64_t retry_at_ms;

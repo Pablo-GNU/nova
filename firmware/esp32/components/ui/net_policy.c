@@ -43,7 +43,8 @@ uint32_t net_policy_boot(net_policy *p)
 
 void net_policy_open_setup(net_policy *p)
 {
-    next_generation(p);
+    p->setup_online = p->state == NET_CONNECTED;
+    if (!p->setup_online) next_generation(p);
     clear(&p->pending, sizeof p->pending);
     p->setup_attempt = 0;
     p->state = NET_SETUP;
@@ -54,6 +55,7 @@ uint32_t net_policy_connect(net_policy *p, const wifi_credentials *credentials)
     if (p->state != NET_SETUP || !credentials || !credentials->ssid_len ||
         credentials->ssid_len > 32) return 0;
     p->pending = *credentials;
+    p->setup_online = 0;
     p->setup_attempt = 1;
     p->state = NET_CONNECTING;
     return next_generation(p);
@@ -64,6 +66,11 @@ uint32_t net_policy_close(net_policy *p)
     if (p->state != NET_SETUP) return 0;
     clear(&p->pending, sizeof p->pending);
     p->backoff_seconds = 1;
+    if (p->setup_online) {
+        p->setup_online = 0;
+        p->state = NET_CONNECTED;
+        return 0;
+    }
     return connect_saved(p);
 }
 
@@ -83,8 +90,12 @@ int net_policy_success(net_policy *p, uint32_t generation)
 
 int net_policy_failure(net_policy *p, uint32_t generation, uint64_t now_ms)
 {
-    if (!generation || generation != p->generation ||
-        (p->state != NET_CONNECTING && p->state != NET_CONNECTED)) return 0;
+    if (!generation || generation != p->generation) return 0;
+    if (p->state == NET_SETUP && p->setup_online) {
+        p->setup_online = 0;
+        return 1;
+    }
+    if (p->state != NET_CONNECTING && p->state != NET_CONNECTED) return 0;
     if (p->state == NET_CONNECTING && p->setup_attempt) {
         clear(&p->pending, sizeof p->pending);
         p->state = NET_SETUP;

@@ -9,6 +9,7 @@ _Static_assert(WIFI_AUTH_WPA2_WPA3_PSK == 7, "auth enum changed");
 _Static_assert(WIFI_AUTH_WPA3_EXT_PSK == 11, "auth enum changed");
 _Static_assert(WIFI_AUTH_WPA3_EXT_PSK_MIXED_MODE == 12, "auth enum changed");
 _Static_assert(WIFI_REASON_AUTH_EXPIRE == 2, "reason enum changed");
+_Static_assert(WIFI_REASON_ASSOC_LEAVE == 8, "reason enum changed");
 _Static_assert(WIFI_REASON_MIC_FAILURE == 14, "reason enum changed");
 _Static_assert(WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT == 15, "reason enum changed");
 _Static_assert(WIFI_REASON_GROUP_KEY_UPDATE_TIMEOUT == 16, "reason enum changed");

@@ -43,6 +43,10 @@ int main(void)
     assert(wifi_disconnect_error(201) == WIFI_NOT_FOUND);
     assert(wifi_disconnect_error(210) == WIFI_NOT_FOUND);
     assert(wifi_disconnect_error(1) == WIFI_TIMEOUT);
+    assert(wifi_disconnect_is_stale(8, 1));
+    assert(!wifi_disconnect_is_stale(8, 0));
+    assert(!wifi_disconnect_is_stale(202, 1));
+    assert(!wifi_disconnect_is_stale(202, 0));
     wifi_setup s;
     wifi_action a;
     wifi_rect r;

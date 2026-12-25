@@ -42,4 +42,3 @@ void ui_name_text(char out[129], const uint8_t *bytes, size_t len)
     }
     out[n] = 0;
 }
-

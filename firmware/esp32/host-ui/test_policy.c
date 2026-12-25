@@ -34,6 +34,15 @@ int main(void)
     assert(p.state == NET_CONNECTED && p.backoff_seconds == 1);
     net_policy_open_setup(&p);
     assert(p.state == NET_SETUP);
+    assert(net_policy_close(&p) == 0 && p.state == NET_CONNECTED);
+    net_policy_open_setup(&p);
+    assert(net_policy_failure(&p, g, 123));
+    assert(p.state == NET_SETUP);
+    uint32_t after_drop = net_policy_close(&p);
+    assert(after_drop && p.state == NET_CONNECTING);
+    assert(net_policy_success(&p, after_drop));
+    g = after_drop;
+    net_policy_open_setup(&p);
     uint32_t setup = net_policy_connect(&p, &newer);
     assert(setup != g && p.setup_attempt);
     assert(!net_policy_success(&p, g));

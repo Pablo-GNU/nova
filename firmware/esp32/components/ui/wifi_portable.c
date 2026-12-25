@@ -48,6 +48,11 @@ int wifi_auth_security(int mode)
     }
 }
 
+int wifi_disconnect_is_stale(int reason, int connecting)
+{
+    return connecting && reason == 8;
+}
+
 wifi_error wifi_disconnect_error(int reason)
 {
     switch (reason) {

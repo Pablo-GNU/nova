@@ -11,4 +11,5 @@ int wifi_credentials_encode(uint8_t *blob, size_t size, const wifi_credentials *
 int wifi_credentials_decode(wifi_credentials *credentials, const uint8_t *blob, size_t size);
 int wifi_auth_security(int mode);
 wifi_error wifi_disconnect_error(int reason);
+int wifi_disconnect_is_stale(int reason, int connecting);
 #endif
