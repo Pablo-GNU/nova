@@ -44,7 +44,7 @@ static int send_cb(WOLFSSL *ssl, char *buf, int len, void *ctx)
     return ret;
 }
 
-int nova_tls_configure(WOLFSSL_CTX *ctx)
+static int configure(WOLFSSL_CTX *ctx, int server)
 {
     int group = WOLFSSL_ML_KEM_1024;
     if (!ctx) {
@@ -53,12 +53,22 @@ int nova_tls_configure(WOLFSSL_CTX *ctx)
     wolfSSL_CTX_SetIORecv(ctx, recv_cb);
     wolfSSL_CTX_SetIOSend(ctx, send_cb);
     (void)wolfSSL_CTX_set_session_cache_mode(ctx, WOLFSSL_SESS_CACHE_OFF);
-    if (wolfSSL_CTX_no_ticket_TLSv13(ctx) != 0 ||
+    if ((server && wolfSSL_CTX_no_ticket_TLSv13(ctx) != 0) ||
         wolfSSL_CTX_set_cipher_list(ctx, "TLS13-AES256-GCM-SHA384") != WOLFSSL_SUCCESS ||
         wolfSSL_CTX_set_groups(ctx, &group, 1) != WOLFSSL_SUCCESS) {
         return -1;
     }
     return 0;
+}
+
+int nova_tls_configure(WOLFSSL_CTX *ctx)
+{
+    return configure(ctx, 1);
+}
+
+int nova_tls_configure_client(WOLFSSL_CTX *ctx)
+{
+    return configure(ctx, 0);
 }
 
 void nova_tls_attach(WOLFSSL *ssl, nova_tls_io *io)

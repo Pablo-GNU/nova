@@ -21,6 +21,15 @@ and other leaf key types.
 `nova/pairing.h` handles the line-based pairing conversation and exposes a verified
 bundle for durable commit before acknowledging it. `nova/pair_tls.h` serves one
 connection over TLS using caller-supplied I/O, clocks, readiness and durable storage.
+`nova/session_tls.h` opens a mutually authenticated client session using the stored
+DER identity and CA. It verifies the exact server leaf for the dialled host and
+caller-supplied time, and requires TLS 1.3, ML-KEM-1024 and TLS_AES_256_GCM_SHA384.
+The caller initializes wolfSSL, keeps the transport alive until the session is freed,
+and wipes its own private-key buffer when finished. The session owns wolfSSL's
+private-key copy and frees it through wolfSSL's zeroing key cleanup. The ESP32 build
+uses `SINGLE_THREADED`: one task must own **all** wolfSSL operations, including pairing
+and every session; separate sessions do not make concurrent calls safe. The session
+API only performs the handshake; WebSocket integration is not yet provided.
 Interop needs an offline Cargo cache and `~/.cargo/bin`.
 The parser uses ESP-IDF's cJSON; set `CJSON_DIR` to override its location.
 Input is length-delimited; protocol nesting is limited to 32 and pairing to 128.

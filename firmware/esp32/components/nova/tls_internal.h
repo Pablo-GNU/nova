@@ -28,6 +28,7 @@ typedef struct {
 
 void nova_tls_wipe(void *ptr, size_t len);
 int nova_tls_configure(WOLFSSL_CTX *ctx);
+int nova_tls_configure_client(WOLFSSL_CTX *ctx);
 void nova_tls_attach(WOLFSSL *ssl, nova_tls_io *io);
 int nova_tls_deadline(const nova_tls_io *io);
 int nova_tls_wait(nova_tls_io *io, WOLFSSL *ssl, int ret);
