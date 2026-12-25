@@ -24,7 +24,8 @@ int main(void)
         .level = 65,
         .excerpt = "Aquí tienes la información solicitada. La respuesta continúa con "
                    "un texto adicional que demuestra cómo se presenta una respuesta larga.",
-        .error = "No se pudo iniciar el micrófono. Inténtalo de nuevo."
+        .error = "No se pudo iniciar el micrófono. Inténtalo de nuevo.",
+        .notice = "No te he oído"
     };
     for (int i = VOICE_IDLE; i <= VOICE_ERROR; i++) {
         view.screen = (voice_screen)i;

@@ -1,4 +1,4 @@
-idf_component_register(SRCS "panel.c" "touch.c" "shared_i2c.c" "audio.c" "audio_test.c" "store.c" "identity_store.c" "identity.c" "pair_alloc.c" "pair_service.c" "nova_net.c" "nova_audio.c" "clock.c" "wifi_values.c" "wifi.c"
+idf_component_register(SRCS "panel.c" "touch.c" "shared_i2c.c" "audio.c" "audio_test.c" "store.c" "identity_store.c" "identity.c" "pair_alloc.c" "crypto_lock.c" "pair_service.c" "nova_net.c" "nova_audio.c" "nova_service.c" "clock.c" "wifi_values.c" "wifi.c"
     INCLUDE_DIRS "."
     REQUIRES ui driver esp_driver_spi esp_driver_i2c esp_driver_i2s esp_driver_gpio esp_psram nvs_flash esp_wifi esp_event esp_netif esp_timer wolfssl json nova lwip)
 target_compile_options(${COMPONENT_LIB} PRIVATE -Werror)

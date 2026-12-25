@@ -10,6 +10,7 @@ typedef struct {
     voice_screen screen;
     const char *excerpt;
     const char *error;
+    const char *notice;
     unsigned level;
     unsigned volume;
 } voice_view;

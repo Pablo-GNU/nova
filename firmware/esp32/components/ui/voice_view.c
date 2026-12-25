@@ -35,7 +35,8 @@ voice_button voice_view_hit(voice_screen screen, int x, int y)
     for (int b = VOICE_BUTTON_WIFI; b <= VOICE_BUTTON_PLUS; b++) {
         if (contains(voice_button_rect((voice_button)b), x, y)) return (voice_button)b;
     }
-    if ((screen == VOICE_IDLE || screen == VOICE_LISTENING || screen == VOICE_SPEAKING) &&
+    if ((screen == VOICE_IDLE || screen == VOICE_LISTENING || screen == VOICE_THINKING ||
+         screen == VOICE_SPEAKING || screen == VOICE_ERROR) &&
         contains(voice_button_rect(VOICE_BUTTON_ACTION), x, y)) return VOICE_BUTTON_ACTION;
     return VOICE_BUTTON_NONE;
 }
@@ -151,7 +152,7 @@ void voice_view_draw(ui_canvas *canvas, const voice_view *view)
 {
     static const char *const titles[] = {
         "Toca para hablar", "Te escucho", "Pensando…", "Hablando",
-        "Sin conexión con Nova", "No se pudo usar el audio"
+        "Sin conexión con Nova", "Algo ha fallado"
     };
     unsigned screen = (unsigned)view->screen <= VOICE_ERROR ? (unsigned)view->screen : VOICE_ERROR;
     ui_rect(canvas, 0, 0, 320, 480, BG);
@@ -159,8 +160,10 @@ void voice_view_draw(ui_canvas *canvas, const voice_view *view)
     if (screen == VOICE_LISTENING) meter(canvas, view->level);
     if (screen == VOICE_SPEAKING) text_lines(canvas, view->excerpt);
     if (screen == VOICE_ERROR) text_lines(canvas, view->error);
-    if (screen == VOICE_IDLE) button(canvas, VOICE_BUTTON_ACTION, "Hablar");
-    else if (screen == VOICE_LISTENING) button(canvas, VOICE_BUTTON_ACTION, "Cancelar");
+    if (screen == VOICE_IDLE || screen == VOICE_OFFLINE) text_lines(canvas, view->notice);
+    if (screen == VOICE_IDLE || screen == VOICE_ERROR) button(canvas, VOICE_BUTTON_ACTION, "Hablar");
+    else if (screen == VOICE_LISTENING || screen == VOICE_THINKING)
+        button(canvas, VOICE_BUTTON_ACTION, "Cancelar");
     else if (screen == VOICE_SPEAKING) button(canvas, VOICE_BUTTON_ACTION, "Parar");
     button(canvas, VOICE_BUTTON_MINUS, "-");
     button(canvas, VOICE_BUTTON_PLUS, "+");

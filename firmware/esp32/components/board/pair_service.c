@@ -9,6 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "clock.h"
+#include "crypto_lock.h"
 #include "identity.h"
 #include "identity_store.h"
 #include "esp_heap_caps.h"
@@ -306,7 +307,14 @@ static pair_event_error listen_loop(service_state *s, int *bound_in_boot, int bo
         if (ready < 0) continue;
         int peer = open_peer(ready);
         if (peer < 0) continue;
+        crypto_lock();
+        if (bound && crypto_session_active()) {
+            crypto_unlock();
+            close(peer);
+            continue;
+        }
         pair_outcome outcome = serve(s, peer, bound);
+        crypto_unlock();
         close(peer);
         s->fd = -1;
         if (outcome == PAIR_OUT_PAIRED) {
@@ -352,11 +360,18 @@ static pair_event_error run_online(uint32_t version, uint32_t ip, int *bound_in_
     s.key = heap_caps_malloc(NOVA_IDENTITY_KEY_DER_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s.bound_data = heap_caps_malloc(BOUND_CAPACITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     pair_event_error error = PAIR_ERROR_RESOURCE;
-    if (!s.key || !s.bound_data || wc_InitRng(&s.rng) != 0) goto done;
+    if (!s.key || !s.bound_data) goto done;
+    crypto_lock();
+    if (wc_InitRng(&s.rng) != 0) {
+        crypto_unlock();
+        goto done;
+    }
     s.rng_ready = 1;
     int bound = 0;
     error = PAIR_ERROR_STORAGE;
-    if (!load_records(&s, &bound)) goto done;
+    int loaded = load_records(&s, &bound);
+    crypto_unlock();
+    if (!loaded) goto done;
     if (!online(version)) {
         error = PAIR_ERROR_NONE;
         goto done;
@@ -370,7 +385,9 @@ static pair_event_error run_online(uint32_t version, uint32_t ip, int *bound_in_
     }
 done:
     if (error != PAIR_ERROR_NONE && online(version)) publish(&s, PAIR_EVENT_ERROR, error);
+    crypto_lock();
     release_state(&s);
+    crypto_unlock();
     return error;
 }
 

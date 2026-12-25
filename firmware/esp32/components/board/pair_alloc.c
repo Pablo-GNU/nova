@@ -1,4 +1,5 @@
 #include "pair_alloc.h"
+#include "crypto_lock.h"
 #include <stdlib.h>
 #include "cJSON.h"
 #include "esp_heap_caps.h"
@@ -26,6 +27,7 @@ static void *psram_realloc(void *ptr, size_t size)
 
 int pair_alloc_init(void)
 {
+    if (crypto_lock_init() != 0) return -1;
     unsigned before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (wolfSSL_SetAllocators(psram_alloc, free, psram_realloc) != 0) return -1;
     cJSON_Hooks hooks = {psram_alloc, free};

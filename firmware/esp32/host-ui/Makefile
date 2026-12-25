@@ -1,5 +1,5 @@
 CC = gcc
-CFLAGS = -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -I../components/ui/include
+CFLAGS = -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -I../components/ui/include -I../components/nova/include
 UI = ../components/ui/draw.c ../components/ui/font.c ../components/ui/font_data.c ../components/ui/name_text.c
 HEADERS = ../components/ui/include/ui/draw.h ../components/ui/include/ui/font.h
 
@@ -8,10 +8,11 @@ HEADERS = ../components/ui/include/ui/draw.h ../components/ui/include/ui/font.h
 WIFI = ../components/ui/wifi_setup.c ../components/ui/wifi_view.c
 WIFI_HEADERS = ../components/ui/include/ui/wifi_setup.h ../components/ui/include/ui/wifi_view.h
 
-test: build/test_voice_play build/test_audio_io_policy build/test_voice_view build/test_audio_buf build/test_screen_policy build/test_bound_record build/test_pair_policy build/test_lan build/test_pair_view build/test_record build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+test: build/test_voice_status build/test_voice_play build/test_audio_io_policy build/test_voice_view build/test_audio_buf build/test_screen_policy build/test_bound_record build/test_pair_policy build/test_lan build/test_pair_view build/test_record build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+	./build/test_voice_view
+	./build/test_voice_status
 	./build/test_voice_play
 	./build/test_audio_io_policy
-	./build/test_voice_view
 	./build/test_audio_buf
 	./build/test_screen_policy
 	./build/test_pair_policy
@@ -26,6 +27,10 @@ test: build/test_voice_play build/test_audio_io_policy build/test_voice_view bui
 	./build/test_wifi
 	./build/test_wifi_regress
 	./build/test_view
+
+build/test_voice_status: test_voice_status.c $(UI) ../components/ui/voice_view.c ../components/ui/voice_status.c
+	mkdir -p build
+	$(CC) $(CFLAGS) -I../../../target/esp-spike/build -I../../../target/esp-spike/wolfssl $^ -o $@
 
 build/test_voice_play: test_voice_play.c ../components/ui/voice_play.c
 	mkdir -p build

@@ -17,6 +17,17 @@ int main(void)
     voice_view view = {.screen = VOICE_IDLE, .volume = 50};
     voice_view_draw(&c, &view);
     memcpy(previous, pixels + 1, sizeof previous);
+    view.notice = "No te he oído";
+    voice_view_draw(&c, &view);
+    assert(memcmp(previous, pixels + 1, sizeof previous));
+    view.screen = VOICE_OFFLINE;
+    view.notice = NULL;
+    voice_view_draw(&c, &view);
+    memcpy(previous, pixels + 1, sizeof previous);
+    view.notice = "Revisa tu wifi";
+    voice_view_draw(&c, &view);
+    assert(memcmp(previous, pixels + 1, sizeof previous));
+    view.notice = NULL;
     view.screen = VOICE_LISTENING;
     view.level = 75;
     voice_view_draw(&c, &view);
@@ -41,12 +52,14 @@ int main(void)
     assert(voice_touch_up(&touch, VOICE_OFFLINE, 0, 0) == VOICE_BUTTON_NONE);
     r = voice_button_rect(VOICE_BUTTON_ACTION);
     assert(voice_view_hit(VOICE_OFFLINE, r.x + 1, r.y + 1) == VOICE_BUTTON_NONE);
+    assert(voice_view_hit(VOICE_THINKING, r.x + 1, r.y + 1) == VOICE_BUTTON_ACTION);
+    assert(voice_view_hit(VOICE_ERROR, r.x + 1, r.y + 1) == VOICE_BUTTON_ACTION);
     voice_touch_down(&touch, VOICE_LISTENING, r.x + 1, r.y + 1);
     assert(voice_touch_up(&touch, VOICE_LISTENING, r.x + 1, r.y + 1) == VOICE_BUTTON_ACTION);
     voice_touch_down(&touch, VOICE_LISTENING, r.x + 1, r.y + 1);
     assert(voice_touch_up(&touch, VOICE_SPEAKING, r.x + 1, r.y + 1) == VOICE_BUTTON_NONE);
     assert(ui_text_width(UI_FONT_24, "Sin conexión con Nova") <= 320);
-    assert(ui_text_width(UI_FONT_24, "No se pudo usar el audio") <= 320);
+    assert(ui_text_width(UI_FONT_24, "Algo ha fallado") <= 320);
     char lines[3][160];
     int truncated = 0;
     const char *long_text =

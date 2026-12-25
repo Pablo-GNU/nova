@@ -1,0 +1,29 @@
+#ifndef BOARD_NOVA_SERVICE_H
+#define BOARD_NOVA_SERVICE_H
+
+#include <stdint.h>
+#include "esp_err.h"
+#include "nova/link.h"
+#include "nova/voice.h"
+
+#define NOVA_SERVICE_TEXT_SIZE 257
+
+typedef struct {
+    nova_link_state link_state;
+    nova_link_reason link_reason;
+    nova_voice_state voice_state;
+    nova_voice_reason voice_reason;
+    char transcript[NOVA_SERVICE_TEXT_SIZE];
+    char reply[NOVA_SERVICE_TEXT_SIZE];
+    uint32_t change;
+} nova_service_info;
+
+esp_err_t nova_service_init(void);
+void nova_service_network(int up);
+void nova_service_bound(int bound);
+void nova_service_press(void);
+void nova_service_pause(int on);
+int nova_service_paused(void);
+void nova_service_get(nova_service_info *out);
+
+#endif

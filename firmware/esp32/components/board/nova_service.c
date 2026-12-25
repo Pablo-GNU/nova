@@ -1,0 +1,419 @@
+#include "nova_service.h"
+
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "crypto_lock.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "nova_audio.h"
+#include "nova_net.h"
+
+static nova_link *link;
+static nova_voice *voice;
+static SemaphoreHandle_t snapshot_lock;
+static nova_service_info snapshot;
+static nova_service_info published;
+static TaskHandle_t task;
+static atomic_int network_up;
+static atomic_int pause_requested;
+static atomic_int pause_acknowledged;
+static atomic_uint bound_version;
+static portMUX_TYPE press_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint64_t press_time;
+static int press_pending;
+static int press_allowed;
+static char node_id[NOVA_ID_SIZE];
+static char last_transcript[NOVA_TEXT_SIZE];
+static char last_reply[NOVA_TEXT_SIZE];
+static int (*load_credentials)(void *, nova_link_credentials *);
+static void (*release_credentials)(void *, nova_link_credentials *);
+static int suppress_audio;
+static int pause_delivery;
+
+static uint64_t ticks_ms(void *ctx)
+{
+    (void)ctx;
+    return (uint64_t)esp_timer_get_time() / 1000;
+}
+
+static uint64_t wall_ms(void *ctx)
+{
+    (void)ctx;
+    int64_t seconds = (int64_t)time(NULL);
+    return seconds > 0 ? (uint64_t)seconds * 1000 : 0;
+}
+
+static int random_bytes(void *ctx, uint8_t *data, size_t length)
+{
+    (void)ctx;
+    esp_fill_random(data, length);
+    return 0;
+}
+
+static int credentials(void *ctx, nova_link_credentials *out)
+{
+    if (load_credentials(ctx, out)) {
+        return -1;
+    }
+    size_t length = strlen(out->node_id);
+    if (length >= sizeof(node_id)) {
+        release_credentials(ctx, out);
+        return -1;
+    }
+    memcpy(node_id, out->node_id, length + 1);
+    return 0;
+}
+
+static int voice_send(void *ctx, int type, const uint8_t *data, size_t length)
+{
+    (void)ctx;
+    return nova_link_send(link, (nova_ws_type)type, data, length);
+}
+
+static void voice_mic(void *ctx, int on)
+{
+    (void)ctx;
+    if (!suppress_audio) {
+        nova_audio_mic(on);
+    }
+}
+
+static void voice_play_start(void *ctx, uint32_t stream)
+{
+    if (!suppress_audio) {
+        nova_audio_play_start(ctx, stream);
+    }
+}
+
+static void voice_play_data(void *ctx, const int16_t *samples, size_t count)
+{
+    if (!suppress_audio) {
+        nova_audio_play(ctx, samples, count);
+    }
+}
+
+static void voice_play_end(void *ctx)
+{
+    if (!suppress_audio) {
+        nova_audio_play_end(ctx);
+    }
+}
+
+static void voice_play_stop(void *ctx)
+{
+    if (!suppress_audio) {
+        nova_audio_play_stop(ctx);
+    }
+}
+
+static void voice_changed(void *ctx)
+{
+    (void)ctx;
+}
+
+static void played(void *ctx, uint32_t stream, int ok)
+{
+    (void)ctx;
+    nova_voice_played(voice, stream, ok);
+}
+
+static void samples(void *ctx, const int16_t *data, size_t count)
+{
+    (void)ctx;
+    nova_voice_mic(voice, data, count);
+}
+
+static void message(void *ctx, nova_ws_type type, const uint8_t *data, size_t length)
+{
+    (void)ctx;
+    if (suppress_audio && !pause_delivery) {
+        return;
+    }
+    nova_voice_message(voice, type, data, length);
+    const nova_voice_info *info = nova_voice_status(voice);
+    if (strcmp(last_transcript, info->transcript)) {
+        nova_link_reply_ok(link);
+        memcpy(last_transcript, info->transcript, sizeof(last_transcript));
+    }
+    if (strcmp(last_reply, info->reply)) {
+        nova_link_reply_ok(link);
+        memcpy(last_reply, info->reply, sizeof(last_reply));
+    }
+}
+
+static void copy_text(char *dst, size_t capacity, const char *src)
+{
+    size_t length = strlen(src);
+    if (length >= capacity) {
+        length = capacity - 1;
+        while (length && ((unsigned char)src[length] & 0xc0) == 0x80) {
+            length--;
+        }
+    }
+    memcpy(dst, src, length);
+    dst[length] = 0;
+}
+
+static void publish(nova_link_state state, nova_link_reason reason)
+{
+    const nova_voice_info *info = nova_voice_status(voice);
+    nova_service_info next = {0};
+    next.link_state = state;
+    next.link_reason = reason;
+    next.voice_state = info->state;
+    next.voice_reason = info->reason;
+    copy_text(next.transcript, sizeof(next.transcript), info->transcript);
+    copy_text(next.reply, sizeof(next.reply), info->reply);
+    int link_changed = published.link_state != next.link_state ||
+        published.link_reason != next.link_reason;
+    int voice_changed_state = published.voice_state != next.voice_state ||
+        published.voice_reason != next.voice_reason;
+    int changed = link_changed || voice_changed_state ||
+        strcmp(published.transcript, next.transcript) || strcmp(published.reply, next.reply);
+    if (changed) {
+        next.change = published.change + 1;
+        published = next;
+        xSemaphoreTake(snapshot_lock, portMAX_DELAY);
+        snapshot = next;
+        xSemaphoreGive(snapshot_lock);
+    }
+    if (link_changed) {
+        ESP_LOGI("nova-service", "link state=%d reason=%d", (int)state, (int)reason);
+    }
+    if (voice_changed_state) {
+        ESP_LOGI("nova-service", "voice state=%d reason=%d", (int)info->state,
+                 (int)info->reason);
+    }
+}
+
+static void service_task(void *arg)
+{
+    (void)arg;
+    uint32_t start = 0;
+    xTaskNotifyWait(0, UINT32_MAX, &start, portMAX_DELAY);
+    if (start != 1) {
+        vTaskDeleteWithCaps(NULL);
+        return;
+    }
+    int connected = 0;
+    int voice_online = 0;
+    int pausing = 0;
+    uint64_t pause_started = 0;
+    unsigned seen_bound = 0;
+    uint64_t last_heap = ticks_ms(NULL);
+    for (;;) {
+        crypto_lock();
+        int up = atomic_load(&network_up);
+        int pause = atomic_load(&pause_requested);
+        unsigned bound = atomic_load(&bound_version);
+        uint64_t pressed = 0;
+        portENTER_CRITICAL(&press_lock);
+        if (press_pending) {
+            pressed = press_time;
+            press_pending = 0;
+        }
+        portEXIT_CRITICAL(&press_lock);
+        if (bound != seen_bound) {
+            seen_bound = bound;
+            nova_link_retry(link);
+        }
+        nova_link_set_network(link, up);
+        if (pause && !pausing) {
+            nova_audio_release();
+            suppress_audio = 1;
+            pausing = 1;
+            if (voice_online && nova_voice_status(voice)->state == NOVA_VOICE_LISTENING) {
+                pause_delivery = 1;
+                pause_started = ticks_ms(NULL);
+                nova_voice_press(voice);
+                nova_voice_tick(voice);
+            } else if (voice_online) {
+                nova_voice_connected(voice, 0);
+                voice_online = 0;
+            }
+        } else if (!pause && pausing) {
+            atomic_store(&pause_acknowledged, 0);
+            pause_delivery = 0;
+            suppress_audio = 0;
+            pausing = 0;
+        }
+        int connected_before_step = nova_link_status(link, NULL, NULL, NULL) ==
+            NOVA_LINK_CONNECTED;
+        if (!connected_before_step) {
+            portENTER_CRITICAL(&press_lock);
+            press_allowed = 0;
+            portEXIT_CRITICAL(&press_lock);
+        }
+        nova_voice_state state = nova_voice_status(voice)->state;
+        uint32_t max_ms = state == NOVA_VOICE_LISTENING || state == NOVA_VOICE_SPEAKING ?
+            10 : 20;
+        (void)nova_link_step(link, max_ms);
+        nova_link_reason reason;
+        nova_link_state link_state = nova_link_status(link, &reason, NULL, NULL);
+        int now_connected = link_state == NOVA_LINK_CONNECTED;
+        if (now_connected && !connected) {
+            nova_net_connected();
+        }
+        connected = now_connected;
+        crypto_session_set(connected);
+        if (pause_delivery && (!connected || ticks_ms(NULL) - pause_started >= 1000)) {
+            pause_delivery = 0;
+        }
+        int want_voice = connected && (!pausing || pause_delivery);
+        if (want_voice != voice_online) {
+            nova_voice_connected(voice, want_voice);
+            voice_online = want_voice;
+        }
+        portENTER_CRITICAL(&press_lock);
+        press_allowed = connected && !pausing && atomic_load(&network_up) &&
+            !atomic_load(&pause_requested);
+        portEXIT_CRITICAL(&press_lock);
+        if (pressed && connected_before_step && connected && !pausing &&
+            atomic_load(&network_up) &&
+            !atomic_load(&pause_requested) && ticks_ms(NULL) - pressed <= 1000) {
+            nova_voice_press(voice);
+        }
+        if (!atomic_load(&pause_acknowledged)) {
+            nova_audio_end end;
+            (void)nova_audio_step(samples, &end);
+            if (!pausing && end != NOVA_AUDIO_END_NONE) {
+                nova_voice_end(voice, end == NOVA_AUDIO_END_HEARD);
+            }
+            if (pausing && !pause_delivery && nova_audio_idle()) {
+                suppress_audio = 1;
+                atomic_store(&pause_acknowledged, 1);
+            }
+        }
+        nova_voice_tick(voice);
+        if (!atomic_load(&pause_acknowledged) &&
+            nova_voice_status(voice)->state != NOVA_VOICE_LISTENING) {
+            nova_audio_mic(0);
+            nova_audio_end ignored;
+            (void)nova_audio_step(samples, &ignored);
+        }
+        link_state = nova_link_status(link, &reason, NULL, NULL);
+        crypto_session_set(link_state == NOVA_LINK_CONNECTED);
+        publish(link_state, reason);
+        uint64_t now = ticks_ms(NULL);
+        if (now - last_heap >= 60000) {
+            last_heap = now;
+            ESP_LOGI("nova-service", "stack=%u internal=%u psram=%u",
+                     (unsigned)uxTaskGetStackHighWaterMark(NULL),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        }
+        crypto_unlock();
+        vTaskDelay(1);
+    }
+}
+
+esp_err_t nova_service_init(void)
+{
+    if (task || snapshot_lock) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    snapshot_lock = xSemaphoreCreateMutex();
+    if (!snapshot_lock) {
+        return ESP_ERR_NO_MEM;
+    }
+    snapshot.link_state = NOVA_LINK_NETWORK_DOWN;
+    snapshot.voice_state = NOVA_VOICE_OFFLINE;
+    published = snapshot;
+    nova_link_config config = {0};
+    nova_net_fill(&config);
+    load_credentials = config.credentials;
+    release_credentials = config.release;
+    config.credentials = credentials;
+    config.message = message;
+    link = nova_link_new(&config);
+    nova_voice_config voice_config = {
+        voice_send, voice_mic, voice_play_start, voice_play_data, voice_play_end,
+        voice_play_stop, voice_changed, wall_ms, ticks_ms, random_bytes, NULL, node_id
+    };
+    voice = nova_voice_new(&voice_config);
+    if (!link || !voice) {
+        goto fail;
+    }
+    if (xTaskCreateWithCaps(service_task, "nova-service", 16384, NULL, 5, &task,
+                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+        task = NULL;
+        goto fail;
+    }
+    esp_err_t error = nova_audio_init(played, NULL);
+    if (error != ESP_OK) {
+        xTaskNotify(task, 2, eSetValueWithOverwrite);
+        task = NULL;
+        nova_voice_free(voice);
+        nova_link_free(link);
+        voice = NULL;
+        link = NULL;
+        vSemaphoreDelete(snapshot_lock);
+        snapshot_lock = NULL;
+        return error;
+    }
+    xTaskNotify(task, 1, eSetValueWithOverwrite);
+    return ESP_OK;
+
+fail:
+    nova_voice_free(voice);
+    nova_link_free(link);
+    voice = NULL;
+    link = NULL;
+    vSemaphoreDelete(snapshot_lock);
+    snapshot_lock = NULL;
+    return ESP_ERR_NO_MEM;
+}
+
+void nova_service_network(int up)
+{
+    atomic_store(&network_up, !!up);
+}
+
+void nova_service_bound(int bound)
+{
+    nova_net_set_bound(bound);
+    atomic_fetch_add(&bound_version, 1);
+}
+
+void nova_service_press(void)
+{
+    uint64_t now = ticks_ms(NULL);
+    portENTER_CRITICAL(&press_lock);
+    if (press_allowed && atomic_load(&network_up) && !atomic_load(&pause_requested)) {
+        press_time = now;
+        press_pending = 1;
+    }
+    portEXIT_CRITICAL(&press_lock);
+}
+
+void nova_service_pause(int on)
+{
+    atomic_store(&pause_requested, !!on);
+    if (!on) {
+        atomic_store(&pause_acknowledged, 0);
+    }
+}
+
+int nova_service_paused(void)
+{
+    return atomic_load(&pause_requested) && atomic_load(&pause_acknowledged);
+}
+
+void nova_service_get(nova_service_info *out)
+{
+    if (!out || !snapshot_lock) {
+        return;
+    }
+    xSemaphoreTake(snapshot_lock, portMAX_DELAY);
+    *out = snapshot;
+    xSemaphoreGive(snapshot_lock);
+}
