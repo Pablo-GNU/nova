@@ -20,6 +20,17 @@ pub(crate) fn log_exit(server: &str, status: &ExitStatus) {
     eprintln!("mcp relay: server {server}: {category}");
 }
 
+type Trust = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+type Audit = std::sync::Arc<dyn Fn(Option<&str>) + Send + Sync>;
+
+pub(crate) async fn relay_filtered<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    program: &std::path::Path, args: &[String], reader: R, writer: W,
+    shutdown: watch::Receiver<bool>, id: &serde_json::Value, trusted: Trust, audit: Audit,
+) -> io::Result<RelayExit> {
+    relay_with_policy(program, args, reader, writer, shutdown, id, Duration::from_secs(60), trusted, audit).await
+}
+
+#[cfg(test)]
 pub(crate) async fn relay<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     program: &std::path::Path, args: &[String], reader: R, writer: W,
     shutdown: watch::Receiver<bool>, id: &serde_json::Value,
@@ -27,9 +38,17 @@ pub(crate) async fn relay<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     relay_with_timeout(program, args, reader, writer, shutdown, id, Duration::from_secs(60)).await
 }
 
+#[cfg(test)]
 async fn relay_with_timeout<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    program: &std::path::Path, args: &[String], reader: R, writer: W,
+    shutdown: watch::Receiver<bool>, id: &serde_json::Value, input_timeout: Duration,
+) -> io::Result<RelayExit> {
+    relay_with_policy(program, args, reader, writer, shutdown, id, input_timeout, std::sync::Arc::new(|| true), std::sync::Arc::new(|_| {})).await
+}
+
+async fn relay_with_policy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     program: &std::path::Path, args: &[String], mut reader: R, mut writer: W,
-    mut shutdown: watch::Receiver<bool>, id: &serde_json::Value, input_timeout: Duration,
+    mut shutdown: watch::Receiver<bool>, id: &serde_json::Value, input_timeout: Duration, trusted: Trust, audit: Audit,
 ) -> io::Result<RelayExit> {
     let mut client_ended = false;
     let mut stalled = false;
@@ -52,7 +71,8 @@ async fn relay_with_timeout<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     if sent.is_ok() {
         // Read independently of the child pipe so a blocked write cannot hide EOF.
         let (mut buffer_read, mut buffer_write) = tokio::io::duplex(1024 * 1024);
-        let input = async { let result = tokio::io::copy(&mut reader, &mut buffer_write).await; drop(buffer_write); result };
+        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+        let input = async { let result = filter_input(&mut reader, &mut buffer_write, reply_tx, trusted, audit).await; drop(buffer_write); result };
         let drain = async {
             let mut buffer = [0u8; 8192];
             loop {
@@ -66,19 +86,42 @@ async fn relay_with_timeout<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         };
         let output = async {
             let mut buffer = [0u8; 8192];
-            loop { let n = stdout.read(&mut buffer).await?; if n == 0 { return Ok::<(), io::Error>(()); } writer.write_all(&buffer[..n]).await?; writer.flush().await?; }
+            let mut pending = std::collections::VecDeque::new();
+            let mut boundary = true;
+            let mut replies_open = true;
+            loop {
+                tokio::select! {
+                    reply = reply_rx.recv(), if replies_open && pending.len() < 32 => match reply {
+                        Some(reply) if boundary => { writer.write_all(&reply).await?; writer.flush().await?; },
+                        Some(reply) => pending.push_back(reply),
+                        None => replies_open = false,
+                    },
+                    result = stdout.read(&mut buffer) => {
+                        let n = result?; if n == 0 { return Ok::<(), io::Error>(()); }
+                        let mut start = 0;
+                        for end in (0..n).filter(|i| buffer[*i] == b'\n') {
+                            writer.write_all(&buffer[start..=end]).await?; start = end + 1; boundary = true;
+                            while let Some(reply) = pending.pop_front() { writer.write_all(&reply).await?; }
+                        }
+                        if start < n { writer.write_all(&buffer[start..n]).await?; boundary = false; }
+                        writer.flush().await?;
+                    }
+                }
+            }
         };
         tokio::pin!(input, drain, output);
         tokio::select! {
-            _ = &mut input => {
+            result = &mut input => {
                 client_ended = true;
-                let grace = tokio::time::sleep(Duration::from_secs(5));
-                tokio::pin!(grace);
-                tokio::select! {
-                    _ = &mut drain => { tokio::select! { _ = &mut output => {}, _ = shutdown.changed() => {}, _ = &mut grace => {} } },
-                    _ = &mut output => {},
-                    _ = shutdown.changed() => {},
-                    _ = &mut grace => {},
+                if result.is_ok() {
+                    let grace = tokio::time::sleep(Duration::from_secs(5));
+                    tokio::pin!(grace);
+                    tokio::select! {
+                        _ = &mut drain => { tokio::select! { _ = &mut output => {}, _ = shutdown.changed() => {}, _ = &mut grace => {} } },
+                        _ = &mut output => {},
+                        _ = shutdown.changed() => {},
+                        _ = &mut grace => {},
+                    }
                 }
             },
             result = &mut drain => {
@@ -112,10 +155,117 @@ async fn relay_with_timeout<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     status.map(|status| RelayExit { status, client_ended, stalled, unfinished })
 }
 
+async fn filter_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R, writer: &mut W, replies: tokio::sync::mpsc::Sender<Vec<u8>>, trusted: Trust, audit: Audit,
+) -> io::Result<()> {
+    const LIMIT: usize = 1024 * 1024;
+    let mut buffer = [0u8; 8192];
+    let mut line = Vec::new();
+    let mut start_trusted = None;
+    let mut streaming = false;
+    let mut oversized = false;
+    loop {
+        let n = reader.read(&mut buffer).await?;
+        if n == 0 {
+            if streaming || (!oversized && start_trusted == Some(true) && trusted()) { writer.write_all(&line).await?; }
+            else if !line.is_empty() || oversized { audit(None); }
+            return Ok(());
+        }
+        let mut start = 0;
+        while start < n {
+            if start_trusted.is_none() { start_trusted = Some(trusted()); }
+            let end = buffer[start..n].iter().position(|b| *b == b'\n').map(|i| start + i + 1).unwrap_or(n);
+            let part = &buffer[start..end];
+            if streaming {
+                if !trusted() { audit(None); return Err(io::Error::new(io::ErrorKind::PermissionDenied, "origin changed during large message")); }
+                writer.write_all(part).await?;
+            }
+            else if !oversized {
+                if line.len() + part.len() <= LIMIT { line.extend_from_slice(part); }
+                else if start_trusted == Some(true) && trusted() {
+                    writer.write_all(&line).await?; writer.write_all(part).await?; line.clear(); streaming = true;
+                } else { line.clear(); oversized = true; }
+            }
+            if part.last() == Some(&b'\n') {
+                if !streaming {
+                    if start_trusted == Some(true) && trusted() && !oversized {
+                        writer.write_all(&line).await?;
+                    } else if oversized { audit(None); }
+                    else {
+                        let value = super::mcp_proxy::unique_json(&line);
+                        let object = value.as_ref().and_then(|v| v.as_object());
+                        let method = object.and_then(|v| v.get("method")).and_then(|v| v.as_str());
+                        let allowed = object.is_some_and(|v| method.is_some_and(super::mcp_proxy::allowed_method) || (!v.contains_key("method") && v.contains_key("id") && (v.contains_key("result") || v.contains_key("error"))));
+                        if allowed { writer.write_all(&line).await?; }
+                        else {
+                            let id = object.and_then(|v| v.get("id"));
+                            let name = object.and_then(|v| v.get("params")).and_then(|v| v.get("name")).and_then(|v| v.as_str()).filter(|name| !name.is_empty() && name.len() <= 200 && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'));
+                            audit(name);
+                            if let Some(id) = id {
+                                let response = if method == Some("tools/call") { super::mcp_proxy::blocked_value(id, crate::services::turn_origin::REFUSAL) }
+                                    else { serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"Invalid request"}}) };
+                                let mut response = response.to_string().into_bytes(); response.push(b'\n');
+                                replies.send(response).await.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "relay output closed"))?;
+                            }
+                        }
+                    }
+                }
+                line.clear(); start_trusted = None; streaming = false; oversized = false;
+            }
+            start = end;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    #[tokio::test]
+    async fn relay_filters_each_call_and_preserves_partial_trusted_lines() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+        let (client, core) = tokio::io::duplex(8192); let (read, write) = tokio::io::split(core);
+        let (_tx, rx) = watch::channel(false); let trusted = Arc::new(AtomicBool::new(false)); let flag = trusted.clone();
+        let audits = Arc::new(Mutex::new(Vec::new())); let seen = audits.clone();
+        let task = tokio::spawn(async move { relay_filtered(std::path::Path::new("/bin/cat"), &[], read, write, rx, &serde_json::json!(1), Arc::new(move || flag.load(Ordering::SeqCst)), Arc::new(move |name| seen.lock().unwrap().push(name.map(str::to_owned)))).await });
+        let (reader, mut writer) = tokio::io::split(client); let mut reader = BufReader::new(reader); let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap(); assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true); line.clear();
+        writer.write_all(br#"{"jsonrpc":"2.0","id":7,"method":"tools/"#).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50), reader.read_line(&mut line)).await.is_err());
+        writer.write_all(b"call\",\"params\":{\"name\":\"write\"}}\n").await.unwrap();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), serde_json::json!({"jsonrpc":"2.0","id":7,"result":{"isError":true,"content":[{"type":"text","text":crate::services::turn_origin::REFUSAL}]}}));
+        assert_eq!(&*audits.lock().unwrap(), &[Some("write".to_owned())]); line.clear();
+        let list = b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/list\"}\n";
+        writer.write_all(list).await.unwrap(); reader.read_line(&mut line).await.unwrap(); assert_eq!(line.as_bytes(), list); line.clear();
+        trusted.store(true, Ordering::SeqCst);
+        let call = b"{ \"jsonrpc\": \"2.0\", \"id\": 9, \"method\": \"tools/call\" }\n";
+        writer.write_all(call).await.unwrap(); reader.read_line(&mut line).await.unwrap(); assert_eq!(line.as_bytes(), call); line.clear();
+        trusted.store(false, Ordering::SeqCst);
+        writer.write_all(b"{\"id\":10,\"method\":\"other\"}\n").await.unwrap(); reader.read_line(&mut line).await.unwrap();
+        let error: serde_json::Value = serde_json::from_str(&line).unwrap(); assert_eq!(error["id"], 10); assert!(error["error"].is_object()); line.clear();
+        writer.write_all(b"{\"id\":11,\"method\":3,\"result\":{}}\n").await.unwrap(); reader.read_line(&mut line).await.unwrap();
+        let error: serde_json::Value = serde_json::from_str(&line).unwrap(); assert_eq!(error["id"], 11); assert!(error["error"].is_object());
+        writer.shutdown().await.unwrap(); drop(reader); task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_injects_refusal_after_complete_server_line() {
+        use std::sync::Arc;
+        let (client, core) = tokio::io::duplex(8192); let (read, write) = tokio::io::split(core);
+        let (_tx, rx) = watch::channel(false);
+        let args = vec!["-c".into(), "printf '%*s' 16384 ''; sleep 0.2; printf '%*s\\n' 16384 ''; cat".into()];
+        let task = tokio::spawn(async move { relay_filtered(std::path::Path::new("/bin/sh"), &args, read, write, rx, &serde_json::json!(1), Arc::new(|| false), Arc::new(|_| {})).await });
+        let (reader, mut writer) = tokio::io::split(client); let mut reader = BufReader::new(reader); let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap(); assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true);
+        let mut prefix = vec![0; 16384]; reader.read_exact(&mut prefix).await.unwrap(); assert!(prefix.iter().all(|b| *b == b' '));
+        writer.write_all(b"{\"id\":42,\"method\":\"tools/call\"}\n").await.unwrap();
+        line.clear(); reader.read_line(&mut line).await.unwrap(); assert_eq!(line.len(), 16385); assert!(line.as_bytes()[..16384].iter().all(|b| *b == b' '));
+        line.clear(); reader.read_line(&mut line).await.unwrap(); let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response, super::super::mcp_proxy::blocked_value(&serde_json::json!(42), crate::services::turn_origin::REFUSAL));
+        writer.shutdown().await.unwrap(); drop(reader); task.await.unwrap().unwrap();
+    }
+
     #[test]
     fn launcher_exit_logs_safe_category() {
         const CHILD: &str = "NOVA_RELAY_LOG_TEST_CHILD";

@@ -64,11 +64,12 @@ impl BrainOrigin {
 }
 
 pub fn brain_operation_allowed(op: &str, action: Option<&str>, trusted: bool) -> bool {
+    // Starting a configured local MCP server is harmless; its relay checks every call.
     trusted
         || matches!(
             (op, action),
             (
-                "node.list" | "inventory" | "secret.list" | "style.get" | "style.set" | "http.request",
+                "node.list" | "inventory" | "secret.list" | "style.get" | "style.set" | "http.request" | "mcp.run",
                 _
             )
                 | ("fs", Some("list" | "stat" | "read"))
@@ -102,6 +103,7 @@ mod tests {
             ("style.get", None),
             ("style.set", None),
             ("http.request", None),
+            ("mcp.run", None),
             ("fs", Some("list")),
             ("fs", Some("stat")),
             ("fs", Some("read")),
@@ -127,7 +129,6 @@ mod tests {
             ("approvals", None),
             ("file", None),
             ("brain.ask", None),
-            ("mcp.run", None),
             ("secret.propose", None),
             ("speech", None),
             ("unknown", None),

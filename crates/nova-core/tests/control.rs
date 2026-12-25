@@ -5122,6 +5122,7 @@ async fn approving_control_turn_keeps_brain_socket_behaviour() {
         node.send(&reply).await.unwrap(); assert_eq!(open.await.unwrap(), json!({"id":1,"ok":true,"result":{"session":"s"}}));
         for request in [json!({"id":2,"op":"email","action":"send_request","actor":"mcp"}), json!({"id":3,"op":"file","action":"send","actor":"mcp"}), json!({"id":4,"op":"desktop","action":"open","node":"missing","actor":"mcp"}), json!({"id":5,"op":"secret.propose","kind":"destination","actor":"mcp"})] {
             let brain = desktop_call(&brain_socket, request.clone()).await;
+            assert_ne!(brain["error"]["message"], "Desde este dispositivo no puedo hacer eso. Pídemelo desde el móvil o el PC.", "{request}: {brain}");
             let full = desktop_call(&full_socket, request).await;
             assert_eq!(brain, full);
         }

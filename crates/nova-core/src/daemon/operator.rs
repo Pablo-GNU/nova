@@ -396,7 +396,11 @@ pub(super) mod server {
                         match (executable, args) {
                             (Ok(executable), Ok(args)) => {
                                 if let Ok(guard)=shared.lock() { record_local_secret_usage(&guard.0,&state_dir,&server_view); }
-                                match super::super::mcp_relay::relay(&executable, &args, &mut reader, &mut writer, shutdown.clone(), &id).await {
+                                let watch = brain.clone(); let client_override = brain_override.clone();
+                                let trusted = Arc::new(move || matches!(access, Access::Full) || client_override.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| watch.borrow().clone()).is_some_and(|client| client.effective_origin().trusted));
+                                let audit_shared = shared.clone();
+                                let audit = Arc::new(move |name: Option<&str>| super::super::serve::audit_mcp_blocked(&audit_shared, name));
+                                match super::super::mcp_relay::relay_filtered(&executable, &args, &mut reader, &mut writer, shutdown.clone(), &id, trusted, audit).await {
                                     Ok(result) => super::super::mcp_relay::log_result(&server_view.id, &result),
                                     Err(_) => eprintln!("mcp relay: server {}: spawn failed", server_view.id),
                                 }

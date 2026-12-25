@@ -71,7 +71,7 @@ fn fixed(status: StatusCode, message: &'static str) -> Response<ProxyBody> {
 fn fail(id: &str, reason: &'static str, status: StatusCode) -> Response<ProxyBody> {
     eprintln!("mcp proxy {id}: {reason}"); fixed(status, reason)
 }
-fn unique_json(bytes: &[u8]) -> Option<serde_json::Value> {
+pub(crate) fn unique_json(bytes: &[u8]) -> Option<serde_json::Value> {
     use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
     struct Unique(serde_json::Value);
     impl<'de> Deserialize<'de> for Unique {
@@ -105,8 +105,16 @@ fn blocked_call(id: &serde_json::Value, name: &str, args: &serde_json::Value) ->
     blocked_response(id, &text)
 }
 
+pub(crate) fn blocked_value(id: &serde_json::Value, text: &str) -> serde_json::Value {
+    serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"isError":true,"content":[{"type":"text","text":text}]}})
+}
+
+pub(crate) fn allowed_method(method: &str) -> bool {
+    method.starts_with("notifications/") || matches!(method, "initialize" | "ping" | "tools/list" | "resources/list" | "resources/templates/list" | "resources/read" | "prompts/list" | "prompts/get" | "logging/setLevel" | "completion/complete")
+}
+
 fn blocked_response(id: &serde_json::Value, text: &str) -> Response<ProxyBody> {
-    let body = serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"isError":true,"content":[{"type":"text","text":text}]}}).to_string();
+    let body = blocked_value(id, text).to_string();
     Response::builder().status(StatusCode::OK).header(hyper::header::CONTENT_TYPE, "application/json").body(Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed_unsync()).unwrap()
 }
 
@@ -183,7 +191,7 @@ async fn handle_inner(req: Request<Incoming>, ctx: Arc<Ctx>) -> Response<ProxyBo
                     return if untrusted_user { blocked_response(id, crate::services::turn_origin::REFUSAL) } else { blocked_call(id, name, args) };
                 }
             }
-            Some(serde_json::Value::String(method)) if method.starts_with("notifications/") || matches!(method.as_str(), "initialize" | "ping" | "tools/list" | "resources/list" | "resources/templates/list" | "resources/read" | "prompts/list" | "prompts/get" | "logging/setLevel" | "completion/complete") => (),
+            Some(serde_json::Value::String(method)) if allowed_method(method) => (),
             _ => { audit_untrusted(); return fixed(StatusCode::FORBIDDEN, "method refused"); },
         }
         Full::new(bytes).map_err(|never| match never {}).boxed_unsync()

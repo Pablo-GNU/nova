@@ -774,12 +774,7 @@ async fn start_with_hello_policy_and_announcements(
                 let (resolution,usage)=&mut *failures;
                 let mut upstream = proxy_resolve(&guard.0,&proxy_dir,id,resolution,usage)?;
                 let shared = proxy_shared.clone();
-                upstream.audit_blocked = Some(Arc::new(move |name| {
-                    if let Ok(guard) = shared.lock() {
-                        let params = name.map(|name| serde_json::json!({"name":name})).unwrap_or_else(|| serde_json::json!({}));
-                        if guard.0.append_audit(&storage::NewAuditEntry { ts: now(), actor: "mcp".into(), action: "mcp.blocked".into(), target_node: None, params_json: params.to_string(), outcome: "denied".into() }).is_err() { eprintln!("mcp proxy: could not audit blocked call"); }
-                    } else { eprintln!("mcp proxy: could not audit blocked call"); }
-                }));
+                upstream.audit_blocked = Some(Arc::new(move |name| audit_mcp_blocked(&shared, name)));
                 Some(upstream)
             });
             let proxy_brain = brain_sources.clone();
@@ -1222,6 +1217,13 @@ type SharedState = (
     mpsc::Sender<crate::services::announcer::ConvEvent>,
 );
 pub(crate) type Shared = Arc<Mutex<SharedState>>;
+
+pub(crate) fn audit_mcp_blocked(shared: &Shared, name: Option<&str>) {
+    if let Ok(guard) = shared.lock() {
+        let params = name.map(|name| serde_json::json!({"name":name})).unwrap_or_else(|| serde_json::json!({}));
+        if guard.0.append_audit(&storage::NewAuditEntry { ts: now(), actor: "mcp".into(), action: "mcp.blocked".into(), target_node: None, params_json: params.to_string(), outcome: "denied".into() }).is_err() { eprintln!("mcp: could not audit blocked call"); }
+    } else { eprintln!("mcp: could not audit blocked call"); }
+}
 
 pub(crate) fn style_get(shared: &Shared) -> nova_proto::StyleAvatar {
     let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
