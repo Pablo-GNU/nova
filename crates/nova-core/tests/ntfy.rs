@@ -58,6 +58,50 @@ fn item(kind: &str, session: &str, detail: &str) -> Attention {
 }
 
 #[tokio::test]
+async fn quiet_permission_is_silent() {
+    use nova_core::storage::{Node, NodeStatus, Role};
+    const CHILD: &str = "NOVA_TEST_NTFY_QUIET_PERMISSION";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "quiet_permission_is_silent", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
+    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private");
+    std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    store.insert_node(&Node {
+        id: "phone".into(), display_name: "phone".into(), parent_id: None, os: "ios".into(),
+        user: "user".into(), host: "host".into(), fingerprint: "phone".into(),
+        role: Role::Control, status: NodeStatus::Online, bound_at: 0, last_seen: None,
+        client_version: None, inventory_json: None,
+    }).unwrap();
+    store.set_setting("quiet.config", &serde_json::json!({
+        "revision": 1,
+        "config": {"version": 1, "schedules": [], "manual": [
+            {"target": "all", "on": true}
+        ], "skips": []}
+    }).to_string()).unwrap();
+    store.upsert_attention(&item("needs_you", "nova.desktop:42", "allow?")).unwrap();
+    let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() })
+        .await.unwrap();
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await.unwrap().unwrap();
+    let request = read_request(&mut socket).await;
+    assert!(request.contains("priority: min"), "{request}");
+    assert!(!request.contains("tags:"), "{request}");
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn secret_proposal_publishes_title_without_private_url() {
     if std::env::var_os("NOVA_TEST_NTFY_SECRET_CHILD").is_none() {
         let output=Command::new(std::env::current_exe().unwrap()).args(["--exact","secret_proposal_publishes_title_without_private_url","--nocapture"]).env("NOVA_TEST_NTFY_SECRET_CHILD","1").output().unwrap();

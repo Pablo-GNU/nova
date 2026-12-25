@@ -1,5 +1,5 @@
 //! Optional, isolated HTTP publisher for control attention items.
-use crate::{daemon::serve::Shared, storage::Attention};
+use crate::{daemon::serve::Shared, storage::{Attention, Store}};
 use std::{collections::{HashMap, HashSet}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, sync::watch, task::JoinSet};
 
@@ -15,6 +15,26 @@ impl Config {
         if !values[2].bytes().all(|b| (33..=126).contains(&b)) { return Err("invalid NOVA_NTFY_TOKEN"); }
         Ok(Some(Self { host: host.into(), topic: values[1].clone(), token: values[2].clone() }))
     }
+}
+
+fn is_permission(item: &Attention) -> bool {
+    let session = &item.session;
+    (session.starts_with("nova.action.") && !session.starts_with("nova.action.outcome."))
+        || session.starts_with("nova.desktop:")
+        || session.starts_with("nova.secret.confirm:")
+        || session.starts_with("nova.schedule.confirm:")
+}
+
+fn phones_quiet(store: &Store, now: chrono::DateTime<chrono_tz::Tz>) -> bool {
+    let Ok(nodes) = store.list_nodes() else {
+        return false;
+    };
+    let phones: Vec<_> = nodes.iter().filter(|node| {
+        crate::daemon::quiet_ops::kind_of(node) == Some(crate::services::quiet::Kind::Phone)
+    }).collect();
+    !phones.is_empty() && phones.iter().all(|node| {
+        crate::daemon::quiet_ops::is_quiet(store, &node.id, now)
+    })
 }
 
 fn event_key(item: &Attention) -> String {
@@ -101,7 +121,15 @@ async fn publish(shared: Shared, config: std::sync::Arc<Config>, id: i64, key: &
     let delays = [1, 2, 5, 15, 30, 60];
     for attempt in 0..=delays.len() {
         let Some(item) = current(&shared, id, key) else { return false };
-        let result = tokio::select! { _ = stop.changed() => return false, result = tokio::time::timeout(Duration::from_secs(5), send(&config, &item)) => result };
+        let now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
+        let silent = is_permission(&item) && shared.lock().ok()
+            .is_some_and(|guard| phones_quiet(&guard.0, now));
+        let result = tokio::select! {
+            _ = stop.changed() => return false,
+            result = tokio::time::timeout(Duration::from_secs(5), send(&config, &item, silent)) => {
+                result
+            }
+        };
         if matches!(result, Ok(Ok(()))) {
             match shared.lock() { Ok(g) => if let Err(e) = g.0.set_setting(key, "1") { eprintln!("ntfy persist attention {id}: {e}"); }, Err(e) => eprintln!("ntfy lock: {e}") }
             return false;
@@ -112,14 +140,21 @@ async fn publish(shared: Shared, config: std::sync::Arc<Config>, id: i64, key: &
     false
 }
 
-async fn send(config: &Config, item: &Attention) -> std::io::Result<()> {
+async fn send(config: &Config, item: &Attention, silent: bool) -> std::io::Result<()> {
     let address = if config.host.contains(':') { config.host.clone() } else { format!("{}:80", config.host) };
     let mut stream = TcpStream::connect(address).await?;
     let title: String = item.node.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let text = if crate::daemon::secret_proposals::is_proposal(&item.session) { item.title.as_str() } else { item.detail.as_deref().filter(|s| !s.is_empty()).or_else(|| if item.title.is_empty() { None } else { Some(item.title.as_str()) }).unwrap_or("Pregunta no disponible") };
     let body: String = text.chars().take(300).collect();
     let (priority, tags) = if item.kind == "needs_you" { ("high", "question") } else if item.kind == "failed" { ("default", "x") } else { ("default", "white_check_mark") };
-    let request = format!("POST /{} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nTitle: Nova · {}\r\nPriority: {}\r\nTags: {}\r\nClick: nova://notifications\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", config.topic, config.host, config.token, title, priority, tags, body.len(), body);
+    let priority = if silent { "min" } else { priority };
+    let tags = if silent { String::new() } else { format!("Tags: {tags}\r\n") };
+    let request = format!(
+        concat!("POST /{} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n",
+            "Title: Nova · {}\r\nPriority: {}\r\n{}Click: nova://notifications\r\n",
+            "Content-Length: {}\r\nConnection: close\r\n\r\n{}"),
+        config.topic, config.host, config.token, title, priority, tags, body.len(), body,
+    );
     stream.write_all(request.as_bytes()).await?;
     let mut response = Vec::new();
     loop {
