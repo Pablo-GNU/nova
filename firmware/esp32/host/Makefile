@@ -24,7 +24,7 @@ BOARD_TLS = internal wolfio keys ssl ocsp tls tls13
 BOARD_OBJECTS = $(addprefix $(BOARD_DIR)/crypt_,$(addsuffix .o,$(BOARD_CRYPT))) \
 	$(addprefix $(BOARD_DIR)/tls_,$(addsuffix .o,$(BOARD_TLS))) $(BOARD_DIR)/marker.o
 BOARD_LIB = $(BOARD_DIR)/libwolfssl_board.so
-BOARD_TESTS = $(addprefix $(BOARD_DIR)/test_,bundle server_cert identity pair_tls session_tls)
+BOARD_TESTS = $(addprefix $(BOARD_DIR)/test_,bundle renewal_reply server_cert identity pair_tls session_tls)
 
 # Only the host's 64-bit GMULT branch uses potentially unaligned word64 loads;
 # ESP32 uses the 32-bit branch. Keep all other checks enabled for this object.
@@ -48,6 +48,9 @@ $(BOARD_LIB): $(BOARD_OBJECTS)
 	$(CC) -shared -fsanitize=address,undefined -Wl,-soname,libwolfssl_board.so $^ -o $@
 
 $(BOARD_DIR)/test_bundle: test_bundle.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c board_guard.c $(BOARD_LIB)
+	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) $(filter %.c,$^) $(BOARD_LIB) -Wl,-rpath,$(abspath $(BOARD_DIR)) -lm -o $@
+
+$(BOARD_DIR)/test_renewal_reply: test_renewal_reply.c ../components/nova/renewal_reply.c ../components/nova/pairing.c ../components/nova/identity.c ../components/nova/proto.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c board_guard.c $(BOARD_LIB)
 	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) $(filter %.c,$^) $(BOARD_LIB) -Wl,-rpath,$(abspath $(BOARD_DIR)) -lm -o $@
 
 $(BOARD_DIR)/test_server_cert: test_server_cert.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c board_guard.c $(BOARD_LIB)
@@ -89,6 +92,7 @@ test-board-config: $(BOARD_TESTS) $(BOARD_DIR)/voice_peer $(BOARD_DIR)/link_peer
 	UBSAN_OPTIONS=halt_on_error=1 ./build/test_endpoint
 	UBSAN_OPTIONS=halt_on_error=1 ./$(BOARD_DIR)/test_link
 	UBSAN_OPTIONS=halt_on_error=1 ./$(BOARD_DIR)/test_bundle
+	UBSAN_OPTIONS=halt_on_error=1 ./$(BOARD_DIR)/test_renewal_reply
 	UBSAN_OPTIONS=halt_on_error=1 ./$(BOARD_DIR)/test_server_cert
 	UBSAN_OPTIONS=halt_on_error=1 ./$(BOARD_DIR)/test_identity
 	UBSAN_OPTIONS=halt_on_error=1 ./$(BOARD_DIR)/test_pair_tls
@@ -99,7 +103,8 @@ test-board-config: $(BOARD_TESTS) $(BOARD_DIR)/voice_peer $(BOARD_DIR)/link_peer
 	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin link
 	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin voice
 
-test: build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+test: build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+	./build/test_renewal_reply
 	./build/test_renewal
 	./build/test_voice
 	./build/test_endpoint
@@ -113,6 +118,11 @@ test: build/test_renewal build/test_voice build/test_endpoint build/test_link bu
 	./build/test_pair_tls
 	./build/test_ws
 	./build/test_server_cert
+
+build/test_renewal_reply: test_renewal_reply.c ../components/nova/renewal_reply.c ../components/nova/pairing.c ../components/nova/identity.c ../components/nova/proto.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c build/bundle-cases.txt
+	mkdir -p build
+	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $(filter %.c,$^) \
+		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
 
 build/test_renewal: test_renewal.c ../components/nova/renewal.c ../components/nova/include/nova/renewal.h
 	mkdir -p build
