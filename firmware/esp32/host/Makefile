@@ -111,6 +111,10 @@ test-board-config: $(BOARD_DIR)/renew_peer $(BOARD_TESTS) $(BOARD_DIR)/voice_pee
 	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin link
 	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin voice
 
+build/test_mic_level: test_mic_level.c ../components/board/mic_level.c ../components/board/mic_level.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -I../components/board $(filter %.c,$^) -lm -o $@
+
 build/test_comic_status: test_comic_status.c ../components/ui/comic_status.c ../components/ui/include/ui/comic_status.h
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) -I../components/ui/include $(filter %.c,$^) -o $@
@@ -119,7 +123,8 @@ build/test_date_text: test_date_text.c ../components/ui/date_text.c ../component
 	mkdir -p build
 	$(CC) $(CFLAGS) -I../components/ui/include $(filter %.c,$^) -o $@
 
-test: build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+test: build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+	./build/test_mic_level
 	./build/test_comic_status
 	./build/test_date_text
 	./build/test_renewer

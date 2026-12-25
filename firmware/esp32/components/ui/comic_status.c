@@ -19,12 +19,11 @@ comic_status comic_status_map(const comic_status_input *in)
         }
         return (comic_status){COMIC_IDLE, in->notice_text, 1};
     case NOVA_VOICE_LISTENING:
-        return (comic_status){in->follow_up ? COMIC_FOLLOW_UP : COMIC_LISTENING, NULL,
-                              !in->muted};
+        return (comic_status){in->follow_up ? COMIC_FOLLOW_UP : COMIC_LISTENING, NULL, 1};
     case NOVA_VOICE_THINKING:
-        return (comic_status){COMIC_THINKING, NULL, !in->muted};
+        return (comic_status){COMIC_THINKING, NULL, 1};
     case NOVA_VOICE_SPEAKING:
-        return (comic_status){COMIC_SPEAKING, NULL, !in->muted};
+        return (comic_status){COMIC_SPEAKING, NULL, 1};
     default:
         return (comic_status){COMIC_OFFLINE, NULL, 0};
     }

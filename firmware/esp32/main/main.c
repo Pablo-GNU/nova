@@ -266,7 +266,8 @@ static void handle_voice_button(app_state *app, voice_button button, uint64_t no
     } else if (button == VOICE_BUTTON_ACTION) {
         if (test_visible(app)) {
             audio_test_cancel();
-        } else if (service_started && !app->muted && app->voice_status.accepts_press) {
+        } else if (service_started && app->voice_status.accepts_press &&
+                   (!app->muted || app->voice_info.voice_state != NOVA_VOICE_IDLE)) {
             nova_service_press();
         }
     }
@@ -420,7 +421,7 @@ static void draw_screen(ui_canvas *canvas, const app_state *app, uint64_t now, u
         }
         voice_view_draw(canvas, &view);
     } else if (screen == SCREEN_WIFI) {
-        wifi_view_draw(canvas, &app->setup, tick);
+        wifi_view_draw_themed(canvas, &app->setup, tick, app->gentleman);
     } else if (screen == SCREEN_IDLE) {
         if (app->screen.network) {
             idle_view_draw(canvas, app->policy.saved.ssid, app->policy.saved.ssid_len);

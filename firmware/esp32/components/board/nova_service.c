@@ -1,6 +1,5 @@
 #include "nova_service.h"
 
-#include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +14,7 @@
 #include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "mic_level.h"
 #include "nova_audio.h"
 #include "nova_net.h"
 #include "renewal.h"
@@ -133,20 +133,8 @@ static void played(void *ctx, uint32_t stream, int ok)
 static void samples(void *ctx, const int16_t *data, size_t count)
 {
     (void)ctx;
-    uint64_t energy = 0;
-    for (size_t i = 0; i < count; i++) {
-        int32_t sample = data[i];
-        energy += (uint64_t)(sample * sample);
-    }
-    unsigned level = count ? (unsigned)(sqrt((double)energy / count) * 100.0 / 8192.0) : 0;
-    if (level > 100) {
-        level = 100;
-    }
     unsigned previous = atomic_load(&mic_level);
-    if (level < previous) {
-        level = (previous * 7 + level) / 8;
-    }
-    atomic_store(&mic_level, level);
+    atomic_store(&mic_level, mic_level_update(data, count, previous));
     nova_voice_mic(voice, data, count);
 }
 
@@ -305,11 +293,13 @@ static void service_task(void *arg)
         }
         portENTER_CRITICAL(&press_lock);
         press_allowed = connected && !pausing && atomic_load(&network_up) &&
-            !atomic_load(&pause_requested) && !atomic_load(&mute_requested);
+            !atomic_load(&pause_requested) &&
+            (!atomic_load(&mute_requested) || nova_voice_status(voice)->state != NOVA_VOICE_IDLE);
         portEXIT_CRITICAL(&press_lock);
         if (pressed && connected_before_step && connected && !pausing &&
             atomic_load(&network_up) &&
-            !atomic_load(&pause_requested) && !atomic_load(&mute_requested) &&
+            !atomic_load(&pause_requested) &&
+            (!atomic_load(&mute_requested) || nova_voice_status(voice)->state != NOVA_VOICE_IDLE) &&
             ticks_ms(NULL) - pressed <= 1000) {
             nova_voice_press(voice);
         }
