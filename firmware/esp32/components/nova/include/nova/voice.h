@@ -1,0 +1,60 @@
+#ifndef NOVA_VOICE_H
+#define NOVA_VOICE_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "nova/parse.h"
+
+typedef enum {
+    NOVA_VOICE_OFFLINE,
+    NOVA_VOICE_IDLE,
+    NOVA_VOICE_LISTENING,
+    NOVA_VOICE_THINKING,
+    NOVA_VOICE_SPEAKING
+} nova_voice_state;
+
+typedef enum {
+    NOVA_VOICE_REASON_NONE,
+    NOVA_VOICE_REASON_REJECTED,
+    NOVA_VOICE_REASON_NOTHING_HEARD,
+    NOVA_VOICE_REASON_TIMEOUT,
+    NOVA_VOICE_REASON_CORE_ERROR,
+    NOVA_VOICE_REASON_CONNECTION_LOST
+} nova_voice_reason;
+
+typedef struct {
+    int (*send)(void *, int, const uint8_t *, size_t);
+    void (*mic)(void *, int);
+    void (*play_start)(void *, uint32_t);
+    void (*play)(void *, const int16_t *, size_t);
+    void (*play_end)(void *);
+    void (*play_stop)(void *);
+    void (*changed)(void *);
+    uint64_t (*now)(void *);
+    uint64_t (*ticks_ms)(void *);
+    int (*random)(void *, uint8_t *, size_t);
+    void *ctx;
+    const char *node;
+} nova_voice_config;
+
+typedef struct nova_voice nova_voice;
+
+typedef struct {
+    nova_voice_state state;
+    nova_voice_reason reason;
+    char transcript[NOVA_TEXT_SIZE];
+    char reply[NOVA_TEXT_SIZE];
+} nova_voice_info;
+
+nova_voice *nova_voice_new(const nova_voice_config *config);
+void nova_voice_free(nova_voice *voice);
+void nova_voice_connected(nova_voice *voice, int up);
+void nova_voice_press(nova_voice *voice);
+/* This callback never sends; deferred replies are sent by nova_voice_tick. */
+void nova_voice_message(nova_voice *voice, int type, const uint8_t *data, size_t len);
+void nova_voice_mic(nova_voice *voice, const int16_t *samples, size_t count);
+void nova_voice_end(nova_voice *voice, int heard);
+void nova_voice_tick(nova_voice *voice);
+const nova_voice_info *nova_voice_status(const nova_voice *voice);
+
+#endif

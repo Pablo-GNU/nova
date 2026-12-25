@@ -59,6 +59,10 @@ $(BOARD_DIR)/test_identity: test_identity.c ../components/nova/identity.c board_
 $(BOARD_DIR)/test_pair_tls: test_pair_tls.c ../components/nova/pair_tls.c ../components/nova/tls_profile.c ../components/nova/pairing.c ../components/nova/identity.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c board_guard.c $(BOARD_LIB)
 	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) $(filter %.c,$^) $(BOARD_LIB) -Wl,-rpath,$(abspath $(BOARD_DIR)) -lm -o $@
 
+$(BOARD_DIR)/test_link: test_link.c ../components/nova/link.c ../components/nova/proto.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c Makefile
+	mkdir -p $(BOARD_DIR)
+	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) -DNOVA_LINK_TEST_ALLOC $(filter %.c,$^) -Wl,--wrap=calloc -lm -o $@
+
 $(BOARD_DIR)/test_session_tls: test_session_tls.c ../components/nova/session_tls.c ../components/nova/ws.c ../components/nova/identity.c ../components/nova/tls_profile.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c board_guard.c $(BOARD_LIB)
 	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) $(filter %.c,$^) $(BOARD_LIB) -Wl,-rpath,$(abspath $(BOARD_DIR)) -lm -o $@
 
@@ -74,10 +78,12 @@ $(BOARD_DIR)/pairing_peer: pairing_peer.c ../components/nova/pairing.c ../compon
 $(BOARD_DIR)/pair_server: pair_server.c ../components/nova/pair_tls.c ../components/nova/tls_profile.c ../components/nova/pairing.c ../components/nova/identity.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c board_guard.c $(BOARD_LIB)
 	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) -DNOVA_PAIR_STEP_MS=1400 -DNOVA_PAIR_TOTAL_MS=2000 -DNOVA_PAIR_TEST_HOOKS $(filter %.c,$^) $(BOARD_LIB) -Wl,-rpath,$(abspath $(BOARD_DIR)) -lm -o $@
 
-test-board-config: $(BOARD_TESTS) $(BOARD_DIR)/link_peer $(BOARD_DIR)/session_peer $(BOARD_DIR)/pairing_peer $(BOARD_DIR)/pair_server build/bundle-cases.txt build/server-cert-cases.txt
+test-board-config: $(BOARD_TESTS) $(BOARD_DIR)/link_peer $(BOARD_DIR)/session_peer $(BOARD_DIR)/pairing_peer $(BOARD_DIR)/pair_server build/bundle-cases.txt build/server-cert-cases.txt build/test_voice $(BOARD_DIR)/test_link
 	@for bin in session pairing pair_tls; do if NOVA_TEST_PEER_DIR=$(BOARD_DIR)/missing cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin $$bin >$(BOARD_DIR)/missing-peer.log 2>&1; then echo "$$bin ignored peer directory"; exit 1; elif ! grep -q 'No such file or directory' $(BOARD_DIR)/missing-peer.log; then echo "$$bin peer rejection had wrong cause"; exit 1; else echo "$$bin rejected missing peer directory"; fi; done
 	@if printf '#include <wolfssl/options.h>\n' | $(CC) $(BOARD_FLAGS) -I$(WOLFSSL_BUILD) -x c -fsyntax-only - >$(BOARD_DIR)/wrong-options.log 2>&1; then echo 'wrong options accepted'; exit 1; elif ! grep -q 'attempt to use poisoned "WOLFSSL_OPTIONS_H"' $(BOARD_DIR)/wrong-options.log; then echo 'options rejection had wrong cause'; exit 1; else echo 'host options header rejected'; fi
 	@if printf 'int main(void) { return 0; }\n' | $(CC) -x c - -x none board_guard.c -L$(WOLFSSL_BUILD) -lwolfssl -o $(BOARD_DIR)/wrong-library >$(BOARD_DIR)/wrong-library.log 2>&1; then echo 'wrong library accepted'; exit 1; elif ! grep -q 'undefined reference to.*nova_board_wolfssl_marker' $(BOARD_DIR)/wrong-library.log; then echo 'library rejection had wrong cause'; exit 1; else echo 'host wolfSSL library rejected'; fi
+	UBSAN_OPTIONS=halt_on_error=1 ./build/test_voice
+	UBSAN_OPTIONS=halt_on_error=1 ./$(BOARD_DIR)/test_link
 	UBSAN_OPTIONS=halt_on_error=1 ./$(BOARD_DIR)/test_bundle
 	UBSAN_OPTIONS=halt_on_error=1 ./$(BOARD_DIR)/test_server_cert
 	UBSAN_OPTIONS=halt_on_error=1 ./$(BOARD_DIR)/test_identity
@@ -88,7 +94,8 @@ test-board-config: $(BOARD_TESTS) $(BOARD_DIR)/link_peer $(BOARD_DIR)/session_pe
 	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin pair_tls
 	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin link
 
-test: build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+test: build/test_voice build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+	./build/test_voice
 	./build/test_link
 	./build/test_session_tls
 	./build/test
@@ -100,9 +107,13 @@ test: build/test_link build/test_session_tls build/test build/test_parse build/t
 	./build/test_ws
 	./build/test_server_cert
 
-build/test_link: test_link.c ../components/nova/link.c ../components/nova/proto.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
+build/test_voice: test_voice.c ../components/nova/voice.c ../components/nova/proto.c ../components/nova/frame.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c ../components/nova/include/nova/voice.h
 	mkdir -p build
-	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ -lm -o $@
+	$(CC) $(CFLAGS) $(INCLUDES) $(filter %.c,$^) -lm -o $@
+
+build/test_link: test_link.c ../components/nova/link.c ../components/nova/proto.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c Makefile
+	mkdir -p build
+	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) -DNOVA_LINK_TEST_ALLOC $(filter %.c,$^) -Wl,--wrap=calloc -lm -o $@
 
 build/test_session_tls: test_session_tls.c ../components/nova/session_tls.c ../components/nova/ws.c ../components/nova/identity.c ../components/nova/tls_profile.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
 	mkdir -p build
