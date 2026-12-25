@@ -1,5 +1,5 @@
 #include "nova/parse.h"
-#include "cJSON.h"
+#include "json_internal.h"
 #include <math.h>
 #include <string.h>
 
@@ -51,7 +51,6 @@ static int unsafe_number(const char *s, size_t n) {
 }
 typedef struct { cJSON *node, *next; int state; } scan_frame;
 static void ws(const char *s, size_t n, size_t *i) { while (*i<n && (s[*i]==' ' || s[*i]=='\t' || s[*i]=='\r' || s[*i]=='\n')) ++*i; }
-#define NOVA_EMBEDDED_NUL 0x10000
 static int scan_string(const char *s, size_t n, size_t *i) {
     int embedded_nul=0;
     if (*i>=n || s[(*i)++]!='"') return -1;
@@ -140,6 +139,21 @@ static int duplicates(const cJSON *o) {
     }
     return 0;
 }
+cJSON *nova_json_parse_object(const char *json, size_t len)
+{
+    const char *end;
+    cJSON *root;
+    if (!json || !len || preflight(json, len)) return NULL;
+    root = cJSON_ParseWithLengthOpts(json, len, &end, 0);
+    if (!root) return NULL;
+    while ((size_t)(end - json) < len &&
+        (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) ++end;
+    if ((size_t)(end - json) != len || strict_json(json, len, root) || duplicates(root)) {
+        cJSON_Delete(root);
+        return NULL;
+    }
+    return root;
+}
 static const cJSON *field(const cJSON *o, const char *key) { return cJSON_GetObjectItemCaseSensitive(o, key); }
 static int u64(const cJSON *v, uint64_t max, uint64_t *out) {
     if (!cJSON_IsNumber(v) || !isfinite(v->valuedouble) || v->valuedouble < 0 ||
@@ -192,12 +206,10 @@ static int is_one(const char *s, const char *const *values, size_t n) {
 #define TRY(x) do { if ((x) < 0) goto fail; } while (0)
 #define IS(x) (!strcmp(type, x))
 int nova_parse(const char *json, size_t len, nova_msg_t *out) {
-    const char *end; const cJSON *p, *v; uint64_t n; nova_msg_t m = {0};
-    if (!json || !out || !len || preflight(json,len)) return -1;
-    cJSON *root = cJSON_ParseWithLengthOpts(json,len,&end,0);
+    const cJSON *p, *v; uint64_t n; nova_msg_t m = {0};
+    if (!json || !out) return -1;
+    cJSON *root = nova_json_parse_object(json, len);
     if (!root) return -1;
-    while ((size_t)(end-json) < len && (*end==' ' || *end=='\t' || *end=='\r' || *end=='\n')) ++end;
-    if ((size_t)(end-json) != len || strict_json(json,len,root) || duplicates(root)) goto fail;
     TRY(num(root,"v",UINT64_MAX,&n)); if (n != 1) goto fail;
     TRY(id(root,"id",m.id)); TRY(id(root,"node",m.node));
     v = field(root,"ref"); if (v && !cJSON_IsNull(v)) { TRY(copy(v,m.ref,sizeof m.ref,NULL)); m.has_ref=true; }

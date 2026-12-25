@@ -45,6 +45,8 @@ static void fuzz(void) {
     }
 }
 int main(void) {
+    valid(ENV("heartbeat", "{\"timestamp_ms\":7}") " \t\r\n", NOVA_MSG_HEARTBEAT);
+    assert(msg.data.heartbeat.timestamp_ms == 7);
     valid(ENV("hello_ack", "{\"accepted_version\":1,\"heartbeat_interval_secs\":15,\"server_time_ms\":3}"), NOVA_MSG_HELLO_ACK);
     assert(msg.data.hello_ack.heartbeat_interval_secs == 15 && !msg.has_ref && !msg.data.hello_ack.has_limits);
     valid(ENV("hello_ack", "{\"accepted_version\":1,\"heartbeat_interval_secs\":15,\"server_time_ms\":3,\"limits\":null}"), NOVA_MSG_HELLO_ACK); assert(!msg.data.hello_ack.has_limits);
