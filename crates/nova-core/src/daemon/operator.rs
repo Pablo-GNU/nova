@@ -512,7 +512,7 @@ pub(super) mod server {
                     if matches!(op, Some(
                         Op::QuietSet | Op::QuietScheduleSave | Op::QuietScheduleRemove
                     )) {
-                        let response = quiet_change(&value, &shared, op.unwrap());
+                        let response = quiet_change(&value, &shared, op.unwrap(), brain_origin.as_ref());
                         let _ = write_json(&mut writer, &response).await;
                         break;
                     }
@@ -818,12 +818,20 @@ pub(super) mod server {
         schedule_id: String,
     }
 
-    fn quiet_change(request: &Value, shared: &Shared, op: Op) -> Value {
+    fn quiet_change(
+        request: &Value,
+        shared: &Shared,
+        op: Op,
+        origin: Option<&crate::services::turn_origin::TurnOrigin>,
+    ) -> Value {
         use crate::daemon::quiet_ops;
         use crate::services::{quiet::QuietSchedule, ServiceError};
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let invalid = || ServiceError {
             code: "invalid".into(), message: "invalid quiet request".into(),
+        };
+        let actor = |supplied: Option<String>| {
+            origin.map(|o| o.actor_id.clone()).or(supplied).unwrap_or_else(|| "operator".into())
         };
         let result = (|| -> Result<(), ServiceError> {
             let mut guard = shared.lock().map_err(|_| ServiceError {
@@ -837,8 +845,7 @@ pub(super) mod server {
                     let _ = (r.id, r.op);
                     let targets: Vec<_> = r.targets.iter().map(|t| quiet_ops::parse_target(t))
                         .collect();
-                    quiet_ops::set_manual(&guard.0, &targets, r.on,
-                        r.actor.as_deref().unwrap_or("operator"), time)
+                    quiet_ops::set_manual(&guard.0, &targets, r.on, &actor(r.actor), time)
                 }
                 Op::QuietScheduleSave => {
                     let r: QuietSaveRequest = serde_json::from_value(request.clone())
@@ -850,19 +857,18 @@ pub(super) mod server {
                         devices: s.targets.iter().map(|t| quiet_ops::parse_target(t)).collect(),
                         enabled: s.enabled,
                     };
-                    quiet_ops::save_schedule(&guard.0, schedule,
-                        r.actor.as_deref().unwrap_or("operator"), time).map(|_| ())
+                    quiet_ops::save_schedule(&guard.0, schedule, &actor(r.actor), time).map(|_| ())
                 }
                 Op::QuietScheduleRemove => {
                     let r: QuietRemoveRequest = serde_json::from_value(request.clone())
                         .map_err(|_| invalid())?;
                     let _ = (r.id, r.op);
-                    quiet_ops::remove_schedule(&guard.0, &r.schedule_id,
-                        r.actor.as_deref().unwrap_or("operator"), time)
+                    quiet_ops::remove_schedule(&guard.0, &r.schedule_id, &actor(r.actor), time)
                 }
                 _ => Err(invalid()),
             };
             if result.is_ok() {
+                quiet_ops::notify_change();
                 quiet_ops::broadcast(&mut guard, time);
             }
             result

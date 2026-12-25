@@ -2763,6 +2763,34 @@ async fn quiet_operator_changes() {
 }
 
 #[tokio::test]
+async fn quiet_brain_audits_turn_origin() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (tmp, store, server, _control, _node) = session_fixture().await;
+    let (stream, fake) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+    let (reader, _writer) = tokio::io::split(fake);
+    let mut lines = BufReader::new(reader).lines();
+    let dir = tmp.path().join("state");
+    let full = dir.join("operator.sock");
+    let created = desktop_call(&full, json!({"id":1,"op":"schedule","action":"create",
+        "name":"test","instruction":"test","cron":"0 0 * * *"})).await;
+    assert_eq!(created["ok"], true);
+    let run = desktop_call(&full, json!({"id":2,"op":"schedule","action":"run_now",
+        "task_id":created["task"]["id"]})).await;
+    assert_eq!(run["ok"], true);
+    let _: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let brain = dir.join("brain/ipc/operator.sock");
+    assert_eq!(desktop_call(&brain, json!({"id":3,"op":"quiet.set", "actor":"operator",
+        "targets":["all"],"on":true})).await["ok"], true);
+    let audit = store.list_audit().unwrap();
+    let entry = audit.iter().rev().find(|row| row.action == "settings.quiet.set").unwrap();
+    assert_eq!(entry.actor, "schedule");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn quiet_brain_untrusted_turn() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, BufReader};

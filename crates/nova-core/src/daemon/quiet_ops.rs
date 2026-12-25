@@ -11,6 +11,20 @@ use serde::{Deserialize, Serialize};
 
 const KEY: &str = "quiet.config";
 
+fn change_sender() -> &'static tokio::sync::broadcast::Sender<()> {
+    static CHANGES: std::sync::OnceLock<tokio::sync::broadcast::Sender<()>> =
+        std::sync::OnceLock::new();
+    CHANGES.get_or_init(|| tokio::sync::broadcast::channel(16).0)
+}
+
+pub(crate) fn subscribe_changes() -> tokio::sync::broadcast::Receiver<()> {
+    change_sender().subscribe()
+}
+
+pub(crate) fn notify_change() {
+    let _ = change_sender().send(());
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
@@ -317,6 +331,7 @@ pub(crate) fn control(
         };
         let result = snapshot(&guard.0, id, kind, now)?;
         if changed {
+            notify_change();
             broadcast(&mut guard, now);
         }
         Ok(result)

@@ -40,8 +40,11 @@ fn phones_quiet(store: &Store, now: chrono::DateTime<chrono_tz::Tz>) -> bool {
 #[derive(PartialEq, Eq)]
 enum Plan { Send, SendSilently, Hold }
 
+#[derive(PartialEq, Eq)]
+enum Outcome { Done, Failed, Held }
+
 fn plan(quiet: bool, item: &Attention) -> Plan {
-    if !quiet {
+    if !quiet || item.session.starts_with("nova.schedule:") {
         Plan::Send
     } else if is_permission(item) {
         Plan::SendSilently
@@ -90,6 +93,7 @@ fn current(shared: &Shared, id: i64, key: &str) -> Option<Attention> {
 pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
     let config = match Config::load() { Ok(Some(config)) => std::sync::Arc::new(config), Ok(None) => return, Err(error) => { eprintln!("ntfy config: {error}"); return; } };
     let mut changes = match shared.lock() { Ok(g) => g.8.subscribe(), Err(e) => { eprintln!("ntfy lock: {e}"); return; } };
+    let mut quiet_changed = crate::daemon::quiet_ops::subscribe_changes();
     let mut jobs = JoinSet::new();
     let mut started = HashSet::new();
     let mut deferred = HashMap::new();
@@ -122,8 +126,8 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
                     let config = config.clone();
                     let stop = shutdown.clone();
                     jobs.spawn(async move {
-                        let failed = publish_summary(shared, config, &keys, stop).await;
-                        ("ntfy.summary".to_string(), failed, keys)
+                        let outcome = publish_summary(shared, config, &keys, stop).await;
+                        ("ntfy.summary".to_string(), outcome, keys)
                     });
                 }
             }
@@ -178,8 +182,8 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
                 started.insert(key.clone());
                 let shared = shared.clone(); let config = config.clone(); let stop = shutdown.clone();
                 jobs.spawn(async move {
-                    let failed = publish(shared, config, item.id, &key, stop).await;
-                    (key, failed, Vec::new())
+                    let outcome = publish(shared, config, item.id, &key, stop).await;
+                    (key, outcome, Vec::new())
                 });
             }
             if held_loaded { initial = false; }
@@ -187,14 +191,15 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
         tokio::select! {
             _ = shutdown.changed() => break,
             _ = rescan.tick() => {},
+            _ = quiet_changed.recv() => {},
             result = changes.recv() => match result { Err(tokio::sync::broadcast::error::RecvError::Closed) => { eprintln!("ntfy change stream closed"); break; }, Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => eprintln!("ntfy change stream lagged by {n}"), Ok(_) => {} },
             Some(result) = jobs.join_next(), if !jobs.is_empty() => match result {
-                Ok((key, failed, keys)) => {
+                Ok((key, outcome, keys)) => {
                     started.remove(&key);
-                    if failed {
+                    if outcome == Outcome::Failed {
                         let until = tokio::time::Instant::now() + Duration::from_secs(180);
                         deferred.insert(key, until);
-                    } else {
+                    } else if outcome == Outcome::Done {
                         for key in keys {
                             held.remove(&key);
                         }
@@ -207,51 +212,57 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
     jobs.shutdown().await;
 }
 
-async fn publish(shared: Shared, config: std::sync::Arc<Config>, id: i64, key: &str, mut stop: watch::Receiver<bool>) -> bool {
+async fn publish(shared: Shared, config: std::sync::Arc<Config>, id: i64, key: &str, mut stop: watch::Receiver<bool>) -> Outcome {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(if current(&shared, id, key).is_some_and(|i| i.kind == "needs_you") { 5 } else { 8 });
     loop {
-        let Some(item) = current(&shared, id, key) else { return false };
+        let Some(item) = current(&shared, id, key) else { return Outcome::Done };
         let detail = item.detail.as_deref().filter(|s| !s.trim().is_empty());
         let ready = if item.kind == "needs_you" { detail.is_some() } else { detail.is_some_and(|s| s != format!("{} terminó", item.title) && s != format!("{} falló", item.title)) };
         if ready || tokio::time::Instant::now() >= deadline { break; }
-        tokio::select! { _ = stop.changed() => return false, _ = tokio::time::sleep(Duration::from_millis(100)) => {} }
+        tokio::select! { _ = stop.changed() => return Outcome::Done, _ = tokio::time::sleep(Duration::from_millis(100)) => {} }
     }
     let delays = [1, 2, 5, 15, 30, 60];
     for attempt in 0..=delays.len() {
-        let Some(item) = current(&shared, id, key) else { return false };
+        let Some(item) = current(&shared, id, key) else { return Outcome::Done };
         let now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
-        let silent = is_permission(&item) && shared.lock().ok()
-            .is_some_and(|guard| phones_quiet(&guard.0, now));
+        let quiet = shared.lock().ok().is_some_and(|guard| phones_quiet(&guard.0, now));
+        let decision = plan(quiet, &item);
+        if decision == Plan::Hold { return Outcome::Held; }
+        let silent = decision == Plan::SendSilently;
         let result = tokio::select! {
-            _ = stop.changed() => return false,
+            _ = stop.changed() => return Outcome::Done,
             result = tokio::time::timeout(Duration::from_secs(5), send(&config, &item, silent)) => {
                 result
             }
         };
         if matches!(result, Ok(Ok(()))) {
             match shared.lock() { Ok(g) => if let Err(e) = g.0.set_setting(key, "1") { eprintln!("ntfy persist attention {id}: {e}"); }, Err(e) => eprintln!("ntfy lock: {e}") }
-            return false;
+            return Outcome::Done;
         }
-        if attempt == delays.len() { eprintln!("ntfy publish: attention {id} failed after {} attempts", delays.len() + 1); return true; }
-        tokio::select! { _ = stop.changed() => return false, _ = tokio::time::sleep(Duration::from_secs(delays[attempt])) => {} }
+        if attempt == delays.len() { eprintln!("ntfy publish: attention {id} failed after {} attempts", delays.len() + 1); return Outcome::Failed; }
+        tokio::select! { _ = stop.changed() => return Outcome::Done, _ = tokio::time::sleep(Duration::from_secs(delays[attempt])) => {} }
     }
-    false
+    Outcome::Done
 }
 
 async fn publish_summary(
     shared: Shared, config: std::sync::Arc<Config>, keys: &[String],
     mut stop: watch::Receiver<bool>,
-) -> bool {
+) -> Outcome {
     let body = format!("Mientras estabas en no molestar han llegado {} avisos.", keys.len());
     let delays = [1, 2, 5, 15, 30, 60];
     for attempt in 0..=delays.len() {
+        let now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
+        if shared.lock().ok().is_some_and(|guard| phones_quiet(&guard.0, now)) {
+            return Outcome::Held;
+        }
         let result = tokio::select! {
-            _ = stop.changed() => return true,
+            _ = stop.changed() => return Outcome::Failed,
             result = tokio::time::timeout(Duration::from_secs(5),
                 send_request(&config, "Nova", &body, "default", "white_check_mark")) => result,
         };
         if matches!(result, Ok(Ok(()))) {
-            let Ok(guard) = shared.lock() else { return true };
+            let Ok(guard) = shared.lock() else { return Outcome::Failed };
             if let Err(error) = guard.0.transaction(|store| {
                 for key in keys {
                     store.set_setting(key, "1")?;
@@ -259,20 +270,20 @@ async fn publish_summary(
                 Ok(())
             }) {
                 eprintln!("ntfy persist summary: {error}");
-                return true;
+                return Outcome::Failed;
             }
-            return false;
+            return Outcome::Done;
         }
         if attempt == delays.len() {
             eprintln!("ntfy publish: summary failed after {} attempts", delays.len() + 1);
-            return true;
+            return Outcome::Failed;
         }
         tokio::select! {
-            _ = stop.changed() => return true,
+            _ = stop.changed() => return Outcome::Failed,
             _ = tokio::time::sleep(Duration::from_secs(delays[attempt])) => {}
         }
     }
-    true
+    Outcome::Failed
 }
 
 async fn send(config: &Config, item: &Attention, silent: bool) -> std::io::Result<()> {
