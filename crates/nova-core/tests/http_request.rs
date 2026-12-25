@@ -13,6 +13,72 @@ use tokio::{
     net::{TcpListener, UnixStream},
 };
 
+async fn pending_action_request(dir: &std::path::Path, socket: &str, request: &Value, listener: &TcpListener, sent: bool) -> Value {
+    use std::time::Duration;
+    let mut client = UnixStream::connect(dir.join(socket)).await.unwrap();
+    client.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+    if sent {
+        let (mut peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+        let mut bytes = [0; 4096];
+        peer.read(&mut bytes).await.unwrap();
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    }
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(3), BufReader::new(client).read_line(&mut line)).await.unwrap().unwrap();
+    if !sent {
+        assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+    }
+    serde_json::from_str(&line).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_action_http_classification_dedup_and_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let db = Store::open(dir.join("core.db")).unwrap();
+    SecretStore::new(&db, &dir).create("TOKEN", "private-value", vec![Destination::parse(&origin).unwrap()], "test", 1).unwrap();
+    db.set_setting("approvals.home_assistant", &origin).unwrap();
+    let core = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let mut request = json!({"id":1,"op":"http.request","method":"POST","url":format!("{origin}/api/services/automation/turn_off"),"headers":{"Authorization":"Bearer ${secret:TOKEN}"},"body":"{\"entity_id\":\"automation.limit\"}"});
+    let reply = pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await;
+    assert_eq!(reply, json!({"id":1,"ok":true,"pending_approval":true,"message":"Pendiente de tu aprobación en el móvil o en el PC. Todavía no se ha hecho."}));
+    let items = db.list_attention(true).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].options, Some(vec!["Permitir".into(), "Rechazar".into()]));
+    assert_eq!(db.list_pending_actions().unwrap().len(), 1);
+    request["id"] = json!(2);
+    assert_eq!(pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await["pending_approval"], true);
+    assert_eq!(db.list_attention(true).unwrap().len(), 1);
+    assert_eq!(db.list_pending_actions().unwrap().len(), 1);
+    request["url"] = json!(format!("{origin}/api/services/light/turn_on"));
+    request["body"] = json!("{\"entity_id\":\"light.lamp\"}");
+    assert_eq!(pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, true).await["status"], 200);
+    db.set_setting("approvals.home_assistant", "").unwrap();
+    assert_eq!(pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await["pending_approval"], true);
+    request["method"] = json!("GET");
+    request["url"] = json!(format!("{origin}/api/states/light.lamp"));
+    request.as_object_mut().unwrap().remove("body");
+    assert_eq!(pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, true).await["status"], 200);
+    request["method"] = json!("POST");
+    request["url"] = json!(format!("{origin}/api/services/automation/turn_off"));
+    request["body"] = json!("{\"entity_id\":\"automation.limit\"}");
+    assert_eq!(pending_action_request(&dir, "operator.sock", &request, &listener, true).await["status"], 200);
+    for i in 2..20 {
+        request["body"] = json!(format!("{{\"entity_id\":\"automation.limit{i}\"}}"));
+        assert_eq!(pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await["pending_approval"], true);
+    }
+    assert_eq!(db.list_pending_actions().unwrap().len(), 20);
+    request["body"] = json!("{\"entity_id\":\"automation.overflow\"}");
+    let reply = pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await;
+    assert_eq!(reply["ok"], false);
+    assert_eq!(db.list_pending_actions().unwrap().len(), 20);
+    assert_eq!(db.list_attention(true).unwrap().len(), 20);
+    core.shutdown().await;
+}
+
 #[test]
 fn missing_key_http_logs_safe_category() {
     if std::env::var_os("NOVA_HTTP_LOG_TEST_CHILD").is_some() {
@@ -72,10 +138,7 @@ async fn brain_and_full_socket_success_and_denial() {
     })
     .await
     .unwrap();
-    for (socket, actor) in [
-        ("brain/ipc/operator.sock", "mcp"),
-        ("operator.sock", "operator"),
-    ] {
+    for (socket, actor) in [("operator.sock", "operator")] {
         let server = async {
             let (mut s, _) = listener.accept().await.unwrap();
             let mut buf = [0; 4096];

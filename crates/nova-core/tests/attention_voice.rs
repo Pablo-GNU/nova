@@ -6,6 +6,18 @@ fn item(id: i64, options: Option<&[&str]>) -> ControlAttentionItem {
 }
 
 #[test]
+fn pending_action_cannot_be_answered_by_voice() {
+    let mut action = item(1, Some(&["Permitir", "Rechazar"]));
+    action.session = "nova.action.0123456789abcdef".into();
+    let mut session = Session::default();
+    session.start("dime las notificaciones", vec![action]).unwrap();
+    for input in ["permitir", "uno", "rechazar", "dos"] {
+        assert_eq!(session.input(input), Action::Speak("Esta acción se aprueba en la pantalla de Control.".into()));
+        assert_eq!(session.current_id(), Some(1));
+    }
+}
+
+#[test]
 fn secret_proposals_cannot_be_answered_by_voice() {
     let mut proposal=item(1,Some(&["Permitir","Rechazar"])); proposal.session="nova.secret.confirm:0123456789abcdef0123456789abcdef".into();
     let mut session=Session::default(); session.start("dime las notificaciones",vec![proposal]).unwrap();

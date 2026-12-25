@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 18;
+pub const SCHEMA_VERSION: u32 = 19;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -89,6 +89,12 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE file_transfers ADD COLUMN note TEXT NULL;",
     "CREATE TABLE secrets (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, sealed TEXT NOT NULL, destinations_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_used_at INTEGER);",
     "CREATE TABLE pending_secret_proposals (attention_id INTEGER PRIMARY KEY REFERENCES attention(id), payload_json TEXT NOT NULL, expires_at INTEGER NOT NULL);",
+    "CREATE TABLE pending_actions (
+        attention_id INTEGER PRIMARY KEY REFERENCES attention(id),
+        request TEXT NOT NULL, summary TEXT NOT NULL,
+        created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('pending','executing'))
+    );",
 ];
 
 const MIGRATION_1: &str = "
@@ -533,6 +539,16 @@ fn restrict_file_mode(_path: &Path) -> Result<Option<String>> {
     Ok(None)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAction {
+    pub attention_id: i64,
+    pub request: String,
+    pub summary: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub state: String,
+}
+
 /// Handle to the core database.
 pub struct Store {
     pub(crate) conn: Connection,
@@ -542,6 +558,31 @@ pub struct Store {
 }
 
 impl Store {
+    pub fn insert_pending_action(&self, attention_id: i64, request: &str, summary: &str, created_at: i64, expires_at: i64) -> Result<()> {
+        self.guard_write()?;
+        self.conn.execute("INSERT INTO pending_actions(attention_id,request,summary,created_at,expires_at,state) VALUES (?1,?2,?3,?4,?5,'pending')", params![attention_id, request, summary, created_at, expires_at])?;
+        Ok(())
+    }
+
+    pub fn pending_action(&self, attention_id: i64) -> Result<Option<PendingAction>> {
+        Ok(self.conn.query_row("SELECT attention_id,request,summary,created_at,expires_at,state FROM pending_actions WHERE attention_id=?1", [attention_id], |row| Ok(PendingAction { attention_id: row.get(0)?, request: row.get(1)?, summary: row.get(2)?, created_at: row.get(3)?, expires_at: row.get(4)?, state: row.get(5)? })).optional()?)
+    }
+
+    pub fn list_pending_actions(&self) -> Result<Vec<PendingAction>> {
+        Ok(self.conn.prepare("SELECT attention_id,request,summary,created_at,expires_at,state FROM pending_actions ORDER BY created_at,attention_id")?.query_map([], |row| Ok(PendingAction { attention_id: row.get(0)?, request: row.get(1)?, summary: row.get(2)?, created_at: row.get(3)?, expires_at: row.get(4)?, state: row.get(5)? }))?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn claim_pending_action(&self, attention_id: i64) -> Result<bool> {
+        self.guard_write()?;
+        Ok(self.conn.execute("UPDATE pending_actions SET state='executing' WHERE attention_id=?1 AND state='pending'", [attention_id])? == 1)
+    }
+
+    pub fn delete_pending_action(&self, attention_id: i64) -> Result<()> {
+        self.guard_write()?;
+        self.conn.execute("DELETE FROM pending_actions WHERE attention_id=?1", [attention_id])?;
+        Ok(())
+    }
+
     /// Opens (creating if needed) the database file and applies pending migrations.
     ///
     /// On Unix a new file is created with mode `0600`, and group/other bits of an

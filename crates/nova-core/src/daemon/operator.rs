@@ -592,8 +592,30 @@ pub(super) mod server {
             if let Some(reason) = reason { eprintln!("secret http: reply abandoned: {reason}"); }
         }
         let request=match http_request::parse(&value) { Ok(r)=>r,Err(e)=>{let _=write_http_reply(writer,&fail("invalid",&e),shutdown).await;return;} };
-        let names:Vec<String>=request.headers.iter().flat_map(|(_,v)|parse_references(v).unwrap_or_default()).filter_map(|part|match part {Part::Reference(n)=>Some(n.to_owned()),_=>None}).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         let actor=value["actor"].as_str().unwrap_or("operator");
+        if actor != "operator" {
+            use crate::services::action_policy::{classify_http, Decision};
+            let held = shared.lock().map_err(|_| ()).and_then(|guard| {
+                let origin = guard.0.get_setting("approvals.home_assistant").map_err(|_| ())?;
+                let headers: Vec<&str> = request.headers.iter().map(|(name, _)| name.as_str()).collect();
+                let verdict = classify_http(request.method.as_str(), &request.url, request.body.as_deref().map(str::as_bytes), origin.as_deref(), &headers);
+                if verdict.decision == Decision::Hold || !verdict.checks.is_empty() {
+                    super::super::pending_actions::hold(&guard.0, &value, &verdict.summary, now()).map(Some).map_err(|_| ())
+                } else {
+                    Ok(None)
+                }
+            });
+            match held {
+                Ok(Some(_)) => {
+                    let reply = serde_json::json!({"id":id,"ok":true,"pending_approval":true,"message":"Pendiente de tu aprobación en el móvil o en el PC. Todavía no se ha hecho."});
+                    let _ = write_http_reply(writer, &reply, shutdown).await;
+                    return;
+                }
+                Err(()) => { let _ = write_http_reply(writer, &fail("failed", "No se pudo guardar la solicitud de aprobación"), shutdown).await; return; }
+                Ok(None) => {}
+            }
+        }
+        let names:Vec<String>=request.headers.iter().flat_map(|(_,v)|parse_references(v).unwrap_or_default()).filter_map(|part|match part {Part::Reference(n)=>Some(n.to_owned()),_=>None}).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         let audit=|outcome:&str, used:bool| {
             if let Ok(guard)=shared.lock() {
                 let vault=SecretStore::new(&guard.0,dir);

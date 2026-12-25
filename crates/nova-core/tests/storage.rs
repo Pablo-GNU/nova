@@ -235,7 +235,7 @@ fn migration_16_preserves_existing_file_transfer() {
     let schema = statement.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
     let old_db = Connection::open(&old).unwrap();
     for (name, sql) in schema {
-        if name == "secrets" || name == "pending_secret_proposals" { continue; }
+        if name == "secrets" || name == "pending_secret_proposals" || name == "pending_actions" { continue; }
         let sql = if name == "file_transfers" { sql.replace(", session TEXT NULL", "").replace(", note TEXT NULL", "") } else { sql };
         old_db.execute_batch(&sql).unwrap();
     }
@@ -251,10 +251,40 @@ fn migration_16_preserves_existing_file_transfer() {
 }
 
 #[test]
+fn pending_action_migrates_v18_and_claims_once() {
+    let (_source_dir, source) = file_db();
+    let (_old_dir, old) = file_db();
+    drop(Store::open(&source).unwrap());
+    let source_db = Connection::open(source).unwrap();
+    let mut statement = source_db.prepare("SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END,name").unwrap();
+    let schema = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    let old_db = Connection::open(&old).unwrap();
+    for (name, sql) in schema {
+        if name != "pending_actions" { old_db.execute_batch(&sql).unwrap(); }
+    }
+    old_db.execute("INSERT INTO settings(key,value) VALUES ('keep','value')", []).unwrap();
+    old_db.pragma_update(None, "user_version", 18).unwrap();
+    drop(old_db);
+    let store = Store::open(&old).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 19);
+    assert_eq!(store.get_setting("keep").unwrap().as_deref(), Some("value"));
+    let item = Attention { id: 0, node: "core".into(), session: "nova.action.test".into(), kind: "needs_you".into(), title: "title".into(), cwd: "".into(), detail: None, question_id: None, options: None, since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None };
+    let id = store.upsert_attention(&item).unwrap().0.id;
+    store.insert_pending_action(id, "{}", "summary", 1, 3601).unwrap();
+    let action = store.pending_action(id).unwrap().unwrap();
+    assert_eq!((action.request.as_str(), action.summary.as_str(), action.created_at, action.expires_at, action.state.as_str()), ("{}", "summary", 1, 3601, "pending"));
+    assert!(store.claim_pending_action(id).unwrap());
+    assert!(!store.claim_pending_action(id).unwrap());
+    assert_eq!(store.pending_action(id).unwrap().unwrap().state, "executing");
+    store.delete_pending_action(id).unwrap();
+    assert!(store.pending_action(id).unwrap().is_none());
+}
+
+#[test]
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 18);
+    assert_eq!(SCHEMA_VERSION, 19);
 }
 
 #[test]

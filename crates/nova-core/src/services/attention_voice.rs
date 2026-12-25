@@ -94,6 +94,9 @@ impl Session {
         if crate::daemon::secret_proposals::is_proposal(&item.session) {
             return Action::Speak("Las propuestas de secretos se aprueban en la pantalla de Control.".into());
         }
+        if item.session.starts_with("nova.action.") {
+            return Action::Speak("Esta acción se aprueba en la pantalla de Control.".into());
+        }
         let options = item.options.as_deref().unwrap_or(&[]);
         let value = if options.is_empty() {
             if text.trim().is_empty() { return Action::Speak(prompt(reading.language).into()); }
