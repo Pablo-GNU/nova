@@ -1,3 +1,6 @@
+#[path = "../peer_path.rs"]
+mod peer_path;
+
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,7 +34,7 @@ fn send(w: &mut impl Write, value: &Value, bytes: bool) {
 }
 
 fn scenario(name: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let mut child = Command::new("./build/pairing_peer")
+    let mut child = Command::new(peer_path::program("pairing_peer"))
         .arg(name).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     let mut input = child.stdin.take().ok_or("stdin")?;
     let mut output = BufReader::new(child.stdout.take().ok_or("stdout")?);
@@ -90,7 +93,7 @@ fn allocation() -> Result<(), Box<dyn std::error::Error>> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
     let ca = Ca::generate(now)?;
     for nth in 1.. {
-        let mut child = Command::new("./build/pairing_peer")
+        let mut child = Command::new(peer_path::program("pairing_peer"))
             .arg("allocation").arg(nth.to_string())
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let mut input = child.stdin.take().ok_or("stdin")?;

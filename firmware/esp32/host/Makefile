@@ -8,7 +8,81 @@ INCLUDES = -I../components/nova/include -I$(CJSON_DIR)
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 export CARGO_BUILD_JOBS = 2
 
-.PHONY: test interop
+.PHONY: test interop test-board-config
+
+BOARD_DIR = build/board-config
+BOARD_FREERTOS = ../../../target/esp-spike/esp-idf/components/freertos/FreeRTOS-Kernel/include/freertos
+BOARD_FLAGS = -std=gnu11 -g -O1 -fPIC -fsanitize=address,undefined -fno-omit-frame-pointer \
+	-Wno-deprecated-declarations \
+	-DWOLFSSL_USER_SETTINGS -I../components/wolfssl -I$(WOLFSSL_DIR) -I$(BOARD_FREERTOS) \
+	-include board_override.h
+# Match components/wolfssl/CMakeLists.txt; the five Espressif hardware sources are not host code.
+BOARD_CRYPT = hmac hash kdf random sha256 sp_int aes sha sha512 sha3 logging wc_port error \
+	wc_encrypt signature wolfmath memory dh asn coding poly1305 pwdbased pkcs12 chacha \
+	chacha20_poly1305 integer wc_mldsa wc_mlkem wc_mlkem_poly
+BOARD_TLS = internal wolfio keys ssl ocsp tls tls13
+BOARD_OBJECTS = $(addprefix $(BOARD_DIR)/crypt_,$(addsuffix .o,$(BOARD_CRYPT))) \
+	$(addprefix $(BOARD_DIR)/tls_,$(addsuffix .o,$(BOARD_TLS))) $(BOARD_DIR)/marker.o
+BOARD_LIB = $(BOARD_DIR)/libwolfssl_board.so
+BOARD_TESTS = $(addprefix $(BOARD_DIR)/test_,bundle server_cert identity pair_tls session_tls)
+
+# Only the host's 64-bit GMULT branch uses potentially unaligned word64 loads;
+# ESP32 uses the 32-bit branch. Keep all other checks enabled for this object.
+$(BOARD_DIR)/crypt_aes.o: $(WOLFSSL_DIR)/wolfcrypt/src/aes.c board_override.h ../components/wolfssl/user_settings.h Makefile
+	mkdir -p $(BOARD_DIR)
+	$(CC) $(BOARD_FLAGS) -fno-sanitize=alignment -c $< -o $@
+
+$(BOARD_DIR)/crypt_%.o: $(WOLFSSL_DIR)/wolfcrypt/src/%.c board_override.h ../components/wolfssl/user_settings.h
+	mkdir -p $(BOARD_DIR)
+	$(CC) $(BOARD_FLAGS) -c $< -o $@
+
+$(BOARD_DIR)/tls_%.o: $(WOLFSSL_DIR)/src/%.c board_override.h ../components/wolfssl/user_settings.h
+	mkdir -p $(BOARD_DIR)
+	$(CC) $(BOARD_FLAGS) -c $< -o $@
+
+$(BOARD_DIR)/marker.o: board_marker.c board_override.h ../components/wolfssl/user_settings.h
+	mkdir -p $(BOARD_DIR)
+	$(CC) $(BOARD_FLAGS) -c $< -o $@
+
+$(BOARD_LIB): $(BOARD_OBJECTS)
+	$(CC) -shared -fsanitize=address,undefined -Wl,-soname,libwolfssl_board.so $^ -o $@
+
+$(BOARD_DIR)/test_bundle: test_bundle.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c board_guard.c $(BOARD_LIB)
+	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) $(filter %.c,$^) $(BOARD_LIB) -Wl,-rpath,$(abspath $(BOARD_DIR)) -lm -o $@
+
+$(BOARD_DIR)/test_server_cert: test_server_cert.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c board_guard.c $(BOARD_LIB)
+	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) $(filter %.c,$^) $(BOARD_LIB) -Wl,-rpath,$(abspath $(BOARD_DIR)) -lm -o $@
+
+$(BOARD_DIR)/test_identity: test_identity.c ../components/nova/identity.c board_guard.c $(BOARD_LIB)
+	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) $(filter %.c,$^) $(BOARD_LIB) -Wl,-rpath,$(abspath $(BOARD_DIR)) -o $@
+
+$(BOARD_DIR)/test_pair_tls: test_pair_tls.c ../components/nova/pair_tls.c ../components/nova/tls_profile.c ../components/nova/pairing.c ../components/nova/identity.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c board_guard.c $(BOARD_LIB)
+	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) $(filter %.c,$^) $(BOARD_LIB) -Wl,-rpath,$(abspath $(BOARD_DIR)) -lm -o $@
+
+$(BOARD_DIR)/test_session_tls: test_session_tls.c ../components/nova/session_tls.c ../components/nova/ws.c ../components/nova/identity.c ../components/nova/tls_profile.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c board_guard.c $(BOARD_LIB)
+	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) $(filter %.c,$^) $(BOARD_LIB) -Wl,-rpath,$(abspath $(BOARD_DIR)) -lm -o $@
+
+$(BOARD_DIR)/session_peer: session_peer.c ../components/nova/session_tls.c ../components/nova/ws.c ../components/nova/identity.c ../components/nova/tls_profile.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c ../components/nova/proto.c $(CJSON_DIR)/cJSON.c board_guard.c $(BOARD_LIB)
+	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) $(filter %.c,$^) $(BOARD_LIB) -Wl,-rpath,$(abspath $(BOARD_DIR)) -lm -o $@
+
+$(BOARD_DIR)/pairing_peer: pairing_peer.c ../components/nova/pairing.c ../components/nova/identity.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c board_guard.c $(BOARD_LIB)
+	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) $(filter %.c,$^) $(BOARD_LIB) -Wl,-rpath,$(abspath $(BOARD_DIR)) -lm -o $@
+
+$(BOARD_DIR)/pair_server: pair_server.c ../components/nova/pair_tls.c ../components/nova/tls_profile.c ../components/nova/pairing.c ../components/nova/identity.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c board_guard.c $(BOARD_LIB)
+	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) -DNOVA_PAIR_STEP_MS=1400 -DNOVA_PAIR_TOTAL_MS=2000 -DNOVA_PAIR_TEST_HOOKS $(filter %.c,$^) $(BOARD_LIB) -Wl,-rpath,$(abspath $(BOARD_DIR)) -lm -o $@
+
+test-board-config: $(BOARD_TESTS) $(BOARD_DIR)/session_peer $(BOARD_DIR)/pairing_peer $(BOARD_DIR)/pair_server build/bundle-cases.txt build/server-cert-cases.txt
+	@for bin in session pairing pair_tls; do if NOVA_TEST_PEER_DIR=$(BOARD_DIR)/missing cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin $$bin >$(BOARD_DIR)/missing-peer.log 2>&1; then echo "$$bin ignored peer directory"; exit 1; elif ! grep -q 'No such file or directory' $(BOARD_DIR)/missing-peer.log; then echo "$$bin peer rejection had wrong cause"; exit 1; else echo "$$bin rejected missing peer directory"; fi; done
+	@if printf '#include <wolfssl/options.h>\n' | $(CC) $(BOARD_FLAGS) -I$(WOLFSSL_BUILD) -x c -fsyntax-only - >$(BOARD_DIR)/wrong-options.log 2>&1; then echo 'wrong options accepted'; exit 1; elif ! grep -q 'attempt to use poisoned "WOLFSSL_OPTIONS_H"' $(BOARD_DIR)/wrong-options.log; then echo 'options rejection had wrong cause'; exit 1; else echo 'host options header rejected'; fi
+	@if printf 'int main(void) { return 0; }\n' | $(CC) -x c - -x none board_guard.c -L$(WOLFSSL_BUILD) -lwolfssl -o $(BOARD_DIR)/wrong-library >$(BOARD_DIR)/wrong-library.log 2>&1; then echo 'wrong library accepted'; exit 1; elif ! grep -q 'undefined reference to.*nova_board_wolfssl_marker' $(BOARD_DIR)/wrong-library.log; then echo 'library rejection had wrong cause'; exit 1; else echo 'host wolfSSL library rejected'; fi
+	UBSAN_OPTIONS=halt_on_error=1 ./$(BOARD_DIR)/test_bundle
+	UBSAN_OPTIONS=halt_on_error=1 ./$(BOARD_DIR)/test_server_cert
+	UBSAN_OPTIONS=halt_on_error=1 ./$(BOARD_DIR)/test_identity
+	UBSAN_OPTIONS=halt_on_error=1 ./$(BOARD_DIR)/test_pair_tls
+	UBSAN_OPTIONS=halt_on_error=1 ./$(BOARD_DIR)/test_session_tls
+	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin session
+	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin pairing
+	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin pair_tls
 
 test: build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
 	./build/test_session_tls

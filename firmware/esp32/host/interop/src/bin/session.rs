@@ -1,3 +1,6 @@
+#[path = "../peer_path.rs"]
+mod peer_path;
+
 use nova_core::{
     daemon::{init, serve::{self, Config}},
     storage::{Certificate, Node, NodeStatus, Role, Store},
@@ -24,7 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let store = Store::open(dir.join("core.db"))?;
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse()? }).await?;
     for wrong in [false, true] {
-        let mut child = Command::new("./build/session_peer").stdin(Stdio::piped())
+        let mut child = Command::new(peer_path::program("session_peer")).stdin(Stdio::piped())
             .stdout(Stdio::piped()).spawn()?;
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();

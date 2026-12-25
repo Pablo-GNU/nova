@@ -3,7 +3,9 @@
 #include "../components/nova/cert_internal.h"
 #include "cJSON.h"
 
+#ifndef WOLFSSL_USER_SETTINGS
 #include <wolfssl/options.h>
+#endif
 #include <wolfssl/ssl.h>
 
 #include <assert.h>

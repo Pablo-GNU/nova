@@ -1,3 +1,6 @@
+#[path = "../peer_path.rs"]
+mod peer_path;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -10,7 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 
 fn start(mode: &str) -> Result<(Child, String, String, thread::JoinHandle<String>), Box<dyn std::error::Error>> {
-    let mut child = Command::new("./build/pair_server").arg(mode)
+    let mut child = Command::new(peer_path::program("pair_server")).arg(mode)
         .stdout(Stdio::piped()).spawn()?;
     let mut out = BufReader::new(child.stdout.take().ok_or("stdout")?);
     let mut line = String::new();

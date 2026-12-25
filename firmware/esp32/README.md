@@ -9,6 +9,8 @@ On ESP32, enable radio or bootloader entropy before initializing the identity RN
 
 Run Linux sanitizer checks with `make -C firmware/esp32/host test` and verify
 C messages with nova-proto using `make -C firmware/esp32/host interop`.
+Run `make -C firmware/esp32/host test-board-config` for board crypto changes; the PC
+uses 64-bit AES-GCM code, so its 32-bit branch and ESP hardware paths need board testing.
 Interop also checks device CSRs and issued client certificates against nova-pki.
 The portable bundle validator checks signatures, certificate chains, time and identity.
 The server certificate check is deliberately stricter than rustls/webpki: it requires
