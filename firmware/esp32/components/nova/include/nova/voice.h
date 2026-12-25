@@ -19,12 +19,14 @@ typedef enum {
     NOVA_VOICE_REASON_NOTHING_HEARD,
     NOVA_VOICE_REASON_TIMEOUT,
     NOVA_VOICE_REASON_CORE_ERROR,
-    NOVA_VOICE_REASON_CONNECTION_LOST
+    NOVA_VOICE_REASON_CONNECTION_LOST,
+    NOVA_VOICE_REASON_PLAYBACK
 } nova_voice_reason;
 
 typedef struct {
     int (*send)(void *, int, const uint8_t *, size_t);
     void (*mic)(void *, int);
+    /* A start during a drain queues behind it; play_stop discards all queued audio. */
     void (*play_start)(void *, uint32_t);
     void (*play)(void *, const int16_t *, size_t);
     void (*play_end)(void *);
@@ -54,6 +56,8 @@ void nova_voice_press(nova_voice *voice);
 void nova_voice_message(nova_voice *voice, int type, const uint8_t *data, size_t len);
 void nova_voice_mic(nova_voice *voice, const int16_t *samples, size_t count);
 void nova_voice_end(nova_voice *voice, int heard);
+/* Called on the voice task once the named stream drains or playback fails. */
+void nova_voice_played(nova_voice *voice, uint32_t stream, int finished);
 void nova_voice_tick(nova_voice *voice);
 const nova_voice_info *nova_voice_status(const nova_voice *voice);
 

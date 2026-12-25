@@ -1,7 +1,26 @@
 #include "nova/voice.h"
 #include <assert.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+
+static void noop_play_start(void *ctx, uint32_t stream)
+{
+    (void)ctx;
+    (void)stream;
+}
+
+static void noop_play(void *ctx, const int16_t *samples, size_t count)
+{
+    (void)ctx;
+    (void)samples;
+    (void)count;
+}
+
+static void noop_play_control(void *ctx)
+{
+    (void)ctx;
+}
 
 static void noop_mic(void *ctx, int on)
 {
@@ -50,6 +69,10 @@ static void test_accept(void)
         "\"codec\":\"pcm16\",\"sample_rate\":16000,\"frame_ms\":20,\"max_secs\":30}}";
     int values[2] = {0};
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.mic = noop_mic;
     config.changed = noop_changed;
     config.ctx = values;
@@ -119,6 +142,10 @@ static void test_changed_once(void)
 {
     audio_fixture fixture = {0};
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.ctx = &fixture;
     config.node = "test";
     config.send = capture_send;
@@ -159,6 +186,10 @@ static void test_tick_random_retry(void)
 {
     int sends = 0;
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.ctx = &sends;
     config.node = "test";
     config.send = send_message;
@@ -188,6 +219,10 @@ static void test_cancel_random_retry(void)
         "\"codec\":\"pcm16\",\"sample_rate\":16000,\"frame_ms\":20,\"max_secs\":30}}";
     int sends = 0;
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.ctx = &sends;
     config.node = "test";
     config.send = send_message;
@@ -221,6 +256,10 @@ static void test_reject_after_cancel_restarts(void)
         "\"type\":\"control.listen.reject\",\"payload\":{\"reason\":\"busy\"}}";
     int sends = 0;
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.ctx = &sends;
     config.node = "test";
     config.send = send_message;
@@ -252,6 +291,10 @@ static void test_late_accept_cancelled(void)
         "\"codec\":\"pcm16\",\"sample_rate\":16000,\"frame_ms\":20,\"max_secs\":30}}";
     audio_fixture fixture = {0};
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.ctx = &fixture;
     config.node = "test";
     config.send = capture_send;
@@ -290,6 +333,10 @@ static void test_late_accept_cancelled(void)
 static void test_required_callbacks(void)
 {
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.node = "test";
     config.send = send_message;
     config.mic = noop_mic;
@@ -318,6 +365,18 @@ static void test_required_callbacks(void)
     invalid = config;
     invalid.random = NULL;
     assert(nova_voice_new(&invalid) == NULL);
+    invalid = config;
+    invalid.play_start = NULL;
+    assert(nova_voice_new(&invalid) == NULL);
+    invalid = config;
+    invalid.play = NULL;
+    assert(nova_voice_new(&invalid) == NULL);
+    invalid = config;
+    invalid.play_end = NULL;
+    assert(nova_voice_new(&invalid) == NULL);
+    invalid = config;
+    invalid.play_stop = NULL;
+    assert(nova_voice_new(&invalid) == NULL);
 }
 
 static void test_other_stream_ignored(void)
@@ -335,6 +394,10 @@ static void test_other_stream_ignored(void)
         "\"text\":\"other\",\"final\":true}}";
     audio_fixture fixture = {0};
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.ctx = &fixture;
     config.node = "test";
     config.send = capture_send;
@@ -372,6 +435,10 @@ static void test_transcript_utf8_boundary(void)
     char json[1400];
     audio_fixture fixture = {0};
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.ctx = &fixture;
     config.node = "test";
     config.send = capture_send;
@@ -415,6 +482,10 @@ static void test_last_frame_boundaries(void)
     for (size_t n = 0; n < 3; ++n) {
         audio_fixture fixture = {0};
         nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
         uint8_t expected[650] = {1, 1, 0, 0, 0, 9, 0, 0, 0, 0};
         config.ctx = &fixture;
         config.node = "test";
@@ -451,6 +522,10 @@ static void test_disconnect_phases(void)
     for (unsigned phase = 0; phase < 3; ++phase) {
         audio_fixture fixture = {0};
         nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
         config.ctx = &fixture;
         config.node = "test";
         config.send = capture_send;
@@ -490,6 +565,10 @@ static void test_send_errors(void)
     for (unsigned phase = 0; phase < 4; ++phase) {
         audio_fixture fixture = {0};
         nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
         int16_t samples[321] = {0};
         config.ctx = &fixture;
         config.node = "test";
@@ -528,6 +607,10 @@ static void test_reject(void)
         "\"type\":\"control.listen.reject\",\"payload\":{\"reason\":\"busy\"}}";
     int sends = 0;
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.mic = noop_mic;
     config.changed = noop_changed;
     config.ctx = &sends;
@@ -548,6 +631,40 @@ static void test_reject(void)
     nova_voice_free(voice);
 }
 
+static void test_error_after_wait_cancel(void)
+{
+    static const char error[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\","
+        "\"ref\":\"00000000010000000000000000\","
+        "\"type\":\"error\",\"payload\":{\"code\":\"internal\",\"message\":\"x\","
+        "\"ref\":\"00000000010000000000000000\"}}";
+    int sends = 0;
+    nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
+    config.ctx = &sends;
+    config.node = "test";
+    config.send = send_message;
+    config.mic = noop_mic;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_press(voice);
+    nova_voice_press(voice);
+    nova_voice_message(voice, 1, (const uint8_t *)error, strlen(error));
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_NONE);
+    nova_voice_press(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_LISTENING);
+    assert(sends == 2);
+    nova_voice_free(voice);
+}
+
 static void test_start_error(void)
 {
     static const char other[] =
@@ -561,6 +678,10 @@ static void test_start_error(void)
         "\"ref\":\"00000000010000000000000000\"}}";
     int sends = 0;
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.ctx = &sends;
     config.node = "test";
     config.send = send_message;
@@ -578,6 +699,15 @@ static void test_start_error(void)
     nova_voice_message(voice, 1, (const uint8_t *)error, strlen(error));
     assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
     assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_CORE_ERROR);
+    static const char not_found[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\","
+        "\"ref\":\"00000000010000000000000000\","
+        "\"type\":\"error\",\"payload\":{\"code\":\"not_found\",\"message\":\"x\","
+        "\"ref\":\"00000000010000000000000000\"}}";
+    nova_voice_press(voice);
+    nova_voice_message(voice, 1, (const uint8_t *)not_found, strlen(not_found));
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_CORE_ERROR);
     nova_voice_free(voice);
 }
 
@@ -593,6 +723,10 @@ static void test_turn_error(void)
         "\"ref\":\"voice-9\"}}";
     int sends = 0;
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.ctx = &sends;
     config.node = "test";
     config.send = send_message;
@@ -639,6 +773,10 @@ static void test_turn_final(void)
         "\"kind\":\"final\",\"text\":\"hello\"}}";
     audio_fixture fixture = {0};
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.mic = noop_mic;
     config.changed = noop_changed;
     config.ctx = &fixture;
@@ -696,10 +834,55 @@ static void test_turn_final(void)
     nova_voice_free(voice);
 }
 
+static void test_cancelled_accept_timeout(void)
+{
+    audio_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = capture_send;
+    config.mic = capture_mic;
+    config.changed = count_changed;
+    config.now = clock_now;
+    config.ticks_ms = test_ticks;
+    config.random = random_bytes;
+    fake_ticks = 0;
+    changed_count = 0;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_tick(voice);
+    nova_voice_press(voice);
+    nova_voice_press(voice);
+    int before = changed_count;
+    fake_ticks = 10000;
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_NONE);
+    assert(changed_count == before);
+    nova_voice_press(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_LISTENING);
+    nova_voice_press(voice);
+    nova_voice_press(voice);
+    fake_ticks += 10000;
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_LISTENING);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_NONE);
+    nova_voice_free(voice);
+}
+
 static void test_accept_timeout(void)
 {
     audio_fixture fixture = {0};
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.mic = noop_mic;
     config.changed = noop_changed;
     config.ctx = &fixture;
@@ -732,6 +915,10 @@ static void test_empty_transcript_timeout(void)
         "\"text\":\"\",\"final\":true}}";
     audio_fixture fixture = {0};
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.mic = noop_mic;
     config.changed = noop_changed;
     config.ctx = &fixture;
@@ -765,6 +952,10 @@ static void test_recording_timeout(void)
         "\"codec\":\"pcm16\",\"sample_rate\":16000,\"frame_ms\":20,\"max_secs\":30}}";
     audio_fixture fixture = {0};
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.mic = noop_mic;
     config.changed = noop_changed;
     config.ctx = &fixture;
@@ -799,6 +990,10 @@ static void test_listen_limit(void)
         "\"type\":\"control.listen.end\",\"payload\":{\"stream_id\":9,\"reason\":\"limit\"}}";
     audio_fixture fixture = {0};
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.mic = noop_mic;
     config.changed = noop_changed;
     config.ctx = &fixture;
@@ -830,6 +1025,10 @@ static void test_voice_set(void)
 {
     audio_fixture fixture = {0};
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.mic = noop_mic;
     config.changed = noop_changed;
     config.ctx = &fixture;
@@ -857,6 +1056,10 @@ static void test_recording_cancel(void)
         "\"codec\":\"pcm16\",\"sample_rate\":16000,\"frame_ms\":20,\"max_secs\":30}}";
     audio_fixture fixture = {0};
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.mic = noop_mic;
     config.changed = noop_changed;
     config.ctx = &fixture;
@@ -890,6 +1093,10 @@ static void test_frames(void)
         "\"codec\":\"pcm16\",\"sample_rate\":16000,\"frame_ms\":20,\"max_secs\":30}}";
     audio_fixture fixture = {0};
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.mic = noop_mic;
     config.changed = noop_changed;
     int16_t samples[321];
@@ -932,6 +1139,10 @@ static void test_cancel_while_waiting(void)
         "\"codec\":\"pcm16\",\"sample_rate\":16000,\"frame_ms\":20,\"max_secs\":30}}";
     int sends = 0;
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.mic = noop_mic;
     config.changed = noop_changed;
     config.ctx = &sends;
@@ -956,11 +1167,1706 @@ static void test_cancel_while_waiting(void)
     nova_voice_free(voice);
 }
 
+typedef struct {
+    unsigned started;
+    unsigned sends;
+    unsigned fail_at;
+    unsigned cancels;
+    unsigned last_cancel_stream;
+    unsigned last_listen_cancel_stream;
+    unsigned done;
+    unsigned last_done_stream;
+    unsigned plays;
+    unsigned stops;
+    unsigned ends;
+    int capture_all;
+    int mic;
+    size_t count;
+    int16_t samples[320];
+    uint32_t stream;
+    char events[64];
+    size_t events_len;
+} speaker_fixture;
+
+static void start_speaker(void *ctx, uint32_t stream)
+{
+    speaker_fixture *fixture = ctx;
+    ++fixture->started;
+    fixture->stream = stream;
+    fixture->events[fixture->events_len++] = 'A';
+}
+
+static void speaker_mic(void *ctx, int on)
+{
+    ((speaker_fixture *)ctx)->mic = on;
+}
+
+static void play_speaker(void *ctx, const int16_t *samples, size_t count)
+{
+    speaker_fixture *fixture = ctx;
+    assert(count <= 320);
+    ++fixture->plays;
+    fixture->events[fixture->events_len++] = 'P';
+    fixture->count = count;
+    memcpy(fixture->samples, samples, count * sizeof(*samples));
+}
+
+static void stop_speaker(void *ctx)
+{
+    speaker_fixture *fixture = ctx;
+    ++fixture->stops;
+    fixture->events[fixture->events_len++] = 'S';
+}
+
+static void end_speaker(void *ctx)
+{
+    speaker_fixture *fixture = ctx;
+    ++fixture->ends;
+    fixture->events[fixture->events_len++] = 'E';
+}
+
+static int speaker_send(void *ctx, int type, const uint8_t *data, size_t len)
+{
+    speaker_fixture *fixture = ctx;
+    char message[1025];
+    if (type == 2) {
+        return 0;
+    }
+    assert(type == 1);
+    assert(len < sizeof(message));
+    memcpy(message, data, len);
+    message[len] = 0;
+    ++fixture->sends;
+    if (fixture->sends == fixture->fail_at) {
+        return -1;
+    }
+    if (fixture->capture_all && strstr(message, "control.voice.set")) {
+        fixture->events[fixture->events_len++] = 'V';
+    }
+    if (strstr(message, "control.listen.cancel")) {
+        const char *id = strstr(message, "\"stream_id\":");
+        assert(id != NULL);
+        assert(sscanf(id, "\"stream_id\":%u", &fixture->last_listen_cancel_stream) == 1);
+        if (fixture->capture_all) {
+            fixture->events[fixture->events_len++] = 'I';
+        }
+    }
+    if (strstr(message, "control.speak.cancel")) {
+        const char *id = strstr(message, "\"stream_id\":");
+        assert(id != NULL);
+        assert(sscanf(id, "\"stream_id\":%u", &fixture->last_cancel_stream) == 1);
+        ++fixture->cancels;
+        fixture->events[fixture->events_len++] = 'C';
+    }
+    if (strstr(message, "control.speak.done")) {
+        const char *id = strstr(message, "\"stream_id\":");
+        assert(id != NULL);
+        assert(sscanf(id, "\"stream_id\":%u", &fixture->last_done_stream) == 1);
+        ++fixture->done;
+        fixture->events[fixture->events_len++] = 'D';
+    }
+    if (strstr(message, "control.listen.start")) {
+        fixture->events[fixture->events_len++] = 'L';
+    }
+    return 0;
+}
+
+static void test_speak_start(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    assert(fixture.started == 1);
+    assert(fixture.stream == 22);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_SPEAKING);
+    assert(strcmp(nova_voice_status(voice)->reply, "hello") == 0);
+    nova_voice_free(voice);
+}
+
+static void test_unsupported_speak(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"opus\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = stop_speaker;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    assert(fixture.started == 0);
+    assert(fixture.cancels == 0);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_CORE_ERROR);
+    nova_voice_tick(voice);
+    assert(fixture.cancels == 1);
+    static const char good[] =
+        "{\"v\":1,\"id\":\"g\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":31,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"good\"}}";
+    nova_voice_message(voice, 1, (const uint8_t *)good, strlen(good));
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    assert(fixture.stops == 1);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_CORE_ERROR);
+    nova_voice_tick(voice);
+    static const char bad_rate[] =
+        "{\"v\":1,\"id\":\"r\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":44,\"codec\":\"pcm16\",\"sample_rate\":8000,\"text\":\"x\"}}";
+    nova_voice_message(voice, 1, (const uint8_t *)bad_rate, strlen(bad_rate));
+    assert(fixture.started == 1);
+    nova_voice_tick(voice);
+    assert(fixture.cancels == 3);
+    assert(fixture.last_cancel_stream == 44);
+    nova_voice_free(voice);
+}
+
+static void test_speak_frames(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    static const uint8_t frame[] = {1, 0, 0, 0, 0, 22, 0, 0, 0, 0, 0x34, 0x12, 0xfe, 0xff};
+    static const uint8_t other[] = {1, 0, 0, 0, 0, 99, 0, 0, 0, 0, 0, 0};
+    static const uint8_t gap[] = {1, 0, 0, 0, 0, 22, 0, 0, 0, 2, 0, 0};
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    nova_voice_message(voice, 2, other, sizeof(other));
+    assert(fixture.plays == 0);
+    nova_voice_message(voice, 2, frame, sizeof(frame));
+    assert(fixture.plays == 1);
+    assert(fixture.count == 2);
+    assert(fixture.samples[0] == 0x1234);
+    assert(fixture.samples[1] == -2);
+    nova_voice_message(voice, 2, gap, sizeof(gap));
+    assert(fixture.stops == 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_CORE_ERROR);
+    nova_voice_tick(voice);
+    assert(fixture.cancels == 1);
+    assert(fixture.events_len == 4);
+    assert(memcmp(fixture.events, "APSC", 4) == 0);
+    nova_voice_free(voice);
+}
+
+static void test_speak_drain_done(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    static const char end[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22}}";
+    static const uint8_t last[] = {1, 1, 0, 0, 0, 22, 0, 0, 0, 0};
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_tick(voice);
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    nova_voice_message(voice, 2, last, sizeof(last));
+    assert(fixture.ends == 1);
+    nova_voice_played(voice, 22, 1);
+    nova_voice_tick(voice);
+    assert(fixture.done == 0);
+    nova_voice_message(voice, 1, (const uint8_t *)end, strlen(end));
+    assert(fixture.ends == 1);
+    assert(fixture.done == 0);
+    nova_voice_tick(voice);
+    assert(fixture.done == 1);
+    assert(fixture.events_len == 3);
+    assert(memcmp(fixture.events, "AED", 3) == 0);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    nova_voice_free(voice);
+}
+
+static void test_speak_interrupted(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    static const char *ends[] = {
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22,\"reason\":\"cancelled\"}}",
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22,\"reason\":\"error\"}}",
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22,\"reason\":\"superseded\"}}"
+    };
+    static const uint8_t frame[] = {1, 0, 0, 0, 0, 22, 0, 0, 0, 0, 1, 0};
+    for (size_t i = 0; i < 3; ++i) {
+        speaker_fixture fixture = {0};
+        nova_voice_config config = {0};
+        config.ctx = &fixture;
+        config.node = "test";
+        config.send = speaker_send;
+        config.mic = noop_mic;
+        config.play_start = start_speaker;
+        config.play = play_speaker;
+        config.play_end = end_speaker;
+        config.play_stop = stop_speaker;
+        config.changed = noop_changed;
+        config.now = clock_now;
+        config.ticks_ms = clock_now;
+        config.random = random_bytes;
+        nova_voice *voice = nova_voice_new(&config);
+        assert(voice != NULL);
+        nova_voice_connected(voice, 1);
+        nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+        if (i != 1) {
+            nova_voice_message(voice, 2, frame, sizeof(frame));
+            assert(fixture.plays == 1);
+        }
+        nova_voice_message(voice, 1, (const uint8_t *)ends[i], strlen(ends[i]));
+        assert(fixture.stops == 1);
+        assert(fixture.ends == 0);
+        assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+        assert(nova_voice_status(voice)->reason ==
+            (i == 1 ? NOVA_VOICE_REASON_CORE_ERROR : NOVA_VOICE_REASON_NONE));
+        nova_voice_played(voice, 22, 1);
+        nova_voice_tick(voice);
+        assert(fixture.done == 0);
+        nova_voice_free(voice);
+    }
+}
+
+static void test_chained_speak(int separate_ticks)
+{
+    static const char *starts[] = {
+        "{\"v\":1,\"id\":\"a\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"a\"}}",
+        "{\"v\":1,\"id\":\"b\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":23,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"b\"}}"
+    };
+    static const char *ends[] = {
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22}}",
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":23}}"
+    };
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = count_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    changed_count = 0;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_tick(voice);
+    nova_voice_message(voice, 1, (const uint8_t *)starts[0], strlen(starts[0]));
+    nova_voice_message(voice, 1, (const uint8_t *)ends[0], strlen(ends[0]));
+    nova_voice_message(voice, 1, (const uint8_t *)starts[1], strlen(starts[1]));
+    assert(fixture.started == 2);
+    assert(changed_count == 2);
+    nova_voice_played(voice, 22, 1);
+    assert(fixture.done == 0);
+    if (separate_ticks) {
+        nova_voice_tick(voice);
+        assert(fixture.done == 1);
+        assert(fixture.last_done_stream == 22);
+    }
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_SPEAKING);
+    nova_voice_message(voice, 1, (const uint8_t *)ends[1], strlen(ends[1]));
+    nova_voice_played(voice, 23, 1);
+    nova_voice_tick(voice);
+    assert(fixture.done == (unsigned)(separate_ticks ? 2 : 1));
+    assert(fixture.last_done_stream == 23);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    nova_voice_free(voice);
+}
+
+static void test_speak_interrupt(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = controlled_random;
+    fail_random = 0;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_tick(voice);
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    nova_voice_press(voice);
+    assert(fixture.events_len == 2);
+    assert(memcmp(fixture.events, "AS", 2) == 0);
+    fail_random = 1;
+    nova_voice_tick(voice);
+    assert(fixture.events_len == 2);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    fail_random = 0;
+    nova_voice_tick(voice);
+    assert(fixture.events_len == 4);
+    assert(memcmp(fixture.events, "ASCL", 4) == 0);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_LISTENING);
+    static const char not_found[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\","
+        "\"ref\":\"00000000010000000000000000\","
+        "\"type\":\"error\",\"payload\":{\"code\":\"not_found\",\"message\":\"gone\","
+        "\"ref\":\"00000000010000000000000000\"}}";
+    nova_voice_message(voice, 1, (const uint8_t *)not_found, strlen(not_found));
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_LISTENING);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_NONE);
+    nova_voice_free(voice);
+}
+
+static void test_speak_player_failure(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    nova_voice_played(voice, 22, 0);
+    assert(fixture.stops == 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_PLAYBACK);
+    nova_voice_tick(voice);
+    assert(fixture.cancels == 1);
+    assert(fixture.done == 0);
+    nova_voice_free(voice);
+}
+
+static void test_speak_timeouts(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    static const char end[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22}}";
+    static const uint8_t frames[][12] = {
+        {1, 0, 0, 0, 0, 22, 0, 0, 0, 0, 1, 0},
+        {1, 1, 0, 0, 0, 22, 0, 0, 0, 0, 1, 0}
+    };
+    for (unsigned drain = 0; drain < 2; ++drain) {
+        speaker_fixture fixture = {0};
+        nova_voice_config config = {0};
+        config.ctx = &fixture;
+        config.node = "test";
+        config.send = speaker_send;
+        config.mic = noop_mic;
+        config.play_start = start_speaker;
+        config.play = play_speaker;
+        config.play_end = end_speaker;
+        config.play_stop = stop_speaker;
+        config.changed = noop_changed;
+        config.now = clock_now;
+        config.ticks_ms = test_ticks;
+        config.random = random_bytes;
+        fake_ticks = 0;
+        nova_voice *voice = nova_voice_new(&config);
+        assert(voice != NULL);
+        nova_voice_connected(voice, 1);
+        nova_voice_tick(voice);
+        nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+        fake_ticks = 59000;
+        nova_voice_message(voice, 2, frames[drain], sizeof(frames[drain]));
+        if (drain) {
+            nova_voice_message(voice, 1, (const uint8_t *)end, strlen(end));
+        }
+        fake_ticks = 60000;
+        nova_voice_tick(voice);
+        assert(fixture.stops == 0);
+        fake_ticks = 119000;
+        nova_voice_tick(voice);
+        assert(fixture.stops == 1);
+        assert(fixture.cancels == (drain ? 0u : 1u));
+        assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+        assert(nova_voice_status(voice)->reason ==
+            (drain ? NOVA_VOICE_REASON_PLAYBACK : NOVA_VOICE_REASON_TIMEOUT));
+        nova_voice_free(voice);
+    }
+}
+
+static void test_text_while_speaking(void)
+{
+    static const char accept[] =
+        "{\"v\":1,\"id\":\"a\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.listen.accept\",\"payload\":{\"stream_id\":9,"
+        "\"codec\":\"pcm16\",\"sample_rate\":16000,\"frame_ms\":20,\"max_secs\":30}}";
+    static const char *deltas[] = {
+        "{\"v\":1,\"id\":\"a\",\"node\":\"core\",\"ref\":\"voice-9\","
+        "\"type\":\"control.text.reply\",\"payload\":{\"ref\":\"voice-9\","
+        "\"kind\":\"delta\",\"text\":\"hel\"}}",
+        "{\"v\":1,\"id\":\"b\",\"node\":\"core\",\"ref\":\"voice-9\","
+        "\"type\":\"control.text.reply\",\"payload\":{\"ref\":\"voice-9\","
+        "\"kind\":\"delta\",\"text\":\"lo\"}}"
+    };
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":42,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"replacement\"}}";
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = count_changed;
+    config.now = clock_now;
+    config.ticks_ms = test_ticks;
+    config.random = random_bytes;
+    fake_ticks = 0;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_press(voice);
+    nova_voice_message(voice, 1, (const uint8_t *)accept, strlen(accept));
+    nova_voice_end(voice, 1);
+    nova_voice_message(voice, 1, (const uint8_t *)deltas[0], strlen(deltas[0]));
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    nova_voice_message(voice, 1, (const uint8_t *)deltas[1], strlen(deltas[1]));
+    assert(strcmp(nova_voice_status(voice)->reply, "hello") == 0);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_SPEAKING);
+    static const char end[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22}}";
+    nova_voice_message(voice, 1, (const uint8_t *)end, strlen(end));
+    nova_voice_played(voice, 22, 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_NONE);
+    fake_ticks = 179999;
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
+    fake_ticks = 180000;
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_TIMEOUT);
+    static const char final[] =
+        "{\"v\":1,\"id\":\"f\",\"node\":\"core\",\"ref\":\"voice-9\","
+        "\"type\":\"control.text.reply\",\"payload\":{\"ref\":\"voice-9\","
+        "\"kind\":\"final\",\"text\":\"final answer\"}}";
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    int changed_before_final = changed_count;
+    nova_voice_message(voice, 1, (const uint8_t *)final, strlen(final));
+    assert(changed_count == changed_before_final);
+    assert(strcmp(nova_voice_status(voice)->reply, "final answer") == 0);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_SPEAKING);
+    nova_voice_message(voice, 1, (const uint8_t *)end, strlen(end));
+    nova_voice_played(voice, 22, 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    nova_voice_free(voice);
+}
+
+static void test_speak_disconnect(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    nova_voice_connected(voice, 0);
+    assert(fixture.stops == 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_OFFLINE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_CONNECTION_LOST);
+    nova_voice_tick(voice);
+    assert(fixture.done == 0);
+    assert(fixture.cancels == 0);
+    nova_voice_free(voice);
+}
+
+static void test_speak_during_listening(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    static const char accept[] =
+        "{\"v\":1,\"id\":\"a\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.listen.accept\",\"payload\":{\"stream_id\":9,"
+        "\"codec\":\"pcm16\",\"sample_rate\":16000,\"frame_ms\":20,\"max_secs\":30}}";
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = speaker_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_tick(voice);
+    nova_voice_press(voice);
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    assert(fixture.started == 0);
+    assert(fixture.cancels == 0);
+    nova_voice_tick(voice);
+    assert(fixture.cancels == 1);
+    nova_voice_message(voice, 1, (const uint8_t *)accept, strlen(accept));
+    assert(fixture.mic == 1);
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    nova_voice_tick(voice);
+    assert(fixture.cancels == 2);
+    assert(fixture.mic == 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_LISTENING);
+    nova_voice_connected(voice, 0);
+    assert(fixture.mic == 0);
+    nova_voice_free(voice);
+}
+
+static void test_dismissed_turn_speak(void)
+{
+    static const char accept[] =
+        "{\"v\":1,\"id\":\"a\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.listen.accept\",\"payload\":{\"stream_id\":9,"
+        "\"codec\":\"pcm16\",\"sample_rate\":16000,\"frame_ms\":20,\"max_secs\":30}}";
+    static const char queued[] =
+        "{\"v\":1,\"id\":\"q\",\"node\":\"core\",\"ref\":\"voice-9\","
+        "\"type\":\"control.turn.event\",\"payload\":{\"turn_id\":42,"
+        "\"origin\":\"test\",\"kind\":\"queued\"}}";
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":42,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_press(voice);
+    nova_voice_message(voice, 1, (const uint8_t *)accept, strlen(accept));
+    nova_voice_end(voice, 1);
+    nova_voice_message(voice, 1, (const uint8_t *)queued, strlen(queued));
+    nova_voice_press(voice);
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    assert(fixture.started == 0);
+    nova_voice_tick(voice);
+    assert(fixture.cancels == 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    nova_voice_free(voice);
+}
+
+static void test_speak_end_before_last(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    static const char end[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22,\"reason\":\"partial\"}}";
+    static const uint8_t last[] = {1, 1, 0, 0, 0, 22, 0, 0, 0, 0};
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    nova_voice_message(voice, 1, (const uint8_t *)end, strlen(end));
+    assert(fixture.ends == 1);
+    nova_voice_message(voice, 2, last, sizeof(last));
+    assert(fixture.ends == 1);
+    nova_voice_played(voice, 22, 1);
+    nova_voice_tick(voice);
+    assert(fixture.done == 1);
+    nova_voice_free(voice);
+}
+
+static void test_cancel_chained_speak(void)
+{
+    static const char *starts[] = {
+        "{\"v\":1,\"id\":\"a\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"a\"}}",
+        "{\"v\":1,\"id\":\"b\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":23,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"b\"}}"
+    };
+    static const char *ends[] = {
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22}}",
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":23,\"reason\":\"cancelled\"}}",
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":23}}"
+    };
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_message(voice, 1, (const uint8_t *)starts[0], strlen(starts[0]));
+    nova_voice_message(voice, 1, (const uint8_t *)ends[0], strlen(ends[0]));
+    nova_voice_message(voice, 1, (const uint8_t *)starts[1], strlen(starts[1]));
+    nova_voice_message(voice, 1, (const uint8_t *)ends[1], strlen(ends[1]));
+    assert(fixture.stops == 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    nova_voice_message(voice, 1, (const uint8_t *)starts[1], strlen(starts[1]));
+    nova_voice_message(voice, 1, (const uint8_t *)ends[2], strlen(ends[2]));
+    nova_voice_played(voice, 23, 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    nova_voice_free(voice);
+}
+
+static void test_bad_speak_frames(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    static const uint8_t good[] = {1, 0, 0, 0, 0, 22, 0, 0, 0, 0, 1, 0};
+    static const uint8_t odd[] = {1, 0, 0, 0, 0, 22, 0, 0, 0, 0, 1};
+    for (unsigned repeat = 0; repeat < 2; ++repeat) {
+        speaker_fixture fixture = {0};
+        nova_voice_config config = {0};
+        config.ctx = &fixture;
+        config.node = "test";
+        config.send = speaker_send;
+        config.mic = noop_mic;
+        config.play_start = start_speaker;
+        config.play = play_speaker;
+        config.play_end = end_speaker;
+        config.play_stop = stop_speaker;
+        config.changed = noop_changed;
+        config.now = clock_now;
+        config.ticks_ms = clock_now;
+        config.random = random_bytes;
+        nova_voice *voice = nova_voice_new(&config);
+        assert(voice != NULL);
+        nova_voice_connected(voice, 1);
+        nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+        if (repeat) {
+            nova_voice_message(voice, 2, good, sizeof(good));
+        }
+        nova_voice_message(voice, 2, repeat ? good : odd, repeat ? sizeof(good) : sizeof(odd));
+        assert(fixture.stops == 1);
+        assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_CORE_ERROR);
+        unsigned plays = fixture.plays;
+        nova_voice_message(voice, 2, good, sizeof(good));
+        assert(fixture.plays == plays);
+        nova_voice_tick(voice);
+        assert(fixture.cancels == 1);
+        nova_voice_free(voice);
+    }
+}
+
+static void test_old_drain_timeout(void)
+{
+    static const char *starts[] = {
+        "{\"v\":1,\"id\":\"a\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"a\"}}",
+        "{\"v\":1,\"id\":\"b\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":23,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"b\"}}"
+    };
+    static const char end[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22}}";
+    static const uint8_t frame[] = {1, 0, 0, 0, 0, 23, 0, 0, 0, 0, 1, 0};
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = test_ticks;
+    config.random = random_bytes;
+    fake_ticks = 0;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_message(voice, 1, (const uint8_t *)starts[0], strlen(starts[0]));
+    nova_voice_message(voice, 1, (const uint8_t *)end, strlen(end));
+    nova_voice_message(voice, 1, (const uint8_t *)starts[1], strlen(starts[1]));
+    fake_ticks = 59000;
+    nova_voice_message(voice, 2, frame, sizeof(frame));
+    fake_ticks = 60000;
+    nova_voice_tick(voice);
+    assert(fixture.stops == 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_PLAYBACK);
+    nova_voice_free(voice);
+}
+
+static void test_player_failure_after_end_and_unknown(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    static const char end[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22}}";
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    nova_voice_played(voice, 0, 0);
+    assert(fixture.stops == 0);
+    nova_voice_played(voice, 77, 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_SPEAKING);
+    nova_voice_message(voice, 1, (const uint8_t *)end, strlen(end));
+    nova_voice_played(voice, 22, 0);
+    assert(fixture.stops == 1);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_PLAYBACK);
+    nova_voice_tick(voice);
+    assert(fixture.cancels == 0);
+    assert(fixture.done == 0);
+    nova_voice_free(voice);
+}
+
+static void test_interrupt_after_speak_end(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    static const char end[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22}}";
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_tick(voice);
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    nova_voice_message(voice, 1, (const uint8_t *)end, strlen(end));
+    nova_voice_press(voice);
+    nova_voice_tick(voice);
+    assert(fixture.cancels == 0);
+    assert(fixture.events_len == 4);
+    assert(memcmp(fixture.events, "AESL", 4) == 0);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_LISTENING);
+    nova_voice_message(voice, 1, (const uint8_t *)end, strlen(end));
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_LISTENING);
+    nova_voice_free(voice);
+}
+
+static void test_three_chained_streams(void)
+{
+    static const char *starts[] = {
+        "{\"v\":1,\"id\":\"a\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"a\"}}",
+        "{\"v\":1,\"id\":\"b\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":23,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"b\"}}",
+        "{\"v\":1,\"id\":\"c\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":24,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"c\"}}"
+    };
+    static const char *ends[] = {
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22}}",
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":23}}",
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":24}}"
+    };
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = count_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    changed_count = 0;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    for (size_t i = 0; i < 3; ++i) {
+        nova_voice_message(voice, 1, (const uint8_t *)starts[i], strlen(starts[i]));
+        nova_voice_message(voice, 1, (const uint8_t *)ends[i], strlen(ends[i]));
+    }
+    assert(fixture.started == 3);
+    assert(changed_count == 2);
+    nova_voice_played(voice, 22, 1);
+    nova_voice_played(voice, 23, 1);
+    nova_voice_played(voice, 24, 1);
+    nova_voice_tick(voice);
+    assert(fixture.done == 1);
+    assert(fixture.last_done_stream == 24);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    nova_voice_message(voice, 1, (const uint8_t *)starts[0], strlen(starts[0]));
+    nova_voice_message(voice, 1, (const uint8_t *)ends[0], strlen(ends[0]));
+    nova_voice_message(voice, 1, (const uint8_t *)starts[1], strlen(starts[1]));
+    nova_voice_connected(voice, 0);
+    assert(fixture.stops == 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_OFFLINE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_CONNECTION_LOST);
+    nova_voice_tick(voice);
+    assert(fixture.done == 1);
+    nova_voice_free(voice);
+}
+
+static void test_all_pending_slots_retry(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":31,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    static const char end[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":31}}";
+    static const char accept[] =
+        "{\"v\":1,\"id\":\"a\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.listen.accept\",\"payload\":{\"stream_id\":9,"
+        "\"codec\":\"pcm16\",\"sample_rate\":16000,\"frame_ms\":20,\"max_secs\":30}}";
+    static const char bad[] =
+        "{\"v\":1,\"id\":\"b\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"opus\",\"sample_rate\":16000,\"text\":\"bad\"}}";
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = controlled_random;
+    fail_random = 0;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    nova_voice_message(voice, 1, (const uint8_t *)end, strlen(end));
+    nova_voice_played(voice, 31, 1);
+    nova_voice_press(voice);
+    nova_voice_press(voice);
+    nova_voice_message(voice, 1, (const uint8_t *)accept, strlen(accept));
+    nova_voice_message(voice, 1, (const uint8_t *)bad, strlen(bad));
+    fixture.events_len = 0;
+    fixture.capture_all = 1;
+    fail_random = 1;
+    nova_voice_tick(voice);
+    assert(fixture.events_len == 0);
+    fail_random = 0;
+    nova_voice_tick(voice);
+    assert(fixture.events_len == 4);
+    assert(memcmp(fixture.events, "VICD", 4) == 0);
+    assert(fixture.last_done_stream == 31);
+    nova_voice_free(voice);
+}
+
+static void test_newest_cancel_slots(void)
+{
+    static const char *accept[] = {
+        "{\"v\":1,\"id\":\"a\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.listen.accept\",\"payload\":{\"stream_id\":9,"
+        "\"codec\":\"pcm16\",\"sample_rate\":16000,\"frame_ms\":20,\"max_secs\":30}}",
+        "{\"v\":1,\"id\":\"b\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.listen.accept\",\"payload\":{\"stream_id\":10,"
+        "\"codec\":\"pcm16\",\"sample_rate\":16000,\"frame_ms\":20,\"max_secs\":30}}"
+    };
+    static const char *speak[] = {
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"opus\",\"sample_rate\":16000,\"text\":\"x\"}}",
+        "{\"v\":1,\"id\":\"t\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":23,\"codec\":\"opus\",\"sample_rate\":16000,\"text\":\"x\"}}"
+    };
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = noop_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    for (size_t i = 0; i < 2; ++i) {
+        nova_voice_message(voice, 1, (const uint8_t *)accept[i], strlen(accept[i]));
+        nova_voice_message(voice, 1, (const uint8_t *)speak[i], strlen(speak[i]));
+    }
+    nova_voice_tick(voice);
+    assert(fixture.last_listen_cancel_stream == 10);
+    assert(fixture.cancels == 1);
+    assert(fixture.last_cancel_stream == 23);
+    nova_voice_free(voice);
+}
+
+static void test_speaking_send_failure(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"hello\"}}";
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = speaker_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = noop_changed;
+    config.now = clock_now;
+    config.ticks_ms = clock_now;
+    config.random = random_bytes;
+    fixture.fail_at = 1;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_message(voice, 1, (const uint8_t *)start, strlen(start));
+    nova_voice_tick(voice);
+    assert(fixture.stops == 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_CORE_ERROR);
+    nova_voice_free(voice);
+}
+
+static void test_cancelled_wait_with_notice(void)
+{
+    static const char notice[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"notice\"}}";
+    static const char end[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22}}";
+    static const char *replies[] = {
+        "{\"v\":1,\"id\":\"r\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.listen.reject\",\"payload\":{\"reason\":\"busy\"}}",
+        NULL,
+        "{\"v\":1,\"id\":\"a\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.listen.accept\",\"payload\":{\"stream_id\":9,"
+        "\"codec\":\"pcm16\",\"sample_rate\":16000,\"frame_ms\":20,\"max_secs\":30}}",
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\","
+        "\"ref\":\"00000000010000000000000000\",\"type\":\"error\","
+        "\"payload\":{\"code\":\"internal\",\"message\":\"x\","
+        "\"ref\":\"00000000010000000000000000\"}}"
+    };
+    unsigned failures = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        speaker_fixture fixture = {0};
+        nova_voice_config config = {0};
+        config.ctx = &fixture;
+        config.node = "test";
+        config.send = speaker_send;
+        config.mic = speaker_mic;
+        config.play_start = start_speaker;
+        config.play = play_speaker;
+        config.play_end = end_speaker;
+        config.play_stop = stop_speaker;
+        config.changed = count_changed;
+        config.now = clock_now;
+        config.ticks_ms = test_ticks;
+        config.random = random_bytes;
+        fake_ticks = 0;
+        changed_count = 0;
+        nova_voice *voice = nova_voice_new(&config);
+        assert(voice != NULL);
+        nova_voice_connected(voice, 1);
+        nova_voice_tick(voice);
+        nova_voice_press(voice);
+        nova_voice_press(voice);
+        nova_voice_message(voice, 1, (const uint8_t *)notice, strlen(notice));
+        int changes = changed_count;
+        if (replies[i]) {
+            nova_voice_message(voice, 1, (const uint8_t *)replies[i], strlen(replies[i]));
+        } else {
+            fake_ticks = 10000;
+            nova_voice_tick(voice);
+        }
+        if (nova_voice_status(voice)->state != NOVA_VOICE_SPEAKING || fixture.stops ||
+            changed_count != changes) {
+            fprintf(stderr, "cancelled wait case %zu changed playback\n", i);
+            ++failures;
+            nova_voice_free(voice);
+            continue;
+        }
+        nova_voice_message(voice, 1, (const uint8_t *)end, strlen(end));
+        nova_voice_played(voice, 22, 1);
+        nova_voice_tick(voice);
+        assert(fixture.ends == 1);
+        assert(fixture.done == 1);
+        assert(fixture.stops == 0);
+        assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+        if (i == 2) {
+            assert(fixture.last_listen_cancel_stream == 9);
+        }
+        nova_voice_free(voice);
+    }
+    assert(failures == 0);
+}
+
+static void test_multiple_speaking_presses(void)
+{
+    static const char *starts[] = {
+        "{\"v\":1,\"id\":\"a\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"a\"}}",
+        "{\"v\":1,\"id\":\"b\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+        "\"stream_id\":23,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"b\"}}"
+    };
+    unsigned failures = 0;
+    for (size_t i = 0; i < 3; ++i) {
+        speaker_fixture fixture = {0};
+        nova_voice_config config = {0};
+        config.ctx = &fixture;
+        config.node = "test";
+        config.send = speaker_send;
+        config.mic = speaker_mic;
+        config.play_start = start_speaker;
+        config.play = play_speaker;
+        config.play_end = end_speaker;
+        config.play_stop = stop_speaker;
+        config.changed = count_changed;
+        config.now = clock_now;
+        config.ticks_ms = clock_now;
+        config.random = random_bytes;
+        changed_count = 0;
+        nova_voice *voice = nova_voice_new(&config);
+        assert(voice != NULL);
+        nova_voice_connected(voice, 1);
+        nova_voice_tick(voice);
+        nova_voice_message(voice, 1, (const uint8_t *)starts[0], strlen(starts[0]));
+        nova_voice_press(voice);
+        nova_voice_press(voice);
+        if (i == 1) {
+            nova_voice_press(voice);
+        }
+        if (i == 2) {
+            nova_voice_message(voice, 1, (const uint8_t *)starts[1], strlen(starts[1]));
+        }
+        nova_voice_tick(voice);
+        const char *expected = i == 2 ? "ASASCL" : "ASCL";
+        size_t expected_len = strlen(expected);
+        if (nova_voice_status(voice)->state != NOVA_VOICE_LISTENING ||
+            fixture.events_len != expected_len ||
+            memcmp(fixture.events, expected, expected_len) || fixture.cancels != 1 ||
+            fixture.last_cancel_stream != (i == 2 ? 23u : 22u) ||
+            changed_count != (i == 2 ? 6 : 4)) {
+            fprintf(stderr, "multiple press case %zu incorrect ordering or state\n", i);
+            ++failures;
+        }
+        nova_voice_free(voice);
+    }
+    assert(failures == 0);
+}
+
+static const char overlap_notice[] =
+    "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+    "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":0,"
+    "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"notice\"}}";
+static const char overlap_notice_end[] =
+    "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+    "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22}}";
+static const char overlap_accept[] =
+    "{\"v\":1,\"id\":\"a\",\"node\":\"core\",\"ref\":null,"
+    "\"type\":\"control.listen.accept\",\"payload\":{\"stream_id\":9,"
+    "\"codec\":\"pcm16\",\"sample_rate\":16000,\"frame_ms\":20,\"max_secs\":30}}";
+
+static void overlap_message(nova_voice *voice, const char *message)
+{
+    nova_voice_message(voice, 1, (const uint8_t *)message, strlen(message));
+}
+
+static nova_voice *overlap_connected(speaker_fixture *fixture)
+{
+    nova_voice_config config = {0};
+    config.ctx = fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = speaker_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = count_changed;
+    config.now = clock_now;
+    config.ticks_ms = test_ticks;
+    config.random = random_bytes;
+    fake_ticks = 0;
+    changed_count = 0;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    nova_voice_tick(voice);
+    return voice;
+}
+
+static nova_voice *overlap_open_turn(speaker_fixture *fixture)
+{
+    nova_voice *voice = overlap_connected(fixture);
+    nova_voice_press(voice);
+    overlap_message(voice, overlap_accept);
+    nova_voice_end(voice, 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
+    return voice;
+}
+
+static void test_notice_preserves_open_turn(void)
+{
+    static const char transcript[] =
+        "{\"v\":1,\"id\":\"t\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.transcript\",\"payload\":{\"stream_id\":9,"
+        "\"text\":\"hello\",\"final\":true}}";
+    unsigned failures = 0;
+    speaker_fixture fixture = {0};
+    nova_voice *voice = overlap_open_turn(&fixture);
+    overlap_message(voice, overlap_notice);
+    overlap_message(voice, transcript);
+    if (nova_voice_status(voice)->reply[0] != 0) {
+        fprintf(stderr, "notice text leaked into reply\n");
+        ++failures;
+    }
+    if (strcmp(nova_voice_status(voice)->transcript, "hello")) {
+        fprintf(stderr, "transcript dropped during notice\n");
+        ++failures;
+    }
+    overlap_message(voice, overlap_notice_end);
+    nova_voice_played(voice, 22, 1);
+    if (nova_voice_status(voice)->state != NOVA_VOICE_THINKING) {
+        fprintf(stderr, "open turn lost after notice drained\n");
+        ++failures;
+    }
+    nova_voice_free(voice);
+    assert(failures == 0);
+}
+
+static void test_notice_resume_after_interruption(void)
+{
+    static const char *ends[] = {
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22,\"reason\":\"error\"}}",
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22,\"reason\":\"cancelled\"}}",
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22,\"reason\":\"superseded\"}}"
+    };
+    for (size_t i = 0; i < 3; ++i) {
+        speaker_fixture fixture = {0};
+        nova_voice *voice = overlap_open_turn(&fixture);
+        overlap_message(voice, overlap_notice);
+        overlap_message(voice, ends[i]);
+        assert(fixture.stops == 1);
+        assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
+        assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_NONE);
+        nova_voice_tick(voice);
+        assert(fixture.done == 0);
+        nova_voice_free(voice);
+    }
+}
+
+static void test_notice_turn_deadlines(void)
+{
+    static const char *messages[] = {
+        "{\"v\":1,\"id\":\"t\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.transcript\",\"payload\":{\"stream_id\":9,"
+        "\"text\":\"\",\"final\":true}}",
+        "{\"v\":1,\"id\":\"f\",\"node\":\"core\",\"ref\":\"voice-9\","
+        "\"type\":\"control.text.reply\",\"payload\":{\"ref\":\"voice-9\","
+        "\"kind\":\"final\",\"text\":\"answer\"}}"
+    };
+    for (size_t i = 0; i < 2; ++i) {
+        speaker_fixture fixture = {0};
+        nova_voice *voice = overlap_open_turn(&fixture);
+        overlap_message(voice, overlap_notice);
+        overlap_message(voice, messages[i]);
+        fake_ticks = 50000;
+        nova_voice_tick(voice);
+        assert(nova_voice_status(voice)->state == NOVA_VOICE_SPEAKING);
+        overlap_message(voice, overlap_notice_end);
+        nova_voice_played(voice, 22, 1);
+        assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
+        fake_ticks += i ? 9999 : 2999;
+        nova_voice_tick(voice);
+        assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
+        ++fake_ticks;
+        nova_voice_tick(voice);
+        assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+        assert(nova_voice_status(voice)->reason ==
+            (i ? NOVA_VOICE_REASON_NONE : NOVA_VOICE_REASON_NOTHING_HEARD));
+        nova_voice_free(voice);
+    }
+}
+
+static void test_listen_error_during_notice(void)
+{
+    static const char error[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.listen.end\",\"payload\":{\"stream_id\":9,\"reason\":\"error\"}}";
+    speaker_fixture fixture = {0};
+    nova_voice *voice = overlap_open_turn(&fixture);
+    overlap_message(voice, overlap_notice);
+    overlap_message(voice, error);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_SPEAKING);
+    assert(fixture.stops == 0);
+    overlap_message(voice, overlap_notice_end);
+    nova_voice_played(voice, 22, 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_CORE_ERROR);
+    nova_voice_free(voice);
+}
+
+static void test_unowned_speech_returns_idle(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":42,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"other\"}}";
+    speaker_fixture fixture = {0};
+    nova_voice_config config = {0};
+    config.ctx = &fixture;
+    config.node = "test";
+    config.send = speaker_send;
+    config.mic = speaker_mic;
+    config.play_start = start_speaker;
+    config.play = play_speaker;
+    config.play_end = end_speaker;
+    config.play_stop = stop_speaker;
+    config.changed = count_changed;
+    config.now = clock_now;
+    config.ticks_ms = test_ticks;
+    config.random = random_bytes;
+    fake_ticks = 0;
+    nova_voice *voice = nova_voice_new(&config);
+    assert(voice != NULL);
+    nova_voice_connected(voice, 1);
+    overlap_message(voice, start);
+    overlap_message(voice, overlap_notice_end);
+    nova_voice_played(voice, 22, 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_NONE);
+    nova_voice_free(voice);
+}
+
+static void test_turn_failure_during_speech(void)
+{
+    static const char queued[] =
+        "{\"v\":1,\"id\":\"q\",\"node\":\"core\",\"ref\":\"voice-9\","
+        "\"type\":\"control.turn.event\",\"payload\":{\"turn_id\":42,"
+        "\"origin\":\"test\",\"kind\":\"queued\"}}";
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":42,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"answer\"}}";
+    static const char *failures[] = {
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":\"voice-9\","
+        "\"type\":\"control.text.reply\",\"payload\":{\"ref\":\"voice-9\",\"kind\":\"error\"}}",
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":\"voice-9\","
+        "\"type\":\"control.text.reply\",\"payload\":{\"ref\":\"voice-9\",\"kind\":\"final\","
+        "\"aborted\":true}}",
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.turn.event\",\"payload\":{\"turn_id\":42,"
+        "\"origin\":\"test\",\"kind\":\"error\"}}",
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.turn.event\",\"payload\":{\"turn_id\":42,"
+        "\"origin\":\"test\",\"kind\":\"final\",\"aborted\":true}}",
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.turn.event\",\"payload\":{\"turn_id\":42,"
+        "\"origin\":\"test\",\"kind\":\"cancelled\"}}",
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":\"voice-9\","
+        "\"type\":\"error\",\"payload\":{\"code\":\"internal\",\"message\":\"x\","
+        "\"ref\":\"voice-9\"}}"
+    };
+    unsigned failed = 0;
+    for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
+        speaker_fixture fixture = {0};
+        nova_voice *voice = overlap_open_turn(&fixture);
+        overlap_message(voice, queued);
+        overlap_message(voice, start);
+        int changes = changed_count;
+        overlap_message(voice, failures[i]);
+        assert(nova_voice_status(voice)->state == NOVA_VOICE_SPEAKING);
+        assert(fixture.stops == 0);
+        assert(changed_count == changes);
+        overlap_message(voice, overlap_notice_end);
+        nova_voice_played(voice, 22, 1);
+        if (nova_voice_status(voice)->state != NOVA_VOICE_IDLE ||
+            nova_voice_status(voice)->reason != NOVA_VOICE_REASON_CORE_ERROR) {
+            fprintf(stderr, "speech turn failure case %zu did not report core error\n", i);
+            ++failed;
+        }
+        nova_voice_tick(voice);
+        assert(fixture.done == 1);
+        nova_voice_free(voice);
+    }
+    assert(failed == 0);
+}
+
+static void test_notice_cancel_after_turn_error(void)
+{
+    static const char error[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.listen.end\",\"payload\":{\"stream_id\":9,\"reason\":\"error\"}}";
+    static const char cancelled[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22,\"reason\":\"cancelled\"}}";
+    speaker_fixture fixture = {0};
+    nova_voice *voice = overlap_open_turn(&fixture);
+    overlap_message(voice, overlap_notice);
+    overlap_message(voice, error);
+    overlap_message(voice, cancelled);
+    assert(fixture.stops == 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_CORE_ERROR);
+    nova_voice_free(voice);
+}
+
+static void test_failed_speech_closes_turn(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":42,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"answer\"}}";
+    static const uint8_t gap[] = {1, 0, 0, 0, 0, 22, 0, 0, 0, 1, 0, 0};
+    unsigned failed = 0;
+    for (size_t i = 0; i < 3; ++i) {
+        speaker_fixture fixture = {0};
+        nova_voice *voice = overlap_open_turn(&fixture);
+        overlap_message(voice, start);
+        if (i == 0) {
+            nova_voice_message(voice, 2, gap, sizeof(gap));
+        } else if (i == 1) {
+            nova_voice_played(voice, 22, 0);
+        } else {
+            fake_ticks = 60000;
+            nova_voice_tick(voice);
+        }
+        assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+        nova_voice_tick(voice);
+        overlap_message(voice, overlap_notice);
+        overlap_message(voice, overlap_notice_end);
+        nova_voice_played(voice, 22, 1);
+        if (nova_voice_status(voice)->state != NOVA_VOICE_IDLE) {
+            fprintf(stderr, "speech error case %zu left the turn open\n", i);
+            ++failed;
+        }
+        nova_voice_free(voice);
+    }
+    assert(failed == 0);
+}
+
+static void test_notice_after_listen_limit(void)
+{
+    static const char limit[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.listen.end\",\"payload\":{\"stream_id\":9,\"reason\":\"limit\"}}";
+    static const char transcript[] =
+        "{\"v\":1,\"id\":\"t\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.transcript\",\"payload\":{\"stream_id\":9,"
+        "\"text\":\"hello\",\"final\":true}}";
+    speaker_fixture fixture = {0};
+    nova_voice *voice = overlap_connected(&fixture);
+    nova_voice_press(voice);
+    overlap_message(voice, overlap_accept);
+    overlap_message(voice, limit);
+    assert(fixture.mic == 0);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
+    overlap_message(voice, overlap_notice);
+    overlap_message(voice, transcript);
+    overlap_message(voice, overlap_notice_end);
+    nova_voice_played(voice, 22, 1);
+    assert(strcmp(nova_voice_status(voice)->transcript, "hello") == 0);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
+    nova_voice_free(voice);
+}
+
+static void test_own_speech_interruption_closes_turn(void)
+{
+    static const char start[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":42,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"answer\"}}";
+    static const char cancelled[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22,\"reason\":\"cancelled\"}}";
+    speaker_fixture fixture = {0};
+    nova_voice *voice = overlap_open_turn(&fixture);
+    overlap_message(voice, start);
+    overlap_message(voice, cancelled);
+    assert(fixture.stops == 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_NONE);
+    overlap_message(voice, overlap_notice);
+    overlap_message(voice, overlap_notice_end);
+    nova_voice_played(voice, 22, 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    nova_voice_free(voice);
+}
+
+static void test_notice_preserves_transcript_deadline(void)
+{
+    speaker_fixture fixture = {0};
+    nova_voice *voice = overlap_open_turn(&fixture);
+    overlap_message(voice, overlap_notice);
+    fake_ticks = 50000;
+    overlap_message(voice, overlap_notice_end);
+    nova_voice_played(voice, 22, 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
+    fake_ticks += 59999;
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
+    ++fake_ticks;
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_TIMEOUT);
+    nova_voice_free(voice);
+}
+
+static void test_cancelled_listen_closes_turn(void)
+{
+    static const char cancelled[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.listen.end\",\"payload\":{\"stream_id\":9,"
+        "\"reason\":\"cancelled\"}}";
+    unsigned failed = 0;
+    for (size_t i = 0; i < 2; ++i) {
+        speaker_fixture fixture = {0};
+        nova_voice *voice = overlap_open_turn(&fixture);
+        if (i) {
+            overlap_message(voice, overlap_notice);
+        }
+        overlap_message(voice, cancelled);
+        if (i) {
+            assert(nova_voice_status(voice)->state == NOVA_VOICE_SPEAKING);
+            assert(fixture.stops == 0);
+            overlap_message(voice, overlap_notice_end);
+            nova_voice_played(voice, 22, 1);
+        }
+        if (nova_voice_status(voice)->state != NOVA_VOICE_IDLE ||
+            nova_voice_status(voice)->reason != NOVA_VOICE_REASON_NONE) {
+            fprintf(stderr, "cancelled listening case %zu left turn open\n", i);
+            ++failed;
+        }
+        nova_voice_free(voice);
+    }
+    assert(failed == 0);
+}
+
 int main(void)
 {
     assert(nova_voice_new(NULL) == NULL);
     int sends = 0;
     nova_voice_config config = {0};
+    config.play_start = noop_play_start;
+    config.play = noop_play;
+    config.play_end = noop_play_control;
+    config.play_stop = noop_play_control;
     config.mic = noop_mic;
     config.changed = noop_changed;
     config.ctx = &sends;
@@ -994,6 +2900,7 @@ int main(void)
     test_recording_timeout();
     test_empty_transcript_timeout();
     test_accept_timeout();
+    test_cancelled_accept_timeout();
     test_turn_final();
     test_reject();
     test_changed_once();
@@ -1009,5 +2916,44 @@ int main(void)
     test_required_callbacks();
     test_cancel_random_retry();
     test_start_error();
+    test_error_after_wait_cancel();
+    test_speak_start();
+    test_unsupported_speak();
+    test_speak_frames();
+    test_speak_drain_done();
+    test_speak_interrupted();
+    test_chained_speak(0);
+    test_chained_speak(1);
+    test_speak_interrupt();
+    test_speak_player_failure();
+    test_speak_timeouts();
+    test_text_while_speaking();
+    test_speak_disconnect();
+    test_speak_during_listening();
+    test_dismissed_turn_speak();
+    test_speak_end_before_last();
+    test_cancel_chained_speak();
+    test_bad_speak_frames();
+    test_old_drain_timeout();
+    test_player_failure_after_end_and_unknown();
+    test_interrupt_after_speak_end();
+    test_three_chained_streams();
+    test_all_pending_slots_retry();
+    test_newest_cancel_slots();
+    test_speaking_send_failure();
+    test_cancelled_wait_with_notice();
+    test_multiple_speaking_presses();
+    test_notice_preserves_open_turn();
+    test_notice_resume_after_interruption();
+    test_notice_turn_deadlines();
+    test_listen_error_during_notice();
+    test_unowned_speech_returns_idle();
+    test_turn_failure_during_speech();
+    test_notice_cancel_after_turn_error();
+    test_failed_speech_closes_turn();
+    test_notice_after_listen_limit();
+    test_own_speech_interruption_closes_turn();
+    test_notice_preserves_transcript_deadline();
+    test_cancelled_listen_closes_turn();
     return 0;
 }
