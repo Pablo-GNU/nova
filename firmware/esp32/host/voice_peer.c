@@ -18,6 +18,81 @@
 #include <unistd.h>
 #include <wolfssl/ssl.h>
 
+#ifdef NOVA_VOICE_PEER_HEAP
+typedef union {
+    max_align_t alignment;
+    size_t size;
+} heap_header;
+
+static size_t wolf_live;
+static size_t wolf_peak;
+static size_t object_sizes[2];
+static int object_kind;
+
+void *__real_calloc(size_t count, size_t size);
+
+void *__wrap_calloc(size_t count, size_t size)
+{
+    void *result = __real_calloc(count, size);
+    if (result && object_kind && (!count || size <= SIZE_MAX / count)) {
+        object_sizes[object_kind - 1] += count * size;
+    }
+    return result;
+}
+
+static void *tracked_malloc(size_t size)
+{
+    if (size > SIZE_MAX - sizeof(heap_header)) {
+        return NULL;
+    }
+    heap_header *header = malloc(sizeof(*header) + size);
+    if (!header) {
+        return NULL;
+    }
+    header->size = size;
+    wolf_live += size;
+    if (wolf_live > wolf_peak) {
+        wolf_peak = wolf_live;
+    }
+    return header + 1;
+}
+
+static void tracked_free(void *ptr)
+{
+    if (ptr) {
+        heap_header *header = (heap_header *)ptr - 1;
+        wolf_live -= header->size;
+        free(header);
+    }
+}
+
+static void *tracked_realloc(void *ptr, size_t size)
+{
+    if (!ptr) {
+        return tracked_malloc(size);
+    }
+    if (!size) {
+        tracked_free(ptr);
+        return NULL;
+    }
+    if (size > SIZE_MAX - sizeof(heap_header)) {
+        return NULL;
+    }
+    heap_header *header = (heap_header *)ptr - 1;
+    size_t old = header->size;
+    header = realloc(header, sizeof(*header) + size);
+    if (!header) {
+        return NULL;
+    }
+    header->size = size;
+    wolf_live = wolf_live - old + size;
+    if (wolf_live > wolf_peak) {
+        wolf_peak = wolf_live;
+    }
+    return header + 1;
+}
+#endif
+
 typedef struct {
     int fd;
 } socket_io;
@@ -412,6 +487,11 @@ int main(void)
     int previous_reason = -1;
     int was_connected = 0;
     setvbuf(stdin, NULL, _IONBF, 0);
+#ifdef NOVA_VOICE_PEER_HEAP
+    if (wolfSSL_SetAllocators(tracked_malloc, tracked_free, tracked_realloc) != 0) {
+        goto done;
+    }
+#endif
     if (wolfSSL_Init() != WOLFSSL_SUCCESS || wc_InitRng(&c.rng) != 0) {
         goto done;
     }
@@ -447,14 +527,26 @@ int main(void)
         key, key_len, 10000, 20000, 65536, NULL};
     nova_link_config cfg = {credentials, release_credentials, open_socket, close_socket,
         clock_valid, now, ticks, random_bytes, idle, message, &c};
+#ifdef NOVA_VOICE_PEER_HEAP
+    object_kind = 1;
+#endif
     link = nova_link_new(&cfg);
+#ifdef NOVA_VOICE_PEER_HEAP
+    object_kind = 0;
+#endif
     if (!link) {
         goto done;
     }
     c.link = link;
     nova_voice_config voice_cfg = {voice_send, voice_mic, play_start, play_samples, play_end,
         play_stop, changed, voice_now, ticks, random_bytes, &c, "esp-test"};
+#ifdef NOVA_VOICE_PEER_HEAP
+    object_kind = 2;
+#endif
     c.voice = nova_voice_new(&voice_cfg);
+#ifdef NOVA_VOICE_PEER_HEAP
+    object_kind = 0;
+#endif
     if (!c.voice) {
         goto done;
     }
@@ -516,5 +608,9 @@ done:
     }
     wipe(key, sizeof(key));
     wolfSSL_Cleanup();
+#ifdef NOVA_VOICE_PEER_HEAP
+    fprintf(stderr, "voice peer heap: wolfSSL peak %zu bytes, link %zu bytes, voice %zu bytes\n",
+        wolf_peak, object_sizes[0], object_sizes[1]);
+#endif
     return status;
 }

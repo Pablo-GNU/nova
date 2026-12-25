@@ -506,6 +506,19 @@ async fn main() -> Result<(), Error> {
     harness.scenario_five(&store).await?;
     harness.scenario_six().await?;
     harness.command("quit")?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = harness.peer.0.try_wait()? {
+            if !status.success() {
+                return Err(format!("voice peer exited: {status}").into());
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for voice peer exit".into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     harness.server.take().unwrap().shutdown().await;
     println!("voice interop scenarios 1-6 passed in {:?}", started.elapsed());
     Ok(())

@@ -41,6 +41,16 @@ successful application reply with `nova_link_reply_ok`. Unknown-message handling
 policy-level real-core interop remain to be completed.
 The existing Linux session interop test starts a real nova-core daemon on loopback and
 checks hello/ack and rejection by another CA.
+The host voice interop check also runs against a real loopback daemon. STT, TTS and the
+brain are fake, and microphone sound is synthetic. It checks a complete voice turn,
+silence with nothing heard, interruption during playback, cancellation while recording,
+a spoken notification dialogue, and daemon loss during playback followed by reconnection.
+It checks microphone and playback sample counts and hashes. Run it as part of
+`make -C firmware/esp32/host interop` or with the board wolfSSL configuration as part of
+`make -C firmware/esp32/host test-board-config`.
+The board-config voice peer reports its peak wolfSSL allocation and the separately
+allocated link and voice objects. This excludes cJSON, other allocations, the endpoint
+object, peer test buffers and stacks; it is not a measurement of total device memory.
 Interop needs an offline Cargo cache and `~/.cargo/bin`.
 The parser uses ESP-IDF's cJSON; set `CJSON_DIR` to override its location.
 Input is length-delimited; protocol nesting is limited to 32 and pairing to 128.
