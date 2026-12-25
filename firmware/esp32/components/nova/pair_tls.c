@@ -241,24 +241,32 @@ static int conversation(tls_io *state, WOLFSSL *ssl, nova_pairing *pair)
 {
     uint8_t buf[2048];
     int failure = NOVA_PAIR_PROTOCOL;
+    int committed = 0;
     for (;;) {
         int rc = send_pending(state, ssl, pair);
         if (rc) {
-            return rc;
+            return committed ? NOVA_PAIR_UNACKNOWLEDGED : rc;
         }
         nova_pair_state phase = nova_pairing_state(pair);
         if (phase == NOVA_PAIR_BOUND) {
             return 0;
         }
         if (phase == NOVA_PAIR_FAILED) {
-            return failure;
+            return committed ? NOVA_PAIR_UNACKNOWLEDGED : failure;
         }
         if (phase == NOVA_PAIR_COMMIT) {
+#ifdef NOVA_PAIR_TEST_HOOKS
+            nova_pair_test_commit_ready(state->io->io);
+#endif
+            if (deadline(state)) {
+                return NOVA_PAIR_TIMEOUT;
+            }
             const nova_bundle *result = nova_pairing_result(pair);
             if (!result) {
                 return NOVA_PAIR_PROTOCOL;
             }
             int stored = state->io->commit(state->io->io, result) == 0;
+            committed = stored;
             nova_pairing_committed(pair, stored);
             if (!stored) {
                 failure = NOVA_PAIR_STORAGE;
@@ -309,7 +317,7 @@ static int serve(const nova_pairing_config *cfg, const char *core, const char *f
     size_t der_len = 0;
     tls_io state;
     int group = WOLFSSL_ML_KEM_1024;
-    int ret = NOVA_PAIR_TLS_ERROR;
+    int ret = NOVA_PAIR_RESOURCE;
     if (!cfg || !cfg->rng || !cfg->key_der || !cfg->key_der_len ||
         cfg->key_der_len > NOVA_IDENTITY_KEY_DER_MAX || !io || !io->recv || !io->send ||
         !io->now || !io->ticks_ms || !io->wait || !io->commit) {
@@ -351,7 +359,7 @@ static int serve(const nova_pairing_config *cfg, const char *core, const char *f
     }
     pair = core ? nova_pairing_new_bound(core, fingerprint) : nova_pairing_new(cfg);
     if (!pair) {
-        ret = NOVA_PAIR_PROTOCOL;
+        ret = NOVA_PAIR_RESOURCE;
         goto done;
     }
     ret = conversation(&state, ssl, pair);

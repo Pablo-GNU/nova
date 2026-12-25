@@ -11,6 +11,7 @@ Run Linux sanitizer checks with `make -C firmware/esp32/host test` and verify
 C messages with nova-proto using `make -C firmware/esp32/host interop`.
 Interop also checks device CSRs and issued client certificates against nova-pki.
 The portable bundle validator checks signatures, certificate chains, time and identity.
+`nova/ws.h` contains the bounded, transport-independent WebSocket codec.
 `nova/pairing.h` handles the line-based pairing conversation and exposes a verified
 bundle for durable commit before acknowledging it. `nova/pair_tls.h` serves one
 connection over TLS using caller-supplied I/O, clocks, readiness and durable storage.

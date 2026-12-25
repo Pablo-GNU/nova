@@ -48,6 +48,11 @@ async fn conversation(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
         assert!(finish(child, reader).contains("result|-1\n"));
         return Ok(());
     }
+    if mode == "bad_config" {
+        assert!(connect(&endpoint, Some(&fp)).await.is_err());
+        assert!(finish(child, reader).contains("result|-8\n"));
+        return Ok(());
+    }
     let mut contact = connect(&endpoint, Some(&fp)).await?;
     assert_eq!(contact.hello.fingerprint, fp);
     if mode == "mid_disconnect" {
@@ -68,6 +73,8 @@ async fn conversation(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
         assert!(matches!(result, Err(PairError::Rejected(ref s)) if s == "storage"));
     } else if mode == "wrong_nonce" {
         assert!(matches!(result, Err(PairError::Rejected(_))));
+    } else if mode == "expire_commit" || mode == "unacknowledged" {
+        assert!(result.is_err());
     } else {
         result?;
     }
@@ -78,6 +85,12 @@ async fn conversation(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
         assert!(output.contains("result|0\n"));
     } else if mode == "storage" {
         assert!(output.contains("result|-5\n"));
+    } else if mode == "expire_commit" {
+        assert!(!output.contains("commit|"), "stored after deadline");
+        assert!(output.contains("result|-2\n"));
+    } else if mode == "unacknowledged" {
+        assert!(output.contains("commit|"));
+        assert!(output.contains("result|-7\n"));
     } else {
         assert!(output.contains("result|-4\n"));
     }
@@ -118,6 +131,9 @@ async fn allocation() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let output = finish(child, reader);
+        if nth == 1 {
+            assert!(output.contains("result|-8\n"), "local allocation: {output}");
+        }
         let allocation_line = output.lines().find(|line| line.starts_with("allocation|"))
             .ok_or("missing allocation result")?;
         let parts: Vec<_> = allocation_line.split('|').collect();
@@ -136,11 +152,53 @@ async fn allocation() -> Result<(), Box<dyn std::error::Error>> {
     unreachable!()
 }
 
+#[derive(Debug)]
+struct AcceptAnyCertificate;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyCertificate {
+    fn verify_server_cert(&self, _: &rustls_pki_types::CertificateDer<'_>,
+        _: &[rustls_pki_types::CertificateDer<'_>], _: &rustls_pki_types::ServerName<'_>,
+        _: &[u8], _: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(&self, msg: &[u8], cert: &rustls_pki_types::CertificateDer<'_>,
+        signature: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(msg, cert, signature,
+            &nova_pki::cnsa_provider().signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(&self, msg: &[u8], cert: &rustls_pki_types::CertificateDer<'_>,
+        signature: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(msg, cert, signature,
+            &nova_pki::cnsa_provider().signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![rustls::SignatureScheme::ML_DSA_87,
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            rustls::SignatureScheme::RSA_PSS_SHA256]
+    }
+}
+
 async fn weak(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
     let (child, endpoint, _, reader) = start(mode)?;
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    if mode == "x25519" {
-        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    provider.kx_groups = match mode {
+        "x25519" => vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+        "mlkem768" => vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM768],
+        "tls12" => provider.kx_groups,
+        _ => vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024],
+    };
+    if mode == "aes128" {
+        provider.cipher_suites = vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256];
+    } else if mode == "chacha" {
+        provider.cipher_suites = vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256];
+    } else if mode != "tls12" {
+        provider.cipher_suites = vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384];
     }
     let versions: &[&rustls::SupportedProtocolVersion] = if mode == "tls12" {
         &[&rustls::version::TLS12]
@@ -149,11 +207,22 @@ async fn weak(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
     };
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(versions)?
-        .with_root_certificates(rustls::RootCertStore::empty())
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate))
         .with_no_client_auth();
     let tcp = tokio::net::TcpStream::connect(endpoint).await?;
     let name = rustls_pki_types::ServerName::try_from("nova-pairing")?;
-    assert!(TlsConnector::from(Arc::new(config)).connect(name, tcp).await.is_err());
+    let result = TlsConnector::from(Arc::new(config)).connect(name, tcp).await;
+    if mode == "positive" {
+        assert!(result.is_ok(), "positive control failed: {result:?}");
+    } else {
+        let error = result.as_ref().err().expect("weak profile accepted");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{mode}: {error:?}");
+        let tls_error = error.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
+        assert!(matches!(tls_error, Some(rustls::Error::AlertReceived(_))),
+            "{mode}: not a TLS alert: {error:?}");
+    }
+    drop(result);
     let output = finish(child, reader);
     assert!(output.contains("result|-1\n"), "{mode}: {output}");
     Ok(())
@@ -197,17 +266,18 @@ async fn trickle() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    for mode in ["success", "wrong_fp", "bound", "storage", "wrong_nonce", "mid_disconnect"] {
+    for mode in ["success", "wrong_fp", "bound", "storage", "wrong_nonce", "mid_disconnect",
+        "expire_commit", "unacknowledged", "bad_config"] {
         conversation(mode).await?;
     }
     for mode in ["silent", "garbage", "disconnect"] {
         raw(mode)?;
     }
-    for mode in ["x25519", "tls12"] {
+    for mode in ["positive", "x25519", "mlkem768", "tls12", "aes128", "chacha"] {
         weak(mode).await?;
     }
     trickle().await?;
     allocation().await?;
-    println!("pair TLS interop passed: 12 scenarios");
+    println!("pair TLS interop passed: 19 scenarios");
     Ok(())
 }

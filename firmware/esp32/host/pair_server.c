@@ -65,7 +65,19 @@ static void *tracked_realloc(void *p, size_t size)
 typedef struct {
     int fd;
     int fail_commit;
+    int expire_at_commit;
+    int block_after_commit;
+    int block_send;
+    uint64_t clock_offset;
 } socket_io;
+
+void nova_pair_test_commit_ready(void *ctx)
+{
+    socket_io *io = ctx;
+    if (io->expire_at_commit) {
+        io->clock_offset = 10000;
+    }
+}
 
 static int recv_data(void *ctx, uint8_t *buf, size_t len)
 {
@@ -80,6 +92,9 @@ static int recv_data(void *ctx, uint8_t *buf, size_t len)
 static int send_data(void *ctx, const uint8_t *buf, size_t len)
 {
     socket_io *io = ctx;
+    if (io->block_send) {
+        return NOVA_IO_ERROR;
+    }
     ssize_t n = send(io->fd, buf, len, MSG_NOSIGNAL);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
         return NOVA_IO_WANT;
@@ -96,11 +111,11 @@ static int64_t now(void *ctx)
 static uint64_t ticks(void *ctx)
 {
     struct timespec ts;
-    (void)ctx;
+    socket_io *io = ctx;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return 0;
     }
-    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000 + io->clock_offset;
 }
 
 static int wait_ready(void *ctx, int writing, uint32_t ms)
@@ -131,6 +146,9 @@ static int commit(void *ctx, const nova_bundle *result)
     }
     putchar('\n');
     fflush(stdout);
+    if (io->block_after_commit) {
+        io->block_send = 1;
+    }
     return 0;
 }
 
@@ -183,9 +201,16 @@ int main(int argc, char **argv)
         fail_at = (size_t)strtoull(argv[1] + 11, NULL, 10);
         allocs = 0;
     }
-    socket_io socket_ctx = {client, argc > 1 && strcmp(argv[1], "storage") == 0};
+    socket_io socket_ctx = {0};
+    socket_ctx.fd = client;
+    socket_ctx.fail_commit = argc > 1 && strcmp(argv[1], "storage") == 0;
+    socket_ctx.expire_at_commit = argc > 1 && strcmp(argv[1], "expire_commit") == 0;
+    socket_ctx.block_after_commit = argc > 1 && strcmp(argv[1], "unacknowledged") == 0;
     nova_pair_io io = {recv_data, send_data, now, ticks, wait_ready, commit, &socket_ctx};
     nova_pairing_config cfg = {"esp-test", "linux", "test", key, key_len, &rng};
+    if (argc > 1 && strcmp(argv[1], "bad_config") == 0) {
+        cfg.name = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklm";
+    }
     if (argc > 1 && strcmp(argv[1], "bound") == 0) {
         ret = nova_pair_serve_bound(&cfg, "core-fingerprint", "cert-fingerprint", &io);
     } else {

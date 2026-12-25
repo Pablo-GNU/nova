@@ -12,7 +12,10 @@ enum nova_pair_serve_error {
     NOVA_PAIR_PROTOCOL = -3,
     NOVA_PAIR_REJECTED = -4,
     NOVA_PAIR_STORAGE = -5,
-    NOVA_PAIR_CANCELLED = -6
+    NOVA_PAIR_CANCELLED = -6,
+    /* Identity stored but acknowledgement was not delivered; use serve_bound henceforth. */
+    NOVA_PAIR_UNACKNOWLEDGED = -7,
+    NOVA_PAIR_RESOURCE = -8
 };
 
 /* Callbacks return bytes transferred, zero for close, or a NOVA_IO_* error.
