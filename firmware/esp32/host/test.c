@@ -30,7 +30,23 @@ static void test_renew_builder(void)
     assert(nova_build_cert_renew(output, sizeof(output), &env, NULL, 1, "nonce") == -1);
 }
 
+static void test_style(void)
+{
+    nova_env_t env = {0, {0}, "node", NULL};
+    char out[256];
+    int n = nova_build_style_get(out, sizeof out, &env);
+    assert(n > 0 && strstr(out, "\"type\":\"control.style.get\""));
+    assert(strstr(out, "\"payload\":{}"));
+    assert(nova_build_style_get(out, (size_t)n, &env) == -1);
+    n = nova_build_style_set(out, sizeof out, &env, NOVA_STYLE_GENTLEMAN);
+    assert(n > 0 && strstr(out, "\"payload\":{\"avatar\":\"gentleman\"}"));
+    assert(nova_build_style_set(out, sizeof out, &env, NOVA_STYLE_PABLO) > 0);
+    assert(strstr(out, "\"avatar\":\"pablo\""));
+    assert(nova_build_style_set(out, sizeof out, &env, NOVA_STYLE_UNKNOWN) == -1);
+}
+
 static void test_proto(void) {
+    test_style();
     nova_env_t e = { 0, {0}, "n\"\n\t\x01\xC3\xB1", "ref\\" };
     char id[27], next[27], out[2048], exact[2048];
     assert(nova_ulid(id, 0, e.random) == 0);

@@ -45,6 +45,14 @@ static void fuzz(void) {
     }
 }
 int main(void) {
+    valid(ENV("control.style.result", "{\"avatar\":\"pablo\"}"), NOVA_MSG_STYLE_RESULT);
+    assert(msg.data.style.avatar == NOVA_STYLE_PABLO);
+    valid(ENV("control.style.changed", "{\"avatar\":\"gentleman\"}"), NOVA_MSG_STYLE_CHANGED);
+    assert(msg.data.style.avatar == NOVA_STYLE_GENTLEMAN);
+    valid(ENV("control.style.changed", "{\"avatar\":\"future\"}"), NOVA_MSG_STYLE_CHANGED);
+    assert(msg.data.style.avatar == NOVA_STYLE_UNKNOWN);
+    invalid(ENV("control.style.result", "{}"));
+    invalid(ENV("control.style.changed", "{\"avatar\":1}"));
     valid(ENV("heartbeat", "{\"timestamp_ms\":7}") " \t\r\n", NOVA_MSG_HEARTBEAT);
     assert(msg.data.heartbeat.timestamp_ms == 7);
     valid(ENV("hello_ack", "{\"accepted_version\":1,\"heartbeat_interval_secs\":15,\"server_time_ms\":3}"), NOVA_MSG_HELLO_ACK);

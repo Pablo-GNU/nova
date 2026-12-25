@@ -234,7 +234,7 @@ int nova_parse(const char *json, size_t len, nova_msg_t *out) {
     v = field(root,"ref"); if (v && !cJSON_IsNull(v)) { TRY(copy(v,m.ref,sizeof m.ref,NULL)); m.has_ref=true; }
     v = field(root,"type"); if (!cJSON_IsString(v) || (v->type & NOVA_EMBEDDED_NUL)) goto fail;
     const char *type = v->valuestring;
-    if (!IS("hello_ack") && !IS("heartbeat") && !IS("control.listen.accept") && !IS("control.listen.reject") && !IS("control.listen.end") && !IS("control.transcript") && !IS("control.speak.start") && !IS("control.speak.end") && !IS("control.text.reply") && !IS("control.turn.event") && !IS("error")) { m.kind=NOVA_MSG_OTHER; goto success; }
+    if (!IS("hello_ack") && !IS("heartbeat") && !IS("control.listen.accept") && !IS("control.listen.reject") && !IS("control.listen.end") && !IS("control.transcript") && !IS("control.speak.start") && !IS("control.speak.end") && !IS("control.text.reply") && !IS("control.turn.event") && !IS("error") && !IS("control.style.result") && !IS("control.style.changed")) { m.kind=NOVA_MSG_OTHER; goto success; }
     p = field(root,"payload"); if (duplicates(p)) goto fail;
     if (IS("hello_ack")) {
         m.kind=NOVA_MSG_HELLO_ACK;
@@ -245,6 +245,12 @@ int nova_parse(const char *json, size_t len, nova_msg_t *out) {
         v=field(p,"features"); if (v) { const cJSON *a; if (!cJSON_IsArray(v)) goto fail; cJSON_ArrayForEach(a,v) { size_t i=m.data.hello_ack.features_count; if (i>=NOVA_FEATURES_MAX) goto fail; TRY(copy(a,m.data.hello_ack.features[i],NOVA_ID_SIZE,NULL)); ++m.data.hello_ack.features_count; } }
         v=field(p,"limits"); if (v && !cJSON_IsNull(v)) { if (!cJSON_IsObject(v) || (v->type & NOVA_EMBEDDED_NUL)) goto fail; m.data.hello_ack.has_limits=true;
             TRY(optnum(v,"max_listen_secs",UINT64_MAX,&m.data.hello_ack.max_listen_secs)); TRY(optnum(v,"follow_up_secs",UINT64_MAX,&m.data.hello_ack.follow_up_secs)); TRY(optnum(v,"confirm_timeout_secs",UINT64_MAX,&m.data.hello_ack.confirm_timeout_secs)); TRY(optnum(v,"rate_limit_per_min",UINT64_MAX,&m.data.hello_ack.rate_limit_per_min)); }
+    } else if (IS("control.style.result") || IS("control.style.changed")) {
+        char avatar[NOVA_ID_SIZE];
+        TRY(id(p, "avatar", avatar));
+        m.kind = IS("control.style.result") ? NOVA_MSG_STYLE_RESULT : NOVA_MSG_STYLE_CHANGED;
+        m.data.style.avatar = !strcmp(avatar, "pablo") ? NOVA_STYLE_PABLO :
+            !strcmp(avatar, "gentleman") ? NOVA_STYLE_GENTLEMAN : NOVA_STYLE_UNKNOWN;
     } else if (IS("heartbeat")) { m.kind=NOVA_MSG_HEARTBEAT; TRY(num(p,"timestamp_ms",UINT64_MAX,&m.data.heartbeat.timestamp_ms));
     } else if (IS("control.listen.accept")) { m.kind=NOVA_MSG_LISTEN_ACCEPT; TRY(num32(p,"stream_id",&m.data.listen_accept.stream_id)); TRY(id(p,"codec",m.data.listen_accept.codec)); TRY(num32(p,"sample_rate",&m.data.listen_accept.sample_rate)); TRY(num32(p,"frame_ms",&m.data.listen_accept.frame_ms)); TRY(num32(p,"max_secs",&m.data.listen_accept.max_secs));
     } else if (IS("control.listen.reject")) { m.kind=NOVA_MSG_LISTEN_REJECT; TRY(id(p,"reason",m.data.listen_reject.reason));

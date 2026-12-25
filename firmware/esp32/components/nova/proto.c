@@ -105,6 +105,29 @@ int nova_build_heartbeat(char *out, size_t cap, const nova_env_t *e, uint64_t ti
     writer_t w; if (begin(&w, out, cap, e, "heartbeat")) return -1;
     raw(&w, "\"timestamp_ms\":"); number(&w, timestamp); return end(&w);
 }
+int nova_build_style_get(char *out, size_t cap, const nova_env_t *env)
+{
+    writer_t writer;
+    if (begin(&writer, out, cap, env, "control.style.get")) {
+        return -1;
+    }
+    return end(&writer);
+}
+
+int nova_build_style_set(char *out, size_t cap, const nova_env_t *env, nova_style avatar)
+{
+    if (avatar != NOVA_STYLE_PABLO && avatar != NOVA_STYLE_GENTLEMAN) {
+        return -1;
+    }
+    writer_t writer;
+    if (begin(&writer, out, cap, env, "control.style.set")) {
+        return -1;
+    }
+    raw(&writer, avatar == NOVA_STYLE_GENTLEMAN ? "\"avatar\":\"gentleman\"" :
+        "\"avatar\":\"pablo\"");
+    return end(&writer);
+}
+
 int nova_build_voice_set(char *out, size_t cap, const nova_env_t *e, bool speak) {
     writer_t w; if (begin(&w, out, cap, e, "control.voice.set")) return -1;
     raw(&w, speak ? "\"speak\":true" : "\"speak\":false"); return end(&w);

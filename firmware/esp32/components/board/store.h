@@ -10,4 +10,6 @@ int store_load_volume(unsigned *volume);
 int store_save_volume(unsigned volume);
 int store_load_muted(int *muted);
 int store_save_muted(int muted);
+int store_load_style(int *gentleman);
+int store_save_style(int gentleman);
 #endif

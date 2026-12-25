@@ -28,6 +28,7 @@
 #include "ui/net_policy.h"
 #include "ui/pair_view.h"
 #include "ui/screen_policy.h"
+#include "ui/settings_view.h"
 #include "ui/wifi_setup.h"
 #include "ui/wifi_view.h"
 
@@ -67,6 +68,10 @@ typedef struct {
     uint64_t notice_at;
     int notice_hidden;
     int gentleman;
+    int settings_visible;
+    settings_hit settings_pressed;
+    uint64_t settings_activity;
+    char network_name[33];
     char reply[NOVA_SERVICE_TEXT_SIZE];
     char transcript[NOVA_SERVICE_TEXT_SIZE];
     char clock_text[6];
@@ -158,6 +163,8 @@ static void network_event(app_state *app, const net_event *event, uint64_t now)
             set_network(app, 1, event->ipv4, now);
             if (setup_attempt) {
                 (void)store_save(&app->policy.saved);
+                memcpy(app->network_name, app->policy.saved.ssid, app->policy.saved.ssid_len);
+                app->network_name[app->policy.saved.ssid_len] = 0;
                 wifi_setup_connected(&app->setup);
             } else {
                 app->setup_visible = 0;
@@ -313,8 +320,10 @@ static comic_view current_comic_view(const app_state *app, uint64_t now)
 static void handle_comic_button(app_state *app, comic_hit hit, uint64_t now)
 {
     comic_view view = current_comic_view(app, now);
-    if (hit == COMIC_HIT_SETTINGS ||
-        (hit == COMIC_HIT_ACTION && view.screen == COMIC_OFFLINE)) {
+    if (hit == COMIC_HIT_SETTINGS) {
+        app->settings_visible = 1;
+        app->settings_activity = now;
+    } else if (hit == COMIC_HIT_ACTION && view.screen == COMIC_OFFLINE) {
         open_setup(app, now);
     } else if (hit == COMIC_HIT_MUTE ||
                (hit == COMIC_HIT_ACTION && view.screen == COMIC_MUTED)) {
@@ -336,7 +345,36 @@ static void handle_comic_button(app_state *app, comic_hit hit, uint64_t now)
 static void handle_touch(app_state *app, wifi_touch_phase phase, int x, int y, uint64_t now)
 {
     screen_choice screen = screen_policy_choose(&app->screen, app->setup_visible, now);
-    if (voice_visible(app, screen)) {
+    if (app->settings_visible) {
+        app->settings_activity = now;
+        if (phase == WIFI_DOWN) {
+            app->settings_pressed = settings_view_hit(x, y);
+        } else if (phase == WIFI_UP) {
+            settings_hit hit = settings_view_hit(x, y);
+            if (hit != app->settings_pressed) {
+                hit = SETTINGS_HIT_NONE;
+            }
+            app->settings_pressed = SETTINGS_HIT_NONE;
+            if (hit == SETTINGS_HIT_BACK) {
+                app->settings_visible = 0;
+            } else if (hit == SETTINGS_HIT_VOLUME_DOWN) {
+                handle_voice_button(app, VOICE_BUTTON_MINUS, now);
+            } else if (hit == SETTINGS_HIT_VOLUME_UP) {
+                handle_voice_button(app, VOICE_BUTTON_PLUS, now);
+            } else if (hit == SETTINGS_HIT_MUTE) {
+                handle_voice_button(app, VOICE_BUTTON_MUTE, now);
+            } else if (hit == SETTINGS_HIT_WIFI) {
+                app->settings_visible = 0;
+                open_setup(app, now);
+            } else if (hit == SETTINGS_HIT_AVATAR) {
+                if (service_started) {
+                    nova_service_set_style(!app->gentleman);
+                } else {
+                    app->voice_info.style_failed = 1;
+                }
+            }
+        }
+    } else if (voice_visible(app, screen)) {
         if (test_visible(app)) {
             voice_screen voice = current_voice_screen(app);
             if (phase == WIFI_DOWN) {
@@ -397,7 +435,16 @@ static pair_view_error view_error(pair_event_error error)
 static void draw_screen(ui_canvas *canvas, const app_state *app, uint64_t now, unsigned tick)
 {
     screen_choice screen = screen_policy_choose(&app->screen, app->setup_visible, now);
-    if (voice_visible(app, screen) && !test_visible(app)) {
+    if (app->settings_visible) {
+        settings_view view = {0};
+        view.volume = app->volume;
+        view.muted = app->muted;
+        view.network_name = app->network_name;
+        view.gentleman = app->gentleman;
+        view.style_failed = app->voice_info.style_failed;
+        view.pressed = app->settings_pressed;
+        settings_view_draw(canvas, &view);
+    } else if (voice_visible(app, screen) && !test_visible(app)) {
         comic_view view = current_comic_view(app, now);
         comic_view_draw(canvas, &view, now - app->page_at);
     } else if (voice_visible(app, screen)) {
@@ -424,9 +471,10 @@ static void draw_screen(ui_canvas *canvas, const app_state *app, uint64_t now, u
         wifi_view_draw_themed(canvas, &app->setup, tick, app->gentleman);
     } else if (screen == SCREEN_IDLE) {
         if (app->screen.network) {
-            idle_view_draw(canvas, app->policy.saved.ssid, app->policy.saved.ssid_len);
+            idle_view_draw_themed(canvas, app->policy.saved.ssid, app->policy.saved.ssid_len,
+                                  app->gentleman, !app->clock_valid);
         } else {
-            idle_view_draw(canvas, NULL, 0);
+            idle_view_draw_themed(canvas, NULL, 0, app->gentleman, !app->clock_valid);
         }
     } else {
         pair_view view = {0};
@@ -438,7 +486,7 @@ static void draw_screen(ui_canvas *canvas, const app_state *app, uint64_t now, u
         view.error_kind = view_error(app->pairing.error);
         view.waiting_clock = now - app->network_started_ms >= 20000 && !board_clock_valid();
         view.tick = tick;
-        pair_view_draw(canvas, &view);
+        pair_view_draw_themed(canvas, &view, app->gentleman);
     }
 }
 
@@ -472,6 +520,7 @@ static int bound_at_boot(void)
 static void initialize_app(app_state *app, uint64_t now)
 {
     app->muted = boot_muted;
+    (void)store_load_style(&app->gentleman);
     app->last_activity = now;
     app->page_at = now;
     (void)board_clock_text(app->clock_text, sizeof app->clock_text,
@@ -486,6 +535,10 @@ static void initialize_app(app_state *app, uint64_t now)
     wifi_credentials saved = {0};
     int have_saved = store_load(&saved);
     net_policy_init(&app->policy, have_saved ? &saved : NULL);
+    if (have_saved) {
+        memcpy(app->network_name, saved.ssid, saved.ssid_len);
+        app->network_name[saved.ssid_len] = 0;
+    }
     wipe(&saved, sizeof saved);
     wifi_setup_init(&app->setup);
     uint32_t generation = net_policy_boot(&app->policy);
@@ -507,6 +560,7 @@ static int update_boot_button(app_state *app, uint64_t now)
     if (!boot_available) return 0;
     boot_action action = boot_button_update(&app->boot, !gpio_get_level(0), now);
     if (action == BOOT_SHORT) {
+        app->settings_visible = 0;
         screen_choice screen = screen_policy_choose(&app->screen, app->setup_visible, now);
         if (voice_visible(app, screen)) {
             handle_voice_button(app, VOICE_BUTTON_ACTION, now);
@@ -542,7 +596,21 @@ static int update_voice(app_state *app, uint64_t now)
         return 0;
     }
     uint32_t previous = app->voice_info.change;
+    nova_voice_state previous_voice = app->voice_info.voice_state;
     nova_service_get(&app->voice_info);
+    if (app->settings_visible &&
+        (previous_voice == NOVA_VOICE_IDLE || previous_voice == NOVA_VOICE_OFFLINE) &&
+        (app->voice_info.voice_state == NOVA_VOICE_LISTENING ||
+         app->voice_info.voice_state == NOVA_VOICE_THINKING ||
+         app->voice_info.voice_state == NOVA_VOICE_SPEAKING)) {
+        app->settings_visible = 0;
+        dirty = 1;
+    }
+    if (app->voice_info.style_known && app->gentleman != app->voice_info.gentleman) {
+        app->gentleman = app->voice_info.gentleman;
+        (void)store_save_style(app->gentleman);
+        dirty = 1;
+    }
     if (strcmp(app->reply, app->voice_info.reply)) {
         memcpy(app->reply, app->voice_info.reply, sizeof app->reply);
         app->page = 0;
@@ -624,7 +692,13 @@ static void ui_task(void *arg)
     uint64_t comic_before = 0;
     uint64_t comic_frame_at = 0;
     unsigned frames = 0;
-    uint64_t max_draw_us = 0;
+    uint64_t full_draw_us = 0;
+    uint64_t full_flush_us = 0;
+    uint64_t anim_draw_us = 0;
+    uint64_t anim_flush_us = 0;
+    settings_view last_settings = {0};
+    char last_settings_network[33] = {0};
+    int settings_drawn = 0;
     comic_screen previous_comic = COMIC_OFFLINE;
     screen_choice last_screen = SCREEN_WIFI;
     audio_test_state last_test = AUDIO_TEST_IDLE;
@@ -653,12 +727,25 @@ static void ui_task(void *arg)
         esp_err_t error = touch_poll(&event, &phase, &x, &y);
         if (error == ESP_OK && event &&
             (phase != WIFI_MOVE || x != last_x || y != last_y)) {
+            int was_settings = app.settings_visible;
+            settings_hit old_pressed = app.settings_pressed;
+            unsigned old_volume = app.volume;
+            int old_muted = app.muted;
+            int old_failed = app.voice_info.style_failed;
             handle_touch(&app, phase, x, y, now);
-            dirty = 1;
+            if (!was_settings || !app.settings_visible || old_pressed != app.settings_pressed ||
+                old_volume != app.volume || old_muted != app.muted ||
+                old_failed != app.voice_info.style_failed) {
+                dirty = 1;
+            }
             last_x = x;
             last_y = y;
         }
         if (update_boot_button(&app, now)) dirty = 1;
+        if (app.settings_visible && now - app.settings_activity >= 60000) {
+            app.settings_visible = 0;
+            dirty = 1;
+        }
         if (app.mute_notice_until && now >= app.mute_notice_until) {
             app.mute_notice_until = 0;
             dirty = 1;
@@ -688,7 +775,8 @@ static void ui_task(void *arg)
             dirty = 1;
         }
         screen_choice current = screen_policy_choose(&app.screen, app.setup_visible, now);
-        int comic_visible = voice_visible(&app, current) && !test_visible(&app);
+        int comic_visible = voice_visible(&app, current) && !test_visible(&app) &&
+            !app.settings_visible;
         comic_view comic = current_comic_view(&app, now);
         if (comic_visible && comic.screen != previous_comic) {
             dirty = 1;
@@ -711,23 +799,55 @@ static void ui_task(void *arg)
         }
         if (now_us - heap_at >= 60000000) {
             heap_at = now_us;
-            ESP_LOGI(TAG, "comic frames=%u max_ms=%u", frames,
-                     (unsigned)((max_draw_us + 999) / 1000));
+            ESP_LOGI(TAG, "comic frames=%u full_draw_ms=%u full_flush_ms=%u "
+                     "anim_draw_ms=%u anim_flush_ms=%u", frames,
+                     (unsigned)((full_draw_us + 999) / 1000),
+                     (unsigned)((full_flush_us + 999) / 1000),
+                     (unsigned)((anim_draw_us + 999) / 1000),
+                     (unsigned)((anim_flush_us + 999) / 1000));
             frames = 0;
-            max_draw_us = 0;
+            full_draw_us = 0;
+            full_flush_us = 0;
+            anim_draw_us = 0;
+            anim_flush_us = 0;
+        }
+        if (app.settings_visible) {
+            int changed = !settings_drawn || last_settings.volume != app.volume ||
+                last_settings.muted != app.muted || last_settings.gentleman != app.gentleman ||
+                last_settings.style_failed != app.voice_info.style_failed ||
+                last_settings.pressed != app.settings_pressed ||
+                strcmp(last_settings_network, app.network_name);
+            dirty = changed;
+        } else {
+            settings_drawn = 0;
         }
         if (dirty) {
+            if (app.settings_visible) {
+                last_settings.volume = app.volume;
+                last_settings.muted = app.muted;
+                last_settings.gentleman = app.gentleman;
+                last_settings.style_failed = app.voice_info.style_failed;
+                last_settings.pressed = app.settings_pressed;
+                memcpy(last_settings_network, app.network_name, sizeof last_settings_network);
+                settings_drawn = 1;
+            }
             int64_t started = esp_timer_get_time();
             draw_screen(&canvas, &app, now, tick);
+            int64_t drawn = esp_timer_get_time();
             error = panel_flush(&canvas);
+            int64_t flushed = esp_timer_get_time();
             if (error != ESP_OK) {
                 ESP_LOGE(TAG, "Panel flush failed: %s", esp_err_to_name(error));
             }
             if (comic_visible) {
                 frames++;
-                uint64_t elapsed = (uint64_t)(esp_timer_get_time() - started);
-                if (elapsed > max_draw_us) {
-                    max_draw_us = elapsed;
+                uint64_t drawing = (uint64_t)(drawn - started);
+                uint64_t flushing = (uint64_t)(flushed - drawn);
+                if (drawing > full_draw_us) {
+                    full_draw_us = drawing;
+                }
+                if (flushing > full_flush_us) {
+                    full_flush_us = flushing;
                 }
                 comic_before = now - app.page_at;
                 comic_frame_at = now;
@@ -751,14 +871,20 @@ static void ui_task(void *arg)
                     canvas.clip_right = 320;
                     canvas.clip_bottom = 480;
                 }
+                int64_t drawn = esp_timer_get_time();
                 error = panel_flush(&canvas);
+                int64_t flushed = esp_timer_get_time();
                 if (error != ESP_OK) {
                     ESP_LOGE(TAG, "Panel flush failed: %s", esp_err_to_name(error));
                 }
                 frames++;
-                uint64_t elapsed = (uint64_t)(esp_timer_get_time() - started);
-                if (elapsed > max_draw_us) {
-                    max_draw_us = elapsed;
+                uint64_t drawing = (uint64_t)(drawn - started);
+                uint64_t flushing = (uint64_t)(flushed - drawn);
+                if (drawing > anim_draw_us) {
+                    anim_draw_us = drawing;
+                }
+                if (flushing > anim_flush_us) {
+                    anim_flush_us = flushing;
                 }
             }
         }

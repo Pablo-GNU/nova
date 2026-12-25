@@ -26,6 +26,12 @@ static nova_service_info snapshot;
 static nova_service_info published;
 static TaskHandle_t task;
 static atomic_uint mic_level;
+static atomic_int style_pending;
+static atomic_int style_connected;
+static atomic_int style_failed;
+static int style_known;
+static int style_gentleman;
+static nova_msg_t style_message;
 static atomic_int network_up;
 static atomic_int mute_requested;
 static atomic_int pause_requested;
@@ -144,6 +150,16 @@ static void message(void *ctx, nova_ws_type type, const uint8_t *data, size_t le
     if (renewal_message(type, data, length)) {
         return;
     }
+    if (type == NOVA_WS_TEXT && length <= 512 &&
+        nova_parse((const char *)data, length, &style_message) == 0 &&
+        (style_message.kind == NOVA_MSG_STYLE_RESULT ||
+         style_message.kind == NOVA_MSG_STYLE_CHANGED)) {
+        if (style_message.data.style.avatar != NOVA_STYLE_UNKNOWN) {
+            style_gentleman = style_message.data.style.avatar == NOVA_STYLE_GENTLEMAN;
+            style_known = 1;
+        }
+        return;
+    }
     if (suppress_audio && !pause_delivery) {
         return;
     }
@@ -182,6 +198,9 @@ static void publish(nova_link_state state, nova_link_reason reason)
     next.voice_reason = info->reason;
     next.muted = info->muted;
     next.follow_up = info->follow_up;
+    next.gentleman = style_gentleman;
+    next.style_known = style_known;
+    next.style_failed = atomic_load(&style_failed);
     copy_text(next.transcript, sizeof(next.transcript), info->transcript);
     copy_text(next.reply, sizeof(next.reply), info->reply);
     int link_changed = published.link_state != next.link_state ||
@@ -190,6 +209,8 @@ static void publish(nova_link_state state, nova_link_reason reason)
         published.voice_reason != next.voice_reason || published.muted != next.muted ||
         published.follow_up != next.follow_up;
     int changed = link_changed || voice_changed_state ||
+        published.gentleman != next.gentleman || published.style_known != next.style_known ||
+        published.style_failed != next.style_failed ||
         strcmp(published.transcript, next.transcript) || strcmp(published.reply, next.reply);
     if (changed) {
         next.change = published.change + 1;
@@ -205,6 +226,24 @@ static void publish(nova_link_state state, nova_link_reason reason)
         ESP_LOGI("nova-service", "voice state=%d reason=%d", (int)info->state,
                  (int)info->reason);
     }
+}
+
+static int send_style(int set, int gentleman)
+{
+    nova_env_t env = {0};
+    env.now_ms = wall_ms(NULL);
+    env.node = node_id;
+    if (random_bytes(NULL, env.random, sizeof env.random)) {
+        return -1;
+    }
+    char buffer[512];
+    int length = set ? nova_build_style_set(buffer, sizeof buffer, &env,
+        gentleman ? NOVA_STYLE_GENTLEMAN : NOVA_STYLE_PABLO) :
+        nova_build_style_get(buffer, sizeof buffer, &env);
+    if (length < 0) {
+        return -1;
+    }
+    return nova_link_send(link, NOVA_WS_TEXT, (const uint8_t *)buffer, (size_t)length);
 }
 
 static void service_task(void *arg)
@@ -278,10 +317,19 @@ static void service_task(void *arg)
         nova_link_reason reason;
         nova_link_state link_state = nova_link_status(link, &reason, NULL, NULL);
         int now_connected = link_state == NOVA_LINK_CONNECTED;
+        int style_ready = now_connected && nova_link_accepted_minor(link) >= 14;
+        atomic_store(&style_connected, style_ready);
         if (now_connected && !connected) {
             nova_net_connected();
+            if (style_ready) {
+                (void)send_style(0, 0);
+            }
         }
         connected = now_connected;
+        int requested_style = atomic_exchange(&style_pending, 0);
+        if (requested_style && (!style_ready || send_style(1, requested_style == 2))) {
+            atomic_store(&style_failed, 1);
+        }
         crypto_session_set(connected);
         if (pause_delivery && (!connected || ticks_ms(NULL) - pause_started >= 1000)) {
             pause_delivery = 0;
@@ -421,6 +469,17 @@ void nova_service_press(void)
         press_pending = 1;
     }
     portEXIT_CRITICAL(&press_lock);
+}
+
+void nova_service_set_style(int gentleman)
+{
+    atomic_store(&style_failed, 0);
+    if (!atomic_load(&style_connected)) {
+        atomic_store(&style_pending, 0);
+        atomic_store(&style_failed, 1);
+        return;
+    }
+    atomic_store(&style_pending, gentleman ? 2 : 1);
 }
 
 void nova_service_mute(int on)

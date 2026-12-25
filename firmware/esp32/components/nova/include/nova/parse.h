@@ -3,11 +3,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "nova/proto.h"
 #define NOVA_ID_SIZE 129
 #define NOVA_TEXT_SIZE 1025
 #define NOVA_FEATURES_MAX 16
 
-typedef enum { NOVA_MSG_OTHER, NOVA_MSG_HELLO_ACK, NOVA_MSG_HEARTBEAT, NOVA_MSG_LISTEN_ACCEPT, NOVA_MSG_LISTEN_REJECT, NOVA_MSG_LISTEN_END, NOVA_MSG_TRANSCRIPT, NOVA_MSG_SPEAK_START, NOVA_MSG_SPEAK_END, NOVA_MSG_TEXT_REPLY, NOVA_MSG_TURN_EVENT, NOVA_MSG_ERROR } nova_msg_kind_t;
+typedef enum { NOVA_MSG_OTHER, NOVA_MSG_HELLO_ACK, NOVA_MSG_HEARTBEAT, NOVA_MSG_LISTEN_ACCEPT, NOVA_MSG_LISTEN_REJECT, NOVA_MSG_LISTEN_END, NOVA_MSG_TRANSCRIPT, NOVA_MSG_SPEAK_START, NOVA_MSG_SPEAK_END, NOVA_MSG_TEXT_REPLY, NOVA_MSG_TURN_EVENT, NOVA_MSG_ERROR, NOVA_MSG_STYLE_RESULT, NOVA_MSG_STYLE_CHANGED } nova_msg_kind_t;
 typedef struct { bool present; uint64_t value; } nova_optional_u64_t;
 typedef struct { bool present, value; } nova_optional_bool_t;
 typedef struct { bool present; char value[NOVA_ID_SIZE]; } nova_optional_id_t;
@@ -18,6 +19,7 @@ typedef struct {
     union {
         struct { uint64_t accepted_version, heartbeat_interval_secs, server_time_ms, accepted_minor; size_t features_count; char features[NOVA_FEATURES_MAX][NOVA_ID_SIZE]; bool has_limits; nova_optional_u64_t max_listen_secs, follow_up_secs, confirm_timeout_secs, rate_limit_per_min; } hello_ack;
         struct { uint64_t timestamp_ms; } heartbeat;
+        struct { nova_style avatar; } style;
         struct { uint32_t stream_id, sample_rate, frame_ms, max_secs; char codec[NOVA_ID_SIZE]; } listen_accept;
         struct { char reason[NOVA_ID_SIZE]; } listen_reject;
         struct { uint32_t stream_id; char reason[NOVA_ID_SIZE]; } listen_end;

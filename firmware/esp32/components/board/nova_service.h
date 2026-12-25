@@ -15,6 +15,9 @@ typedef struct {
     nova_voice_reason voice_reason;
     int muted;
     int follow_up;
+    int gentleman;
+    int style_known;
+    int style_failed;
     unsigned level;
     char transcript[NOVA_SERVICE_TEXT_SIZE];
     char reply[NOVA_SERVICE_TEXT_SIZE];
@@ -26,6 +29,7 @@ void nova_service_network(int up);
 void nova_service_bound(int bound);
 void nova_service_press(void);
 void nova_service_mute(int on);
+void nova_service_set_style(int gentleman);
 void nova_service_pause(int on);
 int nova_service_paused(void);
 void nova_service_get(nova_service_info *out);
