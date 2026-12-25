@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include <string.h>
 #include "driver/gpio.h"
 #include "esp_check.h"
@@ -5,14 +6,21 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "audio.h"
+#include "audio_test.h"
 #include "clock.h"
+#include "identity_store.h"
+#include "nova/identity.h"
 #include "panel.h"
 #include "pair_alloc.h"
 #include "pair_service.h"
 #include "store.h"
 #include "touch.h"
 #include "wifi.h"
+#include "ui/bound_record.h"
 #include "ui/idle_view.h"
+#include "ui/record.h"
+#include "ui/voice_view.h"
 #include "ui/net_policy.h"
 #include "ui/pair_view.h"
 #include "ui/screen_policy.h"
@@ -20,6 +28,7 @@
 #include "ui/wifi_view.h"
 
 static const char *TAG = "terminal";
+static int boot_available;
 
 typedef enum { PRESS_NONE, PRESS_WIFI } pressed_button;
 typedef struct {
@@ -33,6 +42,15 @@ typedef struct {
     pressed_button pressed;
     screen_choice pressed_screen;
     pair_touch pair_touch_state;
+    voice_touch voice_touch_state;
+    unsigned volume;
+    uint64_t volume_changed_ms;
+    int volume_dirty;
+    int bound;
+    int test_hidden;
+    int boot_down;
+    int boot_latched;
+    uint64_t boot_at_ms;
 } app_state;
 
 static void wipe(void *data, size_t size)
@@ -73,6 +91,7 @@ static void dispatch(app_state *app, wifi_action *action, uint64_t now)
         wipe(&credentials, sizeof credentials);
     } else if (action->kind == WIFI_ACT_CLOSE) {
         app->setup_visible = 0;
+        app->test_hidden = 0;
         if (app->policy.state == NET_SETUP) {
             uint32_t generation = net_policy_close(&app->policy);
             connect_saved(app, generation);
@@ -139,6 +158,7 @@ static void pairing_event(app_state *app, const pair_event *event, uint64_t now)
     if (screen_policy_event(&app->screen, state, event->paired_in_boot,
                             event->generation, now)) {
         app->pairing = *event;
+        if (event->state == PAIR_EVENT_BOUND) app->bound = 1;
     }
 }
 
@@ -151,10 +171,65 @@ static void handle_pair_button(app_state *app, pair_button button, uint64_t now)
     } else if (button == PAIR_BUTTON_ACCEPT) screen_policy_dismiss(&app->screen);
 }
 
+static int test_visible(const app_state *app)
+{
+    return audio_test_status() != AUDIO_TEST_IDLE && !app->test_hidden;
+}
+
+static int voice_visible(const app_state *app, screen_choice screen)
+{
+    int preparing = screen == SCREEN_PAIR &&
+                    screen_policy_pair_screen(&app->screen) == PAIR_PREPARING;
+    return voice_view_visible(app->bound, screen == SCREEN_IDLE, preparing, test_visible(app));
+}
+
+static voice_screen current_voice_screen(void)
+{
+    switch (audio_test_status()) {
+    case AUDIO_TEST_LISTENING: return VOICE_LISTENING;
+    case AUDIO_TEST_SPEAKING: return VOICE_SPEAKING;
+    case AUDIO_TEST_ERROR: return VOICE_ERROR;
+    default: return VOICE_OFFLINE;
+    }
+}
+
+static void handle_voice_button(app_state *app, voice_button button, uint64_t now)
+{
+    if (button == VOICE_BUTTON_WIFI) {
+        if (audio_test_status() != AUDIO_TEST_IDLE) app->test_hidden = 1;
+        open_setup(app, now);
+    } else if (button == VOICE_BUTTON_MINUS) {
+        unsigned previous = app->volume;
+        app->volume = app->volume >= 10 ? app->volume - 10 : 0;
+        audio_set_volume(app->volume);
+        if (previous != app->volume) {
+            app->volume_changed_ms = now;
+            app->volume_dirty = 1;
+        }
+    } else if (button == VOICE_BUTTON_PLUS) {
+        unsigned previous = app->volume;
+        app->volume = app->volume <= 90 ? app->volume + 10 : 100;
+        audio_set_volume(app->volume);
+        if (previous != app->volume) {
+            app->volume_changed_ms = now;
+            app->volume_dirty = 1;
+        }
+    } else if (button == VOICE_BUTTON_ACTION) {
+        audio_test_cancel();
+    }
+}
+
 static void handle_touch(app_state *app, wifi_touch_phase phase, int x, int y, uint64_t now)
 {
     screen_choice screen = screen_policy_choose(&app->screen, app->setup_visible, now);
-    if (screen == SCREEN_WIFI) {
+    if (voice_visible(app, screen)) {
+        voice_screen voice = current_voice_screen();
+        if (phase == WIFI_DOWN) voice_touch_down(&app->voice_touch_state, voice, x, y);
+        else if (phase == WIFI_UP) {
+            voice_button button = voice_touch_up(&app->voice_touch_state, voice, x, y);
+            handle_voice_button(app, button, now);
+        }
+    } else if (screen == SCREEN_WIFI) {
         wifi_action action;
         wifi_setup_touch(&app->setup, phase, x, y, &action);
         dispatch(app, &action, now);
@@ -188,7 +263,15 @@ static pair_view_error view_error(pair_event_error error)
 static void draw_screen(ui_canvas *canvas, const app_state *app, uint64_t now, unsigned tick)
 {
     screen_choice screen = screen_policy_choose(&app->screen, app->setup_visible, now);
-    if (screen == SCREEN_WIFI) {
+    if (voice_visible(app, screen)) {
+        voice_view view = {0};
+        view.screen = test_visible(app) ? current_voice_screen() : VOICE_OFFLINE;
+        view.level = audio_level();
+        view.volume = app->volume;
+        view.excerpt = "Reproduciendo la grabación de prueba";
+        view.error = "No se pudo iniciar el audio. Inténtalo de nuevo.";
+        voice_view_draw(canvas, &view);
+    } else if (screen == SCREEN_WIFI) {
         wifi_view_draw(canvas, &app->setup, tick);
     } else if (screen == SCREEN_IDLE) {
         if (app->screen.network) {
@@ -210,8 +293,39 @@ static void draw_screen(ui_canvas *canvas, const app_state *app, uint64_t now, u
     }
 }
 
+static int bound_at_boot(void)
+{
+    const size_t bound_capacity = 65536u - RECORD_HEADER_SIZE;
+    uint8_t *bound_data = heap_caps_malloc(bound_capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *key = heap_caps_malloc(NOVA_IDENTITY_KEY_DER_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    int bound = 0;
+    if (bound_data && key) {
+        size_t bound_len = 0;
+        size_t key_len = 0;
+        bound_record record;
+        int bound_result = identity_store_load(RECORD_BOUND, bound_data, bound_capacity,
+                                               &bound_len);
+        int key_result = identity_store_load(RECORD_KEY, key, NOVA_IDENTITY_KEY_DER_MAX, &key_len);
+        if (bound_result == IDENTITY_OK && key_result == IDENTITY_OK &&
+            bound_record_decode(&record, bound_data, bound_len)) bound = 1;
+    }
+    if (bound_data) {
+        wipe(bound_data, bound_capacity);
+        free(bound_data);
+    }
+    if (key) {
+        wipe(key, NOVA_IDENTITY_KEY_DER_MAX);
+        free(key);
+    }
+    return bound;
+}
+
 static void initialize_app(app_state *app, uint64_t now)
 {
+    app->volume = 70;
+    (void)store_load_volume(&app->volume);
+    audio_set_volume(app->volume);
+    app->bound = bound_at_boot();
     wifi_credentials saved = {0};
     int have_saved = store_load(&saved);
     net_policy_init(&app->policy, have_saved ? &saved : NULL);
@@ -229,6 +343,24 @@ static void initialize_app(app_state *app, uint64_t now)
         wifi_action action = wifi_setup_start(&app->setup);
         dispatch(app, &action, now);
     }
+}
+
+static int update_boot_button(app_state *app, uint64_t now)
+{
+    if (!boot_available) return 0;
+    if (gpio_get_level(0)) {
+        app->boot_down = 0;
+        app->boot_latched = 0;
+    } else if (!app->boot_down) {
+        app->boot_down = 1;
+        app->boot_at_ms = now;
+    } else if (!app->boot_latched && now - app->boot_at_ms >= 2000) {
+        app->boot_latched = 1;
+        app->test_hidden = 0;
+        (void)audio_test_start();
+        return 1;
+    }
+    return 0;
 }
 
 static void ui_task(void *arg)
@@ -252,6 +384,8 @@ static void ui_task(void *arg)
     int64_t animation_at = esp_timer_get_time();
     int64_t heap_at = animation_at;
     screen_choice last_screen = SCREEN_WIFI;
+    audio_test_state last_test = AUDIO_TEST_IDLE;
+    uint64_t error_at = 0;
     for (;;) {
         int64_t now_us = esp_timer_get_time();
         uint64_t now = (uint64_t)now_us / 1000;
@@ -279,13 +413,27 @@ static void ui_task(void *arg)
             last_x = x;
             last_y = y;
         }
+        if (update_boot_button(&app, now)) dirty = 1;
+        if (app.volume_dirty && now - app.volume_changed_ms >= 1000) {
+            if (store_save_volume(app.volume)) app.volume_dirty = 0;
+            else app.volume_changed_ms = now;
+        }
+        audio_test_state test = audio_test_status();
+        if (test != last_test) {
+            dirty = 1;
+            if (test == AUDIO_TEST_ERROR) error_at = now;
+            if (test == AUDIO_TEST_IDLE) app.test_hidden = 0;
+            last_test = test;
+        }
+        if (test == AUDIO_TEST_ERROR && now - error_at >= 4000) audio_test_clear_error();
         screen_choice current = screen_policy_choose(&app.screen, app.setup_visible, now);
         if (current != last_screen) dirty = 1;
         last_screen = current;
         if (now_us - animation_at >= 125000) {
             animation_at = now_us;
             tick++;
-            if ((current == SCREEN_WIFI && (app.setup.screen == WIFI_SEARCHING ||
+            if ((test == AUDIO_TEST_LISTENING && test_visible(&app)) ||
+                (current == SCREEN_WIFI && (app.setup.screen == WIFI_SEARCHING ||
                                              app.setup.screen == WIFI_CONNECTING)) ||
                 (current == SCREEN_PAIR &&
                  (screen_policy_pair_screen(&app.screen) == PAIR_PREPARING ||
@@ -312,14 +460,17 @@ static void ui_task(void *arg)
 void app_main(void)
 {
     gpio_config_t amp = {.pin_bit_mask = 1ULL << 1, .mode = GPIO_MODE_OUTPUT};
-    ESP_ERROR_CHECK(gpio_config(&amp));
     ESP_ERROR_CHECK(gpio_set_level(1, 1));
+    ESP_ERROR_CHECK(gpio_config(&amp));
+    gpio_config_t boot = {.pin_bit_mask = 1ULL << 0, .mode = GPIO_MODE_INPUT};
+    boot_available = gpio_config(&boot) == ESP_OK;
     ESP_ERROR_CHECK(touch_init());
     ESP_ERROR_CHECK(panel_init());
     (void)store_init();
     ESP_ERROR_CHECK(pair_alloc_init() == 0 ? ESP_OK : ESP_FAIL);
     ESP_ERROR_CHECK(pair_service_init());
     ESP_ERROR_CHECK(wifi_driver_init());
+    if (audio_init() != ESP_OK) ESP_LOGW(TAG, "Audio unavailable");
     if (xTaskCreate(ui_task, "ui", 12288, NULL, 5, NULL) != pdPASS) {
         ESP_LOGE(TAG, "Cannot start UI task");
     }

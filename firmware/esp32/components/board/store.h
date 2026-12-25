@@ -6,4 +6,6 @@
 int store_init(void);
 int store_load(wifi_credentials *out);
 int store_save(const wifi_credentials *credentials);
+int store_load_volume(unsigned *volume);
+int store_save_volume(unsigned volume);
 #endif

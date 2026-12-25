@@ -1,6 +1,6 @@
 #include "touch.h"
 #include "driver/gpio.h"
-#include "driver/i2c.h"
+#include "shared_i2c.h"
 #include "esp_check.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -13,18 +13,12 @@ static int last_y;
 static esp_err_t read_reg(uint16_t reg, uint8_t *data, size_t len, TickType_t timeout)
 {
     uint8_t address[2] = {reg >> 8, reg};
-    return i2c_master_write_read_device(I2C_NUM_0, 0x55, address, 2, data, len, timeout);
+    return shared_i2c_write_read(0x55, address, 2, data, len, timeout * portTICK_PERIOD_MS);
 }
 
 esp_err_t touch_init(void)
 {
-    i2c_config_t bus = {
-        .mode = I2C_MODE_MASTER, .sda_io_num = 38, .scl_io_num = 39,
-        .sda_pullup_en = GPIO_PULLUP_ENABLE, .scl_pullup_en = GPIO_PULLUP_ENABLE,
-        .master.clk_speed = 100000
-    };
-    ESP_RETURN_ON_ERROR(i2c_param_config(I2C_NUM_0, &bus), "touch", "bus");
-    ESP_RETURN_ON_ERROR(i2c_driver_install(I2C_NUM_0, bus.mode, 0, 0, 0), "touch", "driver");
+    ESP_RETURN_ON_ERROR(shared_i2c_init(), "touch", "bus");
     gpio_config_t reset = {.pin_bit_mask = 1ULL << 48, .mode = GPIO_MODE_OUTPUT};
     ESP_RETURN_ON_ERROR(gpio_config(&reset), "touch", "reset");
     ESP_RETURN_ON_ERROR(gpio_set_level(48, 0), "touch", "reset low");

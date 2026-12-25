@@ -43,5 +43,20 @@ Verify the chip and image before writing; do not burn eFuses. Flashing overwrite
 4. The board displays `Emparejada` and its node ID. Tap `Aceptar` or wait ten seconds.
    `Cambiar wifi` remains available to select another network.
 
+## Audio
+
+The ES8311 codec is at I²C `0x18` on the shared touch bus, SDA38/SCL39. Audio uses
+I2S0 at 16 kHz and 16 bits: MCLK17, BCLK18, WS21, output GPIO15, input GPIO16.
+The I2S slots must remain **stereo**: capture keeps the left slot and playback copies
+mono into both slots. The amplifier enable on GPIO1 is active low.
+
+For the local audio test, hold BOOT for two seconds. The board records three seconds,
+then plays the recording once; it shows `Te escucho` and `Hablando` during the test.
+This works without Wi-Fi or pairing. The test normalizes playback to a peak near 70%,
+with a 24× limit and a low-level noise gate. It logs the original levels, applied gain,
+buffer counts and I/O retry count, not samples. The on-screen volume is saved after one
+second without changes and defaults to 70 if unavailable or invalid. The voice session
+is not connected yet.
+
 Flash is unencrypted: someone with physical access could read the stored Wi-Fi password
 and private key.

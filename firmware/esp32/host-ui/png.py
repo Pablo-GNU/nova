@@ -59,3 +59,15 @@ for name, frame in zip(pair_names, pair_frames):
 write_png(pathlib.Path("build/pair-sheet.png"), 320 * len(pair_frames), 480,
           (b"".join(frame[y * 960:(y + 1) * 960] for frame in pair_frames)
            for y in range(480)))
+
+voice_names = ("idle", "listening", "thinking", "speaking", "offline", "error")
+voice = subprocess.run(["build/voice_shots"], check=True, stdout=subprocess.PIPE).stdout
+if len(voice) != frame_size * len(voice_names):
+    raise ValueError("unexpected voice image size")
+voice_frames = [voice[i * frame_size:(i + 1) * frame_size] for i in range(len(voice_names))]
+for name, frame in zip(voice_names, voice_frames):
+    write_png(pathlib.Path("build") / ("voice-" + name + ".png"), 320, 480,
+              (frame[y * 960:(y + 1) * 960] for y in range(480)))
+write_png(pathlib.Path("build/voice-sheet.png"), 320 * len(voice_frames), 480,
+          (b"".join(frame[y * 960:(y + 1) * 960] for frame in voice_frames)
+           for y in range(480)))

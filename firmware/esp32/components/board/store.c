@@ -38,6 +38,31 @@ int store_load(wifi_credentials *out)
     return found;
 }
 
+int store_load_volume(unsigned *volume)
+{
+    if (!available || !volume) return 0;
+    nvs_handle_t handle;
+    if (nvs_open("audio", NVS_READONLY, &handle) != ESP_OK) return 0;
+    uint8_t value = 0;
+    esp_err_t error = nvs_get_u8(handle, "volume", &value);
+    nvs_close(handle);
+    if (error != ESP_OK || value > 100) return 0;
+    *volume = value;
+    return 1;
+}
+
+int store_save_volume(unsigned volume)
+{
+    if (!available || volume > 100) return 0;
+    nvs_handle_t handle;
+    if (nvs_open("audio", NVS_READWRITE, &handle) != ESP_OK) return 0;
+    esp_err_t error = nvs_set_u8(handle, "volume", (uint8_t)volume);
+    if (error == ESP_OK) error = nvs_commit(handle);
+    nvs_close(handle);
+    if (error != ESP_OK) ESP_LOGW("store", "Could not save volume");
+    return error == ESP_OK;
+}
+
 int store_save(const wifi_credentials *credentials)
 {
     uint8_t blob[WIFI_CREDENTIAL_BLOB_SIZE] = {0};
