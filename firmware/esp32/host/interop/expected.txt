@@ -1,0 +1,7 @@
+v=1 id=000000016J000G40R40M30E209 node="esp-node" ref=Some("req-1") hello node_id="esp-node" version="1.2.3" protocol=1 minor=13 os="esp32" children=[] app=Some("control") audio=["pcm16"]/[16000]/1 screen=320/480/"rgb"/0
+v=1 id=000000016J000G40R40M30E209 node="esp-node" ref=Some("req-1") heartbeat timestamp=9876543210
+v=1 id=000000016J000G40R40M30E209 node="esp-node" ref=Some("req-1") control.voice.set speak=true
+v=1 id=000000016J000G40R40M30E209 node="esp-node" ref=Some("req-1") control.listen.start format="pcm16" rate=16000 channels=1 max_ms=Some(30000)
+v=1 id=000000016J000G40R40M30E209 node="esp-node" ref=Some("req-1") control.listen.cancel stream_id=100
+v=1 id=000000016J000G40R40M30E209 node="esp-node" ref=Some("req-1") control.speak.cancel stream_id=101
+v=1 id=000000016J000G40R40M30E209 node="esp-node" ref=Some("req-1") control.speak.done stream_id=102

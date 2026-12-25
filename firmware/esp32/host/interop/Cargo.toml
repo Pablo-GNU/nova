@@ -1,0 +1,9 @@
+[package]
+name = "nova-esp-interop"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+nova-proto = { path = "../../../../crates/nova-proto" }
