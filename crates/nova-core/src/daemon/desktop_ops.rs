@@ -758,7 +758,13 @@ fn process_desktop_events(
     }).collect()
 }
 
-pub(crate) async fn desktop_expiry_worker(shared: Shared, desktop: Arc<Mutex<DesktopState>>, mut tick: watch::Receiver<std::time::Duration>, mut shutdown: watch::Receiver<bool>) {
+pub(crate) async fn desktop_expiry_worker(
+    shared: Shared,
+    desktop: Arc<Mutex<DesktopState>>,
+    mut tick: watch::Receiver<std::time::Duration>,
+    mut shutdown: watch::Receiver<bool>,
+    running_turn: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+) {
     use crate::services::desktop::Event;
     let mut ends = crate::brain::client::turn_ends();
     let mut ends_open = true;
@@ -770,8 +776,8 @@ pub(crate) async fn desktop_expiry_worker(shared: Shared, desktop: Arc<Mutex<Des
             result = tick.changed() => { if result.is_err() { break; } continue; },
             _ = tokio::time::sleep(delay) => None,
             turn = ends.recv(), if ends_open => match turn {
-                Ok(turn) => Some(turn),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Ok(turn) => Some(Some(turn)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Some(None),
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     ends_open = false;
                     continue;
@@ -779,33 +785,41 @@ pub(crate) async fn desktop_expiry_worker(shared: Shared, desktop: Arc<Mutex<Des
             },
             Some(_) = jobs.join_next(), if !jobs.is_empty() => continue,
         };
-        let reason = if ended_turn.is_some() {
-            nova_proto::DesktopCloseReason::Done
-        } else {
-            nova_proto::DesktopCloseReason::Expired
-        };
         let events = match desktop.lock() {
             Ok(mut state) => {
                 let now = std::time::Instant::now();
-                let events = if let Some(turn) = ended_turn {
-                    state.sessions.close_owned(turn, now)
-                } else {
-                    prune_terminal(&mut state);
-                    let mut events = state.sessions.expire_pending(now);
-                    events.extend(state.sessions.expire_idle(now));
-                    events
+                let ended = match ended_turn {
+                    Some(Some(turn)) => state.sessions.close_owned(turn, now),
+                    _ => state.sessions.close_orphans(running_turn(), now),
                 };
-                process_desktop_events(&shared, &desktop, &mut state, events, reason)
+                let mut events: Vec<_> = process_desktop_events(
+                    &shared, &desktop, &mut state, ended, nova_proto::DesktopCloseReason::Done,
+                ).into_iter().map(|(event, opening)| (event, opening, true)).collect();
+                if ended_turn.is_none() {
+                    prune_terminal(&mut state);
+                    let mut expired = state.sessions.expire_pending(now);
+                    expired.extend(state.sessions.expire_idle(now));
+                    events.extend(process_desktop_events(
+                        &shared, &desktop, &mut state, expired,
+                        nova_proto::DesktopCloseReason::Expired,
+                    ).into_iter().map(|(event, opening)| (event, opening, false)));
+                }
+                events
             }
             Err(error) => { eprintln!("desktop expiry state: {error}"); continue; }
         };
-        for (event, opening) in events {
+        for (event, opening, ended) in events {
             if let Event::Closed { node, session_id, .. } = event {
                 let shared = shared.clone();
                 let mut shutdown = shutdown.clone();
                 jobs.spawn(async move {
                     let audit = serde_json::json!({"actor":"core"});
-                    let (action, params) = if ended_turn.is_some() {
+                    let reason = if ended {
+                        nova_proto::DesktopCloseReason::Done
+                    } else {
+                        nova_proto::DesktopCloseReason::Expired
+                    };
+                    let (action, params) = if ended {
                         let params = serde_json::json!({
                             "session_id":session_id,"reason":"turn_ended"
                         });

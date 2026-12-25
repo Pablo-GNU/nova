@@ -61,6 +61,10 @@ impl BrainOrigin {
         }
     }
 
+    pub fn running_turn(&self) -> Option<u64> {
+        self.current.as_ref().map(|(turn, _)| *turn)
+    }
+
     pub fn settled(&mut self) {
         self.tainted_until = None;
         self.tainted = None;
