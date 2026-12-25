@@ -370,6 +370,12 @@ static void run(void)
     r = nova_renewer_new(&cfg);
     assert(r);
     assert(nova_renewer_poll(r, 12, now, &env, request, sizeof(request)) == 0);
+    nova_renewer_force(r);
+    assert(nova_renewer_poll(r, 11, now, &env, request, sizeof(request)) == 0);
+    assert(nova_renewer_poll(r, 12, now, &env, request, sizeof(request)) > 0);
+    nova_renewer_sent(r, now);
+    nova_renewer_disconnected(r, now);
+    assert(nova_renewer_poll(r, 12, now + 4200, &env, request, sizeof(request)) == 0);
     assert(nova_renewer_poll(r, 12, now + 5 * 86400, &env, request, sizeof(request)) > 0);
     nova_renewer_free(r);
     reset_storage(&s, &records[0], &records[3]);

@@ -29,9 +29,14 @@
 #include "ui/record.h"
 
 #define RECORD_CAPACITY 65536u
+/* A renewal reply is about 112 KB. */
+#define SESSION_KEEP_LIMIT 163840u
 #define PSRAM (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 
 static atomic_int is_bound;
+static unsigned attempts;
+static int used_renewer;
+static char renewal_node[BOUND_MAX_TEXT + 1];
 static uint8_t *key_data;
 static uint8_t *record_data;
 static char node[BOUND_MAX_TEXT + 1];
@@ -66,6 +71,7 @@ static void wipe(void *data, size_t length)
 
 void nova_net_reset_renewer(void)
 {
+    used_renewer = 0;
     if (!renewal) {
         return;
     }
@@ -86,6 +92,21 @@ void nova_net_reset_renewer(void)
 nova_renewer *nova_net_renewer(void)
 {
     return renewal ? renewal->renewer : NULL;
+}
+
+unsigned nova_net_attempts(void)
+{
+    return attempts;
+}
+
+int nova_net_used_renewer(void)
+{
+    return used_renewer;
+}
+
+const char *nova_net_node(void)
+{
+    return renewal_node;
 }
 
 static uint64_t monotonic_seconds(void *ctx)
@@ -126,6 +147,14 @@ static int create_renewer(void)
         nova_net_reset_renewer();
         return -1;
     }
+#if NOVA_RENEW_NOW
+    static int forced;
+    if (!forced) {
+        forced = 1;
+        nova_renewer_force(renewal->renewer);
+        ESP_LOGW("renewal", "Test build: renewal forced once per boot");
+    }
+#endif
     return 0;
 }
 
@@ -285,7 +314,10 @@ static int credentials(void *ctx, nova_link_credentials *out)
         out->session.key_len = key_length;
         out->session.step_timeout_ms = 10000;
         out->session.total_timeout_ms = 20000;
-        out->session.keep_limit = 65536;
+        out->session.keep_limit = SESSION_KEEP_LIMIT;
+        memcpy(renewal_node, node, strlen(node) + 1);
+        used_renewer = 1;
+        attempts++;
         return 0;
     }
     goto direct;
@@ -334,7 +366,10 @@ direct:
     out->session.key_len = key_length;
     out->session.step_timeout_ms = 10000;
     out->session.total_timeout_ms = 20000;
-    out->session.keep_limit = 65536;
+    out->session.keep_limit = SESSION_KEEP_LIMIT;
+    memcpy(renewal_node, node, strlen(node) + 1);
+    used_renewer = 0;
+    attempts++;
     return 0;
 
 fail:

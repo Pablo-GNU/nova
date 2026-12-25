@@ -42,6 +42,7 @@ typedef struct nova_renewer_credentials {
 /* The enrolled private key must match fingerprint. */
 nova_renewer *nova_renewer_new(const nova_renewer_config *config);
 void nova_renewer_free(nova_renewer *r);
+void nova_renewer_force(nova_renewer *r);
 /* Returns 1 with a snapshot valid until the next dial or free, 0 without
  * credentials, or -1 on allocation or storage failure. */
 int nova_renewer_dial(nova_renewer *r, int64_t now, nova_renewer_credentials *creds);

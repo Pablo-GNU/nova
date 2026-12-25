@@ -67,6 +67,8 @@ void nova_link_stop(nova_link *link);
 void nova_link_retry(nova_link *link);
 /* Mark the current connection useful after a successful application reply. */
 void nova_link_reply_ok(nova_link *link);
+uint64_t nova_link_accepted_minor(const nova_link *link);
+
 nova_link_state nova_link_status(const nova_link *link, nova_link_reason *reason,
     uint32_t *retry_ms, const char **core_reason);
 /* Connect is bounded separately; all other waiting is bounded by max_ms. */

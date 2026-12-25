@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
+option(NOVA_RENEW_NOW "Force one certificate renewal per boot" OFF)
 set(COMPONENTS main)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(nova_terminal)

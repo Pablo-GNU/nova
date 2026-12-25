@@ -1,5 +1,12 @@
 # ESP32 portable protocol (in progress)
 
+## Automatic certificate renewal
+
+The device renews its certificate automatically 20 days before expiry. The previous
+certificate is kept until core accepts the new one on a subsequent connection.
+For testing, build with `NOVA_RENEW_NOW=ON bash firmware/esp32/build.sh` to force one
+renewal per boot. A normal build disables the hook.
+
 ## Board voice controls
 
 Once paired and connected, touch **Hablar** to start a voice turn. The screen shows

@@ -20,6 +20,7 @@ struct nova_renewer {
     uint32_t jitter;
     int retry_set;
     nova_renewal_timer retry;
+    int forced;
     int prepared;
     int flight;
     nova_renewal_timer deadline;
@@ -322,6 +323,13 @@ done:
     return ret;
 }
 
+void nova_renewer_force(nova_renewer *r)
+{
+    if (r) {
+        r->forced = 1;
+    }
+}
+
 int nova_renewer_poll(nova_renewer *r, uint64_t minor, int64_t now,
     const nova_env_t *env, char *out, size_t cap)
 {
@@ -371,7 +379,7 @@ int nova_renewer_poll(nova_renewer *r, uint64_t minor, int64_t now,
         old_expiry = new_expiry;
     }
     ret = 0;
-    if (!nova_renewal_due(minor, now, old_expiry, r->jitter)) {
+    if (!r->forced && !nova_renewal_due(minor, now, old_expiry, r->jitter)) {
         goto done;
     }
     if (nova_renewal_nonce(r->cfg.rng, r->nonce, sizeof(r->nonce)) ||
@@ -386,6 +394,7 @@ int nova_renewer_poll(nova_renewer *r, uint64_t minor, int64_t now,
         delay(r, now, 1);
         goto done;
     }
+    r->forced = 0;
     r->prepared = 1;
 done:
     nova_bundle_free(&bound);

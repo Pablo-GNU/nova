@@ -35,6 +35,7 @@ struct nova_link {
     char core_reason[NOVA_ID_SIZE];
     uint64_t dial_start;
     uint64_t hello_start;
+    uint64_t accepted_minor;
     uint64_t connected_at;
     uint64_t last_activity;
     uint64_t seen_activity;
@@ -112,6 +113,11 @@ void nova_link_reply_ok(nova_link *link)
     if (link && link->state == NOVA_LINK_CONNECTED) {
         link->successful_reply = 1;
     }
+}
+
+uint64_t nova_link_accepted_minor(const nova_link *link)
+{
+    return link && link->state == NOVA_LINK_CONNECTED ? link->accepted_minor : 0;
 }
 
 nova_link_state nova_link_status(const nova_link *link, nova_link_reason *reason,
@@ -323,6 +329,7 @@ static int hello_step(nova_link *link, uint32_t max_ms)
         return 0;
     }
     now = link->cfg.ticks_ms(link->cfg.ctx);
+    link->accepted_minor = parsed.data.hello_ack.accepted_minor;
     link->heartbeat_ms = (uint32_t)parsed.data.hello_ack.heartbeat_interval_secs * 1000;
     link->connected_at = now;
     link->last_activity = now;
@@ -358,6 +365,21 @@ static int start_heartbeat(nova_link *link)
     }
     link->heartbeat_at = link->cfg.ticks_ms(link->cfg.ctx);
     link->phase = PHASE_HEART_SEND;
+    return 0;
+}
+
+static int renewal_candidate(const uint8_t *data, size_t len)
+{
+    static const char marker[] = "\"cert.renew.result\"";
+    if (len >= 65536) {
+        return 1;
+    }
+    size_t limit = len < 512 ? len : 512;
+    for (size_t i = 0; i + sizeof(marker) - 1 <= limit; i++) {
+        if (!memcmp(data + i, marker, sizeof(marker) - 1)) {
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -424,6 +446,11 @@ received:
                 link->cfg.message(link->cfg.ctx, message.type, message.data, message.len);
                 link->in_callback = 0;
             }
+        } else if (message.type == NOVA_WS_TEXT && link->cfg.message &&
+            renewal_candidate(message.data, message.len)) {
+            link->in_callback = 1;
+            link->cfg.message(link->cfg.ctx, message.type, message.data, message.len);
+            link->in_callback = 0;
         } else if (message.type == NOVA_WS_TEXT &&
             !nova_parse((const char *)message.data, message.len, &parsed)) {
             if (link->cfg.message && parsed.kind != NOVA_MSG_HEARTBEAT &&

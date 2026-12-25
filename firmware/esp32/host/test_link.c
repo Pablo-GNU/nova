@@ -246,6 +246,7 @@ static void test_successful_reply_resets_backoff(int network_loss)
     f.event = ack;
     assert(nova_link_step(link, 0) == 0);
     assert(nova_link_status(link, NULL, NULL, NULL) == NOVA_LINK_CONNECTED);
+    assert(nova_link_accepted_minor(link) == 13);
     assert(nova_link_send(link, NOVA_WS_TEXT, (const uint8_t *)request, strlen(request)) == 0);
     f.event = reply;
     assert(nova_link_step(link, 0) == 0);
@@ -254,6 +255,7 @@ static void test_successful_reply_resets_backoff(int network_loss)
         nova_link_set_network(link, 0);
         assert(nova_link_step(link, 0) == 0);
         assert(nova_link_status(link, NULL, NULL, NULL) == NOVA_LINK_NETWORK_DOWN);
+        assert(nova_link_accepted_minor(link) == 0);
         f.socket_ok = 0;
         nova_link_set_network(link, 1);
     } else {

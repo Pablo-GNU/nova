@@ -16,6 +16,7 @@
 #include "freertos/task.h"
 #include "nova_audio.h"
 #include "nova_net.h"
+#include "renewal.h"
 
 static nova_link *link;
 static nova_voice *voice;
@@ -135,6 +136,9 @@ static void samples(void *ctx, const int16_t *data, size_t count)
 static void message(void *ctx, nova_ws_type type, const uint8_t *data, size_t length)
 {
     (void)ctx;
+    if (renewal_message(type, data, length)) {
+        return;
+    }
     if (suppress_audio && !pause_delivery) {
         return;
     }
@@ -303,6 +307,12 @@ static void service_task(void *arg)
         }
         link_state = nova_link_status(link, &reason, NULL, NULL);
         crypto_session_set(link_state == NOVA_LINK_CONNECTED);
+        portENTER_CRITICAL(&press_lock);
+        int pending_press = press_pending;
+        portEXIT_CRITICAL(&press_lock);
+        int quiet = nova_voice_status(voice)->state == NOVA_VOICE_IDLE && !pausing &&
+            !atomic_load(&pause_requested) && !pending_press && !pressed;
+        renewal_step(link, link_state, reason, quiet);
         publish(link_state, reason);
         uint64_t now = ticks_ms(NULL);
         if (now - last_heap >= 60000) {
