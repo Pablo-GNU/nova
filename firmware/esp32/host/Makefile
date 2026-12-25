@@ -78,6 +78,9 @@ $(BOARD_DIR)/session_peer: session_peer.c ../components/nova/session_tls.c ../co
 $(BOARD_DIR)/link_peer: link_peer.c ../components/nova/link.c ../components/nova/session_tls.c ../components/nova/ws.c ../components/nova/identity.c ../components/nova/tls_profile.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c ../components/nova/proto.c $(CJSON_DIR)/cJSON.c board_guard.c $(BOARD_LIB)
 	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) $(filter %.c,$^) $(BOARD_LIB) -Wl,-rpath,$(abspath $(BOARD_DIR)) -lm -o $@
 
+$(BOARD_DIR)/renew_peer: renew_peer.c ../components/nova/link.c ../components/nova/session_tls.c ../components/nova/ws.c ../components/nova/identity.c ../components/nova/tls_profile.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c ../components/nova/proto.c $(CJSON_DIR)/cJSON.c ../components/nova/renewer.c ../components/nova/renewal.c ../components/nova/renewal_reply.c board_guard.c $(BOARD_LIB)
+	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) $(filter %.c,$^) $(BOARD_LIB) -Wl,-rpath,$(abspath $(BOARD_DIR)) -lm -o $@
+
 $(BOARD_DIR)/voice_peer: voice_peer.c ../components/nova/voice.c ../components/nova/endpoint.c ../components/nova/frame.c ../components/nova/link.c ../components/nova/session_tls.c ../components/nova/ws.c ../components/nova/identity.c ../components/nova/tls_profile.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c ../components/nova/proto.c $(CJSON_DIR)/cJSON.c board_guard.c $(BOARD_LIB)
 	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) -DNOVA_VOICE_PEER_HEAP $(filter %.c,$^) $(BOARD_LIB) -Wl,--wrap=calloc -Wl,-rpath,$(abspath $(BOARD_DIR)) -lm -o $@
 
@@ -87,7 +90,7 @@ $(BOARD_DIR)/pairing_peer: pairing_peer.c ../components/nova/pairing.c ../compon
 $(BOARD_DIR)/pair_server: pair_server.c ../components/nova/pair_tls.c ../components/nova/tls_profile.c ../components/nova/pairing.c ../components/nova/identity.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c board_guard.c $(BOARD_LIB)
 	$(CC) $(CFLAGS) $(BOARD_FLAGS) $(INCLUDES) -DNOVA_PAIR_STEP_MS=1400 -DNOVA_PAIR_TOTAL_MS=2000 -DNOVA_PAIR_TEST_HOOKS $(filter %.c,$^) $(BOARD_LIB) -Wl,-rpath,$(abspath $(BOARD_DIR)) -lm -o $@
 
-test-board-config: $(BOARD_TESTS) $(BOARD_DIR)/voice_peer $(BOARD_DIR)/link_peer $(BOARD_DIR)/session_peer $(BOARD_DIR)/pairing_peer $(BOARD_DIR)/pair_server build/bundle-cases.txt build/server-cert-cases.txt build/test_voice build/test_endpoint $(BOARD_DIR)/test_link
+test-board-config: $(BOARD_DIR)/renew_peer $(BOARD_TESTS) $(BOARD_DIR)/voice_peer $(BOARD_DIR)/link_peer $(BOARD_DIR)/session_peer $(BOARD_DIR)/pairing_peer $(BOARD_DIR)/pair_server build/bundle-cases.txt build/server-cert-cases.txt build/test_voice build/test_endpoint $(BOARD_DIR)/test_link
 	@for bin in session pairing pair_tls voice; do if NOVA_TEST_PEER_DIR=$(BOARD_DIR)/missing cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin $$bin >$(BOARD_DIR)/missing-peer.log 2>&1; then echo "$$bin ignored peer directory"; exit 1; elif ! grep -q 'No such file or directory' $(BOARD_DIR)/missing-peer.log; then echo "$$bin peer rejection had wrong cause"; exit 1; else echo "$$bin rejected missing peer directory"; fi; done
 	@if printf '#include <wolfssl/options.h>\n' | $(CC) $(BOARD_FLAGS) -I$(WOLFSSL_BUILD) -x c -fsyntax-only - >$(BOARD_DIR)/wrong-options.log 2>&1; then echo 'wrong options accepted'; exit 1; elif ! grep -q 'attempt to use poisoned "WOLFSSL_OPTIONS_H"' $(BOARD_DIR)/wrong-options.log; then echo 'options rejection had wrong cause'; exit 1; else echo 'host options header rejected'; fi
 	@if printf 'int main(void) { return 0; }\n' | $(CC) -x c - -x none board_guard.c -L$(WOLFSSL_BUILD) -lwolfssl -o $(BOARD_DIR)/wrong-library >$(BOARD_DIR)/wrong-library.log 2>&1; then echo 'wrong library accepted'; exit 1; elif ! grep -q 'undefined reference to.*nova_board_wolfssl_marker' $(BOARD_DIR)/wrong-library.log; then echo 'library rejection had wrong cause'; exit 1; else echo 'host wolfSSL library rejected'; fi
@@ -104,6 +107,7 @@ test-board-config: $(BOARD_TESTS) $(BOARD_DIR)/voice_peer $(BOARD_DIR)/link_peer
 	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin session
 	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin pairing
 	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin pair_tls
+	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin renewal
 	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin link
 	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin voice
 
@@ -245,6 +249,10 @@ build/session_peer: session_peer.c ../components/nova/session_tls.c ../component
 build/link_peer: link_peer.c ../components/nova/link.c ../components/nova/session_tls.c ../components/nova/ws.c ../components/nova/identity.c ../components/nova/tls_profile.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c ../components/nova/proto.c $(CJSON_DIR)/cJSON.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
+
+build/renew_peer: renew_peer.c ../components/nova/link.c ../components/nova/session_tls.c ../components/nova/ws.c ../components/nova/identity.c ../components/nova/tls_profile.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c ../components/nova/proto.c ../components/nova/renewer.c ../components/nova/renewal.c ../components/nova/renewal_reply.c $(CJSON_DIR)/cJSON.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
 		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
 
 build/voice_peer: voice_peer.c ../components/nova/voice.c ../components/nova/endpoint.c ../components/nova/frame.c ../components/nova/link.c ../components/nova/session_tls.c ../components/nova/ws.c ../components/nova/identity.c ../components/nova/tls_profile.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c ../components/nova/proto.c $(CJSON_DIR)/cJSON.c
@@ -252,7 +260,8 @@ build/voice_peer: voice_peer.c ../components/nova/voice.c ../components/nova/end
 	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
 		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
 
-interop: build/voice_peer build/link_peer build/session_peer build/build_msgs build/parse_msgs build/identity_msgs build/bundle_check build/pairing_peer build/pair_server build/server_cert_check
+interop: build/renew_peer build/voice_peer build/link_peer build/session_peer build/build_msgs build/parse_msgs build/identity_msgs build/bundle_check build/pairing_peer build/pair_server build/server_cert_check
+	cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin renewal
 	set -o pipefail; ./build/build_msgs | cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin nova-esp-interop | diff -u interop/expected.txt -
 	set -o pipefail; cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin emit | ./build/parse_msgs | diff -u interop/expected_parse.txt -
 	set -o pipefail; ./build/identity_msgs | cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin identity
