@@ -3,12 +3,13 @@
 #include <string.h>
 
 static uint16_t pixels[320 * 480];
+static int gentleman;
 
 static int frame(const pair_view *view)
 {
     ui_canvas c;
     ui_canvas_init(&c, pixels);
-    pair_view_draw(&c, view);
+    pair_view_draw_themed(&c, view, gentleman);
     for (size_t i = 0; i < 320 * 480; i++) {
         unsigned v = pixels[i];
         unsigned char rgb[3] = {
@@ -21,8 +22,9 @@ static int frame(const pair_view *view)
     return 1;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    gentleman = argc == 2 && !strcmp(argv[1], "gentle");
     char long_id[256];
     memset(long_id, 'N', sizeof long_id - 1);
     long_id[sizeof long_id - 1] = 0;

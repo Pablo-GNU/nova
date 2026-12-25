@@ -18,7 +18,7 @@ build/test_comic_draw: test_comic_draw.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
 	mkdir -p build
 	$(CC) $(CFLAGS) $(COMIC_CFLAGS) test_comic_draw.c $(COMIC) $(UI) -o $@
 
-WIFI = ../components/ui/wifi_setup.c ../components/ui/wifi_view.c ../components/ui/comic_draw.c ../components/ui/assets/comic_fonts.c ../components/ui/assets/comic_icons.c
+WIFI = ../components/ui/wifi_setup.c ../components/ui/wifi_view.c ../components/ui/comic_draw.c ../components/ui/assets/comic_fonts.c ../components/ui/assets/comic_icons.c ../components/ui/assets/comic_avatars.c
 WIFI_HEADERS = ../components/ui/include/ui/wifi_setup.h ../components/ui/include/ui/wifi_view.h
 
 build/test_settings_view: test_settings_view.c ../components/ui/settings_view.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
@@ -89,9 +89,9 @@ build/test_lan: test_lan.c ../components/ui/lan.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $^ -o $@
 
-build/test_pair_view: test_pair_view.c $(UI) ../components/ui/pair_view.c
+build/test_pair_view: test_pair_view.c $(UI) ../components/ui/pair_view.c $(COMIC) $(COMIC_AVATAR_BIN)
 	mkdir -p build
-	$(CC) $(CFLAGS) $^ -o $@
+	$(CC) $(CFLAGS) $(COMIC_CFLAGS) $(filter %.c,$^) -o $@
 
 build/test_record: test_record.c ../components/ui/record.c
 	mkdir -p build
@@ -103,11 +103,11 @@ build/test_policy: test_policy.c ../components/ui/net_policy.c
 
 build/test_portable: test_portable.c $(UI) $(WIFI) ../components/ui/wifi_portable.c ../components/ui/idle_view.c
 	mkdir -p build
-	$(CC) $(CFLAGS) $^ -o $@
+	$(CC) $(CFLAGS) $(COMIC_CFLAGS) $^ -o $@
 
 build/test_view: test_view.c $(UI) $(WIFI) $(HEADERS) $(WIFI_HEADERS)
 	mkdir -p build
-	$(CC) $(CFLAGS) test_view.c $(UI) $(WIFI) -o $@
+	$(CC) $(CFLAGS) $(COMIC_CFLAGS) test_view.c $(UI) $(WIFI) -o $@
 
 build/test_wifi_regress: test_wifi_regress.c ../components/ui/wifi_setup.c ../components/ui/include/ui/wifi_setup.h
 	mkdir -p build
@@ -115,7 +115,7 @@ build/test_wifi_regress: test_wifi_regress.c ../components/ui/wifi_setup.c ../co
 
 build/test_wifi: test_wifi.c $(UI) $(WIFI) $(HEADERS) $(WIFI_HEADERS)
 	mkdir -p build
-	$(CC) $(CFLAGS) test_wifi.c $(UI) $(WIFI) -o $@
+	$(CC) $(CFLAGS) $(COMIC_CFLAGS) test_wifi.c $(UI) $(WIFI) -o $@
 
 build/test_text: test_text.c $(UI) $(HEADERS)
 	mkdir -p build
@@ -139,15 +139,15 @@ build/shots: shots.c $(UI) $(HEADERS)
 
 build/wifi_shots: wifi_shots.c $(UI) $(WIFI) $(HEADERS) $(WIFI_HEADERS)
 	mkdir -p build
-	$(CC) $(CFLAGS) wifi_shots.c $(UI) $(WIFI) -o $@
+	$(CC) $(CFLAGS) $(COMIC_CFLAGS) wifi_shots.c $(UI) $(WIFI) -o $@
 
-build/idle_shots: idle_shots.c $(UI) ../components/ui/idle_view.c
+build/idle_shots: idle_shots.c $(UI) ../components/ui/idle_view.c $(COMIC) $(COMIC_AVATAR_BIN)
 	mkdir -p build
-	$(CC) $(CFLAGS) $^ -o $@
+	$(CC) $(CFLAGS) $(COMIC_CFLAGS) $(filter %.c,$^) -o $@
 
-build/pair_shots: pair_shots.c $(UI) ../components/ui/pair_view.c
+build/pair_shots: pair_shots.c $(UI) ../components/ui/pair_view.c $(COMIC) $(COMIC_AVATAR_BIN)
 	mkdir -p build
-	$(CC) $(CFLAGS) $^ -o $@
+	$(CC) $(CFLAGS) $(COMIC_CFLAGS) $(filter %.c,$^) -o $@
 
 build/voice_shots: voice_shots.c $(UI) ../components/ui/voice_view.c
 	mkdir -p build
@@ -159,3 +159,4 @@ shots: build/settings_shots build/comic_shots build/shots build/wifi_shots build
 	python3 -I wifi_comic_sheet.py
 	python3 -I comic_shots.py
 	python3 -I settings_shots.py
+	python3 -I pair_idle_sheet.py

@@ -84,7 +84,8 @@ void settings_view_draw(ui_canvas *c, const settings_view *v)
     comic_text(c, 17, 103, 180, &comic_font_body, volume, t->ink);
     button(c, t, SETTINGS_HIT_VOLUME_DOWN, "", v);
     comic_icon_draw(c, 220, 87, &comic_icon_minus, t->ink);
-    button(c, t, SETTINGS_HIT_VOLUME_UP, "+", v);
+    button(c, t, SETTINGS_HIT_VOLUME_UP, "", v);
+    comic_icon_draw(c, 270, 87, &comic_icon_plus, t->ink);
     comic_text(c, 17, 147, 180, &comic_font_title, "Micrófono", t->ink);
     comic_text(c, 17, 172, 180, &comic_font_body, v->muted ? "Silenciado" : "Activo", t->ink);
     button(c, t, SETTINGS_HIT_MUTE, v->muted ? "Activar" : "Silenciar", v);

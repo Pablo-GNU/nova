@@ -19,6 +19,30 @@ int main(void)
                     "0123456789abcdef0123456789abcdef0123456789abcdef";
     pair_view_draw(&c, &v);
     assert(memcmp(previous, pixels + 1, sizeof previous));
+    char fingerprint[97];
+    memcpy(fingerprint, v.fingerprint, sizeof fingerprint);
+    v.fingerprint = fingerprint;
+    memcpy(previous, pixels + 1, sizeof previous);
+    for (int i = 0; i < 96; i++) {
+        char old = fingerprint[i];
+        fingerprint[i] = old == '0' ? '1' : '0';
+        pair_view_draw(&c, &v);
+        int left = 20 + (i % 16) * 16 + (i % 16 / 4) * 8;
+        int top = 202 + (i / 16) * 25;
+        int changed = 0;
+        for (int y = 0; y < 480; y++) {
+            for (int x = 0; x < 320; x++) {
+                if (previous[y * 320 + x] != pixels[1 + y * 320 + x]) {
+                    assert(x >= left && x < left + 16);
+                    assert(y >= top && y < top + 25);
+                    changed++;
+                }
+            }
+        }
+        assert(changed);
+        fingerprint[i] = old;
+    }
+    pair_view_draw(&c, &v);
     memcpy(previous, pixels + 1, sizeof previous);
     v.screen = PAIR_ACTIVE;
     pair_view_draw(&c, &v);
@@ -27,19 +51,14 @@ int main(void)
     v.node_id = "node-id";
     pair_view_draw(&c, &v);
     char long_id[256];
-    char short_id[28];
     memset(long_id, 'N', 255);
     long_id[255] = 0;
-    memset(short_id, 'N', 24);
-    memcpy(short_id + 24, "…", 4);
     v.node_id = long_id;
     pair_view_draw(&c, &v);
     memcpy(previous, pixels + 1, sizeof previous);
-    ui_rect(&c, 0, 100, 320, 56, 0x0842);
-    ui_text(&c, 8, 116, 304, UI_FONT_24, short_id, 0xffff);
-    for (int y = 100; y < 156; y++) {
-        assert(!memcmp(previous + y * 320, pixels + 1 + y * 320, 320 * sizeof(uint16_t)));
-    }
+    long_id[254] = 'X';
+    pair_view_draw(&c, &v);
+    assert(!memcmp(previous, pixels + 1, sizeof previous));
     v.screen = PAIR_ERROR;
     v.error = "No se pudo emparejar";
     pair_view_draw(&c, &v);

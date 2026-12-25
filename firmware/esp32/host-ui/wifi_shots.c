@@ -104,7 +104,9 @@ int main(int argc, char **argv)
     s.password[4] = 0;
     s.show_password = 0;
     s.page = 0;
+    name(&s, "Una red de nombre muy largo 123");
     if (!frame(&s)) return 1;
+    name(&s, "Casa");
     s.screen = WIFI_CONNECTING;
     if (!frame(&s)) return 1;
     s.screen = WIFI_CONNECTED;

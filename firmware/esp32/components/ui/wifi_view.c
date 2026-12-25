@@ -51,8 +51,8 @@ static void list(ui_canvas *c, const wifi_setup *s, const comic_theme *t)
             const wifi_ap *ap = &s->aps[i];
             char name[129];
             ui_name_text(name, ap->ssid, ap->ssid_len);
-            comic_text(c, 19, r.y + (ap->security == WIFI_UNSUPPORTED ? 7 : 16),
-                       218, &comic_font_body, name, t->ink);
+            comic_text_box(c, 19, r.y + (ap->security == WIFI_UNSUPPORTED ? 7 : 16),
+                           218, 1, &comic_font_body, name, t->ink);
             if (ap->security == WIFI_UNSUPPORTED) {
                 comic_text(c, 19, r.y + 29, 200, &comic_font_label, "No compatible", t->ink);
             }
@@ -180,8 +180,13 @@ static void field(ui_canvas *c, const wifi_setup *s, const comic_theme *t)
 }
 
 static void progress(ui_canvas *c, const comic_theme *t, const char *title,
-                     const char *name, unsigned tick)
+                     const char *name, unsigned tick, int gentleman)
 {
+    const comic_image *hood[] = {&comic_hood_think0, &comic_hood_think1, &comic_hood_think2};
+    const comic_image *gentle[] = {&comic_gentle_think0, &comic_gentle_think1,
+                                   &comic_gentle_think2};
+    unsigned frame = (tick / 4) % 3;
+    comic_sprite(c, 55, 164, gentleman ? gentle[frame] : hood[frame], COMIC_NORMAL);
     header(c, t, title);
     comic_cloud(c, t, 45, 80, 230, 105);
     comic_text_center(c, 65, 110, 190, &comic_font_title, name, t->ink);
@@ -200,7 +205,7 @@ void wifi_view_draw_themed(ui_canvas *c, const wifi_setup *s, unsigned tick, int
     comic_background(c, t, 0, 480);
     switch (s->screen) {
     case WIFI_SEARCHING:
-        progress(c, t, "Buscando redes…", "Buscando", tick);
+        progress(c, t, "Buscando redes…", "Buscando", tick, gentleman);
         break;
     case WIFI_LIST:
         list(c, s, t);
@@ -210,8 +215,10 @@ void wifi_view_draw_themed(ui_canvas *c, const wifi_setup *s, unsigned tick, int
         if (s->screen == WIFI_NAME) {
             header(c, t, "Nombre de la red");
         } else {
-            header(c, t, "Contraseña ·");
-            comic_text(c, 146, 12, 164, &comic_font_title, name, t->paper);
+            const char *prefix = "Contraseña · ";
+            header(c, t, prefix);
+            int x = 10 + comic_text_width(&comic_font_title, prefix);
+            comic_text_box(c, x, 12, 310 - x, 1, &comic_font_title, name, t->paper);
         }
         field(c, s, t);
         keyboard(c, s, t, gentleman);
@@ -220,7 +227,7 @@ void wifi_view_draw_themed(ui_canvas *c, const wifi_setup *s, unsigned tick, int
                s->screen == WIFI_NAME ? "Siguiente" : "Conectar", wifi_setup_can_confirm(s));
         break;
     case WIFI_CONNECTING:
-        progress(c, t, "Conectando a", name, tick);
+        progress(c, t, "Conectando a", name, tick, gentleman);
         break;
     case WIFI_CONNECTED:
         header(c, t, "Conectado");

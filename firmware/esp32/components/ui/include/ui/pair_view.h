@@ -19,6 +19,7 @@ typedef struct {
     unsigned tick;
 } pair_view;
 void pair_view_draw(ui_canvas *canvas, const pair_view *view);
+void pair_view_draw_themed(ui_canvas *canvas, const pair_view *view, int gentleman);
 wifi_rect pair_view_retry_rect(void);
 int pair_view_retry_hit(int x, int y);
 wifi_rect pair_view_wifi_rect(void);

@@ -71,13 +71,12 @@ int main(void)
     const uint8_t cafe[] = "Cafetería";
     idle_view_draw(&c, cafe, sizeof cafe - 1);
     memcpy(expected, pixels + 1, sizeof expected);
-    ui_rect(&c, 0, 0, 320, 480, 0x0842);
-    ui_text_centered(&c, 12, 100, 296, 56, UI_FONT_24, "Cafetería", 0xffff);
-    wifi_rect button = idle_view_button_rect();
-    ui_round_rect(&c, button.x, button.y, button.w, button.h, 8, 0x2965);
-    ui_text_centered(&c, button.x, button.y, button.w, button.h, UI_FONT_24,
-                     "Cambiar wifi", 0xffff);
+    idle_view_draw_themed(&c, cafe, sizeof cafe - 1, 0, 0);
     assert(memcmp(expected, pixels + 1, sizeof expected) == 0);
+    idle_view_draw_themed(&c, cafe, sizeof cafe - 1, 0, 1);
+    assert(memcmp(expected, pixels + 1, sizeof expected) != 0);
+    idle_view_draw_themed(&c, cafe, sizeof cafe - 1, 1, 0);
+    assert(memcmp(expected, pixels + 1, sizeof expected) != 0);
     assert(pixels[0] == 0x7357 && pixels[320 * 480 + 1] == 0x7357);
     r = idle_view_button_rect();
     assert(r.x >= 0 && r.y >= 0 && r.x + r.w <= 320 && r.y + r.h <= 480);
