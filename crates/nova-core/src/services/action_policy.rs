@@ -111,9 +111,7 @@ pub fn classify_http(
     };
     let trusted = home_assistant.and_then(|s| Destination::parse(s).ok());
     let summary = if origin.is_some() && origin == trusted {
-        plain_ha_summary(method, clean_path, body)
-            .or_else(|| action_summary(clean_path, body))
-            .unwrap_or(summary)
+        plain_ha_summary(method, clean_path, body).unwrap_or(summary)
     } else if let Some(host) = origin.as_ref() {
         match method {
             "POST" | "PUT" | "PATCH" => format!("Enviar datos a {host}"),
@@ -462,6 +460,14 @@ pub(crate) fn safe_segment(segment: &str) -> bool {
 
 fn plain_ha_summary(method: &str, path: Option<&str>, body: Option<&[u8]>) -> Option<String> {
     let path = path?;
+    if matches!(method, "GET" | "HEAD") {
+        let path = if path.len() <= 80 && path.split('/').all(safe_segment) {
+            path
+        } else {
+            "ruta"
+        };
+        return Some(format!("Consultar algo en Home Assistant ({path})"));
+    }
     if let Some(id) = path.strip_prefix("/api/config/automation/config/") {
         if !id.is_empty() && safe_segment(id) {
             match method {
@@ -477,12 +483,12 @@ fn plain_ha_summary(method: &str, path: Option<&str>, body: Option<&[u8]>) -> Op
         if !domain.is_empty() && !service.is_empty()
             && safe_segment(domain) && safe_segment(service)
         {
-            if domain == "automation" {
-                if let Some(summary) = action_summary(Some(path), body) {
-                    return Some(summary);
-                }
-            }
             let entity = body.and_then(parse_object).and_then(|obj| {
+                if ["area_id", "device_id", "floor_id", "label_id", "target"]
+                    .iter().any(|key| obj.contains_key(*key))
+                {
+                    return None;
+                }
                 let entity = obj.get("entity_id")?.as_str()?;
                 let id = entity.strip_prefix(domain)?.strip_prefix('.')?;
                 (!id.is_empty() && safe_segment(id)).then(|| id.to_owned())
@@ -491,8 +497,14 @@ fn plain_ha_summary(method: &str, path: Option<&str>, body: Option<&[u8]>) -> Op
                 let prefix = match (domain, service) {
                     ("lock", "unlock") => Some("Abrir la cerradura"),
                     ("lock", "lock") => Some("Cerrar la cerradura"),
-                    ("alarm_control_panel", _) => Some("Cambiar la alarma"),
-                    ("script", _) => Some("Ejecutar el guion"),
+                    ("alarm_control_panel", "alarm_disarm") => Some("Desactivar la alarma"),
+                    ("alarm_control_panel", service) if service.starts_with("alarm_arm_") => {
+                        Some("Activar la alarma")
+                    }
+                    ("script", "turn_on") => Some("Ejecutar el guion"),
+                    ("script", "turn_off") => Some("Parar el guion"),
+                    ("automation", "turn_on") => Some("Activar la automatización"),
+                    ("automation", "turn_off") => Some("Desactivar la automatización"),
                     ("switch", "turn_on") => Some("Encender el interruptor"),
                     ("switch", "turn_off") => Some("Apagar el interruptor"),
                     ("switch", "toggle") => Some("Cambiar el interruptor"),
@@ -516,43 +528,6 @@ fn plain_ha_summary(method: &str, path: Option<&str>, body: Option<&[u8]>) -> Op
     } else {
         Some("Cambiar algo en Home Assistant (ruta)".into())
     }
-}
-
-fn action_summary(path: Option<&str>, body: Option<&[u8]>) -> Option<String> {
-    let path = path?;
-    let (domain, service) = path.strip_prefix("/api/services/")?.split_once('/')?;
-    let noun = match domain {
-        "automation" => "automatización",
-        "script" => "script",
-        "switch" => "interruptor",
-        "lock" => "cerradura",
-        "cover" => "persiana",
-        "alarm_control_panel" => "alarma",
-        _ => return None,
-    };
-    let verb = match service {
-        "turn_on" => "Activar",
-        "turn_off" => "Desactivar",
-        "lock" if domain == "lock" => "Cerrar",
-        "unlock" if domain == "lock" => "Abrir",
-        "open_cover" if domain == "cover" => "Abrir",
-        "close_cover" if domain == "cover" => "Cerrar",
-        _ => return None,
-    };
-    let object = parse_object(body?)?;
-    let entity = object.get("entity_id")?.as_str()?;
-    let id = entity.strip_prefix(domain)?.strip_prefix('.')?;
-    if id.is_empty() || !safe_segment(id) {
-        return None;
-    }
-    Some(format!(
-        "{verb} {} {noun} «{id}»",
-        if domain == "script" || domain == "switch" {
-            "el"
-        } else {
-            "la"
-        }
-    ))
 }
 
 fn parse_object(bytes: &[u8]) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
@@ -607,9 +582,9 @@ mod tests {
         for (path, body, expected) in [
             ("/api/services/lock/unlock", r#"{"entity_id":"lock.x"}"#,
                 "Abrir la cerradura «x»"),
-            ("/api/services/alarm_control_panel/arm_away",
-                r#"{"entity_id":"alarm_control_panel.x"}"#, "Cambiar la alarma «x»"),
-            ("/api/services/script/run", r#"{"entity_id":"script.x"}"#,
+            ("/api/services/alarm_control_panel/alarm_arm_away",
+                r#"{"entity_id":"alarm_control_panel.x"}"#, "Activar la alarma «x»"),
+            ("/api/services/script/turn_on", r#"{"entity_id":"script.x"}"#,
                 "Ejecutar el guion «x»"),
             ("/api/services/switch/toggle", r#"{"entity_id":"switch.x"}"#,
                 "Cambiar el interruptor «x»"),
@@ -626,6 +601,56 @@ mod tests {
             .summary, "Enviar datos a https://other.example.test:443");
         assert_eq!(classify("/api/services/automation/turn_off",
             r#"{"entity_id":"automation.x"}"#).summary, "Desactivar la automatización «x»");
+    }
+
+    #[test]
+    fn action_policy_accurate_held_titles() {
+        for (domain, service, expected) in [
+            ("script", "turn_on", "Ejecutar el guion «x»"),
+            ("script", "x", "Usar «script.x» en Home Assistant"),
+            ("script", "turn_off", "Parar el guion «x»"),
+            ("script", "reload", "Usar «script.reload» en Home Assistant"),
+            ("alarm_control_panel", "alarm_disarm", "Desactivar la alarma «x»"),
+            ("alarm_control_panel", "alarm_arm_home", "Activar la alarma «x»"),
+            ("alarm_control_panel", "alarm_trigger", "Usar «alarm_control_panel.alarm_trigger» en Home Assistant"),
+            ("automation", "turn_off", "Desactivar la automatización «x»"),
+        ] {
+            let path = format!("/api/services/{domain}/{service}");
+            let body = format!(r#"{{"entity_id":"{domain}.x"}}"#);
+            assert_eq!(classify(&path, &body).summary, expected, "{path}");
+        }
+        for domain in ["script", "alarm_control_panel", "automation", "lock"] {
+            let service = match domain {
+                "script" => "turn_on",
+                "alarm_control_panel" => "alarm_disarm",
+                "automation" => "turn_off",
+                _ => "unlock",
+            };
+            let path = format!("/api/services/{domain}/{service}");
+            for target in ["area_id", "device_id", "floor_id", "label_id", "target"] {
+                let body = format!(r#"{{"entity_id":"{domain}.x","{target}":"y"}}"#);
+                assert_eq!(
+                    classify(&path, &body).summary,
+                    format!("Usar «{domain}.{service}» en Home Assistant"),
+                    "{body}"
+                );
+            }
+            let body = format!(r#"{{"entity_id":["{domain}.x"]}}"#);
+            assert_eq!(
+                classify(&path, &body).summary,
+                format!("Usar «{domain}.{service}» en Home Assistant")
+            );
+        }
+        for method in ["GET", "HEAD"] {
+            let verdict = classify_http(method, &format!("{HA}/other"), None, Some(HA));
+            assert_eq!(verdict.decision, Decision::Hold);
+            assert_eq!(verdict.summary, "Consultar algo en Home Assistant (/other)");
+        }
+        assert_eq!(
+            classify("/api/services/automation/turn_on", r#"{"entity_id":"automation.x"}"#)
+                .summary,
+            "Activar la automatización «x»"
+        );
     }
 
     #[test]

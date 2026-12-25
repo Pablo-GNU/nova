@@ -118,7 +118,7 @@ fn visible_field_parts(name: &str, value: &str, secrets: &Result<Vec<String>, St
         return visible_field(name, value, secrets, incomplete);
     }
     parts.iter().map(|part| match part {
-        Part::Text(text) if text.trim().is_empty()
+        Part::Text(text) if text.bytes().all(|byte| byte == b' ')
             || ["Bearer ", "Basic ", "Token "].iter().any(|scheme| {
                 text.eq_ignore_ascii_case(scheme)
             }) => text.to_string(),
@@ -328,6 +328,21 @@ fn notice_detail(request: &Value, secrets: &Result<Vec<String>, String>) -> (Str
 #[cfg(test)]
 mod notice_tests {
     use super::*;
+
+    #[test]
+    fn pending_vault_reference_whitespace_is_visible() {
+        let mut incomplete = false;
+        let detail = visible_field_parts("X-Test", "\n\t ${secret:TOKEN}", &Ok(vec![]),
+            &mut incomplete);
+        assert!(detail.contains(&format!("sha256:{}", fingerprint("\n\t"))), "{detail}");
+        assert!(detail.contains("[secreto TOKEN]"), "{detail}");
+        assert!(incomplete);
+        let mut incomplete = false;
+        let detail = visible_field_parts("X-Test", "  ${secret:TOKEN}", &Ok(vec![]),
+            &mut incomplete);
+        assert_eq!(detail, "  [secreto TOKEN]");
+        assert!(!incomplete);
+    }
 
     #[test]
     fn pending_authentication_scheme_with_vault_reference() {

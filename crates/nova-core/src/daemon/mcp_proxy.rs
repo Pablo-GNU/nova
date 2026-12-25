@@ -178,6 +178,9 @@ async fn handle_inner(req: Request<Incoming>, ctx: Arc<Ctx>) -> Response<ProxyBo
             let mut parts = v.split(';');
             parts.next().is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
                 && parts.all(|part| {
+                    if part.trim().is_empty() {
+                        return true;
+                    }
                     let Some((name, value)) = part.trim().split_once('=') else { return false; };
                     if !name.trim().eq_ignore_ascii_case("charset") { return true; }
                     let value = value.trim();
@@ -360,6 +363,7 @@ mod tests {
                 ("application/json; charset=utf-8", "200"),
                 ("application/json; CHARSET=\"UtF-8\"", "200"),
                 ("application/json", "200"),
+                ("application/json;", "200"),
             ] {
                 let body = br#"{"method":"ping"}"#;
                 let request = format!("POST /mcp/a HTTP/1.1\r\nHost: local\r\n\
