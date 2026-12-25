@@ -83,6 +83,48 @@ about 10 minutes and 4.7 GB for the available 81.3 hours of MLS, and roughly 0.6
 augmentation audio. These estimates exclude input audio, can vary with clip lengths and disk speed,
 and are not a guarantee of peak memory for a full run.
 
+## Training and evaluation
+
+`train.py` uses the notebook's mixednet, stride 3, the duration from `clip_info.json`, and a higher
+penalty for near misses. GPU memory growth is enabled. Every 1,000 steps it evaluates up to 1,800
+seconds from each validation-ambient provider, selecting the lowest cutoff in 0.50–0.99 with at
+most 0.5 false activations/hour and maximizing recall at that point. A five-score mean and 0.75 s
+refractory period are used. If no cutoff meets the limit, 0.99 is used and `selection.json` marks
+the model unqualified; conversion still runs. This nonstreaming validation is a selection proxy,
+not proof of streaming quality. Short samples cannot establish a reliable false-activation rate.
+Conversion aligns calibration frames to complete strides; without TensorBoard, scalar summaries
+are disabled. Use `--resume` to restore a checkpoint, noting that phase lengths start again.
+
+Smoke commands (choose a fresh experiment and output name before repeating):
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 XDG_CACHE_HOME="$PWD/target/wake/run/finished/cache" CUDA_CACHE_PATH="$PWD/target/wake/run/finished/cache/cuda" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 target/wake/venv/bin/python firmware/esp32/wake/train.py --run target/wake/run/finished --experiment smoke3 --steps 1000 --batch-size 64 --seed 42
+PYTHONDONTWRITEBYTECODE=1 XDG_CACHE_HOME="$PWD/target/wake/run/finished/cache" TF_FORCE_GPU_ALLOW_GROWTH=true CUDA_VISIBLE_DEVICES=-1 OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 target/wake/venv/bin/python firmware/esp32/wake/evaluate.py --model target/wake/run/finished/trained_models/smoke3/tflite_stream_state_internal_quant/stream_state_internal_quant.tflite --run target/wake/run/finished --ambient-hours 0.2 --output target/wake/run/finished/evaluation_smoke3.json
+```
+
+The evaluator resets model state between clips, warms with one second of silence, and retains
+state while concatenating MLS test utterances. It excludes transcripts containing a wake phrase.
+It reports a cutoff table and JSON, including recall per phrase/source and near-miss triggers.
+`--ambient-wavs DIR` adds long WAVs; `--recordings DIR` reports by speaker, phrase and distance;
+`--snr 10,5,0` mixes positives with prepared AudioSet/FMA noise using `--seed`. The recommended
+point uses MLS FAPH; optional long-WAV FAPH is reported separately. Do not request noise mixing
+while the augmentation directory is being written. The output must be a new file
+inside the run. The agreement check compares 20 clips against microWakeWord's streaming inference;
+the upstream helper divides output by 255 whereas this evaluator uses the model's output scale.
+
+The smoke model was marked unqualified and the held-out 0.2-hour evaluation did not meet the
+0.5/hour limit. **Smoke figures only prove plumbing, not quality or deployment readiness.**
+
+After background preparation finishes and the samples are approved, the proposed full schedule is:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 XDG_CACHE_HOME="$PWD/target/wake/run/full/cache" CUDA_CACHE_PATH="$PWD/target/wake/run/full/cache/cuda" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 target/wake/venv/bin/python firmware/esp32/wake/train.py --run target/wake/run/full --steps 10000,5000 --learning-rates 0.001,0.0003 --batch-size 64 --seed 42 --ambient-seconds 1800
+```
+
+Extrapolating the 224.65-second smoke transaction gives roughly 56 minutes for 15,000 steps,
+including validation every 1,000 steps; initialization, contention and dataset size can change it.
+The long run has not been launched.
+
 ## Sources and licenses
 
 License details below describe the cited source data or model cards, not a legal clearance for a

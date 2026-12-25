@@ -29,6 +29,46 @@ def false_activations_per_hour(count, duration_seconds):
     return count * 3600 / duration_seconds
 
 
+def sliding_mean(probs, window):
+    if window < 1:
+        raise ValueError("Window must be positive")
+    values = list(probs)
+    return [sum(values[i - window + 1:i + 1]) / window
+            for i in range(window - 1, len(values))]
+
+
+def detections(probs, cutoff, window, refractory):
+    """Return original probability indices; refractory is measured in strides."""
+    if refractory < 1:
+        raise ValueError("Refractory must be positive")
+    result = []
+    next_allowed = 0
+    for index, value in enumerate(sliding_mean(probs, window), start=window - 1):
+        if index >= next_allowed and value > cutoff:
+            result.append(index)
+            next_allowed = index + refractory
+    return result
+
+
+def operating_point(ambient_probs, seconds, positive_probs, window, limit):
+    """Find the lowest cutoff meeting the FAPH limit; streams reset between lists."""
+    if seconds <= 0 or limit < 0 or not positive_probs:
+        raise ValueError("Positive duration, nonnegative limit and positive clips required")
+    ambient = [list(stream) for stream in ambient_probs]
+    positives = [list(stream) for stream in positive_probs]
+    result = None
+    for index in range(50, 100):
+        cutoff = index / 100
+        count = sum(len(detections(stream, cutoff, window, 25)) for stream in ambient)
+        faph = false_activations_per_hour(count, seconds)
+        recall = sum(bool(detections(stream, cutoff, window, 25)) for stream in positives)
+        result = {"cutoff": cutoff, "faph": faph, "recall": recall / len(positives),
+                  "qualified": faph <= limit}
+        if result["qualified"]:
+            return result
+    return result
+
+
 def merge_detections(times, gap_seconds):
     """Coalesce consecutive detections separated by at most gap_seconds."""
     if gap_seconds < 0:
