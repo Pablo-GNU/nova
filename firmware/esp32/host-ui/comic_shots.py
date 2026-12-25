@@ -71,6 +71,28 @@ def main():
     path = pathlib.Path("build/speaking-fixed.png")
     path.write_bytes(png)
     print(path)
+    # Speaking frames are grouped as hood thinking/speaking, then gentleman.
+    # Crop the face at display coordinates [100, 220) x [225, 345).
+    width = 3 * 120 * 3
+    height = 2 * 120 * 3
+    rows = []
+    for row in range(height):
+        group = row // 360
+        source_row = 225 + (row % 360) // 3
+        pixels = bytearray()
+        for col in range(3):
+            index = 25 + group * 6 + col
+            offset = index * frame_size + source_row * 960 + 100 * 3
+            source = data[offset:offset + 120 * 3]
+            for x in range(120):
+                pixels.extend(source[x * 3:x * 3 + 3] * 3)
+        rows.append(b"\0" + pixels)
+    png = (b"\x89PNG\r\n\x1a\n" +
+           chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+    path = pathlib.Path("build/mouth-sheet.png")
+    path.write_bytes(png)
+    print(path)
 
 
 if __name__ == "__main__":

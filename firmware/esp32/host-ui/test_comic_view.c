@@ -219,8 +219,58 @@ static void empty_defaults_test(void)
     }
 }
 
+static void talking_composition_test(void)
+{
+    static uint16_t actual[320 * 480];
+    static uint16_t expected[320 * 480];
+    for (int gentle = 0; gentle < 2; gentle++) {
+        const comic_theme *theme = gentle ? &comic_theme_gentle : &comic_theme_hood;
+        const comic_image *rest = gentle ? &comic_gentle_rest : &comic_hood_rest;
+        const comic_image *patches[] = {
+            gentle ? &comic_gentle_talk1 : &comic_hood_talk1,
+            gentle ? &comic_gentle_talk2 : &comic_hood_talk2
+        };
+        for (int frame = 0; frame < 2; frame++) {
+            ui_canvas a;
+            ui_canvas b;
+            ui_canvas_init(&a, actual);
+            ui_canvas_init(&b, expected);
+            comic_view v = {0};
+            v.screen = COMIC_SPEAKING;
+            v.gentleman = gentle;
+            comic_view_draw(&a, &v, (uint64_t)(frame + 1) * 200);
+            comic_background(&b, theme, 0, 480);
+            comic_stripes(&b, theme, 345, 376);
+            const comic_image *patch = patches[frame];
+            int left = 55 + patch->x;
+            int right = left + patch->w;
+            int top = 164 + patch->y;
+            int bottom = top + patch->h;
+            int clips[4][4] = {{0, 320, 0, top}, {0, 320, bottom, 480},
+                               {0, left, top, bottom}, {right, 320, top, bottom}};
+            for (int i = 0; i < 4; i++) {
+                b.clip_left = clips[i][0];
+                b.clip_right = clips[i][1];
+                b.clip_top = clips[i][2];
+                b.clip_bottom = clips[i][3];
+                comic_sprite(&b, 55, 164, rest, COMIC_NORMAL);
+            }
+            b.clip_left = 0;
+            b.clip_right = 320;
+            b.clip_top = 0;
+            b.clip_bottom = 480;
+            comic_sprite(&b, 55, 164, patch, COMIC_NORMAL);
+            for (int y = 200; y < 376; y++) {
+                assert(memcmp(actual + y * 320, expected + y * 320,
+                              320 * sizeof(uint16_t)) == 0);
+            }
+        }
+    }
+}
+
 int main(void)
 {
+    talking_composition_test();
     empty_defaults_test();
     pages_and_hits();
     paging_draw_test();

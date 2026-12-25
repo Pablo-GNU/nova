@@ -157,13 +157,6 @@ static void avatar(ui_canvas *c, const comic_view *v, uint64_t now_ms)
             patch = frame == 1 ? &comic_hood_talk1 : &comic_hood_talk2;
         }
         talking_avatar(c, rest, patch);
-        if (v->gentleman) {
-            ui_round_rect(c, 147, 299, 26, 13, 6, RGB(6, 4, 7));
-            ui_round_rect(c, 150, 301, 20, 8, 4, RGB(48, 12, 28));
-        } else {
-            ui_round_rect(c, 149, 270, 22, 9, 4, RGB(22, 15, 32));
-            ui_rect(c, 152, 271, 16, 2, RGB(238, 210, 190));
-        }
     } else {
         comic_sprite(c, 55, 164, image, effect);
     }

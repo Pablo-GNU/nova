@@ -19,14 +19,14 @@ static const uint64_t expected[] = {
     UINT64_C(0x3a9ba1c5e8da667f), /* voice-0-2-200 */
     UINT64_C(0x4aa3fde2f168e38c), /* voice-0-2-934 */
     UINT64_C(0xfe11f81e305670a1), /* voice-0-3-0 */
-    UINT64_C(0x59d58521fc417458), /* voice-0-3-200 */
-    UINT64_C(0x59d58521fc417458), /* voice-0-3-934 */
+    UINT64_C(0xc523e3f63a51fc7b), /* voice-0-3-200 */
+    UINT64_C(0xc523e3f63a51fc7b), /* voice-0-3-934 */
     UINT64_C(0xcd3e4590466213e7), /* voice-0-4-0 */
     UINT64_C(0xcd3e4590466213e7), /* voice-0-4-200 */
     UINT64_C(0xcd3e4590466213e7), /* voice-0-4-934 */
     UINT64_C(0x2c9dad4bbf393756), /* voice-0-5-0 */
-    UINT64_C(0xcb3123df79d72e7b), /* voice-0-5-200 */
-    UINT64_C(0xcb3123df79d72e7b), /* voice-0-5-934 */
+    UINT64_C(0xbcb0dc2800b456cc), /* voice-0-5-200 */
+    UINT64_C(0xbcb0dc2800b456cc), /* voice-0-5-934 */
     UINT64_C(0x01f19c364c333c2b), /* voice-0-6-0 */
     UINT64_C(0x01f19c364c333c2b), /* voice-0-6-200 */
     UINT64_C(0x01f19c364c333c2b), /* voice-0-6-934 */
@@ -52,14 +52,14 @@ static const uint64_t expected[] = {
     UINT64_C(0x28db792949f8a542), /* voice-1-2-200 */
     UINT64_C(0x4cb4723d0f301795), /* voice-1-2-934 */
     UINT64_C(0xc061ca1484a65330), /* voice-1-3-0 */
-    UINT64_C(0xe2cbd81d414b7ad6), /* voice-1-3-200 */
-    UINT64_C(0xe2cbd81d414b7ad6), /* voice-1-3-934 */
+    UINT64_C(0x15666b8b34189fa1), /* voice-1-3-200 */
+    UINT64_C(0x15666b8b34189fa1), /* voice-1-3-934 */
     UINT64_C(0x4fcea4631b468406), /* voice-1-4-0 */
     UINT64_C(0x4fcea4631b468406), /* voice-1-4-200 */
     UINT64_C(0x4fcea4631b468406), /* voice-1-4-934 */
     UINT64_C(0x2c1bccc8569e1fc2), /* voice-1-5-0 */
-    UINT64_C(0xf45fb16e02575b24), /* voice-1-5-200 */
-    UINT64_C(0xf45fb16e02575b24), /* voice-1-5-934 */
+    UINT64_C(0x6a74d39aba47d17b), /* voice-1-5-200 */
+    UINT64_C(0x6a74d39aba47d17b), /* voice-1-5-934 */
     UINT64_C(0x328498c100a5f429), /* voice-1-6-0 */
     UINT64_C(0x328498c100a5f429), /* voice-1-6-200 */
     UINT64_C(0x328498c100a5f429), /* voice-1-6-934 */

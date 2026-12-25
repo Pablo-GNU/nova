@@ -156,7 +156,7 @@ def avatar(who, mouth=0):
         if mouth:
             image.alpha_composite(avatar_layer("avatar-mouth-open"))
         jaw = avatar_layer("avatar-jaw")
-        image.alpha_composite(jaw, (0, mouth * 2))
+        image.alpha_composite(jaw, (0, mouth * 3))
         return image
     image = avatar_layer("gentleman-eyes")
     moustache = avatar_layer("gentleman-moustache")
