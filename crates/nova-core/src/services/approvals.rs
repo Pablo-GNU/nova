@@ -15,7 +15,7 @@ pub(crate) fn effective_origin(
     shared: &crate::daemon::serve::Shared,
 ) -> super::turn_origin::TurnOrigin {
     let mut origin = client.map(|client| client.effective_origin()).unwrap_or_else(|| {
-        super::turn_origin::TurnOrigin { actor_id: "unknown".into(), trusted: false }
+        super::turn_origin::TurnOrigin::new("unknown", false)
     });
     origin.trusted = shared.lock().ok()
         .is_some_and(|guard| origin_still_trusted(&guard.0, &origin));

@@ -22,6 +22,34 @@ mod scheduled_tests {
     use tokio::io::{AsyncReadExt, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     #[tokio::test]
+    async fn effective_origin_turns_are_unique_across_clients() {
+        let (first_io, first_peer) = tokio::io::duplex(8192);
+        let (second_io, second_peer) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(first_io);
+        let first = BrainClient::new(reader, writer);
+        let (reader, writer) = tokio::io::split(second_io);
+        let second = BrainClient::new(reader, writer);
+        let mut first_lines = BufReader::new(first_peer).lines();
+        let mut second_lines = BufReader::new(second_peer).lines();
+        let first_ask = tokio::spawn({
+            let client = first.clone();
+            async move { client.ask("first", Duration::from_secs(30)).await }
+        });
+        let second_ask = tokio::spawn({
+            let client = second.clone();
+            async move { client.ask("second", Duration::from_secs(30)).await }
+        });
+        first_lines.next_line().await.unwrap().unwrap();
+        second_lines.next_line().await.unwrap().unwrap();
+        let first_origin = first.effective_origin();
+        let second_origin = second.effective_origin();
+        assert!(first_origin.running && second_origin.running);
+        assert_ne!(first_origin.turn, second_origin.turn);
+        first_ask.abort();
+        second_ask.abort();
+    }
+
+    #[tokio::test]
     async fn effective_origin_tracks_ask_completion_and_cancellation() {
         let (stream, peer) = tokio::io::duplex(8192);
         let (reader, writer) = tokio::io::split(stream);
@@ -181,6 +209,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const STUCK_RESET: Duration = Duration::from_secs(120);
 const ABORT_SETTLE_WAIT: Duration = Duration::from_secs(10);
 static SPAWN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static NEXT_TURN: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_spawn_sequence() -> u64 { SPAWN_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1 }
 
@@ -258,7 +287,7 @@ impl Drop for ScheduledGuard {
 }
 
 struct AbortGuard(Option<mpsc::UnboundedSender<Value>>);
-fn scheduled_origin() -> TurnOrigin { TurnOrigin { actor_id: "schedule".into(), trusted: false } }
+fn scheduled_origin() -> TurnOrigin { TurnOrigin::new("schedule", false) }
 
 struct OriginGuard { origin: Arc<Mutex<BrainOrigin>>, turn: u64 }
 impl Drop for OriginGuard {
@@ -282,7 +311,6 @@ pub struct BrainClient {
     state: Arc<Mutex<State>>,
     next_id: Arc<AtomicU64>,
     origin: Arc<Mutex<BrainOrigin>>,
-    next_turn: Arc<AtomicU64>,
     ask_lock: Arc<AsyncMutex<()>>,
     scheduled: Arc<Mutex<Option<watch::Sender<bool>>>>,
     default_model: Arc<Mutex<Option<(String, String, String)>>>,
@@ -471,7 +499,6 @@ impl BrainClient {
             state,
             next_id: Arc::new(AtomicU64::new(1)),
             origin: Arc::new(Mutex::new(BrainOrigin::default())),
-            next_turn: Arc::new(AtomicU64::new(1)),
             ask_lock: Arc::new(AsyncMutex::new(())),
             scheduled: Arc::new(Mutex::new(None)),
             default_model: Arc::new(Mutex::new(None)),
@@ -842,7 +869,9 @@ impl BrainClient {
                 _ = closed.wait_for(|closed| *closed) => return Err(BrainError::Closed),
             }
         }
-        let turn = self.next_turn.fetch_add(1, Ordering::Relaxed);
+        let turn = NEXT_TURN.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |turn| {
+            turn.checked_add(1)
+        }).expect("brain turn ID space exhausted");
         self.origin.lock().unwrap_or_else(|e| e.into_inner()).begin(turn, origin, tokio::time::Instant::now().into_std());
         let _origin_guard = OriginGuard { origin: self.origin.clone(), turn };
         if let Some(guard) = scheduled_guard.as_mut() { guard.abort_on_drop = true; }

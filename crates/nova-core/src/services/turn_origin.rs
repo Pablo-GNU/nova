@@ -4,26 +4,48 @@ use std::time::{Duration, Instant};
 pub struct TurnOrigin {
     pub actor_id: String,
     pub trusted: bool,
+    pub turn: u64,
+    pub running: bool,
+    pub request: Option<String>,
+}
+
+impl TurnOrigin {
+    pub fn new(actor_id: impl Into<String>, trusted: bool) -> Self {
+        Self { actor_id: actor_id.into(), trusted, turn: 0, running: false, request: None }
+    }
+
+    pub fn with_request(mut self, text: &str) -> Self {
+        self.request = Some(sanitize_request(text));
+        self
+    }
 }
 
 #[derive(Default)]
 pub struct BrainOrigin {
     current: Option<(u64, TurnOrigin)>,
     tainted_until: Option<Instant>,
-    tainted_actor: Option<String>,
+    tainted: Option<(u64, String)>,
 }
 
 pub const LATE_CALL_WINDOW: Duration = Duration::from_secs(10);
 pub const REFUSAL: &str = "Desde este dispositivo no puedo hacer eso. Pídemelo desde el móvil o el PC.";
 
+pub(crate) fn sanitize_request(message: &str) -> String {
+    message.chars().take(200).map(|character| {
+        if character.is_control() { ' ' } else { character }
+    }).collect()
+}
+
 impl BrainOrigin {
-    pub fn begin(&mut self, turn: u64, origin: TurnOrigin, now: Instant) {
-        if let Some((_, previous)) = self.current.take() {
+    pub fn begin(&mut self, turn: u64, mut origin: TurnOrigin, now: Instant) {
+        if let Some((previous_turn, previous)) = self.current.take() {
             if !previous.trusted {
                 self.tainted_until = Some(now + LATE_CALL_WINDOW);
-                self.tainted_actor = Some(previous.actor_id);
+                self.tainted = Some((previous_turn, previous.actor_id));
             }
         }
+        origin.turn = turn;
+        origin.running = true;
         self.current = Some((turn, origin));
     }
 
@@ -34,32 +56,26 @@ impl BrainOrigin {
         if let Some((_, origin)) = self.current.take() {
             if !origin.trusted {
                 self.tainted_until = Some(now + LATE_CALL_WINDOW);
-                self.tainted_actor = Some(origin.actor_id);
+                self.tainted = Some((turn, origin.actor_id));
             }
         }
     }
 
     pub fn settled(&mut self) {
         self.tainted_until = None;
-        self.tainted_actor = None;
+        self.tainted = None;
     }
 
     pub fn effective(&self, now: Instant) -> TurnOrigin {
         if self.tainted_until.is_some_and(|until| now < until) {
-            if let Some(actor_id) = &self.tainted_actor {
-                return TurnOrigin {
-                    actor_id: actor_id.clone(),
-                    trusted: false,
-                };
+            if let Some((turn, actor_id)) = &self.tainted {
+                return TurnOrigin { turn: *turn, ..TurnOrigin::new(actor_id, false) };
             }
         }
         self.current
             .as_ref()
             .map(|(_, origin)| origin.clone())
-            .unwrap_or_else(|| TurnOrigin {
-                actor_id: "unknown".into(),
-                trusted: false,
-            })
+            .unwrap_or_else(|| TurnOrigin::new("unknown", false))
     }
 }
 
@@ -88,10 +104,38 @@ mod tests {
     use super::*;
 
     fn origin(actor_id: &str, trusted: bool) -> TurnOrigin {
-        TurnOrigin {
-            actor_id: actor_id.into(),
-            trusted,
-        }
+        TurnOrigin::new(actor_id, trusted)
+    }
+
+    fn running(actor_id: &str, trusted: bool, turn: u64) -> TurnOrigin {
+        TurnOrigin { turn, running: true, ..origin(actor_id, trusted) }
+    }
+
+    fn late(actor_id: &str, turn: u64) -> TurnOrigin {
+        TurnOrigin { turn, ..origin(actor_id, false) }
+    }
+
+    #[test]
+    fn origin_metadata_tracks_running_and_late_turns() {
+        let now = Instant::now();
+        let mut brain = BrainOrigin::default();
+        let unknown = brain.effective(now);
+        assert_eq!((unknown.turn, unknown.running, unknown.request), (0, false, None));
+        brain.begin(42, TurnOrigin::new("child", false).with_request("hola\nPC"), now);
+        let running = brain.effective(now);
+        assert_eq!((running.turn, running.running, running.request.as_deref()),
+            (42, true, Some("hola PC")));
+        brain.end(42, now);
+        let late = brain.effective(now);
+        assert_eq!((late.actor_id.as_str(), late.turn, late.running, late.request),
+            ("child", 42, false, None));
+    }
+
+    #[test]
+    fn request_text_is_bounded_and_control_free() {
+        assert_eq!(sanitize_request("hola\n\tPC"), "hola  PC");
+        assert_eq!(sanitize_request(&"é".repeat(201)), "é".repeat(200));
+        assert_eq!(sanitize_request(""), "");
     }
 
     #[test]
@@ -160,14 +204,14 @@ mod tests {
         brain.begin(2, origin("phone", true), now);
         assert_eq!(
             brain.effective(now + Duration::from_millis(9900)),
-            origin("child", false)
+            late("child", 1)
         );
         assert_eq!(
             brain.effective(now + Duration::from_millis(10100)),
-            origin("phone", true)
+            running("phone", true, 2)
         );
         brain.settled();
-        assert_eq!(brain.effective(now), origin("phone", true));
+        assert_eq!(brain.effective(now), running("phone", true, 2));
     }
 
     #[test]
@@ -176,11 +220,11 @@ mod tests {
         let mut brain = BrainOrigin::default();
         brain.begin(1, origin("phone", true), now);
         brain.end(2, now);
-        assert_eq!(brain.effective(now), origin("phone", true));
+        assert_eq!(brain.effective(now), running("phone", true, 1));
         brain.end(1, now);
         assert_eq!(brain.effective(now), origin("unknown", false));
         brain.begin(2, origin("pc", true), now);
-        assert_eq!(brain.effective(now), origin("pc", true));
+        assert_eq!(brain.effective(now), running("pc", true, 2));
     }
 
     #[test]
@@ -189,12 +233,12 @@ mod tests {
         let mut brain = BrainOrigin::default();
         brain.begin(1, origin("child", false), now);
         brain.begin(2, origin("other", false), now);
-        assert_eq!(brain.effective(now), origin("child", false));
+        assert_eq!(brain.effective(now), late("child", 1));
         brain.begin(3, origin("phone", true), now + Duration::from_secs(1));
         assert!(!brain.effective(now + Duration::from_secs(2)).trusted);
         assert_eq!(
             brain.effective(now + Duration::from_secs(12)),
-            origin("phone", true)
+            running("phone", true, 3)
         );
     }
 }

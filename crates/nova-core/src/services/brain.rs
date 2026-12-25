@@ -94,12 +94,14 @@ pub async fn ask_with_images(
         Err(error("invalid", "invalid message or timeout_secs".into()))
     } else if let Some(client) = client {
         let origin = match actor {
-            Actor::Operator => crate::services::turn_origin::TurnOrigin { actor_id: "operator".into(), trusted: true },
-            Actor::Control(id) => crate::services::turn_origin::TurnOrigin {
-                actor_id: id.clone(),
-                trusted: shared.lock().ok().is_some_and(|guard| crate::services::approvals::may_approve(&guard.0, id)),
-            },
-            _ => crate::services::turn_origin::TurnOrigin { actor_id: actor.as_audit(), trusted: false },
+            Actor::Operator => crate::services::turn_origin::TurnOrigin::new("operator", true),
+            Actor::Control(id) => crate::services::turn_origin::TurnOrigin::new(
+                id.clone(),
+                shared.lock().ok().is_some_and(|guard| {
+                    crate::services::approvals::may_approve(&guard.0, id)
+                }),
+            ),
+            _ => crate::services::turn_origin::TurnOrigin::new(actor.as_audit(), false),
         };
         let ask = client.ask_with_events(
             message,
