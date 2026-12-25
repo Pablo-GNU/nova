@@ -37,6 +37,19 @@ fn phones_quiet(store: &Store, now: chrono::DateTime<chrono_tz::Tz>) -> bool {
     })
 }
 
+#[derive(PartialEq, Eq)]
+enum Plan { Send, SendSilently, Hold }
+
+fn plan(quiet: bool, item: &Attention) -> Plan {
+    if !quiet {
+        Plan::Send
+    } else if is_permission(item) {
+        Plan::SendSilently
+    } else {
+        Plan::Hold
+    }
+}
+
 fn event_key(item: &Attention) -> String {
     let identity = item.question_id.as_ref().filter(|_| item.kind == "needs_you").map(|q| format!("q{}", q.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>())).unwrap_or_else(|| format!("s{}", item.since));
     format!("ntfy.sent.{}.{}.{}", item.id, item.kind, identity)
@@ -57,6 +70,7 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
     let mut jobs = JoinSet::new();
     let mut started = HashSet::new();
     let mut deferred = HashMap::new();
+    let mut held: HashMap<String, i64> = HashMap::new();
     let mut initial = true;
     let mut rescan = tokio::time::interval(Duration::from_secs(60));
     rescan.tick().await;
@@ -64,6 +78,24 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
         let items = match shared.lock() { Ok(g) => match g.0.list_attention(true) { Ok(items) => Some(items), Err(e) => { eprintln!("ntfy list attention: {e}"); None } }, Err(e) => { eprintln!("ntfy lock: {e}"); None } };
         if let Some(items) = items {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+            let quiet_now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
+            let quiet = shared.lock().ok().is_some_and(|g| phones_quiet(&g.0, quiet_now));
+            if !quiet && !held.is_empty() && jobs.is_empty() {
+                held.retain(|key, id| current(&shared, *id, key).is_some());
+                if held.len() == 1 {
+                    held.clear();
+                } else if held.len() >= 2 && !deferred.get("ntfy.summary")
+                    .is_some_and(|until| *until > tokio::time::Instant::now()) {
+                    let keys: Vec<String> = held.keys().cloned().collect();
+                    let shared = shared.clone();
+                    let config = config.clone();
+                    let stop = shutdown.clone();
+                    jobs.spawn(async move {
+                        let failed = publish_summary(shared, config, &keys, stop).await;
+                        ("ntfy.summary".to_string(), failed, keys)
+                    });
+                }
+            }
             for item in items {
                 if !super::attention::visible(&item.kind) { continue; }
                 let key = event_key(&item);
@@ -87,6 +119,11 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
                     Err(e) => { eprintln!("ntfy lock: {e}"); continue; }
                 };
                 if sent || migrated { continue; }
+                if held.contains_key(&key) { continue; }
+                if plan(quiet, &item) == Plan::Hold {
+                    held.insert(key, item.id);
+                    continue;
+                }
                 if initial && item.created_at < now - 600 {
                     match shared.lock() { Ok(g) => if let Err(e) = g.0.set_setting(&key, "1") { eprintln!("ntfy save old marker: {e}"); }, Err(e) => eprintln!("ntfy lock: {e}") }
                     continue;
@@ -95,7 +132,10 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
                 if !jobs.is_empty() { continue; }
                 started.insert(key.clone());
                 let shared = shared.clone(); let config = config.clone(); let stop = shutdown.clone();
-                jobs.spawn(async move { let failed = publish(shared, config, item.id, &key, stop).await; (key, failed) });
+                jobs.spawn(async move {
+                    let failed = publish(shared, config, item.id, &key, stop).await;
+                    (key, failed, Vec::new())
+                });
             }
             initial = false;
         }
@@ -103,7 +143,20 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
             _ = shutdown.changed() => break,
             _ = rescan.tick() => {},
             result = changes.recv() => match result { Err(tokio::sync::broadcast::error::RecvError::Closed) => { eprintln!("ntfy change stream closed"); break; }, Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => eprintln!("ntfy change stream lagged by {n}"), Ok(_) => {} },
-            Some(result) = jobs.join_next(), if !jobs.is_empty() => match result { Ok((key, failed)) => { started.remove(&key); if failed { deferred.insert(key, tokio::time::Instant::now() + Duration::from_secs(180)); } }, Err(error) => { eprintln!("ntfy worker: {error}"); started.clear(); } },
+            Some(result) = jobs.join_next(), if !jobs.is_empty() => match result {
+                Ok((key, failed, keys)) => {
+                    started.remove(&key);
+                    if failed {
+                        let until = tokio::time::Instant::now() + Duration::from_secs(180);
+                        deferred.insert(key, until);
+                    } else {
+                        for key in keys {
+                            held.remove(&key);
+                        }
+                    }
+                },
+                Err(error) => { eprintln!("ntfy worker: {error}"); started.clear(); }
+            },
         }
     }
     jobs.shutdown().await;
@@ -140,15 +193,63 @@ async fn publish(shared: Shared, config: std::sync::Arc<Config>, id: i64, key: &
     false
 }
 
+async fn publish_summary(
+    shared: Shared, config: std::sync::Arc<Config>, keys: &[String],
+    mut stop: watch::Receiver<bool>,
+) -> bool {
+    let body = format!("Mientras estabas en no molestar han llegado {} avisos.", keys.len());
+    let delays = [1, 2, 5, 15, 30, 60];
+    for attempt in 0..=delays.len() {
+        let result = tokio::select! {
+            _ = stop.changed() => return true,
+            result = tokio::time::timeout(Duration::from_secs(5),
+                send_request(&config, "Nova", &body, "default", "white_check_mark")) => result,
+        };
+        if matches!(result, Ok(Ok(()))) {
+            let Ok(guard) = shared.lock() else { return true };
+            if let Err(error) = guard.0.transaction(|store| {
+                for key in keys {
+                    store.set_setting(key, "1")?;
+                }
+                Ok(())
+            }) {
+                eprintln!("ntfy persist summary: {error}");
+                return true;
+            }
+            return false;
+        }
+        if attempt == delays.len() {
+            eprintln!("ntfy publish: summary failed after {} attempts", delays.len() + 1);
+            return true;
+        }
+        tokio::select! {
+            _ = stop.changed() => return true,
+            _ = tokio::time::sleep(Duration::from_secs(delays[attempt])) => {}
+        }
+    }
+    true
+}
+
 async fn send(config: &Config, item: &Attention, silent: bool) -> std::io::Result<()> {
-    let address = if config.host.contains(':') { config.host.clone() } else { format!("{}:80", config.host) };
-    let mut stream = TcpStream::connect(address).await?;
     let title: String = item.node.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let text = if crate::daemon::secret_proposals::is_proposal(&item.session) { item.title.as_str() } else { item.detail.as_deref().filter(|s| !s.is_empty()).or_else(|| if item.title.is_empty() { None } else { Some(item.title.as_str()) }).unwrap_or("Pregunta no disponible") };
     let body: String = text.chars().take(300).collect();
     let (priority, tags) = if item.kind == "needs_you" { ("high", "question") } else if item.kind == "failed" { ("default", "x") } else { ("default", "white_check_mark") };
     let priority = if silent { "min" } else { priority };
-    let tags = if silent { String::new() } else { format!("Tags: {tags}\r\n") };
+    let tags = if silent { "" } else { tags };
+    send_request(config, &title, &body, priority, tags).await
+}
+
+async fn send_request(
+    config: &Config, title: &str, body: &str, priority: &str, tags: &str,
+) -> std::io::Result<()> {
+    let address = if config.host.contains(':') {
+        config.host.clone()
+    } else {
+        format!("{}:80", config.host)
+    };
+    let mut stream = TcpStream::connect(address).await?;
+    let tags = if tags.is_empty() { String::new() } else { format!("Tags: {tags}\r\n") };
     let request = format!(
         concat!("POST /{} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n",
             "Title: Nova · {}\r\nPriority: {}\r\n{}Click: nova://notifications\r\n",
