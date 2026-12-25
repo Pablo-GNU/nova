@@ -1,0 +1,25 @@
+#ifndef BOARD_NOVA_AUDIO_H
+#define BOARD_NOVA_AUDIO_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "esp_err.h"
+
+typedef enum {
+    NOVA_AUDIO_END_NONE,
+    NOVA_AUDIO_END_HEARD,
+    NOVA_AUDIO_END_NOTHING,
+    NOVA_AUDIO_END_FAILED
+} nova_audio_end;
+
+esp_err_t nova_audio_init(void (*played)(void *, uint32_t, int), void *ctx);
+void nova_audio_mic(int on);
+int nova_audio_step(void (*samples)(void *, const int16_t *, size_t), nova_audio_end *end);
+void nova_audio_play_start(void *ctx, uint32_t stream);
+void nova_audio_play(void *ctx, const int16_t *samples, size_t count);
+void nova_audio_play_end(void *ctx);
+void nova_audio_play_stop(void *ctx);
+void nova_audio_release(void);
+int nova_audio_idle(void);
+
+#endif

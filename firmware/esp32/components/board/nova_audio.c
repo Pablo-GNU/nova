@@ -1,0 +1,220 @@
+#include "nova_audio.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "audio.h"
+#include "esp_heap_caps.h"
+#include "nova/endpoint.h"
+#include "ui/voice_play.h"
+
+#define PLAY_SAMPLES 480000u
+#define PSRAM (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+
+static voice_play playback;
+static int16_t *play_storage;
+static nova_endpoint_t *endpoint;
+static void (*played_callback)(void *, uint32_t, int);
+static void *callback_ctx;
+static int requested;
+static int restart;
+static int capturing;
+static int stop_pending;
+static int16_t block[AUDIO_FRAME_SAMPLES];
+static size_t block_used;
+
+static int driver_begin(void *ctx)
+{
+    (void)ctx;
+    return audio_play_begin() == ESP_OK ? 0 : -1;
+}
+
+static size_t driver_write(void *ctx, const int16_t *samples, size_t count)
+{
+    (void)ctx;
+    return audio_play_write(samples, count);
+}
+
+static void driver_end(void *ctx)
+{
+    (void)ctx;
+    audio_play_end();
+}
+
+static voice_play_result driver_done(void *ctx)
+{
+    (void)ctx;
+    switch (audio_play_done()) {
+    case AUDIO_PLAY_PENDING:
+        return VOICE_PLAY_PENDING;
+    case AUDIO_PLAY_FINISHED:
+        return VOICE_PLAY_FINISHED;
+    case AUDIO_PLAY_CANCELLED:
+        return VOICE_PLAY_CANCELLED;
+    default:
+        return VOICE_PLAY_FAILED;
+    }
+}
+
+static int driver_cancel(void *ctx)
+{
+    (void)ctx;
+    return audio_play_cancel() == ESP_OK ? 0 : -1;
+}
+
+static void driver_finished(void *ctx, uint32_t stream, int ok)
+{
+    (void)ctx;
+    played_callback(callback_ctx, stream, ok);
+}
+
+esp_err_t nova_audio_init(void (*played)(void *, uint32_t, int), void *ctx)
+{
+    if (!played || play_storage || endpoint) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    play_storage = heap_caps_malloc(PLAY_SAMPLES * sizeof(*play_storage), PSRAM);
+    endpoint = heap_caps_malloc(sizeof(*endpoint), PSRAM);
+    if (!play_storage || !endpoint) {
+        free(play_storage);
+        free(endpoint);
+        play_storage = NULL;
+        endpoint = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    voice_play_driver driver = {
+        driver_begin, driver_write, driver_end, driver_done, driver_cancel, driver_finished, NULL
+    };
+    if (!voice_play_init(&playback, play_storage, PLAY_SAMPLES, &driver)) {
+        free(play_storage);
+        free(endpoint);
+        play_storage = NULL;
+        endpoint = NULL;
+        return ESP_ERR_INVALID_STATE;
+    }
+    played_callback = played;
+    callback_ctx = ctx;
+    return ESP_OK;
+}
+
+void nova_audio_mic(int on)
+{
+    requested = !!on;
+    if (on) {
+        restart = 1;
+        if (capturing) {
+            stop_pending = 1;
+        }
+    } else {
+        restart = 0;
+        if (capturing) {
+            stop_pending = 1;
+        }
+    }
+}
+
+static void stop_capture(void)
+{
+    if (stop_pending && audio_capture_stop() == ESP_OK) {
+        stop_pending = 0;
+        capturing = 0;
+        block_used = 0;
+    }
+}
+
+int nova_audio_step(void (*samples)(void *, const int16_t *, size_t), nova_audio_end *end)
+{
+    if (!endpoint || !samples || !end) {
+        return -1;
+    }
+    *end = NOVA_AUDIO_END_NONE;
+    if (!requested && capturing) {
+        stop_pending = 1;
+    }
+    stop_capture();
+    if (requested && restart && !stop_pending) {
+        restart = 0;
+        block_used = 0;
+        nova_endpoint_reset(endpoint);
+        stop_pending = 1;
+        if (audio_capture_start() == ESP_OK) {
+            capturing = 1;
+            stop_pending = 0;
+        } else {
+            requested = 0;
+            *end = NOVA_AUDIO_END_FAILED;
+            stop_capture();
+        }
+    }
+    if (capturing && requested && !stop_pending && audio_capture_failed()) {
+        requested = 0;
+        stop_pending = 1;
+        *end = NOVA_AUDIO_END_FAILED;
+    }
+    while (capturing && requested && !stop_pending) {
+        size_t count = audio_capture_read(block + block_used, AUDIO_FRAME_SAMPLES - block_used, 0);
+        block_used += count;
+        if (block_used != AUDIO_FRAME_SAMPLES) {
+            break;
+        }
+        samples(callback_ctx, block, AUDIO_FRAME_SAMPLES);
+        nova_endpoint_result result = nova_endpoint_feed(endpoint, block, AUDIO_FRAME_SAMPLES);
+        block_used = 0;
+        if (!requested) {
+            stop_pending = 1;
+            break;
+        }
+        if (result != NOVA_ENDPOINT_CONTINUE) {
+            requested = 0;
+            stop_pending = 1;
+            *end = result == NOVA_ENDPOINT_HEARD ? NOVA_AUDIO_END_HEARD : NOVA_AUDIO_END_NOTHING;
+            break;
+        }
+        if (audio_capture_failed()) {
+            requested = 0;
+            stop_pending = 1;
+            *end = NOVA_AUDIO_END_FAILED;
+            break;
+        }
+    }
+    stop_capture();
+    voice_play_pump(&playback);
+    return 0;
+}
+
+void nova_audio_play_start(void *ctx, uint32_t stream)
+{
+    (void)ctx;
+    voice_play_start(&playback, stream);
+}
+
+void nova_audio_play(void *ctx, const int16_t *samples, size_t count)
+{
+    (void)ctx;
+    voice_play_write(&playback, samples, count);
+}
+
+void nova_audio_play_end(void *ctx)
+{
+    (void)ctx;
+    voice_play_end(&playback);
+}
+
+void nova_audio_play_stop(void *ctx)
+{
+    (void)ctx;
+    voice_play_stop(&playback);
+}
+
+void nova_audio_release(void)
+{
+    nova_audio_mic(0);
+    stop_capture();
+    voice_play_stop(&playback);
+}
+
+int nova_audio_idle(void)
+{
+    return !capturing && !stop_pending && !requested && !playback.count && !playback.active &&
+        !playback.cancelling && audio_play_done() != AUDIO_PLAY_PENDING;
+}

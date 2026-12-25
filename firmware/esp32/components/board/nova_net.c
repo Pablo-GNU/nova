@@ -1,0 +1,377 @@
+#include "nova_net.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <stdio.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "../nova/cert_internal.h"
+#include "clock.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "identity_store.h"
+#include "lwip/inet.h"
+#include "lwip/tcp.h"
+#include "nova/identity.h"
+#include "ui/bound_record.h"
+#include "ui/record.h"
+
+#define RECORD_CAPACITY 65536u
+#define PSRAM (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+
+static atomic_int is_bound;
+static uint8_t *key_data;
+static uint8_t *record_data;
+static char node[BOUND_MAX_TEXT + 1];
+static char addresses[BOUND_MAX_ADDRS][BOUND_MAX_TEXT + 1];
+static char host_name[BOUND_MAX_TEXT + 1];
+static uint16_t port;
+static size_t next_address;
+static size_t attempted_address;
+static int socket_fd = -1;
+
+static void wipe(void *data, size_t length)
+{
+    volatile uint8_t *p = data;
+    while (length--) {
+        *p++ = 0;
+    }
+}
+
+static void release_credentials(void *ctx, nova_link_credentials *credentials)
+{
+    (void)ctx;
+    if (key_data) {
+        wipe(key_data, NOVA_IDENTITY_KEY_DER_MAX);
+        free(key_data);
+        key_data = NULL;
+    }
+    if (record_data) {
+        wipe(record_data, RECORD_CAPACITY);
+        free(record_data);
+        record_data = NULL;
+    }
+    wipe(node, sizeof(node));
+    wipe(addresses, sizeof(addresses));
+    wipe(host_name, sizeof(host_name));
+    port = 0;
+    if (credentials) {
+        wipe(credentials, sizeof(*credentials));
+    }
+}
+
+static int copy_text(char *dst, bound_slice text)
+{
+    if (!text.data || !text.length || text.length > BOUND_MAX_TEXT ||
+        memchr(text.data, 0, text.length)) {
+        return -1;
+    }
+    memcpy(dst, text.data, text.length);
+    dst[text.length] = 0;
+    return 0;
+}
+
+static int select_address(const char *address)
+{
+    const char *start = address;
+    const char *separator;
+    if (*start == '[') {
+        start++;
+        separator = strchr(start, ']');
+        if (!separator || separator[1] != ':') {
+            return -1;
+        }
+    } else {
+        separator = strrchr(start, ':');
+        if (!separator || memchr(start, ':', (size_t)(separator - start))) {
+            return -1;
+        }
+    }
+    size_t length = (size_t)(separator - start);
+    if (!length || length > 253) {
+        return -1;
+    }
+    const char *digits = separator + (*address == '[' ? 2 : 1);
+    unsigned value = 0;
+    if (!*digits) {
+        return -1;
+    }
+    for (const char *p = digits; *p; p++) {
+        if (*p < '0' || *p > '9' || value > 6553) {
+            return -1;
+        }
+        value = value * 10 + (unsigned)(*p - '0');
+    }
+    if (!value || value > 65535) {
+        return -1;
+    }
+    memcpy(host_name, start, length);
+    host_name[length] = 0;
+    port = (uint16_t)value;
+    return 0;
+}
+
+static int certificate_dates(bound_slice certificate, int64_t *before, int64_t *after)
+{
+    DecodedCert *cert = heap_caps_malloc(sizeof(*cert), PSRAM);
+    if (!cert) {
+        return -1;
+    }
+    int result = nova_cert_parse(cert, certificate.data, certificate.length);
+    if (!result) {
+        result = nova_cert_date_seconds(cert->beforeDate, cert->beforeDateLen, before);
+        if (!result) {
+            result = nova_cert_date_seconds(cert->afterDate, cert->afterDateLen, after);
+        }
+        if (!result && (*before < 0 || *after < *before)) {
+            result = -1;
+        }
+    }
+    wc_FreeDecodedCert(cert);
+    wipe(cert, sizeof(*cert));
+    free(cert);
+    return result;
+}
+
+static int credentials(void *ctx, nova_link_credentials *out)
+{
+    (void)ctx;
+    if (!out || !atomic_load(&is_bound)) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    key_data = heap_caps_malloc(NOVA_IDENTITY_KEY_DER_MAX, PSRAM);
+    record_data = heap_caps_malloc(RECORD_CAPACITY, PSRAM);
+    size_t key_length = 0;
+    size_t record_length = 0;
+    bound_record record = {0};
+    if (!key_data || !record_data ||
+        identity_store_load(RECORD_BOUND, record_data, RECORD_CAPACITY, &record_length) !=
+            IDENTITY_OK ||
+        identity_store_load(RECORD_KEY, key_data, NOVA_IDENTITY_KEY_DER_MAX, &key_length) !=
+            IDENTITY_OK ||
+        !bound_record_decode(&record, record_data, record_length) ||
+        copy_text(node, record.node)) {
+        goto fail;
+    }
+    for (size_t i = 0; i < record.count; i++) {
+        if (copy_text(addresses[i], record.addresses[i])) {
+            goto fail;
+        }
+    }
+    size_t index = next_address % record.count;
+    attempted_address = index;
+    next_address = (index + 1) % record.count;
+    if (select_address(addresses[index]) ||
+        certificate_dates(record.certificate, &out->not_before, &out->not_after)) {
+        goto fail;
+    }
+    out->node_id = node;
+    out->session.host = host_name;
+    out->session.ca_der = record.ca.data;
+    out->session.ca_len = record.ca.length;
+    out->session.cert_der = record.certificate.data;
+    out->session.cert_len = record.certificate.length;
+    out->session.key_der = key_data;
+    out->session.key_len = key_length;
+    out->session.step_timeout_ms = 10000;
+    out->session.total_timeout_ms = 20000;
+    out->session.keep_limit = 65536;
+    return 0;
+
+fail:
+    ESP_LOGW("nova-net", "Credentials unavailable");
+    release_credentials(NULL, out);
+    return -1;
+}
+
+static int64_t now(void *ctx)
+{
+    (void)ctx;
+    return (int64_t)time(NULL);
+}
+
+static uint64_t ticks_ms(void *ctx)
+{
+    (void)ctx;
+    return (uint64_t)esp_timer_get_time() / 1000;
+}
+
+static int receive_data(void *ctx, uint8_t *buffer, size_t length)
+{
+    (void)ctx;
+    ssize_t result = recv(socket_fd, buffer, length, 0);
+    if (result < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        return NOVA_SESSION_IO_WANT;
+    }
+    return result < 0 ? NOVA_SESSION_IO_ERROR : (int)result;
+}
+
+static int send_data(void *ctx, const uint8_t *buffer, size_t length)
+{
+    (void)ctx;
+    ssize_t result = send(socket_fd, buffer, length, 0);
+    if (result < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        return NOVA_SESSION_IO_WANT;
+    }
+    return result < 0 ? NOVA_SESSION_IO_ERROR : (int)result;
+}
+
+static int wait_socket(void *ctx, int writing, uint32_t milliseconds)
+{
+    (void)ctx;
+    fd_set read_set;
+    fd_set write_set;
+    FD_ZERO(&read_set);
+    FD_ZERO(&write_set);
+    if (writing) {
+        FD_SET(socket_fd, &write_set);
+    } else {
+        FD_SET(socket_fd, &read_set);
+    }
+    struct timeval timeout = {milliseconds / 1000, (milliseconds % 1000) * 1000};
+    int result = select(socket_fd + 1, &read_set, &write_set, NULL, &timeout);
+    return result < 0 && errno != EINTR ? -1 : 0;
+}
+
+static int connect_address(const struct addrinfo *address, uint64_t start, uint32_t timeout_ms)
+{
+    if (ticks_ms(NULL) - start >= timeout_ms) {
+        return -1;
+    }
+    int fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+    if (fd < 0) {
+        return -1;
+    }
+    int enabled = 1;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled))) {
+        close(fd);
+        return -1;
+    }
+    int result = connect(fd, address->ai_addr, address->ai_addrlen);
+    if (result < 0 && errno != EINPROGRESS) {
+        close(fd);
+        return -1;
+    }
+    while (result < 0) {
+        uint64_t elapsed = ticks_ms(NULL) - start;
+        if (elapsed >= timeout_ms) {
+            close(fd);
+            return -1;
+        }
+        uint32_t remaining = timeout_ms - (uint32_t)elapsed;
+        struct timeval timeout = {remaining / 1000, (remaining % 1000) * 1000};
+        fd_set writes;
+        FD_ZERO(&writes);
+        FD_SET(fd, &writes);
+        result = select(fd + 1, NULL, &writes, NULL, &timeout);
+        if (result < 0 && errno == EINTR) {
+            continue;
+        }
+        int error = 0;
+        socklen_t length = sizeof(error);
+        if (result <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) || error) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+static int open_socket(void *ctx, const char *host, uint32_t timeout_ms, nova_session_io *io)
+{
+    (void)ctx;
+    uint64_t start = ticks_ms(NULL);
+    char service[6];
+    snprintf(service, sizeof(service), "%u", (unsigned)port);
+    struct addrinfo hints = {0};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *results = NULL;
+    if (getaddrinfo(host, service, &hints, &results)) {
+        ESP_LOGW("nova-net", "Address resolution failed");
+        return -1;
+    }
+    int fd = -1;
+    for (struct addrinfo *address = results; address; address = address->ai_next) {
+        fd = connect_address(address, start, timeout_ms);
+        if (fd >= 0) {
+            break;
+        }
+    }
+    freeaddrinfo(results);
+    if (fd < 0) {
+        return -1;
+    }
+    socket_fd = fd;
+    *io = (nova_session_io){receive_data, send_data, now, ticks_ms, wait_socket, NULL};
+    return 0;
+}
+
+static void close_socket(void *ctx, nova_session_io *io)
+{
+    (void)ctx;
+    (void)io;
+    if (socket_fd >= 0) {
+        close(socket_fd);
+        socket_fd = -1;
+    }
+}
+
+static int clock_valid(void *ctx)
+{
+    (void)ctx;
+    return board_clock_valid();
+}
+
+static int random_bytes(void *ctx, uint8_t *buffer, size_t length)
+{
+    (void)ctx;
+    esp_fill_random(buffer, length);
+    return 0;
+}
+
+static void idle(void *ctx, uint32_t milliseconds)
+{
+    (void)ctx;
+    TickType_t delay = pdMS_TO_TICKS(milliseconds);
+    vTaskDelay(delay ? delay : 1);
+}
+
+void nova_net_fill(nova_link_config *config)
+{
+    if (!config) {
+        return;
+    }
+    config->credentials = credentials;
+    config->release = release_credentials;
+    config->open = open_socket;
+    config->close = close_socket;
+    config->clock_valid = clock_valid;
+    config->now = now;
+    config->ticks_ms = ticks_ms;
+    config->random = random_bytes;
+    config->idle = idle;
+}
+
+void nova_net_set_bound(int bound)
+{
+    atomic_store(&is_bound, !!bound);
+}
+
+void nova_net_connected(void)
+{
+    next_address = attempted_address;
+}

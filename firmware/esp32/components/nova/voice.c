@@ -1,4 +1,5 @@
 #include "nova/voice.h"
+#include <inttypes.h>
 #include "nova/proto.h"
 #include "nova/parse.h"
 #include "nova/frame.h"
@@ -466,7 +467,7 @@ static void handle_error(nova_voice *voice, const nova_msg_t *parsed)
         voice->info.state == NOVA_VOICE_THINKING ||
         (voice->info.state == NOVA_VOICE_SPEAKING && voice->turn_open))) {
         char ref[32];
-        snprintf(ref, sizeof(ref), "voice-%u", voice->stream_id);
+        snprintf(ref, sizeof(ref), "voice-%" PRIu32, voice->stream_id);
         const char *error_ref = parsed->data.error.ref.present ?
             parsed->data.error.ref.value : parsed->has_ref ? parsed->ref : "";
         if ((!strcmp(error_ref, voice->request_id) && voice->request_id[0]) ||
@@ -501,7 +502,7 @@ static void handle_text_reply(nova_voice *voice, const nova_msg_t *parsed)
         (voice->info.state == NOVA_VOICE_THINKING ||
         voice->info.state == NOVA_VOICE_SPEAKING)) {
         char ref[32];
-        snprintf(ref, sizeof(ref), "voice-%u", voice->stream_id);
+        snprintf(ref, sizeof(ref), "voice-%" PRIu32, voice->stream_id);
         if (strcmp(ref, parsed->data.text_reply.ref)) {
             return;
         }
@@ -546,7 +547,7 @@ static void handle_turn_event(nova_voice *voice, const nova_msg_t *parsed)
         (voice->info.state == NOVA_VOICE_THINKING ||
         voice->info.state == NOVA_VOICE_SPEAKING)) {
         char ref[32];
-        snprintf(ref, sizeof(ref), "voice-%u", voice->stream_id);
+        snprintf(ref, sizeof(ref), "voice-%" PRIu32, voice->stream_id);
         if (parsed->has_ref && !strcmp(parsed->ref, ref) &&
             !strcmp(parsed->data.turn_event.origin, voice->config.node)) {
             voice->turn_id = parsed->data.turn_event.turn_id;
