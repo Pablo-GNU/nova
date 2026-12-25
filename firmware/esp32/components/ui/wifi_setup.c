@@ -1,0 +1,412 @@
+#include "ui/wifi_setup.h"
+
+#include <stdint.h>
+#include <string.h>
+
+static void secret_clear(wifi_setup *s)
+{
+    volatile char *p = s->password;
+    for (size_t i = 0; i < sizeof s->password; i++) p[i] = 0;
+    s->password_len = 0;
+}
+
+void wifi_setup_wipe(wifi_setup *s)
+{
+    volatile unsigned char *p = (volatile unsigned char *)s;
+    for (size_t i = 0; i < sizeof *s; i++) p[i] = 0;
+}
+
+void wifi_setup_init(wifi_setup *s)
+{
+    wifi_setup_wipe(s);
+    s->screen = WIFI_SEARCHING;
+}
+
+static wifi_action action(int kind)
+{
+    wifi_action a;
+    memset(&a, 0, sizeof a);
+    a.kind = kind;
+    return a;
+}
+
+wifi_action wifi_setup_start(wifi_setup *s)
+{
+    secret_clear(s);
+    s->show_password = 0;
+    s->ssid_len = 0;
+    s->count = 0;
+    s->scroll = 0;
+    s->down = 0;
+    s->screen = WIFI_SEARCHING;
+    return action(WIFI_ACT_SCAN);
+}
+
+int wifi_setup_scroll_max(const wifi_setup *s)
+{
+    int n = (int)(s->count + 1) * 56 - 368;
+    return n > 0 ? n : 0;
+}
+
+static void clamp(wifi_setup *s)
+{
+    if (s->scroll < 0) s->scroll = 0;
+    if (s->scroll > wifi_setup_scroll_max(s)) s->scroll = wifi_setup_scroll_max(s);
+}
+
+void wifi_setup_scan_result(wifi_setup *s, const wifi_ap *aps, size_t count)
+{
+    if (s->screen != WIFI_SEARCHING && s->screen != WIFI_LIST) return;
+    s->down = 0;
+    s->count = 0;
+    for (size_t i = 0; i < count; i++) {
+        const wifi_ap *a = &aps[i];
+        size_t j;
+        if (!a->ssid_len || a->ssid_len > 32) continue;
+        for (j = 0; j < s->count; j++) {
+            if (s->aps[j].ssid_len == a->ssid_len && s->aps[j].security == a->security &&
+                !memcmp(s->aps[j].ssid, a->ssid, a->ssid_len)) break;
+        }
+        if (j < s->count) {
+            if (a->rssi > s->aps[j].rssi) s->aps[j] = *a;
+        } else if (s->count < 32) {
+            s->aps[s->count++] = *a;
+        } else if (a->rssi > s->aps[s->count - 1].rssi) {
+            s->aps[s->count - 1] = *a;
+        }
+        for (size_t k = 1; k < s->count; k++) {
+            wifi_ap v = s->aps[k];
+            size_t q = k;
+            while (q && s->aps[q - 1].rssi < v.rssi) {
+                s->aps[q] = s->aps[q - 1];
+                q--;
+            }
+            s->aps[q] = v;
+        }
+    }
+    s->screen = WIFI_LIST;
+    clamp(s);
+}
+
+void wifi_setup_scan_failed(wifi_setup *s)
+{
+    if (s->screen == WIFI_SEARCHING) {
+        s->count = 0;
+        s->scroll = 0;
+        s->screen = WIFI_LIST;
+        s->down = 0;
+    }
+}
+
+void wifi_setup_connected(wifi_setup *s)
+{
+    if (s->screen == WIFI_CONNECTING) {
+        secret_clear(s);
+        s->show_password = 0;
+        s->screen = WIFI_CONNECTED;
+        s->down = 0;
+    }
+}
+
+void wifi_setup_failed(wifi_setup *s, wifi_error e)
+{
+    if (s->screen == WIFI_CONNECTING && e >= WIFI_BAD_PASSWORD && e <= WIFI_TIMEOUT) {
+        s->error = e;
+        s->screen = WIFI_ERROR;
+        s->down = 0;
+    }
+}
+
+int wifi_setup_can_confirm(const wifi_setup *s)
+{
+    if (s->screen == WIFI_NAME) return s->ssid_len > 0 && s->ssid_len <= 32;
+    if (s->screen == WIFI_PASSWORD) {
+        return s->password_len <= 63 &&
+               (s->password_len >= 8 || (!s->secured && s->password_len == 0));
+    }
+    return 0;
+}
+
+int wifi_setup_field_rect(const wifi_setup *s, wifi_rect *r)
+{
+    if (s->screen != WIFI_NAME && s->screen != WIFI_PASSWORD) return 0;
+    *r = (wifi_rect){0, 60, s->screen == WIFI_PASSWORD ? 240 : 320, 48};
+    return 1;
+}
+
+int wifi_setup_area_rect(const wifi_setup *s, wifi_area area, wifi_rect *r)
+{
+    (void)s;
+    switch (area) {
+    case WIFI_AREA_HEADER:
+        *r = (wifi_rect){0, 0, 320, 56};
+        return 1;
+    case WIFI_AREA_LIST:
+        *r = (wifi_rect){0, 56, 320, 368};
+        return 1;
+    case WIFI_AREA_SUBTITLE:
+        *r = (wifi_rect){12, 112, 296, 32};
+        return 1;
+    case WIFI_AREA_NOTE:
+        *r = (wifi_rect){12, 156, 296, 32};
+        return 1;
+    case WIFI_AREA_MESSAGE:
+        *r = (wifi_rect){16, 64, 288, 96};
+        return 1;
+    case WIFI_AREA_ANIMATION:
+        *r = (wifi_rect){112, 180, 96, 24};
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int wifi_setup_row_rect(const wifi_setup *s, size_t row, wifi_rect *r)
+{
+    if (s->screen != WIFI_LIST || row > s->count) return 0;
+    *r = (wifi_rect){0, 56 + (s->count ? 0 : 56) + (int)row * 56 - s->scroll, 320, 56};
+    return 1;
+}
+
+int wifi_setup_button_rect(const wifi_setup *s, wifi_button b, wifi_rect *r)
+{
+    wifi_rect v = {0, 0, 0, 0};
+    int ok = 1;
+    switch (b) {
+    case WIFI_BUTTON_RESCAN:
+        ok = s->screen == WIFI_LIST;
+        v = (wifi_rect){0, 424, 320, 56};
+        break;
+    case WIFI_BUTTON_OTHER:
+        if (s->screen != WIFI_LIST) return 0;
+        return wifi_setup_row_rect(s, s->count, r);
+    case WIFI_BUTTON_SHOW:
+        ok = s->screen == WIFI_PASSWORD;
+        v = (wifi_rect){240, 60, 80, 48};
+        break;
+    case WIFI_BUTTON_CANCEL:
+        ok = s->screen == WIFI_PASSWORD || s->screen == WIFI_NAME;
+        v = (wifi_rect){0, 200, 150, 48};
+        break;
+    case WIFI_BUTTON_CONFIRM:
+        ok = s->screen == WIFI_PASSWORD || s->screen == WIFI_NAME;
+        v = (wifi_rect){160, 200, 160, 48};
+        break;
+    case WIFI_BUTTON_RETRY:
+        ok = s->screen == WIFI_ERROR;
+        v = (wifi_rect){0, 180, 320, 56};
+        break;
+    case WIFI_BUTTON_CHOOSE:
+        ok = s->screen == WIFI_ERROR;
+        v = (wifi_rect){0, 248, 320, 56};
+        break;
+    case WIFI_BUTTON_CONTINUE:
+        ok = s->screen == WIFI_CONNECTED;
+        v = (wifi_rect){0, 200, 320, 56};
+        break;
+    default: return 0;
+    }
+    if (ok) *r = v;
+    return ok;
+}
+
+size_t wifi_setup_key_count(const wifi_setup *s)
+{
+    return s->screen == WIFI_NAME || s->screen == WIFI_PASSWORD ? 30 : 0;
+}
+
+int wifi_setup_key_at(const wifi_setup *s, size_t i, wifi_key *k)
+{
+    static const char *const pages[] = {
+        "qwertyuiopasdfghjklzxcvbnm", "QWERTYUIOPASDFGHJKLZXCVBNM",
+        "1234567890!@#$%&*()-_=+[]{", "\"',./:;<>?\\^`|}~"
+    };
+    if (i >= wifi_setup_key_count(s) || s->page >= 4) return 0;
+    memset(k, 0, sizeof *k);
+    if (i < 10) {
+        k->rect = (wifi_rect){(int)i * 32, 260, 32, 44};
+    } else if (i < 19) {
+        k->rect = (wifi_rect){16 + (int)(i - 10) * 32, 304, 32, 44};
+    } else if (i == 19) {
+        k->rect = (wifi_rect){0, 348, 48, 44};
+        k->kind = WIFI_KEY_SHIFT;
+        k->page = s->page ^ 1u;
+        return 1;
+    } else if (i < 27) {
+        k->rect = (wifi_rect){48 + (int)(i - 20) * 32, 348, 32, 44};
+    } else if (i == 27) {
+        k->rect = (wifi_rect){272, 348, 48, 44};
+        k->kind = WIFI_KEY_DELETE;
+        return 1;
+    } else if (i == 28) {
+        k->rect = (wifi_rect){0, 392, 80, 44};
+        k->kind = WIFI_KEY_MODE;
+        k->page = s->page < 2 ? 2 : 0;
+        return 1;
+    } else {
+        k->rect = (wifi_rect){80, 392, 240, 44};
+        k->kind = WIFI_KEY_SPACE;
+        k->character = ' ';
+        return 1;
+    }
+    size_t index = i < 19 ? i : i - 1;
+    if (index >= strlen(pages[s->page])) return 0;
+    k->kind = WIFI_KEY_CHAR;
+    k->character = pages[s->page][index];
+    return 1;
+}
+
+static int inside(wifi_rect r, int x, int y)
+{
+    return (int64_t)x >= r.x && (int64_t)y >= r.y &&
+           (int64_t)x < (int64_t)r.x + r.w && (int64_t)y < (int64_t)r.y + r.h;
+}
+
+static int hit(const wifi_setup *s, int x, int y)
+{
+    wifi_rect r;
+    wifi_key k;
+    if (s->screen == WIFI_LIST && x >= 0 && x < 320 && y >= 56 && y < 424) {
+        if (!s->count) return y >= 112 && y < 168 ? 100 : 0;
+        int row = (y - 56 + s->scroll) / 56;
+        if (row <= (int)s->count) return 100 + row;
+    }
+    for (int b = 0; b <= WIFI_BUTTON_CONTINUE; b++) {
+        if (b != WIFI_BUTTON_OTHER && wifi_setup_button_rect(s, (wifi_button)b, &r) &&
+            inside(r, x, y)) return 1 + b;
+    }
+    for (size_t i = 0; i < wifi_setup_key_count(s); i++) {
+        if (wifi_setup_key_at(s, i, &k) && inside(k.rect, x, y)) return 200 + (int)i;
+    }
+    return 0;
+}
+
+int wifi_setup_button_pressed(const wifi_setup *s, wifi_button b)
+{
+    if (b == WIFI_BUTTON_OTHER) return wifi_setup_row_pressed(s, s->count);
+    return s->down && s->pressed == 1 + (int)b;
+}
+
+int wifi_setup_key_pressed(const wifi_setup *s, size_t i)
+{
+    return s->down && s->pressed == 200 + (int)i;
+}
+
+int wifi_setup_row_pressed(const wifi_setup *s, size_t i)
+{
+    return s->down && !s->dragged && s->pressed == 100 + (int)i;
+}
+
+static void connect(wifi_setup *s, wifi_action *out)
+{
+    *out = action(WIFI_ACT_CONNECT);
+    out->ssid_len = s->ssid_len;
+    memcpy(out->ssid, s->ssid, s->ssid_len);
+    memcpy(out->password, s->password, sizeof out->password);
+    s->screen = WIFI_CONNECTING;
+}
+
+static void use_key(wifi_setup *s, size_t index)
+{
+    wifi_key k;
+    if (!wifi_setup_key_at(s, index, &k)) return;
+    if (k.kind == WIFI_KEY_SHIFT || k.kind == WIFI_KEY_MODE) {
+        s->page = k.page;
+    } else if (k.kind == WIFI_KEY_DELETE) {
+        if (s->screen == WIFI_NAME && s->ssid_len) s->ssid[--s->ssid_len] = 0;
+        else if (s->screen == WIFI_PASSWORD && s->password_len) {
+            s->password[--s->password_len] = 0;
+        }
+    } else if (s->screen == WIFI_NAME && s->ssid_len < 32) {
+        s->ssid[s->ssid_len++] = (uint8_t)k.character;
+    } else if (s->screen == WIFI_PASSWORD && s->password_len < 63) {
+        s->password[s->password_len++] = k.character;
+        s->password[s->password_len] = 0;
+    }
+}
+
+static void choose_row(wifi_setup *s, size_t row, wifi_action *out)
+{
+    if (row == s->count) {
+        secret_clear(s);
+        s->show_password = 0;
+        memset(s->ssid, 0, sizeof s->ssid);
+        s->ssid_len = 0;
+        s->secured = 0;
+        s->page = 0;
+        s->screen = WIFI_NAME;
+    } else if (row < s->count && s->aps[row].security != WIFI_UNSUPPORTED) {
+        secret_clear(s);
+        s->show_password = 0;
+        s->ssid_len = s->aps[row].ssid_len;
+        memcpy(s->ssid, s->aps[row].ssid, s->ssid_len);
+        s->secured = s->aps[row].security == WIFI_SECURED;
+        s->page = 0;
+        if (s->secured) s->screen = WIFI_PASSWORD;
+        else connect(s, out);
+    }
+}
+
+void wifi_setup_touch(wifi_setup *s, wifi_touch_phase phase, int x, int y, wifi_action *out)
+{
+    *out = action(WIFI_ACT_NONE);
+    if (phase == WIFI_DOWN) {
+        s->down = 1;
+        s->dragged = 0;
+        s->down_x = x;
+        s->down_y = y;
+        s->last_y = y;
+        s->pressed = hit(s, x, y);
+        return;
+    }
+    if (!s->down) return;
+    int64_t dx = (int64_t)x - s->down_x;
+    int64_t dy = (int64_t)y - s->down_y;
+    int row_press = s->screen == WIFI_LIST && s->pressed >= 100 && s->pressed < 200;
+    if (row_press && (dx > 10 || dx < -10 || dy > 10 || dy < -10)) s->dragged = 1;
+    if (row_press && s->dragged) {
+        int64_t v = (int64_t)s->scroll + s->last_y - (int64_t)y;
+        s->scroll = v < 0 ? 0 : v > wifi_setup_scroll_max(s) ? wifi_setup_scroll_max(s) : (int)v;
+    }
+    s->last_y = y;
+    if (phase != WIFI_UP) return;
+    s->down = 0;
+    int h = hit(s, x, y);
+    if (s->dragged || h != s->pressed || !h) return;
+    if (h >= 200) {
+        use_key(s, (size_t)(h - 200));
+        return;
+    }
+    if (h >= 100) {
+        choose_row(s, (size_t)(h - 100), out);
+        return;
+    }
+    switch (h - 1) {
+    case WIFI_BUTTON_RESCAN:
+    case WIFI_BUTTON_CANCEL:
+    case WIFI_BUTTON_CHOOSE:
+        *out = wifi_setup_start(s);
+        break;
+    case WIFI_BUTTON_SHOW:
+        s->show_password = !s->show_password;
+        break;
+    case WIFI_BUTTON_CONFIRM:
+        if (wifi_setup_can_confirm(s)) {
+            if (s->screen == WIFI_NAME) {
+                s->page = 0;
+                s->screen = WIFI_PASSWORD;
+            } else {
+                connect(s, out);
+            }
+        }
+        break;
+    case WIFI_BUTTON_RETRY:
+        if (s->secured || s->password_len) s->screen = WIFI_PASSWORD;
+        else connect(s, out);
+        break;
+    case WIFI_BUTTON_CONTINUE:
+        *out = action(WIFI_ACT_CLOSE);
+        break;
+    default: break;
+    }
+}

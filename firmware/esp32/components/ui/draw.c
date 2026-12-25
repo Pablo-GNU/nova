@@ -1,5 +1,6 @@
 #include "ui/draw.h"
 #include <stdint.h>
+#include <stddef.h>
 #include <limits.h>
 
 static uint32_t next_cp(const char **s) {
@@ -25,10 +26,15 @@ int ui_text_width(ui_font f, const char *s) {
     return total;
 }
 
-void ui_canvas_init(ui_canvas *canvas, uint16_t *pixels) {
+void ui_canvas_init_stride(ui_canvas *canvas, uint16_t *pixels, int stride) {
     canvas->pixels = pixels;
+    canvas->stride = stride;
     canvas->dirty_start = 0;
     canvas->dirty_count = 0;
+}
+
+void ui_canvas_init(ui_canvas *canvas, uint16_t *pixels) {
+    ui_canvas_init_stride(canvas, pixels, 320);
 }
 
 void ui_rect(ui_canvas *canvas, int x, int y, int width, int height, uint16_t color) {
@@ -40,7 +46,7 @@ void ui_rect(ui_canvas *canvas, int x, int y, int width, int height, uint16_t co
     if (bottom > 480) bottom = 480;
     for (int row = (int)top; row < bottom; ++row)
         for (int col = (int)left; col < right; ++col)
-            canvas->pixels[row * 320 + col] = color;
+            canvas->pixels[(size_t)row * (size_t)canvas->stride + (size_t)col] = color;
     int start = (int)top & ~3;
     int end = ((int)bottom + 3) & ~3;
     if (canvas->dirty_count) {

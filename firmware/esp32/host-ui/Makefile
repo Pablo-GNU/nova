@@ -5,9 +5,27 @@ HEADERS = ../components/ui/include/ui/draw.h ../components/ui/include/ui/font.h
 
 .PHONY: test shots
 
-test: build/test_draw build/test_text
+WIFI = ../components/ui/wifi_setup.c ../components/ui/wifi_view.c
+WIFI_HEADERS = ../components/ui/include/ui/wifi_setup.h ../components/ui/include/ui/wifi_view.h
+
+test: build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
 	./build/test_draw
 	./build/test_text
+	./build/test_wifi
+	./build/test_wifi_regress
+	./build/test_view
+
+build/test_view: test_view.c $(UI) $(WIFI) $(HEADERS) $(WIFI_HEADERS)
+	mkdir -p build
+	$(CC) $(CFLAGS) test_view.c $(UI) $(WIFI) -o $@
+
+build/test_wifi_regress: test_wifi_regress.c ../components/ui/wifi_setup.c ../components/ui/include/ui/wifi_setup.h
+	mkdir -p build
+	$(CC) $(CFLAGS) test_wifi_regress.c ../components/ui/wifi_setup.c -o $@
+
+build/test_wifi: test_wifi.c $(UI) $(WIFI) $(HEADERS) $(WIFI_HEADERS)
+	mkdir -p build
+	$(CC) $(CFLAGS) test_wifi.c $(UI) $(WIFI) -o $@
 
 build/test_text: test_text.c $(UI) $(HEADERS)
 	mkdir -p build
@@ -21,5 +39,9 @@ build/shots: shots.c $(UI) $(HEADERS)
 	mkdir -p build
 	$(CC) $(CFLAGS) shots.c $(UI) -o $@
 
-shots: build/shots
+build/wifi_shots: wifi_shots.c $(UI) $(WIFI) $(HEADERS) $(WIFI_HEADERS)
+	mkdir -p build
+	$(CC) $(CFLAGS) wifi_shots.c $(UI) $(WIFI) -o $@
+
+shots: build/shots build/wifi_shots
 	python3 -I png.py

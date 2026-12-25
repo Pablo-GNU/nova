@@ -17,3 +17,26 @@ for name, args in (("specimen.png", []), ("glyphs.png", ["glyphs"])):
     path = pathlib.Path("build") / name
     path.write_bytes(png)
     print(path)
+
+wifi_names = ("searching", "list", "list-scrolled", "empty", "name", "password-hidden",
+              "password-shown", "password-short", "connecting", "connected",
+              "error-password", "error-not-found", "error-address", "error-timeout")
+data = subprocess.run(["build/wifi_shots"], check=True, stdout=subprocess.PIPE).stdout
+frame_size = 320 * 480 * 3
+if len(data) != frame_size * len(wifi_names):
+    raise ValueError("unexpected wifi image size")
+frames = [data[i * frame_size:(i + 1) * frame_size] for i in range(len(wifi_names))]
+
+def write_png(path, width, height, rows):
+    raw = b"".join(b"\0" + row for row in rows)
+    png = (b"\x89PNG\r\n\x1a\n" +
+           chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+    path.write_bytes(png)
+    print(path)
+
+for name, frame in zip(wifi_names, frames):
+    write_png(pathlib.Path("build") / ("wifi-" + name + ".png"), 320, 480,
+              (frame[y * 960:(y + 1) * 960] for y in range(480)))
+write_png(pathlib.Path("build/wifi-sheet.png"), 320 * len(frames), 480,
+          (b"".join(frame[y * 960:(y + 1) * 960] for frame in frames) for y in range(480)))
