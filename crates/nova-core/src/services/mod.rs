@@ -18,7 +18,6 @@ pub mod office_preview;
 pub mod mail;
 pub mod mail_net;
 pub mod mcp_probe;
-#[allow(dead_code)] // Quiet rules are wired in T2.
 pub mod quiet;
 pub mod schedule;
 pub mod schedule_store;

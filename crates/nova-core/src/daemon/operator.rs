@@ -819,11 +819,11 @@ pub(super) mod server {
             code: "invalid".into(), message: "invalid quiet request".into(),
         };
         let result = (|| -> Result<(), ServiceError> {
-            let guard = shared.lock().map_err(|_| ServiceError {
+            let mut guard = shared.lock().map_err(|_| ServiceError {
                 code: "internal".into(), message: "Almacenamiento no disponible".into(),
             })?;
             let time = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
-            match op {
+            let result = match op {
                 Op::QuietSet => {
                     let r: QuietSetRequest = serde_json::from_value(request.clone())
                         .map_err(|_| invalid())?;
@@ -854,7 +854,11 @@ pub(super) mod server {
                         r.actor.as_deref().unwrap_or("operator"), time)
                 }
                 _ => Err(invalid()),
+            };
+            if result.is_ok() {
+                quiet_ops::broadcast(&mut guard, time);
             }
+            result
         })();
         quiet_response(id, result.and_then(|_| quiet_state(shared)))
     }

@@ -2544,6 +2544,150 @@ async fn quiet_operator_initial_state() {
 }
 
 #[tokio::test]
+async fn quiet_connection_snapshot() {
+    let (tmp, store, server, _client) = chat_fixture().await;
+    let mut control = named_control_connect(
+        &tmp, &store, &server, "quiet-new", 15, false, "linux",
+    ).await;
+    let event = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut control))
+        .await.unwrap();
+    assert!(matches!(event, Event::Message(e)
+        if matches!(e.message, Message::ControlQuietChanged(ref r) if r.snapshot.revision == 0)));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn quiet_control_operations_and_push() {
+    use nova_proto::{ControlQuietGet, ControlQuietScheduleRemove, ControlQuietScheduleSave};
+    use nova_proto::{ControlQuietSetManual, QuietScheduleWire, QuietTarget};
+    use serde_json::json;
+    let (tmp, store, server, _client) =
+        chat_fixture_with_minor(Duration::from_secs(3600), 14).await;
+    let mut a = named_control_with_minor(&tmp, &store, &server, "quiet-a", 15).await;
+    let mut b = named_control_with_minor(&tmp, &store, &server, "quiet-b", 15).await;
+    let mut old = named_control_with_minor(&tmp, &store, &server, "quiet-old", 14).await;
+    let requests = vec![
+        Message::ControlQuietGet(ControlQuietGet {}),
+        Message::ControlQuietSetManual(ControlQuietSetManual {
+            targets: vec![QuietTarget::Device("quiet-a".into())], on: true,
+        }),
+        Message::ControlQuietScheduleSave(ControlQuietScheduleSave {
+            schedule: QuietScheduleWire {
+                id: String::new(), name: "night".into(), days: vec![1],
+                start: "00:00".into(), end: "07:30".into(),
+                devices: vec![QuietTarget::All], enabled: true,
+            },
+        }),
+    ];
+    let mut schedule_id = String::new();
+    for (index, request) in requests.into_iter().enumerate() {
+        let id = format!("quiet-{index}");
+        a.send(&Envelope::new(&id, "quiet-a", None, request)).await.unwrap();
+        loop {
+            let Event::Message(reply) = next_reply(&mut a).await else { continue };
+            if reply.r#ref.as_deref() != Some(&id) { continue; }
+            let Message::ControlQuietResult(result) = reply.message else { panic!("wrong reply") };
+            assert!(result.ok, "{:?}", result);
+            let snapshot = result.snapshot.unwrap();
+            if index == 1 { assert!(snapshot.state.active); }
+            if index == 2 { schedule_id = snapshot.schedules[0].id.clone(); }
+            break;
+        }
+    }
+    a.send(&Envelope::new("remove", "quiet-a", None,
+        Message::ControlQuietScheduleRemove(ControlQuietScheduleRemove { id: schedule_id })))
+        .await.unwrap();
+    loop {
+        let Event::Message(reply) = next_reply(&mut a).await else { continue };
+        if reply.r#ref.as_deref() != Some("remove") { continue; }
+        assert!(matches!(reply.message, Message::ControlQuietResult(r)
+            if r.ok && r.snapshot.as_ref().unwrap().schedules.is_empty()));
+        break;
+    }
+    for _ in 0..3 {
+        let Event::Message(reply) = next_reply(&mut b).await else { panic!() };
+        assert!(matches!(reply.message, Message::ControlQuietChanged(r)
+            if !r.snapshot.state.active));
+    }
+    let response = desktop_call(&tmp.path().join("state/operator.sock"), json!({
+        "id":0,"op":"quiet.set","targets":["quiet-a"],"on":false
+    })).await;
+    assert_eq!(response["ok"], true);
+    for peer in [&mut a, &mut b] {
+        let Event::Message(reply) = next_reply(peer).await else { panic!() };
+        assert!(matches!(reply.message, Message::ControlQuietChanged(r)
+            if !r.snapshot.state.active));
+    }
+    let response = desktop_call(&tmp.path().join("state/operator.sock"), json!({
+        "id":1,"op":"quiet.set","targets":["quiet-b"],"on":true
+    })).await;
+    assert_eq!(response["ok"], true);
+    for (peer, active) in [(&mut a, false), (&mut b, true)] {
+        let Event::Message(reply) = next_reply(peer).await else { panic!() };
+        assert!(matches!(reply.message, Message::ControlQuietChanged(r)
+            if r.snapshot.state.active == active));
+    }
+    let same = desktop_call(&tmp.path().join("state/operator.sock"), json!({
+        "id":2,"op":"quiet.set","targets":["quiet-b"],"on":true
+    })).await;
+    assert_eq!(same["ok"], true);
+    assert!(tokio::time::timeout(Duration::from_millis(200), b.next()).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(200), old.next()).await.is_err());
+    old.send(&Envelope::new("style", "quiet-old", None,
+        Message::ControlStyleGet(nova_proto::ControlStyleGet {}))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut old).await else { panic!() };
+    assert!(matches!(reply.message, Message::ControlStyleResult(_)));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn quiet_terminal_forbidden_schedules() {
+    use nova_proto::{ControlQuietScheduleRemove, ControlQuietScheduleSave, QuietScheduleWire};
+    use nova_proto::QuietTarget;
+    let (tmp, store, server, _client) =
+        chat_fixture_with_minor(Duration::from_secs(3600), 14).await;
+    let mut terminal = named_control_connect(
+        &tmp, &store, &server, "quiet-terminal", 15, true, "esp32",
+    ).await;
+    let requests = [
+        Message::ControlQuietScheduleSave(ControlQuietScheduleSave {
+            schedule: QuietScheduleWire {
+                id: String::new(), name: "night".into(), days: vec![1],
+                start: "00:00".into(), end: "07:30".into(),
+                devices: vec![QuietTarget::All], enabled: true,
+            },
+        }),
+        Message::ControlQuietScheduleRemove(ControlQuietScheduleRemove { id: "missing".into() }),
+    ];
+    for request in requests {
+        terminal.send(&Envelope::new("reject", "quiet-terminal", None, request)).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut terminal).await else { panic!() };
+        let Message::ControlQuietResult(result) = reply.message else { panic!("wrong reply") };
+        assert!(!result.ok);
+        assert!(result.snapshot.is_none());
+        assert_eq!(result.code.as_deref(), Some("forbidden"));
+        assert_eq!(result.message.as_deref(), Some("Cambia los horarios desde el móvil o el PC"));
+    }
+    assert!(store.get_setting("quiet.config").unwrap().is_none());
+    terminal.send(&Envelope::new("get", "quiet-terminal", None,
+        Message::ControlQuietGet(nova_proto::ControlQuietGet {}))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut terminal).await else { panic!() };
+    assert!(matches!(reply.message, Message::ControlQuietResult(r) if r.ok));
+    terminal.send(&Envelope::new("set", "quiet-terminal", None,
+        Message::ControlQuietSetManual(nova_proto::ControlQuietSetManual {
+            targets: vec![QuietTarget::All], on: true,
+        }))).await.unwrap();
+    loop {
+        let Event::Message(reply) = next_reply(&mut terminal).await else { continue };
+        if reply.r#ref.as_deref() != Some("set") { continue; }
+        assert!(matches!(reply.message, Message::ControlQuietResult(r)
+            if r.ok && r.snapshot.as_ref().unwrap().state.active));
+        break;
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn quiet_operator_changes() {
     use serde_json::json;
     let (tmp, _store, server, _client) = chat_fixture().await;
@@ -3147,10 +3291,13 @@ async fn chat_fixture_prepared_config(
         ))
         .await
         .unwrap();
-    let Event::Message(reply) = next_reply(&mut client).await else {
-        panic!("expected fixture ready")
-    };
-    assert_eq!(reply.r#ref.as_deref(), Some("fixture-ready"));
+    loop {
+        let Event::Message(reply) = next_reply(&mut client).await else { continue };
+        if reply.r#ref.as_deref() == Some("fixture-ready") {
+            break;
+        }
+        assert!(matches!(reply.message, Message::ControlQuietChanged(_)));
+    }
     (tmp, store, server, client)
 }
 
@@ -6260,6 +6407,18 @@ async fn named_control_with_minor(
     id: &str,
     minor: u64,
 ) -> nova_link::Session {
+    named_control_connect(tmp, store, server, id, minor, true, "linux").await
+}
+
+async fn named_control_connect(
+    tmp: &tempfile::TempDir,
+    store: &Store,
+    server: &serve::ServeHandle,
+    id: &str,
+    minor: u64,
+    ready: bool,
+    os: &str,
+) -> nova_link::Session {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -6279,7 +6438,7 @@ async fn named_control_with_minor(
             id: id.into(),
             display_name: id.into(),
             parent_id: None,
-            os: "linux".into(),
+            os: os.into(),
 
             user: "u".into(),
             host: "h".into(),
@@ -6316,7 +6475,7 @@ async fn named_control_with_minor(
         node_id: id.into(),
         client_version: "1".into(),
         protocol_version: 1,
-        os: "linux".into(),
+        os: os.into(),
         child_nodes: vec![],
         protocol_minor: minor,
         app: Some("control".into()),
@@ -6326,6 +6485,9 @@ async fn named_control_with_minor(
         }),
     };
     let (mut client, _) = dial.connect(&hello, Some(1)).await.unwrap();
+    if !ready {
+        return client;
+    }
     client
         .send(&Envelope::new(
             "ready",
@@ -6335,13 +6497,13 @@ async fn named_control_with_minor(
         ))
         .await
         .unwrap();
-    let Event::Message(reply) = client.next().await.unwrap() else {
-        panic!("expected ready")
-    };
-    assert!(matches!(
-        reply.message,
-        Message::ControlAttentionListResult(_)
-    ));
+    loop {
+        let Event::Message(reply) = client.next().await.unwrap() else { continue };
+        if matches!(reply.message, Message::ControlAttentionListResult(_)) {
+            break;
+        }
+        assert!(matches!(reply.message, Message::ControlQuietChanged(_)));
+    }
     client
 }
 

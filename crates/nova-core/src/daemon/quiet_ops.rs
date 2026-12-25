@@ -1,6 +1,3 @@
-// Dispatched by the operator socket in the next step.
-#![allow(dead_code)]
-
 use crate::services::quiet::{self, Kind, QuietConfig, QuietSchedule, Source, Target};
 use crate::services::ServiceError;
 use crate::storage::{NewAuditEntry, Node, NodeStatus, Role, Store};
@@ -227,6 +224,95 @@ pub(crate) fn snapshot(
             until_ms: status.until.map(|t| t.timestamp_millis().max(0) as u64),
         },
     })
+}
+
+pub(crate) fn broadcast(state: &mut super::serve::SharedState, now: DateTime<Tz>) {
+    for control in state.7.values_mut().filter(|c| c.minor >= nova_proto::QUIET_MINOR) {
+        let result = state.0.get_node(&control.id).map_err(ServiceError::from)
+            .and_then(|node| {
+                kind_of(&node).ok_or_else(|| error("forbidden", "Dispositivo no disponible"))
+            })
+            .and_then(|kind| snapshot(&state.0, &control.id, kind, now));
+        match result {
+            Ok(snapshot) => {
+                let key = (snapshot.revision, snapshot.state.active);
+                if control.quiet_last == Some(key) {
+                    continue;
+                }
+                let event = nova_proto::Envelope::new(
+                    "quiet-changed", "core", None,
+                    nova_proto::Message::ControlQuietChanged(nova_proto::ControlQuietChanged {
+                        snapshot,
+                    }),
+                );
+                if control.sender.try_send(event).is_ok() {
+                    control.quiet_last = Some(key);
+                }
+            }
+            Err(err) => eprintln!("control {}: quiet snapshot: {}", control.id, err.message),
+        }
+    }
+}
+
+pub(crate) fn control(
+    shared: &super::serve::Shared, id: &str, message: nova_proto::Message,
+) -> nova_proto::ControlQuietResult {
+    let result = (|| -> Result<_, ServiceError> {
+        let mut guard = shared.lock()
+            .map_err(|_| error("internal", "Almacenamiento no disponible"))?;
+        if !guard.7.get(id).is_some_and(|c| c.minor >= nova_proto::QUIET_MINOR) {
+            return Err(error("unsupported", "unsupported control operation"));
+        }
+        let node = guard.0.get_node(id)?;
+        let kind = kind_of(&node).ok_or_else(|| error("forbidden", "Dispositivo no disponible"))?;
+        let now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
+        let actor = crate::services::Actor::Control(id.into()).as_audit();
+        let changed = match message {
+            nova_proto::Message::ControlQuietGet(_) => false,
+            nova_proto::Message::ControlQuietSetManual(request) => {
+                let targets = request.targets.into_iter().map(TryInto::try_into)
+                    .collect::<Result<Vec<_>, _>>()?;
+                set_manual(&guard.0, &targets, request.on, &actor, now)?;
+                true
+            }
+            nova_proto::Message::ControlQuietScheduleSave(request) => {
+                if kind == Kind::Terminal {
+                    return Err(error("forbidden", "Cambia los horarios desde el móvil o el PC"));
+                }
+                let wire = request.schedule;
+                let schedule = QuietSchedule {
+                    id: wire.id, name: wire.name, days: wire.days, start: wire.start,
+                    end: wire.end,
+                    devices: wire.devices.into_iter().map(TryInto::try_into)
+                        .collect::<Result<Vec<_>, _>>()?,
+                    enabled: wire.enabled,
+                };
+                save_schedule(&guard.0, schedule, &actor, now)?;
+                true
+            }
+            nova_proto::Message::ControlQuietScheduleRemove(request) => {
+                if kind == Kind::Terminal {
+                    return Err(error("forbidden", "Cambia los horarios desde el móvil o el PC"));
+                }
+                remove_schedule(&guard.0, &request.id, &actor, now)?;
+                true
+            }
+            _ => return Err(error("unsupported", "unsupported control operation")),
+        };
+        let result = snapshot(&guard.0, id, kind, now)?;
+        if changed {
+            broadcast(&mut guard, now);
+        }
+        Ok(result)
+    })();
+    match result {
+        Ok(snapshot) => nova_proto::ControlQuietResult {
+            ok: true, snapshot: Some(snapshot), code: None, message: None,
+        },
+        Err(err) => nova_proto::ControlQuietResult {
+            ok: false, snapshot: None, code: Some(err.code), message: Some(err.message),
+        },
+    }
 }
 
 #[cfg(test)]

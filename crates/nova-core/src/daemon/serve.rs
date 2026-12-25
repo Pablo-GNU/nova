@@ -878,7 +878,11 @@ async fn start_with_hello_policy_and_announcements(
             loop {
                 tokio::select! {
                     _ = expiry_shutdown.changed() => break,
-                    _ = tick.tick() => if let Ok(guard) = expiry_shared.lock() {
+                    _ = tick.tick() => if let Ok(mut guard) = expiry_shared.lock() {
+                        super::quiet_ops::broadcast(
+                            &mut guard,
+                            chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid),
+                        );
                         match super::schedule_ops::expire_confirmations(&guard.0, now()) {
                             Ok(expired) if !expired.is_empty() => crate::services::attention::broadcast_change(&guard.0, &guard.8, None, expired),
                             Ok(_) => (),
@@ -1208,7 +1212,7 @@ fn resolver_restart(turns: &crate::services::turns::TurnHub) {
     turns.request_settings_restart();
 }
 
-type SharedState = (
+pub(crate) type SharedState = (
     Store,
     HashMap<String, SessionEntry>,
     HashMap<String, mpsc::Sender<Envelope>>,
@@ -1278,8 +1282,9 @@ pub(crate) fn broadcast_desktop(shared: &Shared, message: Message) {
 }
 
 pub(crate) struct ControlEntry {
-    id: String,
-    minor: u64,
+    pub(crate) id: String,
+    pub(crate) minor: u64,
+    pub(crate) quiet_last: Option<(u64, bool)>,
     pub(crate) sender: mpsc::Sender<Envelope>,
     pub(crate) file_replies: HashMap<String, tokio::sync::oneshot::Sender<Envelope>>,
     replaced: Arc<Notify>,
@@ -2542,6 +2547,10 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
             | "control.settings.set"
             | "control.style.get"
             | "control.style.set"
+            | "control.quiet.get"
+            | "control.quiet.set_manual"
+            | "control.quiet.schedule.save"
+            | "control.quiet.schedule.remove"
             | "control.brain.options.get"
             | "control.brain.model.set"
             | "control.brain.list"
@@ -2753,6 +2762,7 @@ async fn control_connection(
             ControlEntry {
                 id: id.clone(),
                 minor,
+                quiet_last: None,
                 sender: sender.clone(),
                 file_replies: HashMap::new(),
                 replaced: replaced.clone(),
@@ -2764,6 +2774,10 @@ async fn control_connection(
         ) {
             old.replaced.notify_one();
         }
+        super::quiet_ops::broadcast(
+            &mut guard,
+            chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid),
+        );
     }
     let pending = shared.lock().ok().and_then(|guard| crate::services::file_store::FileStore::new(&guard.0, &state_dir).pending_deliveries(now()).ok()).unwrap_or_default();
     for transfer in pending.into_iter().filter(|t| t.offer.to.kind == nova_proto::FilePartyKind::Control && t.offer.to.id.as_deref() == Some(id.as_str())) {
@@ -3878,6 +3892,14 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                         }
                         } else { Err(ServiceError { code: "busy".into(), message: "brain model change in progress; retry shortly".into() }) }
                     },
+                    message @ (Message::ControlQuietGet(_)
+                    | Message::ControlQuietSetManual(_)
+                    | Message::ControlQuietScheduleSave(_)
+                    | Message::ControlQuietScheduleRemove(_)) => {
+                        Ok(Message::ControlQuietResult(super::quiet_ops::control(
+                            shared, id, message,
+                        )))
+                    }
                     Message::ControlStyleGet(_) => {
                         Ok(Message::ControlStyleResult(nova_proto::ControlStyleResult { avatar: style_get(shared) }))
                     }
@@ -4726,7 +4748,7 @@ mod tests {
         store.offer(&offer, from).unwrap(); store.chunk("concurrent",0,&STANDARD.encode(b"x")).unwrap(); store.done("concurrent").unwrap();
         let (sender, mut receiver) = mpsc::channel(8);
         let shared: Shared = Arc::new(Mutex::new((db, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT,
-            HashMap::from([("test".into(), ControlEntry { id:"test".into(), minor:8, sender, file_replies:HashMap::new(), replaced:Arc::new(Notify::new()), revoked:Arc::new(Notify::new()), desktop_drop_logged:false, lag_test:Arc::new(LagTest::default()), schedule_voice:None })]), tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
+            HashMap::from([("test".into(), ControlEntry { id:"test".into(), minor:8, quiet_last: None, sender, file_replies:HashMap::new(), replaced:Arc::new(Notify::new()), revoked:Arc::new(Notify::new()), desktop_drop_logged:false, lag_test:Arc::new(LagTest::default()), schedule_voice:None })]), tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
         let first = tokio::spawn({ let shared=shared.clone(); let dir=dir.path().to_owned(); async move { super::super::file_ops::deliver_to_control(&shared,&dir,"concurrent").await } });
         let first_offer = receiver.recv().await.unwrap();
         assert_eq!(super::super::file_ops::deliver_to_control(&shared,dir.path(),"concurrent").await.unwrap(), None);
@@ -5017,9 +5039,39 @@ mod tests {
         let (sender, receiver) = mpsc::channel(2);
         let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(),
             DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT,
-            HashMap::from([("test".into(), ControlEntry { id: "test".into(), minor: 8, sender, file_replies: HashMap::new(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None })]),
+            HashMap::from([("test".into(), ControlEntry { id: "test".into(), minor: 8, quiet_last: None, sender, file_replies: HashMap::new(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
         (shared, row, receiver)
+    }
+
+    #[test]
+    fn quiet_broadcast_window_boundaries() {
+        use chrono::TimeZone;
+        use crate::services::quiet::{QuietSchedule, Target};
+        let (shared, _, mut receiver) = announcement_fixture(Store::open_in_memory().unwrap());
+        let mut guard = shared.lock().unwrap();
+        guard.0.insert_node(&storage::Node {
+            id: "test".into(), display_name: "test".into(), parent_id: None, os: "linux".into(),
+            user: "u".into(), host: "h".into(), fingerprint: "test".into(),
+            role: storage::Role::Control, status: storage::NodeStatus::Online, bound_at: 0,
+            last_seen: None, client_version: None, inventory_json: None,
+        }).unwrap();
+        guard.7.get_mut("test").unwrap().minor = nova_proto::QUIET_MINOR;
+        let before = chrono_tz::Europe::Madrid.with_ymd_and_hms(2027, 1, 4, 0, 0, 0).unwrap();
+        super::super::quiet_ops::save_schedule(&guard.0, QuietSchedule {
+            id: String::new(), name: "night".into(), days: vec![1], start: "01:00".into(),
+            end: "02:00".into(), devices: vec![Target::All], enabled: true,
+        }, "test", before).unwrap();
+        for (hour, active) in [(0, false), (1, true), (2, false)] {
+            let time = chrono_tz::Europe::Madrid.with_ymd_and_hms(2027, 1, 4, hour, 0, 0)
+                .unwrap();
+            super::super::quiet_ops::broadcast(&mut guard, time);
+            let event = receiver.try_recv().unwrap();
+            assert!(matches!(event.message, Message::ControlQuietChanged(r)
+                if r.snapshot.state.active == active));
+            super::super::quiet_ops::broadcast(&mut guard, time);
+            assert!(receiver.try_recv().is_err());
+        }
     }
 
     #[test]
@@ -5132,7 +5184,7 @@ mod tests {
         let (shared, _, mut legacy) = announcement_fixture(Store::open_in_memory().unwrap());
         let (sender, mut modern) = mpsc::channel(2);
         shared.lock().unwrap().7.insert("modern".into(), ControlEntry {
-            id: "modern".into(), minor: ATTENTION_MODAL_MINOR, sender, file_replies: HashMap::new(),
+            id: "modern".into(), minor: ATTENTION_MODAL_MINOR, quiet_last: None, sender, file_replies: HashMap::new(),
             replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None,
         });
         let delivery = Arc::new(AnnouncerDelivery(shared.clone()));
@@ -5243,7 +5295,7 @@ mod tests {
             store, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT,
             HashMap::new(), INVENTORY_TIMEOUT,
             HashMap::from([("test".into(), ControlEntry {
-                id: "test".into(), minor: 8, sender, file_replies: HashMap::new(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None,
+                id: "test".into(), minor: 8, quiet_last: None, sender, file_replies: HashMap::new(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None,
             })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0,
         )));
@@ -5300,6 +5352,7 @@ mod tests {
                 desktop_drop_logged: false,
                 lag_test: Arc::new(LagTest::default()),
                 schedule_voice: None,
+                quiet_last: None,
             },
         );
         let shared = Arc::new(Mutex::new((
@@ -5397,6 +5450,7 @@ mod tests {
                         desktop_drop_logged: false,
                         lag_test: Arc::new(LagTest::default()),
                         schedule_voice: None,
+                        quiet_last: None,
                     },
                 )
             })
