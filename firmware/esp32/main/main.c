@@ -20,6 +20,7 @@
 #include "wifi.h"
 #include "ui/boot_button.h"
 #include "ui/bound_record.h"
+#include "ui/comic_status.h"
 #include "ui/idle_view.h"
 #include "ui/record.h"
 #include "ui/voice_view.h"
@@ -65,6 +66,17 @@ typedef struct {
     int voice_seen;
     uint64_t notice_at;
     int notice_hidden;
+    int gentleman;
+    char reply[NOVA_SERVICE_TEXT_SIZE];
+    char transcript[NOVA_SERVICE_TEXT_SIZE];
+    char clock_text[6];
+    char date_text[64];
+    int clock_valid;
+    int page;
+    uint64_t page_at;
+    uint64_t last_activity;
+    comic_hit comic_pressed;
+    int wake_touch;
 } app_state;
 
 static void wipe(void *data, size_t size)
@@ -260,21 +272,101 @@ static void handle_voice_button(app_state *app, voice_button button, uint64_t no
     }
 }
 
+static comic_view current_comic_view(const app_state *app, uint64_t now)
+{
+    comic_status_input in = {0};
+    in.link = app->voice_info.link_state;
+    in.voice = app->voice_info.voice_state;
+    in.follow_up = app->voice_info.follow_up;
+    in.muted = app->muted;
+    in.clock_valid = app->clock_valid;
+    in.hour = app->clock_valid ? (app->clock_text[0] - '0') * 10 +
+        app->clock_text[1] - '0' : 0;
+    in.idle_ms = now - app->last_activity;
+    in.has_reply = app->reply[0] != 0;
+    if (app->voice_status.screen == VOICE_ERROR) {
+        in.error_text = app->voice_status.text;
+    } else if (app->voice_status.screen == VOICE_IDLE && !app->muted) {
+        in.notice_text = app->voice_status.text;
+    }
+    comic_status status = comic_status_map(&in);
+    comic_view view = {0};
+    view.screen = status.screen;
+    view.gentleman = app->gentleman;
+    view.muted = app->muted;
+    view.body = status.body;
+    view.time = app->clock_text;
+    view.date = status.screen == COMIC_IDLE && status.body ? status.body : app->date_text;
+    view.volume = app->volume;
+    view.level = (app->voice_info.level * 3 + 99) / 100;
+    view.page = app->page;
+    view.pressed = app->comic_pressed == COMIC_HIT_ACTION;
+    if (status.screen == COMIC_SPEAKING) {
+        view.body = app->reply[0] ? app->reply : "";
+    } else if (status.screen == COMIC_LISTENING || status.screen == COMIC_FOLLOW_UP) {
+        view.body = app->transcript;
+    }
+    return view;
+}
+
+static void handle_comic_button(app_state *app, comic_hit hit, uint64_t now)
+{
+    comic_view view = current_comic_view(app, now);
+    if (hit == COMIC_HIT_SETTINGS ||
+        (hit == COMIC_HIT_ACTION && view.screen == COMIC_OFFLINE)) {
+        open_setup(app, now);
+    } else if (hit == COMIC_HIT_MUTE ||
+               (hit == COMIC_HIT_ACTION && view.screen == COMIC_MUTED)) {
+        handle_voice_button(app, VOICE_BUTTON_MUTE, now);
+    } else if (hit == COMIC_HIT_ACTION) {
+        handle_voice_button(app, VOICE_BUTTON_ACTION, now);
+    } else if (hit == COMIC_HIT_VOLUME) {
+        app->volume = app->volume >= 100 ? 10 : ((app->volume / 10) + 1) * 10;
+        audio_set_volume(app->volume);
+        app->volume_changed_ms = now;
+        app->volume_dirty = 1;
+    } else if (hit == COMIC_HIT_PAGE) {
+        int pages = comic_view_pages(&view);
+        app->page = (app->page + (int)((now - app->page_at) / 6000 % pages) + 1) % pages;
+        app->page_at = now;
+    }
+}
+
 static void handle_touch(app_state *app, wifi_touch_phase phase, int x, int y, uint64_t now)
 {
     screen_choice screen = screen_policy_choose(&app->screen, app->setup_visible, now);
     if (voice_visible(app, screen)) {
-        voice_screen voice = current_voice_screen(app);
-        if (phase == WIFI_DOWN) voice_touch_down(&app->voice_touch_state, voice, x, y);
-        else if (phase == WIFI_UP) {
-            voice_button button = voice_touch_up(&app->voice_touch_state, voice, x, y);
-            handle_voice_button(app, button, now);
+        if (test_visible(app)) {
+            voice_screen voice = current_voice_screen(app);
+            if (phase == WIFI_DOWN) {
+                voice_touch_down(&app->voice_touch_state, voice, x, y);
+            } else if (phase == WIFI_UP) {
+                voice_button button = voice_touch_up(&app->voice_touch_state, voice, x, y);
+                handle_voice_button(app, button, now);
+            }
+        } else if (phase == WIFI_DOWN) {
+            comic_view view = current_comic_view(app, now);
+            app->wake_touch = view.screen == COMIC_NIGHT;
+            app->last_activity = now;
+            app->comic_pressed = app->wake_touch ? COMIC_HIT_NONE : comic_view_hit(&view, x, y);
+        } else if (phase == WIFI_UP) {
+            comic_view view = current_comic_view(app, now);
+            comic_hit hit = comic_view_hit(&view, x, y);
+            if (!app->wake_touch && hit == app->comic_pressed) {
+                handle_comic_button(app, hit, now);
+            }
+            app->comic_pressed = COMIC_HIT_NONE;
+            app->wake_touch = 0;
         }
     } else if (screen == SCREEN_WIFI) {
+        if (phase == WIFI_DOWN) {
+            app->last_activity = now;
+        }
         wifi_action action;
         wifi_setup_touch(&app->setup, phase, x, y, &action);
         dispatch(app, &action, now);
     } else if (phase == WIFI_DOWN) {
+        app->last_activity = now;
         app->pressed_screen = screen;
         app->pressed = screen == SCREEN_IDLE && idle_view_hit(x, y) ? PRESS_WIFI : PRESS_NONE;
         if (screen == SCREEN_PAIR) {
@@ -304,7 +396,10 @@ static pair_view_error view_error(pair_event_error error)
 static void draw_screen(ui_canvas *canvas, const app_state *app, uint64_t now, unsigned tick)
 {
     screen_choice screen = screen_policy_choose(&app->screen, app->setup_visible, now);
-    if (voice_visible(app, screen)) {
+    if (voice_visible(app, screen) && !test_visible(app)) {
+        comic_view view = current_comic_view(app, now);
+        comic_view_draw(canvas, &view, now - app->page_at);
+    } else if (voice_visible(app, screen)) {
         voice_view view = {0};
         view.screen = current_voice_screen(app);
         view.level = audio_level();
@@ -376,6 +471,10 @@ static int bound_at_boot(void)
 static void initialize_app(app_state *app, uint64_t now)
 {
     app->muted = boot_muted;
+    app->last_activity = now;
+    app->page_at = now;
+    (void)board_clock_text(app->clock_text, sizeof app->clock_text,
+                           app->date_text, sizeof app->date_text);
     app->volume = 70;
     (void)store_load_volume(&app->volume);
     audio_set_volume(app->volume);
@@ -443,6 +542,15 @@ static int update_voice(app_state *app, uint64_t now)
     }
     uint32_t previous = app->voice_info.change;
     nova_service_get(&app->voice_info);
+    if (strcmp(app->reply, app->voice_info.reply)) {
+        memcpy(app->reply, app->voice_info.reply, sizeof app->reply);
+        app->page = 0;
+        app->page_at = now;
+    }
+    memcpy(app->transcript, app->voice_info.transcript, sizeof app->transcript);
+    if (app->voice_info.voice_state != NOVA_VOICE_IDLE) {
+        app->last_activity = now;
+    }
     if (!app->voice_seen || previous != app->voice_info.change) {
         app->voice_seen = 1;
         app->notice_at = now;
@@ -454,8 +562,7 @@ static int update_voice(app_state *app, uint64_t now)
         app->voice_info.transcript[0] != 0, app->voice_info.reply[0] != 0, app->muted);
     int temporary = app->voice_info.link_state == NOVA_LINK_CONNECTED &&
         app->voice_info.voice_state == NOVA_VOICE_IDLE &&
-        (app->voice_info.voice_reason == NOVA_VOICE_REASON_NOTHING_HEARD ||
-         app->voice_status.screen == VOICE_ERROR);
+        app->voice_status.text && (!app->muted || app->voice_status.screen == VOICE_ERROR);
     if (temporary && now - app->notice_at >= 4000) {
         if (!app->notice_hidden) {
             app->notice_hidden = 1;
@@ -513,6 +620,11 @@ static void ui_task(void *arg)
     int last_y = -1;
     int64_t animation_at = esp_timer_get_time();
     int64_t heap_at = animation_at;
+    uint64_t comic_before = 0;
+    uint64_t comic_frame_at = 0;
+    unsigned frames = 0;
+    uint64_t max_draw_us = 0;
+    comic_screen previous_comic = COMIC_OFFLINE;
     screen_choice last_screen = SCREEN_WIFI;
     audio_test_state last_test = AUDIO_TEST_IDLE;
     uint64_t error_at = 0;
@@ -563,14 +675,31 @@ static void ui_task(void *arg)
             last_test = test;
         }
         if (test == AUDIO_TEST_ERROR && now - error_at >= 4000) audio_test_clear_error();
+        char clock_text[6] = {0};
+        char date_text[64] = {0};
+        int clock_valid = board_clock_text(clock_text, sizeof clock_text, date_text,
+                                           sizeof date_text);
+        if (clock_valid != app.clock_valid || strcmp(clock_text, app.clock_text) ||
+            strcmp(date_text, app.date_text)) {
+            app.clock_valid = clock_valid;
+            memcpy(app.clock_text, clock_text, sizeof clock_text);
+            memcpy(app.date_text, date_text, sizeof date_text);
+            dirty = 1;
+        }
         screen_choice current = screen_policy_choose(&app.screen, app.setup_visible, now);
+        int comic_visible = voice_visible(&app, current) && !test_visible(&app);
+        comic_view comic = current_comic_view(&app, now);
+        if (comic_visible && comic.screen != previous_comic) {
+            dirty = 1;
+        }
+        previous_comic = comic.screen;
         if (current != last_screen) dirty = 1;
         last_screen = current;
         if (now_us - animation_at >= 125000) {
             animation_at = now_us;
             tick++;
             if ((current_voice_screen(&app) == VOICE_LISTENING &&
-                 voice_visible(&app, current)) ||
+                 voice_visible(&app, current) && test_visible(&app)) ||
                 (current == SCREEN_WIFI && (app.setup.screen == WIFI_SEARCHING ||
                                              app.setup.screen == WIFI_CONNECTING)) ||
                 (current == SCREEN_PAIR &&
@@ -581,15 +710,56 @@ static void ui_task(void *arg)
         }
         if (now_us - heap_at >= 60000000) {
             heap_at = now_us;
-            ESP_LOGI(TAG, "free internal=%u PSRAM=%u",
-                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            ESP_LOGI(TAG, "comic frames=%u max_ms=%u", frames,
+                     (unsigned)((max_draw_us + 999) / 1000));
+            frames = 0;
+            max_draw_us = 0;
         }
         if (dirty) {
+            int64_t started = esp_timer_get_time();
             draw_screen(&canvas, &app, now, tick);
             error = panel_flush(&canvas);
-            if (error != ESP_OK) ESP_LOGE(TAG, "Panel flush failed: %s", esp_err_to_name(error));
+            if (error != ESP_OK) {
+                ESP_LOGE(TAG, "Panel flush failed: %s", esp_err_to_name(error));
+            }
+            if (comic_visible) {
+                frames++;
+                uint64_t elapsed = (uint64_t)(esp_timer_get_time() - started);
+                if (elapsed > max_draw_us) {
+                    max_draw_us = elapsed;
+                }
+                comic_before = now - app.page_at;
+                comic_frame_at = now;
+            }
             dirty = 0;
+        } else if (comic_visible && now - comic_frame_at >= 83) {
+            int64_t started = esp_timer_get_time();
+            uint64_t comic_now = now - app.page_at;
+            int changed = comic_view_animate(&canvas, &comic, comic_before, comic_now);
+            comic_before = comic_now;
+            comic_frame_at = now;
+            if (changed) {
+                if (comic.screen == COMIC_LISTENING || comic.screen == COMIC_FOLLOW_UP) {
+                    canvas.clip_left = 220;
+                    canvas.clip_top = 140;
+                    canvas.clip_right = 280;
+                    canvas.clip_bottom = 200;
+                    comic_view_draw(&canvas, &comic, comic_now);
+                    canvas.clip_left = 0;
+                    canvas.clip_top = 0;
+                    canvas.clip_right = 320;
+                    canvas.clip_bottom = 480;
+                }
+                error = panel_flush(&canvas);
+                if (error != ESP_OK) {
+                    ESP_LOGE(TAG, "Panel flush failed: %s", esp_err_to_name(error));
+                }
+                frames++;
+                uint64_t elapsed = (uint64_t)(esp_timer_get_time() - started);
+                if (elapsed > max_draw_us) {
+                    max_draw_us = elapsed;
+                }
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(15));
     }

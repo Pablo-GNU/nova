@@ -6,7 +6,7 @@
 #include "nova/link.h"
 #include "nova/voice.h"
 
-#define NOVA_SERVICE_TEXT_SIZE 257
+#define NOVA_SERVICE_TEXT_SIZE NOVA_TEXT_SIZE
 
 typedef struct {
     nova_link_state link_state;
@@ -15,6 +15,7 @@ typedef struct {
     nova_voice_reason voice_reason;
     int muted;
     int follow_up;
+    unsigned level;
     char transcript[NOVA_SERVICE_TEXT_SIZE];
     char reply[NOVA_SERVICE_TEXT_SIZE];
     uint32_t change;

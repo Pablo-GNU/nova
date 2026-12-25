@@ -1,5 +1,6 @@
 #include "nova_service.h"
 
+#include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,7 @@ static SemaphoreHandle_t snapshot_lock;
 static nova_service_info snapshot;
 static nova_service_info published;
 static TaskHandle_t task;
+static atomic_uint mic_level;
 static atomic_int network_up;
 static atomic_int mute_requested;
 static atomic_int pause_requested;
@@ -131,6 +133,20 @@ static void played(void *ctx, uint32_t stream, int ok)
 static void samples(void *ctx, const int16_t *data, size_t count)
 {
     (void)ctx;
+    uint64_t energy = 0;
+    for (size_t i = 0; i < count; i++) {
+        int32_t sample = data[i];
+        energy += (uint64_t)(sample * sample);
+    }
+    unsigned level = count ? (unsigned)(sqrt((double)energy / count) * 100.0 / 8192.0) : 0;
+    if (level > 100) {
+        level = 100;
+    }
+    unsigned previous = atomic_load(&mic_level);
+    if (level < previous) {
+        level = (previous * 7 + level) / 8;
+    }
+    atomic_store(&mic_level, level);
     nova_voice_mic(voice, data, count);
 }
 
@@ -443,4 +459,5 @@ void nova_service_get(nova_service_info *out)
     xSemaphoreTake(snapshot_lock, portMAX_DELAY);
     *out = snapshot;
     xSemaphoreGive(snapshot_lock);
+    out->level = atomic_load(&mic_level);
 }
