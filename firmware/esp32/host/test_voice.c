@@ -1181,6 +1181,9 @@ typedef struct {
     unsigned ends;
     int capture_all;
     int mic;
+    int track_streams;
+    int server_wait;
+    int server_open;
     size_t count;
     int16_t samples[320];
     uint32_t stream;
@@ -1198,7 +1201,11 @@ static void start_speaker(void *ctx, uint32_t stream)
 
 static void speaker_mic(void *ctx, int on)
 {
-    ((speaker_fixture *)ctx)->mic = on;
+    speaker_fixture *fixture = ctx;
+    if (on) {
+        assert(fixture->mic == 0);
+    }
+    fixture->mic = on;
 }
 
 static void play_speaker(void *ctx, const int16_t *samples, size_t count)
@@ -1230,6 +1237,9 @@ static int speaker_send(void *ctx, int type, const uint8_t *data, size_t len)
     speaker_fixture *fixture = ctx;
     char message[1025];
     if (type == 2) {
+        if (fixture->track_streams && len > 1 && (data[1] & 1)) {
+            fixture->server_open = 0;
+        }
         return 0;
     }
     assert(type == 1);
@@ -1244,6 +1254,9 @@ static int speaker_send(void *ctx, int type, const uint8_t *data, size_t len)
         fixture->events[fixture->events_len++] = 'V';
     }
     if (strstr(message, "control.listen.cancel")) {
+        if (fixture->track_streams) {
+            fixture->server_open = 0;
+        }
         const char *id = strstr(message, "\"stream_id\":");
         assert(id != NULL);
         assert(sscanf(id, "\"stream_id\":%u", &fixture->last_listen_cancel_stream) == 1);
@@ -1266,6 +1279,10 @@ static int speaker_send(void *ctx, int type, const uint8_t *data, size_t len)
         fixture->events[fixture->events_len++] = 'D';
     }
     if (strstr(message, "control.listen.start")) {
+        if (fixture->track_streams) {
+            assert(!fixture->server_open);
+            fixture->server_wait = 1;
+        }
         fixture->events[fixture->events_len++] = 'L';
     }
     return 0;
@@ -2941,8 +2958,486 @@ static void test_cancelled_listen_closes_turn(void)
     assert(failed == 0);
 }
 
+static void test_mute_and_external_start(void)
+{
+    speaker_fixture fixture = {0};
+    nova_voice *voice = overlap_connected(&fixture);
+    nova_voice_mute(voice, 1);
+    assert(nova_voice_status(voice)->muted == 1);
+    nova_voice_press(voice);
+    assert(nova_voice_start(voice) == 0);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(fixture.mic == 0);
+    nova_voice_connected(voice, 0);
+    nova_voice_connected(voice, 1);
+    assert(nova_voice_status(voice)->muted == 1);
+    nova_voice_mute(voice, 0);
+    assert(nova_voice_start(voice) == 1);
+    assert(nova_voice_start(voice) == 0);
+    nova_voice_tick(voice);
+    overlap_message(voice, overlap_accept);
+    assert(fixture.mic == 1);
+    nova_voice_mute(voice, 1);
+    assert(fixture.mic == 0);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    nova_voice_mute(voice, 0);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    nova_voice_free(voice);
+}
+
+static void test_mute_late_accept_and_speech(void)
+{
+    speaker_fixture fixture = {0};
+    nova_voice *voice = overlap_connected(&fixture);
+    nova_voice_press(voice);
+    nova_voice_mute(voice, 1);
+    overlap_message(voice, overlap_accept);
+    assert(fixture.mic == 0);
+    nova_voice_tick(voice);
+    assert(fixture.last_listen_cancel_stream == 9);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    overlap_message(voice, overlap_notice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_SPEAKING);
+    nova_voice_press(voice);
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(fixture.mic == 0);
+    nova_voice_free(voice);
+}
+
+static const char follow_queued[] =
+    "{\"v\":1,\"id\":\"q\",\"node\":\"core\",\"ref\":\"voice-9\","
+    "\"type\":\"control.turn.event\",\"payload\":{\"turn_id\":42,"
+    "\"origin\":\"test\",\"kind\":\"queued\"}}";
+static const char follow_final[] =
+    "{\"v\":1,\"id\":\"f\",\"node\":\"core\",\"ref\":null,"
+    "\"type\":\"control.turn.event\",\"payload\":{\"turn_id\":42,"
+    "\"origin\":\"test\",\"kind\":\"final\",\"text\":\"answer\"}}";
+static const char follow_speak[] =
+    "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+    "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":42,"
+    "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"answer\"}}";
+
+static void finish_follow_reply(nova_voice *voice)
+{
+    static const uint8_t frame[] = {1, 1, 0, 0, 0, 22, 0, 0, 0, 0, 1, 0};
+    overlap_message(voice, follow_queued);
+    overlap_message(voice, follow_speak);
+    nova_voice_message(voice, 2, frame, sizeof(frame));
+    overlap_message(voice, follow_final);
+    overlap_message(voice, overlap_notice_end);
+    nova_voice_played(voice, 22, 1);
+}
+
+static void test_follow_boundary(void)
+{
+    speaker_fixture fixture = {0};
+    nova_voice *voice = overlap_open_turn(&fixture);
+    nova_voice_follow_up(voice, 1);
+    finish_follow_reply(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    fake_ticks += 299;
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    ++fake_ticks;
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_LISTENING);
+    assert(nova_voice_status(voice)->follow_up == 1);
+    overlap_message(voice, overlap_accept);
+    nova_voice_end(voice, 0);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_NONE);
+    assert(nova_voice_status(voice)->follow_up == 0);
+    nova_voice_free(voice);
+}
+
+static void test_external_start_send_failure(void)
+{
+    speaker_fixture fixture = {0};
+    nova_voice *voice = overlap_connected(&fixture);
+    fixture.fail_at = fixture.sends + 1;
+    assert(nova_voice_start(voice) == 1);
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_CORE_ERROR);
+    nova_voice_free(voice);
+}
+
+static void test_follow_limit(void)
+{
+    speaker_fixture fixture = {0};
+    nova_voice *voice = overlap_open_turn(&fixture);
+    nova_voice_follow_up(voice, 1);
+    for (unsigned i = 0; i < 11; ++i) {
+        fixture.events_len = 0;
+        finish_follow_reply(voice);
+        assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+        fake_ticks += 300;
+        nova_voice_tick(voice);
+        if (i == 10) {
+            assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+            break;
+        }
+        assert(nova_voice_status(voice)->state == NOVA_VOICE_LISTENING);
+        assert(nova_voice_status(voice)->follow_up == 1);
+        overlap_message(voice, overlap_accept);
+        nova_voice_end(voice, 1);
+    }
+    nova_voice_press(voice);
+    overlap_message(voice, overlap_accept);
+    nova_voice_end(voice, 1);
+    fixture.events_len = 0;
+    finish_follow_reply(voice);
+    fake_ticks += 300;
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->follow_up == 1);
+    nova_voice_free(voice);
+}
+
+static void test_follow_wait_cancel(void)
+{
+    static const char error[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":\"voice-9\","
+        "\"type\":\"error\",\"payload\":{\"code\":\"internal\",\"message\":\"x\","
+        "\"ref\":\"voice-9\"}}";
+    for (int action = 0; action < 7; ++action) {
+        speaker_fixture fixture = {0};
+        nova_voice *voice = overlap_open_turn(&fixture);
+        nova_voice_follow_up(voice, 1);
+        finish_follow_reply(voice);
+        if (action == 0) {
+            fixture.events_len = 0;
+            nova_voice_press(voice);
+            assert(fixture.events_len == 1 && fixture.events[0] == 'L');
+            assert(nova_voice_status(voice)->state == NOVA_VOICE_LISTENING);
+        } else if (action == 1) {
+            nova_voice_mute(voice, 1);
+        } else if (action == 2) {
+            nova_voice_connected(voice, 0);
+        } else if (action == 3) {
+            overlap_message(voice, overlap_notice);
+        } else if (action == 4) {
+            nova_voice_follow_up(voice, 0);
+        } else if (action == 5) {
+            overlap_message(voice, error);
+        } else {
+            fixture.fail_at = fixture.sends + 1;
+            nova_voice_tick(voice);
+            assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_CORE_ERROR);
+        }
+        fake_ticks += 300;
+        unsigned before = fixture.sends;
+        nova_voice_tick(voice);
+        assert(fixture.sends <= before + 1);
+        if (action != 0) {
+            assert(nova_voice_status(voice)->state != NOVA_VOICE_LISTENING);
+        } else {
+            assert(nova_voice_status(voice)->follow_up == 0);
+            for (size_t i = 1; i < fixture.events_len; ++i) {
+                assert(fixture.events[i] != 'L');
+            }
+        }
+        nova_voice_free(voice);
+    }
+}
+
+static void test_follow_press_cancellation(void)
+{
+    for (int mode = 0; mode < 3; ++mode) {
+        speaker_fixture fixture = {0};
+        nova_voice *voice = overlap_connected(&fixture);
+        nova_voice_follow_up(voice, 1);
+        nova_voice_press(voice);
+        overlap_message(voice, overlap_accept);
+        if (mode > 0) {
+            nova_voice_end(voice, 1);
+        }
+        if (mode == 2) {
+            overlap_message(voice, follow_queued);
+            overlap_message(voice, follow_speak);
+        }
+        nova_voice_press(voice);
+        nova_voice_tick(voice);
+        fake_ticks += 300;
+        nova_voice_tick(voice);
+        assert(nova_voice_status(voice)->follow_up == 0);
+        if (mode != 2) {
+            assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+        }
+        nova_voice_free(voice);
+    }
+}
+
+static void test_follow_final_after_playback(void)
+{
+    static const uint8_t frame[] = {1, 1, 0, 0, 0, 22, 0, 0, 0, 0, 1, 0};
+    speaker_fixture fixture = {0};
+    nova_voice *voice = overlap_open_turn(&fixture);
+    nova_voice_follow_up(voice, 1);
+    overlap_message(voice, follow_queued);
+    overlap_message(voice, follow_speak);
+    nova_voice_message(voice, 2, frame, sizeof(frame));
+    overlap_message(voice, overlap_notice_end);
+    nova_voice_played(voice, 22, 1);
+    fake_ticks += 500;
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
+    overlap_message(voice, follow_final);
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    fake_ticks += 299;
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    ++fake_ticks;
+    int before = changed_count;
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->follow_up == 1);
+    assert(changed_count > before);
+    before = changed_count;
+    nova_voice_press(voice);
+    assert(nova_voice_status(voice)->follow_up == 0);
+    assert(changed_count > before);
+    nova_voice_free(voice);
+}
+
+static void test_follow_silence(void)
+{
+    static const char reject[] =
+        "{\"v\":1,\"id\":\"r\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.listen.reject\",\"payload\":{\"reason\":\"busy\"}}";
+    static const char empty[] =
+        "{\"v\":1,\"id\":\"t\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.transcript\",\"payload\":{\"stream_id\":9,"
+        "\"text\":\"\",\"final\":true}}";
+    for (int mode = 0; mode < 2; ++mode) {
+        speaker_fixture fixture = {0};
+        nova_voice *voice = overlap_open_turn(&fixture);
+        nova_voice_follow_up(voice, 1);
+        finish_follow_reply(voice);
+        fake_ticks += 300;
+        nova_voice_tick(voice);
+        if (mode == 0) {
+            overlap_message(voice, reject);
+        } else {
+            overlap_message(voice, overlap_accept);
+            nova_voice_end(voice, 1);
+            overlap_message(voice, empty);
+            fake_ticks += 3000;
+            nova_voice_tick(voice);
+        }
+        assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+        assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_NONE);
+        assert(nova_voice_status(voice)->follow_up == 0);
+        nova_voice_free(voice);
+    }
+}
+
+static void test_external_start_no_effect(void)
+{
+    speaker_fixture fixture = {0};
+    nova_voice *voice = overlap_connected(&fixture);
+    nova_voice_mute(voice, 1);
+    nova_voice_info before = *nova_voice_status(voice);
+    int changes = changed_count;
+    unsigned sends = fixture.sends;
+    assert(nova_voice_start(voice) == 0);
+    assert(memcmp(&before, nova_voice_status(voice), sizeof(before)) == 0);
+    assert(changed_count == changes);
+    assert(fixture.sends == sends);
+    nova_voice_mute(voice, 0);
+    assert(nova_voice_start(voice) == 1);
+    before = *nova_voice_status(voice);
+    changes = changed_count;
+    sends = fixture.sends;
+    assert(nova_voice_start(voice) == 0);
+    assert(memcmp(&before, nova_voice_status(voice), sizeof(before)) == 0);
+    assert(changed_count == changes);
+    assert(fixture.sends == sends);
+    nova_voice_free(voice);
+}
+
+static void test_mute_during_work(void)
+{
+    speaker_fixture fixture = {0};
+    nova_voice *voice = overlap_open_turn(&fixture);
+    nova_voice_mute(voice, 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
+    overlap_message(voice, follow_speak);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_SPEAKING);
+    assert(fixture.stops == 0);
+    nova_voice_press(voice);
+    assert(fixture.stops == 1);
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(fixture.mic == 0);
+    nova_voice_free(voice);
+
+    speaker_fixture speaking = {0};
+    voice = overlap_open_turn(&speaking);
+    overlap_message(voice, follow_speak);
+    int before = changed_count;
+    nova_voice_mute(voice, 1);
+    assert(changed_count > before);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_SPEAKING);
+    assert(speaking.stops == 0);
+    nova_voice_free(voice);
+
+    speaker_fixture pending = {0};
+    voice = overlap_connected(&pending);
+    overlap_message(voice, overlap_notice);
+    nova_voice_press(voice);
+    nova_voice_mute(voice, 1);
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(pending.mic == 0);
+    nova_voice_mute(voice, 0);
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    nova_voice_free(voice);
+}
+
+static void test_follow_no_speech_or_failure(void)
+{
+    static const char cancelled[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22,"
+        "\"reason\":\"cancelled\"}}";
+    static const char error[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":\"voice-9\","
+        "\"type\":\"error\",\"payload\":{\"code\":\"internal\",\"message\":\"x\","
+        "\"ref\":\"voice-9\"}}";
+    static const char other_turn[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":43,"
+        "\"stream_id\":22,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"other\"}}";
+    static const uint8_t frame[] = {1, 1, 0, 0, 0, 22, 0, 0, 0, 0, 1, 0};
+    for (int mode = 0; mode < 8; ++mode) {
+        speaker_fixture fixture = {0};
+        nova_voice *voice = overlap_open_turn(&fixture);
+        nova_voice_follow_up(voice, 1);
+        if (mode == 0) {
+            overlap_message(voice, overlap_notice);
+            overlap_message(voice, overlap_notice_end);
+            nova_voice_played(voice, 22, 1);
+        } else if (mode == 1) {
+            overlap_message(voice, follow_queued);
+            overlap_message(voice, follow_speak);
+            overlap_message(voice, follow_final);
+            overlap_message(voice, overlap_notice_end);
+            nova_voice_played(voice, 22, 1);
+        } else if (mode == 2) {
+            overlap_message(voice, follow_queued);
+            overlap_message(voice, follow_speak);
+            nova_voice_played(voice, 22, 0);
+        } else if (mode == 3) {
+            overlap_message(voice, follow_queued);
+            overlap_message(voice, follow_final);
+            fake_ticks += 10000;
+            nova_voice_tick(voice);
+        } else if (mode == 4) {
+            overlap_message(voice, follow_queued);
+            overlap_message(voice, follow_speak);
+            overlap_message(voice, cancelled);
+        } else if (mode == 5) {
+            overlap_message(voice, error);
+        } else if (mode == 6) {
+            fake_ticks += 60000;
+            nova_voice_tick(voice);
+        } else {
+            overlap_message(voice, follow_queued);
+            overlap_message(voice, other_turn);
+            nova_voice_message(voice, 2, frame, sizeof(frame));
+            overlap_message(voice, follow_final);
+            overlap_message(voice, overlap_notice_end);
+            nova_voice_played(voice, 22, 1);
+        }
+        fake_ticks += 500;
+        nova_voice_tick(voice);
+        assert(nova_voice_status(voice)->state != NOVA_VOICE_LISTENING);
+        assert(fixture.mic == 0);
+        nova_voice_free(voice);
+    }
+}
+
+static void test_random_follow_mute(void)
+{
+    static const uint8_t frame[] = {1, 1, 0, 0, 0, 22, 0, 0, 0, 0, 1, 0};
+    speaker_fixture fixture = {0};
+    nova_voice *voice = overlap_connected(&fixture);
+    fixture.track_streams = 1;
+    uint32_t random = 0x19a45b31u;
+    for (unsigned i = 0; i < 200000; ++i) {
+        random = random * 1664525u + 1013904223u;
+        fixture.events_len = 0;
+        fake_ticks += (random >> 16) % 400;
+        switch ((random >> 24) % 20) {
+        case 0: nova_voice_press(voice); break;
+        case 1: (void)nova_voice_start(voice); break;
+        case 2: nova_voice_mute(voice, 1); break;
+        case 3: nova_voice_mute(voice, 0); break;
+        case 4: nova_voice_follow_up(voice, 1); break;
+        case 5: nova_voice_follow_up(voice, 0); break;
+        case 6:
+            if (fixture.server_wait && !fixture.server_open) {
+                fixture.server_wait = 0;
+                fixture.server_open = 1;
+                overlap_message(voice, overlap_accept);
+            }
+            break;
+        case 7: overlap_message(voice, follow_speak); break;
+        case 8: overlap_message(voice, overlap_notice_end); break;
+        case 9: nova_voice_played(voice, 22, 1); break;
+        case 10: nova_voice_end(voice, 1); break;
+        case 11: nova_voice_end(voice, 0); break;
+        case 12:
+            nova_voice_connected(voice, 0);
+            fixture.server_wait = 0;
+            fixture.server_open = 0;
+            break;
+        case 13:
+            nova_voice_connected(voice, 1);
+            fixture.server_wait = 0;
+            fixture.server_open = 0;
+            break;
+        case 14: overlap_message(voice, follow_queued); break;
+        case 15: overlap_message(voice, follow_final); break;
+        case 16: nova_voice_message(voice, 2, frame, sizeof(frame)); break;
+        case 17: nova_voice_played(voice, 22, 0); break;
+        case 18: overlap_message(voice, overlap_notice); break;
+        default: nova_voice_tick(voice); break;
+        }
+        const nova_voice_info *info = nova_voice_status(voice);
+        assert(!info->muted || !fixture.mic);
+        assert(!fixture.mic || info->state == NOVA_VOICE_LISTENING);
+        assert(!fixture.mic || fixture.server_open);
+    }
+    nova_voice_follow_up(voice, 0);
+    nova_voice_mute(voice, 1);
+    for (int i = 0; i < 4; ++i) {
+        fake_ticks += 200000;
+        fixture.events_len = 0;
+        nova_voice_tick(voice);
+    }
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE ||
+        nova_voice_status(voice)->state == NOVA_VOICE_OFFLINE);
+    assert(fixture.mic == 0);
+    nova_voice_free(voice);
+}
+
 int main(void)
 {
+    test_external_start_no_effect();
+    test_mute_during_work();
+    test_follow_no_speech_or_failure();
+    test_follow_limit();
+    test_follow_wait_cancel();
+    test_follow_press_cancellation();
+    test_follow_final_after_playback();
+    test_follow_silence();
+    test_random_follow_mute();
+    test_follow_boundary();
+    test_external_start_send_failure();
+    test_mute_and_external_start();
+    test_mute_late_accept_and_speech();
     assert(nova_voice_new(NULL) == NULL);
     int sends = 0;
     nova_voice_config config = {0};

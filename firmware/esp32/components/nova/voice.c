@@ -12,6 +12,13 @@ struct nova_voice {
     nova_voice_info info;
     int cancel_on_accept;
     int restart;
+    int pending_start;
+    int follow_enabled;
+    int follow_wait;
+    unsigned follow_count;
+    uint64_t follow_started;
+    int follow_turn;
+    int speak_has_audio;
     int recording;
     uint32_t stream_id;
     uint32_t speak_id;
@@ -65,6 +72,12 @@ static void set_state(nova_voice *voice, nova_voice_state state, nova_voice_reas
     }
     voice->info.state = state;
     voice->info.reason = reason;
+    if (state != NOVA_VOICE_IDLE || reason != NOVA_VOICE_REASON_NONE) {
+        voice->follow_wait = 0;
+    }
+    if (state != NOVA_VOICE_LISTENING) {
+        voice->info.follow_up = 0;
+    }
     voice->config.changed(voice->config.ctx);
 }
 
@@ -167,6 +180,10 @@ void nova_voice_connected(nova_voice *voice, int up)
     }
     voice->cancel_on_accept = 0;
     voice->restart = 0;
+    voice->pending_start = 0;
+    voice->follow_wait = 0;
+    voice->follow_count = 0;
+    voice->follow_turn = 0;
     voice->pending_cancel = 0;
     voice->pending_speak_cancel = 0;
     voice->pending_speak_done = 0;
@@ -224,8 +241,43 @@ static void interrupt_for_listen(nova_voice *voice)
         voice->pending_speak_cancel = voice->speak_id;
     }
     voice->drain_id = 0;
-    voice->restart = 1;
+    voice->restart = !voice->info.muted;
     set_state(voice, NOVA_VOICE_IDLE, NOVA_VOICE_REASON_NONE);
+}
+
+static void prepare_listen(nova_voice *voice)
+{
+    voice->info.transcript[0] = 0;
+    voice->info.reply[0] = 0;
+    voice->stream_id = 0;
+    voice->turn_open = 0;
+    voice->notice_final_wait = 0;
+    voice->pending_turn_error = 0;
+    voice->turn_finished = 0;
+    voice->empty_transcript = 0;
+    voice->final_transcript = 0;
+    voice->turn_identified = 0;
+    voice->has_turn_id = 0;
+    voice->turn_id = 0;
+    voice->dismissed_turn = 0;
+}
+
+static void begin_listen(nova_voice *voice, int follow)
+{
+    voice->restart = 0;
+    voice->follow_turn = 0;
+    prepare_listen(voice);
+    if (send_control(voice, SEND_START, 0)) {
+        set_state(voice, voice->info.state, NOVA_VOICE_REASON_CORE_ERROR);
+        return;
+    }
+    voice->follow_turn = follow;
+    voice->info.follow_up = follow;
+    if (follow) {
+        ++voice->follow_count;
+    }
+    set_state(voice, NOVA_VOICE_LISTENING, NOVA_VOICE_REASON_NONE);
+    voice->accept_started = voice->config.ticks_ms(voice->config.ctx);
 }
 
 void nova_voice_press(nova_voice *voice)
@@ -233,6 +285,8 @@ void nova_voice_press(nova_voice *voice)
     if (!voice) {
         return;
     }
+    voice->follow_wait = 0;
+    voice->follow_count = 0;
     if (voice->info.state == NOVA_VOICE_SPEAKING) {
         interrupt_for_listen(voice);
         return;
@@ -255,10 +309,14 @@ void nova_voice_press(nova_voice *voice)
     }
     if (voice->info.state == NOVA_VOICE_LISTENING) {
         set_state(voice, NOVA_VOICE_IDLE, voice->info.reason);
+        if (voice->pending_start) {
+            voice->pending_start = 0;
+            return;
+        }
         voice->cancel_on_accept = 1;
         return;
     }
-    if (voice->info.state != NOVA_VOICE_IDLE) {
+    if (voice->info.state != NOVA_VOICE_IDLE || voice->info.muted) {
         return;
     }
     if (voice->restart || voice->cancel_on_accept || voice->pending_cancel ||
@@ -266,30 +324,55 @@ void nova_voice_press(nova_voice *voice)
         voice->restart = 1;
         return;
     }
-    voice->restart = 0;
-    voice->info.transcript[0] = 0;
-    voice->info.reply[0] = 0;
-    voice->stream_id = 0;
-    voice->turn_open = 0;
-    voice->notice_final_wait = 0;
-    voice->pending_turn_error = 0;
-    voice->turn_finished = 0;
-    voice->empty_transcript = 0;
-    voice->final_transcript = 0;
-    voice->turn_identified = 0;
-    voice->has_turn_id = 0;
-    voice->turn_id = 0;
-    voice->dismissed_turn = 0;
-    if (send_control(voice, SEND_START, 0)) {
-        set_state(voice, voice->info.state, NOVA_VOICE_REASON_CORE_ERROR);
+    begin_listen(voice, 0);
+}
+
+int nova_voice_start(nova_voice *voice)
+{
+    if (!voice || voice->info.muted || voice->info.state != NOVA_VOICE_IDLE ||
+        voice->restart || voice->cancel_on_accept || voice->pending_cancel ||
+        voice->pending_speak_cancel) {
+        return 0;
+    }
+    voice->follow_wait = 0;
+    voice->follow_count = 0;
+    voice->follow_turn = 0;
+    voice->pending_start = 1;
+    prepare_listen(voice);
+    set_state(voice, NOVA_VOICE_LISTENING, NOVA_VOICE_REASON_NONE);
+    return 1;
+}
+
+void nova_voice_mute(nova_voice *voice, int on)
+{
+    if (!voice || voice->info.muted == !!on) {
         return;
     }
-    set_state(voice, NOVA_VOICE_LISTENING, NOVA_VOICE_REASON_NONE);
-    voice->accept_started = voice->config.ticks_ms(voice->config.ctx);
+    voice->info.muted = !!on;
+    if (on) {
+        voice->follow_wait = 0;
+        voice->restart = 0;
+        if (voice->info.state == NOVA_VOICE_LISTENING) {
+            nova_voice_press(voice);
+        }
+    }
+    voice->config.changed(voice->config.ctx);
+}
+
+void nova_voice_follow_up(nova_voice *voice, int on)
+{
+    if (!voice) {
+        return;
+    }
+    voice->follow_enabled = !!on;
+    if (!on) {
+        voice->follow_wait = 0;
+    }
 }
 
 static void handle_speak_start(nova_voice *voice, const nova_msg_t *parsed)
 {
+    voice->follow_wait = 0;
     if (voice->info.state == NOVA_VOICE_LISTENING ||
         (voice->dismissed_turn && parsed->data.speak_start.turn_id &&
         (!voice->dismissed_turn_known ||
@@ -326,6 +409,7 @@ static void handle_speak_start(nova_voice *voice, const nova_msg_t *parsed)
     voice->speak_ended = 0;
     voice->speak_received_end = 0;
     voice->speak_drained = 0;
+    voice->speak_has_audio = 0;
     voice->speak_progress_ms = voice->config.ticks_ms(voice->config.ctx);
     voice->speak_drain_ms = 0;
     nova_stream_init(&voice->speak_frames, voice->speak_id);
@@ -354,6 +438,13 @@ static void speech_drained(nova_voice *voice)
         set_state(voice, NOVA_VOICE_THINKING, NOVA_VOICE_REASON_NONE);
     } else {
         set_state(voice, NOVA_VOICE_IDLE, NOVA_VOICE_REASON_NONE);
+        if (voice->follow_enabled && !voice->info.muted && voice->speak_turn_id &&
+            voice->has_turn_id && voice->turn_id == voice->speak_turn_id &&
+            voice->speak_received_end && voice->speak_drained && voice->speak_has_audio &&
+            voice->follow_count < 10) {
+            voice->follow_wait = 1;
+            voice->follow_started = voice->config.ticks_ms(voice->config.ctx);
+        }
     }
 }
 
@@ -423,6 +514,7 @@ static void handle_speak_frame(nova_voice *voice, const uint8_t *data, size_t le
     }
     voice->speak_progress_ms = voice->config.ticks_ms(voice->config.ctx);
     if (frame.payload_len) {
+        voice->speak_has_audio = 1;
         voice->config.play(voice->config.ctx, voice->speak_samples, frame.payload_len / 2);
     }
     if (frame.last) {
@@ -462,6 +554,16 @@ static void handle_error(nova_voice *voice, const nova_msg_t *parsed)
         !strcmp(cancel_ref, voice->speak_cancel_request))) {
         return;
     }
+    if (voice->follow_wait && voice->info.state == NOVA_VOICE_IDLE) {
+        char ref[32];
+        snprintf(ref, sizeof(ref), "voice-%" PRIu32, voice->stream_id);
+        if ((voice->request_id[0] && !strcmp(cancel_ref, voice->request_id)) ||
+            (voice->stream_id && !strcmp(cancel_ref, ref))) {
+            voice->follow_wait = 0;
+            set_state(voice, NOVA_VOICE_IDLE, NOVA_VOICE_REASON_CORE_ERROR);
+            return;
+        }
+    }
     if (parsed->kind == NOVA_MSG_ERROR &&
         (voice->info.state == NOVA_VOICE_LISTENING ||
         voice->info.state == NOVA_VOICE_THINKING ||
@@ -490,7 +592,8 @@ static void handle_listen_reject(nova_voice *voice, const nova_msg_t *parsed)
         int cancelled = voice->cancel_on_accept;
         voice->cancel_on_accept = 0;
         if (!cancelled) {
-            set_state(voice, NOVA_VOICE_IDLE, NOVA_VOICE_REASON_REJECTED);
+            set_state(voice, NOVA_VOICE_IDLE, voice->follow_turn ?
+                NOVA_VOICE_REASON_NONE : NOVA_VOICE_REASON_REJECTED);
         }
         return;
     }
@@ -653,13 +756,17 @@ static void handle_listen_accept(nova_voice *voice, const nova_msg_t *parsed)
     if (parsed->kind != NOVA_MSG_LISTEN_ACCEPT) {
         return;
     }
+    if (voice->pending_start) {
+        voice->pending_cancel = parsed->data.listen_accept.stream_id;
+        return;
+    }
     if ((parsed->has_ref && strcmp(parsed->ref, voice->request_id)) ||
         (!voice->cancel_on_accept &&
         (voice->info.state != NOVA_VOICE_LISTENING || voice->recording))) {
         voice->pending_cancel = parsed->data.listen_accept.stream_id;
         return;
     }
-    if (voice->cancel_on_accept) {
+    if (voice->cancel_on_accept || voice->info.muted) {
         voice->cancel_on_accept = 0;
         voice->pending_cancel = parsed->data.listen_accept.stream_id;
         return;
@@ -770,7 +877,7 @@ void nova_voice_end(nova_voice *voice, int heard)
     }
     int result = send_control(voice, SEND_CANCEL, voice->stream_id);
     set_state(voice, NOVA_VOICE_IDLE, result ? NOVA_VOICE_REASON_CORE_ERROR :
-        NOVA_VOICE_REASON_NOTHING_HEARD);
+        voice->follow_turn ? NOVA_VOICE_REASON_NONE : NOVA_VOICE_REASON_NOTHING_HEARD);
 }
 
 void nova_voice_played(nova_voice *voice, uint32_t stream, int finished)
@@ -870,6 +977,20 @@ void nova_voice_tick(nova_voice *voice)
         return;
     }
     tick_speech(voice);
+    if (voice->follow_enabled && voice->info.state == NOVA_VOICE_THINKING &&
+        voice->turn_finished && !voice->turn_open && voice->speak_drained &&
+        voice->speak_received_end && voice->speak_turn_id && voice->has_turn_id &&
+        voice->speak_turn_id == voice->turn_id && voice->speak_has_audio) {
+        speech_drained(voice);
+    }
+    if (voice->pending_start) {
+        voice->pending_start = 0;
+        if (send_control(voice, SEND_START, 0)) {
+            set_state(voice, NOVA_VOICE_IDLE, NOVA_VOICE_REASON_CORE_ERROR);
+        } else {
+            voice->accept_started = voice->config.ticks_ms(voice->config.ctx);
+        }
+    }
     if (!voice->recording &&
         (voice->info.state == NOVA_VOICE_LISTENING || voice->cancel_on_accept) &&
         voice->config.ticks_ms(voice->config.ctx) - voice->accept_started >= 10000) {
@@ -886,7 +1007,8 @@ void nova_voice_tick(nova_voice *voice)
     if (voice->info.state == NOVA_VOICE_THINKING &&
         voice->config.ticks_ms(voice->config.ctx) - voice->thinking_started >=
         voice->thinking_limit) {
-        nova_voice_reason reason = voice->empty_transcript ? NOVA_VOICE_REASON_NOTHING_HEARD :
+        nova_voice_reason reason = voice->empty_transcript ? (voice->follow_turn ?
+            NOVA_VOICE_REASON_NONE : NOVA_VOICE_REASON_NOTHING_HEARD) :
             voice->turn_finished ? NOVA_VOICE_REASON_NONE : NOVA_VOICE_REASON_TIMEOUT;
         voice->turn_open = 0;
         set_state(voice, NOVA_VOICE_IDLE, reason);
@@ -900,6 +1022,12 @@ void nova_voice_tick(nova_voice *voice)
         flush_slot(voice, SEND_SPEAK_CANCEL, &voice->pending_speak_cancel) ||
         flush_slot(voice, SEND_SPEAK_DONE, &voice->pending_speak_done)) {
         return;
+    }
+    if (voice->follow_wait && voice->follow_enabled && !voice->info.muted &&
+        voice->info.state == NOVA_VOICE_IDLE && voice->info.reason == NOVA_VOICE_REASON_NONE &&
+        voice->config.ticks_ms(voice->config.ctx) - voice->follow_started >= 300) {
+        voice->follow_wait = 0;
+        begin_listen(voice, 1);
     }
     if (voice->restart && !voice->cancel_on_accept &&
         !voice->pending_cancel && !voice->pending_speak_cancel) {
