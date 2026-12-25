@@ -36,29 +36,12 @@ fn unhex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
 
-async fn line(rx: &mut mpsc::UnboundedReceiver<String>, seconds: u64) -> Result<String, Error> {
-    Ok(timeout(Duration::from_secs(seconds), rx.recv()).await?
-        .ok_or("peer stdout closed")?)
-}
-
-async fn state(rx: &mut mpsc::UnboundedReceiver<String>, wanted: &str) -> Result<(), Error> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let value = timeout(deadline.saturating_duration_since(Instant::now()), rx.recv())
-            .await?.ok_or("peer stdout closed")?;
-        println!("{value}");
-        if value.starts_with(wanted) {
-            return Ok(());
-        }
-    }
-}
-
-async fn speech() -> Result<(u16, Arc<Mutex<Vec<u8>>>, Vec<u8>), Error> {
+async fn speech() -> Result<(u16, Arc<Mutex<Vec<Vec<u8>>>>, Vec<u8>), Error> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let received = Arc::new(Mutex::new(Vec::new()));
     let recorded = received.clone();
-    let pcm: Vec<u8> = (0..16000i32)
+    let pcm: Vec<u8> = (0..64000i32)
         .flat_map(|i| ((i % 200 - 100) as i16).to_le_bytes())
         .collect();
     let sent = pcm.clone();
@@ -87,22 +70,26 @@ async fn speech() -> Result<(u16, Arc<Mutex<Vec<u8>>>, Vec<u8>), Error> {
                     match event["type"].as_str().unwrap_or("") {
                         "audio-chunk" => audio.extend_from_slice(&payload),
                         "audio-stop" => {
-                            *recorded.lock().unwrap() = audio;
+                            recorded.lock().unwrap().push(audio);
                             let _ = write.write_all(
                                 b"{\"type\":\"transcript\",\"data\":{\"text\":\"hello\"}}\n"
                             ).await;
                             break;
                         }
                         "synthesize" => {
-                            let _ = write.write_all(
-                                b"{\"type\":\"audio-start\",\"data\":{\"rate\":16000,\"width\":2,\"channels\":1}}\n"
-                            ).await;
-                            let header = format!(
-                                "{{\"type\":\"audio-chunk\",\"payload_length\":{}}}\n",
-                                sent.len()
-                            );
-                            let _ = write.write_all(header.as_bytes()).await;
-                            let _ = write.write_all(&sent).await;
+                            let start = serde_json::json!({
+                                "type":"audio-start",
+                                "data":{"rate":16000,"width":2,"channels":1}
+                            });
+                            let _ = write.write_all(format!("{start}\n").as_bytes()).await;
+                            for chunk in sent.chunks(6400) {
+                                let header = format!(
+                                    "{{\"type\":\"audio-chunk\",\"payload_length\":{}}}\n",
+                                    chunk.len()
+                                );
+                                let _ = write.write_all(header.as_bytes()).await;
+                                let _ = write.write_all(chunk).await;
+                            }
                             let _ = write.write_all(b"{\"type\":\"audio-stop\"}\n").await;
                             break;
                         }
@@ -117,6 +104,215 @@ async fn speech() -> Result<(u16, Arc<Mutex<Vec<u8>>>, Vec<u8>), Error> {
 
 fn hash(bytes: &[u8]) -> u32 {
     bytes.iter().fold(2166136261u32, |h, b| (h ^ u32::from(*b)).wrapping_mul(16777619))
+}
+
+struct Harness {
+    peer: Peer,
+    rx: mpsc::UnboundedReceiver<String>,
+    server: serve::ServeHandle,
+    _tmp: tempfile::TempDir,
+    recorded: Arc<Mutex<Vec<Vec<u8>>>>,
+    pcm: Vec<u8>,
+    recent: std::collections::VecDeque<String>,
+    stopped: Option<u32>,
+}
+
+impl Harness {
+    fn command(&mut self, command: &str) -> Result<(), Error> {
+        writeln!(self.peer.0.stdin.as_mut().ok_or("peer stdin closed")?, "{command}")?;
+        Ok(())
+    }
+
+    async fn next(&mut self, deadline: Instant, waiting: &str) -> Result<String, Error> {
+        let value = timeout(deadline.saturating_duration_since(Instant::now()), self.rx.recv())
+            .await
+            .map_err(|_| format!("timed out waiting for {waiting}; recent: {:?}", self.recent))?
+            .ok_or_else(|| {
+                format!("peer closed while waiting for {waiting}; recent: {:?}", self.recent)
+            })?;
+        println!("{value}");
+        self.recent.push_back(value.clone());
+        if self.recent.len() > 25 {
+            self.recent.pop_front();
+        }
+        if let Some(id) = self.stopped {
+            if value.starts_with(&format!("play {id} ")) {
+                return Err(format!("interrupted stream drained: {value}").into());
+            }
+        }
+        Ok(value)
+    }
+
+    async fn wait(&mut self, wanted: &str, seconds: u64) -> Result<String, Error> {
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        loop {
+            let value = self.next(deadline, wanted).await?;
+            if value.starts_with(wanted) {
+                return Ok(value);
+            }
+        }
+    }
+
+    fn requests(&self) -> usize {
+        self.recorded.lock().unwrap().len()
+    }
+
+    async fn full_turn(&mut self, already_listening: bool) -> Result<(), Error> {
+        if !already_listening {
+            self.command("press")?;
+            self.wait("voice 2 0", 10).await?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut thinking = false;
+        let mut transcript = false;
+        let mut reply = false;
+        let mut speaking = false;
+        let mut mic = None;
+        let mut play = None;
+        loop {
+            let value = self.next(deadline, "full turn IDLE and audio").await?;
+            if value == "voice 3 0" {
+                thinking = true;
+            }
+            if value == "transcript hello" {
+                if !thinking {
+                    return Err("transcript before THINKING".into());
+                }
+                transcript = true;
+            }
+            if value == "reply All done." {
+                if !transcript {
+                    return Err("reply before transcript".into());
+                }
+                reply = true;
+            }
+            if value == "voice 4 0" {
+                if !thinking {
+                    return Err("SPEAKING before THINKING".into());
+                }
+                speaking = true;
+            }
+            let fields: Vec<_> = value.split_whitespace().collect();
+            if fields.first() == Some(&"mic") && fields.len() == 3 {
+                mic = Some((fields[1].parse::<usize>()?, fields[2].parse::<u32>()?));
+            }
+            if fields.first() == Some(&"play") && fields.len() == 4 {
+                play = Some((fields[2].parse::<usize>()?, fields[3].parse::<u32>()?));
+            }
+            if value == "voice 1 0" {
+                break;
+            }
+        }
+        if !(thinking && transcript && reply && speaking) {
+            return Err(format!("missing full-turn events; recent: {:?}", self.recent).into());
+        }
+        let recorded = self.recorded.lock().unwrap();
+        let input = recorded.last().ok_or("no STT request")?;
+        let input = if input.starts_with(b"RIFF") { &input[44..] } else { &input[..] };
+        if mic != Some((input.len() / 2, hash(input))) {
+            return Err(format!("microphone mismatch: {mic:?}, {} {}", input.len() / 2,
+                hash(input)).into());
+        }
+        if play != Some((self.pcm.len() / 2, hash(&self.pcm))) {
+            return Err(format!("playback mismatch: {play:?}, {} {}", self.pcm.len() / 2,
+                hash(&self.pcm)).into());
+        }
+        Ok(())
+    }
+
+    async fn silence(&mut self) -> Result<(), Error> {
+        println!("scenario 2");
+        let before = self.requests();
+        self.command("mic silence")?;
+        self.command("press")?;
+        self.wait("voice 2 0", 10).await?;
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(9);
+        let mut mic_off = false;
+        loop {
+            let value = self.next(deadline, "silence microphone off and NOTHING_HEARD").await?;
+            if value == "voice 3 0" || value.starts_with("transcript ") {
+                return Err(format!("unexpected silence event: {value}").into());
+            }
+            if value.starts_with("mic ") && value != "mic on" && value != "mic 500ms" {
+                let samples: usize = value.split_whitespace().nth(1).ok_or("mic count")?.parse()?;
+                if !(94400..=97600).contains(&samples) {
+                    return Err(format!("silence duration unexpected: {samples} samples").into());
+                }
+                mic_off = true;
+            }
+            if value == "voice 1 2" {
+                break;
+            }
+        }
+        if !mic_off || self.requests() != before {
+            return Err("silence did not stop microphone or issued STT".into());
+        }
+        self.command("mic speech")?;
+        self.full_turn(false).await?;
+        if self.requests() != before + 1 {
+            return Err("silence produced an unexpected STT request".into());
+        }
+        Ok(())
+    }
+
+    async fn interrupt(&mut self) -> Result<(), Error> {
+        println!("scenario 3");
+        self.command("press")?;
+        self.wait("voice 2 0", 10).await?;
+        self.wait("voice 4 0", 15).await?;
+        let progress = self.wait("progress ", 10).await?;
+        let id: u32 = progress.split_whitespace().nth(1).ok_or("progress stream")?.parse()?;
+        let when = Instant::now();
+        self.command("press")?;
+        let deadline = when + Duration::from_millis(200);
+        let stop = loop {
+            let value = self.next(deadline, "player stop after interrupt").await?;
+            if value.starts_with("stop ") {
+                break value;
+            }
+        };
+        let fields: Vec<_> = stop.split_whitespace().collect();
+        let stopped_id: u32 = fields[1].parse()?;
+        let played: usize = fields[2].parse()?;
+        if stopped_id != id || !(8000..64000).contains(&played) {
+            return Err(format!("bad interruption: {stop}").into());
+        }
+        self.stopped = Some(id);
+        self.wait("voice 2 0", 10).await?;
+        self.full_turn(true).await
+    }
+
+    async fn cancel_recording(&mut self) -> Result<(), Error> {
+        println!("scenario 4");
+        let before = self.requests();
+        self.command("press")?;
+        self.wait("voice 2 0", 10).await?;
+        self.wait("mic 500ms", 10).await?;
+        self.command("press")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stopped = false;
+        loop {
+            let value = self.next(deadline, "recording cancel and IDLE").await?;
+            if value == "voice 3 0" || value.starts_with("transcript ") {
+                return Err(format!("unexpected cancel event: {value}").into());
+            }
+            if value.starts_with("mic ") && value != "mic on" && value != "mic 500ms" {
+                stopped = true;
+            }
+            if value == "voice 1 0" {
+                break;
+            }
+        }
+        if !stopped || self.requests() != before {
+            return Err("cancel failed to stop microphone or sent STT".into());
+        }
+        self.full_turn(false).await?;
+        if self.requests() != before + 1 {
+            return Err("cancel produced an unexpected STT request".into());
+        }
+        Ok(())
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -143,7 +339,7 @@ async fn main() -> Result<(), Error> {
     tokio::spawn(async move {
         let (read, mut write) = tokio::io::split(fake);
         let mut lines = tokio::io::BufReader::new(read).lines();
-        if let Ok(Some(line)) = lines.next_line().await {
+        while let Ok(Some(line)) = lines.next_line().await {
             let prompt: serde_json::Value = serde_json::from_str(&line).unwrap();
             for event in [
                 serde_json::json!({"type":"response","id":prompt["id"],"success":true,
@@ -176,7 +372,9 @@ async fn main() -> Result<(), Error> {
             }
         }
     });
-    let identity = line(&mut rx, 30).await?;
+    let identity = timeout(Duration::from_secs(30), rx.recv()).await
+        .map_err(|_| "timed out waiting for peer identity; no lines seen")?
+        .ok_or("peer stdout closed waiting for identity")?;
     let (fp, csr) = identity.split_once('|').ok_or("missing fingerprint and CSR")?;
     let cert = ca.issue_client(&unhex(csr), "esp-test", nova_pki::Role::Control, now())?;
     store.insert_node(&Node {
@@ -192,74 +390,20 @@ async fn main() -> Result<(), Error> {
     })?;
     writeln!(peer.0.stdin.as_mut().unwrap(), "{}|{}|{}|good", server.local_addr.port(),
         hex(ca.cert_der()), hex(&cert.der))?;
-    state(&mut rx, "voice 1 0").await?;
-    writeln!(peer.0.stdin.as_mut().unwrap(), "press")?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut listening = false;
-    let mut thinking = false;
-    let mut transcript = false;
-    let mut reply = false;
-    let mut speaking = false;
-    let mut mic = None;
-    let mut play = None;
-    loop {
-        let value = timeout(deadline.saturating_duration_since(Instant::now()), rx.recv())
-            .await.map_err(|_| "timed out waiting for full voice turn")?
-            .ok_or("peer stdout closed during voice turn")?;
-        println!("{value}");
-        if value == "voice 2 0" {
-            listening = true;
-        }
-        if value == "voice 3 0" {
-            if !listening {
-                return Err("THINKING before LISTENING".into());
-            }
-            thinking = true;
-        }
-        if value == "transcript hello" {
-            if !thinking {
-                return Err("transcript before THINKING".into());
-            }
-            transcript = true;
-        }
-        if value == "reply All done." {
-            if !transcript {
-                return Err("reply before transcript".into());
-            }
-            reply = true;
-        }
-        if value == "voice 4 0" {
-            if !thinking {
-                return Err("SPEAKING before THINKING".into());
-            }
-            speaking = true;
-        }
-        let fields: Vec<_> = value.split_whitespace().collect();
-        if fields.first() == Some(&"mic") && fields.len() == 3 {
-            mic = Some((fields[1].parse::<usize>()?, fields[2].parse::<u32>()?));
-        }
-        if fields.first() == Some(&"play") && fields.len() == 4 {
-            play = Some((fields[2].parse::<usize>()?, fields[3].parse::<u32>()?));
-        }
-        if value == "voice 1 0" {
-            break;
-        }
-    }
-    if !(listening && thinking && transcript && reply && speaking) {
-        return Err("missing expected voice states or text".into());
-    }
-    let input = recorded.lock().unwrap().clone();
-    let input = if input.starts_with(b"RIFF") { &input[44..] } else { &input[..] };
-    if mic != Some((input.len() / 2, hash(input))) {
-        return Err(format!("microphone mismatch: {mic:?}, {} {}", input.len() / 2,
-            hash(input)).into());
-    }
-    if play != Some((pcm.len() / 2, hash(&pcm))) {
-        return Err(format!("playback mismatch: {play:?}, {} {}", pcm.len() / 2,
-            hash(&pcm)).into());
-    }
-    writeln!(peer.0.stdin.as_mut().unwrap(), "quit")?;
-    server.shutdown().await;
-    println!("voice interop passed in {:?}", started.elapsed());
+
+
+    let mut harness = Harness {
+        peer, rx, server, _tmp: tmp, recorded, pcm,
+        recent: std::collections::VecDeque::new(), stopped: None,
+    };
+    harness.wait("voice 1 0", 30).await?;
+    println!("scenario 1");
+    harness.full_turn(false).await?;
+    harness.silence().await?;
+    harness.interrupt().await?;
+    harness.cancel_recording().await?;
+    harness.command("quit")?;
+    harness.server.shutdown().await;
+    println!("voice interop scenarios 1-4 passed in {:?}", started.elapsed());
     Ok(())
 }

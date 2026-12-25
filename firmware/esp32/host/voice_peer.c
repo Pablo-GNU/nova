@@ -92,6 +92,14 @@ static void wipe(void *ptr, size_t len)
 }
 
 typedef struct {
+    uint32_t id;
+    size_t count;
+    size_t remaining;
+    uint32_t hash;
+    int ended;
+} playback;
+
+typedef struct {
     socket_io socket;
     WC_RNG rng;
     nova_link_credentials credentials;
@@ -105,12 +113,12 @@ typedef struct {
     unsigned blocks;
     size_t mic_count;
     uint32_t mic_hash;
-    uint32_t play_stream;
-    size_t play_count;
-    size_t queued;
-    uint32_t play_hash;
+    int silence;
+    int active_silence;
+    playback streams[2];
+    size_t stream_count;
     uint64_t play_next;
-    int play_ended;
+    int failed;
     char transcript[NOVA_TEXT_SIZE];
     char reply[NOVA_TEXT_SIZE];
 } context;
@@ -223,11 +231,14 @@ static void voice_mic(void *ctx, int on)
     if (on) {
         nova_endpoint_reset(&c->endpoint);
         c->random_state = 1;
+        c->active_silence = c->silence;
         c->blocks = 0;
         c->mic_count = 0;
         c->mic_hash = 2166136261u;
         c->mic_next = ticks(NULL) + 20;
         c->mic_on = 1;
+        puts("mic on");
+        fflush(stdout);
     } else if (c->mic_on) {
         c->mic_on = 0;
         printf("mic %zu %u\n", c->mic_count, c->mic_hash);
@@ -238,32 +249,49 @@ static void voice_mic(void *ctx, int on)
 static void play_start(void *ctx, uint32_t stream)
 {
     context *c = ctx;
-    c->play_stream = stream;
-    c->play_count = 0;
-    c->queued = 0;
-    c->play_hash = 2166136261u;
-    c->play_next = ticks(NULL) + 20;
-    c->play_ended = 0;
+    if (c->stream_count == 2) {
+        c->failed = 1;
+        return;
+    }
+    playback *p = &c->streams[c->stream_count++];
+    *p = (playback){.id = stream, .hash = 2166136261u};
+    if (c->stream_count == 1) {
+        c->play_next = ticks(NULL) + 20;
+    }
 }
 
 static void play_samples(void *ctx, const int16_t *samples, size_t count)
 {
     context *c = ctx;
-    c->play_count += count;
-    c->queued += count;
-    c->play_hash = hash_samples(c->play_hash, samples, count);
+    if (!c->stream_count) {
+        c->failed = 1;
+        return;
+    }
+    playback *p = &c->streams[c->stream_count - 1];
+    p->count += count;
+    p->remaining += count;
+    p->hash = hash_samples(p->hash, samples, count);
 }
 
 static void play_end(void *ctx)
 {
-    ((context *)ctx)->play_ended = 1;
+    context *c = ctx;
+    if (!c->stream_count) {
+        c->failed = 1;
+        return;
+    }
+    c->streams[c->stream_count - 1].ended = 1;
 }
 
 static void play_stop(void *ctx)
 {
     context *c = ctx;
-    c->queued = 0;
-    c->play_ended = 0;
+    for (size_t i = 0; i < c->stream_count; i++) {
+        playback *p = &c->streams[i];
+        printf("stop %u %zu\n", p->id, p->count - p->remaining);
+    }
+    fflush(stdout);
+    c->stream_count = 0;
 }
 
 static void changed(void *ctx)
@@ -292,12 +320,16 @@ static void message(void *ctx, nova_ws_type type, const uint8_t *data, size_t le
     if (strcmp(c->transcript, info->transcript)) {
         nova_link_reply_ok(c->link);
         snprintf(c->transcript, sizeof(c->transcript), "%s", info->transcript);
-        printf("transcript %s\n", c->transcript);
+        if (c->transcript[0]) {
+            printf("transcript %s\n", c->transcript);
+        }
     }
     if (strcmp(c->reply, info->reply)) {
         nova_link_reply_ok(c->link);
         snprintf(c->reply, sizeof(c->reply), "%s", info->reply);
-        printf("reply %s\n", c->reply);
+        if (c->reply[0]) {
+            printf("reply %s\n", c->reply);
+        }
     }
     fflush(stdout);
 }
@@ -317,7 +349,7 @@ static void audio_step(context *c)
         c->mic_next += 20;
         for (size_t i = 0; i < 320; i++) {
             int value = noise(c) * 25 / 32768;
-            if (c->blocks < 75) {
+            if (!c->active_silence && c->blocks < 75) {
                 value += (int)((int64_t)noise(c) * 240 * envelope[c->blocks % 10] /
                     3276800);
             }
@@ -327,20 +359,33 @@ static void audio_step(context *c)
         c->mic_count += 320;
         c->mic_hash = hash_samples(c->mic_hash, samples, 320);
         nova_voice_mic(c->voice, samples, 320);
+        if (c->mic_count == 8000) {
+            puts("mic 500ms");
+            fflush(stdout);
+        }
         nova_endpoint_result result = nova_endpoint_feed(&c->endpoint, samples, 320);
         if (result != NOVA_ENDPOINT_CONTINUE) {
             nova_voice_end(c->voice, result == NOVA_ENDPOINT_HEARD);
         }
     }
-    if (current >= c->play_next && c->queued) {
+    if (c->stream_count && current >= c->play_next) {
+        playback *p = &c->streams[0];
         c->play_next = current + 20;
-        c->queued -= c->queued < 320 ? c->queued : 320;
+        size_t before = p->count - p->remaining;
+        p->remaining -= p->remaining < 320 ? p->remaining : 320;
+        size_t after = p->count - p->remaining;
+        if (before < 8000 && after >= 8000) {
+            printf("progress %u %zu\n", p->id, after);
+            fflush(stdout);
+        }
     }
-    if (c->play_ended && !c->queued) {
-        c->play_ended = 0;
-        printf("play %u %zu %u\n", c->play_stream, c->play_count, c->play_hash);
+    if (c->stream_count && c->streams[0].ended && !c->streams[0].remaining) {
+        playback p = c->streams[0];
+        c->stream_count--;
+        c->streams[0] = c->streams[1];
+        printf("play %u %zu %u\n", p.id, p.count, p.hash);
         fflush(stdout);
-        nova_voice_played(c->voice, c->play_stream, 1);
+        nova_voice_played(c->voice, p.id, 1);
     }
 }
 
@@ -360,6 +405,7 @@ int main(void)
     int previous_state = -1;
     int previous_reason = -1;
     int was_connected = 0;
+    setvbuf(stdin, NULL, _IONBF, 0);
     if (wolfSSL_Init() != WOLFSSL_SUCCESS || wc_InitRng(&c.rng) != 0) {
         goto done;
     }
@@ -421,6 +467,9 @@ int main(void)
         }
         nova_voice_tick(c.voice);
         audio_step(&c);
+        if (c.failed) {
+            goto done;
+        }
         if (state != previous_state || (int)reason != previous_reason) {
             printf("state %d reason %d\n", state, reason);
             fflush(stdout);
@@ -434,6 +483,12 @@ int main(void)
             }
             if (!strcmp(line, "press\n")) {
                 nova_voice_press(c.voice);
+            }
+            if (!strcmp(line, "mic silence\n")) {
+                c.silence = 1;
+            }
+            if (!strcmp(line, "mic speech\n")) {
+                c.silence = 0;
             }
             if (!strncmp(line, "cert|", 5)) {
                 uint8_t replacement[sizeof(cert)];
