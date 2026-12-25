@@ -5,6 +5,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "clock.h"
 #include "crypto_lock.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -19,6 +20,7 @@
 #include "nova_net.h"
 #include "renewal.h"
 #include "speech_total.h"
+#include "store.h"
 #include "wake_service.h"
 
 static nova_link *link;
@@ -34,6 +36,15 @@ static atomic_int style_failed;
 static int style_known;
 static int style_gentleman;
 static nova_msg_t style_message;
+static nova_quiet_config quiet;
+static nova_quiet_config quiet_next;
+static uint64_t quiet_stored_revision;
+static int quiet_stored;
+static int quiet_snapshot;
+static int quiet_value;
+static atomic_int quiet_pending;
+static atomic_int quiet_connected;
+static atomic_int quiet_failed;
 static atomic_int network_up;
 static atomic_int mute_requested;
 static atomic_bool wake_requested;
@@ -171,15 +182,33 @@ static void message(void *ctx, nova_ws_type type, const uint8_t *data, size_t le
     if (renewal_message(type, data, length)) {
         return;
     }
-    if (type == NOVA_WS_TEXT && length <= 512 &&
-        nova_parse((const char *)data, length, &style_message) == 0 &&
-        (style_message.kind == NOVA_MSG_STYLE_RESULT ||
-         style_message.kind == NOVA_MSG_STYLE_CHANGED)) {
-        if (style_message.data.style.avatar != NOVA_STYLE_UNKNOWN) {
-            style_gentleman = style_message.data.style.avatar == NOVA_STYLE_GENTLEMAN;
-            style_known = 1;
+    if (type == NOVA_WS_TEXT && length <= 262144 &&
+        nova_parse((const char *)data, length, &style_message) == 0) {
+        if (style_message.kind == NOVA_MSG_STYLE_RESULT ||
+            style_message.kind == NOVA_MSG_STYLE_CHANGED) {
+            if (style_message.data.style.avatar != NOVA_STYLE_UNKNOWN) {
+                style_gentleman = style_message.data.style.avatar == NOVA_STYLE_GENTLEMAN;
+                style_known = 1;
+            }
+            return;
         }
-        return;
+        if (style_message.kind == NOVA_MSG_QUIET_RESULT ||
+            style_message.kind == NOVA_MSG_QUIET_CHANGED) {
+            if (style_message.kind == NOVA_MSG_QUIET_RESULT && !style_message.data.quiet.ok) {
+                atomic_store(&quiet_failed, 1);
+            }
+            if (style_message.data.quiet.has_snapshot &&
+                nova_quiet_from_message(&quiet_next, (const char *)data, length, node_id) == 0) {
+                quiet = quiet_next;
+                quiet_snapshot = 1;
+                if ((!quiet_stored || quiet.revision != quiet_stored_revision) &&
+                    store_save_quiet(&quiet)) {
+                    quiet_stored = 1;
+                    quiet_stored_revision = quiet.revision;
+                }
+            }
+            return;
+        }
     }
     if (suppress_audio && !pause_delivery) {
         return;
@@ -223,6 +252,9 @@ static void publish(nova_link_state state, nova_link_reason reason)
     next.gentleman = style_gentleman;
     next.style_known = style_known;
     next.style_failed = atomic_load(&style_failed);
+    next.quiet = quiet_value;
+    next.quiet_supported = atomic_load(&quiet_connected);
+    next.quiet_failed = atomic_load(&quiet_failed);
     copy_text(next.transcript, sizeof(next.transcript), info->transcript);
     copy_text(next.reply, sizeof(next.reply), info->reply);
     uint32_t played = 0;
@@ -244,9 +276,14 @@ static void publish(nova_link_state state, nova_link_reason reason)
         published.follow_up != next.follow_up || published.notice != next.notice;
     int changed = link_changed || voice_changed_state ||
         published.gentleman != next.gentleman || published.style_known != next.style_known ||
-        published.style_failed != next.style_failed ||
+        published.style_failed != next.style_failed || published.quiet != next.quiet ||
+        published.quiet_supported != next.quiet_supported ||
+        published.quiet_failed != next.quiet_failed ||
         strcmp(published.transcript, next.transcript) || strcmp(published.reply, next.reply);
     next.change = published.change + (changed ? 1 : 0);
+    if (published.quiet != next.quiet) {
+        ESP_LOGI("nova-service", "quiet=%d", next.quiet);
+    }
     published = next;
     xSemaphoreTake(snapshot_lock, portMAX_DELAY);
     snapshot = next;
@@ -278,6 +315,23 @@ static int send_style(int set, int gentleman)
     return nova_link_send(link, NOVA_WS_TEXT, (const uint8_t *)buffer, (size_t)length);
 }
 
+static int send_quiet(int set, int on)
+{
+    nova_env_t env = {0};
+    env.now_ms = wall_ms(NULL);
+    env.node = node_id;
+    if (random_bytes(NULL, env.random, sizeof(env.random))) {
+        return -1;
+    }
+    char buffer[512];
+    int length = set ? nova_build_quiet_set(buffer, sizeof(buffer), &env, on != 0) :
+        nova_build_quiet_get(buffer, sizeof(buffer), &env);
+    if (length < 0) {
+        return -1;
+    }
+    return nova_link_send(link, NOVA_WS_TEXT, (const uint8_t *)buffer, (size_t)length);
+}
+
 static void service_task(void *arg)
 {
     (void)arg;
@@ -287,6 +341,10 @@ static void service_task(void *arg)
         vTaskDeleteWithCaps(NULL);
         return;
     }
+    quiet_stored = store_load_quiet(&quiet);
+    quiet_stored_revision = quiet.revision;
+    uint64_t last_quiet = 0;
+    int quiet_evaluated = 0;
     int connected = 0;
     int voice_online = 0;
     int pausing = 0;
@@ -357,17 +415,44 @@ static void service_task(void *arg)
         nova_link_state link_state = nova_link_status(link, &reason, NULL, NULL);
         int now_connected = link_state == NOVA_LINK_CONNECTED;
         int style_ready = now_connected && nova_link_accepted_minor(link) >= 14;
+        int quiet_ready = now_connected && nova_link_accepted_minor(link) >= 15;
         atomic_store(&style_connected, style_ready);
+        atomic_store(&quiet_connected, quiet_ready);
         if (now_connected && !connected) {
             nova_net_connected();
             if (style_ready) {
                 (void)send_style(0, 0);
             }
+            if (quiet_ready) {
+                (void)send_quiet(0, 0);
+            }
+        }
+        if (!now_connected) {
+            quiet_snapshot = 0;
         }
         connected = now_connected;
         int requested_style = atomic_exchange(&style_pending, 0);
         if (requested_style && (!style_ready || send_style(1, requested_style == 2))) {
             atomic_store(&style_failed, 1);
+        }
+        int requested_quiet = atomic_exchange(&quiet_pending, 0);
+        if (requested_quiet && (!quiet_ready || send_quiet(1, requested_quiet == 2))) {
+            atomic_store(&quiet_failed, 1);
+        }
+        uint64_t quiet_tick = ticks_ms(NULL);
+        if (!quiet_evaluated || quiet_tick - last_quiet >= 1000) {
+            quiet_evaluated = 1;
+            last_quiet = quiet_tick;
+            time_t current = time(NULL);
+            struct tm local;
+            if (board_clock_valid() && localtime_r(&current, &local)) {
+                int weekday = local.tm_wday == 0 ? 7 : local.tm_wday;
+                int minute = local.tm_hour * 60 + local.tm_min;
+                quiet_value = nova_quiet_now(&quiet, quiet_ready && quiet_snapshot,
+                                             weekday, minute, (uint64_t)current * 1000);
+            } else {
+                quiet_value = quiet.manual_on;
+            }
         }
         crypto_session_set(connected);
         if (pause_delivery && (!connected || ticks_ms(NULL) - pause_started >= 1000)) {
@@ -549,6 +634,17 @@ void nova_service_set_style(int gentleman)
         return;
     }
     atomic_store(&style_pending, gentleman ? 2 : 1);
+}
+
+void nova_service_set_quiet(int on)
+{
+    atomic_store(&quiet_failed, 0);
+    if (!atomic_load(&quiet_connected)) {
+        atomic_store(&quiet_pending, 0);
+        atomic_store(&quiet_failed, 1);
+        return;
+    }
+    atomic_store(&quiet_pending, on ? 2 : 1);
 }
 
 void nova_service_mute(int on)

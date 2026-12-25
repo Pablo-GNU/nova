@@ -138,6 +138,44 @@ int store_save_style(int gentleman)
     return error == ESP_OK;
 }
 
+int store_load_quiet(nova_quiet_config *config)
+{
+    static uint8_t blob[NOVA_QUIET_ENCODED_MAX];
+    if (!available || !config) {
+        return 0;
+    }
+    nvs_handle_t handle;
+    if (nvs_open("ui", NVS_READONLY, &handle) != ESP_OK) {
+        return 0;
+    }
+    size_t length = sizeof(blob);
+    esp_err_t error = nvs_get_blob(handle, "quiet", blob, &length);
+    nvs_close(handle);
+    return error == ESP_OK && nova_quiet_decode(config, blob, length) == 0;
+}
+
+int store_save_quiet(const nova_quiet_config *config)
+{
+    static uint8_t blob[NOVA_QUIET_ENCODED_MAX];
+    if (!available || !config) {
+        return 0;
+    }
+    int length = nova_quiet_encode(config, blob, sizeof(blob));
+    if (length < 0) {
+        return 0;
+    }
+    nvs_handle_t handle;
+    if (nvs_open("ui", NVS_READWRITE, &handle) != ESP_OK) {
+        return 0;
+    }
+    esp_err_t error = nvs_set_blob(handle, "quiet", blob, (size_t)length);
+    if (error == ESP_OK) {
+        error = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return error == ESP_OK;
+}
+
 int store_save(const wifi_credentials *credentials)
 {
     uint8_t blob[WIFI_CREDENTIAL_BLOB_SIZE] = {0};

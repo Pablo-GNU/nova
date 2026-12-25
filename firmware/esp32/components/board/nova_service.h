@@ -19,6 +19,9 @@ typedef struct {
     int gentleman;
     int style_known;
     int style_failed;
+    int quiet;
+    int quiet_supported;
+    int quiet_failed;
     unsigned level;
     char transcript[NOVA_SERVICE_TEXT_SIZE];
     char reply[NOVA_SERVICE_TEXT_SIZE];
@@ -35,6 +38,7 @@ void nova_service_press(void);
 void nova_service_wake(void);
 void nova_service_mute(int on);
 void nova_service_set_style(int gentleman);
+void nova_service_set_quiet(int on);
 void nova_service_pause(int on);
 int nova_service_paused(void);
 void nova_service_get(nova_service_info *out);
