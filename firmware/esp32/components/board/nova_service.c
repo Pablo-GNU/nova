@@ -1,4 +1,5 @@
 #include "nova_service.h"
+#include "nova_service_wants.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -182,7 +183,7 @@ static void message(void *ctx, nova_ws_type type, const uint8_t *data, size_t le
     if (renewal_message(type, data, length)) {
         return;
     }
-    if (type == NOVA_WS_TEXT && length <= 262144 &&
+    if (type == NOVA_WS_TEXT && length <= 262144 && nova_service_wants(data, length) &&
         nova_parse((const char *)data, length, &style_message) == 0) {
         if (style_message.kind == NOVA_MSG_STYLE_RESULT ||
             style_message.kind == NOVA_MSG_STYLE_CHANGED) {

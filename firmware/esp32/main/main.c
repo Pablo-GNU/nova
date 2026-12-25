@@ -380,6 +380,12 @@ static void handle_touch(app_state *app, wifi_touch_phase phase, int x, int y, u
                 } else {
                     app->voice_info.style_failed = 1;
                 }
+            } else if (hit == SETTINGS_HIT_QUIET) {
+                if (service_started) {
+                    nova_service_set_quiet(!app->voice_info.quiet);
+                } else {
+                    app->voice_info.quiet_failed = 1;
+                }
             }
         }
     } else if (voice_visible(app, screen)) {
@@ -448,6 +454,9 @@ static void draw_screen(ui_canvas *canvas, const app_state *app, uint64_t now, u
         view.network_name = app->network_name;
         view.gentleman = app->gentleman;
         view.style_failed = app->voice_info.style_failed;
+        view.quiet = app->voice_info.quiet;
+        view.quiet_supported = app->voice_info.quiet_supported;
+        view.quiet_failed = app->voice_info.quiet_failed;
         view.pressed = app->settings_pressed;
         settings_view_draw(canvas, &view);
     } else if (voice_visible(app, screen) && !test_visible(app)) {
@@ -608,6 +617,7 @@ static int update_voice(app_state *app, uint64_t now)
     uint32_t previous = app->voice_info.change;
     nova_voice_state previous_voice = app->voice_info.voice_state;
     nova_service_get(&app->voice_info);
+    app->quiet = app->voice_info.quiet;
     if (app->settings_visible &&
         (previous_voice == NOVA_VOICE_IDLE || previous_voice == NOVA_VOICE_OFFLINE) &&
         (app->voice_info.voice_state == NOVA_VOICE_LISTENING ||
@@ -939,6 +949,9 @@ static void ui_task(void *arg)
             int changed = !settings_drawn || last_settings.volume != app.volume ||
                 last_settings.muted != app.muted || last_settings.gentleman != app.gentleman ||
                 last_settings.style_failed != app.voice_info.style_failed ||
+                last_settings.quiet != app.voice_info.quiet ||
+                last_settings.quiet_supported != app.voice_info.quiet_supported ||
+                last_settings.quiet_failed != app.voice_info.quiet_failed ||
                 last_settings.pressed != app.settings_pressed ||
                 strcmp(last_settings_network, app.network_name);
             dirty = dirty || changed;
@@ -951,6 +964,9 @@ static void ui_task(void *arg)
                 last_settings.muted = app.muted;
                 last_settings.gentleman = app.gentleman;
                 last_settings.style_failed = app.voice_info.style_failed;
+                last_settings.quiet = app.voice_info.quiet;
+                last_settings.quiet_supported = app.voice_info.quiet_supported;
+                last_settings.quiet_failed = app.voice_info.quiet_failed;
                 last_settings.pressed = app.settings_pressed;
                 memcpy(last_settings_network, app.network_name, sizeof last_settings_network);
                 settings_drawn = 1;

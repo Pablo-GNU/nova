@@ -77,8 +77,8 @@ static const uint64_t expected[] = {
     UINT64_C(0x2bbaccfc1224e2b9), /* night-gentle-934 */
     UINT64_C(0x0eb9aeb22c5d53cd), /* reply-1 */
     UINT64_C(0x0eb9aeb22c5d53cd), /* reply-2 */
-    UINT64_C(0x87e8ffe0ae8cf04f), /* settings-0 */
-    UINT64_C(0x836ec50d2b40c8ad), /* settings-1 */
+    UINT64_C(0x240e55239d0c2c68), /* settings-0 */
+    UINT64_C(0xa15415dc0e839d86), /* settings-1 */
     UINT64_C(0x1a7cf320f4e4da08), /* wifi-list */
     UINT64_C(0xcdd5a6e3fe6def6f), /* wifi-password */
     UINT64_C(0xee0167f31d945cac), /* pairing */
@@ -147,7 +147,8 @@ int main(int argc, char **argv)
         failed |= check(name, index++, print);
     }
     for (int avatar = 0; avatar < 2; avatar++) {
-        settings_view view = {70, avatar, "Casa", avatar, 0, SETTINGS_HIT_NONE};
+        settings_view view = {.volume = 70, .muted = avatar, .network_name = "Casa",
+                              .gentleman = avatar, .quiet_supported = 1};
         settings_view_draw(&canvas, &view);
         snprintf(name, sizeof(name), "settings-%d", avatar);
         failed |= check(name, index++, print);

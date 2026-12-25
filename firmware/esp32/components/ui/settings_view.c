@@ -10,12 +10,12 @@ typedef struct {
 
 static const settings_rect buttons[] = {
     {0, 0, 0, 0}, {254, 15, 50, 48}, {208, 75, 48, 48}, {258, 75, 48, 48},
-    {214, 144, 90, 48}, {214, 213, 90, 48}, {214, 282, 90, 48}
+    {214, 144, 90, 48}, {214, 213, 90, 48}, {214, 282, 90, 48}, {214, 351, 90, 48}
 };
 
 settings_hit settings_view_hit(int x, int y)
 {
-    for (int i = SETTINGS_HIT_BACK; i <= SETTINGS_HIT_AVATAR; i++) {
+    for (int i = SETTINGS_HIT_BACK; i <= SETTINGS_HIT_QUIET; i++) {
         settings_rect r = buttons[i];
         if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
             return (settings_hit)i;
@@ -75,7 +75,7 @@ void settings_view_draw(ui_canvas *c, const settings_view *v)
     comic_text(c, 17, 26, 220, &comic_font_title, "AJUSTES", t->ink);
     button(c, t, SETTINGS_HIT_BACK, "", v);
     comic_icon_draw(c, 267, 27, &comic_icon_back, t->ink);
-    for (int y = 63; y <= 270; y += 69) {
+    for (int y = 63; y <= 339; y += 69) {
         ui_rect(c, 17, y, 286, 2, t->dot);
     }
     char volume[16];
@@ -98,8 +98,12 @@ void settings_view_draw(ui_canvas *c, const settings_view *v)
     comic_text(c, 17, 310, 180, &comic_font_body,
                v->gentleman ? "Gentleman" : "PabloGNU", t->ink);
     button(c, t, SETTINGS_HIT_AVATAR, "Cambiar", v);
-    const char *note = v->style_failed ? "Sin conexión: no se pudo cambiar el avatar." :
-        "El avatar se cambia en todos tus dispositivos. "
-        "También puedes cambiarlo por voz o por comando.";
-    comic_text_box(c, 17, 359, 286, 4, &comic_font_body, note, t->ink);
+    comic_text(c, 17, 354, 180, &comic_font_title, "No molestar", t->ink);
+    const char *state = !v->quiet_supported ? "Sin conexión" :
+        v->quiet ? "Activado" : "Desactivado";
+    comic_text(c, 17, 379, 180, &comic_font_body, state, t->ink);
+    button(c, t, SETTINGS_HIT_QUIET, v->quiet ? "Quitar" : "Activar", v);
+    const char *note = v->style_failed || v->quiet_failed ?
+        "Sin conexión: no se pudo cambiar." : "El avatar cambia en todos tus dispositivos.";
+    comic_text_box(c, 17, 420, 286, 2, &comic_font_body, note, t->ink);
 }

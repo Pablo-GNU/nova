@@ -8,10 +8,20 @@ int main(void)
 {
     ui_canvas c;
     ui_canvas_init(&c, pixels);
-    for (int i = 0; i < 4; i++) {
-        settings_view v = {70, i == 2, i == 3 ?
-            "Una red con un nombre extraordinariamente largo para comprobar el recorte" : "Casa",
-            i == 1, i == 3, SETTINGS_HIT_NONE};
+    for (int i = 0; i < 10; i++) {
+        settings_view v = {.volume = 70, .muted = i == 2,
+            .network_name = i == 3 ?
+                "Una red con un nombre extraordinariamente largo para comprobar el recorte" :
+                "Casa", .gentleman = i == 1, .style_failed = i == 3,
+            .quiet_supported = 1};
+        if (i >= 4) {
+            int state = (i - 4) / 2;
+            v.gentleman = (i - 4) % 2;
+            v.muted = 0;
+            v.style_failed = 0;
+            v.quiet_supported = state != 2;
+            v.quiet = state == 1;
+        }
         settings_view_draw(&c, &v);
         for (size_t j = 0; j < 320 * 480; j++) {
             uint16_t p = pixels[j];

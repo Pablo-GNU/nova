@@ -5,7 +5,8 @@
 
 typedef enum {
     SETTINGS_HIT_NONE, SETTINGS_HIT_BACK, SETTINGS_HIT_VOLUME_DOWN,
-    SETTINGS_HIT_VOLUME_UP, SETTINGS_HIT_MUTE, SETTINGS_HIT_WIFI, SETTINGS_HIT_AVATAR
+    SETTINGS_HIT_VOLUME_UP, SETTINGS_HIT_MUTE, SETTINGS_HIT_WIFI, SETTINGS_HIT_AVATAR,
+    SETTINGS_HIT_QUIET
 } settings_hit;
 
 typedef struct {
@@ -15,6 +16,9 @@ typedef struct {
     int gentleman;
     int style_failed;
     settings_hit pressed;
+    int quiet;
+    int quiet_supported;
+    int quiet_failed;
 } settings_view;
 
 void settings_view_draw(ui_canvas *canvas, const settings_view *view);

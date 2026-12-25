@@ -173,11 +173,16 @@ build/test_speech_total: test_speech_total.c ../components/board/speech_total.c 
 	mkdir -p build
 	$(CC) $(CFLAGS) -I../components/board $(filter %.c,$^) -o $@
 
+build/test_service_wants: test_service_wants.c ../components/board/nova_service_wants.c
+	mkdir -p build
+	$(CC) $(CFLAGS) -I../components/board $^ -o $@
+
 build/test_quiet: test_quiet.c ../components/nova/quiet.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c ../components/nova/include/nova/quiet.h
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) $(filter %.c,$^) -lm -o $@
 
-test: build/test_quiet build/test_speech_total build/test_speech_scroll build/test_prelisten build/test_wake_features build/test_wake_decide build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+test: build/test_service_wants build/test_quiet build/test_speech_total build/test_speech_scroll build/test_prelisten build/test_wake_features build/test_wake_decide build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+	./build/test_service_wants
 	./build/test_quiet
 	./build/test_speech_total
 	./build/test_speech_scroll
