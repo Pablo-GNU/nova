@@ -668,7 +668,8 @@ static void handle_listen_accept(nova_voice *voice, const nova_msg_t *parsed)
     voice->recording_started = voice->config.ticks_ms(voice->config.ctx);
     voice->recording_limit = (uint64_t)parsed->data.listen_accept.max_secs * 1000 + 500;
     voice->recording = 1;
-    voice->config.mic(voice->config.ctx, 1);}
+    voice->config.mic(voice->config.ctx, 1);
+}
 
 void nova_voice_message(nova_voice *voice, int type, const uint8_t *data, size_t len)
 {
