@@ -315,6 +315,12 @@ static uint64_t voice_now(void *ctx)
 static void message(void *ctx, nova_ws_type type, const uint8_t *data, size_t len)
 {
     context *c = ctx;
+    nova_msg_t parsed;
+    if (type == NOVA_WS_TEXT && !nova_parse((const char *)data, len, &parsed) &&
+        parsed.kind == NOVA_MSG_SPEAK_START) {
+        printf("speak %u %llu\n", parsed.data.speak_start.stream_id,
+            (unsigned long long)parsed.data.speak_start.turn_id);
+    }
     nova_voice_message(c->voice, type, data, len);
     const nova_voice_info *info = nova_voice_status(c->voice);
     if (strcmp(c->transcript, info->transcript)) {

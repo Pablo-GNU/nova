@@ -37,6 +37,8 @@ struct nova_voice {
     uint64_t thinking_started;
     uint64_t thinking_limit;
     int empty_transcript;
+    int final_transcript;
+    int turn_identified;
     int turn_open;
     int notice_final_wait;
     int pending_turn_error;
@@ -186,6 +188,8 @@ void nova_voice_connected(nova_voice *voice, int up)
     voice->thinking_started = 0;
     voice->thinking_limit = 0;
     voice->empty_transcript = 0;
+    voice->final_transcript = 0;
+    voice->turn_identified = 0;
     voice->turn_open = 0;
     voice->notice_final_wait = 0;
     voice->pending_turn_error = 0;
@@ -270,6 +274,8 @@ void nova_voice_press(nova_voice *voice)
     voice->pending_turn_error = 0;
     voice->turn_finished = 0;
     voice->empty_transcript = 0;
+    voice->final_transcript = 0;
+    voice->turn_identified = 0;
     voice->has_turn_id = 0;
     voice->turn_id = 0;
     voice->dismissed_turn = 0;
@@ -331,6 +337,10 @@ static void handle_speak_start(nova_voice *voice, const nova_msg_t *parsed)
 
 static void speech_drained(nova_voice *voice)
 {
+    if (!voice->speak_turn_id && voice->final_transcript && !voice->has_turn_id &&
+        !voice->turn_identified && !voice->pending_turn_error) {
+        voice->turn_open = 0;
+    }
     if (voice->pending_turn_error) {
         voice->pending_turn_error = 0;
         set_state(voice, NOVA_VOICE_IDLE, NOVA_VOICE_REASON_CORE_ERROR);
@@ -495,6 +505,7 @@ static void handle_text_reply(nova_voice *voice, const nova_msg_t *parsed)
         if (strcmp(ref, parsed->data.text_reply.ref)) {
             return;
         }
+        voice->turn_identified = 1;
         if (parsed->data.text_reply.turn_id.present) {
             voice->has_turn_id = 1;
             voice->turn_id = parsed->data.text_reply.turn_id.value;
@@ -580,6 +591,7 @@ static void handle_transcript(nova_voice *voice, const nova_msg_t *parsed)
         memcpy(voice->info.transcript, parsed->data.transcript.text,
             sizeof(voice->info.transcript));
         if (parsed->data.transcript.final_) {
+            voice->final_transcript = 1;
             voice->empty_transcript = !parsed->data.transcript.text[0];
             voice->thinking_started = voice->config.ticks_ms(voice->config.ctx);
             voice->thinking_limit = voice->empty_transcript ? 3000 : 180000;

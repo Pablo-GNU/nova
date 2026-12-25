@@ -2518,16 +2518,98 @@ static nova_voice *overlap_open_turn(speaker_fixture *fixture)
     return voice;
 }
 
+static void test_completed_transcript_notice_returns_idle(void)
+{
+    static const char *transcripts[] = {
+        "{\"v\":1,\"id\":\"t\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.transcript\",\"payload\":{\"stream_id\":9,"
+        "\"text\":\"hello\",\"final\":true}}",
+        "{\"v\":1,\"id\":\"t\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.transcript\",\"payload\":{\"stream_id\":9,"
+        "\"text\":\"\",\"final\":true}}"
+    };
+    for (size_t i = 0; i < 2; i++) {
+        speaker_fixture fixture = {0};
+        nova_voice *voice = overlap_open_turn(&fixture);
+        overlap_message(voice, transcripts[i]);
+        overlap_message(voice, overlap_notice);
+        overlap_message(voice, overlap_notice_end);
+        nova_voice_played(voice, 22, 1);
+        if (nova_voice_status(voice)->state != NOVA_VOICE_IDLE ||
+            nova_voice_status(voice)->reason != NOVA_VOICE_REASON_NONE) {
+            fprintf(stderr, "completed transcript notice case %zu did not return idle\n", i);
+            assert(0);
+        }
+        nova_voice_free(voice);
+    }
+}
+
+static void test_notice_turn_identity_and_late_speech(void)
+{
+    static const char transcript[] =
+        "{\"v\":1,\"id\":\"t\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.transcript\",\"payload\":{\"stream_id\":9,"
+        "\"text\":\"hello\",\"final\":true}}";
+    static const char queued[] =
+        "{\"v\":1,\"id\":\"q\",\"node\":\"core\",\"ref\":\"voice-9\","
+        "\"type\":\"control.turn.event\",\"payload\":{\"turn_id\":42,"
+        "\"origin\":\"test\",\"kind\":\"queued\"}}";
+    static const char early[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":22,"
+        "\"reason\":\"cancelled\"}}";
+    static const char late[] =
+        "{\"v\":1,\"id\":\"s\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.start\",\"payload\":{\"turn_id\":42,"
+        "\"stream_id\":23,\"codec\":\"pcm16\",\"sample_rate\":16000,\"text\":\"answer\"}}";
+    static const char late_end[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.speak.end\",\"payload\":{\"stream_id\":23}}";
+    for (size_t i = 0; i < 3; i++) {
+        speaker_fixture fixture = {0};
+        nova_voice *voice = overlap_open_turn(&fixture);
+        overlap_message(voice, transcript);
+        if (i == 1) {
+            overlap_message(voice, queued);
+        }
+        overlap_message(voice, overlap_notice);
+        if (i == 2) {
+            overlap_message(voice, early);
+        } else {
+            overlap_message(voice, overlap_notice_end);
+            nova_voice_played(voice, 22, 1);
+        }
+        assert(nova_voice_status(voice)->state ==
+            (i == 1 ? NOVA_VOICE_THINKING : NOVA_VOICE_IDLE));
+        assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_NONE);
+        if (i == 0) {
+            overlap_message(voice, late);
+            assert(nova_voice_status(voice)->state == NOVA_VOICE_SPEAKING);
+            overlap_message(voice, late_end);
+            nova_voice_played(voice, 23, 1);
+            assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+        }
+        nova_voice_free(voice);
+    }
+}
+
 static void test_notice_preserves_open_turn(void)
 {
     static const char transcript[] =
         "{\"v\":1,\"id\":\"t\",\"node\":\"core\",\"ref\":null,"
         "\"type\":\"control.transcript\",\"payload\":{\"stream_id\":9,"
         "\"text\":\"hello\",\"final\":true}}";
+    static const char reply[] =
+        "{\"v\":1,\"id\":\"f\",\"node\":\"core\",\"ref\":\"voice-9\","
+        "\"type\":\"control.text.reply\",\"payload\":{\"ref\":\"voice-9\","
+        "\"kind\":\"final\",\"text\":\"answer\"}}";
     unsigned failures = 0;
     speaker_fixture fixture = {0};
     nova_voice *voice = overlap_open_turn(&fixture);
     overlap_message(voice, overlap_notice);
+    overlap_message(voice, overlap_notice_end);
+    nova_voice_played(voice, 22, 1);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
     overlap_message(voice, transcript);
     if (nova_voice_status(voice)->reply[0] != 0) {
         fprintf(stderr, "notice text leaked into reply\n");
@@ -2537,12 +2619,12 @@ static void test_notice_preserves_open_turn(void)
         fprintf(stderr, "transcript dropped during notice\n");
         ++failures;
     }
-    overlap_message(voice, overlap_notice_end);
-    nova_voice_played(voice, 22, 1);
     if (nova_voice_status(voice)->state != NOVA_VOICE_THINKING) {
         fprintf(stderr, "open turn lost after notice drained\n");
         ++failures;
     }
+    overlap_message(voice, reply);
+    assert(strcmp(nova_voice_status(voice)->reply, "answer") == 0);
     nova_voice_free(voice);
     assert(failures == 0);
 }
@@ -2591,15 +2673,16 @@ static void test_notice_turn_deadlines(void)
         assert(nova_voice_status(voice)->state == NOVA_VOICE_SPEAKING);
         overlap_message(voice, overlap_notice_end);
         nova_voice_played(voice, 22, 1);
-        assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
-        fake_ticks += i ? 9999 : 2999;
-        nova_voice_tick(voice);
-        assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
-        ++fake_ticks;
-        nova_voice_tick(voice);
+        if (i) {
+            assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
+            fake_ticks += 9999;
+            nova_voice_tick(voice);
+            assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
+            ++fake_ticks;
+            nova_voice_tick(voice);
+        }
         assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
-        assert(nova_voice_status(voice)->reason ==
-            (i ? NOVA_VOICE_REASON_NONE : NOVA_VOICE_REASON_NOTHING_HEARD));
+        assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_NONE);
         nova_voice_free(voice);
     }
 }
@@ -2782,7 +2865,7 @@ static void test_notice_after_listen_limit(void)
     overlap_message(voice, overlap_notice_end);
     nova_voice_played(voice, 22, 1);
     assert(strcmp(nova_voice_status(voice)->transcript, "hello") == 0);
-    assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
     nova_voice_free(voice);
 }
 
@@ -2943,6 +3026,8 @@ int main(void)
     test_speaking_send_failure();
     test_cancelled_wait_with_notice();
     test_multiple_speaking_presses();
+    test_completed_transcript_notice_returns_idle();
+    test_notice_turn_identity_and_late_speech();
     test_notice_preserves_open_turn();
     test_notice_resume_after_interruption();
     test_notice_turn_deadlines();

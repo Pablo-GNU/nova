@@ -3,7 +3,7 @@ mod peer_path;
 
 use nova_core::{
     daemon::{init, serve::{self, Config}},
-    storage::{Certificate, Node, NodeStatus, Role, Store},
+    storage::{Attention, Certificate, Node, NodeStatus, Role, Store},
 };
 use nova_pair::hex;
 use nova_pki::Ca;
@@ -36,11 +36,13 @@ fn unhex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
 
-async fn speech() -> Result<(u16, Arc<Mutex<Vec<Vec<u8>>>>, Vec<u8>), Error> {
+async fn speech() -> Result<(u16, Arc<Mutex<Vec<Vec<u8>>>>, Vec<u8>, Arc<Mutex<String>>), Error> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let received = Arc::new(Mutex::new(Vec::new()));
     let recorded = received.clone();
+    let text = Arc::new(Mutex::new(String::from("hello")));
+    let current = text.clone();
     let pcm: Vec<u8> = (0..64000i32)
         .flat_map(|i| ((i % 200 - 100) as i16).to_le_bytes())
         .collect();
@@ -49,6 +51,7 @@ async fn speech() -> Result<(u16, Arc<Mutex<Vec<Vec<u8>>>>, Vec<u8>), Error> {
         loop {
             let Ok((stream, _)) = listener.accept().await else { break };
             let recorded = recorded.clone();
+            let current = current.clone();
             let sent = sent.clone();
             tokio::spawn(async move {
                 let (read, mut write) = stream.into_split();
@@ -71,9 +74,11 @@ async fn speech() -> Result<(u16, Arc<Mutex<Vec<Vec<u8>>>>, Vec<u8>), Error> {
                         "audio-chunk" => audio.extend_from_slice(&payload),
                         "audio-stop" => {
                             recorded.lock().unwrap().push(audio);
-                            let _ = write.write_all(
-                                b"{\"type\":\"transcript\",\"data\":{\"text\":\"hello\"}}\n"
-                            ).await;
+                            let text = current.lock().unwrap().clone();
+                            let response = serde_json::json!({
+                                "type":"transcript", "data":{"text":text}
+                            });
+                            let _ = write.write_all(format!("{response}\n").as_bytes()).await;
                             break;
                         }
                         "synthesize" => {
@@ -99,7 +104,7 @@ async fn speech() -> Result<(u16, Arc<Mutex<Vec<Vec<u8>>>>, Vec<u8>), Error> {
             });
         }
     });
-    Ok((port, received, pcm))
+    Ok((port, received, pcm, text))
 }
 
 fn hash(bytes: &[u8]) -> u32 {
@@ -109,10 +114,13 @@ fn hash(bytes: &[u8]) -> u32 {
 struct Harness {
     peer: Peer,
     rx: mpsc::UnboundedReceiver<String>,
-    server: serve::ServeHandle,
+    server: Option<serve::ServeHandle>,
+    dir: std::path::PathBuf,
+    address: std::net::SocketAddr,
     _tmp: tempfile::TempDir,
     recorded: Arc<Mutex<Vec<Vec<u8>>>>,
     pcm: Vec<u8>,
+    text: Arc<Mutex<String>>,
     recent: std::collections::VecDeque<String>,
     stopped: Option<u32>,
 }
@@ -220,6 +228,94 @@ impl Harness {
         Ok(())
     }
 
+    async fn notice(&mut self, phrase: &str) -> Result<(), Error> {
+        *self.text.lock().unwrap() = phrase.into();
+        self.command("press")?;
+        self.wait("voice 2 0", 10).await?;
+        let start = self.wait("speak ", 15).await?;
+        let fields: Vec<_> = start.split_whitespace().collect();
+        if fields.len() != 3 || fields[2] != "0" {
+            return Err(format!("expected notice turn 0: {start}").into());
+        }
+        self.wait("voice 4 0", 15).await?;
+        let play = self.wait("play ", 15).await?;
+        let fields: Vec<_> = play.split_whitespace().collect();
+        if fields.len() != 4 || fields[2].parse::<usize>()? != self.pcm.len() / 2 ||
+            fields[3].parse::<u32>()? != hash(&self.pcm) {
+            return Err(format!("notice audio mismatch: {play}").into());
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let value = self.next(deadline, "notice IDLE after drain").await?;
+            if value.starts_with("voice 3 ") {
+                return Err(format!("notice returned to THINKING: {value}").into());
+            }
+            if value == "voice 1 0" {
+                break;
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match timeout(deadline.saturating_duration_since(Instant::now()), self.rx.recv()).await {
+                Err(_) => break,
+                Ok(Some(value)) if value.starts_with("voice 3 ") => {
+                    return Err(format!("notice returned to THINKING after idle: {value}").into());
+                }
+                Ok(Some(value)) => {
+                    println!("{value}");
+                    self.recent.push_back(value);
+                }
+                Ok(None) => return Err("peer closed after notice".into()),
+            }
+        }
+        Ok(())
+    }
+
+    async fn scenario_five(&mut self, store: &Store) -> Result<(), Error> {
+        println!("scenario 5");
+        store.upsert_attention(&Attention {
+            id: 0, node: "esp-test".into(), session: "demo".into(), kind: "finished".into(),
+            title: "task".into(), cwd: "/tmp".into(), detail: Some("task finished".into()),
+            question_id: None, options: None, since: now(), created_at: now(), updated_at: now(),
+            resolved_at: None, resolution: None,
+        })?;
+        self.notice("dime las notificaciones").await?;
+        self.notice("vale").await?;
+        *self.text.lock().unwrap() = "hello".into();
+        self.full_turn(false).await
+    }
+
+    async fn scenario_six(&mut self) -> Result<(), Error> {
+        println!("scenario 6");
+        self.command("press")?;
+        self.wait("voice 2 0", 10).await?;
+        self.wait("voice 4 0", 15).await?;
+        self.wait("progress ", 10).await?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let server = self.server.take().ok_or("daemon missing")?;
+        timeout(deadline.saturating_duration_since(Instant::now()), server.shutdown())
+            .await.map_err(|_| "timed out shutting down daemon while speaking")?;
+        let mut stopped = false;
+        loop {
+            let value = self.next(deadline, "player stop and OFFLINE after shutdown").await?;
+            if value.starts_with("stop ") {
+                stopped = true;
+            }
+            if value == "voice 0 5" {
+                break;
+            }
+        }
+        if !stopped {
+            return Err("daemon shutdown did not stop playback".into());
+        }
+        let server = serve::start(Config { state_dir: self.dir.clone(), listen: self.address })
+            .await?;
+        attach_brain(&server);
+        self.server = Some(server);
+        self.wait("voice 1 0", 30).await?;
+        self.full_turn(false).await
+    }
+
     async fn silence(&mut self) -> Result<(), Error> {
         println!("scenario 2");
         let before = self.requests();
@@ -315,24 +411,7 @@ impl Harness {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Error> {
-    let started = Instant::now();
-    let (port, recorded, pcm) = speech().await?;
-    let tmp = tempfile::tempdir()?;
-    let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], now())?;
-    std::fs::write(dir.join("speech.json"), serde_json::to_vec(&serde_json::json!({
-        "stt":{"kind":"wyoming","endpoint":format!("tcp://127.0.0.1:{port}")},
-        "tts":{"kind":"wyoming","endpoint":format!("tcp://127.0.0.1:{port}"),
-            "voices":{"es":"x"},"out_rate":16000}
-    }))?)?;
-    let ca = Ca::load(&dir.join("ca"))?;
-    let store = Store::open(dir.join("core.db"))?;
-    let server = serve::start(Config {
-        state_dir: dir.clone(),
-        listen: "127.0.0.1:0".parse()?,
-    }).await?;
+fn attach_brain(server: &serve::ServeHandle) {
     let (brain, fake) = tokio::io::duplex(8192);
     let (read, write) = tokio::io::split(brain);
     server.set_brain_for_test(nova_core::brain::client::BrainClient::new(read, write));
@@ -356,6 +435,27 @@ async fn main() -> Result<(), Error> {
             }
         }
     });
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Error> {
+    let started = Instant::now();
+    let (port, recorded, pcm, text) = speech().await?;
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], now())?;
+    std::fs::write(dir.join("speech.json"), serde_json::to_vec(&serde_json::json!({
+        "stt":{"kind":"wyoming","endpoint":format!("tcp://127.0.0.1:{port}")},
+        "tts":{"kind":"wyoming","endpoint":format!("tcp://127.0.0.1:{port}"),
+            "voices":{"es":"x"},"out_rate":16000}
+    }))?)?;
+    let ca = Ca::load(&dir.join("ca"))?;
+    let store = Store::open(dir.join("core.db"))?;
+    let server = serve::start(Config {
+        state_dir: dir.clone(),
+        listen: "127.0.0.1:0".parse()?,
+    }).await?;
+    attach_brain(&server);
     let mut peer = Peer(Command::new(peer_path::program("voice_peer"))
         .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?);
     let output = peer.0.stdout.take().unwrap();
@@ -393,7 +493,8 @@ async fn main() -> Result<(), Error> {
 
 
     let mut harness = Harness {
-        peer, rx, server, _tmp: tmp, recorded, pcm,
+        peer, rx, address: server.local_addr, server: Some(server), dir, _tmp: tmp,
+        recorded, pcm, text,
         recent: std::collections::VecDeque::new(), stopped: None,
     };
     harness.wait("voice 1 0", 30).await?;
@@ -402,8 +503,10 @@ async fn main() -> Result<(), Error> {
     harness.silence().await?;
     harness.interrupt().await?;
     harness.cancel_recording().await?;
+    harness.scenario_five(&store).await?;
+    harness.scenario_six().await?;
     harness.command("quit")?;
-    harness.server.shutdown().await;
-    println!("voice interop scenarios 1-4 passed in {:?}", started.elapsed());
+    harness.server.take().unwrap().shutdown().await;
+    println!("voice interop scenarios 1-6 passed in {:?}", started.elapsed());
     Ok(())
 }
