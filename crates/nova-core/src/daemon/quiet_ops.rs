@@ -49,6 +49,22 @@ pub(crate) fn kind_of(node: &Node) -> Option<Kind> {
     }
 }
 
+pub(crate) fn is_quiet(store: &Store, device_id: &str, now: DateTime<Tz>) -> bool {
+    let result = store.get_node(device_id).map_err(ServiceError::from).and_then(|node| {
+        let kind = kind_of(&node).ok_or_else(|| error("invalid", "Dispositivo desconocido"))?;
+        let (_, config) = load(store)?;
+        let now = now.with_timezone(&chrono_tz::Europe::Madrid);
+        Ok(quiet::status(&config, device_id, kind, now).active)
+    });
+    match result {
+        Ok(active) => active,
+        Err(err) => {
+            eprintln!("quiet lookup {device_id}: {}", err.message);
+            false
+        }
+    }
+}
+
 pub(crate) fn devices(store: &Store) -> Result<Vec<(String, Kind)>, ServiceError> {
     Ok(store.list_nodes()?.into_iter().filter_map(|node| {
         kind_of(&node).map(|kind| (node.id, kind))
@@ -349,6 +365,17 @@ mod tests {
             id: String::new(), name: name.into(), days, start: "00:00".into(),
             end: "07:30".into(), devices: vec![target], enabled: true,
         }
+    }
+
+    #[test]
+    fn quiet_lookup_fails_open_for_unknown_and_corrupt_settings() {
+        let s = store();
+        set_manual(&s, &[Target::All], true, "test", time(4)).unwrap();
+        assert!(is_quiet(&s, "terminal", time(4)));
+        assert!(!is_quiet(&s, "unknown", time(4)));
+        assert!(!is_quiet(&s, "revoked", time(4)));
+        s.set_setting(KEY, "broken").unwrap();
+        assert!(!is_quiet(&s, "terminal", time(4)));
     }
 
     #[test]
