@@ -289,10 +289,45 @@ impl Drop for ScheduledGuard {
 struct AbortGuard(Option<mpsc::UnboundedSender<Value>>);
 fn scheduled_origin() -> TurnOrigin { TurnOrigin::new("schedule", false) }
 
+#[cfg(test)]
+mod turn_end_tests {
+    use super::*;
+
+    #[test]
+    fn all_guards_broadcast_their_turn() {
+        let origin = Arc::new(Mutex::new(BrainOrigin::default()));
+        let mut ends = turn_ends();
+        let untrusted = u64::MAX - 1;
+        let trusted = u64::MAX;
+        origin.lock().unwrap().begin(
+            untrusted, TurnOrigin::new("terminal", false), std::time::Instant::now(),
+        );
+        drop(OriginGuard { origin: origin.clone(), turn: untrusted });
+        origin.lock().unwrap().begin(
+            trusted, TurnOrigin::new("control", true), std::time::Instant::now(),
+        );
+        drop(OriginGuard { origin, turn: trusted });
+        let mut observed = Vec::new();
+        while let Ok(turn) = ends.try_recv() {
+            observed.push(turn);
+        }
+        assert!(observed.contains(&untrusted));
+        assert!(observed.contains(&trusted));
+    }
+}
+
+static TURN_ENDS: std::sync::LazyLock<broadcast::Sender<u64>> =
+    std::sync::LazyLock::new(|| broadcast::channel(256).0);
+
+pub(crate) fn turn_ends() -> broadcast::Receiver<u64> {
+    TURN_ENDS.subscribe()
+}
+
 struct OriginGuard { origin: Arc<Mutex<BrainOrigin>>, turn: u64 }
 impl Drop for OriginGuard {
     fn drop(&mut self) {
         self.origin.lock().unwrap_or_else(|e| e.into_inner()).end(self.turn, tokio::time::Instant::now().into_std());
+        let _ = TURN_ENDS.send(self.turn);
     }
 }
 
@@ -791,6 +826,10 @@ impl BrainClient {
 
     pub fn effective_origin(&self) -> TurnOrigin {
         self.origin.lock().unwrap_or_else(|e| e.into_inner()).effective(tokio::time::Instant::now().into_std())
+    }
+
+    pub(crate) fn running_turn(&self) -> Option<u64> {
+        self.origin.lock().unwrap_or_else(|e| e.into_inner()).running_turn()
     }
 
     pub async fn try_ask_when_idle(&self, message: &str, timeout: Duration) -> Result<AskOutcome, BrainError> {

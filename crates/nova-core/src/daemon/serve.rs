@@ -1007,7 +1007,13 @@ async fn start_with_hello_policy_and_announcements(
             let operator_shared = shared.clone();
             let operator_desktop = desktop.clone();
             let schedule_wake = schedule_wake.clone();
-            tasks.spawn(super::operator::desktop_expiry_worker(shared.clone(), desktop.clone(), desktop_tick_rx, shutdown.clone()));
+            let desktop_brain = brain_sources.clone();
+            let running_turn = Arc::new(move || {
+                resolve_brain(&desktop_brain).and_then(|client| client.running_turn())
+            });
+            tasks.spawn(super::operator::desktop_expiry_worker(
+                shared.clone(), desktop.clone(), desktop_tick_rx, shutdown.clone(), running_turn,
+            ));
             let brain_watch = brain_watch.clone();
             let brain_status = brain_status.clone();
             let brain_override = brain_override.clone();
@@ -2507,7 +2513,10 @@ async fn node_desktop_call(node: String, call: nova_proto::NodeDesktopCall, shar
     let result = if let Ok((reader, writer)) = tokio::net::UnixStream::pair() {
         let (_, mut writer) = writer.into_split();
         let request = async {
-            super::desktop_ops::desktop_request(serde_json::Value::Object(args), &shared, &desktop, &mut writer, &mut shutdown).await;
+            super::desktop_ops::desktop_request(
+                serde_json::Value::Object(args), None, &shared, &desktop, &mut writer,
+                &mut shutdown,
+            ).await;
             drop(writer);
         };
         let read = async {

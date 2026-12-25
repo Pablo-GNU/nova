@@ -158,9 +158,16 @@ impl DesktopSessions {
     }
     /// Ends everything opened by an untrusted turn.
     pub fn close_owned(&mut self, turn: u64, now: Instant) -> Vec<Event> {
+        self.close_matching(|owner| owner == turn, now)
+    }
+    /// Ends owned requests and sessions other than the currently running turn.
+    pub fn close_orphans(&mut self, running: Option<u64>, now: Instant) -> Vec<Event> {
+        self.close_matching(|owner| Some(owner) != running, now)
+    }
+    fn close_matching(&mut self, matches: impl Fn(u64) -> bool, now: Instant) -> Vec<Event> {
         let mut events = Vec::new();
         let queued: Vec<_> = self.queues.values().flatten()
-            .filter(|entry| entry.owner_turn == Some(turn))
+            .filter(|entry| entry.owner_turn.is_some_and(&matches))
             .map(|entry| entry.ticket).collect();
         for ticket in queued {
             events.push(self.dequeue(ticket).expect("queued ticket exists"));
@@ -169,7 +176,7 @@ impl DesktopSessions {
             let owner = match state {
                 State::Pending { owner_turn, .. } | State::Active { owner_turn, .. } => owner_turn,
             };
-            (*owner == Some(turn)).then(|| node.clone())
+            owner.is_some_and(&matches).then(|| node.clone())
         }).collect();
         for node in nodes {
             let event = match self.nodes.remove(&node).expect("owned node exists") {
@@ -294,6 +301,36 @@ mod tests {
             Event::Accepted { session_id, token, .. } => (session_id, token),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn close_orphans_preserves_running_and_trusted_sessions() {
+        let now = Instant::now();
+        let mut sessions = DesktopSessions::default();
+        let (trusted, _) = sessions.request_or_queue_owned("a", "trusted", "mcp", None, now)
+            .unwrap();
+        let (old, _) = sessions.request_or_queue_owned("b", "old", "mcp", Some(1), now).unwrap();
+        let (running, _) = sessions.request_or_queue_owned("c", "running", "mcp", Some(2), now)
+            .unwrap();
+        let (queued, _) = sessions.request_or_queue_owned("a", "old", "mcp", Some(1), now).unwrap();
+        let (active, _) = sessions.request_or_queue_owned("d", "old", "mcp", Some(3), now).unwrap();
+        let session = match sessions.answer(active, true, now).unwrap() {
+            Event::Accepted { session_id, .. } => session_id,
+            other => panic!("expected accepted, got {other:?}"),
+        };
+        let events = sessions.close_orphans(Some(2), now);
+        assert_eq!(events.len(), 3);
+        assert!(events.contains(&Event::Closed {
+            node: "d".into(), session_id: session, reason: CloseReason::Done,
+        }));
+        assert!(events.contains(&Event::Cancelled { node: "b".into(), request_id: old }));
+        assert!(events.contains(&Event::Cancelled { node: "a".into(), request_id: queued }));
+        assert!(sessions.ticket_owned_by(trusted, None));
+        assert!(sessions.ticket_owned_by(running, Some(2)));
+        assert_eq!(sessions.close_orphans(None, now), vec![Event::Cancelled {
+            node: "c".into(), request_id: running,
+        }]);
+        assert!(sessions.ticket_owned_by(trusted, None));
     }
 
     #[test]
