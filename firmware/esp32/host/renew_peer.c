@@ -4,6 +4,7 @@
 #include "nova/proto.h"
 #include "nova/link.h"
 #include "nova/renewer.h"
+#include "cJSON.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -13,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <wolfssl/ssl.h>
@@ -100,6 +102,8 @@ typedef struct {
     const char *dir;
     int slot;
     int flight;
+    int cut_after_bound;
+    int report_attempt;
 } context;
 
 static int credentials(void *ctx, nova_link_credentials *out)
@@ -113,6 +117,10 @@ static int credentials(void *ctx, nova_link_credentials *out)
     }
     const nova_bundle *b = selected.bundle;
     c->slot = selected.slot;
+    if (c->report_attempt) {
+        printf("attempt %s\n", c->slot == NOVA_RENEWER_PENDING ? "pending" : "bound");
+        fflush(stdout);
+    }
     c->credentials.session.ca_der = b->ca_cert;
     c->credentials.session.ca_len = b->ca_cert_len;
     c->credentials.session.cert_der = b->client_cert;
@@ -281,7 +289,15 @@ static int save_record(void *ctx, int slot, const nova_bundle *b)
     if (fclose(f)) {
         failed = 1;
     }
-    return failed || rename(temp, path) ? -1 : 0;
+    if (failed || rename(temp, path)) {
+        return -1;
+    }
+    if (slot == NOVA_RENEWER_BOUND && c->cut_after_bound) {
+        puts("bound replaced");
+        fflush(stdout);
+        _exit(86);
+    }
+    return 0;
 }
 
 static int erase_record(void *ctx, int slot)
@@ -313,9 +329,18 @@ static void message(void *ctx, nova_ws_type type, const uint8_t *data, size_t le
         return;
     }
     c->flight = 0;
+    int rate_limited = 0;
+    if (result == NOVA_RENEWER_FAILED) {
+        cJSON *root = cJSON_ParseWithLength((const char *)data, len);
+        const cJSON *payload = cJSON_GetObjectItemCaseSensitive(root, "payload");
+        const cJSON *reason = cJSON_GetObjectItemCaseSensitive(payload, "reason");
+        rate_limited = cJSON_IsString(reason) && !strcmp(reason->valuestring, "rate_limited");
+        cJSON_Delete(root);
+    }
     printf("reply size %zu\n", len);
     puts(result == NOVA_RENEWER_STORED ? "stored" :
-        result == NOVA_RENEWER_INVALID ? "invalid" : "failed");
+        result == NOVA_RENEWER_INVALID ? "invalid" :
+        rate_limited ? "refused rate_limited" : "failed");
     fflush(stdout);
 }
 
@@ -335,7 +360,9 @@ int main(int argc, char **argv)
     int previous_state = -1;
     int previous_reason = -1;
     int poll_now = 0;
-    if (argc != 2) {
+    int reuse = argc >= 3 && !strcmp(argv[2], "--reuse");
+    if ((argc != 2 && !reuse) || argc > 4 ||
+        (argc == 4 && strcmp(argv[3], "--cut-after-bound"))) {
         return 1;
     }
     c.dir = argv[1];
@@ -343,26 +370,70 @@ int main(int argc, char **argv)
         goto done;
     }
     rng_ready = 1;
-    if (nova_identity_generate(&c.rng, key, sizeof(key), &key_len) ||
-        nova_identity_csr(&c.rng, key, key_len, csr, sizeof(csr), &csr_len) ||
-        nova_identity_fingerprint(key, key_len, fp)) {
+    char key_path[4096];
+    snprintf(key_path, sizeof(key_path), "%s/KEY", c.dir);
+    if (reuse) {
+        int fd = open(key_path, O_RDONLY);
+        struct stat st;
+        if (fd < 0) {
+            goto done;
+        }
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || (st.st_mode & 0777) != 0600 ||
+            st.st_size <= 0 || (uint64_t)st.st_size > sizeof(key)) {
+            close(fd);
+            goto done;
+        }
+        FILE *file = fdopen(fd, "rb");
+        if (!file) {
+            close(fd);
+            goto done;
+        }
+        key_len = (size_t)st.st_size;
+        int failed = fread(key, 1, key_len, file) != key_len;
+        if (fclose(file) || failed) {
+            goto done;
+        }
+    } else {
+        if (nova_identity_generate(&c.rng, key, sizeof(key), &key_len)) {
+            goto done;
+        }
+        int fd = open(key_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) {
+            goto done;
+        }
+        FILE *file = fdopen(fd, "wb");
+        if (!file) {
+            close(fd);
+            goto done;
+        }
+        int failed = fwrite(key, 1, key_len, file) != key_len || fflush(file) || fsync(fd);
+        if (fclose(file) || failed) {
+            goto done;
+        }
+    }
+    if (nova_identity_fingerprint(key, key_len, fp)) {
         goto done;
     }
-    char identity_path[4096];
-    snprintf(identity_path, sizeof(identity_path), "%s/identity", c.dir);
-    FILE *identity = fopen(identity_path, "w");
-    if (!identity) {
+    if (!reuse && nova_identity_csr(&c.rng, key, key_len, csr, sizeof(csr), &csr_len)) {
         goto done;
     }
-    fprintf(identity, "%s|", fp);
-    for (size_t i = 0; i < csr_len; i++) {
-        fprintf(identity, "%02x", csr[i]);
+    if (!reuse) {
+        char identity_path[4096];
+        snprintf(identity_path, sizeof(identity_path), "%s/identity", c.dir);
+        FILE *identity = fopen(identity_path, "w");
+        if (!identity) {
+            goto done;
+        }
+        fprintf(identity, "%s|", fp);
+        for (size_t i = 0; i < csr_len; i++) {
+            fprintf(identity, "%02x", csr[i]);
+        }
+        if (fclose(identity)) {
+            goto done;
+        }
+        puts("identity");
+        fflush(stdout);
     }
-    if (fclose(identity)) {
-        goto done;
-    }
-    puts("identity");
-    fflush(stdout);
     char bootstrap_path[4096];
     snprintf(bootstrap_path, sizeof(bootstrap_path), "%s/bootstrap", c.dir);
     FILE *bootstrap = NULL;
@@ -395,9 +466,10 @@ int main(int argc, char **argv)
     snprintf(address, sizeof(address), "127.0.0.1:%u", c.port);
     char *addresses[] = {address};
     nova_bundle initial = {"esp-test", addresses, 1, ca, ca_len, cert, cert_len};
-    if (save_record(&c, NOVA_RENEWER_BOUND, &initial)) {
+    if (!reuse && save_record(&c, NOVA_RENEWER_BOUND, &initial)) {
         goto done;
     }
+    c.cut_after_bound = argc == 4;
     nova_renewer_config renewal_cfg = {&c, load_record, save_record, erase_record,
         &c.rng, key, key_len, fp, now, monotonic, NULL};
     c.renewer = nova_renewer_new(&renewal_cfg);
@@ -443,6 +515,7 @@ int main(int argc, char **argv)
             if (nova_renewer_refused(c.renewer, now(NULL)) == 1) {
                 puts("refused");
                 fflush(stdout);
+                c.report_attempt = 1;
                 nova_link_retry(link);
             }
         }
