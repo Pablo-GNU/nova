@@ -12,6 +12,19 @@ use std::{
     os::unix::net::UnixStream,
 };
 
+async fn trusted_brain_turn(server: &serve::ServeHandle, dir: &std::path::Path) -> (tokio::net::UnixStream, tokio::io::DuplexStream) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (stream, mut peer) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+    let mut ask = tokio::net::UnixStream::connect(dir.join("operator.sock")).await.unwrap();
+    ask.write_all(b"{\"id\":1,\"op\":\"brain.ask\",\"message\":\"fixture\"}\n").await.unwrap();
+    let mut line = String::new();
+    tokio::io::BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"], "prompt");
+    (ask, peer)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn brain_cancellation_and_proposal_limit() {
     let tmp = tempfile::tempdir().unwrap();
@@ -27,6 +40,7 @@ async fn brain_cancellation_and_proposal_limit() {
     })
     .await
     .unwrap();
+    let (_ask, _peer) = trusted_brain_turn(&server, &dir).await;
     let request = |v: serde_json::Value| {
         let mut stream = UnixStream::connect(dir.join("brain/ipc/operator.sock")).unwrap();
         writeln!(stream, "{v}").unwrap();
@@ -525,6 +539,7 @@ async fn brain_proposal_is_deferred_and_shows_exact_details() {
     })
     .await
     .unwrap();
+    let (_ask, _peer) = trusted_brain_turn(&server, &dir).await;
     let mut stream = UnixStream::connect(dir.join("brain/ipc/operator.sock")).unwrap();
     writeln!(stream, "{}", serde_json::json!({"id":1,"op":"secret.propose","kind":"mcp","name":"home","url":"https://example.com/mcp","headers":{"URL":"${secret:TOKEN}","Servidor":"${secret:TOKEN}","Authorization":"Bearer ${secret:TOKEN}"},"purpose":"Acceso"})).unwrap();
     let mut line = String::new();

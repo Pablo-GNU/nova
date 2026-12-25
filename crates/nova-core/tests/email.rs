@@ -119,6 +119,11 @@ async fn real_operator_accepts_brain_token_and_rotates_on_restart() {
         socket.write_all(format!("{value}\n").as_bytes()).await.unwrap();
         let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap(); serde_json::from_str(&line).unwrap()
     }
+    async fn brain_request(dir: &std::path::Path, value: Value) -> Value {
+        let mut socket = tokio::net::UnixStream::connect(dir.join("brain/ipc/operator.sock")).await.unwrap();
+        socket.write_all(format!("{value}\n").as_bytes()).await.unwrap();
+        let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap(); serde_json::from_str(&line).unwrap()
+    }
     let start = || serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() });
     let server = start().await.unwrap();
     let first = token(&config, None).await;
@@ -130,17 +135,21 @@ async fn real_operator_accepts_brain_token_and_rotates_on_restart() {
     }
     let accepted = request(&dir, json!({"id":7,"op":"email","action":"accounts_list","brain_token":first})).await;
     assert_eq!(accepted, json!({"id":7,"ok":true,"accounts":[account.account]}));
-    for (op, actions) in [
-        ("email", &["accounts_list", "search", "read", "delete", "send_request", "reply_request"][..]),
-        ("file", &["send", "fetch"][..]),
-    ] {
+    assert_eq!(brain_request(&dir, json!({"id":7,"op":"email","action":"accounts_list","brain_token":first})).await, json!({"id":7,"ok":true,"accounts":[account.account]}));
+    for action in ["search", "read"] {
+        let response = brain_request(&dir, json!({"id":7,"op":"email","action":action,"brain_token":first})).await;
+        assert_ne!(response["error"]["code"], "forbidden", "{action}: {response}");
+    }
+    for (op, actions) in [("email", &["delete", "send_request", "reply_request"][..]), ("file", &["send", "fetch"][..])] {
         for action in actions {
-            let value = json!({"id":7,"op":op,"action":action,"brain_token":first});
-            let mut socket = tokio::net::UnixStream::connect(dir.join("brain/ipc/operator.sock")).await.unwrap();
-            socket.write_all(format!("{value}\n").as_bytes()).await.unwrap();
-            let mut line = String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
-            let response: Value = serde_json::from_str(&line).unwrap();
-            assert_ne!(response["error"]["code"], "forbidden", "{op} {action}: {response}");
+            let before = store.list_audit().unwrap().len();
+            let accounts = EmailStore::new(&store, &dir).list().unwrap();
+            let response = brain_request(&dir, json!({"id":7,"op":op,"action":action,"brain_token":first})).await;
+            assert_eq!(response, json!({"id":7,"ok":false,"error":{"code":"forbidden","message":"Desde este dispositivo no puedo hacer eso. Pídemelo desde el móvil o el PC."}}));
+            let audit = store.list_audit().unwrap(); assert_eq!(audit.len(), before + 1);
+            let entry = audit.last().unwrap(); assert_eq!(entry.actor, "mcp"); assert_eq!(entry.action, "action.refused");
+            assert_eq!(serde_json::from_str::<Value>(&entry.params_json).unwrap(), json!({"op":op,"action":action,"origin":"unknown"}));
+            assert_eq!(EmailStore::new(&store, &dir).list().unwrap(), accounts);
         }
     }
     let audit_before = store.list_audit().unwrap();
@@ -162,6 +171,8 @@ async fn real_operator_accepts_brain_token_and_rotates_on_restart() {
     assert_ne!(first, second);
     assert_eq!(request(&dir, json!({"id":7,"op":"email","action":"accounts_list","brain_token":first})).await, forbidden);
     assert_eq!(request(&dir, json!({"id":7,"op":"email","action":"accounts_list","brain_token":second})).await, json!({"id":7,"ok":true,"accounts":[account.account]}));
+    assert_eq!(brain_request(&dir, json!({"id":7,"op":"email","action":"accounts_list","brain_token":first})).await, forbidden);
+    assert_eq!(brain_request(&dir, json!({"id":7,"op":"email","action":"accounts_list","brain_token":second})).await, json!({"id":7,"ok":true,"accounts":[account.account]}));
     server.shutdown().await;
 }
 
