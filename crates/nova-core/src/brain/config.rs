@@ -1,4 +1,4 @@
-use std::{io, path::Path};
+use std::{cmp::Ordering, io, path::{Component, Path, PathBuf}};
 use super::BrainEnv;
 use crate::brain_fs::BrainRoot;
 
@@ -29,7 +29,7 @@ pub(crate) fn safe_reconciliation_cause(error: &(dyn std::error::Error + 'static
     if let Some(error) = error.downcast_ref::<io::Error>() { return format!("I/O error: {:?}", error.kind()); }
     match error.to_string().as_str() {
         "install nova next to nova-core" => "nova executable unavailable".into(),
-        "expected exactly one engram runtime directory with an engram binary" => "engram runtime unavailable".into(),
+        "no usable engram binary under .gentle-shell/runtime" => "engram runtime unavailable".into(),
         _ => "configuration generation failed".into(),
     }
 }
@@ -75,19 +75,137 @@ pub fn configure_with_proxy(env: &BrainEnv, nova: &Path, token: Option<&str>, pr
 #[cfg(test)]
 fn write_mcp(env: &BrainEnv, nova: &Path, token: Option<&str>) -> SetupResult<()> { write_mcp_with_proxy(env, nova, token, None) }
 
-fn write_mcp_with_proxy(env: &BrainEnv, nova: &Path, token: Option<&str>, proxy: Option<&McpProxy>) -> SetupResult<()> {
-    let root = BrainRoot::open(&env.root)?;
+fn numeric_cmp(a: &str, b: &str) -> Ordering {
+    let a = a.trim_start_matches('0');
+    let b = b.trim_start_matches('0');
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn version_parts(version: &str) -> Option<([&str; 3], Option<&str>)> {
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) if !pre.is_empty() => (core, Some(pre)),
+        Some(_) => return None,
+        None => (version, None),
+    };
+    let parts: Vec<_> = core.split('.').collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    if pre.is_some_and(|p| p.split('.').any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))) {
+        return None;
+    }
+    Some(([parts[0], parts[1], parts[2]], pre))
+}
+
+fn version_cmp(a: &str, b: &str) -> Ordering {
+    match (version_parts(a), version_parts(b)) {
+        (Some((a, ap)), Some((b, bp))) => {
+            for (a, b) in a.into_iter().zip(b) {
+                let order = numeric_cmp(a, b);
+                if order != Ordering::Equal { return order; }
+            }
+            match (ap, bp) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => {
+                    let mut a = a.split('.');
+                    let mut b = b.split('.');
+                    loop {
+                        match (a.next(), b.next()) {
+                            (None, None) => return Ordering::Equal,
+                            (None, Some(_)) => return Ordering::Less,
+                            (Some(_), None) => return Ordering::Greater,
+                            (Some(a), Some(b)) => {
+                                let an = a.bytes().all(|c| c.is_ascii_digit());
+                                let bn = b.bytes().all(|c| c.is_ascii_digit());
+                                let order = match (an, bn) {
+                                    (true, true) => numeric_cmp(a, b),
+                                    (true, false) => Ordering::Less,
+                                    (false, true) => Ordering::Greater,
+                                    (false, false) => a.cmp(b),
+                                };
+                                if order != Ordering::Equal { return order; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => a.cmp(b),
+    }
+}
+
+fn active_engram_version(root: &BrainRoot) -> Option<String> {
+    let shell = Path::new(".gentle-shell");
+    let current = root.read_link(&shell.join("current")).ok()?;
+    let parts: Vec<_> = current.components().collect();
+    if parts.len() != 2 || parts[0] != Component::Normal("versions".as_ref()) || !matches!(parts[1], Component::Normal(_)) {
+        return None;
+    }
+    let modules = shell.join(current).join("node_modules");
+    let pi = modules.join("gentle-pi");
+    let pi = match root.read_link(&pi) {
+        Ok(target) => {
+            if target.as_os_str().is_empty() || target.components().any(|c| !matches!(c, Component::Normal(_))) {
+                return None;
+            }
+            modules.join(target)
+        }
+        Err(_) => pi,
+    };
+    let data = root.read(&pi.join("scripts/installer-downloads.mjs"), 256 * 1024).ok()?;
+    let text = std::str::from_utf8(&data).ok()?;
+    if !text.lines().any(|line| line.trim() == "export const engramPinVersion = engram.version;") {
+        return None;
+    }
+    let object = text.split_once("const engram = Object.freeze({")?.1;
+    let object = object.split_once("});")?.0;
+    let line = object.lines().map(str::trim).find(|line| line.starts_with("version: \""))?;
+    let version = line.strip_prefix("version: \"")?.split_once('"')?.0;
+    let (_, pre) = version_parts(version)?;
+    if pre.is_some() {
+        return None;
+    }
+    Some(version.to_owned())
+}
+
+fn select_engram(root: &BrainRoot) -> SetupResult<PathBuf> {
     let runtime = Path::new(".gentle-shell/runtime");
-    let mut engrams = Vec::new();
-    for name in root.list(runtime).map_err(|error| format!("engram runtime directory: {error}"))? {
+    let mut candidates = Vec::new();
+    let names = match root.list(runtime) {
+        Ok(names) => names,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(format!("engram runtime directory: {error}").into()),
+    };
+    for name in names {
         let dir = runtime.join(&name);
-        if name.to_string_lossy().starts_with("engram-") && root.list(&dir).is_ok() {
-            engrams.push(dir.join("engram"));
+        if name.to_string_lossy().starts_with("engram-") && root.is_regular(&dir.join("engram")).unwrap_or(false) {
+            candidates.push(dir);
         }
     }
-    if engrams.len() != 1 || !root.is_regular(&engrams[0])? {
-        return Err("expected exactly one engram runtime directory with an engram binary".into());
+    if candidates.is_empty() {
+        return Err("no usable engram binary under .gentle-shell/runtime".into());
     }
+    if candidates.len() == 1 { return Ok(candidates.remove(0).join("engram")); }
+    if let Some(version) = active_engram_version(root) {
+        let active = runtime.join(format!("engram-{version}"));
+        if candidates.contains(&active) { return Ok(active.join("engram")); }
+    }
+    eprintln!("mcp: active engram version unavailable; selecting highest runtime version");
+    candidates.sort_by(|a, b| {
+        let a = a.file_name().unwrap().to_string_lossy();
+        let b = b.file_name().unwrap().to_string_lossy();
+        version_cmp(&a[7..], &b[7..]).then_with(|| a.cmp(&b))
+    });
+    Ok(candidates.pop().unwrap().join("engram"))
+}
+
+fn write_mcp_with_proxy(env: &BrainEnv, nova: &Path, token: Option<&str>, proxy: Option<&McpProxy>) -> SetupResult<()> {
+    let root = BrainRoot::open(&env.root)?;
+    let engram = select_engram(&root)?;
     if !nova.is_absolute() || !nova.is_file() {
         return Err("install nova next to nova-core".into());
     }
@@ -114,7 +232,7 @@ fn write_mcp_with_proxy(env: &BrainEnv, nova: &Path, token: Option<&str>, proxy:
         .ok_or("brain root has no state directory")?;
     servers.insert("nova".into(), serde_json::json!({"command": nova, "args": ["--state-dir", state.join("brain/ipc"), "mcp", "--allow-sessions", "--allow-desktop", "--allow-schedule", "--caller", "nova"], "exposure": "direct", "description": "nova nodes, sessions and confirmed desktop control (general exec/write disabled)"}));
     if let Some(token) = token { servers["nova"]["env"] = serde_json::json!({"NOVA_BRAIN_TOKEN":token}); }
-    servers.insert("engram".into(), serde_json::json!({"command": env.root.join(&engrams[0]), "args": ["mcp"], "env": {"ENGRAM_DATA_DIR": env.root.join(".engram-brain")}, "exposure": "direct"}));
+    servers.insert("engram".into(), serde_json::json!({"command": env.root.join(&engram), "args": ["mcp"], "env": {"ENGRAM_DATA_DIR": env.root.join(".engram-brain")}, "exposure": "direct"}));
     let sidecar = Path::new(SIDECAR_PATH);
     let mut managed = None;
     if state.join("core.db").exists() {
@@ -191,8 +309,228 @@ fn atomic_write(root: &BrainRoot, path: &Path, value: &impl serde::Serialize) ->
 }
 
 #[cfg(test)]
-mod mcp_tests {
+pub(crate) mod mcp_tests {
     use super::*;
+
+    #[cfg(unix)]
+    pub(crate) fn install_engram_fixture(env: &BrainEnv, active: Option<&str>, versions: &[&str]) {
+        use std::os::unix::fs::symlink;
+        let shell = env.root.join(".gentle-shell");
+        for version in versions {
+            let dir = shell.join(format!("runtime/engram-{version}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("engram"), "").unwrap();
+        }
+        if let Some(version) = active {
+            let modules = shell.join("versions/test/node_modules");
+            let target = ".pnpm/gentle-pi@test_hash/node_modules/gentle-pi";
+            let scripts = modules.join(target).join("scripts");
+            fs::create_dir_all(&scripts).unwrap();
+            symlink("versions/test", shell.join("current")).unwrap();
+            symlink(target, modules.join("gentle-pi")).unwrap();
+            fs::write(
+                scripts.join("installer-downloads.mjs"),
+                format!("const go = Object.freeze({{\n\tversion: \"1.25.14\",\n}});\n\
+                    const engram = Object.freeze({{\n\tversion: \"{version}\",\n\
+                    \tredirectHosts: [],\n}});\nexport const engramPinVersion = engram.version;\n"),
+            ).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_engram_command(env: &BrainEnv, nova: &Path, version: &str) {
+        write_mcp(env, nova, None).unwrap();
+        let data = fs::read(env.root.join(".gentle-shell/agent/mcp.json")).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        let expected = env.root.join(format!(".gentle-shell/runtime/engram-{version}/engram"));
+        assert_eq!(config["mcpServers"]["engram"]["command"], expected.to_str().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engram_active_upgrade_and_rollback_preserve_directories() {
+        for active in ["3.9.0", "3.7.2"] {
+            let temp = tempfile::tempdir().unwrap();
+            let env = BrainEnv::new(temp.path());
+            install_engram_fixture(&env, Some(active), &["3.7.2", "3.9.0"]);
+            let nova = temp.path().join("nova");
+            fs::write(&nova, "").unwrap();
+            assert_engram_command(&env, &nova, active);
+            for version in ["3.7.2", "3.9.0"] {
+                assert!(env.root.join(format!(".gentle-shell/runtime/engram-{version}")).is_dir());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engram_fallback_highest_valid_and_single() {
+        for (active, versions, expected) in [
+            (None, vec!["3.9.0", "3.10.0"], "3.10.0"),
+            (Some("3.5.0"), vec!["3.7.2", "3.9.0"], "3.9.0"),
+            (None, vec!["test"], "test"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let env = BrainEnv::new(temp.path());
+            install_engram_fixture(&env, active, &versions);
+            fs::create_dir_all(env.root.join(".gentle-shell/runtime/engram-99.0.0")).unwrap();
+            let nova = temp.path().join("nova");
+            fs::write(&nova, "").unwrap();
+            assert_engram_command(&env, &nova, expected);
+            assert!(env.root.join(".gentle-shell/runtime/engram-99.0.0").is_dir());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engram_missing_and_unsafe_binaries_report_unavailable() {
+        use std::os::unix::fs::symlink;
+        for case in ["missing", "empty", "binary_link", "directory_link"] {
+            let temp = tempfile::tempdir().unwrap();
+            let env = BrainEnv::new(temp.path());
+            let runtime = env.root.join(".gentle-shell/runtime");
+            fs::create_dir_all(&env.root).unwrap();
+            if case != "missing" {
+                fs::create_dir_all(&runtime).unwrap();
+            }
+            let outside = temp.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("engram"), "").unwrap();
+            if case == "binary_link" {
+                let dir = runtime.join("engram-3.9.0");
+                fs::create_dir(&dir).unwrap();
+                symlink(outside.join("engram"), dir.join("engram")).unwrap();
+            }
+            if case == "directory_link" {
+                symlink(&outside, runtime.join("engram-3.9.0")).unwrap();
+            }
+            let nova = temp.path().join("nova");
+            fs::write(&nova, "").unwrap();
+            let error = write_mcp(&env, &nova, None).unwrap_err();
+            assert_eq!(error.to_string(), "no usable engram binary under .gentle-shell/runtime");
+            assert_eq!(safe_reconciliation_cause(error.as_ref()), "engram runtime unavailable");
+            assert!(!env.root.join(".gentle-shell/agent/mcp.json").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engram_unsafe_installation_links_fall_back() {
+        use std::os::unix::fs::symlink;
+        for case in [
+            "current_absolute", "current_parent", "current_other", "pi_parent", "pi_absolute",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let env = BrainEnv::new(temp.path());
+            install_engram_fixture(&env, Some("3.7.2"), &["3.7.2", "3.9.0"]);
+            let shell = env.root.join(".gentle-shell");
+            let current = shell.join("current");
+            let pi = shell.join("versions/test/node_modules/gentle-pi");
+            if case.starts_with("current_") {
+                fs::remove_file(&current).unwrap();
+                let target = match case {
+                    "current_absolute" => shell.join("versions/test"),
+                    "current_parent" => PathBuf::from("versions/../versions/test"),
+                    _ => PathBuf::from("other/x"),
+                };
+                symlink(target, &current).unwrap();
+            } else {
+                fs::remove_file(&pi).unwrap();
+                let target = if case == "pi_parent" {
+                    PathBuf::from(
+                        "../node_modules/.pnpm/gentle-pi@test_hash/node_modules/gentle-pi",
+                    )
+                } else {
+                    shell.join(
+                        "versions/test/node_modules/.pnpm/gentle-pi@test_hash/node_modules/gentle-pi",
+                    )
+                };
+                symlink(target, &pi).unwrap();
+            }
+            let nova = temp.path().join("nova");
+            fs::write(&nova, "").unwrap();
+            assert_engram_command(&env, &nova, "3.9.0");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engram_does_not_read_go_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(temp.path());
+        install_engram_fixture(&env, Some("3.7.2"), &["1.25.14", "3.9.0"]);
+        let script = env.root.join(".gentle-shell/versions/test/node_modules/.pnpm/\
+            gentle-pi@test_hash/node_modules/gentle-pi/scripts/installer-downloads.mjs");
+        fs::write(script, "const go = Object.freeze({\n\tversion: \"1.25.14\",\n});\n\
+            export const engramPinVersion = engram.version;\n").unwrap();
+        let nova = temp.path().join("nova");
+        fs::write(&nova, "").unwrap();
+        assert_engram_command(&env, &nova, "3.9.0");
+    }
+
+    #[test]
+    fn engram_version_cmp_orders_prerelease_and_non_versions() {
+        assert_eq!(version_cmp("3.9.0-rc.1", "3.9.0"), Ordering::Less);
+        assert_eq!(version_cmp("test", "3.9.0"), Ordering::Less);
+        assert_eq!(version_cmp("3.10.0", "3.9.0"), Ordering::Greater);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engram_runtime_non_directory_reports_io_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(temp.path());
+        let shell = env.root.join(".gentle-shell");
+        fs::create_dir_all(&shell).unwrap();
+        fs::write(shell.join("runtime"), "not a directory").unwrap();
+        let nova = temp.path().join("nova");
+        fs::write(&nova, "").unwrap();
+        let error = write_mcp(&env, &nova, None).unwrap_err();
+        let expected = io::Error::from_raw_os_error(rustix::io::Errno::NOTDIR.raw_os_error());
+        assert_eq!(error.to_string(), format!("engram runtime directory: {expected}"));
+        assert!(!shell.join("agent/mcp.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_pin_requires_closed_object() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(temp.path());
+        for version in ["3.7.2", "3.9.0"] {
+            let dir = env.root.join(format!(".gentle-shell/runtime/engram-{version}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("engram"), "").unwrap();
+        }
+        let shell = env.root.join(".gentle-shell");
+        let scripts = shell.join("versions/test/node_modules/gentle-pi/scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        symlink("versions/test", shell.join("current")).unwrap();
+        fs::write(scripts.join("installer-downloads.mjs"),
+            "const engram = Object.freeze({\nversion: \"3.7.2\",\n\
+             export const engramPinVersion = engram.version;\n").unwrap();
+        let root = BrainRoot::open(&env.root).unwrap();
+        assert_eq!(select_engram(&root).unwrap(),
+            Path::new(".gentle-shell/runtime/engram-3.9.0/engram"));
+    }
+
+    #[test]
+    fn multiple_engram_runtimes_select_latest() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(temp.path());
+        for version in ["3.7.2", "3.9.0"] {
+            let runtime = env.root.join(format!(".gentle-shell/runtime/engram-{version}"));
+            fs::create_dir_all(&runtime).unwrap();
+            fs::write(runtime.join("engram"), "").unwrap();
+        }
+        let nova = temp.path().join("nova");
+        fs::write(&nova, "").unwrap();
+        write_mcp(&env, &nova, None).unwrap();
+        let data = fs::read(env.root.join(".gentle-shell/agent/mcp.json")).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(config["mcpServers"]["engram"]["command"],
+            env.root.join(".gentle-shell/runtime/engram-3.9.0/engram").to_str().unwrap());
+    }
 
     #[test]
     fn reconciliation_failure_identifies_system_prompt_safely() {

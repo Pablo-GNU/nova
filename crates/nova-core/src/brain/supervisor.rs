@@ -563,6 +563,40 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn launch_with_active_engram(active: &str) {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let env = fake_bwrap(BrainEnv::new(temp.path()));
+        fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+        fs::write(env.launcher(), "#!/bin/sh\ntouch \"$HOME/launched\"\n").unwrap();
+        fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
+        super::super::config::mcp_tests::install_engram_fixture(
+            &env, Some(active), &["3.7.2", "3.9.0"],
+        );
+        let nova = temp.path().join("nova");
+        fs::write(&nova, "").unwrap();
+        let mut child = spawn_with_nova(&env, &mut false, &nova).unwrap();
+        assert!(child.wait().await.unwrap().success());
+        assert!(env.root.join("launched").is_file());
+        let path = env.root.join(".gentle-shell/agent/mcp.json");
+        let config: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let expected = env.root.join(format!(".gentle-shell/runtime/engram-{active}/engram"));
+        assert_eq!(config["mcpServers"]["engram"]["command"], expected.to_str().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervisor_engram_upgrade_launches_active_runtime() {
+        launch_with_active_engram("3.9.0").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervisor_engram_rollback_launches_active_runtime() {
+        launch_with_active_engram("3.7.2").await;
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn reconciliation_failure_with_existing_mcp_refuses_even_if_clean() {
         use std::{fs, os::unix::fs::PermissionsExt};

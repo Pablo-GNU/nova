@@ -123,6 +123,8 @@ login and configuration. `brain status` reports the installed versions or
 `not installed`. Other commands pass through, for example `brain update`,
 `brain upgrade`, `brain update --extensions`, and `brain install npm:<extension>`.
 These commands inherit stdio and return the launcher's exit code.
+Old Engram runtimes are kept for rollback. Core uses the runtime pinned by the active
+Gentle Shell version, or the highest valid runtime when that version is unavailable.
 
 ## Daemon: serve
 

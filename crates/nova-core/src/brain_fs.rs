@@ -57,6 +57,15 @@ mod platform {
             Ok(file)
         }
 
+        pub fn read_link(&self, rel: &Path) -> io::Result<std::path::PathBuf> {
+            use std::os::unix::ffi::OsStringExt;
+            let parts = components(rel, false)?;
+            let (name, dirs) = parts.split_last().expect("nonempty");
+            let parent = self.walk(dirs, false)?;
+            let target = fs::readlinkat(&parent, *name, Vec::new())?;
+            Ok(OsString::from_vec(target.into_bytes()).into())
+        }
+
         pub fn read(&self, rel: &Path, max: u64) -> io::Result<Vec<u8>> {
             let file = self.open_file(rel)?;
             if file.metadata()?.len() > max { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid brain file")); }
@@ -174,6 +183,22 @@ mod platform {
         use super::*;
 
         #[test]
+        fn read_link_refuses_unsafe_paths_and_regular_files() {
+            use std::{fs, os::unix::fs::symlink};
+            let temp = tempfile::tempdir().unwrap();
+            fs::create_dir(temp.path().join("dir")).unwrap();
+            fs::write(temp.path().join("dir/file"), "data").unwrap();
+            symlink("relative/target", temp.path().join("dir/link")).unwrap();
+            symlink("dir", temp.path().join("parent_link")).unwrap();
+            let root = BrainRoot::open(temp.path()).unwrap();
+            assert_eq!(root.read_link(Path::new("dir/link")).unwrap(), Path::new("relative/target"));
+            assert!(root.read_link(Path::new("dir/file")).is_err());
+            assert!(root.read_link(Path::new("parent_link/link")).is_err());
+            assert_eq!(root.read_link(Path::new("dir/../dir/link")).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput);
+        }
+
+        #[test]
         fn walked_root_is_close_on_exec() {
             let temp = tempfile::tempdir().unwrap();
             let root = BrainRoot::open(temp.path()).unwrap();
@@ -202,6 +227,18 @@ mod platform {
             let file = fs::File::open(self.path(rel, false)?)?;
             if !file.metadata()?.is_file() { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid brain file")); }
             Ok(file)
+        }
+        pub fn read_link(&self, rel: &Path) -> io::Result<PathBuf> {
+            let parts = components(rel, false)?;
+            let (name, dirs) = parts.split_last().expect("nonempty");
+            let mut parent = self.root.clone();
+            for dir in dirs {
+                parent.push(dir);
+                if fs::symlink_metadata(&parent)?.file_type().is_symlink() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "symlinked parent"));
+                }
+            }
+            fs::read_link(parent.join(name))
         }
         pub fn read(&self, rel: &Path, max: u64) -> io::Result<Vec<u8>> {
             let file = self.open_file(rel)?;
