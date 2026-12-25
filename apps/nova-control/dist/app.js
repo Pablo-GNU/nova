@@ -26,6 +26,21 @@ const voiceStatus = document.getElementById('voice-status');
 const form = document.getElementById('chat-form');
 const led = document.getElementById('connection');
 let online = false;
+let quietSnapshot = window.Quiet?.load() || null;
+let quietKind = 'desktop';
+let quietRevision = 0;
+function applyQuiet(connected) {
+  window.Quiet?.apply(quietSnapshot, {connected, kind: quietKind});
+}
+function quietChanged(snapshot) {
+  quietRevision++;
+  quietSnapshot = snapshot;
+  applyQuiet(true);
+}
+function quietOffline() {
+  quietRevision++;
+  applyQuiet(false);
+}
 const turns = new Map(), ownIds = new Set();
 let runningId = null, lastVersion = -1, localSeq = 0, sending = 0;
 let voicePending = false, audioPlaying = false;
@@ -488,6 +503,7 @@ function connection(value) {
   online = value.state === 'Conectado';
   if (online && !wasOnline) void style.connected();
   else if (!online) style.offline();
+  if (!online) quietOffline();
   connectionState = value.state;
   if (!online) { voicePending = false; audioPlaying = false; }
   if (initialSnapshotReady) renderAll();
@@ -526,6 +542,18 @@ async function init() {
   await listen('conversation-sync', () => { void refreshConversation(); });
   await listen('pairing', event => { pairingEvents++; pairing(event.payload); });
   await listen('style-changed', event => style.changed(event.payload));
+  await listen('quiet-changed', event => quietChanged(event.payload.snapshot));
+  const quietBefore = quietRevision;
+  void invoke('quiet_get').then(snapshot => {
+    if (quietRevision === quietBefore) {
+      quietSnapshot = snapshot;
+      applyQuiet(online);
+    }
+  }).catch(() => {});
+  void invoke('settings_get').then(settings => {
+    quietKind = settings.platform === 'mobile' ? 'phone' : 'desktop';
+    applyQuiet(online);
+  }).catch(() => {});
   await listen('conn-state', event => { connectionEvents++; connection(event.payload); });
   const versions = [transcriptEvents, pairingEvents, connectionEvents];
   const snapshot = await invoke('bridge_snapshot');

@@ -547,6 +547,7 @@ pub struct Bridge {
     next_chat: AtomicU64,
     next_file: AtomicU64,
     picked_files: Mutex<PickedFiles>,
+    quiet: Mutex<super::quiet::QuietNow>,
     presence: Mutex<(Instant, Option<u64>)>,
     pairing_foreground: tokio::sync::Notify,
 }
@@ -720,6 +721,7 @@ impl Default for Bridge {
             next_chat: AtomicU64::new(1),
             next_file: AtomicU64::new(1),
             picked_files: Mutex::new(PickedFiles::default()),
+            quiet: Mutex::new(super::quiet::QuietNow::default()),
             presence: Mutex::new((Instant::now(), None)),
             pairing_foreground: tokio::sync::Notify::new(),
         }
@@ -873,9 +875,13 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             #[cfg(desktop)]
             for request in snapshot.pending.iter().filter(|request| !previous.contains(&request.request_id)) {
                 super::show_main(&handle);
-                let body = format!("{} quiere controlar {}", request.controller, request.node);
-                if let Err(error) = handle.notification().builder().title("Nova").body(&body).show() {
-                    eprintln!("No se pudo mostrar la notificación: {error}");
+                let active = handle.state::<Bridge>().quiet.lock().unwrap().is_active(now_ms());
+                if !active {
+                    let body = format!("{} quiere controlar {}", request.controller, request.node);
+                    let result = handle.notification().builder().title("Nova").body(&body).show();
+                    if let Err(error) = result {
+                        eprintln!("No se pudo mostrar la notificación: {error}");
+                    }
                 }
             }
             previous = snapshot.pending.iter().map(|request| request.request_id).collect::<HashSet<_>>();
@@ -1010,7 +1016,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn(async move {
         loop {
             match quiets.recv().await {
-                Ok(change) => publish(&handle, "quiet-changed", json!({"snapshot": change.snapshot})),
+                Ok(change) => publish_quiet(&handle, json!(change.snapshot)),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     resync_quiet(&handle, &quiet_client).await;
                 }
@@ -1076,7 +1082,24 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
                 if change.counts.attention > previous_count {
                     if let Some(item) = &change.item {
                         if item.resolved_at.is_none() && !mobile_focused(&app) {
-                            if let Err(error) = app.notification().builder().title("Nova").body(&item.title).show() {
+                            let now = now_ms();
+                            let (summary, plan) = {
+                                let state = app.state::<Bridge>();
+                                let mut quiet = state.quiet.lock().unwrap();
+                                let summary = quiet.take_summary(now);
+                                let plan = quiet.plan(&item.session, now);
+                                (summary, plan)
+                            };
+                            show_quiet_summary(&app, summary);
+                            let builder = app.notification().builder()
+                                .title("Nova")
+                                .body(&item.title);
+                            let result = match plan {
+                                super::quiet::Plan::Show => Some(builder.show()),
+                                super::quiet::Plan::ShowSilent => Some(builder.silent().show()),
+                                super::quiet::Plan::Hold => None,
+                            };
+                            if let Some(Err(error)) = result {
                                 eprintln!("No se pudo mostrar la notificación: {error}");
                             }
                         }
@@ -1105,9 +1128,39 @@ async fn resync_style(app: &tauri::AppHandle, client: &ControlClient) {
         publish(app, "style-changed", json!({"avatar": avatar}));
     }
 }
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or_default()
+}
+
+#[cfg(mobile)]
+fn show_quiet_summary(app: &tauri::AppHandle, summary: Option<String>) {
+    if let Some(summary) = summary {
+        if let Err(error) = app.notification().builder().title("Nova").body(&summary).show() {
+            eprintln!("No se pudo mostrar la notificación: {error}");
+        }
+    }
+}
+
+fn publish_quiet(app: &tauri::AppHandle, snapshot: Value) {
+    let state = app.state::<Bridge>();
+    let mut quiet = state.quiet.lock().unwrap();
+    quiet.update(
+        snapshot["state"]["active"].as_bool().unwrap_or(false),
+        snapshot["state"]["until_ms"].as_u64(),
+    );
+    #[cfg(mobile)]
+    let summary = quiet.take_summary(now_ms());
+    drop(quiet);
+    #[cfg(mobile)]
+    show_quiet_summary(app, summary);
+    publish(app, "quiet-changed", json!({"snapshot": snapshot}));
+}
+
 async fn resync_quiet(app: &tauri::AppHandle, client: &ControlClient) {
     if let Ok(snapshot) = client.quiet_get().await {
-        publish(app, "quiet-changed", json!({"snapshot": snapshot}));
+        publish_quiet(app, json!(snapshot));
     }
 }
 fn notify_brain_refetch(app: &tauri::AppHandle) {

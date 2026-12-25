@@ -1,5 +1,8 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
 
 function setup(initial) {
   let value = initial;
@@ -27,6 +30,28 @@ function snapshot() {
     revision: 1,
   };
 }
+
+test('app forwards quiet events and connection changes', () => {
+  const app = fs.readFileSync(path.join(__dirname, '../dist/app.js'), 'utf8');
+  assert.match(app, /listen\('quiet-changed', event => quietChanged\(event\.payload\.snapshot\)\)/);
+  assert.match(app, /if \(!online\) quietOffline\(\)/);
+  assert.match(app, /invoke\('quiet_get'\)/);
+  const start = app.indexOf('let online = false;');
+  const end = app.indexOf('const turns = new Map()', start);
+  const calls = [];
+  const context = {window: {Quiet: {load: () => null, apply: (...args) => calls.push(args)}}};
+  vm.runInNewContext(app.slice(start, end) + `
+    quietKind = 'phone';
+    quietChanged({state: {active: true}});
+    quietOffline();
+  `, context);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0][0].state.active, true);
+  assert.equal(calls[0][1].connected, true);
+  assert.equal(calls[0][1].kind, 'phone');
+  assert.equal(calls[1][0], calls[0][0]);
+  assert.equal(calls[1][1].connected, false);
+});
 
 const pc = {connected: false, deviceId: 'pc', kind: 'desktop'};
 const terminal = {connected: false, deviceId: 'board', kind: 'terminal'};

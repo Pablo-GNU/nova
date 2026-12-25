@@ -1,6 +1,8 @@
 #[cfg(desktop)]
 mod avatar_geometry;
 mod bridge;
+#[cfg_attr(desktop, allow(dead_code))]
+mod quiet;
 mod settings;
 mod transcript;
 #[cfg(desktop)]
