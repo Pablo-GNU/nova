@@ -6,6 +6,21 @@ static uint16_t pixels[320 * 480 + 2];
 static uint16_t previous[320 * 480];
 int main(void)
 {
+    assert(VOICE_BUTTON_NONE == 0 && VOICE_BUTTON_ACTION == 1 && VOICE_BUTTON_WIFI == 2);
+    assert(VOICE_BUTTON_MINUS == 3 && VOICE_BUTTON_PLUS == 4 && VOICE_BUTTON_MUTE == 5);
+    wifi_rect mute = voice_button_rect(VOICE_BUTTON_MUTE);
+    assert(mute.w >= 48 && mute.h >= 48);
+    for (int screen = VOICE_IDLE; screen <= VOICE_ERROR; screen++) {
+        assert(voice_view_hit((voice_screen)screen, mute.x + 1, mute.y + 1) == VOICE_BUTTON_MUTE);
+    }
+    for (int b = VOICE_BUTTON_ACTION; b <= VOICE_BUTTON_PLUS; b++) {
+        wifi_rect other = voice_button_rect((voice_button)b);
+        assert(mute.x + mute.w <= other.x || other.x + other.w <= mute.x ||
+               mute.y + mute.h <= other.y || other.y + other.h <= mute.y);
+    }
+    assert(ui_text_width(UI_FONT_16, "Micrófono silenciado") <= 240);
+    assert(ui_text_width(UI_FONT_16, "Activa el micrófono para hablar") <= 320);
+    assert(ui_text_width(UI_FONT_24, "Te sigo escuchando") <= 320);
     assert(voice_view_visible(0, 0, 0, 1));
     assert(voice_view_visible(1, 1, 0, 0));
     assert(voice_view_visible(1, 0, 1, 0));
@@ -32,11 +47,27 @@ int main(void)
     view.level = 75;
     voice_view_draw(&c, &view);
     assert(memcmp(previous, pixels + 1, sizeof previous));
+    view.follow_up = 1;
+    memcpy(previous, pixels + 1, sizeof previous);
+    voice_view_draw(&c, &view);
+    assert(memcmp(previous, pixels + 1, 320 * 66 * sizeof(uint16_t)));
+    view.follow_up = 0;
     for (int i = VOICE_IDLE; i <= VOICE_ERROR; i++) {
         view.screen = (voice_screen)i;
         view.excerpt = "Esta respuesta contiene texto para mostrar en la pantalla.";
         view.error = "No se pudo usar el audio";
+        view.muted = 0;
         voice_view_draw(&c, &view);
+        memcpy(previous, pixels + 1, sizeof previous);
+        view.muted = 1;
+        voice_view_draw(&c, &view);
+        ui_canvas expected;
+        ui_canvas_init(&expected, previous);
+        ui_rect(&expected, 0, 296, 320, 32, 0x0842);
+        ui_text_centered(&expected, 0, 296, 320, 32, UI_FONT_16,
+                         "Micrófono silenciado", 0xfbe0);
+        assert(!memcmp(previous + 296 * 320, pixels + 1 + 296 * 320,
+                       32 * 320 * sizeof(uint16_t)));
         assert(pixels[0] == 0x7357 && pixels[320 * 480 + 1] == 0x7357);
     }
     for (int b = VOICE_BUTTON_ACTION; b <= VOICE_BUTTON_PLUS; b++) {

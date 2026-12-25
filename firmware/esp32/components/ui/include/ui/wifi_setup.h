@@ -29,12 +29,13 @@ typedef enum {
     WIFI_BUTTON_CONFIRM, WIFI_BUTTON_RETRY, WIFI_BUTTON_CHOOSE, WIFI_BUTTON_CONTINUE,
     WIFI_BUTTON_CLOSE
 } wifi_button;
-typedef enum { WIFI_KEY_CHAR, WIFI_KEY_SHIFT, WIFI_KEY_MODE, WIFI_KEY_SPACE, WIFI_KEY_DELETE }
-    wifi_key_kind;
+typedef enum {
+    WIFI_KEY_CHAR, WIFI_KEY_SHIFT, WIFI_KEY_MODE, WIFI_KEY_SPACE, WIFI_KEY_DELETE, WIFI_KEY_EXTRA
+} wifi_key_kind;
 typedef struct {
     wifi_rect rect;
     wifi_key_kind kind;
-    char character;
+    char text[5];
     unsigned page;
 } wifi_key;
 typedef enum {
@@ -52,6 +53,8 @@ typedef struct {
     uint8_t password_len;
     int secured, show_password, allow_close;
     unsigned page;
+    unsigned caps_lock;
+    unsigned letter_page;
     int down, dragged, down_x, down_y, last_y, pressed;
 } wifi_setup;
 

@@ -97,16 +97,27 @@ static void draw_keyboard(ui_canvas *c, const wifi_setup *s)
     wifi_key k;
     for (size_t i = 0; i < wifi_setup_key_count(s); i++) {
         if (!wifi_setup_key_at(s, i, &k)) continue;
-        uint16_t color = wifi_setup_key_pressed(s, i) ? ACCENT : KEY;
+        int active_shift = k.kind == WIFI_KEY_SHIFT && (s->page == 1 || s->page == 5);
+        int pressed = wifi_setup_key_pressed(s, i);
+        uint16_t color = pressed && active_shift ? DARK : pressed || active_shift ? ACCENT : KEY;
         ui_round_rect(c, k.rect.x + 1, k.rect.y + 2, k.rect.w - 2, k.rect.h - 4, 4, color);
-        char text[2] = {k.character, 0};
-        const char *name = text;
-        if (k.kind == WIFI_KEY_SHIFT) name = s->page < 2 ? "May" : "1/2";
-        else if (k.kind == WIFI_KEY_MODE) name = s->page < 2 ? "123" : "abc";
-        else if (k.kind == WIFI_KEY_DELETE) name = "Borrar";
-        else if (k.kind == WIFI_KEY_SPACE) name = "Espacio";
+        const char *name = k.text;
+        if (k.kind == WIFI_KEY_SHIFT) {
+            name = s->page == 2 ? "1/2" : s->page == 3 ? "2/2" : "May";
+        } else if (k.kind == WIFI_KEY_MODE) {
+            name = s->page < 2 ? "123" : "abc";
+        } else if (k.kind == WIFI_KEY_EXTRA) {
+            name = s->page >= 4 ? "abc" : "´";
+        } else if (k.kind == WIFI_KEY_DELETE) {
+            name = "Borrar";
+        } else if (k.kind == WIFI_KEY_SPACE) {
+            name = "Espacio";
+        }
         ui_font f = k.kind == WIFI_KEY_CHAR ? UI_FONT_24 : UI_FONT_16;
         label(c, k.rect, f, name, WHITE);
+        if (active_shift && s->caps_lock) {
+            ui_rect(c, k.rect.x + 12, k.rect.y + 32, k.rect.w - 24, 2, WHITE);
+        }
     }
 }
 
@@ -120,13 +131,30 @@ static void draw_field(ui_canvas *c, const wifi_setup *s)
         ui_name_text(text, s->ssid, s->ssid_len);
     } else if (s->show_password) {
         size_t visible = (size_t)((r.w - 24) / ui_font_width(UI_FONT_24));
-        size_t start = s->password_len > visible ? s->password_len - visible : 0;
+        size_t start = s->password_len;
+        while (start && visible) {
+            start--;
+            while (start && ((unsigned char)s->password[start] & 0xc0) == 0x80) {
+                start--;
+            }
+            visible--;
+        }
         memcpy(text, s->password + start, s->password_len - start);
         text[s->password_len - start] = 0;
     } else {
         size_t visible = (size_t)((r.w - 24) / ui_font_width(UI_FONT_24));
-        size_t n = s->password_len < visible ? s->password_len : visible;
-        for (size_t i = 0; i < n; i++) memcpy(text + i * 3, "•", 3);
+        size_t n = 0;
+        for (size_t i = 0; i < s->password_len; i++) {
+            if (((unsigned char)s->password[i] & 0xc0) != 0x80) {
+                n++;
+            }
+        }
+        if (n > visible) {
+            n = visible;
+        }
+        for (size_t i = 0; i < n; i++) {
+            memcpy(text + i * 3, "•", 3);
+        }
         text[n * 3] = 0;
     }
     ui_text(c, r.x + 12, r.y + 12, r.w - 24, UI_FONT_24, text, WHITE);

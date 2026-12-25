@@ -25,6 +25,7 @@ static nova_service_info snapshot;
 static nova_service_info published;
 static TaskHandle_t task;
 static atomic_int network_up;
+static atomic_int mute_requested;
 static atomic_int pause_requested;
 static atomic_int pause_acknowledged;
 static atomic_uint bound_version;
@@ -84,7 +85,7 @@ static void voice_mic(void *ctx, int on)
 {
     (void)ctx;
     if (!suppress_audio) {
-        nova_audio_mic(on);
+        nova_audio_mic(on && !atomic_load(&mute_requested));
     }
 }
 
@@ -175,12 +176,15 @@ static void publish(nova_link_state state, nova_link_reason reason)
     next.link_reason = reason;
     next.voice_state = info->state;
     next.voice_reason = info->reason;
+    next.muted = info->muted;
+    next.follow_up = info->follow_up;
     copy_text(next.transcript, sizeof(next.transcript), info->transcript);
     copy_text(next.reply, sizeof(next.reply), info->reply);
     int link_changed = published.link_state != next.link_state ||
         published.link_reason != next.link_reason;
     int voice_changed_state = published.voice_state != next.voice_state ||
-        published.voice_reason != next.voice_reason;
+        published.voice_reason != next.voice_reason || published.muted != next.muted ||
+        published.follow_up != next.follow_up;
     int changed = link_changed || voice_changed_state ||
         strcmp(published.transcript, next.transcript) || strcmp(published.reply, next.reply);
     if (changed) {
@@ -216,6 +220,11 @@ static void service_task(void *arg)
     uint64_t last_heap = ticks_ms(NULL);
     for (;;) {
         crypto_lock();
+        int muted = atomic_load(&mute_requested);
+        nova_voice_mute(voice, muted);
+        if (muted) {
+            nova_audio_mic(0);
+        }
         int up = atomic_load(&network_up);
         int pause = atomic_load(&pause_requested);
         unsigned bound = atomic_load(&bound_version);
@@ -280,11 +289,12 @@ static void service_task(void *arg)
         }
         portENTER_CRITICAL(&press_lock);
         press_allowed = connected && !pausing && atomic_load(&network_up) &&
-            !atomic_load(&pause_requested);
+            !atomic_load(&pause_requested) && !atomic_load(&mute_requested);
         portEXIT_CRITICAL(&press_lock);
         if (pressed && connected_before_step && connected && !pausing &&
             atomic_load(&network_up) &&
-            !atomic_load(&pause_requested) && ticks_ms(NULL) - pressed <= 1000) {
+            !atomic_load(&pause_requested) && !atomic_load(&mute_requested) &&
+            ticks_ms(NULL) - pressed <= 1000) {
             nova_voice_press(voice);
         }
         if (!atomic_load(&pause_acknowledged)) {
@@ -354,6 +364,7 @@ esp_err_t nova_service_init(void)
     if (!link || !voice) {
         goto fail;
     }
+    nova_voice_follow_up(voice, 1);
     if (xTaskCreateWithCaps(service_task, "nova-service", 16384, NULL, 5, &task,
                             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
         task = NULL;
@@ -404,6 +415,11 @@ void nova_service_press(void)
         press_pending = 1;
     }
     portEXIT_CRITICAL(&press_lock);
+}
+
+void nova_service_mute(int on)
+{
+    atomic_store(&mute_requested, !!on);
 }
 
 void nova_service_pause(int on)

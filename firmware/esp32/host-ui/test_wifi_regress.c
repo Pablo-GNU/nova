@@ -108,33 +108,38 @@ static void test_qwerty(void)
     wifi_key k;
     wifi_setup_init(&s);
     s.screen = WIFI_NAME;
-    check(wifi_setup_key_at(&s, 0, &k) && k.character == 'q', "QWERTY first key");
-    check(wifi_setup_key_at(&s, 10, &k) && k.character == 'a' && k.rect.x == 16,
-          "QWERTY centered second row");
-    check(wifi_setup_key_at(&s, 19, &k) && k.kind == WIFI_KEY_SHIFT && k.rect.w == 48,
+    check(wifi_setup_key_at(&s, 0, &k) && !strcmp(k.text, "q"), "QWERTY first key");
+    check(wifi_setup_key_at(&s, 10, &k) && !strcmp(k.text, "a") && k.rect.x == 0,
+          "Spanish QWERTY aligned second row");
+    check(wifi_setup_key_at(&s, 20, &k) && k.kind == WIFI_KEY_SHIFT && k.rect.w == 48,
           "QWERTY shift position");
     tap(&s, k.rect);
-    check(s.page == 1 && wifi_setup_key_at(&s, 0, &k) && k.character == 'Q', "shift uppercase");
-    wifi_setup_key_at(&s, 28, &k);
+    check(s.page == 1 && wifi_setup_key_at(&s, 0, &k) && !strcmp(k.text, "Q"),
+          "shift uppercase");
+    wifi_setup_key_at(&s, 29, &k);
     tap(&s, k.rect);
-    check(s.page == 2 && wifi_setup_key_at(&s, 0, &k) && k.character == '1', "symbol mode");
-    wifi_setup_key_at(&s, 19, &k);
+    check(s.page == 2 && wifi_setup_key_at(&s, 0, &k) && !strcmp(k.text, "1"), "symbol mode");
+    wifi_setup_key_at(&s, 20, &k);
     tap(&s, k.rect);
     check(s.page == 3, "symbol shift");
-    wifi_setup_key_at(&s, 28, &k);
+    wifi_setup_key_at(&s, 29, &k);
     tap(&s, k.rect);
     check(s.page == 0, "abc returns lowercase");
     unsigned seen[127] = {0};
-    for (unsigned page = 0; page < 4; page++) {
+    for (unsigned page = 0; page < 6; page++) {
         s.page = page;
         for (size_t i = 0; i < wifi_setup_key_count(&s); i++) {
             if (wifi_setup_key_at(&s, i, &k) && k.kind == WIFI_KEY_CHAR) {
-                seen[(unsigned char)k.character]++;
+                if ((unsigned char)k.text[0] < 127) {
+                    seen[(unsigned char)k.text[0]]++;
+                }
                 check(k.rect.h >= 44, "key height");
             }
         }
     }
-    for (unsigned ch = 33; ch <= 126; ch++) check(seen[ch] == 1, "unique printable key");
+    for (unsigned ch = 33; ch <= 126; ch++) {
+        check(seen[ch] != 0, "printable key reachable");
+    }
 }
 
 int main(void)

@@ -7,6 +7,7 @@
 #define ACCENT 0x05bf
 #define WHITE 0xffff
 #define MUTED 0x8c71
+#define WARNING 0xfbe0
 #define LINE_GLYPHS 36u
 
 int voice_view_visible(int bound, int idle, int pair_preparing, int local_test)
@@ -21,6 +22,7 @@ wifi_rect voice_button_rect(voice_button button)
     case VOICE_BUTTON_WIFI: return (wifi_rect){20, 410, 280, 56};
     case VOICE_BUTTON_MINUS: return (wifi_rect){20, 340, 64, 52};
     case VOICE_BUTTON_PLUS: return (wifi_rect){236, 340, 64, 52};
+    case VOICE_BUTTON_MUTE: return (wifi_rect){136, 170, 48, 48};
     default: return (wifi_rect){0, 0, 0, 0};
     }
 }
@@ -34,6 +36,9 @@ voice_button voice_view_hit(voice_screen screen, int x, int y)
 {
     for (int b = VOICE_BUTTON_WIFI; b <= VOICE_BUTTON_PLUS; b++) {
         if (contains(voice_button_rect((voice_button)b), x, y)) return (voice_button)b;
+    }
+    if (contains(voice_button_rect(VOICE_BUTTON_MUTE), x, y)) {
+        return VOICE_BUTTON_MUTE;
     }
     if ((screen == VOICE_IDLE || screen == VOICE_LISTENING || screen == VOICE_THINKING ||
          screen == VOICE_SPEAKING || screen == VOICE_ERROR) &&
@@ -148,6 +153,25 @@ static void meter(ui_canvas *canvas, unsigned level)
     if (level) ui_round_rect(canvas, 40, 130, (int)(240 * level / 100), 24, 6, ACCENT);
 }
 
+static void microphone(ui_canvas *canvas, int muted)
+{
+    wifi_rect r = voice_button_rect(VOICE_BUTTON_MUTE);
+    uint16_t color = muted ? WARNING : WHITE;
+    ui_round_rect(canvas, r.x, r.y, r.w, r.h, 8, KEY);
+    ui_round_rect(canvas, r.x + 19, r.y + 7, 10, 22, 5, color);
+    ui_rect(canvas, r.x + 15, r.y + 20, 3, 10, color);
+    ui_rect(canvas, r.x + 30, r.y + 20, 3, 10, color);
+    ui_rect(canvas, r.x + 18, r.y + 30, 12, 3, color);
+    ui_rect(canvas, r.x + 23, r.y + 33, 3, 5, color);
+    ui_rect(canvas, r.x + 18, r.y + 38, 12, 3, color);
+    if (muted) {
+        for (int i = 0; i < 32; i++) {
+            ui_rect(canvas, r.x + 8 + i, r.y + 8 + i, 3, 3, BG);
+            ui_rect(canvas, r.x + 9 + i, r.y + 8 + i, 2, 2, color);
+        }
+    }
+}
+
 void voice_view_draw(ui_canvas *canvas, const voice_view *view)
 {
     static const char *const titles[] = {
@@ -156,15 +180,37 @@ void voice_view_draw(ui_canvas *canvas, const voice_view *view)
     };
     unsigned screen = (unsigned)view->screen <= VOICE_ERROR ? (unsigned)view->screen : VOICE_ERROR;
     ui_rect(canvas, 0, 0, 320, 480, BG);
-    ui_text_centered(canvas, 0, 10, 320, 56, UI_FONT_24, titles[screen], WHITE);
+    const char *title = screen == VOICE_LISTENING && view->follow_up ?
+                        "Te sigo escuchando" : titles[screen];
+    ui_text_centered(canvas, 0, 10, 320, 56, UI_FONT_24, title, WHITE);
+    if (screen == VOICE_IDLE && view->muted) {
+        ui_text_centered(canvas, 0, 66, 320, 24, UI_FONT_16,
+                         "Activa el micrófono para hablar", WHITE);
+    }
     if (screen == VOICE_LISTENING) meter(canvas, view->level);
     if (screen == VOICE_SPEAKING) text_lines(canvas, view->excerpt);
     if (screen == VOICE_ERROR) text_lines(canvas, view->error);
-    if (screen == VOICE_IDLE || screen == VOICE_OFFLINE) text_lines(canvas, view->notice);
-    if (screen == VOICE_IDLE || screen == VOICE_ERROR) button(canvas, VOICE_BUTTON_ACTION, "Hablar");
-    else if (screen == VOICE_LISTENING || screen == VOICE_THINKING)
+    if ((screen == VOICE_IDLE || screen == VOICE_OFFLINE) &&
+        !(screen == VOICE_IDLE && view->muted && view->notice &&
+          !strcmp(view->notice, "Activa el micrófono para hablar"))) {
+        text_lines(canvas, view->notice);
+    }
+    if (screen == VOICE_IDLE && view->muted) {
+        wifi_rect r = voice_button_rect(VOICE_BUTTON_ACTION);
+        ui_round_rect(canvas, r.x, r.y, r.w, r.h, 8, KEY);
+        ui_text_centered(canvas, r.x, r.y, r.w, r.h, UI_FONT_24, "Hablar", MUTED);
+    } else if (screen == VOICE_IDLE || screen == VOICE_ERROR) {
+        button(canvas, VOICE_BUTTON_ACTION, "Hablar");
+    } else if (screen == VOICE_LISTENING || screen == VOICE_THINKING) {
         button(canvas, VOICE_BUTTON_ACTION, "Cancelar");
-    else if (screen == VOICE_SPEAKING) button(canvas, VOICE_BUTTON_ACTION, "Parar");
+    } else if (screen == VOICE_SPEAKING) {
+        button(canvas, VOICE_BUTTON_ACTION, "Parar");
+    }
+    microphone(canvas, view->muted);
+    if (view->muted) {
+        ui_text_centered(canvas, 0, 296, 320, 32, UI_FONT_16,
+                         "Micrófono silenciado", WARNING);
+    }
     button(canvas, VOICE_BUTTON_MINUS, "-");
     button(canvas, VOICE_BUTTON_PLUS, "+");
     char value[24];

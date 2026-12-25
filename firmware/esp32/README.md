@@ -21,6 +21,10 @@ run the local sound test. The voice service first releases
 the audio hardware; the test records and plays back a short sample. It can be cancelled
 from the screen. The voice service resumes after the test or an error.
 
+The microphone mute button is saved across restarts. While muted, neither voice
+listening nor the local sound test records audio. After a reply, follow-up listening
+opens without another wake phrase for about 6 seconds, up to 10 consecutive turns.
+
 On 2026-12-25 the user connected Wi-Fi from the screen, paired with the live core,
 and completed a spoken turn. The sound test with the service paused, short BOOT press,
 reconnection, and long runs remain unverified on hardware.

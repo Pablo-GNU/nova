@@ -25,14 +25,14 @@ int main(void)
         }
         for (int voice = NOVA_VOICE_OFFLINE; voice <= NOVA_VOICE_SPEAKING; voice++) {
             voice_status value = voice_status_map(link, NOVA_LINK_REASON_NONE, voice,
-                                                   NOVA_VOICE_REASON_NONE, 0, 0);
+                                                   NOVA_VOICE_REASON_NONE, 0, 0, 0);
             assert(value.screen == VOICE_OFFLINE && !value.accepts_press);
             check_text(value.text, offline[link]);
         }
     }
     for (int reason = NOVA_LINK_REASON_NONE; reason <= NOVA_LINK_REASON_RESOURCE; reason++) {
         voice_status value = voice_status_map(NOVA_LINK_WAITING, reason, NOVA_VOICE_IDLE,
-                                               NOVA_VOICE_REASON_NONE, 0, 0);
+                                               NOVA_VOICE_REASON_NONE, 0, 0, 0);
         assert(value.screen == VOICE_OFFLINE && !value.accepts_press);
         check_text(value.text, reason == NOVA_LINK_REASON_REFUSED ?
                    "Nova no acepta este dispositivo" : "Intentando conectar");
@@ -43,7 +43,7 @@ int main(void)
     for (int voice = NOVA_VOICE_OFFLINE; voice <= NOVA_VOICE_SPEAKING; voice++) {
         for (int present = 0; present < 4; present++) {
             voice_status value = voice_status_map(NOVA_LINK_CONNECTED, NOVA_LINK_REASON_NONE,
-                voice, NOVA_VOICE_REASON_NONE, present & 1, present & 2);
+                voice, NOVA_VOICE_REASON_NONE, present & 1, present & 2, 0);
             assert(value.screen == screens[voice]);
             assert(value.accepts_press == (voice != NOVA_VOICE_OFFLINE));
             assert(!value.text);
@@ -51,7 +51,7 @@ int main(void)
     }
     for (int reason = NOVA_VOICE_REASON_NONE; reason <= NOVA_VOICE_REASON_PLAYBACK; reason++) {
         voice_status value = voice_status_map(NOVA_LINK_CONNECTED, NOVA_LINK_REASON_NONE,
-                                               NOVA_VOICE_IDLE, reason, 0, 0);
+                                               NOVA_VOICE_IDLE, reason, 0, 0, 0);
         assert(value.accepts_press);
         if (reason == NOVA_VOICE_REASON_NOTHING_HEARD) {
             assert(value.screen == VOICE_IDLE);
@@ -74,6 +74,16 @@ int main(void)
             assert(value.screen == VOICE_IDLE && !value.text);
         }
     }
+    for (int voice = NOVA_VOICE_IDLE; voice <= NOVA_VOICE_SPEAKING; voice++) {
+        voice_status value = voice_status_map(NOVA_LINK_CONNECTED, NOVA_LINK_REASON_NONE,
+                                               voice, NOVA_VOICE_REASON_NONE, 0, 0, 1);
+        assert(value.accepts_press == (voice != NOVA_VOICE_IDLE));
+    }
+    voice_status offline_muted = voice_status_map(NOVA_LINK_NETWORK_DOWN, NOVA_LINK_REASON_NONE,
+                                                   NOVA_VOICE_IDLE, NOVA_VOICE_REASON_NONE,
+                                                   0, 0, 1);
+    check_text(offline_muted.text, "Revisa tu wifi");
+    assert(!offline_muted.accepts_press);
     puts("voice status: ok");
     return 0;
 }

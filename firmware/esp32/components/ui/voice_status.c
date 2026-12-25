@@ -2,7 +2,7 @@
 
 voice_status voice_status_map(nova_link_state link, nova_link_reason link_reason,
                               nova_voice_state voice, nova_voice_reason voice_reason,
-                              int has_transcript, int has_reply)
+                              int has_transcript, int has_reply, int muted)
 {
     (void)has_transcript;
     (void)has_reply;
@@ -25,6 +25,10 @@ voice_status voice_status_map(nova_link_state link, nova_link_reason link_reason
     }
     switch (voice) {
     case NOVA_VOICE_IDLE:
+        if (muted && voice_reason != NOVA_VOICE_REASON_CORE_ERROR &&
+            voice_reason != NOVA_VOICE_REASON_PLAYBACK) {
+            return (voice_status){VOICE_IDLE, 0, "Activa el micrófono para hablar"};
+        }
         if (voice_reason == NOVA_VOICE_REASON_NOTHING_HEARD) {
             return (voice_status){VOICE_IDLE, 1, "No te he oído"};
         }

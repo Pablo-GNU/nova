@@ -119,6 +119,28 @@ static void test_hidden_password(void)
     assert(memcmp(first, second, sizeof first));
 }
 
+static void test_multibyte_password_rendering(void)
+{
+    wifi_setup s;
+    wifi_setup_init(&s);
+    s.screen = WIFI_PASSWORD;
+    memcpy(s.password, "ñáx", sizeof "ñáx");
+    s.password_len = 5;
+    draw_copy(&s, first);
+    memcpy(s.password, "abc", sizeof "abc");
+    s.password_len = 3;
+    draw_copy(&s, second);
+    assert(!memcmp(first, second, sizeof first));
+    s.show_password = 1;
+    memcpy(s.password, "ñabcdefghijklmnopqr", sizeof "ñabcdefghijklmnopqr");
+    s.password_len = (uint8_t)strlen(s.password);
+    draw_copy(&s, first);
+    memcpy(s.password, "abcdefghijklmnopqr", sizeof "abcdefghijklmnopqr");
+    s.password_len = (uint8_t)strlen(s.password);
+    draw_copy(&s, second);
+    assert(!memcmp(first, second, sizeof first));
+}
+
 static void test_key_pressed_rectangle(void)
 {
     wifi_setup s;
@@ -153,6 +175,7 @@ int main(void)
     test_screens_and_names();
     test_list_clipping();
     test_hidden_password();
+    test_multibyte_password_rendering();
     test_key_pressed_rectangle();
     puts("wifi view: PASS");
     return 0;

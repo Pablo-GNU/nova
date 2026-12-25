@@ -127,3 +127,4 @@ build/voice_shots: voice_shots.c $(UI) ../components/ui/voice_view.c
 
 shots: build/shots build/wifi_shots build/idle_shots build/pair_shots build/voice_shots
 	python3 -I png.py
+	python3 -I wifi_keyboard_shots.py

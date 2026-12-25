@@ -28,7 +28,7 @@ static void name(wifi_setup *s, const char *text)
     memcpy(s->ssid, text, s->ssid_len);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     static const char *const names[] = {
         "Casa", "Taller", "Vecinos 2", "Oficina", "Invitados",
@@ -36,6 +36,23 @@ int main(void)
     };
     wifi_setup s;
     wifi_setup_init(&s);
+    if (argc == 2 && !strcmp(argv[1], "keyboard")) {
+        s.screen = WIFI_PASSWORD;
+        name(&s, "Casa");
+        s.secured = 1;
+        memcpy(s.password, "claveSegura", 12);
+        s.password_len = 11;
+        for (unsigned page = 0; page < 6; page++) {
+            s.page = page;
+            if (!frame(&s)) {
+                return 1;
+            }
+        }
+        s.page = 1;
+        s.caps_lock = 1;
+        s.letter_page = 1;
+        return frame(&s) ? 0 : 1;
+    }
     if (!frame(&s)) return 1;
     s.screen = WIFI_LIST;
     s.count = 8;

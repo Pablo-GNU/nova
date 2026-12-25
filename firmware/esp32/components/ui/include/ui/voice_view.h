@@ -5,7 +5,7 @@
 typedef enum { VOICE_IDLE, VOICE_LISTENING, VOICE_THINKING, VOICE_SPEAKING,
                VOICE_OFFLINE, VOICE_ERROR } voice_screen;
 typedef enum { VOICE_BUTTON_NONE, VOICE_BUTTON_ACTION, VOICE_BUTTON_WIFI,
-               VOICE_BUTTON_MINUS, VOICE_BUTTON_PLUS } voice_button;
+               VOICE_BUTTON_MINUS, VOICE_BUTTON_PLUS, VOICE_BUTTON_MUTE } voice_button;
 typedef struct {
     voice_screen screen;
     const char *excerpt;
@@ -13,6 +13,8 @@ typedef struct {
     const char *notice;
     unsigned level;
     unsigned volume;
+    int muted;
+    int follow_up;
 } voice_view;
 typedef struct { voice_screen screen; voice_button button; int down; } voice_touch;
 int voice_view_visible(int bound, int idle, int pair_preparing, int local_test);

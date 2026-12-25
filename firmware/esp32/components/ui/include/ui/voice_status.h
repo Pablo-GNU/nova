@@ -13,6 +13,6 @@ typedef struct {
 
 voice_status voice_status_map(nova_link_state link, nova_link_reason link_reason,
                               nova_voice_state voice, nova_voice_reason voice_reason,
-                              int has_transcript, int has_reply);
+                              int has_transcript, int has_reply, int muted);
 
 #endif

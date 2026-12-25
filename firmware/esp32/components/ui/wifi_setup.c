@@ -220,50 +220,89 @@ int wifi_setup_button_rect(const wifi_setup *s, wifi_button b, wifi_rect *r)
     return ok;
 }
 
+enum {
+    PAGE_LOWER, PAGE_UPPER, PAGE_SYMBOLS, PAGE_MORE, PAGE_ACCENT, PAGE_ACCENT_UPPER, PAGE_COUNT
+};
+
+static const char *const pages[PAGE_COUNT] = {
+    "qwertyuiop" "asdfghjklñ" "zxcvbnm",
+    "QWERTYUIOP" "ASDFGHJKLÑ" "ZXCVBNM",
+    "1234567890" "@#€_&-+()/" "*\"':;!?",
+    "[]{}<>^%=\\" "~`|$¿¡,.·°" "ªº«»…•´",
+    "áéíóúüç·ªº" "àèòìùâêôãõ" "äëïöûîœ",
+    "ÁÉÍÓÚÜÇ·ªº" "ÀÈÒÌÙÂÊÔÃÕ" "ÄËÏÖÛÎŒ",
+};
+
+static size_t utf8_at(const char *s, size_t index, char out[5])
+{
+    while (index && *s) {
+        s++;
+        while (((unsigned char)*s & 0xc0) == 0x80) {
+            s++;
+        }
+        index--;
+    }
+    if (!*s) {
+        return 0;
+    }
+    size_t n = 1;
+    while (((unsigned char)s[n] & 0xc0) == 0x80 && n < 4) {
+        n++;
+    }
+    memcpy(out, s, n);
+    out[n] = 0;
+    return n;
+}
+
 size_t wifi_setup_key_count(const wifi_setup *s)
 {
-    return s->screen == WIFI_NAME || s->screen == WIFI_PASSWORD ? 30 : 0;
+    return s->screen == WIFI_NAME || s->screen == WIFI_PASSWORD ? 32 : 0;
 }
 
 int wifi_setup_key_at(const wifi_setup *s, size_t i, wifi_key *k)
 {
-    static const char *const pages[] = {
-        "qwertyuiopasdfghjklzxcvbnm", "QWERTYUIOPASDFGHJKLZXCVBNM",
-        "1234567890!@#$%&*()-_=+[]{", "\"',./:;<>?\\^`|}~"
-    };
-    if (i >= wifi_setup_key_count(s) || s->page >= 4) return 0;
+    if (i >= wifi_setup_key_count(s) || s->page >= PAGE_COUNT) {
+        return 0;
+    }
     memset(k, 0, sizeof *k);
     if (i < 10) {
         k->rect = (wifi_rect){(int)i * 32, 260, 32, 44};
-    } else if (i < 19) {
-        k->rect = (wifi_rect){16 + (int)(i - 10) * 32, 304, 32, 44};
-    } else if (i == 19) {
+    } else if (i < 20) {
+        k->rect = (wifi_rect){(int)(i - 10) * 32, 304, 32, 44};
+    } else if (i == 20) {
         k->rect = (wifi_rect){0, 348, 48, 44};
         k->kind = WIFI_KEY_SHIFT;
         k->page = s->page ^ 1u;
         return 1;
-    } else if (i < 27) {
-        k->rect = (wifi_rect){48 + (int)(i - 20) * 32, 348, 32, 44};
-    } else if (i == 27) {
+    } else if (i < 28) {
+        k->rect = (wifi_rect){48 + (int)(i - 21) * 32, 348, 32, 44};
+    } else if (i == 28) {
         k->rect = (wifi_rect){272, 348, 48, 44};
         k->kind = WIFI_KEY_DELETE;
         return 1;
-    } else if (i == 28) {
+    } else if (i == 29) {
         k->rect = (wifi_rect){0, 392, 80, 44};
         k->kind = WIFI_KEY_MODE;
-        k->page = s->page < 2 ? 2 : 0;
+        k->page = s->page < PAGE_SYMBOLS ? PAGE_SYMBOLS : s->letter_page;
+        return 1;
+    } else if (i == 30) {
+        k->rect = (wifi_rect){80, 392, 176, 44};
+        k->kind = WIFI_KEY_SPACE;
+        memcpy(k->text, " ", 2);
         return 1;
     } else {
-        k->rect = (wifi_rect){80, 392, 240, 44};
-        k->kind = WIFI_KEY_SPACE;
-        k->character = ' ';
+        k->rect = (wifi_rect){256, 392, 64, 44};
+        if (s->page == PAGE_SYMBOLS || s->page == PAGE_MORE) {
+            k->kind = WIFI_KEY_CHAR;
+            memcpy(k->text, ".", 2);
+        } else {
+            k->kind = WIFI_KEY_EXTRA;
+            k->page = s->page >= PAGE_ACCENT ? s->letter_page : PAGE_ACCENT + s->page;
+        }
         return 1;
     }
-    size_t index = i < 19 ? i : i - 1;
-    if (index >= strlen(pages[s->page])) return 0;
     k->kind = WIFI_KEY_CHAR;
-    k->character = pages[s->page][index];
-    return 1;
+    return utf8_at(pages[s->page], i < 20 ? i : i - 1, k->text) != 0;
 }
 
 static int inside(wifi_rect r, int x, int y)
@@ -319,19 +358,52 @@ static void connect(wifi_setup *s, wifi_action *out)
 static void use_key(wifi_setup *s, size_t index)
 {
     wifi_key k;
-    if (!wifi_setup_key_at(s, index, &k)) return;
-    if (k.kind == WIFI_KEY_SHIFT || k.kind == WIFI_KEY_MODE) {
+    if (!wifi_setup_key_at(s, index, &k)) {
+        return;
+    }
+    if (k.kind == WIFI_KEY_SHIFT) {
+        if (s->page == PAGE_UPPER && !s->caps_lock) {
+            s->caps_lock = 1;
+            s->letter_page = PAGE_UPPER;
+        } else if (s->page == PAGE_UPPER) {
+            s->caps_lock = 0;
+            s->letter_page = PAGE_LOWER;
+            s->page = PAGE_LOWER;
+        } else {
+            s->page = k.page;
+        }
+    } else if (k.kind == WIFI_KEY_MODE || k.kind == WIFI_KEY_EXTRA) {
         s->page = k.page;
     } else if (k.kind == WIFI_KEY_DELETE) {
-        if (s->screen == WIFI_NAME && s->ssid_len) s->ssid[--s->ssid_len] = 0;
-        else if (s->screen == WIFI_PASSWORD && s->password_len) {
-            s->password[--s->password_len] = 0;
+        uint8_t *data = s->screen == WIFI_NAME ? s->ssid : (uint8_t *)s->password;
+        uint8_t *len = s->screen == WIFI_NAME ? &s->ssid_len : &s->password_len;
+        if (*len) {
+            do {
+                (*len)--;
+                uint8_t b = data[*len];
+                data[*len] = 0;
+                if ((b & 0xc0) != 0x80) {
+                    break;
+                }
+            } while (*len);
         }
-    } else if (s->screen == WIFI_NAME && s->ssid_len < 32) {
-        s->ssid[s->ssid_len++] = (uint8_t)k.character;
-    } else if (s->screen == WIFI_PASSWORD && s->password_len < 63) {
-        s->password[s->password_len++] = k.character;
-        s->password[s->password_len] = 0;
+    } else {
+        uint8_t *data = s->screen == WIFI_NAME ? s->ssid : (uint8_t *)s->password;
+        uint8_t *len = s->screen == WIFI_NAME ? &s->ssid_len : &s->password_len;
+        size_t limit = s->screen == WIFI_NAME ? 32 : 63;
+        size_t n = strlen(k.text);
+        if (*len + n <= limit) {
+            memcpy(data + *len, k.text, n);
+            *len += (uint8_t)n;
+            if (s->screen == WIFI_PASSWORD) {
+                data[*len] = 0;
+            }
+            if (k.kind == WIFI_KEY_CHAR && s->page >= PAGE_ACCENT) {
+                s->page = s->letter_page;
+            } else if (k.kind == WIFI_KEY_CHAR && s->page == PAGE_UPPER && !s->caps_lock) {
+                s->page = PAGE_LOWER;
+            }
+        }
     }
 }
 
@@ -344,6 +416,8 @@ static void choose_row(wifi_setup *s, size_t row, wifi_action *out)
         s->ssid_len = 0;
         s->secured = 0;
         s->page = 0;
+        s->caps_lock = 0;
+        s->letter_page = 0;
         s->screen = WIFI_NAME;
     } else if (row < s->count && s->aps[row].security != WIFI_UNSUPPORTED) {
         secret_clear(s);
@@ -352,6 +426,8 @@ static void choose_row(wifi_setup *s, size_t row, wifi_action *out)
         memcpy(s->ssid, s->aps[row].ssid, s->ssid_len);
         s->secured = s->aps[row].security == WIFI_SECURED;
         s->page = 0;
+        s->caps_lock = 0;
+        s->letter_page = 0;
         if (s->secured) s->screen = WIFI_PASSWORD;
         else connect(s, out);
     }
@@ -404,6 +480,8 @@ void wifi_setup_touch(wifi_setup *s, wifi_touch_phase phase, int x, int y, wifi_
         if (wifi_setup_can_confirm(s)) {
             if (s->screen == WIFI_NAME) {
                 s->page = 0;
+                s->caps_lock = 0;
+                s->letter_page = 0;
                 s->screen = WIFI_PASSWORD;
             } else {
                 connect(s, out);

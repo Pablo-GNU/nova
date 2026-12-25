@@ -31,26 +31,52 @@ static void key_index(wifi_setup *s, size_t i)
 
 static void set_page(wifi_setup *s, unsigned page)
 {
-    if ((s->page < 2) != (page < 2)) key_index(s, 28);
-    if (s->page != page) key_index(s, 19);
+    if (s->page >= 2 && s->page < 4) {
+        key_index(s, 29);
+    } else if (s->page >= 4) {
+        key_index(s, 31);
+    }
+    if (s->page == 1 && !s->caps_lock) {
+        key_index(s, 20);
+    }
+    if (s->page == 1) {
+        key_index(s, 20);
+    }
+    if (page == 1 || page == 5) {
+        key_index(s, 20);
+    }
+    if (page == 2 || page == 3) {
+        key_index(s, 29);
+        if (page == 3) {
+            key_index(s, 20);
+        }
+    } else if (page >= 4) {
+        key_index(s, 31);
+    }
     assert(s->page == page);
 }
 
-static void key(wifi_setup *s, char ch)
+static void text_key(wifi_setup *s, const char *text)
 {
     wifi_key k;
-    for (unsigned p = 0; p < 4; p++) {
+    for (unsigned p = 0; p < 6; p++) {
         set_page(s, p);
         for (size_t i = 0; i < wifi_setup_key_count(s); i++) {
             if (wifi_setup_key_at(s, i, &k) &&
-                ((k.kind == WIFI_KEY_CHAR && k.character == ch) ||
-                 (k.kind == WIFI_KEY_SPACE && ch == ' '))) {
+                (k.kind == WIFI_KEY_CHAR || k.kind == WIFI_KEY_SPACE) &&
+                !strcmp(k.text, text)) {
                 tap(s, k.rect);
                 return;
             }
         }
     }
     assert(0);
+}
+
+static void key(wifi_setup *s, char ch)
+{
+    char text[2] = {ch, 0};
+    text_key(s, text);
 }
 
 static int contains(const void *hay, size_t n, const char *needle)
@@ -61,6 +87,136 @@ static int contains(const void *hay, size_t n, const char *needle)
         if (!memcmp(p + i, needle, m)) return 1;
     }
     return 0;
+}
+
+static void test_spanish_lower_row(void)
+{
+    wifi_setup s;
+    wifi_action a;
+    wifi_setup_init(&s);
+    wifi_setup_scan_result(&s, NULL, 0);
+    button(&s, WIFI_BUTTON_OTHER);
+    wifi_setup_touch(&s, WIFI_DOWN, 304, 326, &a);
+    wifi_setup_touch(&s, WIFI_UP, 304, 326, &a);
+    assert(s.ssid_len == 2);
+    assert(memcmp(s.ssid, "ñ", 2) == 0);
+}
+
+static void test_spanish_keyboard(void)
+{
+    static const char *const characters[] = {
+        "ñ", "Ñ", "á", "é", "í", "ó", "ú", "ü", "ç", "Á", "É", "Í", "Ó", "Ú",
+        "Ü", "Ç", "¿", "¡", "€", "º", "ª"
+    };
+    wifi_setup s;
+    wifi_setup_init(&s);
+    s.screen = WIFI_PASSWORD;
+    for (size_t i = 0; i < sizeof characters / sizeof characters[0]; i++) {
+        text_key(&s, characters[i]);
+        assert(s.password_len == strlen(characters[i]));
+        assert(!strcmp(s.password, characters[i]));
+        key_index(&s, 28);
+        assert(s.password_len == 0 && s.password[0] == 0 && s.password[1] == 0);
+    }
+    memset(s.password, 'x', 62);
+    s.password[62] = 0;
+    s.password_len = 62;
+    text_key(&s, "ñ");
+    assert(s.password_len == 62 && s.password[62] == 0);
+    for (size_t i = 0; i < 62; i++) {
+        assert(s.password[i] == 'x');
+    }
+    key_index(&s, 28);
+    text_key(&s, "ñ");
+    assert(s.password_len == 63 && !strcmp(s.password + 61, "ñ"));
+    key_index(&s, 28);
+    assert(s.password_len == 61 && s.password[61] == 0 && s.password[62] == 0);
+    s.screen = WIFI_NAME;
+    memset(s.ssid, 'x', 31);
+    s.ssid[31] = 0;
+    s.ssid_len = 31;
+    text_key(&s, "ñ");
+    assert(s.ssid_len == 31 && s.ssid[31] == 0);
+    s.ssid_len = 0;
+    set_page(&s, 0);
+    key_index(&s, 20);
+    assert(s.page == 1 && !s.caps_lock);
+    key_index(&s, 0);
+    assert(s.page == 0);
+    key_index(&s, 20);
+    key_index(&s, 20);
+    assert(s.page == 1 && s.caps_lock && s.letter_page == 1);
+    key_index(&s, 29);
+    assert(s.page == 2);
+    key_index(&s, 29);
+    assert(s.page == 1 && s.caps_lock);
+    key_index(&s, 31);
+    assert(s.page == 5);
+    key_index(&s, 0);
+    assert(s.page == 1 && s.caps_lock);
+    key_index(&s, 20);
+    assert(s.page == 0 && !s.caps_lock && s.letter_page == 0);
+    key_index(&s, 31);
+    assert(s.page == 4);
+    key_index(&s, 0);
+    assert(s.page == 0);
+    key_index(&s, 20);
+    key_index(&s, 31);
+    assert(s.page == 5);
+    key_index(&s, 0);
+    assert(s.page == 0 && !s.caps_lock);
+}
+
+static void test_keyboard_coverage(void)
+{
+    wifi_setup s;
+    wifi_action a;
+    wifi_setup_init(&s);
+    s.screen = WIFI_NAME;
+    for (unsigned page = 0; page < 6; page++) {
+        set_page(&s, page);
+        for (int y = 260; y < 436; y++) {
+            for (int x = 0; x < 320; x++) {
+                wifi_setup_touch(&s, WIFI_DOWN, x, y, &a);
+                assert(s.pressed >= 200 && s.pressed < 232);
+            }
+        }
+        s.down = 0;
+    }
+}
+
+static void test_keyboard_glyphs(void)
+{
+    wifi_setup s;
+    wifi_key k;
+    wifi_setup_init(&s);
+    s.screen = WIFI_NAME;
+    for (unsigned page = 0; page < 6; page++) {
+        set_page(&s, page);
+        for (size_t i = 0; i < wifi_setup_key_count(&s); i++) {
+            assert(wifi_setup_key_at(&s, i, &k));
+            if (k.kind != WIFI_KEY_CHAR) {
+                continue;
+            }
+            const unsigned char *p = (const unsigned char *)k.text;
+            uint32_t cp = *p++;
+            if (cp >= 0xf0) {
+                cp &= 7;
+            } else if (cp >= 0xe0) {
+                cp &= 15;
+            } else if (cp >= 0xc0) {
+                cp &= 31;
+            }
+            while (*p) {
+                cp = (cp << 6) | (*p++ & 63);
+            }
+            for (int f = UI_FONT_16; f <= UI_FONT_32; f++) {
+                if (cp != '?') {
+                    assert(ui_glyph((ui_font)f, cp) != ui_glyph((ui_font)f, '?'));
+                }
+            }
+        }
+    }
 }
 
 static void test_sort_and_merge(void)
@@ -137,7 +293,7 @@ static void test_keyboard_and_limits(void)
     for (int c = 32; c <= 126; c++) {
         key(&s, (char)c);
         assert(s.password_len == 1 && s.password[0] == c);
-        key_index(&s, 27);
+        key_index(&s, 28);
     }
     key(&s, 'a');
     assert(!wifi_setup_can_confirm(&s));
@@ -252,6 +408,10 @@ static void test_random_events(void)
 
 int main(void)
 {
+    test_spanish_lower_row();
+    test_spanish_keyboard();
+    test_keyboard_coverage();
+    test_keyboard_glyphs();
     test_sort_and_merge();
     test_scanning_and_scrolling();
     test_keyboard_and_limits();

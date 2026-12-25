@@ -31,5 +31,14 @@ int main(void)
         view.screen = (voice_screen)i;
         if (!frame(&view)) return 1;
     }
+    view.muted = 1;
+    for (int i = VOICE_IDLE; i <= VOICE_ERROR; i++) {
+        view.screen = (voice_screen)i;
+        if (!frame(&view)) return 1;
+    }
+    view.screen = VOICE_LISTENING;
+    view.muted = 0;
+    view.follow_up = 1;
+    if (!frame(&view)) return 1;
     return 0;
 }

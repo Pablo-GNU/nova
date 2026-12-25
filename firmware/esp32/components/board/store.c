@@ -63,6 +63,45 @@ int store_save_volume(unsigned volume)
     return error == ESP_OK;
 }
 
+int store_load_muted(int *muted)
+{
+    if (!available || !muted) {
+        return 0;
+    }
+    nvs_handle_t handle;
+    if (nvs_open("audio", NVS_READONLY, &handle) != ESP_OK) {
+        return 0;
+    }
+    uint8_t value = 0;
+    esp_err_t error = nvs_get_u8(handle, "muted", &value);
+    nvs_close(handle);
+    if (error != ESP_OK || value > 1) {
+        return 0;
+    }
+    *muted = value;
+    return 1;
+}
+
+int store_save_muted(int muted)
+{
+    if (!available) {
+        return 0;
+    }
+    nvs_handle_t handle;
+    if (nvs_open("audio", NVS_READWRITE, &handle) != ESP_OK) {
+        return 0;
+    }
+    esp_err_t error = nvs_set_u8(handle, "muted", (uint8_t)!!muted);
+    if (error == ESP_OK) {
+        error = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    if (error != ESP_OK) {
+        ESP_LOGW("store", "Could not save mute");
+    }
+    return error == ESP_OK;
+}
+
 int store_save(const wifi_credentials *credentials)
 {
     uint8_t blob[WIFI_CREDENTIAL_BLOB_SIZE] = {0};
