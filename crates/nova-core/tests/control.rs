@@ -1507,10 +1507,24 @@ async fn persisted_persona_is_reconciled_before_brain_start() {
     server.shutdown().await;
 }
 
+/// Like `next_reply`, but keeps the do not disturb pushes.
+async fn next_quiet_event(client: &mut nova_link::Session) -> Event {
+    loop {
+        let event = client.next().await.unwrap();
+        if !matches!(&event, Event::Message(envelope) if matches!(
+            envelope.message,
+            Message::ControlAttentionChanged(_) | Message::ControlTurnEvent(_)
+        )) {
+            return event;
+        }
+    }
+}
+
 async fn next_reply(client: &mut nova_link::Session) -> Event {
     loop {
         let event = client.next().await.unwrap();
-        if !matches!(&event, Event::Message(envelope) if matches!(envelope.message, Message::ControlAttentionChanged(_) | Message::ControlTurnEvent(_)))
+        if !matches!(&event, Event::Message(envelope) if matches!(envelope.message, Message::ControlAttentionChanged(_) | Message::ControlTurnEvent(_)
+            | Message::ControlQuietChanged(_)))
         {
             return event;
         }
@@ -2549,7 +2563,7 @@ async fn quiet_connection_snapshot() {
     let mut control = named_control_connect(
         &tmp, &store, &server, "quiet-new", 15, false, "linux",
     ).await;
-    let event = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut control))
+    let event = tokio::time::timeout(Duration::from_secs(3), next_quiet_event(&mut control))
         .await.unwrap();
     assert!(matches!(event, Event::Message(e)
         if matches!(e.message, Message::ControlQuietChanged(ref r) if r.snapshot.revision == 0)));
@@ -2584,7 +2598,7 @@ async fn quiet_control_operations_and_push() {
         let id = format!("quiet-{index}");
         a.send(&Envelope::new(&id, "quiet-a", None, request)).await.unwrap();
         loop {
-            let Event::Message(reply) = next_reply(&mut a).await else { continue };
+            let Event::Message(reply) = next_quiet_event(&mut a).await else { continue };
             if reply.r#ref.as_deref() != Some(&id) { continue; }
             let Message::ControlQuietResult(result) = reply.message else { panic!("wrong reply") };
             assert!(result.ok, "{:?}", result);
@@ -2598,14 +2612,14 @@ async fn quiet_control_operations_and_push() {
         Message::ControlQuietScheduleRemove(ControlQuietScheduleRemove { id: schedule_id })))
         .await.unwrap();
     loop {
-        let Event::Message(reply) = next_reply(&mut a).await else { continue };
+        let Event::Message(reply) = next_quiet_event(&mut a).await else { continue };
         if reply.r#ref.as_deref() != Some("remove") { continue; }
         assert!(matches!(reply.message, Message::ControlQuietResult(r)
             if r.ok && r.snapshot.as_ref().unwrap().schedules.is_empty()));
         break;
     }
     for _ in 0..3 {
-        let Event::Message(reply) = next_reply(&mut b).await else { panic!() };
+        let Event::Message(reply) = next_quiet_event(&mut b).await else { panic!() };
         assert!(matches!(reply.message, Message::ControlQuietChanged(r)
             if !r.snapshot.state.active));
     }
@@ -2614,7 +2628,7 @@ async fn quiet_control_operations_and_push() {
     })).await;
     assert_eq!(response["ok"], true);
     for peer in [&mut a, &mut b] {
-        let Event::Message(reply) = next_reply(peer).await else { panic!() };
+        let Event::Message(reply) = next_quiet_event(peer).await else { panic!() };
         assert!(matches!(reply.message, Message::ControlQuietChanged(r)
             if !r.snapshot.state.active));
     }
@@ -2623,7 +2637,7 @@ async fn quiet_control_operations_and_push() {
     })).await;
     assert_eq!(response["ok"], true);
     for (peer, active) in [(&mut a, false), (&mut b, true)] {
-        let Event::Message(reply) = next_reply(peer).await else { panic!() };
+        let Event::Message(reply) = next_quiet_event(peer).await else { panic!() };
         assert!(matches!(reply.message, Message::ControlQuietChanged(r)
             if r.snapshot.state.active == active));
     }
@@ -2635,7 +2649,7 @@ async fn quiet_control_operations_and_push() {
     assert!(tokio::time::timeout(Duration::from_millis(200), old.next()).await.is_err());
     old.send(&Envelope::new("style", "quiet-old", None,
         Message::ControlStyleGet(nova_proto::ControlStyleGet {}))).await.unwrap();
-    let Event::Message(reply) = next_reply(&mut old).await else { panic!() };
+    let Event::Message(reply) = next_quiet_event(&mut old).await else { panic!() };
     assert!(matches!(reply.message, Message::ControlStyleResult(_)));
     server.shutdown().await;
 }
@@ -9085,10 +9099,9 @@ async fn control_attention_list_returns_counts() {
             ))
             .await
             .unwrap();
-        let reply = tokio::time::timeout(Duration::from_secs(2), client.next())
+        let reply = tokio::time::timeout(Duration::from_secs(2), next_reply(&mut client))
             .await
-            .expect("attention list response")
-            .unwrap();
+            .expect("attention list response");
         let Event::Message(reply) = reply else {
             panic!("expected reply")
         };
