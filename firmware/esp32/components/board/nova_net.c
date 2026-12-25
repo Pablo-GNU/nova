@@ -20,6 +20,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "identity_store.h"
+#include "identity.h"
+#include "renew_store.h"
 #include "lwip/inet.h"
 #include "lwip/tcp.h"
 #include "nova/identity.h"
@@ -40,12 +42,91 @@ static size_t next_address;
 static size_t attempted_address;
 static int socket_fd = -1;
 
+typedef struct {
+    nova_renewer *renewer;
+    renew_store *store;
+    uint8_t *key;
+    WC_RNG rng;
+    int rng_ready;
+    char fingerprint[97];
+} renew_state;
+
+static renew_state *renewal;
+
+static int64_t now(void *ctx);
+static uint64_t ticks_ms(void *ctx);
+
 static void wipe(void *data, size_t length)
 {
     volatile uint8_t *p = data;
     while (length--) {
         *p++ = 0;
     }
+}
+
+void nova_net_reset_renewer(void)
+{
+    if (!renewal) {
+        return;
+    }
+    nova_renewer_free(renewal->renewer);
+    renew_store_free(renewal->store);
+    if (renewal->rng_ready) {
+        wc_FreeRng(&renewal->rng);
+    }
+    if (renewal->key) {
+        wipe(renewal->key, NOVA_IDENTITY_KEY_DER_MAX);
+        free(renewal->key);
+    }
+    wipe(renewal, sizeof(*renewal));
+    free(renewal);
+    renewal = NULL;
+}
+
+nova_renewer *nova_net_renewer(void)
+{
+    return renewal ? renewal->renewer : NULL;
+}
+
+static uint64_t monotonic_seconds(void *ctx)
+{
+    return ticks_ms(ctx) / 1000;
+}
+
+static int create_renewer(void)
+{
+    renewal = heap_caps_calloc(1, sizeof(*renewal), PSRAM);
+    if (!renewal) {
+        return -1;
+    }
+    renewal->store = renew_store_new();
+    renewal->key = heap_caps_malloc(NOVA_IDENTITY_KEY_DER_MAX, PSRAM);
+    size_t key_length = 0;
+    if (!renewal->store || !renewal->key ||
+        identity_load(renewal->key, NOVA_IDENTITY_KEY_DER_MAX, &key_length,
+                      renewal->fingerprint) != IDENTITY_OK || wc_InitRng(&renewal->rng) != 0) {
+        nova_net_reset_renewer();
+        return -1;
+    }
+    renewal->rng_ready = 1;
+    nova_renewer_config config = {
+        .storage = renewal->store,
+        .load = renew_store_load,
+        .save = renew_store_save,
+        .erase = renew_store_erase,
+        .rng = &renewal->rng,
+        .key_der = renewal->key,
+        .key_len = key_length,
+        .fingerprint = renewal->fingerprint,
+        .wall = now,
+        .monotonic = monotonic_seconds
+    };
+    renewal->renewer = nova_renewer_new(&config);
+    if (!renewal->renewer) {
+        nova_net_reset_renewer();
+        return -1;
+    }
+    return 0;
 }
 
 static void release_credentials(void *ctx, nova_link_credentials *credentials)
@@ -150,6 +231,73 @@ static int credentials(void *ctx, nova_link_credentials *out)
         return -1;
     }
     memset(out, 0, sizeof(*out));
+    if (!renewal && create_renewer()) {
+        goto fallback;
+    }
+    if (renewal) {
+        nova_renewer_credentials selected = {0};
+        if (nova_renewer_dial(renewal->renewer, now(NULL), &selected) != 1 ||
+            !selected.bundle || !selected.bundle->node_id || !selected.bundle->core_addrs ||
+            !selected.bundle->core_addrs_count ||
+            selected.bundle->core_addrs_count > BOUND_MAX_ADDRS) {
+            goto fallback;
+        }
+        const nova_bundle *bundle = selected.bundle;
+        bound_slice text = {(const uint8_t *)bundle->node_id,
+                            strnlen(bundle->node_id, BOUND_MAX_TEXT + 1)};
+        if (copy_text(node, text)) {
+            goto fallback;
+        }
+        for (size_t i = 0; i < bundle->core_addrs_count; i++) {
+            if (!bundle->core_addrs[i]) {
+                goto fallback;
+            }
+            text = (bound_slice){(const uint8_t *)bundle->core_addrs[i],
+                                 strnlen(bundle->core_addrs[i], BOUND_MAX_TEXT + 1)};
+            if (copy_text(addresses[i], text)) {
+                goto fallback;
+            }
+        }
+        size_t index = next_address % bundle->core_addrs_count;
+        attempted_address = index;
+        next_address = (index + 1) % bundle->core_addrs_count;
+        bound_slice cert = {bundle->client_cert, bundle->client_cert_len};
+        if (select_address(addresses[index]) ||
+            certificate_dates(cert, &out->not_before, &out->not_after)) {
+            goto fallback;
+        }
+        key_data = heap_caps_malloc(NOVA_IDENTITY_KEY_DER_MAX, PSRAM);
+        if (!key_data) {
+            goto fallback;
+        }
+        size_t key_length = 0;
+        if (identity_store_load(RECORD_KEY, key_data, NOVA_IDENTITY_KEY_DER_MAX, &key_length) !=
+            IDENTITY_OK) {
+            goto fallback;
+        }
+        out->node_id = node;
+        out->session.host = host_name;
+        out->session.ca_der = bundle->ca_cert;
+        out->session.ca_len = bundle->ca_cert_len;
+        out->session.cert_der = bundle->client_cert;
+        out->session.cert_len = bundle->client_cert_len;
+        out->session.key_der = key_data;
+        out->session.key_len = key_length;
+        out->session.step_timeout_ms = 10000;
+        out->session.total_timeout_ms = 20000;
+        out->session.keep_limit = 65536;
+        return 0;
+    }
+    goto direct;
+
+fallback:
+    release_credentials(NULL, out);
+    static int warned;
+    if (!warned) {
+        warned = 1;
+        ESP_LOGW("nova-net", "Renewal unavailable; using stored credentials");
+    }
+direct:
     key_data = heap_caps_malloc(NOVA_IDENTITY_KEY_DER_MAX, PSRAM);
     record_data = heap_caps_malloc(RECORD_CAPACITY, PSRAM);
     size_t key_length = 0;

@@ -224,6 +224,7 @@ static void service_task(void *arg)
         portEXIT_CRITICAL(&press_lock);
         if (bound != seen_bound) {
             seen_bound = bound;
+            nova_net_reset_renewer();
             nova_link_retry(link);
         }
         nova_link_set_network(link, up);

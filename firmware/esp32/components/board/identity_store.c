@@ -1,8 +1,11 @@
 #include "identity_store.h"
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "nvs.h"
+#include "nvs_flash.h"
 #include "ui/record.h"
 
 #define RECORD_MAX 65536u
@@ -11,7 +14,30 @@ static const char *record_name(unsigned type)
 {
     if (type == RECORD_KEY) return "key";
     if (type == RECORD_BOUND) return "bound";
+    if (type == IDENTITY_PENDING) return "pending";
     return NULL;
+}
+
+static unsigned encoded_type(unsigned type)
+{
+    return type == IDENTITY_PENDING ? RECORD_BOUND : type;
+}
+
+static void log_stats(void)
+{
+    nvs_stats_t stats;
+    if (nvs_get_stats(NULL, &stats) == ESP_OK) {
+        ESP_LOGI("identity", "NVS entries used=%u free=%u", (unsigned)stats.used_entries,
+                 (unsigned)stats.free_entries);
+    }
+}
+
+static void log_boot_stats(void)
+{
+    static atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!atomic_flag_test_and_set(&logged)) {
+        log_stats();
+    }
 }
 
 static void clear(void *data, size_t size)
@@ -30,6 +56,7 @@ int identity_store_load(unsigned type, uint8_t *out, size_t capacity, size_t *le
     size_t payload_size = 0;
     int result = IDENTITY_ERROR;
     if (!name || !out || !length) return IDENTITY_ERROR;
+    log_boot_stats();
     *length = 0;
     esp_err_t error = nvs_open("identity", NVS_READONLY, &handle);
     if (error == ESP_ERR_NVS_NOT_FOUND) return IDENTITY_ABSENT;
@@ -40,7 +67,8 @@ int identity_store_load(unsigned type, uint8_t *out, size_t capacity, size_t *le
     } else if (error == ESP_OK && size >= RECORD_HEADER_SIZE && size <= RECORD_MAX) {
         blob = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (blob && nvs_get_blob(handle, name, blob, &size) == ESP_OK &&
-            record_decode(blob, size, type, &payload, &payload_size) && payload_size <= capacity) {
+            record_decode(blob, size, encoded_type(type), &payload, &payload_size) &&
+            payload_size <= capacity) {
             memcpy(out, payload, payload_size);
             *length = payload_size;
             result = IDENTITY_OK;
@@ -93,4 +121,53 @@ done:
         free(verify);
     }
     return result;
+}
+
+int identity_store_replace(unsigned type, const uint8_t *payload, size_t length)
+{
+    if ((type != RECORD_BOUND && type != IDENTITY_PENDING) || !payload || !length ||
+        length > IDENTITY_RENEW_LIMIT) {
+        return IDENTITY_ERROR;
+    }
+    size_t size = length + RECORD_HEADER_SIZE;
+    uint8_t *blob = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!blob) {
+        return IDENTITY_ERROR;
+    }
+    int result = IDENTITY_ERROR;
+    nvs_handle_t handle;
+    if (record_encode(blob, size, encoded_type(type), payload, length) &&
+        nvs_open("identity", NVS_READWRITE, &handle) == ESP_OK) {
+        esp_err_t error = nvs_set_blob(handle, record_name(type), blob, size);
+        if (error == ESP_OK) {
+            error = nvs_commit(handle);
+        }
+        nvs_close(handle);
+        if (error == ESP_OK) {
+            result = IDENTITY_OK;
+        }
+        log_stats();
+    }
+    clear(blob, size);
+    free(blob);
+    return result;
+}
+
+int identity_store_erase(unsigned type)
+{
+    if (type != IDENTITY_PENDING) {
+        return IDENTITY_ERROR;
+    }
+    nvs_handle_t handle;
+    if (nvs_open("identity", NVS_READWRITE, &handle) != ESP_OK) {
+        return IDENTITY_ERROR;
+    }
+    esp_err_t error = nvs_erase_key(handle, record_name(type));
+    if (error == ESP_ERR_NVS_NOT_FOUND) {
+        error = ESP_OK;
+    } else if (error == ESP_OK) {
+        error = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return error == ESP_OK ? IDENTITY_OK : IDENTITY_ERROR;
 }

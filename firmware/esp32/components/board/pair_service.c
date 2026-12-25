@@ -249,6 +249,7 @@ static int store_bundle(void *ctx, const nova_bundle *bundle)
     record.certificate = (bound_slice){bundle->client_cert, bundle->client_cert_len};
     s->bound_len = bound_record_encode(s->bound_data, BOUND_CAPACITY, &record);
     if (!s->bound_len || !parse_bound(s) || !online(s->version)) return -1;
+    if (identity_store_erase(IDENTITY_PENDING) != IDENTITY_OK) return -1;
     if (identity_store_create(RECORD_BOUND, s->bound_data, s->bound_len) != IDENTITY_OK) return -1;
     s->committed = 1;
     return 0;
