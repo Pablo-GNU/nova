@@ -3034,14 +3034,18 @@ static void test_follow_boundary(void)
     speaker_fixture fixture = {0};
     nova_voice *voice = overlap_open_turn(&fixture);
     nova_voice_follow_up(voice, 1);
+    assert(!nova_voice_follow_waiting(voice));
     finish_follow_reply(voice);
     assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_follow_waiting(voice));
     fake_ticks += 299;
     nova_voice_tick(voice);
     assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_follow_waiting(voice));
     ++fake_ticks;
     nova_voice_tick(voice);
     assert(nova_voice_status(voice)->state == NOVA_VOICE_LISTENING);
+    assert(!nova_voice_follow_waiting(voice));
     assert(nova_voice_status(voice)->follow_up == 1);
     overlap_message(voice, overlap_accept);
     nova_voice_end(voice, 0);

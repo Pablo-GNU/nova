@@ -57,12 +57,16 @@ static void test_gate(void)
     for (int i = 0; i < 4; i++) {
         assert(!nova_wake_decide(&d, 255));
     }
+    assert(!nova_wake_gate_is_open(&state));
     assert(!nova_wake_gate_update(&state, &d, &f, 400));
+    assert(nova_wake_gate_is_open(&state));
     assert(!nova_wake_gate_update(&state, &d, &f, 1399));
     assert(nova_wake_gate_update(&state, &d, &f, 1400));
+    assert(nova_wake_gate_is_open(&state));
     assert(!nova_wake_decide(&d, 255));
     f.muted = true;
     assert(!nova_wake_gate_update(&state, &d, &f, 1401));
+    assert(!nova_wake_gate_is_open(&state));
     f.muted = false;
     assert(!nova_wake_gate_update(&state, &d, &f, 1402));
     assert(!nova_wake_decide(&d, 255));

@@ -57,6 +57,7 @@ void nova_voice_press(nova_voice *voice);
 int nova_voice_start(nova_voice *voice);
 void nova_voice_mute(nova_voice *voice, int on);
 void nova_voice_follow_up(nova_voice *voice, int on);
+int nova_voice_follow_waiting(const nova_voice *voice);
 /* This callback never sends; deferred replies are sent by nova_voice_tick. */
 void nova_voice_message(nova_voice *voice, int type, const uint8_t *data, size_t len);
 void nova_voice_mic(nova_voice *voice, const int16_t *samples, size_t count);

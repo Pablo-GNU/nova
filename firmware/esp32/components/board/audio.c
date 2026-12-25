@@ -53,6 +53,8 @@ static _Atomic uint32_t io_retries;
 static _Atomic int cancel_requested;
 static _Atomic unsigned volume = 70;
 static _Atomic unsigned level;
+static _Atomic(void (*)(void *, const int16_t *, size_t)) audio_tap;
+static _Atomic(void *) audio_tap_context;
 static esp_err_t initialization_result;
 static esp_err_t command_result;
 static uint32_t request_id;
@@ -228,17 +230,31 @@ static esp_err_t transfer_block(i2s_chan_handle_t channel, void *buffer, int wri
     return ESP_OK;
 }
 
+void audio_set_tap(void (*tap)(void *context, const int16_t *mono, size_t count),
+                   void *context)
+{
+    atomic_store(&audio_tap_context, context);
+    atomic_store(&audio_tap, tap);
+}
+
 static esp_err_t capture_block(audio_device *device, int16_t *stereo, int16_t *mono,
                                audio_io_policy *policy)
 {
     esp_err_t error = transfer_block(device->rx, stereo, 0, policy);
     if (error != ESP_OK) return error;
+    void (*tap)(void *, const int16_t *, size_t) = atomic_load(&audio_tap);
+    if (tap) {
+        audio_stereo_to_mono(mono, stereo, AUDIO_BLOCK);
+        tap(atomic_load(&audio_tap_context), mono, AUDIO_BLOCK);
+    }
     if (!atomic_load(&capturing)) return ESP_OK;
     if (device->discard) {
         device->discard--;
         return ESP_OK;
     }
-    audio_stereo_to_mono(mono, stereo, AUDIO_BLOCK);
+    if (!tap) {
+        audio_stereo_to_mono(mono, stereo, AUDIO_BLOCK);
+    }
     atomic_store(&level, audio_meter(mono, AUDIO_BLOCK, NULL, NULL));
     (void)audio_ring_write(&capture_ring, mono, AUDIO_BLOCK);
     return ESP_OK;

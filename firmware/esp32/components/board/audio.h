@@ -21,6 +21,9 @@ typedef enum {
     AUDIO_PLAY_FAILED
 } audio_play_result;
 
+/* Register once before use; the tap and context must never be replaced. */
+void audio_set_tap(void (*tap)(void *context, const int16_t *mono, size_t count),
+                   void *context);
 esp_err_t audio_init(void);
 int audio_is_ready(void);
 esp_err_t audio_capture_start(void);

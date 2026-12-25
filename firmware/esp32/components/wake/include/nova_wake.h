@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* This cutoff belongs to model/wake.tflite. */
+#define NOVA_WAKE_CUTOFF 250
 #define NOVA_WAKE_WINDOW 5
 
 typedef struct {
@@ -38,6 +40,7 @@ typedef struct {
 
 /* Unsigned elapsed times assume updates at least once per clock wrap. */
 bool nova_wake_gate(const nova_wake_facts *facts, uint32_t now_ms);
+bool nova_wake_gate_is_open(const nova_wake_gate_state *state);
 /* Returns true when outputs may be fed to the detector; zero-initialize state. */
 bool nova_wake_gate_update(nova_wake_gate_state *state, nova_wake_detector *detector,
                            const nova_wake_facts *facts, uint32_t now_ms);

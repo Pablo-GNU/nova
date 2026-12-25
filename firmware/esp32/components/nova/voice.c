@@ -1036,6 +1036,11 @@ void nova_voice_tick(nova_voice *voice)
     }
 }
 
+int nova_voice_follow_waiting(const nova_voice *voice)
+{
+    return voice && voice->follow_wait;
+}
+
 const nova_voice_info *nova_voice_status(const nova_voice *voice)
 {
     return voice ? &voice->info : NULL;

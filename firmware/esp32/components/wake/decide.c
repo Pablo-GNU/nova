@@ -39,6 +39,11 @@ bool nova_wake_gate(const nova_wake_facts *facts, uint32_t now_ms)
            (uint32_t)(now_ms - facts->playback_ended_ms) >= 300;
 }
 
+bool nova_wake_gate_is_open(const nova_wake_gate_state *state)
+{
+    return state->open;
+}
+
 bool nova_wake_gate_update(nova_wake_gate_state *state, nova_wake_detector *detector,
                            const nova_wake_facts *facts, uint32_t now_ms)
 {

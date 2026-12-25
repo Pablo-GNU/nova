@@ -18,6 +18,7 @@
 #include "nova_audio.h"
 #include "nova_net.h"
 #include "renewal.h"
+#include "wake_service.h"
 
 static nova_link *link;
 static nova_voice *voice;
@@ -34,6 +35,8 @@ static int style_gentleman;
 static nova_msg_t style_message;
 static atomic_int network_up;
 static atomic_int mute_requested;
+static atomic_bool wake_requested;
+static atomic_bool identity_bound;
 static atomic_int pause_requested;
 static atomic_int pause_acknowledged;
 static atomic_uint bound_version;
@@ -261,7 +264,14 @@ static void service_task(void *arg)
     uint64_t pause_started = 0;
     unsigned seen_bound = 0;
     uint64_t last_heap = ticks_ms(NULL);
+    uint32_t playback_ended_ms = (uint32_t)last_heap;
+    int was_playing = 0;
+    int wake_attempted = 0;
     for (;;) {
+        if (!wake_attempted && atomic_load(&identity_bound)) {
+            wake_attempted = 1;
+            (void)nova_wake_service_start();
+        }
         crypto_lock();
         int muted = atomic_load(&mute_requested);
         nova_voice_mute(voice, muted);
@@ -351,6 +361,12 @@ static void service_task(void *arg)
             ticks_ms(NULL) - pressed <= 1000) {
             nova_voice_press(voice);
         }
+        if (atomic_exchange(&wake_requested, false) && connected_before_step && connected &&
+            !pausing && atomic_load(&network_up) && !atomic_load(&pause_requested) &&
+            !atomic_load(&mute_requested) && nova_voice_status(voice)->state == NOVA_VOICE_IDLE &&
+            !nova_voice_follow_waiting(voice) && nova_audio_idle()) {
+            (void)nova_voice_start(voice);
+        }
         if (!atomic_load(&pause_acknowledged)) {
             nova_audio_end end;
             (void)nova_audio_step(samples, &end);
@@ -370,6 +386,22 @@ static void service_task(void *arg)
             (void)nova_audio_step(samples, &ignored);
         }
         link_state = nova_link_status(link, &reason, NULL, NULL);
+        const nova_voice_info *wake_info = nova_voice_status(voice);
+        int playing = wake_info->state == NOVA_VOICE_SPEAKING || !nova_audio_idle();
+        if (was_playing && !playing) {
+            playback_ended_ms = (uint32_t)ticks_ms(NULL);
+        }
+        was_playing = playing;
+        nova_wake_facts wake_facts = {
+            .idle = wake_info->state == NOVA_VOICE_IDLE,
+            .connected = link_state == NOVA_LINK_CONNECTED && atomic_load(&network_up),
+            .muted = atomic_load(&mute_requested),
+            .paused = pausing || atomic_load(&pause_requested),
+            .playing = playing,
+            .follow_up = wake_info->follow_up || nova_voice_follow_waiting(voice),
+            .playback_ended_ms = playback_ended_ms
+        };
+        nova_wake_service_facts(&wake_facts);
         crypto_session_set(link_state == NOVA_LINK_CONNECTED);
         portENTER_CRITICAL(&press_lock);
         int pending_press = press_pending;
@@ -457,6 +489,7 @@ void nova_service_network(int up)
 void nova_service_bound(int bound)
 {
     nova_net_set_bound(bound);
+    atomic_store(&identity_bound, !!bound);
     atomic_fetch_add(&bound_version, 1);
 }
 
@@ -469,6 +502,11 @@ void nova_service_press(void)
         press_pending = 1;
     }
     portEXIT_CRITICAL(&press_lock);
+}
+
+void nova_service_wake(void)
+{
+    atomic_store(&wake_requested, true);
 }
 
 void nova_service_set_style(int gentleman)
