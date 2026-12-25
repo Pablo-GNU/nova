@@ -5665,6 +5665,89 @@ async fn desktop_queued_grant_is_bound_to_its_turn() {
 }
 
 #[tokio::test]
+async fn desktop_trust_withdrawal_cancels_pending() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (tmp, store, server, mut control, _node) = session_fixture_screen().await;
+    store.set_setting("approvals.device.control", "1").unwrap();
+    server.set_desktop_expiry_for_test(Duration::from_secs(1800), Duration::from_secs(60));
+    let (stream, fake) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+    let (reader, _writer) = tokio::io::split(fake);
+    let mut lines = BufReader::new(reader).lines();
+    send_turn(&mut control, "trusted-desktop", None).await;
+    let _: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let socket = tmp.path().join("state/brain/ipc/operator.sock");
+    let opened = tokio::spawn(async move {
+        desktop_call(&socket, json!({"id":1,"op":"desktop","action":"open",
+            "node":"node"})).await
+    });
+    let request_id = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Event::Message(envelope) = control.next().await.unwrap() {
+                if let Message::ControlDesktopRequest(request) = envelope.message {
+                    break request.request_id;
+                }
+            }
+        }
+    }).await.unwrap();
+    store.set_setting("approvals.device.control", "0").unwrap();
+    let operator = tmp.path().join("state/operator.sock");
+    let answer = desktop_call(&operator, json!({"id":2,"op":"desktop","action":"answer",
+        "request_id":request_id,"accept":true})).await;
+    assert_eq!(answer["error"]["code"], "no_request");
+    assert!(opened.await.unwrap()["ok"] != true);
+    assert!(store.list_attention(true).unwrap().is_empty());
+    server.shutdown().await;
+}
+#[tokio::test]
+async fn desktop_trust_withdrawal_closes_active_session() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (tmp, store, server, mut control, mut node) = session_fixture_screen().await;
+    store.set_setting("approvals.device.control", "1").unwrap();
+    let (stream, fake) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+    let (reader, _writer) = tokio::io::split(fake);
+    let mut lines = BufReader::new(reader).lines();
+    send_turn(&mut control, "trusted-desktop", None).await;
+    let _: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let socket = tmp.path().join("state/brain/ipc/operator.sock");
+    let opened = tokio::spawn(async move {
+        desktop_call(&socket, json!({"id":1,"op":"desktop","action":"open",
+            "node":"node"})).await
+    });
+    let request_id = loop {
+        let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next())
+            .await.unwrap().unwrap() else { continue };
+        if let Message::ControlDesktopRequest(r) = e.message { break r.request_id; }
+    };
+    control.send(&Envelope::new("answer", "control", None,
+        Message::ControlDesktopAnswer(nova_proto::ControlDesktopAnswer { request_id, accept: true })))
+        .await.unwrap();
+    let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), node.next())
+        .await.unwrap().unwrap() else { panic!("expected open") };
+    let Message::DesktopOpen(open) = e.message else { panic!("expected open") };
+    node.send(&Envelope::new("open-ok", "node", Some(e.id),
+        Message::DesktopResult(nova_proto::DesktopResult { session: open.session.clone(), ok: true })))
+        .await.unwrap();
+    assert_eq!(opened.await.unwrap()["ok"], true);
+    store.set_setting("approvals.device.control", "0").unwrap();
+    server.set_desktop_expiry_for_test(Duration::from_secs(1800), Duration::from_millis(25));
+    let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), node.next())
+        .await.unwrap().unwrap() else { panic!("expected close") };
+    assert!(matches!(e.message, Message::DesktopClose(ref c) if c.session == open.session));
+    assert!(store.list_audit().unwrap().iter().any(|entry| {
+        entry.action == "desktop.close" && entry.params_json.contains("trust_withdrawn")
+    }));
+    let list = desktop_call(&tmp.path().join("state/operator.sock"), json!({"id":2,
+        "op":"desktop","action":"list"})).await;
+    assert_eq!(list["sessions"].as_array().unwrap().len(), 0);
+    server.shutdown().await;
+}
+#[tokio::test]
 async fn desktop_trusted_session_survives_turn_end_and_tick() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

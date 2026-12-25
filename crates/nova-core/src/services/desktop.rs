@@ -48,13 +48,15 @@ pub struct QueueEntry {
     pub ticket: RequestId, pub node: String, pub controller: String, pub actor_kind: String,
     pub since: Instant, pub owner_turn: Option<u64>,
 }
-pub struct DesktopSessions { nodes: HashMap<String, State>, queues: HashMap<String, VecDeque<QueueEntry>>, promotions: Vec<Event>, next_id: u64, idle_limit: Duration, pending_limit: Duration }
+pub struct DesktopSessions { nodes: HashMap<String, State>, queues: HashMap<String, VecDeque<QueueEntry>>, openers: HashMap<u64, String>, promotions: Vec<Event>, next_id: u64, idle_limit: Duration, pending_limit: Duration }
 
 impl Default for DesktopSessions {
-    fn default() -> Self { Self { nodes: HashMap::new(), queues: HashMap::new(), promotions: Vec::new(), next_id: 0, idle_limit: IDLE_LIMIT, pending_limit: PENDING_LIMIT } }
+    fn default() -> Self { Self { nodes: HashMap::new(), queues: HashMap::new(), openers: HashMap::new(), promotions: Vec::new(), next_id: 0, idle_limit: IDLE_LIMIT, pending_limit: PENDING_LIMIT } }
 }
 
 impl DesktopSessions {
+    pub fn set_opener(&mut self, ticket: RequestId, actor: &str) { self.openers.insert(ticket, actor.into()); }
+    pub fn opener(&self, id: u64) -> Option<&str> { self.openers.get(&id).map(String::as_str) }
     pub fn set_idle_limit(&mut self, limit: Duration) { assert!(!limit.is_zero()); self.idle_limit = limit; }
     pub fn set_pending_limit(&mut self, limit: Duration) { assert!(!limit.is_zero()); self.pending_limit = limit; }
     pub fn pending_limit(&self) -> Duration { self.pending_limit }
@@ -123,11 +125,13 @@ impl DesktopSessions {
             }
         }).ok_or(Error::NoRequest)?;
         if now.saturating_duration_since(since) > self.pending_limit {
+            self.openers.remove(&request_id);
             self.nodes.remove(&node);
             self.promote(&node, now);
             return Ok(Event::TimedOut { node, request_id });
         }
         if !accept {
+            self.openers.remove(&request_id);
             self.nodes.remove(&node);
             self.promote(&node, now);
             return Ok(Event::Denied { node, request_id });
@@ -137,6 +141,7 @@ impl DesktopSessions {
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let hash = Sha256::digest(token.as_bytes()).into();
         let id = self.next_id();
+        if let Some(actor) = self.openers.remove(&request_id) { self.openers.insert(id, actor); }
         self.nodes.insert(node.clone(), State::Active {
             id, hash, since: now, last_activity: now, controller, running_execs: 0, owner_turn,
         });
@@ -158,25 +163,34 @@ impl DesktopSessions {
     }
     /// Ends everything opened by an untrusted turn.
     pub fn close_owned(&mut self, turn: u64, now: Instant) -> Vec<Event> {
-        self.close_matching(|owner| owner == turn, now)
+        self.close_matching(|_, owner| owner == Some(turn), now)
     }
     /// Ends owned requests and sessions other than the currently running turn.
     pub fn close_orphans(&mut self, running: Option<u64>, now: Instant) -> Vec<Event> {
-        self.close_matching(|owner| Some(owner) != running, now)
+        self.close_matching(|_, owner| owner.is_some() && owner != running, now)
     }
-    fn close_matching(&mut self, matches: impl Fn(u64) -> bool, now: Instant) -> Vec<Event> {
+    pub fn close_distrusted(&mut self, trusted: impl Fn(&str) -> bool, now: Instant) -> Vec<Event> {
+        let ids: std::collections::HashSet<_> = self.openers.iter()
+            .filter_map(|(id, actor)| (!trusted(actor)).then_some(*id)).collect();
+        self.openers.retain(|id, _| !ids.contains(id) && (
+            self.nodes.values().any(|state| match state {
+                State::Pending { id: current, .. } | State::Active { id: current, .. } => id == current,
+            }) || self.queues.values().flatten().any(|entry| entry.ticket == *id)));
+        self.close_matching(|id, _| ids.contains(&id), now)
+    }
+    fn close_matching(&mut self, matches: impl Fn(u64, Option<u64>) -> bool, now: Instant) -> Vec<Event> {
         let mut events = Vec::new();
         let queued: Vec<_> = self.queues.values().flatten()
-            .filter(|entry| entry.owner_turn.is_some_and(&matches))
+            .filter(|entry| matches(entry.ticket, entry.owner_turn))
             .map(|entry| entry.ticket).collect();
         for ticket in queued {
             events.push(self.dequeue(ticket).expect("queued ticket exists"));
         }
         let nodes: Vec<_> = self.nodes.iter().filter_map(|(node, state)| {
-            let owner = match state {
-                State::Pending { owner_turn, .. } | State::Active { owner_turn, .. } => owner_turn,
+            let (id, owner) = match state {
+                State::Pending { id, owner_turn, .. } | State::Active { id, owner_turn, .. } => (id, owner_turn),
             };
-            owner.is_some_and(&matches).then(|| node.clone())
+            matches(*id, *owner).then(|| node.clone())
         }).collect();
         for node in nodes {
             let event = match self.nodes.remove(&node).expect("owned node exists") {
@@ -301,6 +315,34 @@ mod tests {
             Event::Accepted { session_id, token, .. } => (session_id, token),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn close_distrusted_removes_all_states_and_preserves_others() {
+        let now = Instant::now();
+        let mut s = DesktopSessions::default();
+        let (active, _) = s.request_or_queue("a", "a", "mcp", now).unwrap();
+        s.set_opener(active, "bad");
+        let session = match s.answer(active, true, now).unwrap() {
+            Event::Accepted { session_id, .. } => session_id,
+            _ => panic!("expected accepted"),
+        };
+        let (queued, _) = s.request_or_queue("a", "q", "mcp", now).unwrap();
+        s.set_opener(queued, "bad");
+        let (pending, _) = s.request_or_queue("b", "b", "mcp", now).unwrap();
+        s.set_opener(pending, "bad");
+        let (good, _) = s.request_or_queue("a", "good", "mcp", now).unwrap();
+        s.set_opener(good, "good");
+        let (operator, _) = s.request_or_queue("c", "operator", "operator", now).unwrap();
+        let events = s.close_distrusted(|actor| actor == "good", now);
+        assert!(events.contains(&Event::Closed {
+            node: "a".into(), session_id: session, reason: CloseReason::Done,
+        }));
+        assert!(events.contains(&Event::Cancelled { node: "a".into(), request_id: queued }));
+        assert!(events.contains(&Event::Cancelled { node: "b".into(), request_id: pending }));
+        assert!(s.ticket_owned_by(good, None));
+        assert!(s.ticket_owned_by(operator, None));
+        assert_eq!(s.opener(good), Some("good"));
     }
 
     #[test]

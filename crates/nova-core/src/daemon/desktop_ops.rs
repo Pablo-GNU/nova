@@ -314,6 +314,11 @@ pub(crate) fn desktop_dequeue(request: &Value, shared: &Shared, desktop: &Arc<Mu
     }
 }
 
+fn still_trusted(shared: &Shared, actor: &str) -> bool {
+    shared.lock().ok().is_some_and(|guard| crate::services::approvals::origin_still_trusted(
+        &guard.0, &crate::services::turn_origin::TurnOrigin::new(actor, true),
+    ))
+}
 pub(crate) fn desktop_answer(request: &Value, shared: &Shared, desktop: &Arc<Mutex<DesktopState>>) -> Value {
     use crate::services::desktop::{Error, Event};
     use std::time::Instant;
@@ -328,7 +333,10 @@ pub(crate) fn desktop_answer(request: &Value, shared: &Shared, desktop: &Arc<Mut
     }
     let response = if let (Some(request_id), Some(accept)) = (request["request_id"].as_u64(), request["accept"].as_bool()) {
         match desktop.lock() {
-            Ok(mut state) => match state.sessions.answer(request_id, accept, Instant::now()) {
+            Ok(mut state) => {
+                let withdrawn = accept && state.sessions.opener(request_id)
+                    .is_some_and(|actor| !still_trusted(shared, actor));
+                let result = match state.sessions.answer(request_id, accept && !withdrawn, Instant::now()) {
                 Ok(event) => {
                     desktop_attention_resolve(shared, &mut state, request_id);
                     desktop_changed(shared, &state);
@@ -346,6 +354,8 @@ pub(crate) fn desktop_answer(request: &Value, shared: &Shared, desktop: &Arc<Mut
                 }
                 Err(Error::NoRequest) => failure("no_request", "request not found"),
                 Err(_) => failure("internal", "answer failed"),
+                };
+                if withdrawn { failure("no_request", "request not found") } else { result }
             },
             Err(_) => failure("internal", "desktop state unavailable"),
         }
@@ -540,7 +550,12 @@ pub(super) async fn desktop_request(
         Ok(mut state) => match state.sessions.request_or_queue_owned(
             node, request["controller"].as_str().unwrap_or("operator"),
             request["actor"].as_str().unwrap_or("operator"), owner, Instant::now(),
-        ) {
+        ).map(|result| {
+            if let Some(origin) = origin.filter(|origin| origin.trusted) {
+                state.sessions.set_opener(result.0, &origin.actor_id);
+            }
+            result
+        }) {
             Ok((ticket, Event::Queued { position, .. })) => {
                 let mut bytes = [0u8; 16];
                 if getrandom::fill(&mut bytes).is_err() { let _ = state.sessions.dequeue(ticket); Err(failure("internal", "ticket generation failed")) } else {
@@ -794,7 +809,11 @@ pub(crate) async fn desktop_expiry_worker(
                 };
                 let mut events: Vec<_> = process_desktop_events(
                     &shared, &desktop, &mut state, ended, nova_proto::DesktopCloseReason::Done,
-                ).into_iter().map(|(event, opening)| (event, opening, true)).collect();
+                ).into_iter().map(|(event, opening)| (event, opening, Some("turn_ended"))).collect();
+                let withdrawn = state.sessions.close_distrusted(|actor| still_trusted(&shared, actor), now);
+                events.extend(process_desktop_events(
+                    &shared, &desktop, &mut state, withdrawn, nova_proto::DesktopCloseReason::Done,
+                ).into_iter().map(|(event, opening)| (event, opening, Some("trust_withdrawn"))));
                 if ended_turn.is_none() {
                     prune_terminal(&mut state);
                     let mut expired = state.sessions.expire_pending(now);
@@ -802,26 +821,26 @@ pub(crate) async fn desktop_expiry_worker(
                     events.extend(process_desktop_events(
                         &shared, &desktop, &mut state, expired,
                         nova_proto::DesktopCloseReason::Expired,
-                    ).into_iter().map(|(event, opening)| (event, opening, false)));
+                    ).into_iter().map(|(event, opening)| (event, opening, None)));
                 }
                 events
             }
             Err(error) => { eprintln!("desktop expiry state: {error}"); continue; }
         };
-        for (event, opening, ended) in events {
+        for (event, opening, audit_reason) in events {
             if let Event::Closed { node, session_id, .. } = event {
                 let shared = shared.clone();
                 let mut shutdown = shutdown.clone();
                 jobs.spawn(async move {
                     let audit = serde_json::json!({"actor":"core"});
-                    let reason = if ended {
+                    let reason = if audit_reason.is_some() {
                         nova_proto::DesktopCloseReason::Done
                     } else {
                         nova_proto::DesktopCloseReason::Expired
                     };
-                    let (action, params) = if ended {
+                    let (action, params) = if let Some(audit_reason) = audit_reason {
                         let params = serde_json::json!({
-                            "session_id":session_id,"reason":"turn_ended"
+                            "session_id":session_id,"reason":audit_reason
                         });
                         ("close", params)
                     } else {
