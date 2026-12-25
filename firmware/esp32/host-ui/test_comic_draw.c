@@ -19,6 +19,18 @@ static void text_test(void)
     assert(start == 0 && end > start);
 }
 
+static void line_offsets_test(void)
+{
+    uint64_t offsets[16] = {0};
+    int width = comic_text_width(&comic_font_body, "café ");
+    assert(comic_text_lines(&comic_font_body, "", width, offsets, 16) == 0);
+    assert(comic_text_lines(&comic_font_body, "café café café", width, offsets, 16) == 3);
+    assert(offsets[0] == 0 && offsets[1] == 5 && offsets[2] == 10);
+    int count = comic_text_lines(&comic_font_body, "aaaaaaaaaa", width, offsets, 16);
+    assert(count > 1);
+    assert(offsets[0] == 0 && offsets[1] > 0);
+}
+
 static void sprite_test(void)
 {
     static uint16_t pixels[322 * 482];
@@ -206,6 +218,7 @@ int main(void)
     stripe_test();
     sparkle_test();
     text_test();
+    line_offsets_test();
     sprite_test();
     rendered_text_test();
     page_test();

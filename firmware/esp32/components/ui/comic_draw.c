@@ -221,6 +221,29 @@ static const char *line_end(const comic_font *font, const char *text, int width)
     return *cursor == '\n' ? cursor + 1 : cursor;
 }
 
+int comic_text_lines(const comic_font *font, const char *text, int width,
+                     uint64_t *offsets, int max)
+{
+    if (!font || !text || width <= 0) {
+        return 0;
+    }
+    const char *cursor = text;
+    uint64_t offset = 0;
+    int count = 0;
+    while (*cursor && count < INT_MAX) {
+        if (offsets && count < max) {
+            offsets[count] = offset;
+        }
+        const char *end = line_end(font, cursor, width);
+        while (cursor < end) {
+            next_codepoint(&cursor);
+            offset++;
+        }
+        count++;
+    }
+    return count;
+}
+
 int comic_text_page(const comic_font *font, const char *text, int width, int lines, int page,
                     size_t *start, size_t *end)
 {
