@@ -124,11 +124,14 @@ function applyTheme() {
   panel.classList.toggle('gentle', theme === 'gentleman');
 }
 applyTheme();
-frame.querySelector('.toggle').addEventListener('click', () => {
-  theme = theme === 'linux-1' ? 'gentleman' : 'linux-1';
-  try { localStorage.setItem('nova.avatar', theme); } catch (_) {}
-  applyTheme();
+const style = window.SharedStyle.createStyle({
+  read: () => { try { return localStorage.getItem('nova.avatar'); } catch (_) { return null; } },
+  write: value => { try { localStorage.setItem('nova.avatar', value); } catch (_) {} },
+  apply: value => { theme = value; applyTheme(); },
+  invoke,
+  error: message => { document.getElementById('style-status').textContent = message; }
 });
+frame.querySelector('.toggle').addEventListener('click', () => { void style.toggle(); });
 panel.hidden = false;
 frame.hidden = true;
 function pairing(value) {
@@ -481,7 +484,10 @@ function registerAsks(asks) {
 }
 function pushEvent(value) { chatEvent({...value, origin: 'push'}); }
 function connection(value) {
+  const wasOnline = online;
   online = value.state === 'Conectado';
+  if (online && !wasOnline) void style.connected();
+  else if (!online) style.offline();
   connectionState = value.state;
   if (!online) { voicePending = false; audioPlaying = false; }
   if (initialSnapshotReady) renderAll();
@@ -519,6 +525,7 @@ async function init() {
   await listen('attention-changed', event => attentionChanged(event.payload));
   await listen('conversation-sync', () => { void refreshConversation(); });
   await listen('pairing', event => { pairingEvents++; pairing(event.payload); });
+  await listen('style-changed', event => style.changed(event.payload));
   await listen('conn-state', event => { connectionEvents++; connection(event.payload); });
   const versions = [transcriptEvents, pairingEvents, connectionEvents];
   const snapshot = await invoke('bridge_snapshot');

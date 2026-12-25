@@ -187,8 +187,13 @@
       }
       return Math.min(SIZE.balloonMaxWidth,Math.ceil(width));
     }
-    function theme() {
-      try { character=localStorage.getItem('nova.avatar') === 'gentleman' ? 'gentleman' : 'linux-1'; } catch (_) {}
+    function theme(value) {
+      if (value === 'pablo' || value === 'gentleman') {
+        character=value === 'pablo' ? 'linux-1' : value;
+        try { localStorage.setItem('nova.avatar', character); } catch (_) {}
+      } else {
+        try { character=localStorage.getItem('nova.avatar') === 'gentleman' ? 'gentleman' : 'linux-1'; } catch (_) {}
+      }
       stage.classList.toggle('gentle', character === 'gentleman');
       doc.getElementById('pablo').hidden=character !== 'linux-1';
       doc.getElementById('gentle').hidden=character !== 'gentleman';
@@ -275,6 +280,7 @@
       updateBadge(); render();
     },dispatch(event){
       const payload=event.payload || {};
+      if (event.type === 'style-changed') { theme(payload.avatar); return; }
       if (event.type === 'widget-visible') { awaitingAvatarClick=true; bubble.hidden=true; showTail(false); avatar.setAttribute('aria-expanded','false'); layout(); return; }
       if (event.type === 'main-visible') { unread=0; deferred=[]; deferredAsks.clear(); updateBadge(); render(); return; }
       if (event.type === 'conn-state') { online=payload.state==='Conectado'; controls(); }

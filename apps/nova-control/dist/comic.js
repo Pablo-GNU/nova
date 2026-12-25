@@ -438,7 +438,6 @@ function setTheme(theme) {
   Promise.allSettled([...character.querySelectorAll('img')].map(img => img.decode())).then(() => {
     if (ticket !== generation) return;
     relayout();
-    history.scrollTop = history.scrollHeight;
     requestAnimationFrame(() => { if (ticket === generation) relayout(); });
   });
 }

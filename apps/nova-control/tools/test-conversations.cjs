@@ -86,7 +86,7 @@ assert.equal(classify('hablamos de otra conversación'), null);
   const calls = [], events = {}, invokes = [];
   const comic = Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','resetConversation','setState','setTheme','relayout','refreshAsks'].map(name => [name, (...args) => calls.push([name,...args])]));
   let config, resolveSwitch, rejectSwitch, resolveSend, snapshotVersion = 1, snapshotMessages = [{role:'assistant',text:'anterior'}], startupUncertain = false;
-  const win = new Element(); win.AvatarGesture=require('../dist/avatar-gesture.js'); win.Comic = comic;
+  const win = new Element(); win.SharedStyle=require('../dist/shared-style.js'); win.AvatarGesture=require('../dist/avatar-gesture.js'); win.Comic = comic;
   win.Conversations = {classify, create(options) { config = options; return {update(){},open(){},newConversation(){return options.mutate('conversation_new');}}; }};
   win.__TAURI__ = {core:{invoke: async (name,args) => { invokes.push([name,args]); if (name === 'bridge_snapshot') return {conversation_uncertain:startupUncertain,transcript_version:snapshotVersion,messages:snapshotMessages,pairing:{active:false},'conn-state':{state:'Conectado'}}; if (name === 'chat_send') return await new Promise(resolve => {resolveSend=resolve;}); if (name === 'conversation_new' || name === 'conversation_switch') return await new Promise((resolve,reject) => {resolveSwitch=resolve;rejectSwitch=reject;}); }},event:{listen:async(name,fn)=>{events[name]=fn;}}};
   vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../dist/app.js'),'utf8'), {window:win,document:doc,localStorage:{getItem(){}},setTimeout,clearTimeout,console});

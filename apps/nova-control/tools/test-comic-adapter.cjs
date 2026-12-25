@@ -21,7 +21,7 @@ if (!process.env.NOVA_ADAPTER_TEST_CHILD) {
     setAttribute() {} replaceChildren() {} append() {} appendChild() {} focus() {}
     requestSubmit() { return this.fire('submit'); }
   }
-  const ids = ['workspace','pairing','fingerprint','endpoint','chat-input','chat-send','chat-stop','chat-form','connection','theme','avatar','transcript','chat-error'];
+  const ids = ['workspace','pairing','fingerprint','endpoint','chat-input','chat-send','chat-stop','chat-form','connection','theme','avatar','transcript','chat-error','style-status'];
   const els = Object.fromEntries(ids.map(id => [id, new Element()]));
   const toggle = new Element(); els.workspace.querySelector = () => toggle;
   const document = new Element(); document.getElementById = id => els[id]; document.querySelectorAll = () => [];
@@ -29,7 +29,7 @@ if (!process.env.NOVA_ADAPTER_TEST_CHILD) {
   const calls = [], events = {}, invocations = []; let resolvePending;
   const Comic = Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','resetConversation','setState','setTheme','relayout'].map(name => [name, (...args) => { if (name !== 'init') calls.push([name, ...args]); }]));
   const invoke = async (name, args) => { invocations.push([name,args]); if (name === 'bridge_snapshot') return {pairing:{active:false}, 'conn-state':{state:'Conectado'}, messages:[]}; if (name === 'chat_send') { if (args.text === 'pendiente') return new Promise(resolve => { resolvePending = resolve; }); return 'chat-1'; } };
-  const window = new Element(); window.AvatarGesture = require(path.join(path.dirname(process.argv[2]), 'avatar-gesture.js')); window.Comic = Comic; window.__TAURI__ = {core:{invoke},event:{listen:async (name, fn) => { events[name] = fn; }}};
+  const window = new Element(); window.SharedStyle = require(path.join(path.dirname(process.argv[2]), 'shared-style.js')); window.AvatarGesture = require(path.join(path.dirname(process.argv[2]), 'avatar-gesture.js')); window.Comic = Comic; window.__TAURI__ = {core:{invoke},event:{listen:async (name, fn) => { events[name] = fn; }}};
   const localStorage = {getItem: () => null, setItem() {}};
   const context = {window, document, localStorage, setTimeout, clearTimeout, console};
   vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), context);
@@ -83,6 +83,13 @@ if (!process.env.NOVA_ADAPTER_TEST_CHILD) {
     els['chat-input'].value = 'pendiente'; const pending = els['chat-form'].fire('submit');
     assert.equal(gesture(), 'thinking', 'sending before started is thinking');
     await toggle.fire('click'); assert.equal(gesture(), 'thinking', 'changing avatar preserves the gesture');
+    const beforeStyle = invocations.filter(([name]) => name === 'style_set').length;
+    els['chat-input'].value = 'borrador';
+    events['style-changed']({payload:{avatar:'gentleman'}});
+    assert.equal(gesture(), 'thinking', 'remote style preserves the gesture');
+    assert.equal(els['chat-input'].value, 'borrador', 'remote style preserves the draft');
+    assert.equal(calls.filter(([name]) => name === 'setTheme').at(-1)[1], 'gentleman');
+    assert.equal(invocations.filter(([name]) => name === 'style_set').length, beforeStyle, 'remote events are not echoed');
     resolvePending('pending'); await pending;
     events['chat-event']({payload:{chat_id:'remote',kind:'started',messages:[]}}); assert.equal(gesture(),'thinking');
     events['chat-event']({payload:{chat_id:'remote',kind:'delta',text:'Hola',messages:[]}}); assert.equal(gesture(),'speaking');

@@ -38,12 +38,12 @@
       }
     };
     async function refresh() {
-      if (loading && registered.size === 9) { refreshRequested = true; return; }
+      if (loading && registered.size === 10) { refreshRequested = true; return; }
       loading = true;
       let attempt = 0;
       for (;;) {
       try {
-        for (const type of ['chat-event', 'nova-push', 'attention-changed', 'pairing', 'conn-state', 'main-visible', 'widget-visible', 'conversation-sync', 'voice-state']) {
+        for (const type of ['chat-event', 'nova-push', 'attention-changed', 'pairing', 'conn-state', 'main-visible', 'widget-visible', 'conversation-sync', 'voice-state', 'style-changed']) {
           if (!registered.has(type)) {
             await listen(type, event => receive(type, event.payload));
             registered.add(type);
@@ -57,7 +57,7 @@
           view.dispatch({type:message.origin === 'push' ? 'nova-push' : 'chat-event', snapshot:true, payload:{kind, chat_id:message.chat_id, text:message.text, asks:message.asks, position:message.position, messages:[message]}});
         }
         if (view.snapshotVersion) view.snapshotVersion(snapshot.transcript_version);
-        for (const type of ['pairing', 'conn-state']) {
+        for (const type of ['pairing', 'conn-state', 'style-changed']) {
           if (snapshot[type] && !pending.some(event => event.type === type)) {
             view.dispatch({type, payload:snapshot[type]});
             if (type === 'conn-state') connectionState = snapshot[type].state;

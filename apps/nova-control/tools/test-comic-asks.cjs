@@ -14,7 +14,7 @@ const calls = [], events = {}, invocations = [];
 const Comic = Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','resetConversation','setState','setTheme','relayout','refreshAsks'].map(name => [name, (...args) => calls.push([name,...args])]));
 let rejectAnswer, resolveAnswer, rejectResolve, resolveResolve;
 const invoke = (name, args) => { invocations.push([name,args]); if (name === 'bridge_snapshot') return Promise.resolve({pairing:{active:false},'conn-state':{state:'Conectado'},messages:[]}); if (name === 'answer_ask') return new Promise((resolve,reject) => { resolveAnswer=resolve; rejectAnswer=reject; }); if (name === 'resolve_ask') return new Promise((resolve,reject) => { resolveResolve=resolve; rejectResolve=reject; }); return Promise.resolve(); };
-const window = new Element(); window.AvatarGesture=require('../dist/avatar-gesture.js'); window.Comic = Comic; window.__TAURI__ = {core:{invoke},event:{listen:async (name,fn) => { events[name]=fn; }}};
+const window = new Element(); window.SharedStyle=require('../dist/shared-style.js'); window.AvatarGesture=require('../dist/avatar-gesture.js'); window.Comic = Comic; window.__TAURI__ = {core:{invoke},event:{listen:async (name,fn) => { events[name]=fn; }}};
 vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../dist/app.js'),'utf8'), {window,document,localStorage:{getItem(){},setItem(){}},setTimeout,clearTimeout,console});
 (async () => {
   await new Promise(resolve => setImmediate(resolve));

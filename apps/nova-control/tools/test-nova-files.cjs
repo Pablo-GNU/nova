@@ -31,7 +31,7 @@ async function start(messages) {
   win.Comic=Object.fromEntries(['init','resetConversation','setState','setTheme','relayout','refreshAsks'].map(name=>[name,()=>{}]));
   win.Comic.addHistory=value=>rendered.push(value); win.Comic.setCurrent=value=>rendered.push(value); win.Comic.clearCurrent=()=>{};
   const context={window:win,document:doc,localStorage:storage,Date:Clock,setTimeout,clearTimeout,console,Promise};
-  context.window.AvatarGesture=require('../dist/avatar-gesture.js'); vm.runInNewContext(source('file-kind.js'),context); vm.runInNewContext(source('attachments.js'),context); vm.runInNewContext(source('app.js'),context);
+  context.window.SharedStyle=require('../dist/shared-style.js'); context.window.AvatarGesture=require('../dist/avatar-gesture.js'); vm.runInNewContext(source('file-kind.js'),context); vm.runInNewContext(source('attachments.js'),context); vm.runInNewContext(source('app.js'),context);
   await tick(); await tick();
   return {events,rendered,opened,win,els,mutate,calls};
 }

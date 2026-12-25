@@ -17,6 +17,8 @@ const { connect } = require('../dist/avatar-native.js');
   assert.deepEqual(events.map(e=>[e.type,e.payload.kind,e.payload.text]), [['nova-push','final','question'],['chat-event','delta','unversioned'],['pairing',undefined,undefined],['conn-state',undefined,undefined],['nova-push','delta','new']]);
   assert.equal(events.find(e=>e.type==='pairing').payload.active,false);
   assert.equal(events.find(e=>e.type==='conn-state').payload.state,'new');
+  handlers['style-changed']({payload:{avatar:'gentleman'}});
+  assert.deepEqual(events.at(-1),{type:'style-changed',payload:{avatar:'gentleman'}});
   handlers['attention-changed']({payload:{item:{id:7,resolved_at:1}}});
   assert.equal(events.at(-1).type,'attention-changed');
   handlers['chat-event']({payload:{kind:'final',text:'reply'}});

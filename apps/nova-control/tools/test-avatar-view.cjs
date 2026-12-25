@@ -38,6 +38,11 @@ class Element {
  e.message.scrollTop=30;e.message.handlers.scroll({currentTarget:e.message});e.message.scrollHeight=150;
  view.dispatch({type:'chat-event',payload:{kind:'delta',chat_id:1,text:' third'}});
  assert.equal(e.message.scrollTop,30,'manual scroll up preserved');
+ e.input.value='borrador'; const gestureBeforeStyle=e.stage.dataset.state;
+ view.dispatch({type:'style-changed',payload:{avatar:'gentleman'}});
+ assert.equal(e.gentle.hidden,false); assert.equal(e.pablo.hidden,true);
+ assert.equal(e.message.scrollTop,30); assert.equal(e.input.value,'borrador');
+ assert.equal(e.stage.dataset.state,gestureBeforeStyle, 'style preserves ongoing gesture');
  e.message.scrollTop=127;e.message.handlers.scroll({currentTarget:e.message});e.message.scrollHeight=180;
  view.dispatch({type:'chat-event',payload:{kind:'delta',chat_id:1,text:' fourth'}});
  assert.equal(e.message.scrollTop,180,'return to bottom resumes following');

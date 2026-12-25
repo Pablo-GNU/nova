@@ -859,6 +859,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let mut turns = client.subscribe_turns();
     let mut conversations = client.subscribe_conversation();
     let mut settings = client.subscribe_settings();
+    let mut styles = client.subscribe_style();
     let mut brain_models = client.subscribe_brain_model();
     let mut voice = client.subscribe_voice();
     let mut connection = client.connection_state();
@@ -993,6 +994,17 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
         }
     });
     let handle = app.clone();
+    let style_client = client.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match styles.recv().await {
+                Ok(change) => publish(&handle, "style-changed", json!(change)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => resync_style(&handle, &style_client).await,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
             match brain_models.recv().await {
@@ -1022,6 +1034,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
                 }
                 resync_conversation(&handle, &connected_client).await;
                 resync_persona(&handle, &connected_client).await;
+                resync_style(&handle, &connected_client).await;
                 notify_brain_refetch(&handle);
                 if let Ok(list) = connected_client.attention_list(false).await {
                     update_tray(&handle, list.counts.attention);
@@ -1070,6 +1083,11 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
 async fn resync_persona(app: &tauri::AppHandle, client: &ControlClient) {
     if let Ok(persona) = client.settings_get().await {
         let _ = app.emit("persona-changed", json!({"persona": persona}));
+    }
+}
+async fn resync_style(app: &tauri::AppHandle, client: &ControlClient) {
+    if let Ok(avatar) = client.style_get().await {
+        publish(app, "style-changed", json!({"avatar": avatar}));
     }
 }
 fn notify_brain_refetch(app: &tauri::AppHandle) {
@@ -1161,6 +1179,19 @@ pub async fn persona_set(app: tauri::AppHandle, persona: String) -> Result<Strin
     validate_persona(&persona)?;
     client(&app)?.settings_set(&persona).await.map_err(|error| error.to_string())
 }
+#[tauri::command]
+pub async fn style_get(app: tauri::AppHandle) -> Result<Value, String> {
+    client(&app)?.style_get().await.map(|avatar| json!(avatar)).map_err(|error| error.to_string())
+}
+fn validate_style(avatar: &str) -> Result<(), String> {
+    if matches!(avatar, "pablo" | "gentleman") { Ok(()) } else { Err("Avatar inválido".into()) }
+}
+#[tauri::command]
+pub async fn style_set(app: tauri::AppHandle, avatar: String) -> Result<Value, String> {
+    validate_style(&avatar)?;
+    let avatar = serde_json::from_value(json!(avatar)).map_err(|error| format!("{error}"))?;
+    client(&app)?.style_set(avatar).await.map(|avatar| json!(avatar)).map_err(|error| error.to_string())
+}
 fn validate_brain_model(provider: &str, model: &str, level: &str) -> Result<(), String> {
     if (provider.is_empty() && model.is_empty() && level == "off")
         || (!provider.is_empty() && !model.is_empty() && matches!(level, "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")) {
@@ -1184,7 +1215,15 @@ pub async fn brain_model_set(app: tauri::AppHandle, provider: String, model: Str
 }
 #[cfg(test)]
 mod persona_tests {
-    use super::{validate_persona, validate_brain_model};
+    use super::{validate_persona, validate_brain_model, validate_style};
+    #[test]
+    fn accepts_only_supported_styles() {
+        assert!(validate_style("pablo").is_ok());
+        assert!(validate_style("gentleman").is_ok());
+        for invalid in ["linux-1", "", "Gentleman"] {
+            assert_eq!(validate_style(invalid).unwrap_err(), "Avatar inválido");
+        }
+    }
     #[test]
     fn validates_brain_selection() {
         assert!(validate_brain_model("", "", "off").is_ok());

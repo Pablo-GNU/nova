@@ -13,7 +13,7 @@ class Element {
   const document = new Element(); document.getElementById = id => nodes[id];
   const calls = [], events = {}, renders = []; let snapshot = {transcript_version:0,messages:[],pairing:{active:false},'conn-state':{state:'Conectado'}};
   const comic = Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','resetConversation','setState','setTheme','relayout','refreshAsks'].map(name => [name, (...args) => renders.push([name,...args])]));
-  const window = new Element(); window.AvatarGesture=require('../dist/avatar-gesture.js'); window.Comic = comic;
+  const window = new Element(); window.SharedStyle=require('../dist/shared-style.js'); window.AvatarGesture=require('../dist/avatar-gesture.js'); window.Comic = comic;
   window.__TAURI__ = {core:{invoke:async (name,args) => { calls.push([name,args]); if (name === 'bridge_snapshot') return snapshot; if (name === 'chat_send') return String(calls.filter(([n]) => n === 'chat_send').length); }},event:{listen:async(name,fn)=>{events[name]=fn;}}};
   vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../dist/app.js'),'utf8'), {window,document,localStorage:{getItem(){}},setTimeout,clearTimeout,console});
   await new Promise(resolve => setImmediate(resolve));

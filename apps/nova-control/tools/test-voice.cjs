@@ -19,7 +19,7 @@ class Element {
   const nodes = Object.fromEntries(ids.map(id => [id, new Element()]));
   const document = new Element(); document.getElementById = id => nodes[id]; document.documentElement = new Element();
   const calls = [], events = {}, rejections = [], gestures = [];
-  const window = new Element(); window.AvatarGesture=require('../dist/avatar-gesture.js'); window.Comic = Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','resetConversation','setState','setTheme','relayout','refreshAsks'].map(name => [name, () => {}]));
+  const window = new Element(); window.SharedStyle=require('../dist/shared-style.js'); window.AvatarGesture=require('../dist/avatar-gesture.js'); window.Comic = Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','resetConversation','setState','setTheme','relayout','refreshAsks'].map(name => [name, () => {}]));
   window.Comic.setState = state => gestures.push(state);
   window.__TAURI__ = {core:{invoke:async name => { calls.push(name); if (name === 'voice_listen_start' && rejections.length) return new Promise((resolve, reject) => rejections.shift()(reject)); if (name === 'bridge_snapshot') return {messages:[],pairing:{active:false},'conn-state':{state:'Conectado'}}; }},event:{listen:async (name, fn) => {events[name] = fn;}}};
   vm.runInNewContext(fs.readFileSync(path.join(dist, 'app.js'), 'utf8'), {window,document,localStorage:{getItem(){}},setTimeout,clearTimeout,console});

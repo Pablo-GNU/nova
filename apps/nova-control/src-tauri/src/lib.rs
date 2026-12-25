@@ -374,6 +374,8 @@ pub fn run() {
             bridge::settings_set_voice,
             bridge::persona_get,
             bridge::persona_set,
+            bridge::style_get,
+            bridge::style_set,
             bridge::brain_options_get,
             bridge::brain_model_set,
             voice::voice_devices,

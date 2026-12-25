@@ -147,7 +147,7 @@ vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname, '../dist
   const calls = [], rendered = [], events = {};
   let ready = false, cleared = 0;
   const attach = {setEnabled(){}, ready:()=>ready, hasItems:()=>true, items:()=>[{id:'transfer-1',name:'uno.pdf'}], clear(){cleared++;}};
-  const win = new Element(); win.AvatarGesture=require('../dist/avatar-gesture.js');
+  const win = new Element(); win.SharedStyle=require('../dist/shared-style.js'); win.AvatarGesture=require('../dist/avatar-gesture.js');
   win.Attachments = {create:()=>attach};
   win.Comic = Object.fromEntries(['init','addHistory','setCurrent','clearCurrent','resetConversation','setState','setTheme','relayout','refreshAsks'].map(name => [name, (...args)=>rendered.push([name,...args])]));
   win.__TAURI__ = {event:{listen:async(name,fn)=>{events[name]=fn;}},core:{invoke:async(name,args)=>{calls.push([name,args]); if(name==='bridge_snapshot') return {conversation_id:'conv',transcript_version:1,messages:[],pairing:{active:false},'conn-state':{state:'Conectado'}}; if(name==='chat_send') return 'turn-1';}}};
