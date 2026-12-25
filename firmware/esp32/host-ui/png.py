@@ -40,3 +40,9 @@ for name, frame in zip(wifi_names, frames):
               (frame[y * 960:(y + 1) * 960] for y in range(480)))
 write_png(pathlib.Path("build/wifi-sheet.png"), 320 * len(frames), 480,
           (b"".join(frame[y * 960:(y + 1) * 960] for frame in frames) for y in range(480)))
+
+idle = subprocess.run(["build/idle_shots"], check=True, stdout=subprocess.PIPE).stdout
+if len(idle) != frame_size:
+    raise ValueError("unexpected idle image size")
+write_png(pathlib.Path("build/idle.png"), 320, 480,
+          (idle[y * 960:(y + 1) * 960] for y in range(480)))

@@ -26,7 +26,8 @@ typedef struct {
 typedef struct { int x, y, w, h; } wifi_rect;
 typedef enum {
     WIFI_BUTTON_RESCAN, WIFI_BUTTON_OTHER, WIFI_BUTTON_SHOW, WIFI_BUTTON_CANCEL,
-    WIFI_BUTTON_CONFIRM, WIFI_BUTTON_RETRY, WIFI_BUTTON_CHOOSE, WIFI_BUTTON_CONTINUE
+    WIFI_BUTTON_CONFIRM, WIFI_BUTTON_RETRY, WIFI_BUTTON_CHOOSE, WIFI_BUTTON_CONTINUE,
+    WIFI_BUTTON_CLOSE
 } wifi_button;
 typedef enum { WIFI_KEY_CHAR, WIFI_KEY_SHIFT, WIFI_KEY_MODE, WIFI_KEY_SPACE, WIFI_KEY_DELETE }
     wifi_key_kind;
@@ -49,13 +50,14 @@ typedef struct {
     uint8_t ssid[32], ssid_len;
     char password[64];
     uint8_t password_len;
-    int secured, show_password;
+    int secured, show_password, allow_close;
     unsigned page;
     int down, dragged, down_x, down_y, last_y, pressed;
 } wifi_setup;
 
 void wifi_setup_init(wifi_setup *s);
 wifi_action wifi_setup_start(wifi_setup *s);
+wifi_action wifi_setup_start_allow_close(wifi_setup *s, int allow_close);
 void wifi_setup_scan_result(wifi_setup *s, const wifi_ap *aps, size_t count);
 void wifi_setup_scan_failed(wifi_setup *s);
 void wifi_setup_connected(wifi_setup *s);

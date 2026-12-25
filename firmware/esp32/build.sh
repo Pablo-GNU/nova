@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+S="$(cd ../../target/esp-spike && pwd)"
+T="$S/idf-tools"
+export IDF_PATH="$S/esp-idf" IDF_TOOLS_PATH="$T" IDF_PYTHON_ENV_PATH="$T/python_env/idf5.4_py3.13_env" ESP_IDF_VERSION=5.4 ESP_ROM_ELF_DIR="$T/tools/esp-rom-elfs/20241011/"
+export PATH="$IDF_PYTHON_ENV_PATH/bin:$T/tools/cmake/3.30.2/bin:$T/tools/ninja/1.12.1:$T/tools/xtensa-esp-elf/esp-14.2.0_20250730/xtensa-esp-elf/bin:$T/tools/riscv32-esp-elf/esp-14.2.0_20250730/riscv32-esp-elf/bin:$T/tools/esp32ulp-elf/2.38_20240113/esp32ulp-elf/bin:$IDF_PATH/tools:$PATH"
+export IDF_COMPONENT_MANAGER=0
+idf.py reconfigure
+ninja -C build -j 2
+python -m esptool --chip esp32s3 merge_bin -o build/nova-terminal-merged.bin --flash_mode dio --flash_size 16MB 0x0 build/bootloader/bootloader.bin 0x8000 build/partition_table/partition-table.bin 0x20000 build/nova_terminal.bin

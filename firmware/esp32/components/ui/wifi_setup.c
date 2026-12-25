@@ -42,6 +42,12 @@ wifi_action wifi_setup_start(wifi_setup *s)
     return action(WIFI_ACT_SCAN);
 }
 
+wifi_action wifi_setup_start_allow_close(wifi_setup *s, int allow_close)
+{
+    s->allow_close = !!allow_close;
+    return wifi_setup_start(s);
+}
+
 int wifi_setup_scroll_max(const wifi_setup *s)
 {
     int n = (int)(s->count + 1) * 56 - 368;
@@ -200,6 +206,10 @@ int wifi_setup_button_rect(const wifi_setup *s, wifi_button b, wifi_rect *r)
         ok = s->screen == WIFI_ERROR;
         v = (wifi_rect){0, 248, 320, 56};
         break;
+    case WIFI_BUTTON_CLOSE:
+        ok = s->screen == WIFI_LIST && s->allow_close;
+        v = (wifi_rect){0, 0, 88, 56};
+        break;
     case WIFI_BUTTON_CONTINUE:
         ok = s->screen == WIFI_CONNECTED;
         v = (wifi_rect){0, 200, 320, 56};
@@ -271,7 +281,7 @@ static int hit(const wifi_setup *s, int x, int y)
         int row = (y - 56 + s->scroll) / 56;
         if (row <= (int)s->count) return 100 + row;
     }
-    for (int b = 0; b <= WIFI_BUTTON_CONTINUE; b++) {
+    for (int b = 0; b <= WIFI_BUTTON_CLOSE; b++) {
         if (b != WIFI_BUTTON_OTHER && wifi_setup_button_rect(s, (wifi_button)b, &r) &&
             inside(r, x, y)) return 1 + b;
     }
@@ -404,6 +414,7 @@ void wifi_setup_touch(wifi_setup *s, wifi_touch_phase phase, int x, int y, wifi_
         if (s->secured || s->password_len) s->screen = WIFI_PASSWORD;
         else connect(s, out);
         break;
+    case WIFI_BUTTON_CLOSE:
     case WIFI_BUTTON_CONTINUE:
         *out = action(WIFI_ACT_CLOSE);
         break;

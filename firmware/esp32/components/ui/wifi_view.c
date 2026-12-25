@@ -122,6 +122,11 @@ static void draw_list(ui_canvas *c, const wifi_setup *s)
     /* Rows are painted first; the opaque header and footer clip their overflow. */
     wifi_setup_area_rect(s, WIFI_AREA_HEADER, &header);
     fill(c, header, BG);
+    if (s->allow_close) {
+        header.x = 88;
+        header.w = 232;
+        button(c, s, WIFI_BUTTON_CLOSE, "Volver", 1);
+    }
     label(c, header, UI_FONT_24, "Elige tu wifi", WHITE);
     wifi_setup_button_rect(s, WIFI_BUTTON_RESCAN, &r);
     fill(c, r, BG);
