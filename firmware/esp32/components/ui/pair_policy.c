@@ -8,8 +8,9 @@ pair_load_decision pair_policy_load(int key, int bound)
     return PAIR_STORAGE_ERROR;
 }
 
-pair_outcome pair_policy_result(int result)
+pair_outcome pair_policy_result(int result, int bound)
 {
+    if (bound) return PAIR_OUT_LISTEN;
     switch (result) {
     case 0:
     case -7:

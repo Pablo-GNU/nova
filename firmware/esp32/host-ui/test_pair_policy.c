@@ -18,7 +18,8 @@ int main(void)
         {-6, PAIR_OUT_LISTEN}, {-5, PAIR_OUT_STORAGE}, {-8, PAIR_OUT_RESOURCE}
     };
     for (size_t i = 0; i < sizeof outcomes / sizeof outcomes[0]; i++) {
-        assert(pair_policy_result(outcomes[i].value) == outcomes[i].expected);
+        assert(pair_policy_result(outcomes[i].value, 0) == outcomes[i].expected);
+        assert(pair_policy_result(outcomes[i].value, 1) == PAIR_OUT_LISTEN);
     }
     puts("pair policy: PASS");
     return 0;

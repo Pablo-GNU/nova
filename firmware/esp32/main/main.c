@@ -5,6 +5,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "clock.h"
 #include "panel.h"
 #include "pair_alloc.h"
 #include "pair_service.h"
@@ -13,17 +14,25 @@
 #include "wifi.h"
 #include "ui/idle_view.h"
 #include "ui/net_policy.h"
+#include "ui/pair_view.h"
+#include "ui/screen_policy.h"
 #include "ui/wifi_setup.h"
 #include "ui/wifi_view.h"
 
 static const char *TAG = "terminal";
 
+typedef enum { PRESS_NONE, PRESS_WIFI } pressed_button;
 typedef struct {
     wifi_setup setup;
     net_policy policy;
+    screen_policy screen;
+    pair_event pairing;
     uint32_t scan_request;
+    uint64_t network_started_ms;
     int setup_visible;
-    int idle_pressed;
+    pressed_button pressed;
+    screen_choice pressed_screen;
+    pair_touch pair_touch_state;
 } app_state;
 
 static void wipe(void *data, size_t size)
@@ -32,12 +41,20 @@ static void wipe(void *data, size_t size)
     for (size_t i = 0; i < size; i++) p[i] = 0;
 }
 
+static void set_network(app_state *app, int up, uint32_t ip, uint64_t now)
+{
+    uint32_t generation = pair_service_network(up, ip);
+    screen_policy_network(&app->screen, up, generation);
+    if (up) app->network_started_ms = now;
+    else memset(&app->pairing, 0, sizeof app->pairing);
+}
+
 static void connect_saved(app_state *app, uint32_t generation)
 {
     if (generation) wifi_driver_connect(&app->policy.saved, generation, 0);
 }
 
-static void dispatch(app_state *app, wifi_action *action)
+static void dispatch(app_state *app, wifi_action *action, uint64_t now)
 {
     if (action->kind == WIFI_ACT_SCAN) {
         app->scan_request++;
@@ -50,7 +67,7 @@ static void dispatch(app_state *app, wifi_action *action)
         memcpy(credentials.password, action->password, sizeof credentials.password);
         uint32_t generation = net_policy_connect(&app->policy, &credentials);
         if (generation) {
-            pair_service_network(0, 0);
+            set_network(app, 0, 0, now);
             wifi_driver_connect(&credentials, generation, 1);
         }
         wipe(&credentials, sizeof credentials);
@@ -66,14 +83,14 @@ static void dispatch(app_state *app, wifi_action *action)
     wipe(action, sizeof *action);
 }
 
-static void open_setup(app_state *app)
+static void open_setup(app_state *app, uint64_t now)
 {
     if (app->policy.state == NET_CONNECTING) wifi_driver_stop();
     net_policy_open_setup(&app->policy);
     wifi_setup_init(&app->setup);
     app->setup_visible = 1;
     wifi_action action = wifi_setup_start_allow_close(&app->setup, app->policy.has_saved);
-    dispatch(app, &action);
+    dispatch(app, &action, now);
 }
 
 static void network_event(app_state *app, const net_event *event, uint64_t now)
@@ -87,7 +104,7 @@ static void network_event(app_state *app, const net_event *event, uint64_t now)
     } else if (event->kind == NET_EVENT_CONNECTED) {
         int setup_attempt = app->policy.setup_attempt;
         if (net_policy_success(&app->policy, event->generation)) {
-            pair_service_network(1, event->ipv4);
+            set_network(app, 1, event->ipv4, now);
             if (setup_attempt) {
                 (void)store_save(&app->policy.saved);
                 wifi_setup_connected(&app->setup);
@@ -98,10 +115,119 @@ static void network_event(app_state *app, const net_event *event, uint64_t now)
     } else if (event->kind == NET_EVENT_FAILED) {
         int setup_attempt = app->policy.setup_attempt;
         if (net_policy_failure(&app->policy, event->generation, now)) {
-            pair_service_network(0, 0);
+            set_network(app, 0, 0, now);
             if (setup_attempt) wifi_setup_failed(&app->setup, event->error);
             else if (app->policy.state != NET_SETUP) app->setup_visible = 0;
         }
+    }
+}
+
+static pair_screen pair_screen_for(pair_event_state state)
+{
+    switch (state) {
+    case PAIR_EVENT_READY: return PAIR_READY;
+    case PAIR_EVENT_ACTIVE: return PAIR_ACTIVE;
+    case PAIR_EVENT_BOUND: return PAIR_BOUND;
+    case PAIR_EVENT_ERROR: return PAIR_ERROR;
+    default: return PAIR_PREPARING;
+    }
+}
+
+static void pairing_event(app_state *app, const pair_event *event, uint64_t now)
+{
+    pair_screen state = pair_screen_for(event->state);
+    if (screen_policy_event(&app->screen, state, event->paired_in_boot,
+                            event->generation, now)) {
+        app->pairing = *event;
+    }
+}
+
+static void handle_pair_button(app_state *app, pair_button button, uint64_t now)
+{
+    if (button == PAIR_BUTTON_WIFI) open_setup(app, now);
+    else if (button == PAIR_BUTTON_RETRY) {
+        pair_service_retry();
+        screen_policy_event(&app->screen, PAIR_PREPARING, 0, app->screen.generation, now);
+    } else if (button == PAIR_BUTTON_ACCEPT) screen_policy_dismiss(&app->screen);
+}
+
+static void handle_touch(app_state *app, wifi_touch_phase phase, int x, int y, uint64_t now)
+{
+    screen_choice screen = screen_policy_choose(&app->screen, app->setup_visible, now);
+    if (screen == SCREEN_WIFI) {
+        wifi_action action;
+        wifi_setup_touch(&app->setup, phase, x, y, &action);
+        dispatch(app, &action, now);
+    } else if (phase == WIFI_DOWN) {
+        app->pressed_screen = screen;
+        app->pressed = screen == SCREEN_IDLE && idle_view_hit(x, y) ? PRESS_WIFI : PRESS_NONE;
+        if (screen == SCREEN_PAIR) {
+            pair_touch_down(&app->pair_touch_state, screen_policy_pair_screen(&app->screen), x, y);
+        }
+    } else if (phase == WIFI_UP) {
+        if (screen == app->pressed_screen && screen == SCREEN_IDLE &&
+            app->pressed == PRESS_WIFI && idle_view_hit(x, y)) {
+            open_setup(app, now);
+        } else if (screen == app->pressed_screen && screen == SCREEN_PAIR) {
+            pair_button button = pair_touch_up(&app->pair_touch_state,
+                                                screen_policy_pair_screen(&app->screen), x, y);
+            handle_pair_button(app, button, now);
+        }
+        app->pressed = PRESS_NONE;
+        app->pair_touch_state.down = 0;
+    }
+}
+
+static pair_view_error view_error(pair_event_error error)
+{
+    if (error == PAIR_ERROR_STORAGE) return PAIR_VIEW_STORAGE;
+    if (error == PAIR_ERROR_NETWORK) return PAIR_VIEW_NETWORK;
+    return PAIR_VIEW_RESOURCE;
+}
+
+static void draw_screen(ui_canvas *canvas, const app_state *app, uint64_t now, unsigned tick)
+{
+    screen_choice screen = screen_policy_choose(&app->screen, app->setup_visible, now);
+    if (screen == SCREEN_WIFI) {
+        wifi_view_draw(canvas, &app->setup, tick);
+    } else if (screen == SCREEN_IDLE) {
+        if (app->screen.network) {
+            idle_view_draw(canvas, app->policy.saved.ssid, app->policy.saved.ssid_len);
+        } else {
+            idle_view_draw(canvas, NULL, 0);
+        }
+    } else {
+        pair_view view = {0};
+        view.screen = screen_policy_pair_screen(&app->screen);
+        view.name = app->pairing.name;
+        view.address = app->pairing.address;
+        view.fingerprint = app->pairing.fingerprint;
+        view.node_id = app->pairing.node_id;
+        view.error_kind = view_error(app->pairing.error);
+        view.waiting_clock = now - app->network_started_ms >= 20000 && !board_clock_valid();
+        view.tick = tick;
+        pair_view_draw(canvas, &view);
+    }
+}
+
+static void initialize_app(app_state *app, uint64_t now)
+{
+    wifi_credentials saved = {0};
+    int have_saved = store_load(&saved);
+    net_policy_init(&app->policy, have_saved ? &saved : NULL);
+    wipe(&saved, sizeof saved);
+    wifi_setup_init(&app->setup);
+    uint32_t generation = net_policy_boot(&app->policy);
+    if (generation) {
+        connect_saved(app, generation);
+        app->setup_visible = 1;
+        app->setup.screen = WIFI_CONNECTING;
+        app->setup.ssid_len = app->policy.saved.ssid_len;
+        memcpy(app->setup.ssid, app->policy.saved.ssid, app->setup.ssid_len);
+    } else {
+        app->setup_visible = 1;
+        wifi_action action = wifi_setup_start(&app->setup);
+        dispatch(app, &action, now);
     }
 }
 
@@ -116,23 +242,7 @@ static void ui_task(void *arg)
         return;
     }
     app_state app = {0};
-    wifi_credentials saved = {0};
-    int have_saved = store_load(&saved);
-    net_policy_init(&app.policy, have_saved ? &saved : NULL);
-    wipe(&saved, sizeof saved);
-    wifi_setup_init(&app.setup);
-    uint32_t generation = net_policy_boot(&app.policy);
-    if (generation) {
-        connect_saved(&app, generation);
-        app.setup_visible = 1;
-        app.setup.screen = WIFI_CONNECTING;
-        app.setup.ssid_len = app.policy.saved.ssid_len;
-        memcpy(app.setup.ssid, app.policy.saved.ssid, app.setup.ssid_len);
-    } else {
-        app.setup_visible = 1;
-        wifi_action action = wifi_setup_start(&app.setup);
-        dispatch(&app, &action);
-    }
+    initialize_app(&app, (uint64_t)esp_timer_get_time() / 1000);
     ui_canvas canvas;
     ui_canvas_init(&canvas, pixels);
     int dirty = 1;
@@ -141,19 +251,21 @@ static void ui_task(void *arg)
     int last_y = -1;
     int64_t animation_at = esp_timer_get_time();
     int64_t heap_at = animation_at;
+    screen_choice last_screen = SCREEN_WIFI;
     for (;;) {
         int64_t now_us = esp_timer_get_time();
-        uint64_t now_ms = (uint64_t)now_us / 1000;
+        uint64_t now = (uint64_t)now_us / 1000;
         net_event network;
         while (wifi_driver_poll(&network)) {
-            network_event(&app, &network, now_ms);
+            network_event(&app, &network, now);
             dirty = 1;
         }
         pair_event pairing;
         while (pair_service_poll(&pairing)) {
-            ESP_LOGI(TAG, "pair state=%d error=%d", pairing.state, pairing.error);
+            pairing_event(&app, &pairing, now);
+            dirty = 1;
         }
-        generation = net_policy_tick(&app.policy, now_ms);
+        uint32_t generation = net_policy_tick(&app.policy, now);
         if (generation) connect_saved(&app, generation);
         int event = 0;
         int x = 0;
@@ -162,25 +274,24 @@ static void ui_task(void *arg)
         esp_err_t error = touch_poll(&event, &phase, &x, &y);
         if (error == ESP_OK && event &&
             (phase != WIFI_MOVE || x != last_x || y != last_y)) {
-            if (app.setup_visible) {
-                wifi_action action;
-                wifi_setup_touch(&app.setup, phase, x, y, &action);
-                dispatch(&app, &action);
-            } else if (phase == WIFI_DOWN) {
-                app.idle_pressed = idle_view_hit(x, y);
-            } else if (phase == WIFI_UP) {
-                if (app.idle_pressed && idle_view_hit(x, y)) open_setup(&app);
-                app.idle_pressed = 0;
-            }
+            handle_touch(&app, phase, x, y, now);
             dirty = 1;
             last_x = x;
             last_y = y;
         }
+        screen_choice current = screen_policy_choose(&app.screen, app.setup_visible, now);
+        if (current != last_screen) dirty = 1;
+        last_screen = current;
         if (now_us - animation_at >= 125000) {
             animation_at = now_us;
             tick++;
-            if (app.setup_visible && (app.setup.screen == WIFI_SEARCHING ||
-                                      app.setup.screen == WIFI_CONNECTING)) dirty = 1;
+            if ((current == SCREEN_WIFI && (app.setup.screen == WIFI_SEARCHING ||
+                                             app.setup.screen == WIFI_CONNECTING)) ||
+                (current == SCREEN_PAIR &&
+                 (screen_policy_pair_screen(&app.screen) == PAIR_PREPARING ||
+                  screen_policy_pair_screen(&app.screen) == PAIR_ACTIVE))) {
+                dirty = 1;
+            }
         }
         if (now_us - heap_at >= 60000000) {
             heap_at = now_us;
@@ -189,10 +300,7 @@ static void ui_task(void *arg)
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         }
         if (dirty) {
-            if (app.setup_visible) wifi_view_draw(&canvas, &app.setup, tick);
-            else if (app.policy.state == NET_CONNECTED) {
-                idle_view_draw(&canvas, app.policy.saved.ssid, app.policy.saved.ssid_len);
-            } else idle_view_draw(&canvas, NULL, 0);
+            draw_screen(&canvas, &app, now, tick);
             error = panel_flush(&canvas);
             if (error != ESP_OK) ESP_LOGE(TAG, "Panel flush failed: %s", esp_err_to_name(error));
             dirty = 0;

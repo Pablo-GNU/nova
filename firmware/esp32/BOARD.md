@@ -32,4 +32,16 @@ python -m esptool --chip esp32s3 --port PORT write_flash 0x0 FACTORY_BACKUP
 
 Verify the chip and image before writing; do not burn eFuses. Flashing overwrites data.
 
-Flash is unencrypted: someone with physical access could read the stored Wi-Fi password.
+## Pairing
+
+1. On the board, choose a Wi-Fi network and enter its password if needed. Wait for
+   `Emparejar con Nova`. The board must obtain its internet time before pairing.
+2. On the Nova host, run `nova node add <address:port>` using the address shown on the board.
+3. Compare the full fingerprint reported by Nova with the board's groups of four. If they
+   match, run `nova node approve <id> --fingerprint <fingerprint>` using Nova's pending ID and
+   the matching fingerprint. Do not approve a mismatch.
+4. The board displays `Emparejada` and its node ID. Tap `Aceptar` or wait ten seconds.
+   `Cambiar wifi` remains available to select another network.
+
+Flash is unencrypted: someone with physical access could read the stored Wi-Fi password
+and private key.

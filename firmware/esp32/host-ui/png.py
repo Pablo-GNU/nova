@@ -47,8 +47,15 @@ if len(idle) != frame_size:
 write_png(pathlib.Path("build/idle.png"), 320, 480,
           (idle[y * 960:(y + 1) * 960] for y in range(480)))
 
+pair_names = ("preparing", "clock", "ready", "active", "bound", "bound-long",
+              "error-storage", "error-resource", "error-network")
 pair = subprocess.run(["build/pair_shots"], check=True, stdout=subprocess.PIPE).stdout
-if len(pair) != frame_size:
+if len(pair) != frame_size * len(pair_names):
     raise ValueError("unexpected pairing image size")
-write_png(pathlib.Path("build/pair-ready.png"), 320, 480,
-          (pair[y * 960:(y + 1) * 960] for y in range(480)))
+pair_frames = [pair[i * frame_size:(i + 1) * frame_size] for i in range(len(pair_names))]
+for name, frame in zip(pair_names, pair_frames):
+    write_png(pathlib.Path("build") / ("pair-" + name + ".png"), 320, 480,
+              (frame[y * 960:(y + 1) * 960] for y in range(480)))
+write_png(pathlib.Path("build/pair-sheet.png"), 320 * len(pair_frames), 480,
+          (b"".join(frame[y * 960:(y + 1) * 960] for frame in pair_frames)
+           for y in range(480)))

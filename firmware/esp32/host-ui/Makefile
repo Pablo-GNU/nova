@@ -8,7 +8,8 @@ HEADERS = ../components/ui/include/ui/draw.h ../components/ui/include/ui/font.h
 WIFI = ../components/ui/wifi_setup.c ../components/ui/wifi_view.c
 WIFI_HEADERS = ../components/ui/include/ui/wifi_setup.h ../components/ui/include/ui/wifi_view.h
 
-test: build/test_bound_record build/test_pair_policy build/test_lan build/test_pair_view build/test_record build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+test: build/test_screen_policy build/test_bound_record build/test_pair_policy build/test_lan build/test_pair_view build/test_record build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+	./build/test_screen_policy
 	./build/test_pair_policy
 	./build/test_bound_record
 	./build/test_lan
@@ -21,6 +22,10 @@ test: build/test_bound_record build/test_pair_policy build/test_lan build/test_p
 	./build/test_wifi
 	./build/test_wifi_regress
 	./build/test_view
+
+build/test_screen_policy: test_screen_policy.c ../components/ui/screen_policy.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $^ -o $@
 
 build/test_bound_record: test_bound_record.c ../components/ui/bound_record.c
 	mkdir -p build

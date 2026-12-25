@@ -80,6 +80,7 @@ static void publish(service_state *s, pair_event_state state, pair_event_error e
 {
     s->event.state = state;
     s->event.error = error;
+    s->event.generation = s->version;
     if (xQueueSend(events, &s->event, 0) != pdTRUE) {
         ESP_LOGW("pair", "Event queue full");
     }
@@ -153,27 +154,17 @@ static int nonblocking(int fd)
     return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
-static int listener(int family)
+static int listener(void)
 {
-    int fd = socket(family, SOCK_STREAM, IPPROTO_TCP);
+    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (fd < 0) return -1;
     int one = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    int result;
-    if (family == AF_INET) {
-        struct sockaddr_in addr = {0};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
-        addr.sin_port = htons(PAIR_PORT);
-        result = bind(fd, (struct sockaddr *)&addr, sizeof addr);
-    } else {
-        struct sockaddr_in6 addr = {0};
-        addr.sin6_family = AF_INET6;
-        addr.sin6_addr = in6addr_any;
-        addr.sin6_port = htons(PAIR_PORT);
-        result = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
-        if (!result) result = bind(fd, (struct sockaddr *)&addr, sizeof addr);
-    }
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(PAIR_PORT);
+    int result = bind(fd, (struct sockaddr *)&addr, sizeof addr);
     if (result || listen(fd, 1) || !nonblocking(fd)) {
         close(fd);
         return -1;
@@ -186,10 +177,6 @@ static int allowed_peer(const struct sockaddr_storage *addr)
     if (addr->ss_family == AF_INET) {
         const struct sockaddr_in *v4 = (const struct sockaddr_in *)addr;
         return lan_ipv4((const uint8_t *)&v4->sin_addr);
-    }
-    if (addr->ss_family == AF_INET6) {
-        const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)addr;
-        return lan_ipv6((const uint8_t *)&v6->sin6_addr);
     }
     return 0;
 }
@@ -278,8 +265,9 @@ static pair_outcome serve(service_state *s, int fd, int bound)
                          nova_pair_serve(&config, &io);
     ESP_LOGI("pair", "serve result=%d", result);
     high_water();
+    if (bound) return pair_policy_result(result, 1);
     if (s->committed) return PAIR_OUT_PAIRED;
-    return pair_policy_result(result);
+    return pair_policy_result(result, 0);
 }
 
 static int accept_ready(int fd, uint32_t version)
@@ -307,19 +295,14 @@ static int open_peer(int fd)
 
 static pair_event_error listen_loop(service_state *s, int *bound_in_boot, int bound)
 {
-    int fd4 = listener(AF_INET);
-    int fd6 = listener(AF_INET6);
-    if (fd4 < 0 || fd6 < 0) {
-        if (fd4 >= 0) close(fd4);
-        if (fd6 >= 0) close(fd6);
-        return PAIR_ERROR_NETWORK;
-    }
+    int fd4 = listener();
+    if (fd4 < 0) return PAIR_ERROR_NETWORK;
+    s->event.paired_in_boot = *bound_in_boot;
     if (bound) publish(s, PAIR_EVENT_BOUND, PAIR_ERROR_NONE);
     else publish(s, PAIR_EVENT_READY, PAIR_ERROR_NONE);
     pair_event_error error = PAIR_ERROR_NONE;
     while (online(s->version)) {
         int ready = accept_ready(fd4, s->version) ? fd4 : -1;
-        if (ready < 0 && accept_ready(fd6, s->version)) ready = fd6;
         if (ready < 0) continue;
         int peer = open_peer(ready);
         if (peer < 0) continue;
@@ -329,6 +312,7 @@ static pair_event_error listen_loop(service_state *s, int *bound_in_boot, int bo
         if (outcome == PAIR_OUT_PAIRED) {
             bound = 1;
             *bound_in_boot = 1;
+            s->event.paired_in_boot = 1;
             publish(s, PAIR_EVENT_BOUND, PAIR_ERROR_NONE);
         } else if (outcome == PAIR_OUT_STORAGE || outcome == PAIR_OUT_RESOURCE) {
             error = outcome == PAIR_OUT_STORAGE ? PAIR_ERROR_STORAGE : PAIR_ERROR_RESOURCE;
@@ -338,7 +322,6 @@ static pair_event_error listen_loop(service_state *s, int *bound_in_boot, int bo
         }
     }
     close(fd4);
-    close(fd6);
     return error;
 }
 
@@ -422,13 +405,15 @@ esp_err_t pair_service_init(void)
     return ESP_OK;
 }
 
-void pair_service_network(int up, uint32_t ipv4)
+uint32_t pair_service_network(int up, uint32_t ipv4)
 {
     portENTER_CRITICAL(&network_lock);
     network_ip = up ? ipv4 : 0;
     network_version++;
+    uint32_t version = network_version;
     portEXIT_CRITICAL(&network_lock);
     xTaskNotifyGive(task);
+    return version;
 }
 
 void pair_service_retry(void)

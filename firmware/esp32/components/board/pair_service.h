@@ -10,6 +10,8 @@ typedef enum { PAIR_ERROR_NONE, PAIR_ERROR_STORAGE, PAIR_ERROR_RESOURCE,
 typedef struct {
     pair_event_state state;
     pair_event_error error;
+    uint32_t generation;
+    int paired_in_boot;
     char name[16];
     char address[32];
     char fingerprint[97];
@@ -17,7 +19,7 @@ typedef struct {
 } pair_event;
 
 esp_err_t pair_service_init(void);
-void pair_service_network(int up, uint32_t ipv4);
+uint32_t pair_service_network(int up, uint32_t ipv4);
 void pair_service_retry(void);
 int pair_service_poll(pair_event *event);
 #endif
