@@ -600,7 +600,9 @@ pub(super) mod server {
                 let headers: Vec<&str> = request.headers.iter().map(|(name, _)| name.as_str()).collect();
                 let verdict = classify_http(request.method.as_str(), &request.url, request.body.as_deref().map(str::as_bytes), origin.as_deref(), &headers);
                 if verdict.decision == Decision::Hold || !verdict.checks.is_empty() {
-                    super::super::pending_actions::hold(&guard.0, &value, &verdict.summary, now()).map(Some).map_err(|_| ())
+                    let id = super::super::pending_actions::hold(&guard.0, &value, &verdict.summary, now()).map_err(|_| ())?;
+                    if let Ok(item) = guard.0.get_attention(id) { crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]); }
+                    Ok(Some(id))
                 } else {
                     Ok(None)
                 }

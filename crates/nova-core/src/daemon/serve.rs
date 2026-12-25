@@ -965,6 +965,7 @@ async fn start_with_hello_policy_and_announcements(
         ));
         tasks.spawn(attention_feed(shared.clone(), item_tx, shutdown.clone()));
         tasks.spawn(crate::services::ntfy::run(shared.clone(), shutdown.clone()));
+        let http_requests = Arc::new(tokio::sync::Semaphore::new(8));
         #[cfg(unix)]
         {
             let operator_shared = shared.clone();
@@ -979,7 +980,7 @@ async fn start_with_hello_policy_and_announcements(
             let operator_state_dir = config.state_dir.clone();
             let operator_brain_token = brain_token.clone();
             let mcp_relays = Arc::new(tokio::sync::Semaphore::new(32));
-            let http_requests = Arc::new(tokio::sync::Semaphore::new(8));
+            let http_requests = http_requests.clone();
             let http_replies = Arc::new(tokio::sync::Semaphore::new(16));
             tasks.spawn(async move {
                 let mut connections = JoinSet::new();
@@ -1083,7 +1084,7 @@ async fn start_with_hello_policy_and_announcements(
                     }
                     std::task::Poll::Pending
                 }) => match result {
-                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), schedule_wake.clone(), renewal_issuer.clone(), #[cfg(unix)] desktop.clone(), (policy.clone(), heartbeat_send_timeout, brain_sources.clone(), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), schedule_wake.clone(), renewal_issuer.clone(), http_requests.clone(), #[cfg(unix)] desktop.clone(), (policy.clone(), heartbeat_send_timeout, brain_sources.clone(), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
                     Err(e) => {
                         eprintln!("accept: {e}");
                         tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
@@ -1331,6 +1332,23 @@ fn schedule_attention_answer(shared: &Shared, wake: &Notify, actor: &crate::serv
     let result = super::schedule_ops::answer_confirmation(&guard.0, wake, id, value, &actor.as_audit(), now()).map_err(crate::services::ServiceError::from);
     if result.is_ok() { crate::services::attention::broadcast_change(&guard.0, &guard.8, None, vec![id]); }
     Some(result)
+}
+
+fn action_attention_answer(shared: &Shared, dir: &std::path::Path, permits: &Arc<tokio::sync::Semaphore>, actor: &crate::services::Actor, id: i64, value: &str) -> Option<Result<(), crate::services::ServiceError>> {
+    let guard = match shared.lock() {
+        Ok(guard) => guard,
+        Err(_) => return Some(Err(crate::services::ServiceError { code: "internal".into(), message: "store unavailable".into() })),
+    };
+    let item = match guard.0.get_attention(id) { Ok(item) => item, Err(_) => return None };
+    if item.kind != "needs_you" || !item.session.starts_with(super::pending_actions::PREFIX) { return None; }
+    let result = super::pending_actions::decide(&guard.0, id, value, &actor.as_audit(), now());
+    if result.is_ok() { crate::services::attention::broadcast_change(&guard.0, &guard.8, None, vec![id]); }
+    drop(guard);
+    Some(result.map(|request| {
+        if let Some(request) = request {
+            tokio::spawn(super::pending_actions::run(shared.clone(), dir.to_path_buf(), request, id, permits.clone()));
+        }
+    }))
 }
 
 fn broadcast_schedule(guard: &SharedState, wake: &Notify) {
@@ -2012,6 +2030,7 @@ async fn connection(
     handoff: Option<Arc<tokio::sync::Notify>>,
     schedule_wake: Arc<Notify>,
     renewal_issuer: super::cert_renew::Issuer,
+    http_requests: Arc<tokio::sync::Semaphore>,
     #[cfg(unix)] desktop: Arc<Mutex<super::operator::DesktopState>>,
     (policy, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, state_dir): (HelloPolicy, Duration, BrainSources, crate::services::turns::TurnHub, Arc<crate::services::speech::SpeechService>, Arc<Mutex<Duration>>, u64, PathBuf),
 ) {
@@ -2025,7 +2044,7 @@ async fn connection(
     let id = peer.id.clone();
     let renewal_peer = super::cert_renew::Peer { id: id.clone(), role: if peer.role == nova_proto::Role::Control { storage::Role::Control } else { storage::Role::Node }, serial: peer.serial.clone().unwrap_or_default() };
     if peer.role == nova_proto::Role::Control {
-        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps, state_dir, schedule_wake, renewal_issuer, renewal_peer, #[cfg(unix)] desktop).await;
+        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps, state_dir, schedule_wake, renewal_issuer, renewal_peer, http_requests, #[cfg(unix)] desktop).await;
         return;
     }
     let replaced = Arc::new(Notify::new());
@@ -2660,6 +2679,7 @@ async fn control_connection(
     schedule_wake: Arc<Notify>,
     renewal_issuer: super::cert_renew::Issuer,
     renewal_peer: super::cert_renew::Peer,
+    http_requests: Arc<tokio::sync::Semaphore>,
     #[cfg(unix)] desktop: Arc<Mutex<super::operator::DesktopState>>,
 ) {
     let voice_caps_ok = caps.as_ref().and_then(|c| c.audio_out.as_ref()).is_some_and(|a| a.codecs.iter().any(|c| c == "pcm16") && a.sample_rates.contains(&16000));
@@ -3022,7 +3042,7 @@ async fn control_connection(
                                 continue;
                             }
                             let actor = crate::services::Actor::Control(id.clone());
-                            if let Some(result) = secret_attention_answer(&shared, &state_dir, &turns, &actor, answer.attention_id, &answer.value, minor).or_else(|| schedule_attention_answer(&shared, &schedule_wake, &actor, answer.attention_id, &answer.value)) {
+                            if let Some(result) = secret_attention_answer(&shared, &state_dir, &turns, &actor, answer.attention_id, &answer.value, minor).or_else(|| schedule_attention_answer(&shared, &schedule_wake, &actor, answer.attention_id, &answer.value)).or_else(|| action_attention_answer(&shared, &state_dir, &http_requests, &actor, answer.attention_id, &answer.value)) {
                                 let message = match result {
                                     Ok(()) => Message::ControlAttentionAnswerResult(nova_proto::SessionAnswerResult { ok: true }),
                                     Err(error) => Message::Error(nova_proto::ErrorPayload { code: serde_json::from_value(serde_json::Value::String(error.code)).unwrap_or(nova_proto::ErrorCode::Internal), message: error.message, r#ref: Some(envelope.id.clone()) }),

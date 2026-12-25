@@ -167,6 +167,12 @@ pub(crate) fn update(
         }
     }
     let at = now();
+    if existing.session.starts_with(crate::daemon::pending_actions::PREFIX) {
+        crate::daemon::pending_actions::decide(&guard.0, attention_id, "rechazar", &actor.as_audit(), at)?;
+        let item = guard.0.get_attention(attention_id)?;
+        broadcast_change(&guard.0, &guard.8, None, vec![attention_id]);
+        return Ok(item);
+    }
     let item = guard.0.transaction(|store| {
         let item = store.resolve_attention(attention_id, resolution, at)?;
         if crate::daemon::secret_proposals::is_proposal(&item.session) {

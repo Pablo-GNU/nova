@@ -17,7 +17,7 @@ pub mod secret_proposals;
 mod mcp_relay;
 mod mcp_proxy;
 mod http_request;
-mod pending_actions;
+pub(crate) mod pending_actions;
 
 pub(crate) fn is_chunked(write: &nova_proto::FsWrite) -> bool {
     !write.last || write.transfer.is_some()

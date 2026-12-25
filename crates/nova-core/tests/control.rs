@@ -462,6 +462,120 @@ async fn desktop_pending_attention_is_resolved_on_denial_stop_and_timeout() {
     server.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn pending_action_control_approval_executes_original_once() {
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (tmp, store, server, mut control) = chat_fixture().await;
+    let mut other = second_control(&tmp, &store, &server).await;
+    store.set_setting("approvals.device.control-b", "1").unwrap();
+    let dir = tmp.path().join("state");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let vault = nova_core::secret_store::SecretStore::new(&store, &dir);
+    vault.create("TOKEN", "private-value", vec![nova_core::secret_store::Destination::parse(&origin).unwrap()], "test", 1).unwrap();
+    let body = "{\"entity_id\":\"automation.limit\"}";
+    let request = json!({"id":1,"op":"http.request","method":"POST","url":format!("{origin}/api/services/automation/turn_off"),"headers":{"Authorization":"Bearer ${secret:TOKEN}"},"body":body});
+    assert_eq!(desktop_call(&dir.join("brain/ipc/operator.sock"), request).await["pending_approval"], true);
+    let id = store.list_pending_actions().unwrap()[0].attention_id;
+    let first = Envelope::new("allow-one", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id:id, value:"Permitir".into() }));
+    let second = Envelope::new("allow-two", "control-b", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id:id, value:"Permitir".into() }));
+    let (first, second) = tokio::join!(control.send(&first), other.send(&second));
+    first.unwrap();
+    second.unwrap();
+    let (mut peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+    let mut received = Vec::new();
+    let mut bytes = [0; 4096];
+    while !received.ends_with(body.as_bytes()) {
+        let n = peer.read(&mut bytes).await.unwrap();
+        assert_ne!(n, 0);
+        received.extend_from_slice(&bytes[..n]);
+    }
+    let received = String::from_utf8(received).unwrap().to_lowercase();
+    assert!(received.starts_with("post /api/services/automation/turn_off http/1.1"));
+    assert!(received.contains("authorization: bearer private-value"));
+    peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_pending_actions().unwrap().is_empty() { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(store.get_attention(id).unwrap().resolution.as_deref(), Some("allowed"));
+    assert_eq!(store.list_audit().unwrap().iter().filter(|row| row.action == "action.executed").count(), 1);
+    assert!(store.list_attention(true).unwrap().iter().any(|item| item.kind == "notice" && item.title.starts_with("Hecho:")));
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pending_action_refusal_expiry_revoke_and_server_error() {
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn answer(control: &mut nova_link::Session, id: i64, reference: &str, value: &str) -> Envelope {
+        control.send(&Envelope::new(reference, "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id:id, value:value.into() }))).await.unwrap();
+        loop {
+            let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue };
+            if reply.r#ref.as_deref() == Some(reference) { return reply; }
+        }
+    }
+    let (tmp, store, server, mut control) = chat_fixture().await;
+    let dir = tmp.path().join("state");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let dest = nova_core::secret_store::Destination::parse(&origin).unwrap();
+    let vault = nova_core::secret_store::SecretStore::new(&store, &dir);
+    vault.create("TOKEN", "private-value", vec![dest.clone()], "test", 1).unwrap();
+    let make = |entity: &str| json!({"id":1,"op":"http.request","method":"POST","url":format!("{origin}/api/services/automation/turn_off"),"headers":{"Authorization":"${secret:TOKEN}"},"body":format!("{{\"entity_id\":\"automation.{entity}\"}}")});
+    let socket = dir.join("brain/ipc/operator.sock");
+    assert_eq!(desktop_call(&socket, make("deny")).await["pending_approval"], true);
+    let id = store.list_pending_actions().unwrap()[0].attention_id;
+    store.set_setting("approvals.device.control", "0").unwrap();
+    assert!(matches!(answer(&mut control,id,"terminal","Permitir").await.message, Message::Error(_)));
+    assert!(store.get_attention(id).unwrap().resolved_at.is_none());
+    assert_eq!(desktop_call(&socket, json!({"id":2,"op":"attention","action":"dismiss","attention_id":id})).await["error"]["code"], "forbidden");
+    store.set_setting("approvals.device.control", "1").unwrap();
+    assert!(matches!(answer(&mut control,id,"deny","Rechazar").await.message, Message::ControlAttentionAnswerResult(_)));
+    assert_eq!(store.get_attention(id).unwrap().resolution.as_deref(), Some("rejected"));
+    assert!(store.list_pending_actions().unwrap().is_empty());
+    assert_eq!(desktop_call(&socket, make("dismiss")).await["pending_approval"], true);
+    let id = store.list_pending_actions().unwrap()[0].attention_id;
+    control.send(&Envelope::new("dismiss-action", "control", None, Message::ControlAttentionResolve(nova_proto::ControlAttentionResolve { attention_id:id, note:None, dismiss:Some(true) }))).await.unwrap();
+    loop { let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue }; if reply.r#ref.as_deref()==Some("dismiss-action") { assert!(matches!(reply.message,Message::ControlAttentionResolveResult(_))); break; } }
+    assert_eq!(store.get_attention(id).unwrap().resolution.as_deref(), Some("rejected"));
+    assert!(store.list_pending_actions().unwrap().is_empty());
+    assert_eq!(desktop_call(&socket, make("resolve")).await["pending_approval"], true);
+    let id = store.list_pending_actions().unwrap()[0].attention_id;
+    assert_eq!(desktop_call(&dir.join("operator.sock"), json!({"id":3,"op":"attention","action":"resolve","attention_id":id})).await["ok"], true);
+    assert_eq!(store.get_attention(id).unwrap().resolution.as_deref(), Some("rejected"));
+    assert!(store.list_pending_actions().unwrap().is_empty());
+    assert_eq!(desktop_call(&socket, make("expired")).await["pending_approval"], true);
+    let id = store.list_pending_actions().unwrap()[0].attention_id;
+    rusqlite::Connection::open(dir.join("core.db")).unwrap().execute("UPDATE pending_actions SET expires_at=1 WHERE attention_id=?1", [id]).unwrap();
+    assert!(matches!(answer(&mut control,id,"expired","Permitir").await.message, Message::Error(_)));
+    assert!(store.get_attention(id).unwrap().resolved_at.is_none());
+    assert_eq!(desktop_call(&socket, make("revoked")).await["pending_approval"], true);
+    let id = store.list_pending_actions().unwrap().iter().find(|row| row.attention_id != id).unwrap().attention_id;
+    vault.update("TOKEN", None, Some(vec![]), "test", 2).unwrap();
+    assert!(matches!(answer(&mut control,id,"revoked","Permitir").await.message, Message::ControlAttentionAnswerResult(_)));
+    tokio::time::timeout(Duration::from_secs(3), async { while store.pending_action(id).unwrap().is_some() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+    assert!(store.list_attention(true).unwrap().iter().any(|item| item.kind=="notice" && item.title.starts_with("No se pudo:")));
+    assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    vault.update("TOKEN", None, Some(vec![dest]), "test", 3).unwrap();
+    assert_eq!(desktop_call(&socket, make("server_error")).await["pending_approval"], true);
+    let id = store.list_pending_actions().unwrap().iter().find(|row| row.state=="pending" && row.expires_at>1).unwrap().attention_id;
+    assert!(matches!(answer(&mut control,id,"server-error","Permitir").await.message, Message::ControlAttentionAnswerResult(_)));
+    let (mut peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+    let mut bytes=[0;4096]; peer.read(&mut bytes).await.unwrap();
+    peer.write_all(b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async { while store.pending_action(id).unwrap().is_some() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+    assert!(store.list_attention(true).unwrap().iter().filter(|item| item.kind=="notice" && item.title.starts_with("No se pudo:")).count() >= 2);
+    assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn node_cannot_approve_secret_proposal() {
     let (tmp,store,server,_control,mut node)=session_fixture().await; let dir=tmp.path().join("state");
