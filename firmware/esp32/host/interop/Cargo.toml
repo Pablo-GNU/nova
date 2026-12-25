@@ -7,3 +7,5 @@ edition = "2021"
 
 [dependencies]
 nova-proto = { path = "../../../../crates/nova-proto" }
+nova-pki = { path = "../../../../crates/nova-pki" }
+rustls-pki-types = "1"

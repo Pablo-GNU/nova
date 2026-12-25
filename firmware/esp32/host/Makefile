@@ -28,6 +28,11 @@ build/test: test.c ../components/nova/frame.c ../components/nova/reader.c ../com
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) $^ -o $@
 
+build/identity_msgs: identity_msgs.c ../components/nova/identity.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
+		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -o $@
+
 build/build_msgs: build_msgs.c ../components/nova/proto.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) $^ -o $@
@@ -36,6 +41,7 @@ build/parse_msgs: parse_msgs.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) $^ -lm -o $@
 
-interop: build/build_msgs build/parse_msgs
+interop: build/build_msgs build/parse_msgs build/identity_msgs
 	set -o pipefail; ./build/build_msgs | cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin nova-esp-interop | diff -u interop/expected.txt -
 	set -o pipefail; cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin emit | ./build/parse_msgs | diff -u interop/expected_parse.txt -
+	set -o pipefail; ./build/identity_msgs | cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin identity

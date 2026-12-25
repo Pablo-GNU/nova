@@ -3,6 +3,7 @@
 #include <wolfssl/wolfcrypt/wc_mldsa.h>
 #include <wolfssl/wolfcrypt/sha512.h>
 #include <wolfssl/wolfcrypt/hash.h>
+#include <wolfssl/wolfcrypt/memory.h>
 #include "nova/identity.h"
 
 #include <assert.h>
@@ -41,6 +42,95 @@ static size_t der_header(const unsigned char *p, size_t n, unsigned char tag, si
     return i;
 }
 
+static size_t alloc_calls;
+static size_t fail_at;
+static size_t live_allocations;
+static int did_fail;
+
+static void *test_malloc(size_t size)
+{
+    void *p;
+    alloc_calls++;
+    if (fail_at != 0 && alloc_calls == fail_at) {
+        did_fail = 1;
+        return NULL;
+    }
+    p = malloc(size);
+    if (p != NULL) {
+        live_allocations++;
+    }
+    return p;
+}
+
+static void test_free(void *p)
+{
+    if (p != NULL) {
+        assert(live_allocations > 0);
+        live_allocations--;
+        free(p);
+    }
+}
+
+static void *test_realloc(void *p, size_t size)
+{
+    void *result;
+    if (p == NULL) {
+        return test_malloc(size);
+    }
+    if (size == 0) {
+        test_free(p);
+        return NULL;
+    }
+    alloc_calls++;
+    if (fail_at != 0 && alloc_calls == fail_at) {
+        did_fail = 1;
+        return NULL;
+    }
+    result = realloc(p, size);
+    return result;
+}
+
+static void allocation_failures(WC_RNG *rng, const unsigned char *key, size_t key_len)
+{
+    unsigned char output[NOVA_IDENTITY_KEY_DER_MAX];
+    char fingerprint[NOVA_FINGERPRINT_SIZE];
+    const char *names[] = {"generate", "spki", "fingerprint", "csr"};
+    size_t baseline = live_allocations;
+
+    for (int op = 0; op < 4; op++) {
+        for (size_t nth = 1; ; nth++) {
+            size_t len = 42;
+            int ret;
+            alloc_calls = 0;
+            fail_at = nth;
+            did_fail = 0;
+            fprintf(stderr, "allocation test %s N=%zu\n", names[op], nth);
+            if (op == 0) {
+                ret = nova_identity_generate(rng, output, sizeof(output), &len);
+            } else if (op == 1) {
+                ret = nova_identity_spki(key, key_len, output, sizeof(output), &len);
+            } else if (op == 2) {
+                fingerprint[0] = 'x';
+                ret = nova_identity_fingerprint(key, key_len, fingerprint);
+            } else {
+                ret = nova_identity_csr(rng, key, key_len, output, sizeof(output), &len);
+            }
+            fail_at = 0;
+            assert(live_allocations == baseline);
+            if (ret == 0) {
+                assert(!did_fail);
+                break;
+            }
+            assert(did_fail);
+            if (op == 2) {
+                assert(fingerprint[0] == '\0');
+            } else {
+                assert(len == 0);
+            }
+        }
+    }
+}
+
 int main(void)
 {
     WC_RNG rng;
@@ -58,6 +148,7 @@ int main(void)
     word32 idx = 0;
     int valid = 0;
 
+    assert(wolfSSL_SetAllocators(test_malloc, test_free, test_realloc) == 0);
     assert(wolfSSL_Init() == WOLFSSL_SUCCESS);
     assert(wc_InitRng(&rng) == 0);
     assert(nova_identity_generate(&rng, key, sizeof(key) - 1, &kl) == 0);
@@ -139,8 +230,10 @@ int main(void)
     assert(nova_identity_csr(&rng, NULL, kl, csr, sizeof(csr), &n) < 0 && n == 0);
     assert(nova_identity_csr(&rng, key, kl, NULL, sizeof(csr), &n) < 0 && n == 0);
     assert(nova_identity_csr(&rng, key, kl, csr, sizeof(csr), NULL) < 0);
+    allocation_failures(&rng, key, kl);
     wc_FreeRng(&rng);
     wolfSSL_Cleanup();
+    assert(live_allocations == 0);
     puts("identity tests passed");
     return 0;
 }
