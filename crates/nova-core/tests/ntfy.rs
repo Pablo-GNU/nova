@@ -134,6 +134,80 @@ async fn quiet_held_notices() {
 }
 
 #[tokio::test]
+async fn quiet_held_survives_restart() {
+    use nova_core::storage::{Node, NodeStatus, Role};
+    const CHILD: &str = "NOVA_TEST_NTFY_HELD_RESTART";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "quiet_held_survives_restart", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
+    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private");
+    std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
+    let tmp = tempfile::tempdir().unwrap();
+    for (count, resolve) in [(2, false), (1, false), (2, true)] {
+        let dir = tmp.path().join(format!("{count}-{resolve}"));
+        init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+        let store = Store::open(dir.join("core.db")).unwrap();
+        store.insert_node(&Node {
+            id: "phone".into(), display_name: "phone".into(), parent_id: None, os: "ios".into(),
+            user: "user".into(), host: "host".into(), fingerprint: "phone".into(),
+            role: Role::Control, status: NodeStatus::Online, bound_at: 0, last_seen: None,
+            client_version: None, inventory_json: None,
+        }).unwrap();
+        let config = |on| serde_json::json!({
+            "revision": 1,
+            "config": {"version": 1, "schedules": [], "manual": [
+                {"target": "all", "on": on}
+            ], "skips": []}
+        }).to_string();
+        store.set_setting("quiet.config", &config(true)).unwrap();
+        let mut rows = Vec::new();
+        for session in ["one", "two"].into_iter().take(count) {
+            let mut notice = item("finished", session, session);
+            notice.created_at -= 601;
+            rows.push(store.upsert_attention(&notice).unwrap().0);
+        }
+        let key = |row: &Attention| format!("ntfy.sent.{}.finished.s{}", row.id, row.since);
+        let start = || serve::start(Config {
+            state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap(),
+        });
+        let server = start().await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(300), listener.accept()).await.is_err());
+        server.shutdown().await;
+        if resolve {
+            store.resolve_attention(rows[1].id, "resolved", rows[1].since + 1).unwrap();
+        }
+        store.set_setting("quiet.config", &config(false)).unwrap();
+        let server = start().await.unwrap();
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await.expect("held notice lost after restart").unwrap();
+        let request = read_request(&mut socket).await;
+        if count == 2 && !resolve {
+            assert!(request.contains("han llegado 2 avisos."), "{request}");
+        } else {
+            assert!(request.contains("one"), "{request}");
+        }
+        respond(&mut socket, b"HTTP/1.1 200 OK\r\n\r\n").await;
+        for row in rows.iter().take(if resolve { 1 } else { count }) {
+            wait_for_marker(&store, &key(row)).await;
+        }
+        if resolve {
+            assert!(store.get_setting(&key(&rows[1])).unwrap().is_none());
+        }
+        server.shutdown().await;
+        let server = start().await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(300), listener.accept()).await.is_err());
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn quiet_held_fail_open() {
     use nova_core::storage::{Node, NodeStatus, Role};
     const CHILD: &str = "NOVA_TEST_NTFY_HELD_OPEN";

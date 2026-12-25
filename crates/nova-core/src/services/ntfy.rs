@@ -55,6 +55,29 @@ fn event_key(item: &Attention) -> String {
     format!("ntfy.sent.{}.{}.{}", item.id, item.kind, identity)
 }
 
+fn held_key(key: &str) -> String {
+    format!("ntfy.held.{}", key.strip_prefix("ntfy.sent.").unwrap())
+}
+
+fn load_held(shared: &Shared) -> Option<HashMap<String, i64>> {
+    let guard = shared.lock().map_err(|e| eprintln!("ntfy lock: {e}")).ok()?;
+    let items = guard.0.list_attention(true)
+        .map_err(|e| eprintln!("ntfy load held attention: {e}")).ok()?;
+    let mut held = HashMap::new();
+    for item in items {
+        if !super::attention::visible(&item.kind) { continue; }
+        let key = event_key(&item);
+        let marked = guard.0.get_setting(&held_key(&key))
+            .map_err(|e| eprintln!("ntfy read held marker: {e}")).ok()?;
+        let sent = guard.0.get_setting(&key)
+            .map_err(|e| eprintln!("ntfy read marker: {e}")).ok()?;
+        if marked.as_deref() == Some("1") && sent.is_none() {
+            held.insert(key, item.id);
+        }
+    }
+    Some(held)
+}
+
 fn current(shared: &Shared, id: i64, key: &str) -> Option<Attention> {
     let guard = match shared.lock() { Ok(g) => g, Err(e) => { eprintln!("ntfy lock: {e}"); return None; } };
     match guard.0.get_attention(id) {
@@ -70,11 +93,19 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
     let mut jobs = JoinSet::new();
     let mut started = HashSet::new();
     let mut deferred = HashMap::new();
-    let mut held: HashMap<String, i64> = HashMap::new();
+    let loaded_held = load_held(&shared);
+    let mut held_loaded = loaded_held.is_some();
+    let mut held = loaded_held.unwrap_or_default();
     let mut initial = true;
     let mut rescan = tokio::time::interval(Duration::from_secs(60));
     rescan.tick().await;
     loop {
+        if !held_loaded {
+            if let Some(loaded) = load_held(&shared) {
+                held.extend(loaded);
+                held_loaded = true;
+            }
+        }
         let items = match shared.lock() { Ok(g) => match g.0.list_attention(true) { Ok(items) => Some(items), Err(e) => { eprintln!("ntfy list attention: {e}"); None } }, Err(e) => { eprintln!("ntfy lock: {e}"); None } };
         if let Some(items) = items {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
@@ -121,10 +152,24 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
                 if sent || migrated { continue; }
                 if held.contains_key(&key) { continue; }
                 if plan(quiet, &item) == Plan::Hold {
+                    match shared.lock() {
+                        Ok(g) => if let Err(e) = g.0.set_setting(&held_key(&key), "1") {
+                            eprintln!("ntfy save held marker: {e}");
+                        },
+                        Err(e) => eprintln!("ntfy lock: {e}"),
+                    }
                     held.insert(key, item.id);
                     continue;
                 }
-                if initial && item.created_at < now - 600 {
+                if !held_loaded { continue; }
+                let was_held = match shared.lock() {
+                    Ok(g) => match g.0.get_setting(&held_key(&key)) {
+                        Ok(value) => value.as_deref() == Some("1"),
+                        Err(e) => { eprintln!("ntfy read held marker: {e}"); continue; }
+                    },
+                    Err(e) => { eprintln!("ntfy lock: {e}"); continue; }
+                };
+                if initial && !was_held && item.created_at < now - 600 {
                     match shared.lock() { Ok(g) => if let Err(e) = g.0.set_setting(&key, "1") { eprintln!("ntfy save old marker: {e}"); }, Err(e) => eprintln!("ntfy lock: {e}") }
                     continue;
                 }
@@ -137,7 +182,7 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
                     (key, failed, Vec::new())
                 });
             }
-            initial = false;
+            if held_loaded { initial = false; }
         }
         tokio::select! {
             _ = shutdown.changed() => break,
