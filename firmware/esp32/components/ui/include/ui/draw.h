@@ -16,6 +16,8 @@ typedef struct {
 void ui_canvas_init(ui_canvas *canvas, uint16_t *pixels);
 /* stride is the number of pixels per row and must be at least 320. */
 void ui_canvas_init_stride(ui_canvas *canvas, uint16_t *pixels, int stride);
+/* Mark nonempty, already-clipped rows dirty. */
+void ui_canvas_dirty_rows(ui_canvas *canvas, int top, int bottom);
 void ui_rect(ui_canvas *canvas, int x, int y, int width, int height, uint16_t color);
 int ui_text_width(ui_font font, const char *utf8);
 void ui_text(ui_canvas *canvas, int x, int y, int max_w, ui_font font, const char *utf8, uint16_t color);

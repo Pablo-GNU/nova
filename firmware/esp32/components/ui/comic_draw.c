@@ -97,22 +97,19 @@ static uint16_t blend(uint16_t bg, uint16_t fg, unsigned alpha)
     return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
-static void pixel(ui_canvas *canvas, int64_t x, int64_t y, uint16_t color, unsigned alpha)
+static inline void pixel_clipped(uint16_t *dst, uint16_t color, unsigned alpha)
 {
-    if (!canvas || !canvas->pixels || !alpha || x < 0 || x >= 320 || y < 0 || y >= 480 ||
-        x < canvas->clip_left || x >= canvas->clip_right ||
-        y < canvas->clip_top || y >= canvas->clip_bottom) {
-        return;
+    if (alpha == 255) {
+        *dst = color;
+    } else if (alpha) {
+        *dst = blend(*dst, color, alpha);
     }
-    size_t index = (size_t)y * (size_t)canvas->stride + (size_t)x;
-    uint16_t result = blend(canvas->pixels[index], color, alpha);
-    ui_rect(canvas, (int)x, (int)y, 1, 1, result);
 }
 
 static void draw_range(ui_canvas *canvas, int x, int y, int width, const comic_font *font,
                        const char *begin, const char *end, uint16_t color)
 {
-    if (!font || !begin || width <= 0) {
+    if (!canvas || !canvas->pixels || !font || !begin || width <= 0) {
         return;
     }
     int64_t cursor = x;
@@ -122,16 +119,53 @@ static void draw_range(ui_canvas *canvas, int x, int y, int width, const comic_f
         if (!glyph) {
             continue;
         }
-        for (unsigned row = 0; row < glyph->h; row++) {
-            for (unsigned col = 0; col < glyph->w; col++) {
-                int64_t xx = cursor + glyph->x + col;
-                if (xx < x || xx >= limit) {
-                    continue;
+        int64_t gx = cursor + glyph->x;
+        int64_t gy = (int64_t)y + glyph->y;
+        int64_t left = gx > x ? gx : x;
+        int64_t right = gx + glyph->w < limit ? gx + glyph->w : limit;
+        int64_t top = gy;
+        int64_t bottom = gy + glyph->h;
+        if (left < 0) {
+            left = 0;
+        }
+        if (left < canvas->clip_left) {
+            left = canvas->clip_left;
+        }
+        if (right > 320) {
+            right = 320;
+        }
+        if (right > canvas->clip_right) {
+            right = canvas->clip_right;
+        }
+        if (top < 0) {
+            top = 0;
+        }
+        if (top < canvas->clip_top) {
+            top = canvas->clip_top;
+        }
+        if (bottom > 480) {
+            bottom = 480;
+        }
+        if (bottom > canvas->clip_bottom) {
+            bottom = canvas->clip_bottom;
+        }
+        if (left < right && top < bottom) {
+            for (int row = (int)top; row < bottom; row++) {
+                uint16_t *dst = canvas->pixels + (size_t)row * canvas->stride + (int)left;
+                unsigned source_row = (unsigned)(row - gy);
+                int changed = 0;
+                for (int col = (int)left; col < right; col++) {
+                    unsigned source_col = (unsigned)(col - gx);
+                    size_t offset = glyph->offset + source_row * ((glyph->w + 1u) / 2u) +
+                                    source_col / 2u;
+                    unsigned nibble = font->bits[offset];
+                    nibble = source_col % 2 ? nibble & 15 : nibble >> 4;
+                    pixel_clipped(dst++, color, nibble * 17);
+                    changed |= nibble != 0;
                 }
-                size_t offset = glyph->offset + row * ((glyph->w + 1u) / 2u) + col / 2u;
-                unsigned nibble = font->bits[offset];
-                nibble = col % 2 ? nibble & 15 : nibble >> 4;
-                pixel(canvas, xx, (int64_t)y + glyph->y + row, color, nibble * 17);
+                if (changed) {
+                    ui_canvas_dirty_rows(canvas, row, row + 1);
+                }
             }
         }
         cursor += glyph->advance;
@@ -277,43 +311,113 @@ void comic_sprite(ui_canvas *canvas, int x, int y, const comic_image *image, com
     if (!canvas || !canvas->pixels || !image || !image->rgb || !image->alpha) {
         return;
     }
-    for (unsigned row = 0; row < image->h; row++) {
-        int64_t yy = (int64_t)y + image->y + row;
-        if (yy < 0 || yy >= 480 || yy < canvas->clip_top || yy >= canvas->clip_bottom) {
-            continue;
+    int64_t ox = (int64_t)x + image->x;
+    int64_t oy = (int64_t)y + image->y;
+    int64_t left = ox > canvas->clip_left ? ox : canvas->clip_left;
+    int64_t top = oy > canvas->clip_top ? oy : canvas->clip_top;
+    int64_t right = ox + image->w < canvas->clip_right ? ox + image->w : canvas->clip_right;
+    int64_t bottom = oy + image->h < canvas->clip_bottom ? oy + image->h : canvas->clip_bottom;
+    if (left < 0) {
+        left = 0;
+    }
+    if (top < 0) {
+        top = 0;
+    }
+    if (right > 320) {
+        right = 320;
+    }
+    if (bottom > 480) {
+        bottom = 480;
+    }
+    if (left >= right || top >= bottom) {
+        return;
+    }
+    int width = (int)(right - left);
+    for (int row = (int)top; row < bottom; row++) {
+        size_t offset = (size_t)(row - oy) * image->w + (size_t)(left - ox);
+        const uint16_t *rgb = image->rgb + offset;
+        const uint8_t *alpha = image->alpha + offset;
+        uint16_t *dst = canvas->pixels + (size_t)row * (size_t)canvas->stride + (int)left;
+        int changed = 0;
+        if (effect == COMIC_NORMAL || (effect != COMIC_GREY && effect != COMIC_DIM)) {
+            for (int col = 0; col < width; col++) {
+                unsigned a = alpha[col];
+                if (a) {
+                    dst[col] = a == 255 ? rgb[col] : blend(dst[col], rgb[col], a);
+                    changed = 1;
+                }
+            }
+        } else {
+            for (int col = 0; col < width; col++) {
+                unsigned a = alpha[col];
+                if (a) {
+                    uint16_t color = rgb[col];
+                    unsigned red = (color >> 11) & 31;
+                    unsigned green = (color >> 5) & 63;
+                    unsigned blue = color & 31;
+                    unsigned grey = (red * 154 + green * 150 + blue * 58) / 256;
+                    if (effect == COMIC_DIM) {
+                        grey /= 8;
+                    }
+                    color = (uint16_t)(((grey >> 1) << 11) | (grey << 5) | (grey >> 1));
+                    dst[col] = a == 255 ? color : blend(dst[col], color, a);
+                    changed = 1;
+                }
+            }
         }
-        for (unsigned col = 0; col < image->w; col++) {
-            int64_t xx = (int64_t)x + image->x + col;
-            if (xx < 0 || xx >= 320 || xx < canvas->clip_left || xx >= canvas->clip_right) {
-                continue;
-            }
-            size_t index = (size_t)row * image->w + col;
-            uint16_t color = image->rgb[index];
-            unsigned red = (color >> 11) & 31;
-            unsigned green = (color >> 5) & 63;
-            unsigned blue = color & 31;
-            if (effect == COMIC_GREY) {
-                unsigned grey = (red * 77 * 2 + green * 150 + blue * 29 * 2) / 256;
-                color = (uint16_t)(((grey >> 1) << 11) | (grey << 5) | (grey >> 1));
-            } else if (effect == COMIC_DIM) {
-                unsigned grey = (red * 77 * 2 + green * 150 + blue * 29 * 2) / 256;
-                grey /= 8;
-                color = (uint16_t)(((grey >> 1) << 11) | (grey << 5) | (grey >> 1));
-            }
-            pixel(canvas, xx, yy, color, image->alpha[index]);
+        if (changed) {
+            ui_canvas_dirty_rows(canvas, row, row + 1);
         }
     }
 }
 
 void comic_icon_draw(ui_canvas *canvas, int x, int y, const comic_icon *icon, uint16_t color)
 {
-    if (!icon || !icon->alpha) {
+    if (!canvas || !canvas->pixels || !icon || !icon->alpha) {
         return;
     }
-    for (unsigned row = 0; row < icon->h; row++) {
-        for (unsigned col = 0; col < icon->w; col++) {
-            pixel(canvas, (int64_t)x + col, (int64_t)y + row, color,
-                  icon->alpha[(size_t)row * icon->w + col]);
+    int64_t left = x;
+    int64_t top = y;
+    int64_t right = (int64_t)x + icon->w;
+    int64_t bottom = (int64_t)y + icon->h;
+    if (left < 0) {
+        left = 0;
+    }
+    if (left < canvas->clip_left) {
+        left = canvas->clip_left;
+    }
+    if (right > 320) {
+        right = 320;
+    }
+    if (right > canvas->clip_right) {
+        right = canvas->clip_right;
+    }
+    if (top < 0) {
+        top = 0;
+    }
+    if (top < canvas->clip_top) {
+        top = canvas->clip_top;
+    }
+    if (bottom > 480) {
+        bottom = 480;
+    }
+    if (bottom > canvas->clip_bottom) {
+        bottom = canvas->clip_bottom;
+    }
+    if (left >= right || top >= bottom) {
+        return;
+    }
+    for (int row = (int)top; row < bottom; row++) {
+        size_t offset = (size_t)(row - (int64_t)y) * icon->w + (size_t)(left - x);
+        const uint8_t *alpha = icon->alpha + offset;
+        uint16_t *dst = canvas->pixels + (size_t)row * canvas->stride + (int)left;
+        int changed = 0;
+        for (int col = 0; col < right - left; col++) {
+            pixel_clipped(dst + col, color, alpha[col]);
+            changed |= alpha[col] != 0;
+        }
+        if (changed) {
+            ui_canvas_dirty_rows(canvas, row, row + 1);
         }
     }
 }
@@ -354,11 +458,25 @@ void comic_background(ui_canvas *c, const comic_theme *t, int y0, int y1)
     if (end > c->clip_bottom) {
         end = c->clip_bottom;
     }
+    int left = c->clip_left < 0 ? 0 : c->clip_left;
+    int right = c->clip_right > 320 ? 320 : c->clip_right;
+    if (left >= right) {
+        return;
+    }
+    uint16_t dots[320];
+    for (int x = 0; x < 320; x++) {
+        dots[x] = x % 12 < 2 ? t->dot : t->panel;
+    }
     for (int y = start; y < end; y++) {
-        if (y % 12 == 0) {
-            for (int x = 0; x < 320; x += 12) {
-                rect64(c, x, y, 2, 2, t->dot);
-            }
+        int phase = y % 12;
+        if ((phase == 0 && y >= y0) || (phase == 1 && y - 1 >= start)) {
+            memcpy(c->pixels + (size_t)y * (size_t)c->stride + left,
+                   dots + left, (size_t)(right - left) * sizeof(*dots));
+        }
+    }
+    if (end == y1 && end > start && (end - 1) % 12 == 0) {
+        for (int x = 0; x < 320; x += 12) {
+            rect64(c, x, end, 2, 1, t->dot);
         }
     }
 }
@@ -378,14 +496,22 @@ void comic_stripes(ui_canvas *c, const comic_theme *t, int y0, int y1)
     }
     int left = c->clip_left < 0 ? 0 : c->clip_left;
     int right = c->clip_right > 320 ? 320 : c->clip_right;
+    if (left >= right || start >= end) {
+        return;
+    }
+    ui_rect(c, left, start, right - left, end - start, t->ink);
     for (int y = start; y < end; y++) {
+        if (y == y0 || (int64_t)y == (int64_t)y1 - 1) {
+            continue;
+        }
+        int phase = (int)(((int64_t)left + y - y0) % 22);
+        uint16_t *dst = c->pixels + (size_t)y * (size_t)c->stride + left;
         for (int x = left; x < right; x++) {
-            int phase = (int)(((int64_t)x + y - y0) % 22);
-            uint16_t color = phase < 11 ? t->stripe : t->ink;
-            if (y == y0 || (int64_t)y == (int64_t)y1 - 1) {
-                color = t->ink;
+            *dst++ = phase < 11 ? t->stripe : t->ink;
+            phase++;
+            if (phase == 22) {
+                phase = 0;
             }
-            pixel(c, x, y, color, 255);
         }
     }
 }
@@ -441,14 +567,56 @@ static void ellipse(ui_canvas *c, int64_t x, int64_t y, int64_t w, int64_t h, ui
     int64_t bottom = y + h > 480 ? 480 : y + h;
     int64_t left = x < 0 ? 0 : x;
     int64_t right = x + w > 320 ? 320 : x + w;
+    if (left >= right || top >= bottom) {
+        return;
+    }
+    int64_t center = x + w / 2;
+    if (center < left) {
+        center = left;
+    }
+    if (center >= right) {
+        center = right - 1;
+    }
+    int64_t first = center;
+    int64_t last = center;
     for (int64_t yy = top; yy < bottom; yy++) {
         int64_t dy = ((yy - y) * 2 - h) * 1024 / h;
-        for (int64_t xx = left; xx < right; xx++) {
-            int64_t dx = ((xx - x) * 2 - w) * 1024 / w;
-            if (dx * dx + dy * dy <= 1048576) {
-                pixel(c, xx, yy, color, 255);
-            }
+        int64_t remaining = 1048576 - dy * dy;
+        int64_t dx = ((center - x) * 2 - w) * 1024 / w;
+        if (dx * dx > remaining) {
+            first = center;
+            last = center;
+            continue;
         }
+        while (first < center) {
+            dx = ((first - x) * 2 - w) * 1024 / w;
+            if (dx * dx <= remaining) {
+                break;
+            }
+            first++;
+        }
+        while (first > left) {
+            dx = (((first - 1) - x) * 2 - w) * 1024 / w;
+            if (dx * dx > remaining) {
+                break;
+            }
+            first--;
+        }
+        while (last > center) {
+            dx = ((last - x) * 2 - w) * 1024 / w;
+            if (dx * dx <= remaining) {
+                break;
+            }
+            last--;
+        }
+        while (last + 1 < right) {
+            dx = (((last + 1) - x) * 2 - w) * 1024 / w;
+            if (dx * dx > remaining) {
+                break;
+            }
+            last++;
+        }
+        rect64(c, first, yy, last - first + 1, 1, color);
     }
 }
 
@@ -492,24 +660,49 @@ static void jagged(ui_canvas *c, int64_t x, int64_t y, int64_t w, int64_t h, uin
     int64_t right = x + w > 320 ? 320 : x + w;
     int64_t top = y < 0 ? 0 : y;
     int64_t bottom = y + h > 480 ? 480 : y + h;
+    if (left >= right || top >= bottom) {
+        return;
+    }
     for (int64_t py = top; py < bottom; py++) {
         int64_t v = (py - y) * 10000 / h;
-        for (int64_t px = left; px < right; px++) {
-            int64_t u = (px - x) * 10000 / w;
-            int inside = 0;
-            size_t count = sizeof(points) / sizeof(points[0]);
-            for (size_t i = 0, j = count - 1; i < count; j = i++) {
-                int64_t ax = points[i][0] * 100;
-                int64_t ay = points[i][1] * 100;
-                int64_t bx = points[j][0] * 100;
-                int64_t by = points[j][1] * 100;
-                if ((ay > v) != (by > v) && u < ax + (bx - ax) * (v - ay) / (by - ay)) {
-                    inside = !inside;
+        int64_t crossings[sizeof(points) / sizeof(points[0])];
+        size_t used = 0;
+        size_t count = sizeof(points) / sizeof(points[0]);
+        for (size_t i = 0, j = count - 1; i < count; j = i++) {
+            int64_t ax = points[i][0] * 100;
+            int64_t ay = points[i][1] * 100;
+            int64_t bx = points[j][0] * 100;
+            int64_t by = points[j][1] * 100;
+            if ((ay > v) != (by > v)) {
+                int64_t threshold = ax + (bx - ax) * (v - ay) / (by - ay);
+                int64_t lo = left;
+                int64_t hi = right;
+                while (lo < hi) {
+                    int64_t mid = lo + (hi - lo) / 2;
+                    int64_t u = (mid - x) * 10000 / w;
+                    if (u < threshold) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
                 }
+                size_t pos = used;
+                while (pos > 0 && crossings[pos - 1] > lo) {
+                    crossings[pos] = crossings[pos - 1];
+                    pos--;
+                }
+                crossings[pos] = lo;
+                used++;
             }
-            if (inside) {
-                pixel(c, px, py, color, 255);
+        }
+        int inside = (int)(used % 2);
+        int64_t start = left;
+        for (size_t i = 0; i < used; i++) {
+            if (inside && crossings[i] > start) {
+                rect64(c, start, py, crossings[i] - start, 1, color);
             }
+            start = crossings[i];
+            inside = !inside;
         }
     }
 }

@@ -141,6 +141,25 @@ static void sparkle_test(void)
     assert(pixels[42 * 320 + 51] == 0);
 }
 
+static void background_clip_test(void)
+{
+    static uint16_t pixels[320 * 480];
+    ui_canvas c;
+    ui_canvas_init(&c, pixels);
+    for (size_t i = 0; i < 320 * 480; i++) {
+        pixels[i] = 0x1234;
+    }
+    c.clip_top = 1;
+    comic_background(&c, &comic_theme_hood, 0, 3);
+    assert(pixels[320] == comic_theme_hood.panel);
+    assert(pixels[0] == 0x1234);
+    c.clip_top = 0;
+    comic_background(&c, &comic_theme_hood, 12, 13);
+    assert(pixels[12 * 320] == comic_theme_hood.dot);
+    assert(pixels[13 * 320] == comic_theme_hood.dot);
+    assert(pixels[13 * 320 + 2] == 0x1234);
+}
+
 static void stripe_test(void)
 {
     static uint16_t pixels[320 * 480];
@@ -183,6 +202,7 @@ static void view_test(void)
 int main(void)
 {
     view_test();
+    background_clip_test();
     stripe_test();
     sparkle_test();
     text_test();

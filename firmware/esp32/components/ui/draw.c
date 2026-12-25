@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <limits.h>
+#include <string.h>
 
 static uint32_t next_cp(const char **s) {
     const unsigned char *p = (const unsigned char *)*s;
@@ -41,6 +42,23 @@ void ui_canvas_init(ui_canvas *canvas, uint16_t *pixels) {
     ui_canvas_init_stride(canvas, pixels, 320);
 }
 
+void ui_canvas_dirty_rows(ui_canvas *canvas, int top, int bottom)
+{
+    int start = top & ~3;
+    int end = (bottom + 3) & ~3;
+    if (canvas->dirty_count) {
+        int old_end = canvas->dirty_start + canvas->dirty_count;
+        if (canvas->dirty_start < start) {
+            start = canvas->dirty_start;
+        }
+        if (old_end > end) {
+            end = old_end;
+        }
+    }
+    canvas->dirty_start = start;
+    canvas->dirty_count = end - start;
+}
+
 void ui_rect(ui_canvas *canvas, int x, int y, int width, int height, uint16_t color) {
     int64_t left = x, top = y, right = left + width, bottom = top + height;
     if (width <= 0 || height <= 0 || right <= 0 || bottom <= 0 || left >= 320 || top >= 480) return;
@@ -63,18 +81,29 @@ void ui_rect(ui_canvas *canvas, int x, int y, int width, int height, uint16_t co
     if (left >= right || top >= bottom) {
         return;
     }
-    for (int row = (int)top; row < bottom; ++row)
-        for (int col = (int)left; col < right; ++col)
-            canvas->pixels[(size_t)row * (size_t)canvas->stride + (size_t)col] = color;
-    int start = (int)top & ~3;
-    int end = ((int)bottom + 3) & ~3;
-    if (canvas->dirty_count) {
-        int old_end = canvas->dirty_start + canvas->dirty_count;
-        if (canvas->dirty_start < start) start = canvas->dirty_start;
-        if (old_end > end) end = old_end;
+    int clipped_left = (int)left;
+    int clipped_right = (int)right;
+    int clipped_top = (int)top;
+    int clipped_bottom = (int)bottom;
+    int count = clipped_right - clipped_left;
+    uint16_t *first = canvas->pixels + (size_t)clipped_top * (size_t)canvas->stride +
+                      clipped_left;
+    int col = 0;
+    if (((uintptr_t)first & 3u) != 0 && col < count) {
+        first[col++] = color;
     }
-    canvas->dirty_start = start;
-    canvas->dirty_count = end - start;
+    uint32_t pair = (uint32_t)color | ((uint32_t)color << 16);
+    for (; col + 1 < count; col += 2) {
+        memcpy(first + col, &pair, sizeof(pair));
+    }
+    if (col < count) {
+        first[col] = color;
+    }
+    for (int row = clipped_top + 1; row < clipped_bottom; row++) {
+        uint16_t *dst = canvas->pixels + (size_t)row * (size_t)canvas->stride + clipped_left;
+        memcpy(dst, first, (size_t)count * sizeof(*dst));
+    }
+    ui_canvas_dirty_rows(canvas, clipped_top, clipped_bottom);
 }
 
 void ui_text(ui_canvas *c, int x, int y, int max_w, ui_font f, const char *s, uint16_t color) {
