@@ -73,6 +73,24 @@ static int end(writer_t *w) {
     if (w->error || w->len >= w->cap) return -1;
     w->out[w->len] = '\0'; return (int)w->len;
 }
+int nova_build_cert_renew(char *out, size_t cap, const nova_env_t *e, const uint8_t *csr,
+    size_t csr_len, const char *nonce)
+{
+    static const char hex[] = "0123456789abcdef";
+    writer_t w;
+    if ((!csr && csr_len) || !nonce || begin(&w, out, cap, e, "cert.renew")) {
+        return -1;
+    }
+    raw(&w, "\"csr\":\"");
+    for (size_t i = 0; i < csr_len && !w.error; i++) {
+        put(&w, hex[csr[i] >> 4]);
+        put(&w, hex[csr[i] & 15]);
+    }
+    raw(&w, "\",\"nonce\":");
+    string(&w, nonce);
+    return end(&w);
+}
+
 int nova_build_hello(char *out, size_t cap, const nova_env_t *e, const char *version, int minor) {
     writer_t w;
     if (minor < 0 || !version || begin(&w, out, cap, e, "hello")) return -1;

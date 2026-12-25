@@ -17,6 +17,19 @@ static int build(int which, char *out, size_t cap, const nova_env_t *e) {
     default: return nova_build_speak_done(out, cap, e, 13);
     }
 }
+static void test_renew_builder(void)
+{
+    const uint8_t csr[] = {0, 0xab, 0xff};
+    const nova_env_t env = {0, {0}, "node", NULL};
+    char output[256];
+    int length = nova_build_cert_renew(output, sizeof(output), &env, csr, sizeof(csr), "n\"x");
+    assert(length > 0);
+    assert(strstr(output, "\"type\":\"cert.renew\""));
+    assert(strstr(output, "\"payload\":{\"csr\":\"00abff\",\"nonce\":\"n\\\"x\"}"));
+    assert(nova_build_cert_renew(output, (size_t)length, &env, csr, sizeof(csr), "n\"x") == -1);
+    assert(nova_build_cert_renew(output, sizeof(output), &env, NULL, 1, "nonce") == -1);
+}
+
 static void test_proto(void) {
     nova_env_t e = { 0, {0}, "n\"\n\t\x01\xC3\xB1", "ref\\" };
     char id[27], next[27], out[2048], exact[2048];
@@ -86,4 +99,4 @@ static void test_reader(void) {
     assert(nova_reader_feed(&reader, "ok", 2) == 0);
     assert(nova_reader_end(&reader, &n) == NOVA_READER_MESSAGE && n == 2 && memcmp(storage, "ok", 2) == 0);
 }
-int main(void) { test_proto(); test_frames(); test_reader(); puts("host tests passed"); return 0; }
+int main(void) { test_renew_builder(); test_proto(); test_frames(); test_reader(); puts("host tests passed"); return 0; }
