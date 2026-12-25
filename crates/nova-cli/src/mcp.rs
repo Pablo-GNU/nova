@@ -63,6 +63,8 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
         {"name":"fs_read","description":"Read a bounded range of a node file as UTF-8 or base64.","inputSchema":{"type":"object","properties":{"node":node,"path":path,"offset":{"type":"integer","minimum":0,"description":"Byte offset; default 0."},"length":{"type":"integer","minimum":1,"maximum":MAX_READ,"description":format!("Maximum bytes to read; default and maximum {MAX_READ} bytes.")}},"required":["node","path"],"additionalProperties":false}}
     ]);
     let list = list.as_array_mut().unwrap();
+    list.push(json!({"name":"style_get","description":"Read the shared avatar style when the user asks about its look or avatar.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}));
+    list.push(json!({"name":"style_set","description":"Only use when the user asks to change the style, avatar or look: estilo, avatar, pon a Gentleman, pon el mío / PabloGNU. Changes the shared avatar, not the persona.","inputSchema":{"type":"object","properties":{"avatar":{"type":"string","enum":["pablo","gentleman"]}},"required":["avatar"],"additionalProperties":false}}));
     list.push(json!({"name":"attention_list","description":"List pending items, or all items with all=true, and counts computed from open items. Kinds: needs_you (a question or authorization is waiting), failed, finished, and notice (the agent reported something).","inputSchema":{"type":"object","properties":{"all":{"type":"boolean","description":"Include resolved items; default false. Counts still describe open items."}},"additionalProperties":false}}));
     list.push(json!({"name":"session_list","description":"List Gentle Shell sessions on the node through gentle-shell-server. Count actual returned sessions, including idle and waiting; errors or unsupported responses are not empty lists. Listing does not authorize reading or attaching to sessions.","inputSchema":{"type":"object","properties":{"node":node},"required":["node"],"additionalProperties":false}}));
     list.push(json!({"name":"session_read","description":"Read an explicitly requested Gentle Shell session or a session linked to an explicitly requested pending item. For a waiting session or linked pending question use max 1 even if the alert lacks question_id or detail. Use questions[] rather than records to show the exact question and all options; report errors or unavailable questions honestly. Never answer without the user's decision. To page, pass the returned seq as since_seq; open questions need session_answer.","inputSchema":{"type":"object","properties":{"node":node,"session":{"type":"string"},"since_seq":{"type":"integer","minimum":0},"max":{"type":"integer","minimum":1,"maximum":500}},"required":["node","session"],"additionalProperties":false}}));
@@ -719,6 +721,23 @@ fn desktop_error(error: String) -> String {
     }
 }
 
+fn style_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
+    let args = args.as_object().ok_or("arguments must be an object")?;
+    let mut request = json!({"id":1,"actor":"mcp","op":if name == "style_get" { "style.get" } else { "style.set" }});
+    if name == "style_get" {
+        if !args.is_empty() { return Err("unexpected arguments".into()); }
+    } else {
+        if args.len() != 1 || !matches!(args.get("avatar").and_then(Value::as_str), Some("pablo" | "gentleman")) { return Err("invalid avatar".into()); }
+        request["avatar"] = args["avatar"].clone();
+    }
+    let mut operator = super::Operator::connect(dir, &request).map_err(|e| e.to_string())?;
+    let mut response = read_operator(&mut operator)?;
+    if response["ok"] != true { return Err("style request failed".into()); }
+    let object = response.as_object_mut().ok_or("invalid operator response")?;
+    object.remove("id"); object.remove("ok");
+    Ok(response)
+}
+
 fn schedule_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
     let args = args.as_object().ok_or("arguments must be an object")?;
     let (action, allowed, required): (&str, &[&str], &[&str]) = match name {
@@ -802,6 +821,7 @@ fn handle(
                     | "session_close"
                     | "attention_list"
                     | "attention_resolve"
+                    | "style_get" | "style_set"
                     | "schedule_list" | "schedule_create" | "schedule_update" | "schedule_delete" | "schedule_enable" | "schedule_run_now" | "schedule_runs"
                     | "email_accounts" | "email_search" | "email_read" | "email_send" | "email_reply" | "email_delete"
                     | "file_send" | "file_fetch" | "secret_list" | "secret_propose" | "http_request"
@@ -855,6 +875,8 @@ fn handle(
                     Ok(token) if !token.is_empty() => email_call(dir, name, args, &token),
                     _ => Err("tool unavailable".into()),
                 }
+            } else if name.starts_with("style_") {
+                style_call(dir, name, args)
             } else if name.starts_with("schedule_") {
                 schedule_call(dir, name, args)
             } else if name.starts_with("desktop_") {

@@ -2321,6 +2321,90 @@ async fn brain_options_without_brain_reports_unavailable() {
 }
 
 #[tokio::test]
+async fn style_operator_order_and_reconnect() {
+    use serde_json::json;
+    use nova_proto::{ControlStyleGet, StyleAvatar};
+    let (tmp, store, server, _client) = chat_fixture().await;
+    let mut a = named_control_with_minor(&tmp, &store, &server, "style-op-a", 14).await;
+    let mut b = named_control_with_minor(&tmp, &store, &server, "style-op-b", 14).await;
+    let path = tmp.path().join("state/operator.sock");
+    store.set_setting("style.avatar", "unreadable").unwrap();
+    assert_eq!(desktop_call(&path, json!({"id":1,"op":"style.get"})).await["avatar"], "pablo");
+    for (actor, avatar) in [("mcp", "gentleman"), ("operator", "pablo")] {
+        let response = desktop_call(&path, json!({"id":1,"op":"style.set","actor":actor,"avatar":avatar})).await;
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["avatar"], avatar);
+    }
+    for peer in [&mut a, &mut b] {
+        for avatar in [StyleAvatar::Gentleman, StyleAvatar::Pablo] {
+            let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), next_reply(peer)).await.unwrap() else { panic!() };
+            assert!(matches!(e.message, Message::ControlStyleChanged(r) if r.avatar == avatar));
+        }
+    }
+    assert_eq!(store.get_setting("style.avatar").unwrap().as_deref(), Some("pablo"));
+    let entries: Vec<_> = store.list_audit().unwrap().into_iter().filter(|e| e.action == "settings.style.set").collect();
+    assert_eq!(entries.iter().map(|e| e.actor.as_str()).collect::<Vec<_>>(), vec!["mcp", "operator"]);
+    drop(a);
+    let mut reconnected = named_control_with_minor(&tmp, &store, &server, "style-op-later", 14).await;
+    reconnected.send(&Envelope::new("get", "style-op-later", None, Message::ControlStyleGet(ControlStyleGet {}))).await.unwrap();
+    loop {
+        let Event::Message(e) = next_reply(&mut reconnected).await else { continue };
+        if e.r#ref.as_deref() == Some("get") {
+            assert!(matches!(e.message, Message::ControlStyleResult(r) if r.avatar == StyleAvatar::Pablo));
+            break;
+        }
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn style_control_persists_broadcasts_and_validates() {
+    use nova_proto::{ControlStyleGet, ControlStyleSet, StyleAvatar};
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let mut second = named_control_with_minor(&tmp, &store, &server, "style-b", 14).await;
+    let mut third = named_control_with_minor(&tmp, &store, &server, "style-c", 14).await;
+    let mut old = named_control_with_minor(&tmp, &store, &server, "style-old", 13).await;
+    let restart = server.brain_restart_observer_for_test();
+    let settings = std::fs::read(tmp.path().join("state/settings.json")).ok();
+    client.send(&Envelope::new("get-style", "control", None, Message::ControlStyleGet(ControlStyleGet {}))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+    assert!(matches!(reply.message, Message::ControlStyleResult(r) if r.avatar == StyleAvatar::Pablo));
+    client.send(&Envelope::new("set-style", "control", None, Message::ControlStyleSet(ControlStyleSet { avatar: StyleAvatar::Gentleman }))).await.unwrap();
+    let mut got_result = false;
+    let mut got_push = false;
+    while !got_result || !got_push {
+        let Event::Message(e) = next_reply(&mut client).await else { continue };
+        match e.message {
+            Message::ControlStyleResult(r) => { assert_eq!(r.avatar, StyleAvatar::Gentleman); got_result = true; }
+            Message::ControlStyleChanged(r) => { assert_eq!(r.avatar, StyleAvatar::Gentleman); got_push = true; }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    for peer in [&mut second, &mut third] {
+        let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), next_reply(peer)).await.unwrap() else { panic!() };
+        assert!(matches!(e.message, Message::ControlStyleChanged(r) if r.avatar == StyleAvatar::Gentleman));
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(200), old.next()).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
+    assert_eq!(std::fs::read(tmp.path().join("state/settings.json")).ok(), settings);
+    assert_eq!(store.get_setting("style.avatar").unwrap().as_deref(), Some("gentleman"));
+    let reopened = Store::open(tmp.path().join("state/core.db")).unwrap();
+    assert_eq!(reopened.get_setting("style.avatar").unwrap().as_deref(), Some("gentleman"));
+    let count = store.list_audit().unwrap().iter().filter(|a| a.action == "settings.style.set").count();
+    assert_eq!(count, 1);
+    for (id, avatar) in [("same", StyleAvatar::Gentleman), ("invalid", StyleAvatar::Unknown)] {
+        client.send(&Envelope::new(id, "control", None, Message::ControlStyleSet(ControlStyleSet { avatar }))).await.unwrap();
+        let Event::Message(e) = next_reply(&mut client).await else { panic!() };
+        if id == "same" { assert!(matches!(e.message, Message::ControlStyleResult(_))); }
+        else { assert!(matches!(e.message, Message::Error(ref error) if error.code == nova_proto::ErrorCode::Invalid)); }
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(200), second.next()).await.is_err());
+    assert_eq!(store.get_setting("style.avatar").unwrap().as_deref(), Some("gentleman"));
+    assert_eq!(store.list_audit().unwrap().iter().filter(|a| a.action == "settings.style.set").count(), count);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn settings_get_set_push_and_audit() {
     let (tmp, store, server, mut client) = chat_fixture().await;
     let mut old = second_control_with_minor(&tmp, &store, &server, 7).await;

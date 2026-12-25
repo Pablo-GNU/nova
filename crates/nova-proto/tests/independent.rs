@@ -73,6 +73,6 @@ fn known_types_lists_every_typed_kind_and_decodes_to_it() {
             assert!(!matches!(e.message, Message::Unknown(_)), "{t}");
         }
     }
-    assert_eq!(Message::KNOWN_TYPES.len(), 148);
+    assert_eq!(Message::KNOWN_TYPES.len(), 152);
     assert!(Message::KNOWN_TYPES.contains(&"fs.result") && Message::KNOWN_TYPES.contains(&"error"));
 }

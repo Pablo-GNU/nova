@@ -8,6 +8,25 @@ use nova_core::{
 };
 use std::{process::Command, time::Duration};
 
+#[tokio::test(flavor = "multi_thread")]
+async fn style_cli_get_set_and_invalid() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_nova")).arg("--state-dir").arg(&dir).args(args).output().unwrap();
+    for (args, expected) in [(vec!["style"], "pablo\n"), (vec!["style", "set", "gentleman"], "gentleman\n"), (vec!["style"], "gentleman\n")] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.stdout, expected.as_bytes());
+        assert!(output.stderr.is_empty());
+    }
+    let invalid = run(&["style", "set", "invalid"]);
+    assert!(!invalid.status.success()); assert!(invalid.stdout.is_empty());
+    assert_eq!(Store::open(dir.join("core.db")).unwrap().get_setting("style.avatar").unwrap().as_deref(), Some("gentleman"));
+    server.shutdown().await;
+}
+
 #[test]
 fn missing_socket_has_clear_error() {
     let tmp = tempfile::tempdir().unwrap();

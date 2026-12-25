@@ -98,6 +98,26 @@ fn run(name: &str, args: Value, response: Option<Value>) -> (Value, Option<Value
 }
 
 #[test]
+fn style_tools_list_and_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nova")).arg("--state-dir").arg(dir.path()).arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+    let out = wait_with_deadline(child);
+    assert!(out.status.success());
+    let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+    for name in ["style_get", "style_set"] { assert!(list["result"]["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == name)); }
+    for (name, args, op) in [("style_get", json!({}), "style.get"), ("style_set", json!({"avatar":"gentleman"}), "style.set")] {
+        let (result, request) = run(name, args.clone(), Some(json!({"id":1,"ok":true,"avatar":"gentleman"})));
+        assert_eq!(result["structuredContent"]["avatar"], "gentleman");
+        let mut expected = json!({"id":1,"actor":"mcp","op":op});
+        if name == "style_set" { expected["avatar"] = args["avatar"].clone(); }
+        assert_eq!(request.unwrap(), expected);
+    }
+    let (result, _) = run("style_set", json!({"avatar":"invalid"}), None);
+    assert_eq!(result["isError"], true);
+}
+
+#[test]
 fn secret_tools_token_gate() {
     for token in [None, Some(""), Some("test-token")] {
         let dir = tempfile::tempdir().unwrap();

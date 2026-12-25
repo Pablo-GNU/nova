@@ -1,5 +1,11 @@
 # nova CLI
 
+## Shared avatar style
+
+`nova style` shows the current avatar; `nova style set pablo` or `nova style set gentleman` changes it across connected controls. The avatar is independent of the brain persona. A control that reconnects should read the current value again.
+
+The always-available MCP tools `style_get` and `style_set` read and change the same shared avatar immediately; `style_set` is only for an explicit user request and is audited.
+
 ## MCP server
 
 `nova mcp-relay` returns a nonzero status with a safe diagnostic if core rejects the request or disconnects while stdin remains open. After stdin EOF, the unchanged byte-stream protocol cannot distinguish a normal close from a later core or server failure.

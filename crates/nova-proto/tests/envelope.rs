@@ -481,7 +481,7 @@ fn exec_eof_and_termination_fields_roundtrip_and_default() {
             }
         }
     }
-    assert_eq!(PROTOCOL_MINOR, 13);
+    assert_eq!(PROTOCOL_MINOR, 14);
 }
 
 #[test]
@@ -496,12 +496,12 @@ fn chunked_write_wire_fields_and_legacy_default() {
     let value: Value = serde_json::from_str(&encode_frame(&e).unwrap()).unwrap();
     assert_eq!(value["payload"]["last"], false);
     assert_eq!(value["payload"]["transfer"], "A");
-    assert_eq!(PROTOCOL_MINOR, 13);
+    assert_eq!(PROTOCOL_MINOR, 14);
 }
 
 #[test]
 fn higher_minor_is_tolerated() {
-    assert_eq!(PROTOCOL_MINOR, 13);
+    assert_eq!(PROTOCOL_MINOR, 14);
     let s = r#"{"v":1,"id":"A","node":"c","type":"hello","ref":null,"payload":{"node_id":"c","client_version":"9","protocol_version":1,"protocol_minor":10,"os":"linux","child_nodes":[],"app":"control","new_thing":true}}"#;
     let Message::Hello(h) = decode_frame(s).unwrap().message else {
         panic!()

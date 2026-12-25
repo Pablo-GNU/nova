@@ -1188,6 +1188,41 @@ type SharedState = (
 );
 pub(crate) type Shared = Arc<Mutex<SharedState>>;
 
+pub(crate) fn style_get(shared: &Shared) -> nova_proto::StyleAvatar {
+    let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+    style_from_store(&guard.0)
+}
+
+fn style_from_store(store: &Store) -> nova_proto::StyleAvatar {
+    match store.get_setting("style.avatar").ok().flatten().as_deref() {
+        Some("gentleman") => nova_proto::StyleAvatar::Gentleman,
+        _ => nova_proto::StyleAvatar::Pablo,
+    }
+}
+
+pub(crate) fn style_set(shared: &Shared, avatar: nova_proto::StyleAvatar, actor: &str) -> Result<nova_proto::StyleAvatar, crate::services::ServiceError> {
+    use crate::services::ServiceError;
+    let value = match avatar {
+        nova_proto::StyleAvatar::Pablo => "pablo",
+        nova_proto::StyleAvatar::Gentleman => "gentleman",
+        nova_proto::StyleAvatar::Unknown => return Err(ServiceError { code: "invalid".into(), message: "invalid avatar".into() }),
+    };
+    // The shared lock serializes persistence and enqueueing, preserving event order.
+    let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if style_from_store(&guard.0) != avatar {
+        guard.0.transaction(|store| {
+            store.set_setting("style.avatar", value)?;
+            store.append_audit(&storage::NewAuditEntry { ts: now(), actor: actor.into(), action: "settings.style.set".into(), target_node: None, params_json: serde_json::json!({"avatar": value}).to_string(), outcome: "ok".into() })?;
+            Ok(())
+        }).map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })?;
+        let event = Envelope::new("style-changed", "core", None, Message::ControlStyleChanged(nova_proto::ControlStyleChanged { avatar }));
+        for control in guard.7.values().filter(|control| control.minor >= nova_proto::STYLE_MINOR) {
+            if let Err(mpsc::error::TrySendError::Full(_)) = control.sender.try_send(event.clone()) { eprintln!("control {}: style change dropped: outbound queue full", control.id); }
+        }
+    }
+    Ok(avatar)
+}
+
 #[cfg(unix)]
 pub(crate) fn broadcast_desktop(shared: &Shared, message: Message) {
     let event = Envelope::new("desktop-changed", "core", None, message);
@@ -2445,6 +2480,8 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
             | "control.speak.done"
             | "control.settings.get"
             | "control.settings.set"
+            | "control.style.get"
+            | "control.style.set"
             | "control.brain.options.get"
             | "control.brain.model.set"
             | "control.brain.list"
@@ -3766,6 +3803,13 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                         }
                         } else { Err(ServiceError { code: "busy".into(), message: "brain model change in progress; retry shortly".into() }) }
                     },
+                    Message::ControlStyleGet(_) => {
+                        Ok(Message::ControlStyleResult(nova_proto::ControlStyleResult { avatar: style_get(shared) }))
+                    }
+                    Message::ControlStyleSet(request) => {
+                        style_set(shared, request.avatar, &Actor::Control(id.into()).as_audit())
+                            .map(|avatar| Message::ControlStyleResult(nova_proto::ControlStyleResult { avatar }))
+                    }
                     Message::ControlSettingsGet(_) => {
                         let turns = turns.clone();
                         tokio::task::spawn_blocking(move || {

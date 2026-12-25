@@ -17,6 +17,10 @@ pub enum Op {
     Fs,
     Desktop,
     Schedule,
+    #[serde(rename = "style.get")]
+    StyleGet,
+    #[serde(rename = "style.set")]
+    StyleSet,
     Email,
     File,
     Inventory,
@@ -270,7 +274,7 @@ pub(super) mod server {
     fn brain_allowed(op: Option<Op>, value: &Value) -> bool {
         let action = value["action"].as_str();
         match op {
-            Some(Op::NodeList | Op::Inventory | Op::McpRun | Op::SecretList | Op::SecretPropose | Op::HttpRequest) => true,
+            Some(Op::NodeList | Op::Inventory | Op::McpRun | Op::SecretList | Op::SecretPropose | Op::HttpRequest | Op::StyleGet | Op::StyleSet) => true,
             Some(Op::Fs) => matches!(action, Some("list" | "stat" | "read")),
             Some(Op::Session) => matches!(action, Some("list" | "read" | "open" | "send" | "answer" | "close")),
             Some(Op::Attention) => matches!(action, Some("list" | "resolve" | "dismiss")),
@@ -451,6 +455,24 @@ pub(super) mod server {
                         });
                         let response=match result {Ok(mut data)=>{data["id"]=id;data["ok"]=serde_json::json!(true);data},Err(error)=>{if let Some(line)=secret_storage_log(op,&error) {eprintln!("{line}");} let message=match error {crate::storage::Error::InvalidState(s)=>s,_=>"Error de almacenamiento".into()};serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":message}})}};
                         let _=write_json(&mut writer,&response).await;
+                        break;
+                    }
+                    if matches!(op, Some(Op::StyleGet | Op::StyleSet)) {
+                        let result = if op == Some(Op::StyleGet) {
+                            Ok(super::super::serve::style_get(&shared))
+                        } else {
+                            let avatar = match value["avatar"].as_str() {
+                                Some("pablo") => nova_proto::StyleAvatar::Pablo,
+                                Some("gentleman") => nova_proto::StyleAvatar::Gentleman,
+                                _ => nova_proto::StyleAvatar::Unknown,
+                            };
+                            super::super::serve::style_set(&shared, avatar, value["actor"].as_str().unwrap_or("operator"))
+                        };
+                        let response = match result {
+                            Ok(avatar) => serde_json::json!({"id":value.get("id"),"ok":true,"avatar":avatar}),
+                            Err(error) => serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":error.code,"message":error.message}}),
+                        };
+                        let _ = write_json(&mut writer, &response).await;
                         break;
                     }
                     if op == Some(Op::Schedule) {

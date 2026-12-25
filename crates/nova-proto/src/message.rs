@@ -160,6 +160,10 @@ messages! {
     ControlScheduleRuns(ControlScheduleRuns) = "control.schedule.runs" ["id", "limit"],
     ControlScheduleResult(ControlScheduleResult) = "control.schedule.result" ["ok", "tasks", "task", "runs", "error"],
     ControlScheduleChanged(ControlScheduleChanged) = "control.schedule.changed" ["tasks"],
+    ControlStyleGet(ControlStyleGet) = "control.style.get" [],
+    ControlStyleSet(ControlStyleSet) = "control.style.set" ["avatar"],
+    ControlStyleResult(ControlStyleResult) = "control.style.result" ["avatar"],
+    ControlStyleChanged(ControlStyleChanged) = "control.style.changed" ["avatar"],
     ControlSettingsGet(ControlSettingsGet) = "control.settings.get" [],
     ControlSettingsResult(ControlSettingsResult) = "control.settings.result" ["persona"],
     ControlSettingsSet(ControlSettingsSet) = "control.settings.set" ["persona"],
@@ -1044,6 +1048,20 @@ pub struct ControlScheduleResult {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlScheduleChanged { pub tasks: Vec<ScheduleTask> }
+
+/// The shared visual avatar; unknown values are tolerated on receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StyleAvatar { Pablo, Gentleman, #[serde(other)] Unknown }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlStyleGet {}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlStyleSet { pub avatar: StyleAvatar }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlStyleResult { pub avatar: StyleAvatar }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlStyleChanged { pub avatar: StyleAvatar }
 
 /// Request the core-wide brain settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

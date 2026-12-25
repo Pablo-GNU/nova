@@ -40,6 +40,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Show or change the shared avatar style
+    Style { #[command(subcommand)] command: Option<StyleCommand> },
     /// Relay a local MCP server through the core operator socket
     McpRelay {
         /// Server identifier
@@ -128,6 +130,11 @@ enum Command {
         #[command(subcommand)]
         command: NodeCommand,
     },
+}
+#[derive(Subcommand)]
+enum StyleCommand {
+    /// Set the shared avatar
+    Set { #[arg(value_parser = ["pablo", "gentleman"])] avatar: String },
 }
 #[derive(Subcommand)]
 enum SpeechCommand {
@@ -277,6 +284,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         },
     }
     let command = match command {
+        Command::Style { command } => return style(&dir, command),
         Command::McpRelay { server } => return mcp_relay(&dir, &server),
         Command::Speech { command } => return speech(&dir, command),
         Command::Mcp {
@@ -1300,6 +1308,23 @@ fn mcp_relay(dir: &std::path::Path, server: &str) -> Result<i32, Box<dyn std::er
 struct Operator {
     reader: std::io::BufReader<std::os::unix::net::UnixStream>,
 }
+#[cfg(unix)]
+fn style(dir: &std::path::Path, command: Option<StyleCommand>) -> Result<i32, Box<dyn std::error::Error>> {
+    use std::io::BufRead;
+    let request = match command {
+        None => serde_json::json!({"id":1,"actor":"operator","op":"style.get"}),
+        Some(StyleCommand::Set { avatar }) => serde_json::json!({"id":1,"actor":"operator","op":"style.set","avatar":avatar}),
+    };
+    let mut operator = Operator::connect(dir, &request)?;
+    let mut line = String::new();
+    operator.reader.read_line(&mut line)?;
+    let response: serde_json::Value = serde_json::from_str(&line)?;
+    if response["ok"] != true { return Err(response["error"]["message"].as_str().unwrap_or("style request failed").to_owned().into()); }
+    let avatar = response["avatar"].as_str().ok_or("invalid style response")?;
+    stdoutln!("{avatar}");
+    Ok(0)
+}
+
 #[cfg(unix)]
 impl Operator {
     fn connect(

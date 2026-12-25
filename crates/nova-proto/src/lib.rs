@@ -30,9 +30,11 @@ pub use serde_json::Value;
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.13).
+/// Highest minor version this crate speaks (wire 1.14).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 13;
+pub const PROTOCOL_MINOR: u64 = 14;
+/// Minimum negotiated minor for shared avatar style messages.
+pub const STYLE_MINOR: u64 = 14;
 /// Minimum negotiated minor for secret control messages.
 pub const SECRETS_MINOR: u64 = 13;
 /// Maximum UTF-8 byte lengths and destination count in secret requests.
@@ -269,6 +271,7 @@ impl Envelope {
                 || r.selected.as_ref().and_then(Option::as_ref).is_some_and(|c| c.provider.is_empty() || c.model.is_empty() || !valid_brain_model(c))
                 || r.models.iter().any(|m| m.provider.is_empty() || m.id.is_empty())
                 || r.levels.iter().any(|level| !matches!(level.as_str(), "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")),
+            Message::ControlStyleSet(r) => r.avatar == StyleAvatar::Unknown,
             Message::ControlSettingsSet(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),
             Message::ControlSettingsResult(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),
             Message::ControlSettingsChanged(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),

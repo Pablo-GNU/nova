@@ -35,7 +35,7 @@ fn wire_roundtrips_and_debug() {
 
 #[test]
 fn secret_bounds_and_minor() {
-    assert_eq!(PROTOCOL_MINOR, 13);
+    assert_eq!(PROTOCOL_MINOR, 14);
     assert_eq!(SECRETS_MINOR, 13);
     assert_eq!(CERT_RENEW_MINOR, 12);
     let upsert = |name: String, value: String, destinations: Vec<String>| env("control.secret.upsert", json!({"create":true,"name":name,"value":value,"destinations":destinations}));
