@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write comic specimens from the portable renderer."""
+"""Write 320x480 comic state sheets from the portable renderer."""
 
 import pathlib
 import struct
@@ -14,17 +14,30 @@ def chunk(tag, data):
 def main():
     data = subprocess.run(["build/comic_shots"], check=True, stdout=subprocess.PIPE).stdout
     frame_size = 320 * 480 * 3
-    if len(data) != 2 * frame_size:
+    if len(data) != 22 * frame_size:
         raise ValueError("unexpected comic image size")
-    for i, name in enumerate(("comic-idle.png", "comic-gentle-talk.png")):
-        frame = data[i * frame_size:(i + 1) * frame_size]
-        raw = b"".join(b"\0" + frame[y * 960:(y + 1) * 960] for y in range(480))
-        png = (b"\x89PNG\r\n\x1a\n" +
-               chunk(b"IHDR", struct.pack(">IIBBBBB", 320, 480, 8, 2, 0, 0, 0)) +
-               chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
-        path = pathlib.Path("build") / name
-        path.write_bytes(png)
-        print(path)
+    width = 1280
+    height = 2880
+    rows = []
+    for row in range(height):
+        group = row // 1440
+        state_row = (row % 1440) // 480
+        pixel_row = row % 480
+        pixels = bytearray()
+        for col in range(4):
+            state = state_row * 4 + col
+            if state >= 11:
+                pixels.extend(bytes(320 * 3))
+            else:
+                offset = (group * 11 + state) * frame_size + pixel_row * 960
+                pixels.extend(data[offset:offset + 960])
+        rows.append(b"\0" + pixels)
+    png = (b"\x89PNG\r\n\x1a\n" +
+           chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+    path = pathlib.Path("build/comic-states.png")
+    path.write_bytes(png)
+    print(path)
 
 
 if __name__ == "__main__":

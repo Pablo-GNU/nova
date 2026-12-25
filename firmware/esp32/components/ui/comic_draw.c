@@ -273,7 +273,9 @@ void comic_sprite(ui_canvas *canvas, int x, int y, const comic_image *image, com
                 unsigned grey = (red * 77 * 2 + green * 150 + blue * 29 * 2) / 256;
                 color = (uint16_t)(((grey >> 1) << 11) | (grey << 5) | (grey >> 1));
             } else if (effect == COMIC_DIM) {
-                color = (uint16_t)(((red / 4) << 11) | ((green / 4) << 5) | (blue / 4));
+                unsigned grey = (red * 77 * 2 + green * 150 + blue * 29 * 2) / 256;
+                grey /= 8;
+                color = (uint16_t)(((grey >> 1) << 11) | (grey << 5) | (grey >> 1));
             }
             pixel(canvas, xx, yy, color, image->alpha[index]);
         }
@@ -341,8 +343,12 @@ void comic_stripes(ui_canvas *c, const comic_theme *t, int y0, int y1)
     int end = y1 > 480 ? 480 : y1;
     for (int y = start; y < end; y++) {
         for (int x = 0; x < 320; x++) {
-            int phase = ((x + y) % 16 + 16) % 16;
-            pixel(c, x, y, phase < 8 ? t->stripe : t->ink, 255);
+            int phase = (int)(((int64_t)x + y - y0) % 22);
+            uint16_t color = phase < 11 ? t->stripe : t->ink;
+            if (y == y0 || (int64_t)y == (int64_t)y1 - 1) {
+                color = t->ink;
+            }
+            pixel(c, x, y, color, 255);
         }
     }
 }
@@ -374,7 +380,9 @@ void comic_bubble(ui_canvas *c, const comic_theme *t, int x, int y, int w, int h
     cut_panel(c, (int64_t)x + 4, (int64_t)y + 4, w, h, 5, t->ink);
     cut_panel(c, x, y, w, h, 5, t->ink);
     cut_panel(c, (int64_t)x + 4, (int64_t)y + 4, (int64_t)w - 8,
-              (int64_t)h - 8, 2, t->paper);
+              (int64_t)h - 8, 2, t->white);
+    cut_panel(c, (int64_t)x + 5, (int64_t)y + 5, (int64_t)w - 10,
+              (int64_t)h - 10, 2, t->paper);
     if (double_border) {
         cut_panel(c, (int64_t)x + 7, (int64_t)y + 7, (int64_t)w - 14,
                   (int64_t)h - 14, 2, t->ink);
@@ -382,7 +390,7 @@ void comic_bubble(ui_canvas *c, const comic_theme *t, int x, int y, int w, int h
                   (int64_t)h - 18, 1, t->paper);
     }
     for (int row = 0; row < 8; row++) {
-        rect64(c, (int64_t)tail_x - 8 + row, (int64_t)y + h + row, 17 - row * 2, 1,
+        rect64(c, (int64_t)tail_x - 8 + row, (int64_t)y + h - 4 + row, 17 - row * 2, 1,
                t->paper);
     }
 }
@@ -488,9 +496,9 @@ void comic_button(ui_canvas *c, const comic_theme *t, int x, int y, int w, int h
     rect64(c, (int64_t)x + offset + 3, (int64_t)y + offset + 3,
            (int64_t)w - 6, (int64_t)h - 6, fill);
     int64_t tx = (int64_t)x + offset;
-    int64_t ty = (int64_t)y + offset + ((int64_t)h - comic_font_body.line_height) / 2;
+    int64_t ty = (int64_t)y + offset + ((int64_t)h - comic_font_key.line_height) / 2;
     if (tx >= INT_MIN && tx <= INT_MAX && ty >= INT_MIN && ty <= INT_MAX) {
-        comic_text_center(c, (int)tx, (int)ty, w, &comic_font_body, label, t->ink);
+        comic_text_center(c, (int)tx, (int)ty, w, &comic_font_key, label, t->ink);
     }
 }
 

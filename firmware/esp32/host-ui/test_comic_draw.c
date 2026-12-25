@@ -1,4 +1,5 @@
 #include "ui/comic_draw.h"
+#include "ui/comic_view.h"
 #include <assert.h>
 #include <stdio.h>
 #include <limits.h>
@@ -140,8 +141,49 @@ static void sparkle_test(void)
     assert(pixels[42 * 320 + 51] == 0);
 }
 
+static void stripe_test(void)
+{
+    static uint16_t pixels[320 * 480];
+    ui_canvas c;
+    ui_canvas_init(&c, pixels);
+    comic_stripes(&c, &comic_theme_hood, 345, 376);
+    assert(pixels[345 * 320] == comic_theme_hood.ink);
+    assert(pixels[375 * 320] == comic_theme_hood.ink);
+}
+
+static void view_test(void)
+{
+    static uint16_t pixels[322 * 482];
+    ui_canvas c;
+    for (int gentle = 0; gentle < 2; gentle++) {
+        for (int screen = COMIC_IDLE; screen <= COMIC_NIGHT; screen++) {
+            for (size_t i = 0; i < sizeof(pixels) / sizeof(pixels[0]); i++) {
+                pixels[i] = 0x1357;
+            }
+            ui_canvas_init_stride(&c, &pixels[323], 322);
+            comic_view v = {0};
+            v.screen = (comic_screen)screen;
+            v.gentleman = gentle;
+            v.volume = 70;
+            v.level = 3;
+            comic_view_draw(&c, &v, 0);
+            assert(c.dirty_count > 0);
+            for (int y = 0; y < 482; y++) {
+                assert(pixels[y * 322] == 0x1357);
+                assert(pixels[y * 322 + 321] == 0x1357);
+            }
+            for (int x = 0; x < 322; x++) {
+                assert(pixels[x] == 0x1357);
+                assert(pixels[481 * 322 + x] == 0x1357);
+            }
+        }
+    }
+}
+
 int main(void)
 {
+    view_test();
+    stripe_test();
     sparkle_test();
     text_test();
     sprite_test();

@@ -15,10 +15,11 @@ UI = ROOT / "firmware/esp32/components/ui"
 OUT = UI / "assets"
 FONTDIR = ROOT / "target/ui-assets/fonts"
 CHARS = ("".join(chr(i) for i in range(32, 127)) +
-         "ñÑáéíóúüçÁÉÍÓÚÜÇ¿¡€ºª·°´«»…•àèìòùâêôãõäëïöûîœŒ" +
+         "ñÑáéíóúüçÁÉÍÓÚÜÇ¿¡€ºª·°´«»›…•àèìòùâêôãõäëïöûîœŒ" +
          "ÀÈÌÒÙÂÊÔÃÕÄËÏÖÛÎ")
-FONTS = (("title", 22, CHARS), ("body", 16, CHARS),
-         ("label", 12, CHARS), ("key", 20, CHARS), ("clock", 68, "0123456789:"))
+FONTS = (("title", 22, CHARS, "ExtraBold"), ("body", 16, CHARS, "Bold"),
+         ("label", 10, CHARS, "Bold"), ("key", 16, CHARS, "ExtraBold"),
+         ("clock", 68, "0123456789:", "Black"))
 ICONS = ("gear", "mic", "mic_off", "speaker", "minus", "plus", "lock", "wifi0",
          "wifi1", "wifi2", "wifi3", "wifi4", "phone", "back", "erase", "shift",
          "shift_lock", "eye")
@@ -56,11 +57,6 @@ def difference_box(first, second):
 
 
 def generate_fonts():
-    path = FONTDIR / "AtkinsonHyperlegible-Bold.ttf"
-    cmap = TTFont(path).getBestCmap()
-    missing = sorted({ord(c) for c in CHARS} - set(cmap))
-    if missing:
-        raise ValueError(f"Missing glyphs: {missing}")
     header = '''#ifndef UI_COMIC_ASSETS_H
 #define UI_COMIC_ASSETS_H
 
@@ -82,7 +78,7 @@ typedef struct {
 } comic_font;
 
 '''
-    for name, _, _ in FONTS:
+    for name, _, _, _ in FONTS:
         header += f"extern const comic_font comic_font_{name};\n"
     header += '''
 /* x and y are relative to the 210x210 artboard avatar slot.
@@ -112,7 +108,12 @@ typedef struct {
     (UI / "include/ui/comic_assets.h").write_text(header, encoding="utf-8")
     output = ['#include "ui/comic_assets.h"', '']
     total = 0
-    for name, size, characters in FONTS:
+    for name, size, characters, weight in FONTS:
+        path = FONTDIR / f"NotoSans-{weight}.ttf"
+        cmap = TTFont(path).getBestCmap()
+        missing = sorted({ord(c) for c in characters} - set(cmap))
+        if missing:
+            raise ValueError(f"Missing glyphs in {path.name}: {missing}")
         font = ImageFont.truetype(str(path), size)
         ascent, descent = font.getmetrics()
         bits = []
@@ -126,14 +127,14 @@ typedef struct {
             offset = len(bits)
             if width and height:
                 bits.extend(pack_alpha4(image))
-            advance = round(font.getlength(char))
+            advance = round(font.getlength(char)) + (1 if name == "label" else 0)
             glyphs.append(f"    {{{ord(char)}, {offset}, {width}, {height}, "
                           f"{left}, {top}, {advance}}},")
         output.append(array(f"comic_{name}_bits", "uint8_t", bits))
         output.append(f"const comic_glyph comic_{name}_glyphs[] = {{\n" +
                       "\n".join(glyphs) + "\n};")
         output.append(f"const comic_font comic_font_{name} = {{comic_{name}_glyphs, "
-                      f"{len(glyphs)}, comic_{name}_bits, {ascent}, {ascent + descent}}};")
+                      f"{len(glyphs)}, comic_{name}_bits, {ascent}, {size + 2}}};")
         total += len(bits) + 16 * len(glyphs)
         print(f"font {name}: {len(bits)} bitmap bytes, {len(glyphs)} glyphs")
     (OUT / "comic_fonts.c").write_text("\n\n".join(output) + "\n", encoding="utf-8")
@@ -360,7 +361,7 @@ def main():
     icons = len(ICONS) * 576
     print(f"size table: fonts {fonts}, avatars {avatars}, icons {icons}, "
           f"total {fonts + avatars + icons} bytes (excluding descriptors)")
-    shutil.copyfile(FONTDIR / "OFL.txt", OUT / "OFL.txt")
+    shutil.copyfile(FONTDIR / "NotoSans-OFL.txt", OUT / "OFL.txt")
     if args.sheet:
         contact_sheet()
 

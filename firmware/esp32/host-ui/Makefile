@@ -8,7 +8,7 @@ COMIC_CFLAGS = -DCOMIC_AVATAR_BIN='"$(COMIC_AVATAR_BIN)"'
 
 .PHONY: test shots
 
-COMIC = ../components/ui/comic_draw.c ../components/ui/assets/comic_fonts.c ../components/ui/assets/comic_icons.c ../components/ui/assets/comic_avatars.c
+COMIC = ../components/ui/comic_draw.c ../components/ui/comic_view.c ../components/ui/assets/comic_fonts.c ../components/ui/assets/comic_icons.c ../components/ui/assets/comic_avatars.c
 
 build/test_comic_draw: test_comic_draw.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
 	mkdir -p build
