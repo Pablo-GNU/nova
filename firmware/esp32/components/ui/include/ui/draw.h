@@ -9,6 +9,8 @@ typedef struct {
     int stride;
     int dirty_start;
     int dirty_count;
+    /* Half-open drawing bounds; initialized to the whole canvas. */
+    int clip_left, clip_top, clip_right, clip_bottom;
 } ui_canvas;
 
 void ui_canvas_init(ui_canvas *canvas, uint16_t *pixels);

@@ -171,10 +171,6 @@ def avatar(who, mouth=0):
         moustache = moustache.rotate(mouth * 3.5, resample=Image.Resampling.BICUBIC,
                                      center=(140, 144.2))
     image.alpha_composite(moustache)
-    if mouth:
-        draw = ImageDraw.Draw(image)
-        draw.rounded_rectangle((125, 191, 154, 212), radius=8, fill=(6, 4, 7, 255))
-        draw.rounded_rectangle((128, 194, 151, 209), radius=6, fill=(45, 16, 29, 255))
     return image
 
 

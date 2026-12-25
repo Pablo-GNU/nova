@@ -29,5 +29,11 @@ typedef struct {
 } comic_view;
 
 void comic_view_draw(ui_canvas *c, const comic_view *v, uint64_t now_ms);
+/* Dirty rows, half-open: idle [208,236), listening [200,252), thinking [48,376),
+ * talking [248,352), page [52,236); a simultaneous page and pose uses [52,352).
+ * Existing dirty rows are preserved. Returns zero when the frame is unchanged. */
+int comic_view_animate(ui_canvas *c, const comic_view *v, uint64_t before_ms, uint64_t now_ms);
+comic_hit comic_view_hit(const comic_view *v, int x, int y);
+int comic_view_pages(const comic_view *v);
 
 #endif

@@ -10,6 +10,10 @@ COMIC_CFLAGS = -DCOMIC_AVATAR_BIN='"$(COMIC_AVATAR_BIN)"'
 
 COMIC = ../components/ui/comic_draw.c ../components/ui/comic_view.c ../components/ui/assets/comic_fonts.c ../components/ui/assets/comic_icons.c ../components/ui/assets/comic_avatars.c
 
+build/test_comic_view: test_comic_view.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
+	mkdir -p build
+	$(CC) $(CFLAGS) $(COMIC_CFLAGS) test_comic_view.c $(COMIC) $(UI) -o $@
+
 build/test_comic_draw: test_comic_draw.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
 	mkdir -p build
 	$(CC) $(CFLAGS) $(COMIC_CFLAGS) test_comic_draw.c $(COMIC) $(UI) -o $@
@@ -17,7 +21,8 @@ build/test_comic_draw: test_comic_draw.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
 WIFI = ../components/ui/wifi_setup.c ../components/ui/wifi_view.c
 WIFI_HEADERS = ../components/ui/include/ui/wifi_setup.h ../components/ui/include/ui/wifi_view.h
 
-test: build/test_comic_draw build/test_boot_button build/test_voice_status build/test_voice_play build/test_audio_io_policy build/test_voice_view build/test_audio_buf build/test_screen_policy build/test_bound_record build/test_pair_policy build/test_lan build/test_pair_view build/test_record build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+test: build/test_comic_view build/test_comic_draw build/test_boot_button build/test_voice_status build/test_voice_play build/test_audio_io_policy build/test_voice_view build/test_audio_buf build/test_screen_policy build/test_bound_record build/test_pair_policy build/test_lan build/test_pair_view build/test_record build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+	./build/test_comic_view
 	./build/test_comic_draw
 	./build/test_boot_button
 	./build/test_voice_view

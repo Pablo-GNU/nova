@@ -93,13 +93,13 @@ const comic_image comic_gentle_think2 = {
 };
 
 const comic_image comic_gentle_talk1 = {
-    210, 86, 1, 92,
+    210, 85, 1, 92,
     (const uint16_t *)(comic_avatar_data + 1129128),
-    comic_avatar_data + 1165248
+    comic_avatar_data + 1164828
 };
 
 const comic_image comic_gentle_talk2 = {
     211, 88, 1, 92,
-    (const uint16_t *)(comic_avatar_data + 1183308),
-    comic_avatar_data + 1220444
+    (const uint16_t *)(comic_avatar_data + 1182678),
+    comic_avatar_data + 1219814
 };

@@ -18,6 +18,8 @@ int comic_text_box(ui_canvas *c, int x, int y, int w, int max_lines, const comic
                    const char *utf8, uint16_t color);
 int comic_text_page(const comic_font *font, const char *utf8, int w, int lines, int page,
                     size_t *start, size_t *end);
+void comic_text_page_draw(ui_canvas *c, int x, int y, int w, int lines,
+                          const comic_font *font, const char *utf8, int page, uint16_t color);
 
 typedef enum { COMIC_NORMAL, COMIC_GREY, COMIC_DIM } comic_effect;
 void comic_sprite(ui_canvas *c, int x, int y, const comic_image *image, comic_effect effect);

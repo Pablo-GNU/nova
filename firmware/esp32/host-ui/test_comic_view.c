@@ -1,0 +1,200 @@
+#include "ui/comic_view.h"
+#include "ui/comic_draw.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static void pages_and_hits(void)
+{
+    comic_view v = {0};
+    v.screen = COMIC_SPEAKING;
+    v.body = "Hola";
+    assert(comic_view_pages(&v) == 1);
+    assert(comic_view_hit(&v, 30, 80) == COMIC_HIT_NONE);
+    v.body = "Una respuesta larga con palabras y acentos: mañana volveré a casa. "
+             "Una respuesta larga con palabras y acentos: mañana volveré a casa. "
+             "Una respuesta larga con palabras y acentos: mañana volveré a casa. "
+             "Una respuesta larga con palabras y acentos: mañana volveré a casa. "
+             "Una respuesta larga con palabras y acentos: mañana volveré a casa.";
+    assert(comic_view_pages(&v) > 1);
+    assert(comic_view_hit(&v, 30, 80) == COMIC_HIT_PAGE);
+    assert(comic_view_hit(&v, 290, 160) == COMIC_HIT_PAGE);
+    assert(comic_view_hit(&v, 290, 192) == COMIC_HIT_PAGE);
+    assert(comic_view_hit(&v, 30, 180) == COMIC_HIT_NONE);
+    assert(comic_view_hit(&v, 290, 193) == COMIC_HIT_NONE);
+    v.screen = COMIC_NOTICE;
+    assert(comic_view_pages(&v) > 1);
+    char long_text[1001];
+    memset(long_text, 'a', 1000);
+    long_text[1000] = 0;
+    v.body = long_text;
+    assert(comic_view_pages(&v) > 1);
+    v.body = "";
+    assert(comic_view_pages(&v) == 1);
+    v.body = "canción y café";
+    assert(comic_view_pages(&v) == 1);
+    for (int screen = COMIC_IDLE; screen <= COMIC_ERROR; screen++) {
+        v.screen = (comic_screen)screen;
+        assert(comic_view_hit(&v, 20, 400) == COMIC_HIT_ACTION);
+        assert(comic_view_hit(&v, 10, 455) == COMIC_HIT_VOLUME);
+        assert(comic_view_hit(&v, 300, 455) == COMIC_HIT_MUTE);
+        assert(comic_view_hit(&v, 300, 20) == COMIC_HIT_SETTINGS);
+        assert(comic_view_hit(&v, -1, 0) == COMIC_HIT_NONE);
+        assert(comic_view_hit(&v, 320, 0) == COMIC_HIT_NONE);
+    }
+    v.screen = COMIC_NIGHT;
+    assert(comic_view_hit(&v, 0, 0) == COMIC_HIT_ACTION);
+    assert(comic_view_hit(&v, 319, 479) == COMIC_HIT_ACTION);
+    assert(comic_view_hit(&v, 320, 479) == COMIC_HIT_NONE);
+}
+
+static void paging_draw_test(void)
+{
+    static uint16_t first[320 * 480];
+    static uint16_t second[320 * 480];
+    static uint16_t manual[320 * 480];
+    ui_canvas a;
+    ui_canvas b;
+    ui_canvas c;
+    ui_canvas_init(&a, first);
+    ui_canvas_init(&b, second);
+    ui_canvas_init(&c, manual);
+    comic_view v = {0};
+    v.screen = COMIC_SPEAKING;
+    v.body = "Mañana volveré a casa con muchas cosas para toda la familia. "
+             "Mañana volveré a casa con muchas cosas para toda la familia. "
+             "Mañana volveré a casa con muchas cosas para toda la familia. "
+             "Mañana volveré a casa con muchas cosas para toda la familia.";
+    assert(comic_view_pages(&v) > 1);
+    comic_view_draw(&a, &v, 0);
+    comic_view_draw(&b, &v, 6000);
+    assert(memcmp(first, second, sizeof(first)) != 0);
+    v.page = 1;
+    comic_view_draw(&c, &v, 0);
+    assert(memcmp(manual, second, sizeof(manual)) == 0);
+    assert(first[147 * 320 + 260] == comic_theme_hood.accent);
+    v.body = "Hola";
+    comic_view_draw(&c, &v, 0);
+    assert(manual[147 * 320 + 260] != comic_theme_hood.accent);
+}
+
+static void animation_test(void)
+{
+    static uint16_t before[320 * 480];
+    static uint16_t animated[320 * 480];
+    static uint16_t expected[320 * 480];
+    static const uint64_t times[] = {0, 199, 200, 466, 467, 934, 1400, 1500,
+                                     5999, 6000, 6200};
+    char long_text[1001];
+    for (int i = 0; i < 1000; i += 2) {
+        long_text[i] = (char)0xc3;
+        long_text[i + 1] = (char)0xa9;
+    }
+    long_text[1000] = 0;
+    const char *reply = "Mañana volveré a casa con muchas cosas para toda la familia. "
+                        "Mañana volveré a casa con muchas cosas para toda la familia. "
+                        "Mañana volveré a casa con muchas cosas para toda la familia. "
+                        "Mañana volveré a casa con muchas cosas para toda la familia.";
+    for (int gentle = 0; gentle < 2; gentle++) {
+        for (int screen = COMIC_IDLE; screen <= COMIC_NIGHT; screen++) {
+            comic_view v = {0};
+            v.gentleman = gentle;
+            v.screen = (comic_screen)screen;
+            v.level = 3;
+            for (int variant = 0; variant < 5; variant++) {
+                v.muted = variant >= 2;
+                if (screen == COMIC_SPEAKING || screen == COMIC_NOTICE) {
+                    v.body = variant == 0 ? "café" : (variant == 2 ? "" : reply);
+                    if (variant == 4) {
+                        v.body = long_text;
+                    }
+                }
+                for (size_t i = 1; i < sizeof(times) / sizeof(times[0]); i++) {
+                    ui_canvas a;
+                    ui_canvas b;
+                    ui_canvas_init(&a, animated);
+                    ui_canvas_init(&b, expected);
+                    comic_view_draw(&a, &v, times[i - 1]);
+                    memcpy(before, animated, sizeof(before));
+                    a.dirty_count = 0;
+                    int changed = comic_view_animate(&a, &v, times[i - 1], times[i]);
+                    comic_view_draw(&b, &v, times[i]);
+                    assert(memcmp(animated, expected, sizeof(expected)) == 0);
+                    assert(changed == (memcmp(before, expected, sizeof(expected)) != 0));
+                    if (changed) {
+                        assert(a.dirty_count > 0 && a.dirty_count < 480);
+                        int top = 52;
+                        int bottom = 352;
+                        if (screen == COMIC_IDLE) {
+                            top = 208;
+                            bottom = 236;
+                        } else if (screen == COMIC_LISTENING || screen == COMIC_FOLLOW_UP) {
+                            top = 200;
+                            bottom = 252;
+                        } else if (screen == COMIC_THINKING) {
+                            top = 48;
+                            bottom = 376;
+                        }
+                        assert(a.dirty_start >= top);
+                        assert(a.dirty_start + a.dirty_count <= bottom);
+                        for (int y = 0; y < 480; y++) {
+                            if (y < a.dirty_start || y >= a.dirty_start + a.dirty_count) {
+                                assert(memcmp(before + y * 320, animated + y * 320,
+                                              320 * sizeof(uint16_t)) == 0);
+                            }
+                        }
+                    } else {
+                        assert(a.dirty_count == 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void animation_guard_test(void)
+{
+    static uint16_t pixels[322 * 482];
+    char text[1001];
+    for (int i = 0; i < 1000; i += 2) {
+        text[i] = (char)0xc3;
+        text[i + 1] = (char)0xa9;
+    }
+    text[1000] = 0;
+    for (int gentle = 0; gentle < 2; gentle++) {
+        for (int screen = COMIC_IDLE; screen <= COMIC_NIGHT; screen++) {
+            for (size_t i = 0; i < sizeof(pixels) / sizeof(pixels[0]); i++) {
+                pixels[i] = 0x1357;
+            }
+            ui_canvas c;
+            ui_canvas_init_stride(&c, &pixels[323], 322);
+            comic_view v = {0};
+            v.screen = (comic_screen)screen;
+            v.gentleman = gentle;
+            v.muted = 1;
+            v.body = text;
+            comic_view_draw(&c, &v, 0);
+            c.dirty_count = 0;
+            comic_view_animate(&c, &v, 0, 6200);
+            for (int y = 0; y < 482; y++) {
+                assert(pixels[y * 322] == 0x1357);
+                assert(pixels[y * 322 + 321] == 0x1357);
+            }
+            for (int x = 0; x < 322; x++) {
+                assert(pixels[x] == 0x1357);
+                assert(pixels[481 * 322 + x] == 0x1357);
+            }
+        }
+    }
+}
+
+int main(void)
+{
+    pages_and_hits();
+    paging_draw_test();
+    animation_test();
+    animation_guard_test();
+    puts("comic view: PASS");
+    return 0;
+}

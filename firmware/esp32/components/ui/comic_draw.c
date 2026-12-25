@@ -99,7 +99,9 @@ static uint16_t blend(uint16_t bg, uint16_t fg, unsigned alpha)
 
 static void pixel(ui_canvas *canvas, int64_t x, int64_t y, uint16_t color, unsigned alpha)
 {
-    if (!canvas || !canvas->pixels || !alpha || x < 0 || x >= 320 || y < 0 || y >= 480) {
+    if (!canvas || !canvas->pixels || !alpha || x < 0 || x >= 320 || y < 0 || y >= 480 ||
+        x < canvas->clip_left || x >= canvas->clip_right ||
+        y < canvas->clip_top || y >= canvas->clip_bottom) {
         return;
     }
     size_t index = (size_t)y * (size_t)canvas->stride + (size_t)x;
@@ -220,6 +222,27 @@ int comic_text_page(const comic_font *font, const char *text, int width, int lin
     return pages;
 }
 
+void comic_text_page_draw(ui_canvas *canvas, int x, int y, int width, int lines,
+                          const comic_font *font, const char *text, int page, uint16_t color)
+{
+    size_t start;
+    size_t end;
+    int count = comic_text_page(font, text, width, lines, page, &start, &end);
+    if (page < 0 || page >= count) {
+        return;
+    }
+    const char *cursor = text + start;
+    const char *limit = text + end;
+    for (int line = 0; line < lines && cursor < limit; line++) {
+        const char *next = line_end(font, cursor, width);
+        int64_t row = (int64_t)y + (int64_t)line * font->line_height;
+        if (row >= INT_MIN && row <= INT_MAX) {
+            draw_range(canvas, x, (int)row, width, font, cursor, next, color);
+        }
+        cursor = next;
+    }
+}
+
 int comic_text_box(ui_canvas *canvas, int x, int y, int width, int lines, const comic_font *font,
                    const char *text, uint16_t color)
 {
@@ -251,17 +274,17 @@ int comic_text_box(ui_canvas *canvas, int x, int y, int width, int lines, const 
 
 void comic_sprite(ui_canvas *canvas, int x, int y, const comic_image *image, comic_effect effect)
 {
-    if (!image || !image->rgb || !image->alpha) {
+    if (!canvas || !canvas->pixels || !image || !image->rgb || !image->alpha) {
         return;
     }
     for (unsigned row = 0; row < image->h; row++) {
         int64_t yy = (int64_t)y + image->y + row;
-        if (yy < 0 || yy >= 480) {
+        if (yy < 0 || yy >= 480 || yy < canvas->clip_top || yy >= canvas->clip_bottom) {
             continue;
         }
         for (unsigned col = 0; col < image->w; col++) {
             int64_t xx = (int64_t)x + image->x + col;
-            if (xx < 0 || xx >= 320) {
+            if (xx < 0 || xx >= 320 || xx < canvas->clip_left || xx >= canvas->clip_right) {
                 continue;
             }
             size_t index = (size_t)row * image->w + col;
@@ -325,6 +348,12 @@ void comic_background(ui_canvas *c, const comic_theme *t, int y0, int y1)
     rect64(c, 0, y0, 320, (int64_t)y1 - y0, t->panel);
     int start = y0 < 0 ? 0 : y0;
     int end = y1 > 480 ? 480 : y1;
+    if (start < c->clip_top) {
+        start = c->clip_top;
+    }
+    if (end > c->clip_bottom) {
+        end = c->clip_bottom;
+    }
     for (int y = start; y < end; y++) {
         if (y % 12 == 0) {
             for (int x = 0; x < 320; x += 12) {
@@ -341,8 +370,16 @@ void comic_stripes(ui_canvas *c, const comic_theme *t, int y0, int y1)
     }
     int start = y0 < 0 ? 0 : y0;
     int end = y1 > 480 ? 480 : y1;
+    if (start < c->clip_top) {
+        start = c->clip_top;
+    }
+    if (end > c->clip_bottom) {
+        end = c->clip_bottom;
+    }
+    int left = c->clip_left < 0 ? 0 : c->clip_left;
+    int right = c->clip_right > 320 ? 320 : c->clip_right;
     for (int y = start; y < end; y++) {
-        for (int x = 0; x < 320; x++) {
+        for (int x = left; x < right; x++) {
             int phase = (int)(((int64_t)x + y - y0) % 22);
             uint16_t color = phase < 11 ? t->stripe : t->ink;
             if (y == y0 || (int64_t)y == (int64_t)y1 - 1) {
@@ -423,12 +460,18 @@ void comic_cloud(ui_canvas *c, const comic_theme *t, int x, int y, int w, int h)
     for (int layer = 0; layer < 2; layer++) {
         uint16_t color = layer ? t->paper : t->ink;
         int inset = layer ? 4 : 0;
-        ellipse(c, (int64_t)x + inset, (int64_t)y + h / 3 + inset,
-                (int64_t)w - 2 * inset, (int64_t)h * 2 / 3 - 2 * inset, color);
-        ellipse(c, (int64_t)x + w / 8 + inset, (int64_t)y + h / 8 + inset,
-                (int64_t)w * 2 / 5 - 2 * inset, (int64_t)h * 3 / 5 - 2 * inset, color);
+        ellipse(c, (int64_t)x + inset, (int64_t)y + h * 2LL / 5 + inset,
+                (int64_t)w * 2 / 5 - inset * 2, (int64_t)h * 3 / 5 - inset * 2, color);
+        ellipse(c, (int64_t)x + w / 12 + inset, (int64_t)y + h / 8 + inset,
+                (int64_t)w * 2 / 5 - inset * 2, (int64_t)h * 4 / 5 - inset * 2, color);
         ellipse(c, (int64_t)x + w / 3 + inset, (int64_t)y + inset,
-                (int64_t)w / 2 - 2 * inset, (int64_t)h * 3 / 4 - 2 * inset, color);
+                (int64_t)w * 2 / 5 - inset * 2, (int64_t)h * 4 / 5 - inset * 2, color);
+        ellipse(c, (int64_t)x + w * 3LL / 5 + inset, (int64_t)y + h / 8 + inset,
+                (int64_t)w * 2 / 5 - inset * 2, (int64_t)h * 4 / 5 - inset * 2, color);
+        ellipse(c, (int64_t)x + w * 2LL / 3 + inset, (int64_t)y + h * 2LL / 5 + inset,
+                (int64_t)w / 3 - inset * 2, (int64_t)h * 3 / 5 - inset * 2, color);
+        rect64(c, (int64_t)x + w / 5 + inset, (int64_t)y + h / 2,
+               (int64_t)w * 3 / 5 - inset * 2, (int64_t)h / 2 - inset, color);
     }
     ellipse(c, (int64_t)x + w * 3LL / 4, (int64_t)y + h, 16, 16, t->ink);
     ellipse(c, (int64_t)x + w * 3LL / 4 + 3, (int64_t)y + h + 3, 10, 10, t->paper);
@@ -516,14 +559,11 @@ void comic_meter(ui_canvas *c, uint16_t color, int x, int y, unsigned level)
 void comic_arcs(ui_canvas *c, uint16_t color, int x, int y, int mirrored, unsigned phase)
 {
     for (int n = 0; n < 3; n++) {
-        int r = 6 + n * 6 + (int)(phase % 3);
-        for (int dy = -r; dy <= r; dy++) {
-            for (int dx = 0; dx <= r; dx++) {
-                int d = dx * dx + dy * dy;
-                if (d >= (r - 2) * (r - 2) && d <= r * r) {
-                    pixel(c, (int64_t)x + (mirrored ? -dx : dx), (int64_t)y + dy, color, 255);
-                }
-            }
+        for (int dy = -13; dy <= 13; dy++) {
+            int bend = dy * dy * 7 / 169;
+            int64_t column = (int64_t)x + (mirrored ? -n * 16 + bend : n * 16 - bend);
+            column += mirrored ? -(int)(phase % 3) : (int)(phase % 3);
+            rect64(c, column, (int64_t)y + dy, 3, 1, color);
         }
     }
 }

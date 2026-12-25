@@ -31,6 +31,10 @@ void ui_canvas_init_stride(ui_canvas *canvas, uint16_t *pixels, int stride) {
     canvas->stride = stride;
     canvas->dirty_start = 0;
     canvas->dirty_count = 0;
+    canvas->clip_left = 0;
+    canvas->clip_top = 0;
+    canvas->clip_right = 320;
+    canvas->clip_bottom = 480;
 }
 
 void ui_canvas_init(ui_canvas *canvas, uint16_t *pixels) {
@@ -44,6 +48,21 @@ void ui_rect(ui_canvas *canvas, int x, int y, int width, int height, uint16_t co
     if (top < 0) top = 0;
     if (right > 320) right = 320;
     if (bottom > 480) bottom = 480;
+    if (left < canvas->clip_left) {
+        left = canvas->clip_left;
+    }
+    if (top < canvas->clip_top) {
+        top = canvas->clip_top;
+    }
+    if (right > canvas->clip_right) {
+        right = canvas->clip_right;
+    }
+    if (bottom > canvas->clip_bottom) {
+        bottom = canvas->clip_bottom;
+    }
+    if (left >= right || top >= bottom) {
+        return;
+    }
     for (int row = (int)top; row < bottom; ++row)
         for (int col = (int)left; col < right; ++col)
             canvas->pixels[(size_t)row * (size_t)canvas->stride + (size_t)col] = color;
