@@ -1,5 +1,11 @@
 # ESP32 portable protocol (in progress)
 
+The wake engine uses [esp-tflite-micro](https://github.com/espressif/esp-tflite-micro)
+(commit `131773e66a9860ae88a32bde952676af4615f338`, Apache-2.0) and
+[esp-nn](https://github.com/espressif/esp-nn) (commit
+`01a078669fa1d11576e79046a7fd14e7aba1f8dd`, Apache-2.0). Place the sources under
+`target/wake/vendor` or set `NOVA_WAKE_VENDOR` to their parent directory.
+
 ## Automatic certificate renewal
 
 The device renews its certificate automatically 20 days before expiry. The previous

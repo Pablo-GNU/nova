@@ -892,6 +892,21 @@ static void ui_task(void *arg)
     }
 }
 
+#if NOVA_WAKE_SELFTEST
+#include "nova_wake_model.h"
+
+static void wake_selftest_task(void *arg)
+{
+    (void)arg;
+    nova_wake_model *model = nova_wake_model_create();
+    if (model) {
+        ESP_LOGI(TAG, "wake selftest: arena=%u", (unsigned)nova_wake_model_arena_used(model));
+        nova_wake_model_destroy(model);
+    }
+    vTaskDelete(NULL);
+}
+#endif
+
 void app_main(void)
 {
     gpio_config_t amp = {.pin_bit_mask = 1ULL << 1, .mode = GPIO_MODE_OUTPUT};
@@ -917,4 +932,10 @@ void app_main(void)
     if (xTaskCreate(ui_task, "ui", 12288, NULL, 5, NULL) != pdPASS) {
         ESP_LOGE(TAG, "Cannot start UI task");
     }
+#if NOVA_WAKE_SELFTEST
+    if (xTaskCreatePinnedToCore(wake_selftest_task, "wake selftest", 8192, NULL, 4, NULL, 1) !=
+        pdPASS) {
+        ESP_LOGE(TAG, "Cannot start wake selftest");
+    }
+#endif
 }
