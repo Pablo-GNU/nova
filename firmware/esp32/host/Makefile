@@ -111,6 +111,39 @@ test-board-config: $(BOARD_DIR)/renew_peer $(BOARD_TESTS) $(BOARD_DIR)/voice_pee
 	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin link
 	NOVA_TEST_PEER_DIR=$(BOARD_DIR) UBSAN_OPTIONS=halt_on_error=1 cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin voice
 
+WAKE_FRONTEND = ../components/wake/frontend
+WAKE_LIB = tensorflow/lite/experimental/microfrontend/lib
+WAKE_NAMES = kiss_fft_int16 fft fft_util filterbank filterbank_util frontend frontend_util \
+	log_lut log_scale log_scale_util noise_reduction noise_reduction_util \
+	pcan_gain_control pcan_gain_control_util window window_util
+WAKE_OBJECTS = $(addprefix build/wake/,$(addsuffix .o,$(WAKE_NAMES))) \
+	build/wake/kiss_fft.o build/wake/kiss_fftr.o
+WAKE_INCLUDES = -I../components/wake/include -I$(WAKE_FRONTEND) -I$(WAKE_FRONTEND)/kissfft
+
+build/wake/%.o: $(WAKE_FRONTEND)/$(WAKE_LIB)/%.cc
+	mkdir -p build/wake
+	g++ -std=c++11 -g -fsanitize=address,undefined -fno-omit-frame-pointer -DFIXED_POINT=16 $(WAKE_INCLUDES) -c $< -o $@
+
+build/wake/kiss_fft.o: $(WAKE_FRONTEND)/kissfft/kiss_fft.cc
+	mkdir -p build/wake
+	g++ -std=c++11 -g -fsanitize=address,undefined -fno-omit-frame-pointer -DFIXED_POINT=16 $(WAKE_INCLUDES) -c $< -o $@
+
+build/wake/kiss_fftr.o: $(WAKE_FRONTEND)/kissfft/tools/kiss_fftr.cc
+	mkdir -p build/wake
+	g++ -std=c++11 -g -fsanitize=address,undefined -fno-omit-frame-pointer -DFIXED_POINT=16 $(WAKE_INCLUDES) -c $< -o $@
+
+build/wake/features.o: ../components/wake/features.c ../components/wake/include/nova_wake_features.h
+	mkdir -p build/wake
+	$(CC) $(CFLAGS) $(WAKE_INCLUDES) -c $< -o $@
+
+build/wake/test_features.o: test_wake_features.c wake_features_fixture.h ../components/wake/include/nova_wake_features.h
+	mkdir -p build/wake
+	$(CC) $(CFLAGS) $(WAKE_INCLUDES) -c $< -o $@
+
+build/test_wake_features: build/wake/test_features.o build/wake/features.o $(WAKE_OBJECTS)
+	g++ -g -fsanitize=address,undefined -fno-omit-frame-pointer $^ -lm \
+		-Wl,--wrap=malloc -Wl,--wrap=calloc -o $@
+
 build/test_wake_decide: test_wake_decide.c wake_decide_fixture.h ../components/wake/decide.c \
 		../components/wake/include/nova_wake.h
 	mkdir -p build
@@ -128,7 +161,8 @@ build/test_date_text: test_date_text.c ../components/ui/date_text.c ../component
 	mkdir -p build
 	$(CC) $(CFLAGS) -I../components/ui/include $(filter %.c,$^) -o $@
 
-test: build/test_wake_decide build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+test: build/test_wake_features build/test_wake_decide build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+	./build/test_wake_features
 	./build/test_wake_decide
 	./build/test_mic_level
 	./build/test_comic_status
