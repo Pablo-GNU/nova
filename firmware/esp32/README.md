@@ -11,6 +11,12 @@ Run Linux sanitizer checks with `make -C firmware/esp32/host test` and verify
 C messages with nova-proto using `make -C firmware/esp32/host interop`.
 Interop also checks device CSRs and issued client certificates against nova-pki.
 The portable bundle validator checks signatures, certificate chains, time and identity.
+The server certificate check is deliberately stricter than rustls/webpki: it requires
+explicit serverAuth, an ML-DSA-87 leaf key, a self-signed CA valid at the supplied time,
+and exact SAN matches (no DNS wildcards). Rust accepts absent EKU, non-CA,
+non-self-signed, pre-epoch, expired/not-yet-valid or unknown-critical-extension trust anchors,
+wildcard DNS matches, a trailing dot in a requested DNS host, a NUL in an unrelated DNS SAN,
+and other leaf key types.
 `nova/ws.h` contains the bounded, transport-independent WebSocket codec.
 `nova/pairing.h` handles the line-based pairing conversation and exposes a verified
 bundle for durable commit before acknowledging it. `nova/pair_tls.h` serves one

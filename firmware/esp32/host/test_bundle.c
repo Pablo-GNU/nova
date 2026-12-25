@@ -244,6 +244,10 @@ static void fixture_tests(void)
     baseline = live;
     assert(nova_bundle_verify(bundle, bundle_len, sig, sig_len, field[2], field[3], now, &out)
         == 0);
+    nova_bundle before = {0};
+    assert(nova_bundle_verify(bundle, bundle_len, sig, sig_len, field[2], field[3], 0, &before)
+        == NOVA_BUNDLE_NOT_YET_VALID);
+    assert_empty(&before);
     mutated = malloc(bundle_len + 1);
     cert = malloc(out.client_cert_len);
     assert(mutated != NULL && cert != NULL);

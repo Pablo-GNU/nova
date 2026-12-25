@@ -75,7 +75,13 @@ static int decode_hex(const char *s, uint8_t **out, size_t *len)
     return 0;
 }
 
-static int load_public_key(wc_MlDsaKey *key, const DecodedCert *cert)
+int nova_cert_parse(DecodedCert *cert, const uint8_t *der, size_t len)
+{
+    wc_InitDecodedCert(cert, der, (word32)len, NULL);
+    return wc_ParseCert(cert, CERT_TYPE, NO_VERIFY, NULL);
+}
+
+int nova_cert_load_public_key(wc_MlDsaKey *key, const DecodedCert *cert)
 {
     word32 index = 0;
     if (cert->keyOID != ML_DSA_LEVEL5k || wc_MlDsaKey_SetParams(key, WC_ML_DSA_87)) {
@@ -85,6 +91,23 @@ static int load_public_key(wc_MlDsaKey *key, const DecodedCert *cert)
         return wc_MlDsaKey_ImportPubRaw(key, cert->publicKey, cert->pubKeySize);
     }
     return wc_MlDsaKey_PublicKeyDecode(key, cert->publicKey, cert->pubKeySize, &index);
+}
+
+int nova_cert_verify_chain(const DecodedCert *cert, const DecodedCert *issuer,
+    const uint8_t *der, size_t len, wc_MlDsaKey *key)
+{
+    int valid = 0;
+    if (!issuer->isCA || cert->isCA || cert->signatureOID != CTC_ML_DSA_87 ||
+        cert->keyOID != ML_DSA_LEVEL5k ||
+        memcmp(cert->issuerHash, issuer->subjectHash, sizeof(cert->issuerHash)) ||
+        cert->sigIndex <= cert->certBegin || cert->sigIndex > len ||
+        cert->sigLength != WC_MLDSA_87_SIG_SIZE ||
+        nova_cert_load_public_key(key, issuer) != 0 ||
+        wc_MlDsaKey_VerifyCtx(key, cert->signature, cert->sigLength, NULL, 0,
+            der + cert->certBegin, cert->sigIndex - cert->certBegin, &valid) != 0 || valid != 1) {
+        return -1;
+    }
+    return 0;
 }
 
 static int signature_ok(const uint8_t *ca, size_t ca_len, const uint8_t *sig,
@@ -117,7 +140,7 @@ static int signature_ok(const uint8_t *ca, size_t ca_len, const uint8_t *sig,
         goto done;
     }
     initialized = 2;
-    if (load_public_key(key, cert) != 0) {
+    if (nova_cert_load_public_key(key, cert) != 0) {
         goto done;
     }
     memcpy(msg, domain, sizeof(domain));
@@ -151,7 +174,7 @@ static int date_digits(const unsigned char *p, int n)
     return value;
 }
 
-static int date_seconds(const unsigned char *p, int n, int64_t *out)
+int nova_cert_date_seconds(const unsigned char *p, int n, int64_t *out)
 {
     static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
     int year;
@@ -256,7 +279,6 @@ int nova_check_client_certificate(const uint8_t *der, size_t len, const uint8_t 
     int64_t before;
     int64_t after;
     int initialized = 0;
-    int valid = 0;
     int n;
     int ret = NOVA_BUNDLE_CHAIN;
     if (!der || !len || len > NOVA_BUNDLE_MAX_SIZE || !ca || !ca_len ||
@@ -270,17 +292,11 @@ int nova_check_client_certificate(const uint8_t *der, size_t len, const uint8_t 
     if (!cert || !issuer || !key || !spki) {
         goto done;
     }
-    wc_InitDecodedCert(cert, der, (word32)len, NULL);
-    wc_InitDecodedCert(issuer, ca, (word32)ca_len, NULL);
+    int cert_result = nova_cert_parse(cert, der, len);
+    int issuer_result = nova_cert_parse(issuer, ca, ca_len);
     initialized = 1;
-    if (wc_ParseCert(cert, CERT_TYPE, NO_VERIFY, NULL) != 0 || cert->criticalExt ||
-        wc_ParseCert(issuer, CERT_TYPE, NO_VERIFY, NULL) != 0 ||
-        !issuer->isCA || cert->isCA || cert->signatureOID != CTC_ML_DSA_87 ||
-        cert->keyOID != ML_DSA_LEVEL5k || !cert->extExtKeyUsageSet ||
-        !(cert->extExtKeyUsage & EXTKEYUSE_CLIENT_AUTH) ||
-        memcmp(cert->issuerHash, issuer->subjectHash, sizeof(cert->issuerHash)) ||
-        cert->sigIndex <= cert->certBegin || cert->sigIndex > len ||
-        cert->sigLength != WC_MLDSA_87_SIG_SIZE) {
+    if (cert_result != 0 || cert->criticalExt || issuer_result != 0 ||
+        !cert->extExtKeyUsageSet || !(cert->extExtKeyUsage & EXTKEYUSE_CLIENT_AUTH)) {
         goto done;
     }
     memset(key, 0, sizeof(*key));
@@ -288,13 +304,11 @@ int nova_check_client_certificate(const uint8_t *der, size_t len, const uint8_t 
         goto done;
     }
     initialized = 2;
-    if (load_public_key(key, issuer) != 0 ||
-        wc_MlDsaKey_VerifyCtx(key, cert->signature, cert->sigLength, NULL, 0,
-            der + cert->certBegin, cert->sigIndex - cert->certBegin, &valid) != 0 || !valid) {
+    if (nova_cert_verify_chain(cert, issuer, der, len, key) != 0) {
         goto done;
     }
-    if (date_seconds(cert->beforeDate, cert->beforeDateLen, &before) ||
-        date_seconds(cert->afterDate, cert->afterDateLen, &after)) {
+    if (nova_cert_date_seconds(cert->beforeDate, cert->beforeDateLen, &before) ||
+        nova_cert_date_seconds(cert->afterDate, cert->afterDateLen, &after)) {
         goto done;
     }
     ret = NOVA_BUNDLE_NOT_YET_VALID;
@@ -317,7 +331,7 @@ int nova_check_client_certificate(const uint8_t *der, size_t len, const uint8_t 
         goto done;
     }
     initialized = 2;
-    if (load_public_key(key, cert) != 0) {
+    if (nova_cert_load_public_key(key, cert) != 0) {
         goto done;
     }
     n = wc_MlDsaKey_PublicKeyToDer(key, spki, 2614, 1);

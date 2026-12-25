@@ -10,7 +10,7 @@ export CARGO_BUILD_JOBS = 2
 
 .PHONY: test interop
 
-test: build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/bundle-cases.txt
+test: build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
 	./build/test
 	./build/test_parse
 	./build/test_identity
@@ -18,6 +18,16 @@ test: build/test build/test_parse build/test_identity build/test_bundle build/te
 	./build/test_pairing
 	./build/test_pair_tls
 	./build/test_ws
+	./build/test_server_cert
+
+build/test_server_cert: test_server_cert.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
+		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
+
+build/server-cert-cases.txt: interop/src/bin/server_cert.rs interop/Cargo.lock
+	mkdir -p build
+	cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin server_cert > $@
 
 build/test_ws: test_ws.c ../components/nova/ws.c
 	mkdir -p build
@@ -84,10 +94,16 @@ build/pair_server: pair_server.c ../components/nova/pair_tls.c ../components/nov
 		-I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
 		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
 
-interop: build/build_msgs build/parse_msgs build/identity_msgs build/bundle_check build/pairing_peer build/pair_server
+build/server_cert_check: server_cert_check.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
+		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
+
+interop: build/build_msgs build/parse_msgs build/identity_msgs build/bundle_check build/pairing_peer build/pair_server build/server_cert_check
 	set -o pipefail; ./build/build_msgs | cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin nova-esp-interop | diff -u interop/expected.txt -
 	set -o pipefail; cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin emit | ./build/parse_msgs | diff -u interop/expected_parse.txt -
 	set -o pipefail; ./build/identity_msgs | cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin identity
 	set -o pipefail; ./build/identity_msgs | cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin bundle -- make | tee build/bundle-cases.txt | ./build/bundle_check
 	cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin pairing
 	cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin pair_tls
+	set -o pipefail; cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin server_cert | tee build/server-cert-cases.txt | ./build/server_cert_check
