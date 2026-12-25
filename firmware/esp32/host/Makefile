@@ -24,7 +24,7 @@ build/test_ws: test_ws.c ../components/nova/ws.c
 	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
 		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -o $@
 
-build/test_pair_tls: test_pair_tls.c ../components/nova/pair_tls.c ../components/nova/pairing.c ../components/nova/identity.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
+build/test_pair_tls: test_pair_tls.c ../components/nova/pair_tls.c ../components/nova/tls_profile.c ../components/nova/pairing.c ../components/nova/identity.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
 		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
@@ -78,7 +78,7 @@ build/pairing_peer: pairing_peer.c ../components/nova/pairing.c ../components/no
 	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
 		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
 
-build/pair_server: pair_server.c ../components/nova/pair_tls.c ../components/nova/pairing.c ../components/nova/identity.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
+build/pair_server: pair_server.c ../components/nova/pair_tls.c ../components/nova/tls_profile.c ../components/nova/pairing.c ../components/nova/identity.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) -DNOVA_PAIR_STEP_MS=1400 -DNOVA_PAIR_TOTAL_MS=2000 -DNOVA_PAIR_TEST_HOOKS \
 		-I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \

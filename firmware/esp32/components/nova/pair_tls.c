@@ -1,9 +1,9 @@
 #include "nova/pair_tls.h"
 #include "pair_tls_internal.h"
+#include "tls_internal.h"
 
 #include <string.h>
 #include <wolfssl/ssl.h>
-#include <wolfssl/wolfio.h>
 #include <wolfssl/wolfcrypt/memory.h>
 #include <wolfssl/wolfcrypt/wc_mldsa.h>
 
@@ -28,17 +28,8 @@ static const uint8_t validity[] = {
 
 typedef struct {
     const nova_pair_io *io;
-    uint64_t start;
-    uint64_t step;
+    nova_tls_io shared;
 } tls_io;
-
-static void wipe(void *ptr, size_t len)
-{
-    volatile uint8_t *p = ptr;
-    while (len--) {
-        *p++ = 0;
-    }
-}
 
 static void header(uint8_t *p, uint8_t tag, size_t len)
 {
@@ -119,89 +110,27 @@ done:
         wc_MlDsaKey_Free(key);
     }
     if (key) {
-        wipe(key, sizeof(*key));
+        nova_tls_wipe(key, sizeof(*key));
         XFREE(key, NULL, TEMP);
     }
     return ret;
 }
 
-static int io_recv(WOLFSSL *ssl, char *buf, int len, void *ctx)
-{
-    tls_io *state = ctx;
-    int ret;
-    (void)ssl;
-    ret = state->io->recv(state->io->io, (uint8_t *)buf, (size_t)len);
-    if (ret == NOVA_IO_WANT) {
-        return WOLFSSL_CBIO_ERR_WANT_READ;
-    }
-    if (ret == 0) {
-        return WOLFSSL_CBIO_ERR_CONN_CLOSE;
-    }
-    if (ret < 0 || ret > len) {
-        return WOLFSSL_CBIO_ERR_GENERAL;
-    }
-    return ret;
-}
-
-static int io_send(WOLFSSL *ssl, char *buf, int len, void *ctx)
-{
-    tls_io *state = ctx;
-    int ret;
-    (void)ssl;
-    ret = state->io->send(state->io->io, (const uint8_t *)buf, (size_t)len);
-    if (ret == NOVA_IO_WANT) {
-        return WOLFSSL_CBIO_ERR_WANT_WRITE;
-    }
-    if (ret <= 0 || ret > len) {
-        return WOLFSSL_CBIO_ERR_GENERAL;
-    }
-    return ret;
-}
-
-static int wait_tls(tls_io *state, WOLFSSL *ssl, int ret)
-{
-    int error = wolfSSL_get_error(ssl, ret);
-    uint64_t now = state->io->ticks_ms(state->io->io);
-    uint64_t total = now - state->start;
-    uint64_t step = now - state->step;
-    uint64_t left;
-    if (total >= TOTAL_MS || step >= STEP_MS) {
-        return NOVA_PAIR_TIMEOUT;
-    }
-    if (error != WOLFSSL_ERROR_WANT_READ && error != WOLFSSL_ERROR_WANT_WRITE) {
-        return NOVA_PAIR_TLS_ERROR;
-    }
-    left = TOTAL_MS - total;
-    if (left > STEP_MS - step) {
-        left = STEP_MS - step;
-    }
-    if (state->io->wait(state->io->io, error == WOLFSSL_ERROR_WANT_WRITE,
-            (uint32_t)left) < 0) {
-        return NOVA_PAIR_CANCELLED;
-    }
-    return 0;
-}
-
-static int deadline(tls_io *state)
-{
-    uint64_t now = state->io->ticks_ms(state->io->io);
-    return now - state->start >= TOTAL_MS || now - state->step >= STEP_MS;
-}
 
 static int handshake(tls_io *state, WOLFSSL *ssl)
 {
     for (;;) {
         int ret;
         int rc;
-        if (deadline(state)) {
+        if (nova_tls_deadline(&state->shared)) {
             return NOVA_PAIR_TIMEOUT;
         }
         ret = wolfSSL_accept(ssl);
         if (ret == WOLFSSL_SUCCESS) {
-            state->step = state->io->ticks_ms(state->io->io);
+            state->shared.step = state->io->ticks_ms(state->io->io);
             return 0;
         }
-        rc = wait_tls(state, ssl, ret);
+        rc = nova_tls_wait(&state->shared, ssl, ret);
         if (rc) {
             return rc;
         }
@@ -215,11 +144,11 @@ static int send_pending(tls_io *state, WOLFSSL *ssl, nova_pairing *pair)
     if (!len) {
         return 0;
     }
-    state->step = state->io->ticks_ms(state->io->io);
+    state->shared.step = state->io->ticks_ms(state->io->io);
     while (len) {
         int ret;
         int rc;
-        if (deadline(state)) {
+        if (nova_tls_deadline(&state->shared)) {
             return NOVA_PAIR_TIMEOUT;
         }
         ret = wolfSSL_write(ssl, data, (int)len);
@@ -228,12 +157,12 @@ static int send_pending(tls_io *state, WOLFSSL *ssl, nova_pairing *pair)
             data = nova_pairing_output(pair, &len);
             continue;
         }
-        rc = wait_tls(state, ssl, ret);
+        rc = nova_tls_wait(&state->shared, ssl, ret);
         if (rc) {
             return rc;
         }
     }
-    state->step = state->io->ticks_ms(state->io->io);
+    state->shared.step = state->io->ticks_ms(state->io->io);
     return 0;
 }
 
@@ -258,7 +187,7 @@ static int conversation(tls_io *state, WOLFSSL *ssl, nova_pairing *pair)
 #ifdef NOVA_PAIR_TEST_HOOKS
             nova_pair_test_commit_ready(state->io->io);
 #endif
-            if (deadline(state)) {
+            if (nova_tls_deadline(&state->shared)) {
                 return NOVA_PAIR_TIMEOUT;
             }
             const nova_bundle *result = nova_pairing_result(pair);
@@ -273,7 +202,7 @@ static int conversation(tls_io *state, WOLFSSL *ssl, nova_pairing *pair)
             }
             continue;
         }
-        if (deadline(state)) {
+        if (nova_tls_deadline(&state->shared)) {
             return NOVA_PAIR_TIMEOUT;
         }
         int n = wolfSSL_read(ssl, buf, sizeof(buf));
@@ -285,11 +214,11 @@ static int conversation(tls_io *state, WOLFSSL *ssl, nova_pairing *pair)
                 failure = pending ? NOVA_PAIR_REJECTED : NOVA_PAIR_PROTOCOL;
             }
             if (complete) {
-                state->step = state->io->ticks_ms(state->io->io);
+                state->shared.step = state->io->ticks_ms(state->io->io);
             }
             continue;
         }
-        rc = wait_tls(state, ssl, n);
+        rc = nova_tls_wait(&state->shared, ssl, n);
         if (rc) {
             return rc;
         }
@@ -298,10 +227,10 @@ static int conversation(tls_io *state, WOLFSSL *ssl, nova_pairing *pair)
 
 static void close_tls(tls_io *state, WOLFSSL *ssl)
 {
-    state->step = state->io->ticks_ms(state->io->io);
-    while (!deadline(state)) {
+    state->shared.step = state->io->ticks_ms(state->io->io);
+    while (!nova_tls_deadline(&state->shared)) {
         int ret = wolfSSL_shutdown(ssl);
-        if (ret >= 0 || wait_tls(state, ssl, ret) != 0) {
+        if (ret >= 0 || nova_tls_wait(&state->shared, ssl, ret) != 0) {
             break;
         }
     }
@@ -316,7 +245,6 @@ static int serve(const nova_pairing_config *cfg, const char *core, const char *f
     uint8_t *der = NULL;
     size_t der_len = 0;
     tls_io state;
-    int group = WOLFSSL_ML_KEM_1024;
     int ret = NOVA_PAIR_RESOURCE;
     if (!cfg || !cfg->rng || !cfg->key_der || !cfg->key_der_len ||
         cfg->key_der_len > NOVA_IDENTITY_KEY_DER_MAX || !io || !io->recv || !io->send ||
@@ -324,8 +252,15 @@ static int serve(const nova_pairing_config *cfg, const char *core, const char *f
         return NOVA_PAIR_PROTOCOL;
     }
     state.io = io;
-    state.start = io->ticks_ms(io->io);
-    state.step = state.start;
+    state.shared.recv = io->recv;
+    state.shared.send = io->send;
+    state.shared.ticks_ms = io->ticks_ms;
+    state.shared.wait = io->wait;
+    state.shared.io = io->io;
+    state.shared.start = io->ticks_ms(io->io);
+    state.shared.step = state.shared.start;
+    state.shared.step_ms = STEP_MS;
+    state.shared.total_ms = TOTAL_MS;
     der = XMALLOC(CERT_CAP, NULL, TEMP);
     if (!der || certificate(cfg, der, &der_len)) {
         goto done;
@@ -334,13 +269,8 @@ static int serve(const nova_pairing_config *cfg, const char *core, const char *f
     if (!ctx) {
         goto done;
     }
-    wolfSSL_CTX_SetIORecv(ctx, io_recv);
-    wolfSSL_CTX_SetIOSend(ctx, io_send);
     wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, NULL);
-    (void)wolfSSL_CTX_set_session_cache_mode(ctx, WOLFSSL_SESS_CACHE_OFF);
-    if (wolfSSL_CTX_no_ticket_TLSv13(ctx) != 0 ||
-        wolfSSL_CTX_set_cipher_list(ctx, "TLS13-AES256-GCM-SHA384") != WOLFSSL_SUCCESS ||
-        wolfSSL_CTX_set_groups(ctx, &group, 1) != WOLFSSL_SUCCESS ||
+    if (nova_tls_configure(ctx) != 0 ||
         wolfSSL_CTX_use_certificate_buffer(ctx, der, (long)der_len,
             WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS ||
         wolfSSL_CTX_use_PrivateKey_buffer(ctx, cfg->key_der, (long)cfg->key_der_len,
@@ -351,8 +281,7 @@ static int serve(const nova_pairing_config *cfg, const char *core, const char *f
     if (!ssl) {
         goto done;
     }
-    wolfSSL_SetIOReadCtx(ssl, &state);
-    wolfSSL_SetIOWriteCtx(ssl, &state);
+    nova_tls_attach(ssl, &state.shared);
     ret = handshake(&state, ssl);
     if (ret) {
         goto done;
