@@ -61,11 +61,14 @@ async fn brain_cancellation_and_proposal_limit() {
     assert_eq!(db.get_attention(a).unwrap().detail, first.detail);
     assert_eq!(request(proposal.clone())["ok"], false);
     for (id, action) in [(a, "resolve"), (b, "dismiss")] {
-        assert_eq!(
-            request(serde_json::json!({"id":9,"op":"attention","action":action,"attention_id":id}))
-                ["ok"],
-            true
-        );
+        let value = serde_json::json!({"id":9,"op":"attention","action":action,"attention_id":id});
+        assert_eq!(request(value.clone())["ok"], false);
+        assert!(db.get_attention(id).unwrap().resolved_at.is_none());
+        let mut operator = UnixStream::connect(dir.join("operator.sock")).unwrap();
+        writeln!(operator, "{value}").unwrap();
+        let mut line = String::new();
+        BufReader::new(operator).read_line(&mut line).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true);
         assert!(nova_core::daemon::secret_proposals::answer(
             &db,
             &dir,

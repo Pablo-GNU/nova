@@ -94,6 +94,7 @@ async fn real_core_attention_and_restart() {
                 revoke_reason: None,
             })
             .unwrap();
+        store.set_setting("approvals.device.control", "1").unwrap();
         let bundle = Bundle {
             node_id: "control".into(),
             role: "control".into(),

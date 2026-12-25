@@ -40,16 +40,43 @@ fn value_has_secret(value: &NoticeValue, secrets: &[String]) -> bool {
     }
 }
 
+fn fingerprint(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))[..16].to_owned()
+}
+
+fn decode_query(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() { return text.into(); }
+            let Some(high) = (bytes[i + 1] as char).to_digit(16) else { return text.into(); };
+            let Some(low) = (bytes[i + 2] as char).to_digit(16) else { return text.into(); };
+            decoded.push((high * 16 + low) as u8);
+            i += 3;
+        } else {
+            decoded.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+            i += 1;
+        }
+    }
+    String::from_utf8(decoded).unwrap_or_else(|_| text.into())
+}
+
 fn visible(text: &str, secrets: &Result<Vec<String>, String>, incomplete: &mut bool) -> String {
     let length = text.chars().count();
     match secrets {
-        Err(_) => format!("(texto no mostrado) ({length} caracteres)"),
+        Err(_) => { *incomplete = true; format!("(texto no mostrado) ({length} caracteres; sha256:{})", fingerprint(text)) },
         Ok(secrets) if has_secret(text, secrets) => "(contiene un secreto)".into(),
         Ok(_) => {
             let safe = printable(text);
-            if length > 200 {
+            let hidden: String = text.chars().enumerate().filter_map(|(i, c)| if i >= 200 || !super::secret_proposals::safe_text(&c.to_string()) { Some(c) } else { None }).collect();
+            if !hidden.is_empty() {
                 *incomplete = true;
-                format!("{}…({length} caracteres)", safe.chars().take(200).collect::<String>())
+                let shown: String = safe.chars().take(200).collect();
+                if length > 200 { format!("{shown}…({length} caracteres) sha256:{}", fingerprint(&hidden)) }
+                else { format!("{shown} [sha256:{}]", fingerprint(&hidden)) }
             } else { safe }
         }
     }
@@ -188,6 +215,7 @@ fn notice_detail(request: &Value, secrets: &Result<Vec<String>, String>) -> (Str
         if random_like {
             safe_path.extend(segment.chars().take(4));
             safe_path.push('…');
+            safe_path.push_str(&format!("[sha256:{}]", fingerprint(&segment.chars().skip(4).collect::<String>())));
             incomplete = true;
         } else { safe_path.push_str(segment); }
     }
@@ -199,8 +227,24 @@ fn notice_detail(request: &Value, secrets: &Result<Vec<String>, String>) -> (Str
     let mut lines = vec![format!("Orden: {} {}{}", parsed.method, host, path)];
     if !query.is_empty() {
         for parameter in query.split('&') {
-            let name = parameter.split('=').next().unwrap_or("");
-            lines.push(format!("Parámetro: {}", visible(name, secrets, &mut incomplete)));
+            let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+            let render = |text: &str, incomplete: &mut bool| visible(&decode_query(text), secrets, incomplete);
+            lines.push(format!("Parámetro: {}: {}", render(name, &mut incomplete), render(value, &mut incomplete)));
+        }
+    }
+    for (name, value) in &parsed.headers {
+        use crate::services::secret_store::{parse_references, Part};
+        let parts = parse_references(value).unwrap_or_default();
+        let references: Vec<_> = parts.iter().filter_map(|part| match part { Part::Reference(name) => Some(*name), _ => None }).collect();
+        let rendered = if references.is_empty() { visible(value, secrets, &mut incomplete) } else {
+            parts.iter().map(|part| match part {
+                Part::Text(text) => visible(text, secrets, &mut incomplete),
+                Part::Reference(name) => format!("[secreto {}]", printable(name)),
+            }).collect::<String>()
+        };
+        lines.push(format!("Cabecera: {}: {rendered}", visible(name.as_str(), secrets, &mut incomplete)));
+        if matches!(name.as_str(), "x-http-method-override" | "x-method-override" | "x-http-method") {
+            lines.push(format!("Atención: cambia el método a {rendered}"));
         }
     }
     let body = parsed.body.as_deref();
@@ -241,10 +285,136 @@ fn notice_detail(request: &Value, secrets: &Result<Vec<String>, String>) -> (Str
     (lines.join("\n"), count)
 }
 
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn approved_action_waits_until_permit_is_released() {
+        use std::{sync::{Arc, Mutex}, time::Duration};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+        crate::services::secret_store::SecretStore::new(&store, tmp.path()).create("TOKEN", "private-value", vec![crate::services::secret_store::Destination::parse(&origin).unwrap()], "test", 1).unwrap();
+        let request = json!({"method":"POST", "url":format!("{origin}/path"), "headers":{"Authorization":"${secret:TOKEN}"}});
+        let id = hold(&store, tmp.path(), &request, "test", 1).unwrap();
+        decide(&store, id, "permitir", "operator", 2).unwrap();
+        let shared = Arc::new(Mutex::new((store, Default::default(), Default::default(), Default::default(), Duration::from_secs(1), Default::default(), Duration::from_secs(1), Default::default(), tokio::sync::broadcast::channel(4).0, tokio::sync::mpsc::channel(4).0)));
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = permits.acquire().await.unwrap();
+        let task = tokio::spawn(run(shared.clone(), tmp.path().to_owned(), request, id, permits.clone()));
+        assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+        assert!(!task.is_finished());
+        drop(permit);
+        let (mut peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+        let mut bytes = [0; 4096]; peer.read(&mut bytes).await.unwrap();
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        task.await.unwrap();
+        let guard = shared.lock().unwrap();
+        assert!(guard.0.pending_action(id).unwrap().is_none());
+        let secret = crate::services::secret_store::SecretStore::new(&guard.0, tmp.path()).get("TOKEN").unwrap();
+        assert!(secret.last_used_at.is_some());
+        let audit = guard.0.list_audit().unwrap();
+        let event = audit.iter().find(|row| row.action == "secret.http_request").unwrap();
+        let params: Value = serde_json::from_str(&event.params_json).unwrap();
+        assert_eq!(params["names"], json!(["TOKEN"]));
+        assert_eq!(params["method"], "POST");
+        assert_eq!(params["origin"], origin);
+        assert_eq!(event.outcome, "200");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn approved_action_reports_busy_after_thirty_seconds() {
+        use std::{sync::{Arc, Mutex}, time::Duration};
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        crate::services::secret_store::SecretStore::new(&store, tmp.path()).create("TOKEN", "private-value", vec![], "test", 1).unwrap();
+        let request = json!({"method":"POST", "url":"http://localhost:12345/path", "headers":{"Authorization":"${secret:TOKEN}"}});
+        let id = hold(&store, tmp.path(), &request, "test", 1).unwrap();
+        decide(&store, id, "permitir", "operator", 2).unwrap();
+        let shared = Arc::new(Mutex::new((store, Default::default(), Default::default(), Default::default(), Duration::from_secs(1), Default::default(), Duration::from_secs(1), Default::default(), tokio::sync::broadcast::channel(4).0, tokio::sync::mpsc::channel(4).0)));
+        let permits = Arc::new(tokio::sync::Semaphore::new(0));
+        let task = tokio::spawn(run(shared.clone(), tmp.path().to_owned(), request, id, permits));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(29)).await;
+        assert!(!task.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        task.await.unwrap();
+        let guard = shared.lock().unwrap();
+        assert!(guard.0.pending_action(id).unwrap().is_none());
+        assert!(guard.0.list_attention(true).unwrap().iter().any(|item| item.title == "No se pudo: test (Nova está ocupada)"));
+    }
+
+    #[test]
+    fn decodes_query_and_displays_mixed_header_with_fingerprints() {
+        let request = json!({"method":"POST", "url":"https://example.com/path?mode=hello%20world&bad=%ZZ&token=prefix%20hiddenvalue", "headers":{"Authorization":"Bearer ${secret:TOKEN} suffix"}, "body":"x".repeat(205)});
+        let (detail, _) = notice_detail(&request, &Ok(vec!["hiddenvalue".into()]));
+        assert!(detail.contains("mode: hello world"), "{detail}");
+        assert!(detail.contains("bad: %ZZ"), "{detail}");
+        assert!(!detail.contains("hiddenvalue"), "{detail}");
+        assert!(detail.contains("Bearer [secreto TOKEN] suffix"), "{detail}");
+        assert!(detail.contains(&format!("sha256:{}", fingerprint("xxxxx"))), "{detail}");
+        assert_eq!(fingerprint("xxxxx").len(), 16);
+        let mut changed = request.clone();
+        changed["url"] = json!("https://example.com/path?mode=other&bad=%ZZ&token=prefix%20hiddenvalue");
+        assert_ne!(detail, notice_detail(&changed, &Ok(vec!["hiddenvalue".into()])).0);
+        changed = request.clone();
+        changed["headers"]["X-Test"] = json!("different");
+        assert_ne!(detail, notice_detail(&changed, &Ok(vec!["hiddenvalue".into()])).0);
+    }
+
+    #[test]
+    fn displays_headers_query_values_and_override_without_secrets() {
+        let request = json!({"method":"POST", "url":"https://example.com/path?mode=first&token=hiddenvalue", "headers":{"Authorization":"Bearer ${secret:TOKEN}", "X-Method-Override":"DELETE", "X-Mode":"one"}});
+        let (detail, _) = notice_detail(&request, &Ok(vec!["hiddenvalue".into()]));
+        assert!(detail.contains("Parámetro: mode: first"), "{detail}");
+        assert!(detail.contains("Parámetro: token: (contiene un secreto)"), "{detail}");
+        assert!(detail.contains("[secreto TOKEN]"), "{detail}");
+        assert!(detail.contains("x-mode: one"), "{detail}");
+        assert!(detail.contains("Atención: cambia el método a DELETE"), "{detail}");
+        assert!(!detail.contains("hiddenvalue"));
+    }
+}
+
+pub(crate) const CLEAR_SECRET: &str = "La orden contiene un secreto escrito en claro; usa una referencia al secreto.";
+pub(crate) const QUEUE_FULL: &str = "Hay demasiadas acciones esperando tu aprobación. Revisa los avisos.";
+
+fn contains_plain_secret(request: &super::http_request::Request, secrets: &[String]) -> bool {
+    use crate::services::secret_store::{parse_references, Part};
+    let body_secret = request.body.as_deref().is_some_and(|body| {
+        has_secret(body, secrets) || normalize_numbers(body).and_then(|(text, _)| serde_json::from_str::<NoticeValue>(&text).ok()).is_some_and(|value| value_has_secret(&value, secrets))
+    });
+    let bytes = request.url.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16)) {
+                decoded.push((high * 16 + low) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    let encoded_secret = secrets.iter().any(|secret| !secret.is_empty() && decoded.windows(secret.len()).any(|part| part == secret.as_bytes()));
+    has_secret(&request.url, secrets) || encoded_secret || body_secret || request.headers.iter().any(|(name, value)| {
+        has_secret(name.as_str(), secrets) || parse_references(value).map(|parts| parts.iter().any(|part| matches!(part, Part::Text(text) if has_secret(text, secrets)))).unwrap_or(true)
+    })
+}
+
 /// Stores the request and creates the approval item. Sends nothing.
 pub(crate) fn hold(store: &Store, dir: &std::path::Path, request: &Value, summary: &str, now: i64) -> Result<i64, String> {
+    let secrets = vault_values(store, dir);
+    let parsed = super::http_request::parse(request).map_err(|_| "Solicitud inválida".to_owned())?;
+    if secrets.as_ref().map(|secrets| contains_plain_secret(&parsed, secrets)).unwrap_or(true) {
+        if store.append_audit(&NewAuditEntry { ts: now, actor: "mcp".into(), action: "action.refused".into(), target_node: None, params_json: "{}".into(), outcome: "denied".into() }).is_err() { eprintln!("pending action: could not record refusal"); }
+        return Err(CLEAR_SECRET.into());
+    }
     store.transaction(|store| {
-        let secrets = vault_values(store, dir);
         let (detail, entity_count) = notice_detail(request, &secrets);
         let mut unused = false;
         let summary = visible(summary, &secrets, &mut unused);
@@ -261,7 +431,7 @@ pub(crate) fn hold(store: &Store, dir: &std::path::Path, request: &Value, summar
             }
         }
         if pending.len() >= MAX_PENDING {
-            return Err(Error::InvalidState("Demasiadas acciones pendientes de aprobación".into()));
+            return Err(Error::InvalidState(QUEUE_FULL.into()));
         }
         let mut random = [0u8; 16];
         getrandom::fill(&mut random)
@@ -295,7 +465,7 @@ pub(crate) fn hold(store: &Store, dir: &std::path::Path, request: &Value, summar
             outcome: "ok".into(),
         })?;
         Ok(item.id)
-    }).map_err(|error| error.to_string())
+    }).map_err(|error| match error { Error::InvalidState(ref message) if message == QUEUE_FULL => QUEUE_FULL.into(), error => error.to_string() })
 }
 
 pub(crate) fn decide(store: &Store, attention_id: i64, value: &str, actor: &str, now: i64) -> Result<Option<Value>, crate::services::ServiceError> {
@@ -338,7 +508,7 @@ pub(crate) fn decide(store: &Store, attention_id: i64, value: &str, actor: &str,
     })
 }
 
-pub(crate) enum Outcome { Status(u16), Failed, Unknown }
+pub(crate) enum Outcome { Status(u16), Failed, Busy, Unknown }
 
 pub(crate) fn finish(store: &Store, attention_id: i64, summary: &str, outcome: &Outcome, now: i64) -> Result<(), Error> {
     store.transaction(|store| {
@@ -351,7 +521,7 @@ pub(crate) fn finish(store: &Store, attention_id: i64, summary: &str, outcome: &
         let params = if unknown { json!({"attention_id":attention_id}) } else { json!({"attention_id":attention_id,"status":status}) };
         store.append_audit(&NewAuditEntry { ts: now, actor: "core".into(), action: if unknown { "action.unknown" } else { "action.executed" }.into(), target_node: None, params_json: params.to_string(), outcome: if unknown { "unknown" } else if success { "ok" } else { "error" }.into() })?;
         let marker = format!("{PREFIX}outcome.{attention_id}");
-        let notice = Attention { id: 0, node: "core".into(), session: marker.clone(), kind: "notice".into(), title: format!("{}: {summary}", if unknown { "No se sabe si se completó" } else if success { "Hecho" } else { "No se pudo" }), cwd: marker, detail: if unknown { Some("Comprueba su estado antes de pedirlo otra vez.".into()) } else if success { None } else { Some(format!("Resultado: {status}")) }, question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None };
+        let notice = Attention { id: 0, node: "core".into(), session: marker.clone(), kind: "notice".into(), title: format!("{}: {summary}{}", if unknown { "No se sabe si se completó" } else if success { "Hecho" } else { "No se pudo" }, if matches!(outcome, Outcome::Busy) { " (Nova está ocupada)" } else { "" }), cwd: marker, detail: if unknown { Some("Comprueba su estado antes de pedirlo otra vez.".into()) } else if success { None } else { Some(format!("Resultado: {status}")) }, question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None };
         store.upsert_attention(&notice)?;
         Ok(())
     })
@@ -395,14 +565,27 @@ pub(crate) fn recover(store: &Store, now: i64) -> Result<(), Error> {
 pub(crate) async fn run(shared: crate::daemon::serve::Shared, dir: std::path::PathBuf, request: Value, attention_id: i64, permits: std::sync::Arc<tokio::sync::Semaphore>) {
     use super::http_request;
     let summary = shared.lock().ok().and_then(|guard| guard.0.pending_action(attention_id).ok().flatten()).map(|row| row.summary).unwrap_or_else(|| "la acción".into());
+    let actor = request.get("actor").and_then(Value::as_str).unwrap_or("operator").to_owned();
     let outcome = async {
-        let _permit = permits.try_acquire().map_err(|_| Outcome::Failed)?;
         let request = http_request::parse(&request).map_err(|_| Outcome::Failed)?;
-        let resolved = shared.lock().map_err(|_| Outcome::Failed).and_then(|guard| http_request::resolve(&guard.0, &dir, &request).map_err(|_| Outcome::Failed))?;
+        let _permit = match tokio::time::timeout(std::time::Duration::from_secs(30), permits.acquire()).await {
+            Ok(Ok(permit)) => permit,
+            _ => { http_request::audit(&shared, &dir, &request, &actor, "error", false); return Err(Outcome::Busy); }
+        };
+        let resolved = match shared.lock().map_err(|_| http_request::Refused::Internal("store unavailable".into())).and_then(|guard| http_request::resolve(&guard.0, &dir, &request)) {
+            Ok(resolved) => resolved,
+            Err(error) => { http_request::audit(&shared, &dir, &request, &actor, if matches!(error, http_request::Refused::Denied(_)) { "denied" } else { "error" }, false); return Err(Outcome::Failed); }
+        };
         let sent = std::sync::atomic::AtomicBool::new(false);
-        http_request::execute(&request, resolved, &sent).await.map(|reply| Outcome::Status(reply.status)).map_err(|failure| {
-            if matches!(failure, http_request::Failure::Unknown | http_request::Failure::Timeout { sent: true }) || sent.load(std::sync::atomic::Ordering::Relaxed) { Outcome::Unknown } else { Outcome::Failed }
-        })
+        match http_request::execute(&request, resolved, &sent).await {
+            Ok(reply) => { http_request::audit(&shared, &dir, &request, &actor, &reply.status.to_string(), true); Ok(Outcome::Status(reply.status)) }
+            Err(failure) => {
+                let used = !matches!(failure, http_request::Failure::Connect(_) | http_request::Failure::Timeout { sent: false });
+                let result = match &failure { http_request::Failure::Timeout { .. } => "timeout".to_owned(), http_request::Failure::Encoding(status) => status.to_string(), _ => "error".to_owned() };
+                http_request::audit(&shared, &dir, &request, &actor, &result, used);
+                Err(if matches!(failure, http_request::Failure::Unknown | http_request::Failure::Timeout { sent: true }) || sent.load(std::sync::atomic::Ordering::Relaxed) { Outcome::Unknown } else { Outcome::Failed })
+            }
+        }
     }.await.unwrap_or_else(|outcome| outcome);
     if let Ok(guard) = shared.lock() {
         if finish(&guard.0, attention_id, &summary, &outcome, super::serve::now()).is_err() { eprintln!("pending action: could not record outcome"); }

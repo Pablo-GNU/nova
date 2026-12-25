@@ -121,6 +121,15 @@ pub(crate) fn parse(v: &Value) -> Result<Request, String> {
     })
 }
 
+pub(crate) fn audit(shared: &super::serve::Shared, dir: &std::path::Path, request: &Request, actor: &str, outcome: &str, used: bool) {
+    let names: Vec<String> = request.headers.iter().flat_map(|(_, value)| parse_references(value).unwrap_or_default()).filter_map(|part| match part { Part::Reference(name) => Some(name.to_owned()), _ => None }).collect::<BTreeSet<_>>().into_iter().collect();
+    if let Ok(guard) = shared.lock() {
+        let vault = crate::services::secret_store::SecretStore::new(&guard.0, dir);
+        if used { for name in &names { if vault.mark_used(name, super::serve::now()).is_err() { eprintln!("secret http: no se pudo registrar el uso"); } } }
+        if guard.0.append_audit(&crate::storage::NewAuditEntry { ts: super::serve::now(), actor: actor.into(), action: "secret.http_request".into(), target_node: None, params_json: serde_json::json!({"names":names,"method":request.method.as_str(),"origin":request.origin.to_string()}).to_string(), outcome: outcome.into() }).is_err() { eprintln!("secret http: no se pudo registrar auditoría"); }
+    } else { eprintln!("secret http: no se pudo registrar auditoría"); }
+}
+
 pub(crate) struct Resolved {
     pub(crate) headers: Vec<(HeaderName, hyper::header::HeaderValue)>,
     pub(crate) secret_values: Vec<String>,

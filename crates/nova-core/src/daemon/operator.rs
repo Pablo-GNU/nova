@@ -584,7 +584,6 @@ pub(super) mod server {
 
     async fn http_request(value: Value, shared: &Shared, dir: &Path, permits: &Arc<tokio::sync::Semaphore>, replies: &Arc<tokio::sync::Semaphore>, reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>, writer: &mut tokio::net::unix::OwnedWriteHalf, shutdown: &mut watch::Receiver<bool>) {
         use super::super::http_request::{self, Refused, Failure};
-        use crate::services::secret_store::{parse_references, Part, SecretStore};
         let id=value.get("id").cloned().unwrap_or(Value::Null);
         let fail=|code:&str,message:&str| serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}});
         async fn write_http_reply(writer: &mut tokio::net::unix::OwnedWriteHalf, value: &Value, shutdown: &mut watch::Receiver<bool>) {
@@ -607,7 +606,7 @@ pub(super) mod server {
                 Ok(classify_http(request.method.as_str(), &request.url, request.body.as_deref().map(str::as_bytes), origin.as_deref(), &headers))
             });
             let held = match verdict {
-                Err(()) => Err(()),
+                Err(()) => Err(String::new()),
                 Ok(verdict) => {
                     let check_failed = if verdict.checks.is_empty() { false } else {
                         match permits.try_acquire() {
@@ -616,8 +615,8 @@ pub(super) mod server {
                         }
                     };
                     if verdict.decision == Decision::Hold || check_failed {
-                        shared.lock().map_err(|_| ()).and_then(|guard| {
-                            let id = super::super::pending_actions::hold(&guard.0, dir, &value, &verdict.summary, now()).map_err(|_| ())?;
+                        shared.lock().map_err(|_| String::new()).and_then(|guard| {
+                            let id = super::super::pending_actions::hold(&guard.0, dir, &value, &verdict.summary, now())?;
                             if let Ok(item) = guard.0.get_attention(id) { crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]); }
                             Ok(Some(id))
                         })
@@ -630,18 +629,16 @@ pub(super) mod server {
                     let _ = write_http_reply(writer, &reply, shutdown).await;
                     return;
                 }
-                Err(()) => { let _ = write_http_reply(writer, &fail("failed", "No se pudo guardar la solicitud de aprobación"), shutdown).await; return; }
+                Err(error) => {
+                    let message = if error == super::super::pending_actions::CLEAR_SECRET { super::super::pending_actions::CLEAR_SECRET }
+                    else if error == super::super::pending_actions::QUEUE_FULL { super::super::pending_actions::QUEUE_FULL }
+                    else { eprintln!("pending action: could not store approval request"); "No se pudo guardar la solicitud de aprobación" };
+                    let _ = write_http_reply(writer, &fail("failed", message), shutdown).await; return;
+                }
                 Ok(None) => {}
             }
         }
-        let names:Vec<String>=request.headers.iter().flat_map(|(_,v)|parse_references(v).unwrap_or_default()).filter_map(|part|match part {Part::Reference(n)=>Some(n.to_owned()),_=>None}).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-        let audit=|outcome:&str, used:bool| {
-            if let Ok(guard)=shared.lock() {
-                let vault=SecretStore::new(&guard.0,dir);
-                if used {for name in &names {if vault.mark_used(name,now()).is_err(){eprintln!("secret http: no se pudo registrar el uso");}}}
-                if guard.0.append_audit(&crate::storage::NewAuditEntry {ts:now(),actor:actor.into(),action:"secret.http_request".into(),target_node:None,params_json:serde_json::json!({"names":names,"method":request.method.as_str(),"origin":request.origin.to_string()}).to_string(),outcome:outcome.into()}).is_err(){eprintln!("secret http: no se pudo registrar auditoría");}
-            } else {eprintln!("secret http: no se pudo registrar auditoría");}
-        };
+        let audit=|outcome:&str, used:bool| http_request::audit(shared, dir, &request, actor, outcome, used);
         let Ok(_reply_permit)=replies.try_acquire() else {audit("error",false);let _=write_http_reply(writer,&fail("busy","Demasiadas peticiones en curso"),shutdown).await;return;};
         let Ok(permit)=permits.try_acquire() else {audit("error",false);let _=write_http_reply(writer,&fail("busy","Demasiadas peticiones en curso"),shutdown).await;return;};
         let resolved=shared.lock().ok().map(|guard| http_request::resolve(&guard.0,dir,&request));

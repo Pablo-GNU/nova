@@ -74,8 +74,40 @@ async fn pending_action_http_classification_dedup_and_limit() {
     request["body"] = json!("{\"entity_id\":\"automation.overflow\"}");
     let reply = pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await;
     assert_eq!(reply["ok"], false);
+    assert_eq!(reply["error"]["message"], "Hay demasiadas acciones esperando tu aprobación. Revisa los avisos.");
     assert_eq!(db.list_pending_actions().unwrap().len(), 20);
     assert_eq!(db.list_attention(true).unwrap().len(), 20);
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_action_storage_failure_returns_safe_error() {
+    const CHILD: &str = "NOVA_PENDING_STORAGE_FAILURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "pending_action_storage_failure_returns_safe_error", "--nocapture"]).env(CHILD, "1").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("pending action: could not store approval request"), "{stderr}");
+        assert!(!stderr.contains("request contents"));
+        assert!(!stderr.contains("sensitive storage diagnostic"));
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let db = Store::open(dir.join("core.db")).unwrap();
+    SecretStore::new(&db, &dir).create("TOKEN", "private-value", vec![], "test", 1).unwrap();
+    let core = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let raw = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    raw.execute_batch("CREATE TRIGGER fail_action_insert BEFORE INSERT ON pending_actions BEGIN SELECT RAISE(FAIL, 'sensitive storage diagnostic'); END;").unwrap();
+    let request = json!({"id":1,"op":"http.request","method":"POST","url":format!("{origin}/path"),"headers":{"Authorization":"${secret:TOKEN}"},"body":"request contents"});
+    let reply = pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await;
+    assert_eq!(reply["error"]["message"], "No se pudo guardar la solicitud de aprobación");
+    assert!(!reply.to_string().contains("sensitive storage diagnostic"));
+    assert!(db.list_pending_actions().unwrap().is_empty());
+    assert!(db.list_attention(true).unwrap().is_empty());
     core.shutdown().await;
 }
 
@@ -140,6 +172,35 @@ async fn pending_action_cover_device_class_checks() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pending_action_rejects_plaintext_secret_without_storing_or_sending() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let db = Store::open(dir.join("core.db")).unwrap();
+    SecretStore::new(&db, &dir).create("TOKEN", "private-value", vec![], "test", 1).unwrap();
+    let core = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let mut request = json!({"id":1,"op":"http.request","method":"POST","url":format!("{origin}/path"),"headers":{"Authorization":"Bearer ${secret:TOKEN}"},"body":"private-value"});
+    for (url, body, header) in [(format!("{origin}/path"), "private-value", "ok"), (format!("{origin}/path?token=private%2Dvalue"), "ok", "ok"), (format!("{origin}/path?token=%ZZprivate%2Dvalue"), "ok", "ok"), (format!("{origin}/path"), "ok", "private-value")] {
+        request["url"] = json!(url); request["body"] = json!(body); request["headers"]["X-Test"] = json!(header);
+        let reply = pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await;
+        assert_eq!(reply["error"]["message"], "La orden contiene un secreto escrito en claro; usa una referencia al secreto.");
+        assert!(db.list_pending_actions().unwrap().is_empty());
+        assert!(db.list_attention(true).unwrap().is_empty());
+    }
+    request["headers"] = json!({"Authorization":"${secret:TOKEN}","private-value":"ok"});
+    request["body"] = json!("ok");
+    let reply = pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await;
+    assert_eq!(reply["error"]["message"], "La orden contiene un secreto escrito en claro; usa una referencia al secreto.");
+    assert!(db.list_pending_actions().unwrap().is_empty());
+    let audit = db.list_audit().unwrap();
+    assert!(audit.iter().filter(|row| row.action == "action.refused").count() >= 5);
+    assert!(audit.iter().all(|row| !row.params_json.contains("private-value")));
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pending_action_notice_details_hide_sensitive_body_strings() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
@@ -153,7 +214,7 @@ async fn pending_action_notice_details_hide_sensitive_body_strings() {
     vault.create("SHORT", "Q", vec![], "test", 1).unwrap();
     let core = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
     let entities: Vec<_> = (0..21).map(|i| format!("automation.item{i}")).collect();
-    let mut body = json!({"entity_id":entities,"brightness":42,"message":"safe words","bidi":"abc\u{202e}def","nested":{"label":"visible"},"nested_secret":{"label":"private-secret-value"},"list":[1,true],"code":"prefix another-private-value suffix","tail":format!("{}private-secret-value", "x".repeat(205)),"tiny":"fooQbar","max":"z".repeat(200),"long":"x".repeat(205)}).to_string();
+    let mut body = json!({"entity_id":entities,"brightness":42,"message":"safe words","bidi":"abc\u{202e}def","nested":{"label":"visible"},"list":[1,true],"max":"z".repeat(200),"long":"x".repeat(205)}).to_string();
     body.pop();
     body.push_str(",\"huge\":18446744073709551617,\"enormous\":1e1000}");
     let request = json!({"id":1,"op":"http.request","method":"POST","url":format!("{origin}/api/private/ab123456789012345?mode=secret-value&state=1"),"headers":{"Authorization":"${secret:TOKEN}"},"body":body});
@@ -162,10 +223,10 @@ async fn pending_action_notice_details_hide_sensitive_body_strings() {
     assert!(item.title.starts_with("Nova pide permiso: "));
     assert!(item.title.contains("21"));
     let detail = item.detail.as_deref().unwrap();
-    for expected in ["POST", "api/private/ab12…", "mode", "state", "automation.item0", "automation.item20", "brightness: 42", "huge: 18446744073709551617", "enormous: 1e1000", "bidi: abc�def", "message: safe words", "nested:", "visible", "list:", "code: (contiene un secreto)", "nested_secret: (contiene un secreto)", "tail: (contiene un secreto)", "tiny: (contiene un secreto)", "…(205 caracteres)", "incompleto: true"] { assert!(detail.contains(expected), "{expected}: {detail}"); }
+    for expected in ["POST", "api/private/ab12…", "mode", "state", "automation.item0", "automation.item20", "brightness: 42", "huge: 18446744073709551617", "enormous: 1e1000", "bidi: abc�def", "message: safe words", "nested:", "visible", "list:", "…(205 caracteres)", "incompleto: true"] { assert!(detail.contains(expected), "{expected}: {detail}"); }
     assert!(detail.contains(&format!("max: {}", "z".repeat(200))));
     assert!(!detail.contains("…(200 caracteres)"));
-    for private in ["private-secret-value", "another-private-value", "fooQbar", "secret-value", "Authorization"] { assert!(!detail.contains(private), "{detail}"); }
+    for private in ["private-secret-value", "another-private-value", "fooQbar"] { assert!(!detail.contains(private), "{detail}"); }
     core.shutdown().await;
 }
 
@@ -185,22 +246,18 @@ async fn pending_action_notice_body_and_unreadable_vault() {
     let detail = item.detail.unwrap();
     assert!(detail.contains("cuerpo: raw payload"), "{detail}");
     assert!(detail.contains("11 caracteres"), "{detail}");
-    request["body"] = json!("{\"safe\":\"visible\",\"secret\":\"private-value\",\"safe\":\"other\",\"nested\":{\"a\":1,\"a\":2}}");
+    request["body"] = json!("{\"safe\":\"visible\",\"safe\":\"other\",\"nested\":{\"a\":1,\"a\":2}}");
     assert_eq!(pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await["pending_approval"], true);
     let duplicate = db.list_attention(true).unwrap().into_iter().find(|item| item.id != item_id(&db, "raw payload")).unwrap();
     let detail = duplicate.detail.unwrap();
     assert!(detail.contains("safe: visible"), "{detail}");
     assert!(detail.contains("safe: other"), "{detail}");
     assert!(detail.contains("nested: {\"a\":1,\"a\":2}"), "{detail}");
-    assert!(detail.contains("secret: (contiene un secreto)"), "{detail}");
     std::fs::rename(dir.join("secrets.key"), dir.join("saved.key")).unwrap();
     request["body"] = json!("private-value");
-    assert_eq!(pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await["pending_approval"], true);
-    let item = db.list_attention(true).unwrap().into_iter().find(|item| item.detail.as_deref().is_some_and(|detail| detail.contains("(texto no mostrado)"))).unwrap();
-    let detail = item.detail.unwrap();
-    assert!(detail.contains("(texto no mostrado)"), "{detail}");
-    assert!(detail.contains("13 caracteres"), "{detail}");
-    assert!(!detail.contains("private-value"));
+    let reply = pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await;
+    assert_eq!(reply["error"]["message"], "La orden contiene un secreto escrito en claro; usa una referencia al secreto.");
+    assert_eq!(db.list_pending_actions().unwrap().len(), 2);
     core.shutdown().await;
 }
 

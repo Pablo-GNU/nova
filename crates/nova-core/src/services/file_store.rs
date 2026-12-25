@@ -575,6 +575,7 @@ mod tests {
         raw.execute("ALTER TABLE file_transfers DROP COLUMN session", []).unwrap();
         raw.execute("ALTER TABLE file_transfers DROP COLUMN note", []).unwrap();
         raw.execute("INSERT INTO file_fetches VALUES ('legacy','source','core',NULL,NULL)", []).unwrap();
+        raw.execute("DROP TABLE pending_actions", []).unwrap();
         raw.execute("DROP TABLE pending_secret_proposals", []).unwrap();
         raw.execute("DROP TABLE secrets", []).unwrap();
         raw.pragma_update(None, "user_version", 14).unwrap();
@@ -595,6 +596,7 @@ mod tests {
             raw.execute("ALTER TABLE file_transfers DROP COLUMN note",[]).unwrap();
             if existing { raw.execute("ALTER TABLE file_fetches DROP COLUMN created_at",[]).unwrap(); raw.execute("INSERT INTO file_fetches VALUES ('keep','source','core',NULL,NULL)",[]).unwrap(); }
             else { raw.execute("DROP TABLE file_fetches",[]).unwrap(); }
+            raw.execute("DROP TABLE pending_actions",[]).unwrap();
             raw.execute("DROP TABLE pending_secret_proposals",[]).unwrap();
             raw.execute("DROP TABLE secrets",[]).unwrap();
             raw.pragma_update(None,"user_version",13).unwrap(); drop(raw);
