@@ -14,15 +14,26 @@ pub(crate) fn guard_home_assistant_mcp(url: &str, home_assistant: Option<&str>) 
 
 pub fn classify_home_assistant_tool(name: &str, args: &serde_json::Value) -> Decision {
     use serde_json::Value;
+    let name = if let Some((integration, tool)) = name.split_once("__") {
+        if !matches!((integration, tool),
+            ("homeassistant", "GetLiveContext") | ("todo", "get_items" | "HassListAddItem" | "HassListCompleteItem" | "HassListRemoveItem") |
+            ("llm", "GetDateTime") | ("assist_satellite", "HassBroadcast") |
+            ("intent", "HassTurnOn" | "HassTurnOff" | "HassCancelAllTimers" | "HassGetState" | "HassTimerStatus" | "HassStartTimer" | "HassIncreaseTimer" | "HassDecreaseTimer" | "HassPauseTimer" | "HassUnpauseTimer" | "HassCancelTimer") |
+            ("media_player", "HassMediaUnpause" | "HassMediaPause" | "HassMediaNext" | "HassMediaPrevious" | "HassSetVolume" | "HassSetVolumeRelative" | "HassMediaPlayerMute" | "HassMediaPlayerUnmute" | "HassMediaSearchAndPlay") |
+            ("light", "HassLightSet") | ("climate", "HassClimateSetTemperature") | ("shopping_list", "HassShoppingListAddItem") | ("weather", "HassGetWeather")) { return Decision::Hold; }
+        if (integration, tool) == ("todo", "get_items") { "todo_get_items" } else { tool }
+    } else { name };
     if matches!(name, "GetLiveContext" | "GetDateTime" | "todo_get_items" | "calendar_get_events" | "HassGetState" | "HassGetWeather" | "HassGetCurrentTime" | "HassGetCurrentDate" | "HassTimerStatus") { return Decision::Read; }
     let Some(args) = args.as_object() else { return Decision::Hold; };
     let safe_string = |value: &Value| value.as_str().is_some_and(|s| !s.is_empty() && s.chars().count() <= 200 && !s.chars().any(char::is_control) && !s.contains("{{") && !s.contains("{%"));
     let allowed: &[&str] = match name {
         "HassTurnOn" | "HassTurnOff" => &["name", "area", "floor", "domain"],
         "HassLightSet" => &["name", "area", "floor", "domain", "brightness", "color", "temperature"],
-        "HassMediaPause" | "HassMediaUnpause" | "HassMediaNext" | "HassMediaPrevious" | "HassMediaPlayerMute" | "HassMediaPlayerUnmute" | "HassSetVolumeRelative" => &["name", "area", "floor", "domain"],
-        "HassSetVolume" => &["name", "area", "floor", "domain", "volume_level"],
-        "HassMediaSearchAndPlay" => &["name", "area", "floor", "domain", "search_query", "media_class"],
+        "HassMediaPause" | "HassMediaUnpause" | "HassMediaNext" | "HassMediaPrevious" => &["name", "area", "floor", "domain", "device_class"],
+        "HassMediaPlayerMute" | "HassMediaPlayerUnmute" => &["name", "area", "floor", "domain", "device_class", "is_volume_muted"],
+        "HassSetVolumeRelative" => &["name", "area", "floor", "domain", "device_class", "volume_step"],
+        "HassSetVolume" => &["name", "area", "floor", "domain", "device_class", "volume_level"],
+        "HassMediaSearchAndPlay" => &["name", "area", "floor", "domain", "device_class", "search_query", "media_class"],
         "HassClimateSetTemperature" => &["name", "area", "floor", "temperature"],
         "HassListAddItem" | "HassShoppingListAddItem" => &["item", "name"],
         "HassStartTimer" | "HassIncreaseTimer" | "HassDecreaseTimer" | "HassPauseTimer" | "HassUnpauseTimer" | "HassCancelTimer" => &["name", "hours", "minutes", "seconds"],
@@ -34,13 +45,16 @@ pub fn classify_home_assistant_tool(name: &str, args: &serde_json::Value) -> Dec
         _ => false,
     };
     if matches!(name, "HassTurnOn" | "HassTurnOff") && !args.get("domain").is_some_and(|v| valid_domain(v, &["light", "scene", "media_player"])) { return Decision::Hold; }
-    if matches!(name, "HassSetVolume") && !args.contains_key("volume_level") || name == "HassClimateSetTemperature" && !args.contains_key("temperature") || matches!(name, "HassListAddItem" | "HassShoppingListAddItem") && !args.contains_key("item") || name == "HassMediaSearchAndPlay" && (!args.contains_key("search_query") || !args.contains_key("media_class")) { return Decision::Hold; }
+    if name == "HassSetVolumeRelative" && !args.contains_key("volume_step") || matches!(name, "HassSetVolume") && !args.contains_key("volume_level") || name == "HassClimateSetTemperature" && !args.contains_key("temperature") || matches!(name, "HassListAddItem" | "HassShoppingListAddItem") && !args.contains_key("item") || name == "HassMediaSearchAndPlay" && (!args.contains_key("search_query") || !args.contains_key("media_class")) { return Decision::Hold; }
     for (key, value) in args {
         if !allowed.contains(&key.as_str()) { return Decision::Hold; }
         let valid = match key.as_str() {
             "domain" if matches!(name, "HassTurnOn" | "HassTurnOff") => valid_domain(value, &["light", "scene", "media_player"]),
             "domain" if name == "HassLightSet" => valid_domain(value, &["light"]),
             "domain" => valid_domain(value, &["media_player"]),
+            "device_class" => valid_domain(value, &["tv", "speaker", "receiver"]),
+            "volume_step" => value.as_i64().is_some_and(|n| (-100..=100).contains(&n)) || value.as_str().is_some_and(|s| matches!(s, "up" | "down")),
+            "is_volume_muted" => value.is_boolean(),
             "brightness" | "volume_level" => value.as_f64().is_some_and(|n| (0.0..=100.0).contains(&n)),
             "temperature" if name == "HassClimateSetTemperature" => value.as_f64().is_some_and(|n| (5.0..=30.0).contains(&n)),
             "temperature" | "hours" | "minutes" | "seconds" => value.as_u64().is_some_and(|n| n <= 86400),
@@ -511,6 +525,53 @@ mod tests {
         assert!(!guard_home_assistant_mcp("https://example.com/api/mcp-other", None));
         assert!(guard_home_assistant_mcp("https://EXAMPLE.com:443/other", Some("https://example.com")));
         assert!(!guard_home_assistant_mcp("https://example.com/other", Some("https://elsewhere.com")));
+    }
+
+    #[test]
+    fn action_policy_real_connector_names() {
+        use serde_json::json;
+        for (name, args, expected) in [
+            ("homeassistant__GetLiveContext", json!({"name":"lamp","domain":"light","area":"room"}), Decision::Read),
+            ("todo__get_items", json!({"todo_list":"list","status":"needs_action"}), Decision::Read),
+            ("llm__GetDateTime", json!({}), Decision::Read),
+            ("todo__HassListAddItem", json!({"item":"milk","name":"list"}), Decision::Everyday),
+            ("todo__HassListCompleteItem", json!({"item":"milk"}), Decision::Hold),
+            ("todo__HassListRemoveItem", json!({"item":"milk"}), Decision::Hold),
+            ("intent__HassTurnOn", json!({"name":"lamp","domain":"light"}), Decision::Everyday),
+            ("intent__HassTurnOff", json!({"domain":"scene"}), Decision::Everyday),
+            ("assist_satellite__HassBroadcast", json!({"message":"hello"}), Decision::Hold),
+            ("intent__HassCancelAllTimers", json!({"area":"room"}), Decision::Hold),
+            ("media_player__HassMediaUnpause", json!({"device_class":"tv"}), Decision::Everyday),
+            ("media_player__HassMediaPause", json!({"device_class":["speaker","receiver"]}), Decision::Everyday),
+            ("media_player__HassMediaNext", json!({}), Decision::Everyday),
+            ("media_player__HassMediaPrevious", json!({}), Decision::Everyday),
+            ("media_player__HassSetVolume", json!({"volume_level":50}), Decision::Everyday),
+            ("media_player__HassSetVolumeRelative", json!({"volume_step":"up"}), Decision::Everyday),
+            ("media_player__HassMediaPlayerMute", json!({"is_volume_muted":true}), Decision::Everyday),
+            ("media_player__HassMediaPlayerUnmute", json!({"is_volume_muted":false}), Decision::Everyday),
+            ("light__HassLightSet", json!({}), Decision::Everyday),
+            ("climate__HassClimateSetTemperature", json!({"temperature":20}), Decision::Everyday),
+            ("media_player__HassMediaSearchAndPlay", json!({"search_query":"song","media_class":"music"}), Decision::Everyday),
+            ("shopping_list__HassShoppingListAddItem", json!({"item":"milk"}), Decision::Everyday),
+            ("weather__HassGetWeather", json!({}), Decision::Read),
+            ("intent__HassGetState", json!({}), Decision::Read),
+            ("intent__HassTimerStatus", json!({}), Decision::Read),
+            ("intent__HassStartTimer", json!({}), Decision::Everyday),
+            ("intent__HassIncreaseTimer", json!({}), Decision::Everyday),
+            ("intent__HassDecreaseTimer", json!({}), Decision::Everyday),
+            ("intent__HassPauseTimer", json!({}), Decision::Everyday),
+            ("intent__HassUnpauseTimer", json!({}), Decision::Everyday),
+            ("intent__HassCancelTimer", json!({}), Decision::Everyday),
+        ] { assert_eq!(classify_home_assistant_tool(name, &args), expected, "{name}"); }
+        for name in ["script__x", "evil__HassTurnOn", "intent__intent__HassTurnOff", "Intent__HassTurnOff", "script__HassGetState"] {
+            assert_eq!(classify_home_assistant_tool(name, &json!({"domain":"light"})), Decision::Hold, "{name}");
+        }
+        for args in [json!({}), json!({"domain":"automation"}), json!({"domain":"cover"}), json!({"domain":"light","device_class":"tv"})] {
+            for name in ["intent__HassTurnOn", "intent__HassTurnOff"] { assert_eq!(classify_home_assistant_tool(name, &args), Decision::Hold, "{name} {args}"); }
+        }
+        for value in [json!(-100), json!(100), json!("up"), json!("down")] { assert_eq!(classify_home_assistant_tool("media_player__HassSetVolumeRelative", &json!({"volume_step":value})), Decision::Everyday); }
+        for args in [json!({}), json!({"volume_step":-101}), json!({"volume_step":101}), json!({"volume_step":1.5}), json!({"volume_step":"left"})] { assert_eq!(classify_home_assistant_tool("media_player__HassSetVolumeRelative", &args), Decision::Hold); }
+        for args in [json!({"device_class":"cover"}), json!({"device_class":["tv","cover"]}), json!({"is_volume_muted":"true"})] { assert_eq!(classify_home_assistant_tool("media_player__HassMediaPlayerMute", &args), Decision::Hold); }
     }
 
     #[test]

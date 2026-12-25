@@ -86,8 +86,13 @@ fn unique_json(bytes: &[u8]) -> Option<serde_json::Value> {
     serde_json::from_slice::<Unique>(bytes).ok().map(|value| value.0)
 }
 
-fn blocked_call(id: &serde_json::Value) -> Response<ProxyBody> {
-    let body = serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"isError":true,"content":[{"type":"text","text":"Esta acción necesita la aprobación del usuario y NO se ha hecho. Pídela con la herramienta http_request de Nova al servicio de Home Assistant con su entity_id: quedará pendiente en el móvil y en el PC. No busques otra vía."}]}}).to_string();
+fn blocked_call(id: &serde_json::Value, name: &str, args: &serde_json::Value) -> Response<ProxyBody> {
+    let hint = if matches!(name, "HassTurnOn" | "HassTurnOff" | "intent__HassTurnOn" | "intent__HassTurnOff")
+        && crate::services::action_policy::classify_home_assistant_tool(name, &serde_json::json!({"domain":args.get("domain")})) == crate::services::action_policy::Decision::Hold {
+        " Si es una luz, una escena o un reproductor, repite la llamada indicando domain."
+    } else { "" };
+    let text = format!("Esta acción necesita la aprobación del usuario y NO se ha hecho. Pídela con la herramienta http_request de Nova al servicio de Home Assistant con su entity_id: quedará pendiente en el móvil y en el PC. No busques otra vía.{hint}");
+    let body = serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"isError":true,"content":[{"type":"text","text":text}]}}).to_string();
     Response::builder().status(StatusCode::OK).header(hyper::header::CONTENT_TYPE, "application/json").body(Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed_unsync()).unwrap()
 }
 
@@ -158,7 +163,7 @@ async fn handle_inner(req: Request<Incoming>, ctx: Arc<Ctx>) -> Response<ProxyBo
                 if crate::services::action_policy::classify_home_assistant_tool(name, args) == crate::services::action_policy::Decision::Hold {
                     let safe = (!name.is_empty() && name.len() <= 200 && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')).then_some(name);
                     if let Some(audit) = &upstream.audit_blocked { audit(safe); }
-                    return blocked_call(object.get("id").unwrap_or(&serde_json::Value::Null));
+                    return blocked_call(object.get("id").unwrap_or(&serde_json::Value::Null), name, args);
                 }
             }
             Some(serde_json::Value::String(method)) if method.starts_with("notifications/") || matches!(method.as_str(), "initialize" | "ping" | "tools/list" | "resources/list" | "resources/templates/list" | "resources/read" | "prompts/list" | "prompts/get" | "logging/setLevel" | "completion/complete") => (),
@@ -292,6 +297,7 @@ mod tests {
         let mut req = format!("POST /mcp/a HTTP/1.1\r\nHost: local\r\nX-Nova-Proxy-Token: token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).into_bytes(); req.extend(body);
         let response = raw_request(addr, &req).await;
         assert!(response.contains("Esta acción necesita la aprobación"), "{response}");
+        assert!(response.contains("Si es una luz, una escena o un reproductor, repite la llamada indicando domain."), "{response}");
         assert_eq!(&*calls.lock().unwrap(), &["HassTurnOff"]);
         assert!(!remote.await.unwrap());
         stop.send(true).unwrap(); server.await.unwrap();
