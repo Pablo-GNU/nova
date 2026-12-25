@@ -10,6 +10,7 @@
 #include "audio_test.h"
 #include "clock.h"
 #include "identity_store.h"
+#include "nova_service.h"
 #include "nova/identity.h"
 #include "panel.h"
 #include "pair_alloc.h"
@@ -21,6 +22,7 @@
 #include "ui/idle_view.h"
 #include "ui/record.h"
 #include "ui/voice_view.h"
+#include "ui/voice_status.h"
 #include "ui/net_policy.h"
 #include "ui/pair_view.h"
 #include "ui/screen_policy.h"
@@ -29,6 +31,7 @@
 
 static const char *TAG = "terminal";
 static int boot_available;
+static int service_started;
 
 typedef enum { PRESS_NONE, PRESS_WIFI } pressed_button;
 typedef struct {
@@ -51,6 +54,15 @@ typedef struct {
     int boot_down;
     int boot_latched;
     uint64_t boot_at_ms;
+    int test_waiting;
+    int test_owns_pause;
+    uint64_t test_wait_at;
+    audio_test_state test_state;
+    nova_service_info voice_info;
+    voice_status voice_status;
+    int voice_seen;
+    uint64_t notice_at;
+    int notice_hidden;
 } app_state;
 
 static void wipe(void *data, size_t size)
@@ -62,6 +74,9 @@ static void wipe(void *data, size_t size)
 static void set_network(app_state *app, int up, uint32_t ip, uint64_t now)
 {
     uint32_t generation = pair_service_network(up, ip);
+    if (service_started) {
+        nova_service_network(up);
+    }
     screen_policy_network(&app->screen, up, generation);
     if (up) app->network_started_ms = now;
     else memset(&app->pairing, 0, sizeof app->pairing);
@@ -104,6 +119,9 @@ static void dispatch(app_state *app, wifi_action *action, uint64_t now)
 
 static void open_setup(app_state *app, uint64_t now)
 {
+    if (service_started && app->voice_info.voice_state == NOVA_VOICE_LISTENING) {
+        nova_service_press();
+    }
     if (app->policy.state == NET_CONNECTING) wifi_driver_stop();
     net_policy_open_setup(&app->policy);
     wifi_setup_init(&app->setup);
@@ -158,7 +176,12 @@ static void pairing_event(app_state *app, const pair_event *event, uint64_t now)
     if (screen_policy_event(&app->screen, state, event->paired_in_boot,
                             event->generation, now)) {
         app->pairing = *event;
-        if (event->state == PAIR_EVENT_BOUND) app->bound = 1;
+        if (event->state == PAIR_EVENT_BOUND && !app->bound) {
+            app->bound = 1;
+            if (service_started) {
+                nova_service_bound(1);
+            }
+        }
     }
 }
 
@@ -173,7 +196,7 @@ static void handle_pair_button(app_state *app, pair_button button, uint64_t now)
 
 static int test_visible(const app_state *app)
 {
-    return audio_test_status() != AUDIO_TEST_IDLE && !app->test_hidden;
+    return app->test_state != AUDIO_TEST_IDLE && !app->test_hidden;
 }
 
 static int voice_visible(const app_state *app, screen_choice screen)
@@ -183,20 +206,23 @@ static int voice_visible(const app_state *app, screen_choice screen)
     return voice_view_visible(app->bound, screen == SCREEN_IDLE, preparing, test_visible(app));
 }
 
-static voice_screen current_voice_screen(void)
+static voice_screen current_voice_screen(const app_state *app)
 {
-    switch (audio_test_status()) {
-    case AUDIO_TEST_LISTENING: return VOICE_LISTENING;
-    case AUDIO_TEST_SPEAKING: return VOICE_SPEAKING;
-    case AUDIO_TEST_ERROR: return VOICE_ERROR;
-    default: return VOICE_OFFLINE;
+    if (test_visible(app)) {
+        switch (app->test_state) {
+        case AUDIO_TEST_LISTENING: return VOICE_LISTENING;
+        case AUDIO_TEST_SPEAKING: return VOICE_SPEAKING;
+        case AUDIO_TEST_ERROR: return VOICE_ERROR;
+        default: break;
+        }
     }
+    return app->voice_status.screen;
 }
 
 static void handle_voice_button(app_state *app, voice_button button, uint64_t now)
 {
     if (button == VOICE_BUTTON_WIFI) {
-        if (audio_test_status() != AUDIO_TEST_IDLE) app->test_hidden = 1;
+        if (app->test_state != AUDIO_TEST_IDLE) app->test_hidden = 1;
         open_setup(app, now);
     } else if (button == VOICE_BUTTON_MINUS) {
         unsigned previous = app->volume;
@@ -215,7 +241,11 @@ static void handle_voice_button(app_state *app, voice_button button, uint64_t no
             app->volume_dirty = 1;
         }
     } else if (button == VOICE_BUTTON_ACTION) {
-        audio_test_cancel();
+        if (test_visible(app)) {
+            audio_test_cancel();
+        } else if (service_started && app->voice_status.accepts_press) {
+            nova_service_press();
+        }
     }
 }
 
@@ -223,7 +253,7 @@ static void handle_touch(app_state *app, wifi_touch_phase phase, int x, int y, u
 {
     screen_choice screen = screen_policy_choose(&app->screen, app->setup_visible, now);
     if (voice_visible(app, screen)) {
-        voice_screen voice = current_voice_screen();
+        voice_screen voice = current_voice_screen(app);
         if (phase == WIFI_DOWN) voice_touch_down(&app->voice_touch_state, voice, x, y);
         else if (phase == WIFI_UP) {
             voice_button button = voice_touch_up(&app->voice_touch_state, voice, x, y);
@@ -265,11 +295,18 @@ static void draw_screen(ui_canvas *canvas, const app_state *app, uint64_t now, u
     screen_choice screen = screen_policy_choose(&app->screen, app->setup_visible, now);
     if (voice_visible(app, screen)) {
         voice_view view = {0};
-        view.screen = test_visible(app) ? current_voice_screen() : VOICE_OFFLINE;
+        view.screen = current_voice_screen(app);
         view.level = audio_level();
         view.volume = app->volume;
-        view.excerpt = "Reproduciendo la grabación de prueba";
-        view.error = "No se pudo iniciar el audio. Inténtalo de nuevo.";
+        if (test_visible(app)) {
+            view.excerpt = "Reproduciendo la grabación de prueba";
+            view.error = "No se pudo iniciar el audio. Inténtalo de nuevo.";
+        } else {
+            view.excerpt = app->voice_info.reply[0] ? app->voice_info.reply :
+                app->voice_info.transcript;
+            view.notice = app->voice_status.text;
+            view.error = app->voice_status.text;
+        }
         voice_view_draw(canvas, &view);
     } else if (screen == SCREEN_WIFI) {
         wifi_view_draw(canvas, &app->setup, tick);
@@ -326,6 +363,9 @@ static void initialize_app(app_state *app, uint64_t now)
     (void)store_load_volume(&app->volume);
     audio_set_volume(app->volume);
     app->bound = bound_at_boot();
+    if (service_started) {
+        nova_service_bound(app->bound);
+    }
     wifi_credentials saved = {0};
     int have_saved = store_load(&saved);
     net_policy_init(&app->policy, have_saved ? &saved : NULL);
@@ -356,11 +396,76 @@ static int update_boot_button(app_state *app, uint64_t now)
         app->boot_at_ms = now;
     } else if (!app->boot_latched && now - app->boot_at_ms >= 2000) {
         app->boot_latched = 1;
+        if (app->test_state != AUDIO_TEST_IDLE || app->test_waiting) {
+            return 0;
+        }
         app->test_hidden = 0;
-        (void)audio_test_start();
+        if (service_started) {
+            nova_service_pause(1);
+            app->test_waiting = 1;
+            app->test_owns_pause = 1;
+            app->test_wait_at = now;
+        } else {
+            (void)audio_test_start();
+        }
         return 1;
     }
     return 0;
+}
+
+static int update_voice(app_state *app, uint64_t now)
+{
+    int dirty = 0;
+    if (!service_started) {
+        app->voice_status = (voice_status){VOICE_OFFLINE, 0, "Audio no disponible"};
+        return 0;
+    }
+    uint32_t previous = app->voice_info.change;
+    nova_service_get(&app->voice_info);
+    if (!app->voice_seen || previous != app->voice_info.change) {
+        app->voice_seen = 1;
+        app->notice_at = now;
+        app->notice_hidden = 0;
+        dirty = 1;
+    }
+    app->voice_status = voice_status_map(app->voice_info.link_state, app->voice_info.link_reason,
+        app->voice_info.voice_state, app->voice_info.voice_reason,
+        app->voice_info.transcript[0] != 0, app->voice_info.reply[0] != 0);
+    int temporary = app->voice_info.link_state == NOVA_LINK_CONNECTED &&
+        app->voice_info.voice_state == NOVA_VOICE_IDLE &&
+        (app->voice_info.voice_reason == NOVA_VOICE_REASON_NOTHING_HEARD ||
+         app->voice_status.screen == VOICE_ERROR);
+    if (temporary && now - app->notice_at >= 4000) {
+        if (!app->notice_hidden) {
+            app->notice_hidden = 1;
+            dirty = 1;
+        }
+        app->voice_status = (voice_status){VOICE_IDLE, 1, NULL};
+    }
+    return dirty;
+}
+
+static void update_test_pause(app_state *app, uint64_t now)
+{
+    if (app->test_waiting) {
+        if (now - app->test_wait_at >= 3000) {
+            nova_service_pause(0);
+            app->test_waiting = 0;
+            app->test_owns_pause = 0;
+            ESP_LOGW(TAG, "Audio test pause timed out");
+        } else if (nova_service_paused()) {
+            app->test_waiting = 0;
+            if (!audio_test_start()) {
+                nova_service_pause(0);
+                app->test_owns_pause = 0;
+                ESP_LOGW(TAG, "Audio test could not start");
+            }
+        }
+    } else if (app->test_owns_pause &&
+               (app->test_state == AUDIO_TEST_IDLE || app->test_state == AUDIO_TEST_ERROR)) {
+        nova_service_pause(0);
+        app->test_owns_pause = 0;
+    }
 }
 
 static void ui_task(void *arg)
@@ -389,6 +494,8 @@ static void ui_task(void *arg)
     for (;;) {
         int64_t now_us = esp_timer_get_time();
         uint64_t now = (uint64_t)now_us / 1000;
+        app.test_state = audio_test_status();
+        if (update_voice(&app, now)) dirty = 1;
         net_event network;
         while (wifi_driver_poll(&network)) {
             network_event(&app, &network, now);
@@ -414,11 +521,12 @@ static void ui_task(void *arg)
             last_y = y;
         }
         if (update_boot_button(&app, now)) dirty = 1;
+        update_test_pause(&app, now);
         if (app.volume_dirty && now - app.volume_changed_ms >= 1000) {
             if (store_save_volume(app.volume)) app.volume_dirty = 0;
             else app.volume_changed_ms = now;
         }
-        audio_test_state test = audio_test_status();
+        audio_test_state test = app.test_state;
         if (test != last_test) {
             dirty = 1;
             if (test == AUDIO_TEST_ERROR) error_at = now;
@@ -432,7 +540,8 @@ static void ui_task(void *arg)
         if (now_us - animation_at >= 125000) {
             animation_at = now_us;
             tick++;
-            if ((test == AUDIO_TEST_LISTENING && test_visible(&app)) ||
+            if ((current_voice_screen(&app) == VOICE_LISTENING &&
+                 voice_visible(&app, current)) ||
                 (current == SCREEN_WIFI && (app.setup.screen == WIFI_SEARCHING ||
                                              app.setup.screen == WIFI_CONNECTING)) ||
                 (current == SCREEN_PAIR &&
@@ -470,7 +579,13 @@ void app_main(void)
     ESP_ERROR_CHECK(pair_alloc_init() == 0 ? ESP_OK : ESP_FAIL);
     ESP_ERROR_CHECK(pair_service_init());
     ESP_ERROR_CHECK(wifi_driver_init());
-    if (audio_init() != ESP_OK) ESP_LOGW(TAG, "Audio unavailable");
+    if (audio_init() != ESP_OK) {
+        ESP_LOGW(TAG, "Audio unavailable");
+    } else if (nova_service_init() == ESP_OK) {
+        service_started = 1;
+    } else {
+        ESP_LOGW(TAG, "Nova service unavailable");
+    }
     if (xTaskCreate(ui_task, "ui", 12288, NULL, 5, NULL) != pdPASS) {
         ESP_LOGE(TAG, "Cannot start UI task");
     }

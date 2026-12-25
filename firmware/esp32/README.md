@@ -1,5 +1,19 @@
 # ESP32 portable protocol (in progress)
 
+## Board voice controls
+
+Once paired and connected, touch **Hablar** to start a voice turn. The screen shows
+idle, listening, thinking, speaking, offline or an error. Touch **Cancelar** while
+listening or thinking to stop the turn, or **Parar** while Nova is speaking to
+interrupt it. The Wi-Fi button remains available; opening Wi-Fi setup cancels an
+active listen. The screen shows the reply, or the transcript if no reply is available.
+
+Hold BOOT for two seconds to run the local sound test. The voice service first releases
+the audio hardware; the test records and plays back a short sample. It can be cancelled
+from the screen. The voice service resumes after the test or an error.
+
+This voice and sound-test integration has **not yet been verified on real hardware**.
+
 The C11 frame codec, message builders, parser and bounded chunk reader are in
 `components/nova`. Builders use caller-owned buffers; capacities include the
 terminating NUL and returned lengths exclude it. ULIDs use caller entropy.
@@ -29,8 +43,9 @@ caller-supplied time, and requires TLS 1.3, ML-KEM-1024 and TLS_AES_256_GCM_SHA3
 The caller initializes wolfSSL, keeps the transport alive until the session is freed,
 and wipes its own private-key buffer when finished. The session owns wolfSSL's
 private-key copy and frees it through wolfSSL's zeroing key cleanup. The ESP32 build
-uses `SINGLE_THREADED`: one task must own **all** wolfSSL operations, including pairing
-and every session; separate sessions do not make concurrent calls safe. The session
+uses `SINGLE_THREADED`: only one task may use wolfSSL at a time, including pairing
+and every session. The board serializes these operations through `crypto_lock`;
+separate sessions do not make concurrent calls safe. The session
 API handles the WebSocket upgrade, bounded messages and control frames. Incremental
 sends permit a caller to bound each wait and incoming frame activity can be observed.
 `nova/link.h` is an **incomplete experimental** session-policy layer: it covers local
