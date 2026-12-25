@@ -4,7 +4,7 @@
 #include <string.h>
 
 /* A preflight depth bound prevents cJSON recursing on untrusted deep input. */
-static int preflight(const char *s, size_t n) {
+static int preflight(const char *s, size_t n, unsigned max_depth) {
     unsigned depth = 0; int string = 0, escape = 0;
     for (size_t i = 0; i < n; ++i) {
         unsigned char c = (unsigned char)s[i];
@@ -14,7 +14,7 @@ static int preflight(const char *s, size_t n) {
             else if (c == '\\') escape = 1;
             else if (c == '"') string = 0;
         } else if (c == '"') string = 1;
-        else if (c == '[' || c == '{') { if (++depth > 32) return -1; }
+        else if (c == '[' || c == '{') { if (++depth > max_depth) return -1; }
         else if (c == ']' || c == '}') { if (!depth) return -1; --depth; }
     }
     return string || depth ? -1 : 0;
@@ -88,15 +88,16 @@ static int scan_string(const char *s, size_t n, size_t *i) {
     }
     return -1;
 }
-static int strict_json(const char *s, size_t n, cJSON *root) {
-    scan_frame stack[33]; size_t depth=0, i=0; cJSON *value=root; int expect=1;
+static int strict_json(const char *s, size_t n, cJSON *root, unsigned max_depth,
+    scan_frame *stack) {
+    size_t depth=0, i=0; cJSON *value=root; int expect=1;
     for (;;) {
         ws(s,n,&i);
         if (expect) {
             if (i>=n || !value) return -1;
             char c=s[i];
             if (c=='{' || c=='[') {
-                if (depth>=32 || (c=='{' ? !cJSON_IsObject(value) : !cJSON_IsArray(value))) return -1;
+                if (depth>=max_depth || (c=='{' ? !cJSON_IsObject(value) : !cJSON_IsArray(value))) return -1;
                 ++i; stack[depth++]=(scan_frame){value,value->child,0}; expect=0; continue;
             }
             if (c=='"') { int r=scan_string(s,n,&i); if (!cJSON_IsString(value) || r<0) return -1; if (r) value->type |= NOVA_EMBEDDED_NUL; }
@@ -139,20 +140,38 @@ static int duplicates(const cJSON *o) {
     }
     return 0;
 }
-cJSON *nova_json_parse_object(const char *json, size_t len)
+cJSON *nova_json_parse_object_depth(const char *json, size_t len, unsigned max_depth)
 {
     const char *end;
     cJSON *root;
-    if (!json || !len || preflight(json, len)) return NULL;
+    scan_frame local_stack[33];
+    scan_frame *stack = local_stack;
+    int bad;
+    if (!json || !len || max_depth == 0 || max_depth > 128 ||
+        preflight(json, len, max_depth)) return NULL;
     root = cJSON_ParseWithLengthOpts(json, len, &end, 0);
     if (!root) return NULL;
+    if (max_depth > 32) {
+        stack = cJSON_malloc((max_depth + 1) * sizeof(*stack));
+        if (!stack) {
+            cJSON_Delete(root);
+            return NULL;
+        }
+    }
     while ((size_t)(end - json) < len &&
         (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) ++end;
-    if ((size_t)(end - json) != len || strict_json(json, len, root) || duplicates(root)) {
+    bad = (size_t)(end - json) != len ||
+        strict_json(json, len, root, max_depth, stack) || duplicates(root);
+    if (stack != local_stack) cJSON_free(stack);
+    if (bad) {
         cJSON_Delete(root);
         return NULL;
     }
     return root;
+}
+cJSON *nova_json_parse_object(const char *json, size_t len)
+{
+    return nova_json_parse_object_depth(json, len, 32);
 }
 static const cJSON *field(const cJSON *o, const char *key) { return cJSON_GetObjectItemCaseSensitive(o, key); }
 static int u64(const cJSON *v, uint64_t max, uint64_t *out) {
