@@ -13,19 +13,18 @@ typedef struct {
 } screen_text;
 
 static const screen_text texts[] = {
-    {"NOVA · EN CASA", "10:24", "Lunes, 18 de marzo", "Hablar"},
-    {"ESCUCHANDO", "Te escucho", "«Enciende las luces de casa»", "Cancelar"},
+    {"NOVA · EN CASA", "--:--", "", "Hablar"},
+    {"ESCUCHANDO", "Te escucho", "Habla cuando quieras.", "Cancelar"},
     {"", "···", "Pensando", "Cancelar"},
-    {"HABLANDO", "Hoy hace buen día", "Habrá sol y 22 grados.", "Parar"},
+    {"HABLANDO", "", "···", "Parar"},
     {"SEGUIMIENTO", "Te sigo escuchando", "Puedes continuar.", "Cancelar"},
-    {"AVISO HABLADO", "¡Un recordatorio!", "Añade leche a la lista de la compra.", "Parar"},
+    {"AVISO", "", "···", "Parar"},
     {"ESPERANDO APROBACIÓN", "Esperando aprobación",
      "Necesito que lo aprueben en el móvil o en el PC.", "Cancelar"},
     {"MICRÓFONO SILENCIADO", "Micrófono apagado", "Actívalo para hablar.", "Activar micrófono"},
     {"SIN CONEXIÓN", "Sin conexión", "Estoy intentando volver.", "Revisar Wi-Fi"},
-    {"ERROR", "Algo ha fallado", "No pude iniciar el micrófono. Inténtalo de nuevo.",
-     "Hablar"},
-    {"", "02:16", "", ""}
+    {"ERROR", "Algo ha fallado", "Inténtalo de nuevo.", "Hablar"},
+    {"", "--:--", "", ""}
 };
 
 static int long_reply(const comic_view *v)
@@ -33,7 +32,7 @@ static int long_reply(const comic_view *v)
     if (!v || !v->body || (v->screen != COMIC_SPEAKING && v->screen != COMIC_NOTICE)) {
         return 0;
     }
-    return comic_text_page(&comic_font_body, v->body, 260, 2, 0, NULL, NULL) > 1;
+    return comic_text_page(&comic_font_body, v->body, 260, 3, 0, NULL, NULL) > 1;
 }
 
 int comic_view_pages(const comic_view *v)
@@ -41,7 +40,7 @@ int comic_view_pages(const comic_view *v)
     if (!long_reply(v)) {
         return 1;
     }
-    int pages = comic_text_page(&comic_font_body, v->body, 260, 4, 0, NULL, NULL);
+    int pages = comic_text_page(&comic_font_body, v->body, 260, 3, 0, NULL, NULL);
     return pages > 0 ? pages : 1;
 }
 
@@ -197,6 +196,9 @@ void comic_view_draw(ui_canvas *c, const comic_view *v, uint64_t now_ms)
     const screen_text *s = &texts[v->screen];
     const char *title = v->title ? v->title : s->title;
     const char *body = v->body ? v->body : s->body;
+    if ((v->screen == COMIC_SPEAKING || v->screen == COMIC_NOTICE) && !*body) {
+        body = s->body;
+    }
     if (v->screen == COMIC_NIGHT) {
         ui_rect(c, 0, 0, 320, 480, RGB(24, 24, 24));
         avatar(c, v, now_ms);
@@ -244,11 +246,12 @@ void comic_view_draw(ui_canvas *c, const comic_view *v, uint64_t now_ms)
         comic_bubble(c, t, 15, bubble_y, 290, bubble_h, 183,
                      v->screen == COMIC_APPROVAL);
         int pages = comic_view_pages(v);
-        if (long_reply(v)) {
+        if (v->screen == COMIC_SPEAKING || v->screen == COMIC_NOTICE) {
+            comic_text(c, 30, bubble_y + 15, 260, &comic_font_label, s->tag, t->ink);
             unsigned selected = v->page < 0 ? 0u : (unsigned)v->page;
             int page = (int)(((uint64_t)(selected % (unsigned)pages) +
                               (now_ms / 6000) % (unsigned)pages) % (unsigned)pages);
-            comic_text_page_draw(c, 30, bubble_y + 11, 260, 4, &comic_font_body,
+            comic_text_page_draw(c, 30, bubble_y + 31, 260, 3, &comic_font_body,
                                  body, page, t->ink);
             if (pages > 1) {
                 char label[32];
@@ -260,8 +263,8 @@ void comic_view_draw(ui_canvas *c, const comic_view *v, uint64_t now_ms)
         } else {
             comic_text(c, 30, bubble_y + 15, 260, &comic_font_label, s->tag, t->ink);
         }
-        if (long_reply(v)) {
-            /* The reply uses the whole bubble instead of the title layout. */
+        if (v->screen == COMIC_SPEAKING || v->screen == COMIC_NOTICE) {
+            /* Reply text was drawn above. */
         } else if (v->screen == COMIC_IDLE) {
             comic_text(c, 30, bubble_y + 19, 270, &comic_font_clock,
                        v->time ? v->time : title, t->ink);

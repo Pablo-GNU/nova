@@ -45,6 +45,7 @@ test: build/test_comic_ellipse build/test_comic_pixels build/test_settings_view 
 	./build/test_comic_pixels
 	./build/test_settings_view
 	./build/test_comic_view
+	python3 -I test_no_mock_text.py
 	./build/test_comic_draw
 	./build/test_boot_button
 	./build/test_voice_view

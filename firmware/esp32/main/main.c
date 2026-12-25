@@ -303,8 +303,9 @@ static comic_view current_comic_view(const app_state *app, uint64_t now)
     view.gentleman = app->gentleman;
     view.muted = app->muted;
     view.body = status.body;
-    view.time = app->clock_text;
-    view.date = status.screen == COMIC_IDLE && status.body ? status.body : app->date_text;
+    view.time = app->clock_valid ? app->clock_text : NULL;
+    view.date = status.screen == COMIC_IDLE && status.body ? status.body :
+        (app->clock_valid ? app->date_text : NULL);
     view.volume = app->volume;
     view.level = (app->voice_info.level * 3 + 99) / 100;
     view.page = app->page;
@@ -312,7 +313,7 @@ static comic_view current_comic_view(const app_state *app, uint64_t now)
     if (status.screen == COMIC_SPEAKING) {
         view.body = app->reply[0] ? app->reply : "";
     } else if (status.screen == COMIC_LISTENING || status.screen == COMIC_FOLLOW_UP) {
-        view.body = app->transcript;
+        view.body = app->transcript[0] ? app->transcript : NULL;
     }
     return view;
 }

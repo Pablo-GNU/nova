@@ -14,7 +14,7 @@ def chunk(tag, data):
 def main():
     data = subprocess.run(["build/comic_shots"], check=True, stdout=subprocess.PIPE).stdout
     frame_size = 320 * 480 * 3
-    if len(data) != 34 * frame_size:
+    if len(data) != 40 * frame_size:
         raise ValueError("unexpected comic image size")
     width = 1280
     height = 2880
@@ -54,6 +54,21 @@ def main():
            chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
            chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
     path = pathlib.Path("build/comic-frames.png")
+    path.write_bytes(png)
+    print(path)
+    width = 1920
+    height = 480
+    rows = []
+    for row in range(height):
+        pixels = bytearray()
+        for col in range(6):
+            offset = (34 + col) * frame_size + row * 960
+            pixels.extend(data[offset:offset + 960])
+        rows.append(b"\0" + pixels)
+    png = (b"\x89PNG\r\n\x1a\n" +
+           chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+    path = pathlib.Path("build/speaking-fixed.png")
     path.write_bytes(png)
     print(path)
 

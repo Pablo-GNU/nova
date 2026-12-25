@@ -189,8 +189,39 @@ static void animation_guard_test(void)
     }
 }
 
+static void empty_defaults_test(void)
+{
+    static uint16_t actual[320 * 480];
+    static uint16_t expected[320 * 480];
+    ui_canvas a;
+    ui_canvas b;
+    ui_canvas_init(&a, actual);
+    ui_canvas_init(&b, expected);
+    for (int screen = COMIC_IDLE; screen <= COMIC_NIGHT; screen++) {
+        comic_view empty = {0};
+        comic_view explicit = {0};
+        empty.screen = (comic_screen)screen;
+        explicit.screen = empty.screen;
+        if (screen == COMIC_IDLE || screen == COMIC_NIGHT) {
+            explicit.time = "--:--";
+            explicit.date = "";
+        } else if (screen == COMIC_LISTENING) {
+            explicit.title = "Te escucho";
+            explicit.body = "Habla cuando quieras.";
+        } else if (screen == COMIC_SPEAKING || screen == COMIC_NOTICE) {
+            explicit.body = "···";
+        } else if (screen == COMIC_ERROR) {
+            explicit.body = "Inténtalo de nuevo.";
+        }
+        comic_view_draw(&a, &empty, 0);
+        comic_view_draw(&b, &explicit, 0);
+        assert(memcmp(actual, expected, sizeof(actual)) == 0);
+    }
+}
+
 int main(void)
 {
+    empty_defaults_test();
     pages_and_hits();
     paging_draw_test();
     animation_test();
