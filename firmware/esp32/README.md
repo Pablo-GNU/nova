@@ -6,6 +6,10 @@ The wake engine uses [esp-tflite-micro](https://github.com/espressif/esp-tflite-
 `01a078669fa1d11576e79046a7fd14e7aba1f8dd`, Apache-2.0). Place the sources under
 `target/wake/vendor` or set `NOVA_WAKE_VENDOR` to their parent directory.
 
+Build the synthetic wake measurement with `NOVA_WAKE_SELFTEST=ON bash
+firmware/esp32/build.sh`. The task logs feature and inference timings, reference
+agreement and memory use; it does not record audio. A normal build omits it.
+
 ## Automatic certificate renewal
 
 The device renews its certificate automatically 20 days before expiry. The previous

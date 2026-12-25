@@ -18,9 +18,13 @@ set(frontend_sources
     ${frontend_dir}/pcan_gain_control_util.cc
     ${frontend_dir}/window.cc
     ${frontend_dir}/window_util.cc)
-idf_component_register(SRCS decide.c features.c model.cc ${frontend_sources}
+set(wake_sources decide.c features.c model.cc ${frontend_sources})
+if(NOVA_WAKE_SELFTEST)
+    list(APPEND wake_sources selftest.c selftest_audio.c)
+endif()
+idf_component_register(SRCS ${wake_sources}
     INCLUDE_DIRS include frontend frontend/kissfft
-    REQUIRES esp-tflite-micro esp-nn esp_psram
+    REQUIRES esp-tflite-micro esp-nn esp_psram esp_timer
     EMBED_FILES model/wake.tflite)
 target_compile_options(${COMPONENT_LIB} PRIVATE -Werror)
 target_compile_definitions(${COMPONENT_LIB} PRIVATE FIXED_POINT=16)

@@ -893,18 +893,7 @@ static void ui_task(void *arg)
 }
 
 #if NOVA_WAKE_SELFTEST
-#include "nova_wake_model.h"
-
-static void wake_selftest_task(void *arg)
-{
-    (void)arg;
-    nova_wake_model *model = nova_wake_model_create();
-    if (model) {
-        ESP_LOGI(TAG, "wake selftest: arena=%u", (unsigned)nova_wake_model_arena_used(model));
-        nova_wake_model_destroy(model);
-    }
-    vTaskDelete(NULL);
-}
+#include "nova_wake_selftest.h"
 #endif
 
 void app_main(void)
@@ -933,9 +922,6 @@ void app_main(void)
         ESP_LOGE(TAG, "Cannot start UI task");
     }
 #if NOVA_WAKE_SELFTEST
-    if (xTaskCreatePinnedToCore(wake_selftest_task, "wake selftest", 8192, NULL, 4, NULL, 1) !=
-        pdPASS) {
-        ESP_LOGE(TAG, "Cannot start wake selftest");
-    }
+    nova_wake_selftest_start();
 #endif
 }
