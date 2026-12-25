@@ -93,10 +93,19 @@ pub async fn ask_with_images(
     } else if message.is_empty() || !(1..=1800).contains(&timeout) {
         Err(error("invalid", "invalid message or timeout_secs".into()))
     } else if let Some(client) = client {
+        let origin = match actor {
+            Actor::Operator => crate::services::turn_origin::TurnOrigin { actor_id: "operator".into(), trusted: true },
+            Actor::Control(id) => crate::services::turn_origin::TurnOrigin {
+                actor_id: id.clone(),
+                trusted: shared.lock().ok().is_some_and(|guard| crate::services::approvals::may_approve(&guard.0, id)),
+            },
+            _ => crate::services::turn_origin::TurnOrigin { actor_id: actor.as_audit(), trusted: false },
+        };
         let ask = client.ask_with_events(
             message,
             images,
             std::time::Duration::from_secs(timeout),
+            origin,
             move |event| {
                 let event = match event["type"].as_str() {
                     Some("tool_execution_start") => event["toolName"]
@@ -248,6 +257,35 @@ mod tests {
             tokio::sync::broadcast::channel(64).0,
             tokio::sync::mpsc::channel(256).0,
         )))
+    }
+
+    #[tokio::test]
+    async fn ask_origin_matches_actor_approval() {
+        let shared = shared();
+        {
+            use crate::storage::{Node, NodeStatus, Role};
+            let guard = shared.lock().unwrap();
+            guard.0.insert_node(&Node { id: "phone".into(), display_name: "phone".into(), parent_id: None, os: "android".into(), user: "user".into(), host: "host".into(), fingerprint: "phone".into(), role: Role::Control, status: NodeStatus::Online, bound_at: 1, last_seen: None, client_version: None, inventory_json: None }).unwrap();
+            guard.0.set_setting("approvals.device.phone", "1").unwrap();
+        }
+        for (actor, id, trusted) in [(Actor::Operator, "operator", true), (Actor::Control("phone".into()), "phone", true), (Actor::Control("terminal".into()), "terminal", false), (Actor::Mcp, "mcp", false)] {
+            let (stream, peer) = tokio::io::duplex(8192);
+            let (reader, writer) = tokio::io::split(stream);
+            let client = BrainClient::new(reader, writer);
+            let mut lines = BufReader::new(peer).lines();
+            let task = tokio::spawn({ let shared = shared.clone(); let client = client.clone(); async move {
+                let (events, _) = tokio::sync::mpsc::unbounded_channel();
+                let (_cancel, rx) = tokio::sync::oneshot::channel();
+                ask(&shared, Some(client), BrainStatus::Ready, &actor, "hello", None, events, rx).await
+            }});
+            let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(prompt["type"], "prompt");
+            assert_eq!(client.effective_origin().actor_id, id);
+            assert_eq!(client.effective_origin().trusted, trusted);
+            assert!(shared.try_lock().is_ok());
+            task.abort();
+            let _ = task.await;
+        }
     }
 
     #[tokio::test]

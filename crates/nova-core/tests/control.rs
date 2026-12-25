@@ -409,10 +409,29 @@ async fn desktop_stale_attention_is_resolved_on_restart() {
     restarted.shutdown().await;
 }
 
+async fn trusted_brain_turn(server: &serve::ServeHandle, dir: &std::path::Path) -> (tokio::task::JoinHandle<()>, tokio::io::ReadHalf<tokio::io::DuplexStream>, tokio::io::WriteHalf<tokio::io::DuplexStream>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (stream, peer) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+    let socket = dir.join("operator.sock");
+    let task = tokio::spawn(async move {
+        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+        stream.write_all(b"{\"id\":1,\"op\":\"brain.ask\",\"message\":\"fixture\"}\n").await.unwrap();
+        let mut line = String::new(); let _ = tokio::io::BufReader::new(stream).read_line(&mut line).await;
+    });
+    let (reader, writer) = tokio::io::split(peer);
+    let mut reader = tokio::io::BufReader::new(reader);
+    let mut line = String::new(); reader.read_line(&mut line).await.unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"], "prompt");
+    (task, reader.into_inner(), writer)
+}
+
 #[tokio::test]
 async fn brain_desktop_actor_and_label_cannot_impersonate_controller() {
     use serde_json::json;
     let (tmp, store, server, mut control, _node) = session_fixture_screen().await;
+    let _trusted = trusted_brain_turn(&server, &tmp.path().join("state")).await;
     let path = tmp.path().join("state/brain/ipc/operator.sock");
     let open = tokio::spawn(async move {
         desktop_call(&path, json!({"id":1,"op":"desktop","action":"open","node":"node", "actor":"operator", "actor_kind":"control", "caller":"control", "controller_label":"control", "controller":"control"})).await
@@ -607,6 +626,7 @@ async fn pending_action_refusal_expiry_revoke_and_server_error() {
 #[tokio::test]
 async fn node_cannot_approve_secret_proposal() {
     let (tmp,store,server,_control,mut node)=session_fixture().await; let dir=tmp.path().join("state");
+    let _trusted = trusted_brain_turn(&server, &dir).await;
     let vault=nova_core::secret_store::SecretStore::new(&store,&dir); vault.create("TOKEN","private-value",vec![],"test",1).unwrap();
     let proposal=desktop_call(&dir.join("brain/ipc/operator.sock"),serde_json::json!({"id":1,"op":"secret.propose","kind":"destination","secret":"TOKEN","destination":"https://example.com","purpose":"Acceso"})).await;
     let id=proposal["attention_id"].as_i64().unwrap();
@@ -619,6 +639,7 @@ async fn node_cannot_approve_secret_proposal() {
 #[tokio::test]
 async fn secret_proposal_control_creates_exact_remote_server() {
     let (tmp,store,server,mut control)=chat_fixture().await; let dir=tmp.path().join("state");
+    let _trusted = trusted_brain_turn(&server, &dir).await;
     let vault=nova_core::secret_store::SecretStore::new(&store,&dir);
     vault.create("TOKEN","private-value",vec![nova_core::secret_store::Destination::parse("https://old.example").unwrap()],"control:test",1).unwrap();
     let proposal=desktop_call(&dir.join("brain/ipc/operator.sock"),serde_json::json!({"id":1,"op":"secret.propose","kind":"mcp","name":"home","url":"https://example.com/mcp","headers":{"Authorization":"Bearer ${secret:TOKEN}"},"purpose":"Acceso"})).await;
@@ -637,6 +658,7 @@ async fn secret_proposal_control_creates_exact_remote_server() {
 async fn secret_proposal_control_stale_pushes_and_edit() {
     use nova_proto::*; use serde_json::json;
     let (tmp,store,server,mut a,_node)=session_fixture().await; let mut b=second_control(&tmp,&store,&server).await; let dir=tmp.path().join("state");
+    let _trusted = trusted_brain_turn(&server, &dir).await;
     let vault=nova_core::secret_store::SecretStore::new(&store,&dir); vault.create("TOKEN","private-value",vec![],"test",1).unwrap();
     a.send(&Envelope::new("bad-name","control",None,Message::ControlMcpUpsert(ControlMcpUpsert{server:json!({"name":"bad name","kind":"remote","url":"https://example.com"})}))).await.unwrap();
     loop {if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(8),a.next()).await.unwrap().unwrap() {if e.r#ref.as_deref()==Some("bad-name") {assert!(matches!(e.message,Message::ControlMcpResult(ref r) if !r.ok));break;}}}
@@ -661,6 +683,7 @@ async fn secret_proposal_control_stale_pushes_and_edit() {
 #[tokio::test]
 async fn old_control_is_told_to_update_for_secret_proposal() {
     let (tmp,store,server,mut control)=chat_fixture_with_minor(Duration::from_secs(3600),12).await; let dir=tmp.path().join("state");
+    let _trusted = trusted_brain_turn(&server, &dir).await;
     let vault=nova_core::secret_store::SecretStore::new(&store,&dir); vault.create("TOKEN","private-value",vec![],"test",1).unwrap();
     let proposal=desktop_call(&dir.join("brain/ipc/operator.sock"),serde_json::json!({"id":1,"op":"secret.propose","kind":"destination","secret":"TOKEN","destination":"https://example.com","purpose":"Acceso"})).await;
     let id=proposal["attention_id"].as_i64().unwrap();
@@ -675,6 +698,7 @@ async fn approvals_secret_answer_denied_device_stays_pending() {
     let (tmp, store, server, mut control) = chat_fixture().await;
     store.set_setting("approvals.device.control", "0").unwrap();
     let dir = tmp.path().join("state");
+    let _trusted = trusted_brain_turn(&server, &dir).await;
     let vault = nova_core::secret_store::SecretStore::new(&store, &dir);
     vault.create("TOKEN", "private-value", vec![], "control:test", 1).unwrap();
     let proposal = desktop_call(&dir.join("brain/ipc/operator.sock"), serde_json::json!({"id":1,"op":"secret.propose","kind":"destination","secret":"TOKEN","destination":"https://example.com","purpose":"Acceso"})).await;
@@ -691,6 +715,7 @@ async fn approvals_secret_answer_denied_device_stays_pending() {
 async fn secret_proposal_control_approves_destination() {
     let (tmp, store, server, mut control) = chat_fixture().await;
     let dir = tmp.path().join("state");
+    let _trusted = trusted_brain_turn(&server, &dir).await;
     let vault = nova_core::secret_store::SecretStore::new(&store, &dir);
     vault.create("TOKEN", "private-value", vec![], "control:test", 1).unwrap();
     let proposal = desktop_call(&dir.join("brain/ipc/operator.sock"), serde_json::json!({"id":1,"op":"secret.propose","kind":"destination","secret":"TOKEN","destination":"https://example.com","purpose":"Acceso"})).await;
@@ -4029,6 +4054,7 @@ async fn notification_spoken(client: &mut nova_link::Session) -> String {
 async fn notification_voice_cannot_answer_secret_proposal() {
     let (port,text,fake)=notification_speech_fixture().await;
     let (tmp,store,server,mut client)=chat_fixture_esp(port,nova_proto::PROTOCOL_MINOR).await;
+    let _trusted = trusted_brain_turn(&server, &tmp.path().join("state")).await;
     let dir=tmp.path().join("state"); let vault=nova_core::secret_store::SecretStore::new(&store,&dir); vault.create("TOKEN","private-value",vec![],"test",1).unwrap();
     let proposal=desktop_call(&dir.join("brain/ipc/operator.sock"),serde_json::json!({"id":1,"op":"secret.propose","kind":"destination","secret":"TOKEN","destination":"https://example.com","purpose":"Acceso"})).await;
     let id=proposal["attention_id"].as_i64().unwrap();

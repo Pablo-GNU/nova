@@ -1,13 +1,15 @@
 //! Asynchronous JSONL client for a separately managed brain RPC stream.
 pub(crate) mod conversations;
 use serde_json::{json, Value};
+use crate::services::turn_origin::BrainOrigin;
+pub use crate::services::turn_origin::TurnOrigin;
 use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -18,6 +20,31 @@ use tokio::{
 mod scheduled_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn effective_origin_tracks_ask_completion_and_cancellation() {
+        let (stream, peer) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(stream);
+        let client = BrainClient::new(reader, writer);
+        let (reader, mut writer) = tokio::io::split(peer);
+        let mut lines = BufReader::new(reader).lines();
+        let ask = tokio::spawn({ let client = client.clone(); async move { client.ask("first", Duration::from_secs(2)).await } });
+        let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(client.effective_origin().actor_id, "schedule");
+        assert!(!client.effective_origin().trusted);
+        writer.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"handled"}})).as_bytes()).await.unwrap();
+        let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        writer.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"ok"}})).as_bytes()).await.unwrap();
+        assert_eq!(ask.await.unwrap().unwrap().text, "ok");
+        assert_eq!(client.effective_origin().actor_id, "schedule");
+        let ask = tokio::spawn({ let client = client.clone(); async move { client.ask("second", Duration::from_secs(30)).await } });
+        let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(prompt["type"], "prompt");
+        ask.abort();
+        assert!(ask.await.unwrap_err().is_cancelled());
+        assert_eq!(client.effective_origin().actor_id, "schedule");
+        assert!(!client.effective_origin().trusted);
+    }
 
     #[tokio::test]
     async fn prompt_images_are_included_only_when_present() {
@@ -35,8 +62,8 @@ mod scheduled_tests {
                 writer.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"ok"}})).as_bytes()).await.unwrap();
             }
         });
-        client.ask_with_events("hello", Vec::new(), Duration::from_secs(2), |_| {}).await.unwrap();
-        client.ask_with_events("hello", vec![("image/png".into(), "aGk=".into())], Duration::from_secs(2), |_| {}).await.unwrap();
+        client.ask_with_events("hello", Vec::new(), Duration::from_secs(2), scheduled_origin(), |_| {}).await.unwrap();
+        client.ask_with_events("hello", vec![("image/png".into(), "aGk=".into())], Duration::from_secs(2), scheduled_origin(), |_| {}).await.unwrap();
         peer.await.unwrap();
     }
 
@@ -231,6 +258,15 @@ impl Drop for ScheduledGuard {
 }
 
 struct AbortGuard(Option<mpsc::UnboundedSender<Value>>);
+fn scheduled_origin() -> TurnOrigin { TurnOrigin { actor_id: "schedule".into(), trusted: false } }
+
+struct OriginGuard { origin: Arc<Mutex<BrainOrigin>>, turn: u64 }
+impl Drop for OriginGuard {
+    fn drop(&mut self) {
+        self.origin.lock().unwrap_or_else(|e| e.into_inner()).end(self.turn, Instant::now());
+    }
+}
+
 impl Drop for AbortGuard {
     fn drop(&mut self) {
         if let Some(lines) = self.0.take() {
@@ -245,6 +281,8 @@ pub struct BrainClient {
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<State>>,
     next_id: Arc<AtomicU64>,
+    origin: Arc<Mutex<BrainOrigin>>,
+    next_turn: Arc<AtomicU64>,
     ask_lock: Arc<AsyncMutex<()>>,
     scheduled: Arc<Mutex<Option<watch::Sender<bool>>>>,
     default_model: Arc<Mutex<Option<(String, String, String)>>>,
@@ -432,6 +470,8 @@ impl BrainClient {
             events,
             state,
             next_id: Arc::new(AtomicU64::new(1)),
+            origin: Arc::new(Mutex::new(BrainOrigin::default())),
+            next_turn: Arc::new(AtomicU64::new(1)),
             ask_lock: Arc::new(AsyncMutex::new(())),
             scheduled: Arc::new(Mutex::new(None)),
             default_model: Arc::new(Mutex::new(None)),
@@ -722,12 +762,16 @@ impl BrainClient {
         rx.await.map_err(|_| BrainError::Closed)?
     }
 
+    pub fn effective_origin(&self) -> TurnOrigin {
+        self.origin.lock().unwrap_or_else(|e| e.into_inner()).effective(Instant::now())
+    }
+
     pub async fn try_ask_when_idle(&self, message: &str, timeout: Duration) -> Result<AskOutcome, BrainError> {
-        self.ask_inner(message, Vec::new(), timeout, |_| {}, true).await
+        self.ask_inner(message, Vec::new(), timeout, scheduled_origin(), |_| {}, true).await
     }
 
     pub async fn ask(&self, message: &str, timeout: Duration) -> Result<AskOutcome, BrainError> {
-        self.ask_with_events(message, Vec::new(), timeout, |_| {}).await
+        self.ask_with_events(message, Vec::new(), timeout, scheduled_origin(), |_| {}).await
     }
 
     pub async fn ask_with_events<F: FnMut(&Value)>(
@@ -735,13 +779,14 @@ impl BrainClient {
         message: &str,
         images: Vec<(String, String)>,
         timeout: Duration,
+        origin: TurnOrigin,
         on_event: F,
     ) -> Result<AskOutcome, BrainError> {
-        self.ask_inner(message, images, timeout, on_event, false).await
+        self.ask_inner(message, images, timeout, origin, on_event, false).await
     }
 
     async fn ask_inner<F: FnMut(&Value)>(
-        &self, message: &str, images: Vec<(String, String)>, timeout: Duration, mut on_event: F, idle_only: bool,
+        &self, message: &str, images: Vec<(String, String)>, timeout: Duration, origin: TurnOrigin, mut on_event: F, idle_only: bool,
     ) -> Result<AskOutcome, BrainError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut preempt = None;
@@ -797,6 +842,9 @@ impl BrainClient {
                 _ = closed.wait_for(|closed| *closed) => return Err(BrainError::Closed),
             }
         }
+        let turn = self.next_turn.fetch_add(1, Ordering::Relaxed);
+        self.origin.lock().unwrap_or_else(|e| e.into_inner()).begin(turn, origin, Instant::now());
+        let _origin_guard = OriginGuard { origin: self.origin.clone(), turn };
         if let Some(guard) = scheduled_guard.as_mut() { guard.abort_on_drop = true; }
         let mut events = self.subscribe();
         let mut abort = AbortGuard(if idle_only { None } else { Some(self.lines.clone()) });

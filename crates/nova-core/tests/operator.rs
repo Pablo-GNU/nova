@@ -12,6 +12,25 @@ use std::{
     time::Duration,
 };
 
+async fn trusted_brain_turn(server: &serve::ServeHandle, dir: &std::path::Path) -> (tokio::task::JoinHandle<()>, tokio::io::ReadHalf<tokio::io::DuplexStream>, tokio::io::WriteHalf<tokio::io::DuplexStream>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (stream, peer) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+    let socket = dir.join("operator.sock");
+    let task = tokio::spawn(async move {
+        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+        stream.write_all(b"{\"id\":1,\"op\":\"brain.ask\",\"message\":\"fixture\"}\n").await.unwrap();
+        let mut line = String::new();
+        let _ = tokio::io::BufReader::new(stream).read_line(&mut line).await;
+    });
+    let (reader, writer) = tokio::io::split(peer);
+    let mut reader = tokio::io::BufReader::new(reader);
+    let mut line = String::new(); reader.read_line(&mut line).await.unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"], "prompt");
+    (task, reader.into_inner(), writer)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn approvals_operator_settings_and_brain_refusal() {
     use serde_json::{json, Value};
@@ -44,10 +63,31 @@ async fn approvals_operator_settings_and_brain_refusal() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn brain_socket_refuses_session_open_without_turn_and_audits() {
+    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let before = store.list_audit().unwrap().len();
+    let mut stream = UnixStream::connect(dir.join("brain/ipc/operator.sock")).unwrap();
+    writeln!(stream, "{}", serde_json::json!({"id":7,"op":"session","action":"open","node":"missing"})).unwrap();
+    let mut line = String::new(); BufReader::new(stream).read_line(&mut line).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply, serde_json::json!({"id":7,"ok":false,"error":{"code":"forbidden","message":"Desde este dispositivo no puedo hacer eso. Pídemelo desde el móvil o el PC."}}));
+    let audits = store.list_audit().unwrap();
+    assert_eq!(audits.len(), before + 1);
+    let audit = audits.last().unwrap();
+    assert_eq!(audit.actor, "mcp"); assert_eq!(audit.action, "action.refused"); assert_eq!(audit.outcome, "denied");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&audit.params_json).unwrap(), serde_json::json!({"op":"session","action":"open","origin":"unknown"}));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn brain_socket_mcp_refuses_missing_server() {
     let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
     let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let (_turn, _reader, _writer) = trusted_brain_turn(&server, &dir).await;
     let mut stream = UnixStream::connect(dir.join("brain/ipc/operator.sock")).unwrap();
     writeln!(stream, "{}", serde_json::json!({"id":1,"op":"mcp.run","server":"missing"})).unwrap();
     let mut line = String::new(); BufReader::new(stream).read_line(&mut line).unwrap();
@@ -136,6 +176,7 @@ async fn brain_socket_allowed_actions_and_identity() {
     let store = Store::open(dir.join("core.db")).unwrap();
     store.insert_node(&Node { id: "alpha".into(), display_name: "Alpha".into(), parent_id: None, os: "linux".into(), user: "user".into(), host: "host".into(), fingerprint: "fingerprint".into(), role: Role::Node, status: NodeStatus::Offline, bound_at: 1, last_seen: None, client_version: None, inventory_json: None }).unwrap();
     let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let (_turn, _reader, _writer) = trusted_brain_turn(&server, &dir).await;
     let request = |socket: &str, value: serde_json::Value| -> serde_json::Value {
         let mut stream = UnixStream::connect(dir.join(socket)).unwrap(); stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         writeln!(stream, "{value}").unwrap(); let mut line = String::new(); BufReader::new(stream).read_line(&mut line).unwrap(); serde_json::from_str(&line).unwrap()

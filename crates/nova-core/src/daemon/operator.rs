@@ -344,6 +344,20 @@ pub(super) mod server {
                             let _ = write_json(&mut writer, &serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"forbidden","message":"operation not allowed on brain socket"}})).await;
                             break;
                         }
+                        let origin = brain_override.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                            .or_else(|| brain.borrow().clone())
+                            .map(|client| client.effective_origin())
+                            .unwrap_or_else(|| crate::services::turn_origin::TurnOrigin { actor_id: "unknown".into(), trusted: false });
+                        let op_name = value.get("op").and_then(Value::as_str).unwrap_or("");
+                        let action = value.get("action").and_then(Value::as_str);
+                        if !crate::services::turn_origin::brain_operation_allowed(op_name, action, origin.trusted) {
+                            if let Ok(guard) = shared.lock() {
+                                let audit = crate::storage::NewAuditEntry { ts: super::super::serve::now(), actor: "mcp".into(), action: "action.refused".into(), target_node: None, params_json: serde_json::json!({"op":op_name,"action":action,"origin":origin.actor_id}).to_string(), outcome: "denied".into() };
+                                if guard.0.append_audit(&audit).is_err() { eprintln!("brain socket: could not audit refused action"); }
+                            } else { eprintln!("brain socket: could not audit refused action"); }
+                            let _ = write_json(&mut writer, &serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"forbidden","message":crate::services::turn_origin::REFUSAL}})).await;
+                            break;
+                        }
                         // MCP is the existing audit identity for the brain's tools.
                         value["actor"] = serde_json::json!("mcp");
                         if op == Some(Op::Desktop) && value["action"] == "open" {
