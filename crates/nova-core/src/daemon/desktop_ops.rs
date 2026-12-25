@@ -278,6 +278,13 @@ pub(crate) fn desktop_answer(request: &Value, shared: &Shared, desktop: &Arc<Mut
     use std::time::Instant;
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let failure = |code: &str, message: &str| serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}});
+    let actor = request["actor"].as_str().unwrap_or("operator");
+    if let Some(control_id) = actor.strip_prefix("control:") {
+        let guard = match shared.lock() { Ok(guard) => guard, Err(_) => return failure("internal", "store unavailable") };
+        if let Err(error) = crate::services::approvals::refuse_unless_approver(&guard.0, control_id) { return failure(&error.code, &error.message); }
+    } else if actor != "operator" {
+        return failure("forbidden", "Apruébalo en el móvil o en el PC");
+    }
     let response = if let (Some(request_id), Some(accept)) = (request["request_id"].as_u64(), request["accept"].as_bool()) {
         match desktop.lock() {
             Ok(mut state) => match state.sessions.answer(request_id, accept, Instant::now()) {

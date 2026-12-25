@@ -2892,6 +2892,13 @@ async fn control_connection(
                             speak_queue.push_back((0, text.into(), notification_voice.current_id()));
                         },
                         Action::Answer { attention_id, value } => {
+                            let allowed = shared.lock().is_ok_and(|guard| crate::services::approvals::refuse_unless_approver(&guard.0, &id).is_ok());
+                            if !allowed {
+                                notification_voice = Default::default();
+                                notification_generation = notification_generation.wrapping_add(1);
+                                speak_queue.push_back((0, "Apruébalo en el móvil o en el PC".into(), None));
+                                continue;
+                            }
                             let shared = shared.clone(); let actor = crate::services::Actor::Control(id.clone());
                             let schedule_wake = schedule_wake.clone();
                             let state_dir = state_dir.clone();
@@ -3007,6 +3014,13 @@ async fn control_connection(
                     }
                     if let Message::ControlAttentionAnswer(answer) = &envelope.message {
                         if authorize(&id, envelope.message.type_name()) && envelope.refusal().is_none() {
+                            let permitted = shared.lock().map_err(|_| crate::services::ServiceError { code: "internal".into(), message: "store unavailable".into() }).and_then(|guard| crate::services::approvals::refuse_unless_approver(&guard.0, &id));
+                            if let Err(error) = permitted {
+                                let message = Message::Error(nova_proto::ErrorPayload { code: serde_json::from_value(serde_json::Value::String(error.code)).unwrap_or(nova_proto::ErrorCode::Internal), message: error.message, r#ref: Some(envelope.id.clone()) });
+                                let reply = Envelope::new("attention-result", "core", Some(envelope.id), message);
+                                if priority_sender.try_send(reply).is_err() { break "attention reply delivery failed"; }
+                                continue;
+                            }
                             let actor = crate::services::Actor::Control(id.clone());
                             if let Some(result) = secret_attention_answer(&shared, &state_dir, &turns, &actor, answer.attention_id, &answer.value, minor).or_else(|| schedule_attention_answer(&shared, &schedule_wake, &actor, answer.attention_id, &answer.value)) {
                                 let message = match result {

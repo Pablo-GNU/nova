@@ -38,6 +38,16 @@ pub async fn request(
     if node.is_empty() {
         return Err(error("invalid", "missing node"));
     }
+    if matches!(action, "answer" | "answer_verified") {
+        match actor {
+            Actor::Operator => (),
+            Actor::Control(id) => {
+                let guard = shared.lock().map_err(|e| error("internal", e.to_string()))?;
+                super::approvals::refuse_unless_approver(&guard.0, id)?;
+            }
+            _ => return Err(error("forbidden", "Apruébalo en el móvil o en el PC")),
+        }
+    }
     let message = match action {
         "list" => Ok(Message::SessionList(SessionList {})),
         "open" => serde_json::from_value::<SessionOpen>(args.clone()).map(Message::SessionOpen),

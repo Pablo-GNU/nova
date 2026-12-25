@@ -529,6 +529,23 @@ async fn old_control_is_told_to_update_for_secret_proposal() {
 }
 
 #[tokio::test]
+async fn approvals_secret_answer_denied_device_stays_pending() {
+    let (tmp, store, server, mut control) = chat_fixture().await;
+    store.set_setting("approvals.device.control", "0").unwrap();
+    let dir = tmp.path().join("state");
+    let vault = nova_core::secret_store::SecretStore::new(&store, &dir);
+    vault.create("TOKEN", "private-value", vec![], "control:test", 1).unwrap();
+    let proposal = desktop_call(&dir.join("brain/ipc/operator.sock"), serde_json::json!({"id":1,"op":"secret.propose","kind":"destination","secret":"TOKEN","destination":"https://example.com","purpose":"Acceso"})).await;
+    let id = proposal["attention_id"].as_i64().unwrap();
+    control.send(&Envelope::new("answer-denied", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id:id, value:"Permitir".into() }))).await.unwrap();
+    let reply = loop { let Event::Message(e)=tokio::time::timeout(Duration::from_secs(3),control.next()).await.unwrap().unwrap() else {continue}; if e.r#ref.as_deref()==Some("answer-denied") {break e;} };
+    assert!(matches!(reply.message,Message::Error(ref error) if error.message=="Apruébalo en el móvil o en el PC"), "{reply:?}");
+    assert!(store.get_attention(id).unwrap().resolved_at.is_none());
+    assert!(vault.get("TOKEN").unwrap().destinations.is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn secret_proposal_control_approves_destination() {
     let (tmp, store, server, mut control) = chat_fixture().await;
     let dir = tmp.path().join("state");
@@ -586,6 +603,29 @@ async fn desktop_attention_answers() {
         assert!(store.get_attention(attention_id).unwrap().resolved_at.is_some());
         server.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn approvals_desktop_refusal_keeps_request_pending() {
+    use serde_json::json;
+    let (tmp, store, server, mut control, _node) = session_fixture_screen().await;
+    let path = tmp.path().join("state/operator.sock");
+    let open_path = path.clone();
+    let open = tokio::spawn(async move { desktop_call(&open_path, json!({"id":1,"op":"desktop","action":"open","node":"node","controller":"tester"})).await });
+    let request_id = loop {
+        let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue };
+        if let Message::ControlDesktopRequest(r) = e.message { break r.request_id; }
+    };
+    store.set_setting("approvals.device.control", "0").unwrap();
+    for (name, accept) in [("refuse-allow", true), ("refuse-deny", false)] {
+        control.send(&Envelope::new(name, "control", None, Message::ControlDesktopAnswer(nova_proto::ControlDesktopAnswer { request_id, accept }))).await.unwrap();
+        let reply = loop { let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue }; if e.r#ref.as_deref() == Some(name) { break e; } };
+        assert!(matches!(reply.message, Message::Error(ref error) if error.message == "Apruébalo en el móvil o en el PC"), "{reply:?}");
+        assert!(store.list_attention(true).unwrap().iter().any(|a| a.session == format!("nova.desktop:{request_id}")));
+    }
+    assert_eq!(desktop_call(&path, json!({"id":2,"op":"desktop","action":"answer","request_id":request_id,"accept":false})).await["ok"], true);
+    assert_eq!(open.await.unwrap()["error"]["code"], "denied");
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -3860,6 +3900,25 @@ async fn notification_voice_cannot_answer_secret_proposal() {
 }
 
 #[tokio::test]
+async fn approvals_voice_refuses_terminal_answer_and_keeps_item_pending() {
+    let (port, text, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    store.set_setting("approvals.device.control", "0").unwrap();
+    node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"question".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into(), "no".into()]), update_only:false }))).await.unwrap();
+    let _ = client.next().await.unwrap();
+    let id = store.list_attention(true).unwrap()[0].id;
+    voice_set(&mut client, true).await;
+    notification_say(&mut client, &text, "dime las notificaciones", "entry").await;
+    let _ = notification_spoken(&mut client).await;
+    notification_say(&mut client, &text, "yes", "answer").await;
+    assert_eq!(notification_spoken(&mut client).await, "Apruébalo en el móvil o en el PC");
+    assert!(store.get_attention(id).unwrap().resolved_at.is_none());
+    assert!(tokio::time::timeout(Duration::from_millis(150), node.next()).await.is_err());
+    fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
 async fn notification_voice_control_confirm_and_failure() {
     let (port, text, fake) = notification_speech_fixture().await;
     let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
@@ -5947,6 +6006,18 @@ async fn attention_changes_push_to_online_controls() {
         assert!(matches!(reply.message, Message::ControlAttentionListResult(list) if list.items.is_empty() && list.counts.attention == 0));
         server.shutdown().await;
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn approvals_direct_session_answer_refused_before_dispatch() {
+    let (_tmp, store, server, mut control, mut node) = session_fixture().await;
+    store.set_setting("approvals.device.control", "0").unwrap();
+    let request = nova_proto::ControlSessionAnswer { node:"node".into(), request:nova_proto::SessionAnswer { session:"s".into(), question:"q".into(), confirmed:Some(true), value:None, cancelled:None } };
+    control.send(&Envelope::new("answer-denied", "control", None, Message::ControlSessionAnswer(request))).await.unwrap();
+    let reply = loop { let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue }; if e.r#ref.as_deref() == Some("answer-denied") { break e; } };
+    assert!(matches!(reply.message, Message::Error(ref error) if error.message == "Apruébalo en el móvil o en el PC"), "{reply:?}");
+    assert!(tokio::time::timeout(Duration::from_millis(150), node.next()).await.is_err());
+    server.shutdown().await;
 }
 
 #[tokio::test]

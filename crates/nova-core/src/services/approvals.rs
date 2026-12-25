@@ -6,6 +6,14 @@ pub fn may_approve(store: &Store, node_id: &str) -> bool {
         && matches!(store.get_setting(&format!("approvals.device.{node_id}")), Ok(Some(value)) if value == "1")
 }
 
+pub fn refuse_unless_approver(store: &Store, node_id: &str) -> Result<(), super::ServiceError> {
+    if may_approve(store, node_id) {
+        Ok(())
+    } else {
+        Err(super::ServiceError { code: "forbidden".into(), message: "Apruébalo en el móvil o en el PC".into() })
+    }
+}
+
 pub fn initialize(store: &Store) -> crate::storage::Result<()> {
     use crate::storage::Role;
     store.transaction(|store| {

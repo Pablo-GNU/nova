@@ -120,6 +120,9 @@ pub async fn answer(shared: &Shared, actor: &Actor, id: i64, value: String) -> R
     let _answer_guard = answer_lock.lock().await;
     let item = {
         let guard = shared.lock().map_err(|_| lock_error())?;
+        if let Actor::Control(node_id) = actor {
+            super::approvals::refuse_unless_approver(&guard.0, node_id)?;
+        }
         let item = guard.0.get_attention(id)?;
         if item.resolved_at.is_some() || item.kind != "needs_you" {
             return Err(ServiceError { code: "invalid".into(), message: "attention item is not pending".into() });
@@ -153,6 +156,16 @@ pub(crate) fn update(
     note: Option<&str>,
 ) -> Result<storage::Attention, ServiceError> {
     let guard = shared.lock().map_err(|_| lock_error())?;
+    let existing = guard.0.get_attention(attention_id)?;
+    if existing.kind == "needs_you" {
+        match actor {
+            Actor::Core | Actor::Operator => (),
+            Actor::Control(id) => super::approvals::refuse_unless_approver(&guard.0, id)?,
+            // Legacy MCP acknowledgement of a non-question is not an answer.
+            Actor::Mcp if resolution == "resolved" && existing.question_id.is_none() && existing.options.is_none() && !existing.session.starts_with("nova.") => (),
+            Actor::Mcp => return Err(ServiceError { code: "forbidden".into(), message: "Apruébalo en el móvil o en el PC".into() }),
+        }
+    }
     let at = now();
     let item = guard.0.transaction(|store| {
         let item = store.resolve_attention(attention_id, resolution, at)?;
@@ -244,6 +257,30 @@ mod tests {
             .id
     }
 
+    #[tokio::test]
+    async fn approvals_attention_answer_refuses_unapproved_without_resolving() {
+        let shared = shared();
+        let id = insert(&shared, "needs_you");
+        for control in ["terminal", "revoked", "unknown"] {
+            let error = answer(&shared, &Actor::Control(control.into()), id, "Permitir".into()).await.unwrap_err();
+            assert_eq!(error.message, "Apruébalo en el móvil o en el PC");
+            assert!(shared.lock().unwrap().0.get_attention(id).unwrap().resolved_at.is_none());
+        }
+    }
+
+    #[test]
+    fn approvals_attention_dismiss_refuses_unapproved_question() {
+        let shared = shared();
+        let id = insert(&shared, "needs_you");
+        for actor in [Actor::Control("terminal".into()), Actor::Mcp] {
+            let error = dismiss(&shared, &actor, id, None).unwrap_err();
+            assert_eq!(error.message, "Apruébalo en el móvil o en el PC");
+            assert!(shared.lock().unwrap().0.get_attention(id).unwrap().resolved_at.is_none());
+        }
+        let notice = insert(&shared, "finished");
+        dismiss(&shared, &Actor::Control("terminal".into()), notice, None).unwrap();
+    }
+
     #[test]
     fn list_counts_open_items_even_when_all_requested() {
         let shared = shared();
@@ -274,6 +311,11 @@ mod tests {
     #[test]
     fn resolve_records_control_actor_and_note() {
         let shared = shared();
+        {
+            let guard = shared.lock().unwrap();
+            guard.0.insert_node(&storage::Node { id:"win-desktop-control".into(), display_name:"control".into(), parent_id:None, os:"linux".into(), user:"u".into(), host:"h".into(), fingerprint:"fingerprint".into(), role:storage::Role::Control, status:storage::NodeStatus::Offline, bound_at:1, last_seen:None, client_version:None, inventory_json:None }).unwrap();
+            guard.0.set_setting("approvals.device.win-desktop-control", "1").unwrap();
+        }
         let id = insert(&shared, "needs_you");
         resolve(
             &shared,
