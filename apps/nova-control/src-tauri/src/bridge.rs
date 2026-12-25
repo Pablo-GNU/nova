@@ -860,6 +860,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let mut conversations = client.subscribe_conversation();
     let mut settings = client.subscribe_settings();
     let mut styles = client.subscribe_style();
+    let mut quiets = client.subscribe_quiet();
     let mut brain_models = client.subscribe_brain_model();
     let mut voice = client.subscribe_voice();
     let mut connection = client.connection_state();
@@ -1005,6 +1006,19 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
         }
     });
     let handle = app.clone();
+    let quiet_client = client.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match quiets.recv().await {
+                Ok(change) => publish(&handle, "quiet-changed", json!({"snapshot": change.snapshot})),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    resync_quiet(&handle, &quiet_client).await;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
             match brain_models.recv().await {
@@ -1035,6 +1049,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
                 resync_conversation(&handle, &connected_client).await;
                 resync_persona(&handle, &connected_client).await;
                 resync_style(&handle, &connected_client).await;
+                resync_quiet(&handle, &connected_client).await;
                 notify_brain_refetch(&handle);
                 if let Ok(list) = connected_client.attention_list(false).await {
                     update_tray(&handle, list.counts.attention);
@@ -1088,6 +1103,11 @@ async fn resync_persona(app: &tauri::AppHandle, client: &ControlClient) {
 async fn resync_style(app: &tauri::AppHandle, client: &ControlClient) {
     if let Ok(avatar) = client.style_get().await {
         publish(app, "style-changed", json!({"avatar": avatar}));
+    }
+}
+async fn resync_quiet(app: &tauri::AppHandle, client: &ControlClient) {
+    if let Ok(snapshot) = client.quiet_get().await {
+        publish(app, "quiet-changed", json!({"snapshot": snapshot}));
     }
 }
 fn notify_brain_refetch(app: &tauri::AppHandle) {
@@ -1178,6 +1198,28 @@ pub async fn persona_get(app: tauri::AppHandle) -> Result<String, String> {
 pub async fn persona_set(app: tauri::AppHandle, persona: String) -> Result<String, String> {
     validate_persona(&persona)?;
     client(&app)?.settings_set(&persona).await.map_err(|error| error.to_string())
+}
+#[tauri::command]
+pub async fn quiet_get(app: tauri::AppHandle) -> Result<Value, String> {
+    client(&app)?.quiet_get().await.map(|snapshot| json!(snapshot))
+        .map_err(|error| error.to_string())
+}
+#[tauri::command]
+pub async fn quiet_set(app: tauri::AppHandle, targets: Value, on: bool) -> Result<Value, String> {
+    let targets = serde_json::from_value(targets).map_err(|error| format!("{error}"))?;
+    client(&app)?.quiet_set(targets, on).await.map(|snapshot| json!(snapshot))
+        .map_err(|error| error.to_string())
+}
+#[tauri::command]
+pub async fn quiet_schedule_save(app: tauri::AppHandle, schedule: Value) -> Result<Value, String> {
+    let schedule = serde_json::from_value(schedule).map_err(|error| format!("{error}"))?;
+    client(&app)?.quiet_schedule_save(schedule).await.map(|snapshot| json!(snapshot))
+        .map_err(|error| error.to_string())
+}
+#[tauri::command]
+pub async fn quiet_schedule_remove(app: tauri::AppHandle, id: String) -> Result<Value, String> {
+    client(&app)?.quiet_schedule_remove(id).await.map(|snapshot| json!(snapshot))
+        .map_err(|error| error.to_string())
 }
 #[tauri::command]
 pub async fn style_get(app: tauri::AppHandle) -> Result<Value, String> {

@@ -26,7 +26,7 @@ assert.deepEqual(config.app.security.assetProtocol, {enable:true, scope:['$APPDA
 assert(!avatar.permissions.some(permission => permission.startsWith('deep-link:')));
 assert.deepEqual(avatar.windows, ['avatar']);
 assert.deepEqual(avatar.permissions, ['core:event:allow-listen', 'core:window:allow-start-dragging', 'avatar-commands']);
-assert.deepEqual(commands('main-commands').sort(), ['attention_list','attention_answer','attention_dismiss','desktop_answer','desktop_dequeue','desktop_stop','desktop_snapshot','bridge_snapshot','conversation_list','conversation_new','conversation_switch','chat_send','chat_cancel','answer_ask','resolve_ask','presence','settings_get','settings_set_core_alternative','settings_set_widget','settings_set_autostart','settings_set_voice','settings_set_voice_input','settings_set_voice_output','voice_devices','voice_test_tone','voice_test_microphone','persona_get','persona_set','style_get','style_set','brain_options_get','brain_model_set','voice_listen_start','voice_listen_stop','voice_listen_cancel', ...schedules, ...email, ...mcp, ...secrets, ...files].sort());
+assert.deepEqual(commands('main-commands').sort(), ['attention_list','attention_answer','attention_dismiss','desktop_answer','desktop_dequeue','desktop_stop','desktop_snapshot','bridge_snapshot','conversation_list','conversation_new','conversation_switch','chat_send','chat_cancel','answer_ask','resolve_ask','presence','settings_get','settings_set_core_alternative','settings_set_widget','settings_set_autostart','settings_set_voice','settings_set_voice_input','settings_set_voice_output','voice_devices','voice_test_tone','voice_test_microphone','persona_get','persona_set','style_get','style_set','quiet_get','quiet_set','quiet_schedule_save','quiet_schedule_remove','brain_options_get','brain_model_set','voice_listen_start','voice_listen_stop','voice_listen_cancel', ...schedules, ...email, ...mcp, ...secrets, ...files].sort());
 for (const command of secrets) assert(!commands('avatar-commands').includes(command));
 assert.deepEqual(commands('avatar-commands').sort(), ['attention_list','attention_answer','attention_dismiss','bridge_snapshot','chat_send','answer_ask','resolve_ask','avatar_resize','avatar_open_main'].sort());
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
@@ -41,7 +41,7 @@ assert.deepEqual(commands('main-commands').sort(), names(handlers, /(?:bridge|vo
 for (const [page, cap, label] of [['index', main, 'main'], ['avatar', avatar, 'avatar']]) {
   const scripts = names(read(`../dist/${page}.html`), /script [^>]*src="([^"]+)"/g);
   const js = scripts.map(file => read(`../dist/${file}`)).join('\n');
-  assert.deepEqual(commands(`${label}-commands`).sort(), [...new Set(names(js, /(?:invoke|change|voiceCommand)\((?:['"](\w+)['"])/g).concat(label === 'main' ? names(js, /\?\s*['"](files_received)['"]\s*:\s*['"]files_outgoing['"]/g).concat(names(js, /\?\s*['"]files_received['"]\s*:\s*['"](files_outgoing)['"]/g)) : []))].sort());
+  assert.deepEqual(commands(`${label}-commands`).sort(), [...new Set(names(js, /(?:invoke|change|voiceCommand)\((?:['"](\w+)['"])/g).concat(label === 'main' ? ['quiet_get','quiet_set','quiet_schedule_save','quiet_schedule_remove'].concat(names(js, /\?\s*['"](files_received)['"]\s*:\s*['"]files_outgoing['"]/g), names(js, /\?\s*['"]files_received['"]\s*:\s*['"](files_outgoing)['"]/g)) : []))].sort());
   assert.deepEqual(cap.windows, [label]);
   assert(!cap.webviews && !cap.remote);
 }
