@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from evaluate import long_wavs, main, mix_snr, parse_clip_name
+from evaluate import classify_clip, long_wavs, main, mix_snr, parse_clip_name
 
 
 class EvaluateTests(unittest.TestCase):
@@ -16,8 +16,21 @@ class EvaluateTests(unittest.TestCase):
                          ('hola-nova', 'spanish'))
         self.assertEqual(parse_clip_name('hola-mamá_libritts_libritts-speaker1_0001.wav'),
                          ('hola-mamá', 'libritts'))
+        self.assertEqual(parse_clip_name('oye-nova_romance_voice_0001.wav'),
+                         ('oye-nova', 'romance'))
         with self.assertRaises(ValueError):
             parse_clip_name('bad.wav')
+
+    def test_classify_clip_streams_silent_tail(self):
+        samples = np.array([100, -200, 300], dtype=np.int16)
+        with patch('evaluate.Stream') as stream, patch('evaluate.wav_pcm', return_value=samples):
+            stream.return_value.push.return_value = [0.8]
+            self.assertEqual(classify_clip('clip.wav', 'model'), [0.8])
+        calls = stream.return_value.push.call_args_list
+        self.assertEqual(len(calls), 2)
+        np.testing.assert_array_equal(calls[0].args[0], np.zeros(16000, dtype=np.int16))
+        np.testing.assert_array_equal(calls[1].args[0], np.concatenate(
+            (samples, np.zeros(8000, dtype=np.int16))))
 
     def test_long_wavs_reset_between_files(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -57,7 +70,16 @@ class EvaluateTests(unittest.TestCase):
                   return_value={'clips': 1}), patch('builtins.print')):
                 stream.return_value.push.return_value = [0.8] * 30
                 main()
-            row = json.loads((run / 'evaluation.json').read_text())['rows'][0]
+            result = json.loads((run / 'evaluation.json').read_text())
+            self.assertEqual(result['tail_ms'], 500)
+            calls = stream.return_value.push.call_args_list
+            # Positive, negative and real clips, long WAV, then two noisy positives.
+            self.assertEqual([len(call.args[0]) for call in calls],
+                             [16000, 24000, 16000, 24000, 16000, 16000,
+                              16000, 24000, 16000, 24000, 16000, 24000])
+            for index in (9, 11):
+                self.assertTrue(np.all(calls[index].args[0][-8000:] != 0))
+            row = result['rows'][0]
             self.assertEqual(row['real']['distance']['2m']['hits'], 1)
             self.assertEqual(row['snr']['10']['hola-nova']['hits'], 1)
             self.assertEqual(row['snr']['0']['hola-nova']['hits'], 1)

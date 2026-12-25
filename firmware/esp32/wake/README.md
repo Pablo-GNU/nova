@@ -51,9 +51,8 @@ The 510-clip CPU smoke measured about 49, 35 and 110 process CPU seconds per 1,0
 romance and LibriTTS clips respectively, excluding startup and some retries from earlier resumed
 chunks. A subsequent 20-clip benchmark using per-clip ONNX sessions measured approximately 302,
 273 and 122 CPU seconds per 1,000 clips respectively; this small sample suggests roughly 2 hours
-53 minutes of aggregate CPU for 45,000 clips, not a wall-clock estimate. `evaluate.py` currently
-accepts only the older `spanish` and `libritts` source labels; its parser must be updated before
-evaluating `romance` clips.
+53 minutes of aggregate CPU for 45,000 clips, not a wall-clock estimate. `evaluate.py` accepts
+`spanish`, `romance`, and `libritts` source labels.
 
 ## Feature preparation
 
@@ -121,7 +120,10 @@ PYTHONDONTWRITEBYTECODE=1 XDG_CACHE_HOME="$PWD/target/wake/run/finished/cache" T
 ```
 
 The evaluator resets model state between clips, warms with one second of silence, and retains
-state while concatenating MLS test utterances. It excludes transcripts containing a wake phrase.
+state while concatenating MLS test utterances. It streams 500 ms after each clip or recording to
+capture delayed detections as the always-listening board would; this tail is silent unless SNR
+noise is mixed in. Ambient audio and long WAVs have no added tail. It excludes transcripts
+containing a wake phrase.
 It reports a cutoff table and JSON, including recall per phrase/source and near-miss triggers.
 `--ambient-wavs DIR` adds long WAVs; `--recordings DIR` reports by speaker, phrase and distance;
 `--snr 10,5,0` mixes positives with prepared AudioSet/FMA noise using `--seed`. The recommended

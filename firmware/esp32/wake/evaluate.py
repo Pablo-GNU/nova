@@ -17,22 +17,28 @@ from metrics import (detections, false_activations_per_hour, operating_point,
                      parse_recording)
 
 
+TAIL_MS = 500
+TAIL_SAMPLES = 8000
+
+
 def parse_clip_name(filename):
     path = Path(filename)
     parts = path.stem.split("_", 2)
     if path.suffix.lower() != ".wav" or len(parts) != 3 or parts[1] not in {
-            "spanish", "libritts"}:
+            "spanish", "libritts", "romance"}:
         raise ValueError(f"Invalid generated clip name: {path.name}")
     return parts[0], parts[1]
 
 
-def mix_snr(signal, noise, snr):
+def mix_snr(signal, noise, snr, tail_samples=0):
     if not len(signal) or not len(noise):
         raise ValueError("Empty signal or noise")
-    noise = np.resize(noise, len(signal)).astype(np.float32)
     signal = np.asarray(signal, dtype=np.float32)
     signal_rms = float(np.sqrt(np.mean(signal ** 2)))
-    noise_rms = float(np.sqrt(np.mean(noise ** 2)))
+    noise = np.resize(noise, len(signal) + tail_samples).astype(np.float32)
+    noise_rms = float(np.sqrt(np.mean(noise[:len(signal)] ** 2)))
+    if tail_samples:
+        signal = np.concatenate((signal, np.zeros(tail_samples, dtype=np.float32)))
     if signal_rms == 0 or noise_rms == 0:
         raise ValueError("Silent signal or noise")
     mixed = signal + noise * (signal_rms / noise_rms) * 10 ** (-snr / 20)
@@ -98,7 +104,7 @@ def warm(stream):
 def classify_clip(path, model):
     stream = Stream(model)
     warm(stream)
-    return stream.push(wav_pcm(path))
+    return stream.push(np.concatenate((wav_pcm(path), np.zeros(TAIL_SAMPLES, dtype=np.int16))))
 
 
 def agreement(paths, model):
@@ -238,7 +244,7 @@ def main():
             for path in positive_paths:
                 noise = read_audio(rng.choice(noise_paths))
                 samples = wav_pcm(path).astype(np.float32) / 32768
-                mixed = mix_snr(samples, noise, snr)
+                mixed = mix_snr(samples, noise, snr, tail_samples=TAIL_SAMPLES)
                 stream = Stream(model)
                 warm(stream)
                 phrase, source = parse_clip_name(path.name)
@@ -270,6 +276,7 @@ def main():
     point = operating_point([mls], mls_seconds, [r["probs"] for r in positives],
                             args.window, args.limit)
     result = {"model": str(model), "window": args.window, "refractory_seconds": 0.75,
+              "tail_ms": TAIL_MS,
               "mls_seconds": mls_seconds, "mls_wake_transcripts_excluded": skipped,
               "wav_seconds": other[1] if other else None, "rows": rows, "recommended": point,
               "agreement": agreement(positive_paths, model),
