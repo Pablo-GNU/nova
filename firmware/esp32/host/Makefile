@@ -21,7 +21,7 @@ test: build/test_session_tls build/test build/test_parse build/test_identity bui
 	./build/test_ws
 	./build/test_server_cert
 
-build/test_session_tls: test_session_tls.c ../components/nova/session_tls.c ../components/nova/identity.c ../components/nova/tls_profile.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
+build/test_session_tls: test_session_tls.c ../components/nova/session_tls.c ../components/nova/ws.c ../components/nova/identity.c ../components/nova/tls_profile.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
 		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
@@ -105,7 +105,12 @@ build/server_cert_check: server_cert_check.c ../components/nova/server_cert.c ..
 	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
 		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
 
-interop: build/build_msgs build/parse_msgs build/identity_msgs build/bundle_check build/pairing_peer build/pair_server build/server_cert_check
+build/session_peer: session_peer.c ../components/nova/session_tls.c ../components/nova/ws.c ../components/nova/identity.c ../components/nova/tls_profile.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c ../components/nova/proto.c $(CJSON_DIR)/cJSON.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
+		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
+
+interop: build/session_peer build/build_msgs build/parse_msgs build/identity_msgs build/bundle_check build/pairing_peer build/pair_server build/server_cert_check
 	set -o pipefail; ./build/build_msgs | cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin nova-esp-interop | diff -u interop/expected.txt -
 	set -o pipefail; cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin emit | ./build/parse_msgs | diff -u interop/expected_parse.txt -
 	set -o pipefail; ./build/identity_msgs | cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin identity
@@ -113,3 +118,4 @@ interop: build/build_msgs build/parse_msgs build/identity_msgs build/bundle_chec
 	cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin pairing
 	cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin pair_tls
 	set -o pipefail; cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin server_cert | tee build/server-cert-cases.txt | ./build/server_cert_check
+	cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin session

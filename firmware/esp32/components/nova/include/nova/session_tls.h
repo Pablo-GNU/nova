@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "nova/ws.h"
 
 /* The transport uses the same WANT and ERROR values as nova_pair_io. */
 #define NOVA_SESSION_IO_WANT (-2)
@@ -16,8 +17,17 @@ typedef enum {
     NOVA_SESSION_EXPIRED = -5,
     NOVA_SESSION_TIMEOUT = -6,
     NOVA_SESSION_CANCELLED = -7,
-    NOVA_SESSION_RESOURCE = -8
+    NOVA_SESSION_RESOURCE = -8,
+    NOVA_SESSION_HTTP = -9,
+    NOVA_SESSION_PROTOCOL = -10,
+    NOVA_SESSION_CLOSED = -11
 } nova_session_error;
+
+/* Optional output for a refused HTTP upgrade, populated before open returns NULL. */
+typedef struct {
+    int status;
+    char reason[128];
+} nova_session_http_error;
 
 typedef struct {
     const char *host;
@@ -29,6 +39,8 @@ typedef struct {
     size_t key_len;
     uint32_t step_timeout_ms;
     uint32_t total_timeout_ms;
+    size_t keep_limit;
+    nova_session_http_error *http_error;
 } nova_session_config;
 
 typedef struct {
@@ -47,6 +59,13 @@ typedef struct nova_session nova_session;
  * Configuration buffers are borrowed during open; the caller owns its key copy. */
 nova_session *nova_session_open(const nova_session_config *cfg, const nova_session_io *io,
     int *error);
+/* Send a complete text or binary message. Fatal errors persist across calls. */
+int nova_session_send(nova_session *session, nova_ws_type type, const uint8_t *data, size_t len);
+/* Returns 1 for a message, 0 on timeout, or a negative error. A zero timeout never waits.
+ * Message data is borrowed until the next poll; oversized messages have skipped set. */
+int nova_session_poll(nova_session *session, uint32_t max_ms, nova_ws_message *message);
+/* Send WebSocket close and TLS close_notify within one step timeout. */
+int nova_session_close(nova_session *session);
 void nova_session_free(nova_session *session);
 
 #endif

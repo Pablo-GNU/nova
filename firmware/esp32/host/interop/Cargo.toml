@@ -9,6 +9,8 @@ edition = "2021"
 nova-proto = { path = "../../../../crates/nova-proto" }
 nova-pki = { path = "../../../../crates/nova-pki" }
 nova-pair = { path = "../../../../crates/nova-pair" }
+nova-core = { path = "../../../../crates/nova-core" }
+tempfile = "3"
 serde_json = "1"
 rustls-pki-types = "1"
 rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
