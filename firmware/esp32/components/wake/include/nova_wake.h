@@ -5,9 +5,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Tuned with the user's voice on 2026-12-25 for model/wake.tflite.
- * Measure again when the model changes. */
-#define NOVA_WAKE_CUTOFF 212
+/* For model/wake.tflite. 212 was tried so that «hola nova» would answer: it did not, and
+ * ordinary speech («gentle») woke the board 19 times in 100 minutes, all between 212 and 231.
+ * «hey nova» and «oye nova» reach 252-255. Measure again when the model changes. */
+#define NOVA_WAKE_CUTOFF 250
 #define NOVA_WAKE_WINDOW 5
 
 typedef struct {
