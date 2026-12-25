@@ -215,7 +215,12 @@ build/link_peer: link_peer.c ../components/nova/link.c ../components/nova/sessio
 	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
 		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
 
-interop: build/link_peer build/session_peer build/build_msgs build/parse_msgs build/identity_msgs build/bundle_check build/pairing_peer build/pair_server build/server_cert_check
+build/voice_peer: voice_peer.c ../components/nova/voice.c ../components/nova/endpoint.c ../components/nova/frame.c ../components/nova/link.c ../components/nova/session_tls.c ../components/nova/ws.c ../components/nova/identity.c ../components/nova/tls_profile.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c ../components/nova/proto.c $(CJSON_DIR)/cJSON.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
+		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
+
+interop: build/voice_peer build/link_peer build/session_peer build/build_msgs build/parse_msgs build/identity_msgs build/bundle_check build/pairing_peer build/pair_server build/server_cert_check
 	set -o pipefail; ./build/build_msgs | cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin nova-esp-interop | diff -u interop/expected.txt -
 	set -o pipefail; cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin emit | ./build/parse_msgs | diff -u interop/expected_parse.txt -
 	set -o pipefail; ./build/identity_msgs | cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin identity
@@ -225,3 +230,4 @@ interop: build/link_peer build/session_peer build/build_msgs build/parse_msgs bu
 	set -o pipefail; cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin server_cert | tee build/server-cert-cases.txt | ./build/server_cert_check
 	cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin session
 	cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin link
+	cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin voice
