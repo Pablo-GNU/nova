@@ -86,7 +86,58 @@ fn scenario(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn allocation() -> Result<(), Box<dyn std::error::Error>> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let ca = Ca::generate(now)?;
+    for nth in 1.. {
+        let mut child = Command::new("./build/pairing_peer")
+            .arg("allocation").arg(nth.to_string())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        let mut input = child.stdin.take().ok_or("stdin")?;
+        let mut output = BufReader::new(child.stdout.take().ok_or("stdout")?);
+        let mut line = String::new();
+        if output.read_line(&mut line)? > 0 {
+            let hello: Hello = serde_json::from_str(&line)?;
+            if writeln!(input, "{{\"t\":\"csr_request\"}}").is_ok() {
+                line.clear();
+                if output.read_line(&mut line)? > 0 {
+                    let reply: Value = serde_json::from_str(&line)?;
+                    if let Some(csr_hex) = reply.get("csr").and_then(Value::as_str) {
+                        let cert = ca.issue_client(&decode(csr_hex), "esp-test", Role::Control, now)?;
+                        let b = Bundle { node_id: "esp-test".into(), role: "control".into(),
+                            nonce: hello.nonce, core_addrs: vec!["localhost:1234".into()],
+                            ca_cert: hex(ca.cert_der()), client_cert: hex(&cert.der) };
+                        let signed = b.sign(&ca)?;
+                        let msg = json!({"t":"bundle", "bundle":hex(&signed.bundle),
+                            "sig":hex(&signed.sig)});
+                        let _ = writeln!(input, "{msg}");
+                        let _ = writeln!(input, "{}", b.ca_cert);
+                        let _ = writeln!(input, "{}", b.client_cert);
+                        let _ = input.flush();
+                    }
+                }
+            }
+        }
+        drop(input);
+        let mut rest = String::new();
+        output.read_line(&mut rest)?;
+        let status = child.wait()?;
+        match status.code() {
+            Some(2) => {},
+            Some(0) => {
+                assert!(nth > 1, "allocation injection was not exercised");
+                assert!(rest.contains("\"bound\""));
+                println!("pairing allocation passed: {} failure positions", nth - 1);
+                return Ok(());
+            },
+            other => return Err(format!("allocation {nth}: child status {other:?}").into()),
+        }
+    }
+    unreachable!()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    allocation()?;
     for name in ["success", "bytes", "wrong_nonce", "other_key", "expired", "storage",
         "after_commit", "already_bound"] {
         scenario(name)?;

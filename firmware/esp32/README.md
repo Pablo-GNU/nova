@@ -12,8 +12,8 @@ C messages with nova-proto using `make -C firmware/esp32/host interop`.
 Interop also checks device CSRs and issued client certificates against nova-pki.
 The portable bundle validator checks signatures, certificate chains, time and identity.
 `nova/pairing.h` handles the line-based pairing conversation and exposes a verified
-bundle for durable commit before acknowledging it. The caller supplies transport,
-clock, timeout enforcement and storage.
+bundle for durable commit before acknowledging it. `nova/pair_tls.h` serves one
+connection over TLS using caller-supplied I/O, clocks, readiness and durable storage.
 Interop needs an offline Cargo cache and `~/.cargo/bin`.
 The parser uses ESP-IDF's cJSON; set `CJSON_DIR` to override its location.
 Input is length-delimited; protocol nesting is limited to 32 and pairing to 128.

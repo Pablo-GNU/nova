@@ -264,9 +264,12 @@ dependencies = [
  "nova-pki",
  "nova-proto",
  "rcgen",
+ "rustls",
  "rustls-pki-types",
  "serde_json",
  "time",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

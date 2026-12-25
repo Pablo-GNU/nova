@@ -10,12 +10,18 @@ export CARGO_BUILD_JOBS = 2
 
 .PHONY: test interop
 
-test: build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/bundle-cases.txt
+test: build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/bundle-cases.txt
 	./build/test
 	./build/test_parse
 	./build/test_identity
 	./build/test_bundle
 	./build/test_pairing
+	./build/test_pair_tls
+
+build/test_pair_tls: test_pair_tls.c ../components/nova/pair_tls.c ../components/nova/pairing.c ../components/nova/identity.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
+		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
 
 build/test_pairing: test_pairing.c ../components/nova/pairing.c ../components/nova/identity.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
 	mkdir -p build
@@ -66,9 +72,16 @@ build/pairing_peer: pairing_peer.c ../components/nova/pairing.c ../components/no
 	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
 		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
 
-interop: build/build_msgs build/parse_msgs build/identity_msgs build/bundle_check build/pairing_peer
+build/pair_server: pair_server.c ../components/nova/pair_tls.c ../components/nova/pairing.c ../components/nova/identity.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $(INCLUDES) -DNOVA_PAIR_STEP_MS=1400 -DNOVA_PAIR_TOTAL_MS=2000 \
+		-I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
+		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
+
+interop: build/build_msgs build/parse_msgs build/identity_msgs build/bundle_check build/pairing_peer build/pair_server
 	set -o pipefail; ./build/build_msgs | cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin nova-esp-interop | diff -u interop/expected.txt -
 	set -o pipefail; cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin emit | ./build/parse_msgs | diff -u interop/expected_parse.txt -
 	set -o pipefail; ./build/identity_msgs | cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin identity
 	set -o pipefail; ./build/identity_msgs | cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin bundle -- make | tee build/bundle-cases.txt | ./build/bundle_check
 	cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin pairing
+	cargo run --offline --quiet --manifest-path interop/Cargo.toml --bin pair_tls
