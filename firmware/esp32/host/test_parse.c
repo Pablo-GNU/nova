@@ -53,6 +53,17 @@ int main(void) {
     assert(msg.data.style.avatar == NOVA_STYLE_UNKNOWN);
     invalid(ENV("control.style.result", "{}"));
     invalid(ENV("control.style.changed", "{\"avatar\":1}"));
+    valid(ENV("control.quiet.changed", "{\"snapshot\":{}}"), NOVA_MSG_QUIET_CHANGED);
+    assert(msg.data.quiet.ok && msg.data.quiet.has_snapshot);
+    valid(ENV("control.quiet.result", "{\"ok\":true,\"snapshot\":{}}"),
+        NOVA_MSG_QUIET_RESULT);
+    assert(msg.data.quiet.ok && msg.data.quiet.has_snapshot);
+    valid(ENV("control.quiet.result", "{\"ok\":false,\"code\":\"busy\"}"),
+        NOVA_MSG_QUIET_RESULT);
+    assert(!msg.data.quiet.ok && !msg.data.quiet.has_snapshot);
+    assert(!strcmp(msg.data.quiet.code, "busy"));
+    invalid(ENV("control.quiet.changed", "{}"));
+    invalid(ENV("control.quiet.result", "{\"ok\":1}"));
     valid(ENV("heartbeat", "{\"timestamp_ms\":7}") " \t\r\n", NOVA_MSG_HEARTBEAT);
     assert(msg.data.heartbeat.timestamp_ms == 7);
     valid(ENV("hello_ack", "{\"accepted_version\":1,\"heartbeat_interval_secs\":15,\"server_time_ms\":3}"), NOVA_MSG_HELLO_ACK);

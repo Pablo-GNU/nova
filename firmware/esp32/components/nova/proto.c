@@ -105,6 +105,27 @@ int nova_build_heartbeat(char *out, size_t cap, const nova_env_t *e, uint64_t ti
     writer_t w; if (begin(&w, out, cap, e, "heartbeat")) return -1;
     raw(&w, "\"timestamp_ms\":"); number(&w, timestamp); return end(&w);
 }
+int nova_build_quiet_get(char *out, size_t cap, const nova_env_t *env)
+{
+    writer_t writer;
+    if (begin(&writer, out, cap, env, "control.quiet.get")) {
+        return -1;
+    }
+    return end(&writer);
+}
+
+int nova_build_quiet_set(char *out, size_t cap, const nova_env_t *env, bool on)
+{
+    writer_t writer;
+    if (begin(&writer, out, cap, env, "control.quiet.set_manual")) {
+        return -1;
+    }
+    raw(&writer, "\"targets\":[{\"device\":");
+    string(&writer, env->node);
+    raw(&writer, on ? "}],\"on\":true" : "}],\"on\":false");
+    return end(&writer);
+}
+
 int nova_build_style_get(char *out, size_t cap, const nova_env_t *env)
 {
     writer_t writer;

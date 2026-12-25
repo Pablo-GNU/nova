@@ -18,6 +18,23 @@ static void parse(nova_quiet_config *config, const char *json)
     assert(nova_quiet_parse(config, json, strlen(json), "board") == 0);
 }
 
+static void test_message(void)
+{
+    static const char snapshot[] = PREFIX WEEK "],\"manual\":[],\"skips\":[]" STATE;
+    static const char envelope[] = "{\"v\":1,\"id\":\"i\",\"node\":\"n\","
+        "\"type\":\"control.quiet.changed\",\"payload\":{\"snapshot\":"
+        PREFIX WEEK "],\"manual\":[],\"skips\":[]" STATE "}}";
+    nova_quiet_config expected, actual, before;
+    parse(&expected, snapshot);
+    assert(nova_quiet_from_message(&actual, envelope, strlen(envelope), "board") == 0);
+    assert(!memcmp(&actual, &expected, sizeof(actual)));
+    before = actual;
+    assert(nova_quiet_from_message(&actual, "{}", 2, "board") == -1);
+    assert(!memcmp(&actual, &before, sizeof(actual)));
+    assert(nova_quiet_from_message(&actual, envelope, strlen(envelope) - 1, "board") == -1);
+    assert(!memcmp(&actual, &before, sizeof(actual)));
+}
+
 static void test_windows(void)
 {
     static const char json[] = PREFIX WEEK "," WEEKEND "],\"manual\":[],\"skips\":[]" STATE;
@@ -175,6 +192,7 @@ static void test_limits(void)
 
 int main(void)
 {
+    test_message();
     test_windows();
     test_rules();
     test_invalid_and_binary();

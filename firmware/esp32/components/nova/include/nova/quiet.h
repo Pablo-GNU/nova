@@ -35,6 +35,8 @@ typedef struct {
 
 int nova_quiet_parse(nova_quiet_config *out, const char *json, size_t len,
     const char *device_id);
+int nova_quiet_from_message(nova_quiet_config *out, const char *json, size_t len,
+    const char *device_id);
 int nova_quiet_active(const nova_quiet_config *config, int weekday, int minute, uint64_t now_ms);
 int nova_quiet_now(const nova_quiet_config *config, int connected, int weekday, int minute,
     uint64_t now_ms);

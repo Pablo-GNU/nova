@@ -164,7 +164,7 @@ static int schedule_parse(nova_quiet_schedule *schedule, const cJSON *object, co
     return 0;
 }
 
-int nova_quiet_parse(nova_quiet_config *out, const char *json, size_t len, const char *device_id)
+static int quiet_from_object(nova_quiet_config *out, const cJSON *root, const char *device_id)
 {
     nova_quiet_config next = {0};
     const cJSON *array;
@@ -172,12 +172,7 @@ int nova_quiet_parse(nova_quiet_config *out, const char *json, size_t len, const
     const cJSON *state;
     const char *s;
     uint64_t n;
-    cJSON *root;
-    if (!out || !json || !device_id || !*device_id || len > JSON_LIMIT) {
-        return -1;
-    }
-    root = nova_json_parse_object(json, len);
-    if (!root) {
+    if (!object_valid(root)) {
         return -1;
     }
     if (number(field(root, "version"), &n) || n != 1 ||
@@ -255,12 +250,44 @@ int nova_quiet_parse(nova_quiet_config *out, const char *json, size_t len, const
     if (item && !cJSON_IsNull(item) && number(item, &next.state_until_ms)) {
         goto fail;
     }
-    cJSON_Delete(root);
     *out = next;
     return 0;
 fail:
-    cJSON_Delete(root);
     return -1;
+}
+
+static int quiet_parse_text(nova_quiet_config *out, const char *json, size_t len,
+    const char *device_id, int envelope)
+{
+    cJSON *root;
+    const cJSON *snapshot;
+    int result;
+    if (!out || !json || !device_id || !*device_id || len > JSON_LIMIT) {
+        return -1;
+    }
+    root = nova_json_parse_object(json, len);
+    if (!root) {
+        return -1;
+    }
+    snapshot = root;
+    if (envelope) {
+        const cJSON *payload = field(root, "payload");
+        snapshot = object_valid(payload) ? field(payload, "snapshot") : NULL;
+    }
+    result = quiet_from_object(out, snapshot, device_id);
+    cJSON_Delete(root);
+    return result;
+}
+
+int nova_quiet_parse(nova_quiet_config *out, const char *json, size_t len, const char *device_id)
+{
+    return quiet_parse_text(out, json, len, device_id, 0);
+}
+
+int nova_quiet_from_message(nova_quiet_config *out, const char *json, size_t len,
+    const char *device_id)
+{
+    return quiet_parse_text(out, json, len, device_id, 1);
 }
 
 int nova_quiet_active(const nova_quiet_config *config, int weekday, int minute, uint64_t now_ms)

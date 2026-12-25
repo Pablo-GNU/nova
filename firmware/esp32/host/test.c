@@ -45,7 +45,27 @@ static void test_style(void)
     assert(nova_build_style_set(out, sizeof out, &env, NOVA_STYLE_UNKNOWN) == -1);
 }
 
+static void test_quiet(void)
+{
+    nova_env_t env = {0, {0}, "n\"", NULL};
+    char out[256];
+    int n = nova_build_quiet_get(out, sizeof(out), &env);
+    assert(n > 0);
+    assert(!strcmp(out, "{\"v\":1,\"id\":\"00000000000000000000000000\","
+        "\"node\":\"n\\\"\",\"ref\":null,\"type\":\"control.quiet.get\",\"payload\":{}}"));
+    assert(nova_build_quiet_get(out, (size_t)n, &env) == -1);
+    n = nova_build_quiet_set(out, sizeof(out), &env, true);
+    assert(n > 0);
+    assert(!strcmp(out, "{\"v\":1,\"id\":\"00000000000000000000000000\","
+        "\"node\":\"n\\\"\",\"ref\":null,\"type\":\"control.quiet.set_manual\","
+        "\"payload\":{\"targets\":[{\"device\":\"n\\\"\"}],\"on\":true}}"));
+    assert(nova_build_quiet_set(out, (size_t)n, &env, true) == -1);
+    assert(nova_build_quiet_set(out, sizeof(out), &env, false) > 0);
+    assert(strstr(out, "\"on\":false"));
+}
+
 static void test_proto(void) {
+    test_quiet();
     test_style();
     nova_env_t e = { 0, {0}, "n\"\n\t\x01\xC3\xB1", "ref\\" };
     char id[27], next[27], out[2048], exact[2048];
