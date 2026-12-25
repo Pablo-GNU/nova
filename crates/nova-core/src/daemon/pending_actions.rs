@@ -82,6 +82,51 @@ fn visible(text: &str, secrets: &Result<Vec<String>, String>, incomplete: &mut b
     }
 }
 
+fn credential_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(name.as_str(), "authorization" | "proxy-authorization" | "cookie")
+        || ["token", "secret", "password", "passwd", "apikey", "api-key", "api_key",
+            "session", "signature"].iter().any(|part| name.contains(part))
+}
+
+fn credential_value(value: &str) -> bool {
+    value.len() >= 32
+        && value.bytes().all(|c| c.is_ascii_alphanumeric() || b"+/_=.-".contains(&c))
+        && value.bytes().any(|c| c.is_ascii_digit())
+        && value.bytes().any(|c| c.is_ascii_alphabetic())
+}
+
+fn visible_field(name: &str, value: &str, secrets: &Result<Vec<String>, String>,
+    incomplete: &mut bool) -> String
+{
+    if !value.is_empty() && (credential_name(name) || credential_value(value))
+        && !secrets.as_ref().is_ok_and(|values| has_secret(value, values))
+    {
+        *incomplete = true;
+        return format!("(texto no mostrado) ({} caracteres; sha256:{})",
+            value.chars().count(), fingerprint(value));
+    }
+    visible(value, secrets, incomplete)
+}
+
+fn visible_field_parts(name: &str, value: &str, secrets: &Result<Vec<String>, String>,
+    incomplete: &mut bool) -> String
+{
+    use crate::services::secret_store::{parse_references, Part};
+    let parts = parse_references(value).unwrap_or_default();
+    if !parts.iter().any(|part| matches!(part, Part::Reference(_))) {
+        return visible_field(name, value, secrets, incomplete);
+    }
+    parts.iter().map(|part| match part {
+        Part::Text(text) if text.trim().is_empty()
+            || ["Bearer ", "Basic ", "Token "].iter().any(|scheme| {
+                text.eq_ignore_ascii_case(scheme)
+            }) => text.to_string(),
+        Part::Text(text) => visible_field(name, text, secrets, incomplete),
+        Part::Reference(name) => format!("[secreto {}]", printable(name)),
+    }).collect()
+}
+
 // Keep duplicate keys: they are held by policy but still part of the effect shown to the user.
 enum NoticeValue {
     Scalar(Value),
@@ -228,20 +273,15 @@ fn notice_detail(request: &Value, secrets: &Result<Vec<String>, String>) -> (Str
     if !query.is_empty() {
         for parameter in query.split('&') {
             let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
-            let render = |text: &str, incomplete: &mut bool| visible(&decode_query(text), secrets, incomplete);
-            lines.push(format!("Parámetro: {}: {}", render(name, &mut incomplete), render(value, &mut incomplete)));
+            let name = decode_query(name);
+            let value = decode_query(value);
+            let shown_name = visible(&name, secrets, &mut incomplete);
+            let shown_value = visible_field_parts(&name, &value, secrets, &mut incomplete);
+            lines.push(format!("Parámetro: {shown_name}: {shown_value}"));
         }
     }
     for (name, value) in &parsed.headers {
-        use crate::services::secret_store::{parse_references, Part};
-        let parts = parse_references(value).unwrap_or_default();
-        let references: Vec<_> = parts.iter().filter_map(|part| match part { Part::Reference(name) => Some(*name), _ => None }).collect();
-        let rendered = if references.is_empty() { visible(value, secrets, &mut incomplete) } else {
-            parts.iter().map(|part| match part {
-                Part::Text(text) => visible(text, secrets, &mut incomplete),
-                Part::Reference(name) => format!("[secreto {}]", printable(name)),
-            }).collect::<String>()
-        };
+        let rendered = visible_field_parts(name.as_str(), value, secrets, &mut incomplete);
         lines.push(format!("Cabecera: {}: {rendered}", visible(name.as_str(), secrets, &mut incomplete)));
         if matches!(name.as_str(), "x-http-method-override" | "x-method-override" | "x-http-method") {
             lines.push(format!("Atención: cambia el método a {rendered}"));
@@ -288,6 +328,50 @@ fn notice_detail(request: &Value, secrets: &Result<Vec<String>, String>) -> (Str
 #[cfg(test)]
 mod notice_tests {
     use super::*;
+
+    #[test]
+    fn pending_authentication_scheme_with_vault_reference() {
+        let notice = |authorization: &str| {
+            let request = json!({
+                "method": "POST",
+                "url": "https://example.com/path",
+                "headers": {"Authorization": authorization, "X-Vault": "${secret:OTHER}"}
+            });
+            notice_detail(&request, &Ok(vec![])).0
+        };
+        for scheme in ["Bearer", "basic", "TOKEN"] {
+            let detail = notice(&format!("{scheme} ${{secret:TOKEN}}"));
+            assert!(detail.contains(&format!("{scheme} [secreto TOKEN]")), "{detail}");
+            assert!(!detail.contains("incompleto: true"), "{detail}");
+        }
+        let detail = notice("Bearer abc${secret:TOKEN}");
+        assert!(!detail.contains("Bearer abc"), "{detail}");
+        assert!(detail.contains(&format!("sha256:{}", fingerprint("Bearer abc"))), "{detail}");
+        assert!(detail.contains("[secreto TOKEN]"), "{detail}");
+        let detail = notice("Bearer literal");
+        assert!(!detail.contains("Bearer literal"), "{detail}");
+        assert!(detail.contains(&format!("sha256:{}", fingerprint("Bearer literal"))), "{detail}");
+    }
+
+    #[test]
+    fn pending_masks_literal_credentials() {
+        let token = "abc12345678901234567890123456789";
+        let request = json!({
+            "method":"POST",
+            "url":format!("https://example.com/path?Password=short&mode={token}&plain=hello"),
+            "headers":{"Authorization":"literal", "X-Mode":token,
+                "X-Other":"hello", "Cookie":"${secret:COOKIE}"},
+            "body":"{\"password\":\"visible\"}"
+        });
+        let (detail, _) = notice_detail(&request, &Ok(vec![]));
+        assert!(!detail.contains("literal"), "{detail}");
+        assert!(!detail.contains("short"), "{detail}");
+        assert!(!detail.contains(token), "{detail}");
+        assert!(detail.contains(&format!("sha256:{}", fingerprint(token))), "{detail}");
+        assert!(detail.contains("[secreto COOKIE]"), "{detail}");
+        assert!(detail.contains("plain: hello"), "{detail}");
+        assert!(detail.contains("password: visible"), "{detail}");
+    }
 
     #[test]
     fn pending_unreadable_vault_has_distinct_refusal() {
@@ -373,7 +457,7 @@ mod notice_tests {
         assert!(detail.contains("mode: hello world"), "{detail}");
         assert!(detail.contains("bad: %ZZ"), "{detail}");
         assert!(!detail.contains("hiddenvalue"), "{detail}");
-        assert!(detail.contains("Bearer [secreto TOKEN] suffix"), "{detail}");
+        assert!(detail.contains("[secreto TOKEN]"), "{detail}");
         assert!(detail.contains(&format!("sha256:{}", fingerprint("xxxxx"))), "{detail}");
         assert_eq!(fingerprint("xxxxx").len(), 16);
         let mut changed = request.clone();

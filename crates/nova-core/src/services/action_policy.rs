@@ -109,7 +109,20 @@ pub fn classify_http(
         (Some(host), _) => format!("Enviar una orden HTTP a una dirección de {host}"),
         _ => "Enviar una petición HTTP".to_owned(),
     };
-    let summary = action_summary(clean_path, body).unwrap_or(summary);
+    let trusted = home_assistant.and_then(|s| Destination::parse(s).ok());
+    let summary = if origin.is_some() && origin == trusted {
+        plain_ha_summary(method, clean_path, body)
+            .or_else(|| action_summary(clean_path, body))
+            .unwrap_or(summary)
+    } else if let Some(host) = origin.as_ref() {
+        match method {
+            "POST" | "PUT" | "PATCH" => format!("Enviar datos a {host}"),
+            "DELETE" => format!("Borrar algo en {host}"),
+            _ => summary,
+        }
+    } else {
+        summary
+    };
     let verdict = |decision, checks| Verdict {
         decision,
         summary: summary.clone(),
@@ -131,7 +144,6 @@ pub fn classify_http(
     {
         return verdict(Decision::Hold, vec![]);
     }
-    let trusted = home_assistant.and_then(|s| Destination::parse(s).ok());
     if matches!(method, "GET" | "HEAD") {
         if body.is_some() {
             return verdict(Decision::Hold, vec![]);
@@ -147,6 +159,19 @@ pub fn classify_http(
     let Some(path) = path else {
         return verdict(Decision::Hold, vec![]);
     };
+    if path == "/api/config/core/check_config" && body.is_none_or(|b| b.is_empty()) {
+        return verdict(Decision::Read, vec![]);
+    }
+    if path == "/api/template" {
+        let valid = body.and_then(parse_object).is_some_and(|obj| {
+            obj.len() <= 2
+                && obj.get("template").and_then(|v| v.as_str())
+                    .is_some_and(|s| s.len() <= 32 * 1024)
+                && obj.keys().all(|key| key == "template" || key == "variables")
+                && obj.get("variables").is_none_or(|v| v.is_object())
+        });
+        return verdict(if valid { Decision::Read } else { Decision::Hold }, vec![]);
+    }
     let Some(rest) = path.strip_prefix("/api/services/") else {
         return verdict(Decision::Hold, vec![]);
     };
@@ -435,6 +460,64 @@ pub(crate) fn safe_segment(segment: &str) -> bool {
     !(segment.len() >= 12 && (digits >= 4 || segment.bytes().all(|c| c.is_ascii_hexdigit())))
 }
 
+fn plain_ha_summary(method: &str, path: Option<&str>, body: Option<&[u8]>) -> Option<String> {
+    let path = path?;
+    if let Some(id) = path.strip_prefix("/api/config/automation/config/") {
+        if !id.is_empty() && safe_segment(id) {
+            match method {
+                "DELETE" => return Some("Borrar una automatización".into()),
+                "POST" => return Some("Modificar una automatización".into()),
+                _ => (),
+            }
+        }
+    }
+    if let Some((domain, service)) = path.strip_prefix("/api/services/")
+        .and_then(|rest| rest.split_once('/'))
+    {
+        if !domain.is_empty() && !service.is_empty()
+            && safe_segment(domain) && safe_segment(service)
+        {
+            if domain == "automation" {
+                if let Some(summary) = action_summary(Some(path), body) {
+                    return Some(summary);
+                }
+            }
+            let entity = body.and_then(parse_object).and_then(|obj| {
+                let entity = obj.get("entity_id")?.as_str()?;
+                let id = entity.strip_prefix(domain)?.strip_prefix('.')?;
+                (!id.is_empty() && safe_segment(id)).then(|| id.to_owned())
+            });
+            if let Some(id) = entity {
+                let prefix = match (domain, service) {
+                    ("lock", "unlock") => Some("Abrir la cerradura"),
+                    ("lock", "lock") => Some("Cerrar la cerradura"),
+                    ("alarm_control_panel", _) => Some("Cambiar la alarma"),
+                    ("script", _) => Some("Ejecutar el guion"),
+                    ("switch", "turn_on") => Some("Encender el interruptor"),
+                    ("switch", "turn_off") => Some("Apagar el interruptor"),
+                    ("switch", "toggle") => Some("Cambiar el interruptor"),
+                    ("cover", "open_cover") => Some("Abrir"),
+                    ("cover", "close_cover") => Some("Cerrar"),
+                    _ => None,
+                };
+                if let Some(prefix) = prefix {
+                    return Some(format!("{prefix} «{id}»"));
+                }
+            }
+            match (domain, service) {
+                ("homeassistant", "restart") => return Some("Reiniciar Home Assistant".into()),
+                ("homeassistant", "stop") => return Some("Parar Home Assistant".into()),
+                _ => return Some(format!("Usar «{domain}.{service}» en Home Assistant")),
+            }
+        }
+    }
+    if path.len() <= 80 && path.split('/').all(safe_segment) {
+        Some(format!("Cambiar algo en Home Assistant ({path})"))
+    } else {
+        Some("Cambiar algo en Home Assistant (ruta)".into())
+    }
+}
+
 fn action_summary(path: Option<&str>, body: Option<&[u8]>) -> Option<String> {
     let path = path?;
     let (domain, service) = path.strip_prefix("/api/services/")?.split_once('/')?;
@@ -519,6 +602,59 @@ mod tests {
             Some(HA),
         )
     }
+    #[test]
+    fn action_policy_plain_held_titles() {
+        for (path, body, expected) in [
+            ("/api/services/lock/unlock", r#"{"entity_id":"lock.x"}"#,
+                "Abrir la cerradura «x»"),
+            ("/api/services/alarm_control_panel/arm_away",
+                r#"{"entity_id":"alarm_control_panel.x"}"#, "Cambiar la alarma «x»"),
+            ("/api/services/script/run", r#"{"entity_id":"script.x"}"#,
+                "Ejecutar el guion «x»"),
+            ("/api/services/switch/toggle", r#"{"entity_id":"switch.x"}"#,
+                "Cambiar el interruptor «x»"),
+            ("/api/services/homeassistant/restart", "{}", "Reiniciar Home Assistant"),
+            ("/api/services/custom/do_it", "{}", "Usar «custom.do_it» en Home Assistant"),
+            ("/api/config/automation/config/x", "{}", "Modificar una automatización"),
+            ("/other", "{}", "Cambiar algo en Home Assistant (/other)"),
+        ] {
+            assert_eq!(classify(path, body).summary, expected, "{path}");
+        }
+        assert_eq!(classify_http("DELETE", &format!("{HA}/api/config/automation/config/x"),
+            None, Some(HA)).summary, "Borrar una automatización");
+        assert_eq!(classify_http("POST", "https://other.example.test/path", None, Some(HA))
+            .summary, "Enviar datos a https://other.example.test:443");
+        assert_eq!(classify("/api/services/automation/turn_off",
+            r#"{"entity_id":"automation.x"}"#).summary, "Desactivar la automatización «x»");
+    }
+
+    #[test]
+    fn action_policy_post_read_endpoints() {
+        let template = r#"{"template":"{{ states.media_player }}","variables":{}}"#;
+        assert_eq!(classify("/api/template", template).decision, Decision::Read);
+        assert_eq!(classify("/api/config/core/check_config", "").decision, Decision::Read);
+        for path in [
+            "/api/template?x=1", "/api//template", "/api/%74emplate", "/api/./template",
+            "/api/events/x", "/api/states/light.x", "/api/services/lock/unlock",
+            "/api/intent/handle", "/api/config/x",
+        ] {
+            assert_eq!(classify(path, template).decision, Decision::Hold, "{path}");
+        }
+        for body in ["{}", r#"{"template":1}"#, r#"{"template":"x","extra":1}"#,
+            r#"{"template":"x","variables":[]}"#, r#"{"template":"x","template":"y"}"#] {
+            assert_eq!(classify("/api/template", body).decision, Decision::Hold, "{body}");
+        }
+        let large = format!(r#"{{"template":"{}"}}"#, "x".repeat(32 * 1024 + 1));
+        assert_eq!(classify("/api/template", &large).decision, Decision::Hold);
+        let boundary = format!(r#"{{"template":"{}"}}"#, "x".repeat(32 * 1024));
+        assert_eq!(classify("/api/template", &boundary).decision, Decision::Read);
+        assert_eq!(classify("/api/config/core/check_config", "{}").decision, Decision::Hold);
+        assert_eq!(classify_http("POST", "https://other.example.test/api/template",
+            Some(template.as_bytes()), Some(HA)).decision, Decision::Hold);
+        assert_eq!(classify("/api/services/light/turn_on", r#"{"entity_id":"light.x"}"#)
+            .decision, Decision::Everyday);
+    }
+
     #[test]
     fn action_policy_home_assistant_mcp_origin_and_paths() {
         for url in ["https://example.com/api/mcp", "https://example.com/api/mcp/foo", "https://example.com/mcp_server/foo"] { assert!(guard_home_assistant_mcp(url, None), "{url}"); }
