@@ -25,6 +25,8 @@ pub mod secret_store;
 pub mod sessions;
 pub mod speech;
 pub(crate) mod settings;
+#[allow(dead_code)]
+pub(crate) mod turn_origin;
 pub(crate) mod turns;
 pub(crate) mod voice;
 
