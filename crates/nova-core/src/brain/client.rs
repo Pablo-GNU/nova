@@ -289,10 +289,47 @@ impl Drop for ScheduledGuard {
 struct AbortGuard(Option<mpsc::UnboundedSender<Value>>);
 fn scheduled_origin() -> TurnOrigin { TurnOrigin::new("schedule", false) }
 
-struct OriginGuard { origin: Arc<Mutex<BrainOrigin>>, turn: u64 }
+#[cfg(test)]
+mod turn_end_tests {
+    use super::*;
+
+    #[test]
+    fn only_untrusted_guards_broadcast_their_turn() {
+        let origin = Arc::new(Mutex::new(BrainOrigin::default()));
+        let mut ends = turn_ends();
+        let untrusted = u64::MAX - 1;
+        let trusted = u64::MAX;
+        origin.lock().unwrap().begin(
+            untrusted, TurnOrigin::new("terminal", false), std::time::Instant::now(),
+        );
+        drop(OriginGuard { origin: origin.clone(), turn: untrusted, untrusted: true });
+        origin.lock().unwrap().begin(
+            trusted, TurnOrigin::new("control", true), std::time::Instant::now(),
+        );
+        drop(OriginGuard { origin, turn: trusted, untrusted: false });
+        let mut observed = false;
+        while let Ok(turn) = ends.try_recv() {
+            assert_ne!(turn, trusted);
+            observed |= turn == untrusted;
+        }
+        assert!(observed);
+    }
+}
+
+static TURN_ENDS: std::sync::LazyLock<broadcast::Sender<u64>> =
+    std::sync::LazyLock::new(|| broadcast::channel(256).0);
+
+pub(crate) fn turn_ends() -> broadcast::Receiver<u64> {
+    TURN_ENDS.subscribe()
+}
+
+struct OriginGuard { origin: Arc<Mutex<BrainOrigin>>, turn: u64, untrusted: bool }
 impl Drop for OriginGuard {
     fn drop(&mut self) {
         self.origin.lock().unwrap_or_else(|e| e.into_inner()).end(self.turn, tokio::time::Instant::now().into_std());
+        if self.untrusted {
+            let _ = TURN_ENDS.send(self.turn);
+        }
     }
 }
 
@@ -872,8 +909,9 @@ impl BrainClient {
         let turn = NEXT_TURN.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |turn| {
             turn.checked_add(1)
         }).expect("brain turn ID space exhausted");
+        let untrusted = !origin.trusted;
         self.origin.lock().unwrap_or_else(|e| e.into_inner()).begin(turn, origin, tokio::time::Instant::now().into_std());
-        let _origin_guard = OriginGuard { origin: self.origin.clone(), turn };
+        let _origin_guard = OriginGuard { origin: self.origin.clone(), turn, untrusted };
         if let Some(guard) = scheduled_guard.as_mut() { guard.abort_on_drop = true; }
         let mut events = self.subscribe();
         let mut abort = AbortGuard(if idle_only { None } else { Some(self.lines.clone()) });

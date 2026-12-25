@@ -79,9 +79,12 @@ impl BrainOrigin {
     }
 }
 
-pub fn brain_operation_allowed(op: &str, action: Option<&str>, trusted: bool) -> bool {
+pub fn brain_operation_allowed(
+    op: &str, action: Option<&str>, trusted: bool, running: bool,
+) -> bool {
     // Starting a configured local MCP server is harmless; its relay checks every call.
     trusted
+        || (running && matches!((op, action), ("desktop", Some("open" | "wait" | "act" | "close"))))
         || matches!(
             (op, action),
             (
@@ -190,12 +193,19 @@ mod tests {
             ("email", Some("unknown")),
         ];
         for (op, action) in allowed {
-            assert!(brain_operation_allowed(op, action, false), "{op} {action:?}");
-            assert!(brain_operation_allowed(op, action, true), "{op} {action:?}");
+            assert!(brain_operation_allowed(op, action, false, false), "{op} {action:?}");
+            assert!(brain_operation_allowed(op, action, true, false), "{op} {action:?}");
         }
         for (op, action) in denied {
-            assert!(!brain_operation_allowed(op, action, false), "{op} {action:?}");
-            assert!(brain_operation_allowed(op, action, true), "{op} {action:?}");
+            assert!(!brain_operation_allowed(op, action, false, true), "{op} {action:?}");
+            assert!(brain_operation_allowed(op, action, true, false), "{op} {action:?}");
+        }
+        for action in ["open", "wait", "act", "close"] {
+            assert!(brain_operation_allowed("desktop", Some(action), false, true));
+            assert!(!brain_operation_allowed("desktop", Some(action), false, false));
+        }
+        for action in ["stop", "list", "answer", "dequeue"] {
+            assert!(!brain_operation_allowed("desktop", Some(action), false, true));
         }
     }
 

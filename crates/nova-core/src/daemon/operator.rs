@@ -341,6 +341,7 @@ pub(super) mod server {
                 }
                 if let Ok(mut value) = parsed {
                     let op = value.get("op").and_then(|op| serde_json::from_value::<Op>(op.clone()).ok());
+                    let mut brain_origin = None;
                     if matches!(access, Access::Brain) {
                         if !brain_allowed(op, &value) {
                             let _ = write_json(&mut writer, &serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"forbidden","message":"operation not allowed on brain socket"}})).await;
@@ -353,7 +354,9 @@ pub(super) mod server {
                         );
                         let op_name = value.get("op").and_then(Value::as_str).unwrap_or("");
                         let action = value.get("action").and_then(Value::as_str);
-                        if !crate::services::turn_origin::brain_operation_allowed(op_name, action, origin.trusted) {
+                        if !crate::services::turn_origin::brain_operation_allowed(
+                            op_name, action, origin.trusted, origin.running,
+                        ) {
                             if let Ok(guard) = shared.lock() {
                                 let audit = crate::storage::NewAuditEntry { ts: super::super::serve::now(), actor: "mcp".into(), action: "action.refused".into(), target_node: None, params_json: serde_json::json!({"op":op_name,"action":action,"origin":origin.actor_id}).to_string(), outcome: "denied".into() };
                                 if guard.0.append_audit(&audit).is_err() { eprintln!("brain socket: could not audit refused action"); }
@@ -361,6 +364,7 @@ pub(super) mod server {
                             let _ = write_json(&mut writer, &serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"forbidden","message":crate::services::turn_origin::REFUSAL}})).await;
                             break;
                         }
+                        brain_origin = Some(origin.clone());
                         // MCP is the existing audit identity for the brain's tools.
                         value["actor"] = serde_json::json!("mcp");
                         if op == Some(Op::Desktop) && value["action"] == "open" {
@@ -544,7 +548,10 @@ pub(super) mod server {
                         break;
                     }
                     if op == Some(Op::Desktop) {
-                        desktop_request(value, &shared, &desktop, &mut writer, &mut shutdown).await;
+                        desktop_request(
+                            value, brain_origin.as_ref(), &shared, &desktop, &mut writer,
+                            &mut shutdown,
+                        ).await;
                         break;
                     }
                     if op == Some(Op::Exec) {

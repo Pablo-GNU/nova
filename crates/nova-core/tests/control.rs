@@ -5076,6 +5076,231 @@ async fn pending_non_chat_id_rejects_chat_and_non_chat_duplicates() {
 }
 
 #[tokio::test]
+async fn desktop_untrusted_turn_requests_notice_and_ticket() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut control, mut node) = session_fixture_screen().await;
+    let mut approver = second_control(&tmp, &store, &server).await;
+    store.set_setting("approvals.device.control", "0").unwrap();
+    store.set_setting("approvals.device.control-b", "1").unwrap();
+    let (stream, fake) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+    let (reader, mut writer) = tokio::io::split(fake);
+    let mut lines = BufReader::new(reader).lines();
+    send_turn(&mut control, "desktop-origin", None).await;
+    let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(prompt["type"], "prompt");
+    let socket = tmp.path().join("state/brain/ipc/operator.sock");
+    let invented = desktop_call(&socket, json!({"id":2,"op":"desktop","action":"act",
+        "node":"node","token":"invented","request":{"type":"desktop.type",
+        "payload":{"text":"hi"}}})).await;
+    assert_eq!(invented["error"]["code"], "forbidden");
+    let open_socket = socket.clone();
+    let opened = tokio::spawn(async move {
+        desktop_call(&open_socket, json!({"id":1,"op":"desktop","action":"open",
+            "node":"node","controller":"test"})).await
+    });
+    let request_id = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(item) = store.list_attention(true).unwrap().into_iter()
+                .find(|item| item.title == "Control remoto solicitado")
+            {
+                let detail = item.detail.as_deref().unwrap();
+                assert!(detail.starts_with("Pedido desde "));
+                assert!(detail.contains("«desktop-origin»"));
+                break item.session.strip_prefix("nova.desktop:").unwrap().parse::<u64>().unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert!(!opened.is_finished());
+    control.send(&Envelope::new("terminal-answer", "control", None,
+        Message::ControlDesktopAnswer(nova_proto::ControlDesktopAnswer {
+            request_id, accept: true,
+        }))).await.unwrap();
+    let refusal = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Event::Message(reply) = control.next().await.unwrap() {
+                if reply.r#ref.as_deref() == Some("terminal-answer") { break reply; }
+            }
+        }
+    }).await.unwrap();
+    assert!(matches!(refusal.message, Message::Error(ref error)
+        if error.message == "Apruébalo en el móvil o en el PC"));
+    assert!(!opened.is_finished());
+    approver.send(&Envelope::new("answer", "control-b", None,
+        Message::ControlDesktopAnswer(nova_proto::ControlDesktopAnswer {
+            request_id, accept: true,
+        }))).await.unwrap();
+    let envelope = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Event::Message(envelope) = node.next().await.unwrap() {
+                if matches!(envelope.message, Message::DesktopOpen(_)) { break envelope; }
+            }
+        }
+    }).await.unwrap();
+    let Message::DesktopOpen(open) = envelope.message else { unreachable!() };
+    node.send(&Envelope::new("open-ok", "node", Some(envelope.id),
+        Message::DesktopResult(nova_proto::DesktopResult {
+            session: open.session.clone(), ok: true,
+        }))).await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(3), opened).await.unwrap().unwrap();
+    assert_eq!(response["ok"], true, "{response}");
+    let token = response["token"].as_str().unwrap().to_owned();
+    let act_socket = socket.clone();
+    let act_token = token.clone();
+    let act = tokio::spawn(async move {
+        desktop_call(&act_socket, json!({"id":3,"op":"desktop","action":"act",
+            "node":"node","token":act_token,"request":{"type":"desktop.type",
+            "payload":{"text":"hi"}}})).await
+    });
+    let envelope = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Event::Message(envelope) = node.next().await.unwrap() {
+                if matches!(envelope.message, Message::DesktopType(_)) { break envelope; }
+            }
+        }
+    }).await.unwrap();
+    node.send(&Envelope::new("act-ok", "node", Some(envelope.id),
+        Message::DesktopResult(nova_proto::DesktopResult {
+            session: open.session.clone(), ok: true,
+        }))).await.unwrap();
+    assert_eq!(act.await.unwrap()["ok"], true);
+    for action in ["desktop.request", "desktop.act"] {
+        assert!(store.list_audit().unwrap().iter().any(|entry| {
+            entry.action == action && serde_json::from_str::<Value>(&entry.params_json)
+                .unwrap()["origin"] == "control"
+        }));
+    }
+    writer.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],
+        "success":true,"data":{"disposition":"handled"}})).as_bytes()).await.unwrap();
+    let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    writer.write_all(format!("{}\n", json!({"type":"response","id":last["id"],
+        "success":true,"data":{"text":"done"}})).as_bytes()).await.unwrap();
+    let close = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Event::Message(envelope) = node.next().await.unwrap() {
+                if matches!(envelope.message, Message::DesktopClose(_)) { break envelope; }
+            }
+        }
+    }).await.unwrap();
+    let Message::DesktopClose(close_message) = close.message else { unreachable!() };
+    assert_eq!(close_message.session, open.session);
+    node.send(&Envelope::new("close-ok", "node", Some(close.id),
+        Message::DesktopResult(nova_proto::DesktopResult {
+            session: close_message.session, ok: true,
+        }))).await.unwrap();
+    let refused = desktop_call(&socket, json!({"id":4,"op":"desktop","action":"act",
+        "node":"node","token":token,"request":{"type":"desktop.type",
+        "payload":{"text":"hi"}}})).await;
+    assert_eq!(refused["error"]["code"], "forbidden");
+    assert!(store.list_attention(true).unwrap().iter()
+        .all(|item| item.title != "Control remoto solicitado"));
+    assert!(store.list_audit().unwrap().iter().any(|entry| {
+        entry.action == "desktop.close" && serde_json::from_str::<Value>(&entry.params_json)
+            .unwrap()["reason"] == "turn_ended"
+    }));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_untrusted_queued_denial_reaches_wait() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (tmp, store, server, mut control, _node) = session_fixture_screen().await;
+    let mut approver = second_control(&tmp, &store, &server).await;
+    store.set_setting("approvals.device.control", "0").unwrap();
+    store.set_setting("approvals.device.control-b", "1").unwrap();
+    let full = tmp.path().join("state/operator.sock");
+    let first_path = full.clone();
+    let first = tokio::spawn(async move {
+        desktop_call(&first_path, json!({"id":1,"op":"desktop","action":"open",
+            "node":"node"})).await
+    });
+    let first_id = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let list = desktop_call(&full, json!({"id":1,"op":"desktop","action":"list"})).await;
+            if let Some(id) = list["pending"][0]["request_id"].as_u64() { break id; }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    let (stream, fake) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+    let (reader, _writer) = tokio::io::split(fake);
+    let mut lines = BufReader::new(reader).lines();
+    send_turn(&mut control, "queued-desktop", None).await;
+    let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(prompt["type"], "prompt");
+    let socket = tmp.path().join("state/brain/ipc/operator.sock");
+    let queued = desktop_call(&socket, json!({"id":2,"op":"desktop","action":"open",
+        "node":"node","controller":"queued"})).await;
+    let ticket = queued["ticket"].as_str().unwrap();
+    assert_eq!(queued["queued"], true);
+    assert_eq!(desktop_call(&full, json!({"id":3,"op":"desktop","action":"answer",
+        "request_id":first_id,"accept":false})).await["ok"], true);
+    assert_eq!(first.await.unwrap()["error"]["code"], "denied");
+    let promoted = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(item) = store.list_attention(true).unwrap().into_iter().find(|item| {
+                item.detail.as_deref().is_some_and(|s| s.contains("«queued-desktop»"))
+            }) {
+                break item.session.strip_prefix("nova.desktop:").unwrap().parse::<u64>().unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    approver.send(&Envelope::new("deny", "control-b", None,
+        Message::ControlDesktopAnswer(nova_proto::ControlDesktopAnswer {
+            request_id: promoted, accept: false,
+        }))).await.unwrap();
+    let waited = tokio::time::timeout(Duration::from_secs(3), desktop_call(&socket,
+        json!({"id":4,"op":"desktop","action":"wait","ticket":ticket}))).await.unwrap();
+    assert_eq!(waited["error"]["code"], "denied");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_untrusted_cancel_resolves_pending_notice() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (tmp, store, server, mut control, _node) = session_fixture_screen().await;
+    store.set_setting("approvals.device.control", "0").unwrap();
+    let (stream, fake) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+    let (reader, mut writer) = tokio::io::split(fake);
+    let mut lines = BufReader::new(reader).lines();
+    send_turn(&mut control, "pending-desktop", None).await;
+    let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    writer.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],
+        "success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
+    let socket = tmp.path().join("state/brain/ipc/operator.sock");
+    let opened = tokio::spawn(async move {
+        desktop_call(&socket, json!({"id":1,"op":"desktop","action":"open",
+            "node":"node"})).await
+    });
+    let attention = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(item) = store.list_attention(true).unwrap().into_iter()
+                .find(|item| item.title == "Control remoto solicitado") {
+                break item.id;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    let cancel = nova_proto::decode_frame(&json!({"v":1,"id":"cancel","node":"control",
+        "type":"control.text.cancel","payload":{"ref":"pending-desktop"}}).to_string())
+        .unwrap();
+    control.send(&cancel).await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(3), opened).await.unwrap().unwrap();
+    assert_eq!(response["error"]["code"], "cancelled");
+    assert!(store.get_attention(attention).unwrap().resolved_at.is_some());
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn unapproved_control_turn_refuses_brain_actions_and_allows_reads() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -5095,7 +5320,6 @@ async fn unapproved_control_turn_refuses_brain_actions_and_allows_reads() {
             ("session", "open", json!({"id":1,"op":"session","action":"open","node":"node","cwd":"/tmp","prompt":"hello"})),
             ("email", "send_request", json!({"id":2,"op":"email","action":"send_request"})),
             ("file", "send", json!({"id":3,"op":"file","action":"send"})),
-            ("desktop", "open", json!({"id":4,"op":"desktop","action":"open","node":"node"})),
             ("secret.propose", "", json!({"id":5,"op":"secret.propose","kind":"destination"})),
         ];
         for (op, action, request) in cases {

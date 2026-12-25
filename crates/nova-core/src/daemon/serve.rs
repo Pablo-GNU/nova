@@ -2502,7 +2502,10 @@ async fn node_desktop_call(node: String, call: nova_proto::NodeDesktopCall, shar
     let result = if let Ok((reader, writer)) = tokio::net::UnixStream::pair() {
         let (_, mut writer) = writer.into_split();
         let request = async {
-            super::desktop_ops::desktop_request(serde_json::Value::Object(args), &shared, &desktop, &mut writer, &mut shutdown).await;
+            super::desktop_ops::desktop_request(
+                serde_json::Value::Object(args), None, &shared, &desktop, &mut writer,
+                &mut shutdown,
+            ).await;
             drop(writer);
         };
         let read = async {
