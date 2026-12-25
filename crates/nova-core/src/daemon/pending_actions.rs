@@ -338,16 +338,20 @@ pub(crate) fn decide(store: &Store, attention_id: i64, value: &str, actor: &str,
     })
 }
 
-pub(crate) fn finish(store: &Store, attention_id: i64, summary: &str, outcome: &Result<u16, String>, now: i64) -> Result<(), Error> {
+pub(crate) enum Outcome { Status(u16), Failed, Unknown }
+
+pub(crate) fn finish(store: &Store, attention_id: i64, summary: &str, outcome: &Outcome, now: i64) -> Result<(), Error> {
     store.transaction(|store| {
         let row = store.pending_action(attention_id)?.ok_or_else(|| Error::InvalidState("Esta solicitud ya no está pendiente".into()))?;
         if row.state != "executing" { return Err(Error::InvalidState("Esta solicitud no se está ejecutando".into())); }
         store.delete_pending_action(attention_id)?;
-        let success = matches!(outcome, Ok(status) if (200..300).contains(status));
-        let status = outcome.as_ref().map(|status| status.to_string()).unwrap_or_else(|_| "error".into());
-        store.append_audit(&NewAuditEntry { ts: now, actor: "core".into(), action: "action.executed".into(), target_node: None, params_json: json!({"attention_id":attention_id,"status":status}).to_string(), outcome: if success { "ok" } else { "error" }.into() })?;
+        let success = matches!(outcome, Outcome::Status(status) if (200..300).contains(status));
+        let unknown = matches!(outcome, Outcome::Unknown);
+        let status = match outcome { Outcome::Status(status) => status.to_string(), _ => "error".into() };
+        let params = if unknown { json!({"attention_id":attention_id}) } else { json!({"attention_id":attention_id,"status":status}) };
+        store.append_audit(&NewAuditEntry { ts: now, actor: "core".into(), action: if unknown { "action.unknown" } else { "action.executed" }.into(), target_node: None, params_json: params.to_string(), outcome: if unknown { "unknown" } else if success { "ok" } else { "error" }.into() })?;
         let marker = format!("{PREFIX}outcome.{attention_id}");
-        let notice = Attention { id: 0, node: "core".into(), session: marker.clone(), kind: "notice".into(), title: format!("{}: {summary}", if success { "Hecho" } else { "No se pudo" }), cwd: marker, detail: if success { None } else { Some(format!("Resultado: {status}")) }, question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None };
+        let notice = Attention { id: 0, node: "core".into(), session: marker.clone(), kind: "notice".into(), title: format!("{}: {summary}", if unknown { "No se sabe si se completó" } else if success { "Hecho" } else { "No se pudo" }), cwd: marker, detail: if unknown { Some("Comprueba su estado antes de pedirlo otra vez.".into()) } else if success { None } else { Some(format!("Resultado: {status}")) }, question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None };
         store.upsert_attention(&notice)?;
         Ok(())
     })
@@ -392,12 +396,14 @@ pub(crate) async fn run(shared: crate::daemon::serve::Shared, dir: std::path::Pa
     use super::http_request;
     let summary = shared.lock().ok().and_then(|guard| guard.0.pending_action(attention_id).ok().flatten()).map(|row| row.summary).unwrap_or_else(|| "la acción".into());
     let outcome = async {
-        let _permit = permits.try_acquire().map_err(|_| "busy".to_owned())?;
-        let request = http_request::parse(&request).map_err(|_| "invalid".to_owned())?;
-        let resolved = shared.lock().map_err(|_| "store".to_owned()).and_then(|guard| http_request::resolve(&guard.0, &dir, &request).map_err(|_| "denied".to_owned()))?;
+        let _permit = permits.try_acquire().map_err(|_| Outcome::Failed)?;
+        let request = http_request::parse(&request).map_err(|_| Outcome::Failed)?;
+        let resolved = shared.lock().map_err(|_| Outcome::Failed).and_then(|guard| http_request::resolve(&guard.0, &dir, &request).map_err(|_| Outcome::Failed))?;
         let sent = std::sync::atomic::AtomicBool::new(false);
-        http_request::execute(&request, resolved, &sent).await.map(|reply| reply.status).map_err(|_| "failed".to_owned())
-    }.await;
+        http_request::execute(&request, resolved, &sent).await.map(|reply| Outcome::Status(reply.status)).map_err(|failure| {
+            if matches!(failure, http_request::Failure::Unknown | http_request::Failure::Timeout { sent: true }) || sent.load(std::sync::atomic::Ordering::Relaxed) { Outcome::Unknown } else { Outcome::Failed }
+        })
+    }.await.unwrap_or_else(|outcome| outcome);
     if let Ok(guard) = shared.lock() {
         if finish(&guard.0, attention_id, &summary, &outcome, super::serve::now()).is_err() { eprintln!("pending action: could not record outcome"); }
         crate::services::attention::broadcast_change(&guard.0, &guard.8, None, vec![]);

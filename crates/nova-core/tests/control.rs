@@ -582,6 +582,25 @@ async fn pending_action_refusal_expiry_revoke_and_server_error() {
     tokio::time::timeout(Duration::from_secs(3), async { while store.pending_action(id).unwrap().is_some() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
     assert!(store.list_attention(true).unwrap().iter().filter(|item| item.kind=="notice" && item.title.starts_with("No se pudo:")).count() >= 2);
     assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    assert_eq!(desktop_call(&socket, make("unknown")).await["pending_approval"], true);
+    let id = store.list_pending_actions().unwrap().iter().find(|row| row.state=="pending" && row.expires_at>1).unwrap().attention_id;
+    assert!(matches!(answer(&mut control,id,"unknown","Permitir").await.message, Message::ControlAttentionAnswerResult(_)));
+    let (mut peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+    let mut received = Vec::new();
+    while !received.ends_with(b"automation.unknown\"}") { let n = peer.read(&mut bytes).await.unwrap(); assert_ne!(n, 0); received.extend_from_slice(&bytes[..n]); }
+    drop(peer);
+    tokio::time::timeout(Duration::from_secs(3), async { while store.pending_action(id).unwrap().is_some() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+    let notice = store.list_attention(true).unwrap().into_iter().find(|item| item.session == format!("nova.action.outcome.{id}")).unwrap();
+    assert!(notice.title.starts_with("No se sabe si se completó: "), "{}", notice.title);
+    assert_eq!(notice.detail.as_deref(), Some("Comprueba su estado antes de pedirlo otra vez."));
+    assert!(store.list_audit().unwrap().iter().any(|row| row.action == "action.unknown" && row.outcome == "unknown" && row.params_json.contains(&format!("\"attention_id\":{id}"))));
+    assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    drop(listener);
+    assert_eq!(desktop_call(&socket, make("refused")).await["pending_approval"], true);
+    let id = store.list_pending_actions().unwrap().iter().find(|row| row.state=="pending" && row.expires_at>1).unwrap().attention_id;
+    assert!(matches!(answer(&mut control,id,"refused","Permitir").await.message, Message::ControlAttentionAnswerResult(_)));
+    tokio::time::timeout(Duration::from_secs(3), async { while store.pending_action(id).unwrap().is_some() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+    assert!(store.list_attention(true).unwrap().iter().any(|item| item.session == format!("nova.action.outcome.{id}") && item.title.starts_with("No se pudo:")));
     server.shutdown().await;
 }
 

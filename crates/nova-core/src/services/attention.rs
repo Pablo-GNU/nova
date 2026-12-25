@@ -167,7 +167,7 @@ pub(crate) fn update(
         }
     }
     let at = now();
-    if existing.session.starts_with(crate::daemon::pending_actions::PREFIX) {
+    if existing.kind == "needs_you" && existing.session.starts_with(crate::daemon::pending_actions::PREFIX) {
         crate::daemon::pending_actions::decide(&guard.0, attention_id, "rechazar", &actor.as_audit(), at)?;
         let item = guard.0.get_attention(attention_id)?;
         broadcast_change(&guard.0, &guard.8, None, vec![attention_id]);
@@ -340,6 +340,32 @@ mod tests {
         assert_eq!(audit[0].actor, "control:win-desktop-control");
         assert_eq!(audit[0].action, "attention.resolve");
         assert!(!audit[0].params_json.contains("private"));
+    }
+
+    #[test]
+    fn pending_action_outcome_notices_can_be_dismissed_or_resolved() {
+        for recovered in [false, true] {
+            for actor in [Actor::Control("approved".into()), Actor::Control("terminal".into()), Actor::Operator] {
+              for resolution in ["dismissed", "resolved"] {
+                let shared = shared();
+                let id = insert(&shared, "needs_you");
+                {
+                    let guard = shared.lock().unwrap();
+                    guard.0.insert_node(&storage::Node { id:"approved".into(), display_name:"control".into(), parent_id:None, os:"linux".into(), user:"u".into(), host:"h".into(), fingerprint:"fingerprint".into(), role:storage::Role::Control, status:storage::NodeStatus::Offline, bound_at:1, last_seen:None, client_version:None, inventory_json:None }).unwrap();
+                    guard.0.set_setting("approvals.device.approved", "1").unwrap();
+                    guard.0.insert_pending_action(id, "{}", "summary", 1, 100).unwrap();
+                    guard.0.claim_pending_action(id).unwrap();
+                    guard.0.resolve_attention(id, "allowed", 2).unwrap();
+                    if recovered { crate::daemon::pending_actions::recover(&guard.0, 3).unwrap(); }
+                    else { crate::daemon::pending_actions::finish(&guard.0, id, "summary", &crate::daemon::pending_actions::Outcome::Status(200), 3).unwrap(); }
+                }
+                let notice = shared.lock().unwrap().0.list_attention(true).unwrap().into_iter().find(|item| item.kind == "notice").unwrap();
+                assert_eq!(notice.title, if recovered { "No se sabe si se completó: summary" } else { "Hecho: summary" });
+                update(&shared, &actor, notice.id, resolution, None).unwrap();
+                assert_eq!(shared.lock().unwrap().0.get_attention(notice.id).unwrap().resolution.as_deref(), Some(resolution));
+              }
+            }
+        }
     }
 
     #[test]
