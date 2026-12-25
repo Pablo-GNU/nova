@@ -1,4 +1,5 @@
 #include "ui/wifi_view.h"
+#include "ui/name_text.h"
 
 #include <string.h>
 
@@ -9,48 +10,6 @@
 #define WHITE 0xffff
 #define MUTED 0x8c71
 #define DARK 0x4a49
-
-/* Copy only complete UTF-8 glyphs supported by the font; replace all others. */
-static void name_text(char out[129], const uint8_t *bytes, size_t len)
-{
-    size_t i = 0, n = 0;
-    while (i < len) {
-        unsigned b = bytes[i];
-        uint32_t cp = b;
-        size_t count = 1;
-        if (b >= 0xc2 && b <= 0xdf) {
-            cp = b & 31;
-            count = 2;
-        } else if (b >= 0xe0 && b <= 0xef) {
-            cp = b & 15;
-            count = 3;
-        } else if (b >= 0xf0 && b <= 0xf4) {
-            cp = b & 7;
-            count = 4;
-        } else if (b < 32 || b >= 127) {
-            cp = '?';
-        }
-        int valid = i + count <= len;
-        for (size_t j = 1; valid && j < count; j++) {
-            if ((bytes[i + j] & 0xc0) != 0x80) valid = 0;
-            else cp = (cp << 6) | (bytes[i + j] & 63);
-        }
-        if (valid && count > 1 &&
-            ((count == 2 && cp < 0x80) || (count == 3 && cp < 0x800) ||
-             (count == 4 && cp < 0x10000) || (cp >= 0xd800 && cp <= 0xdfff) ||
-             cp > 0x10ffff)) valid = 0;
-        if (!valid || (cp != '?' && ui_glyph(UI_FONT_24, cp) == ui_glyph(UI_FONT_24, '?'))) {
-            out[n++] = '?';
-            i += valid ? count : 1;
-        } else if (count == 1 && cp == '?' && b != '?') {
-            out[n++] = '?';
-            i++;
-        } else {
-            for (size_t j = 0; j < count; j++) out[n++] = (char)bytes[i++];
-        }
-    }
-    out[n] = 0;
-}
 
 static void fill(ui_canvas *c, wifi_rect r, uint16_t color)
 {
@@ -104,7 +63,7 @@ static void draw_list(ui_canvas *c, const wifi_setup *s)
             char text[129];
             const wifi_ap *ap = &s->aps[i];
             uint16_t color = ap->security == WIFI_UNSUPPORTED ? MUTED : WHITE;
-            name_text(text, ap->ssid, ap->ssid_len);
+            ui_name_text(text, ap->ssid, ap->ssid_len);
             ui_text(c, r.x + 12, r.y + (ap->security == WIFI_UNSUPPORTED ? 4 : 16),
                     r.w - 82, UI_FONT_24, text, color);
             if (ap->security == WIFI_UNSUPPORTED) {
@@ -158,7 +117,7 @@ static void draw_field(ui_canvas *c, const wifi_setup *s)
     wifi_setup_field_rect(s, &r);
     ui_round_rect(c, r.x + 3, r.y + 3, r.w - 6, r.h - 6, 6, PANEL);
     if (s->screen == WIFI_NAME) {
-        name_text(text, s->ssid, s->ssid_len);
+        ui_name_text(text, s->ssid, s->ssid_len);
     } else if (s->show_password) {
         size_t visible = (size_t)((r.w - 24) / ui_font_width(UI_FONT_24));
         size_t start = s->password_len > visible ? s->password_len - visible : 0;
@@ -173,7 +132,7 @@ static void draw_field(ui_canvas *c, const wifi_setup *s)
     ui_text(c, r.x + 12, r.y + 12, r.w - 24, UI_FONT_24, text, WHITE);
     if (s->screen == WIFI_PASSWORD) {
         char ssid[129];
-        name_text(ssid, s->ssid, s->ssid_len);
+        ui_name_text(ssid, s->ssid, s->ssid_len);
         wifi_setup_area_rect(s, WIFI_AREA_SUBTITLE, &sub);
         ui_text(c, sub.x, sub.y + 4, sub.w, UI_FONT_24, ssid, MUTED);
         button(c, s, WIFI_BUTTON_SHOW, s->show_password ? "Ocultar" : "Ver", 1);
@@ -201,7 +160,7 @@ void wifi_view_draw(ui_canvas *c, const wifi_setup *s, unsigned tick)
     char name[129];
     fill(c, (wifi_rect){0, 0, 320, 480}, BG);
     wifi_setup_area_rect(s, WIFI_AREA_HEADER, &header);
-    name_text(name, s->ssid, s->ssid_len);
+    ui_name_text(name, s->ssid, s->ssid_len);
     switch (s->screen) {
     case WIFI_SEARCHING:
         label(c, header, UI_FONT_24, "Buscando redes…", WHITE);

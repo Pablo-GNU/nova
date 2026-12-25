@@ -11,11 +11,23 @@ available, replace the port placeholder and flash it with:
 python -m esptool --chip esp32s3 --port PORT write_flash 0x0 firmware/esp32/build/nova-terminal-merged.bin
 ```
 
-To restore factory firmware, verify the backup integrity and its recorded layout, then
-replace the placeholders with its actual offset and file, repeating for each segment:
+The merged image includes the NVS region: flashing it overwrites stored Wi-Fi settings.
+To update just the first application slot without overwriting NVS, use:
 
 ```sh
-python -m esptool --chip esp32s3 --port PORT write_flash OFFSET FACTORY_BACKUP
+python -m esptool --chip esp32s3 --port PORT write_flash 0x20000 firmware/esp32/build/nova_terminal.bin
+```
+
+If OTA metadata selects another slot, erase only the OTA metadata to boot the first slot:
+
+```sh
+python -m esptool --chip esp32s3 --port PORT erase_region 0xf000 0x2000
+```
+
+To restore a verified full factory backup, verify its integrity before writing it at zero:
+
+```sh
+python -m esptool --chip esp32s3 --port PORT write_flash 0x0 FACTORY_BACKUP
 ```
 
 Verify the chip and image before writing; do not burn eFuses. Flashing overwrites data.

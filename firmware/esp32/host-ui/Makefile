@@ -1,6 +1,6 @@
 CC = gcc
 CFLAGS = -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -I../components/ui/include
-UI = ../components/ui/draw.c ../components/ui/font.c ../components/ui/font_data.c
+UI = ../components/ui/draw.c ../components/ui/font.c ../components/ui/font_data.c ../components/ui/name_text.c
 HEADERS = ../components/ui/include/ui/draw.h ../components/ui/include/ui/font.h
 
 .PHONY: test shots
@@ -8,13 +8,18 @@ HEADERS = ../components/ui/include/ui/draw.h ../components/ui/include/ui/font.h
 WIFI = ../components/ui/wifi_setup.c ../components/ui/wifi_view.c
 WIFI_HEADERS = ../components/ui/include/ui/wifi_setup.h ../components/ui/include/ui/wifi_view.h
 
-test: build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+test: build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+	./build/test_policy
 	./build/test_portable
 	./build/test_draw
 	./build/test_text
 	./build/test_wifi
 	./build/test_wifi_regress
 	./build/test_view
+
+build/test_policy: test_policy.c ../components/ui/net_policy.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $^ -o $@
 
 build/test_portable: test_portable.c $(UI) $(WIFI) ../components/ui/wifi_portable.c ../components/ui/idle_view.c
 	mkdir -p build
