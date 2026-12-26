@@ -155,6 +155,10 @@ impl Inbound {
 
 pub(crate) struct Handler { transfers: HashMap<String, Inbound>, finishing: HashMap<String, PathBuf>, default: Option<PathBuf> }
 impl Handler {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.transfers.is_empty() && self.finishing.is_empty()
+    }
     pub(crate) fn new() -> Self {
         let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).or_else(|| if cfg!(windows) { std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()) } else { None });
         let default = home.map(|h| default_dir(Path::new(&h), cfg!(windows)));

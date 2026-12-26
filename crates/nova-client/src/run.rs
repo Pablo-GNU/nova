@@ -38,6 +38,19 @@ impl Drop for DesktopConnectionGuard {
 // Bounded queues keep offline output and incoming work from consuming unlimited memory.
 const QUEUE_CAPACITY: usize = 64;
 
+struct DispatchTicket(Arc<std::sync::atomic::AtomicUsize>);
+impl DispatchTicket {
+    fn new(count: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(count)
+    }
+}
+impl Drop for DispatchTicket {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 fn child_terminal(env: &nova_proto::Envelope) -> bool {
     matches!(env.message, Message::ExecResult(_) | Message::Error(_) | Message::FileAccept(_) | Message::FileReject(_) | Message::FileAck(_) | Message::FileResult(_))
         || matches!(&env.message, Message::FsResult(result) if result.last)
@@ -57,6 +70,14 @@ const ENROLLMENT_BACKOFF: Duration = Duration::from_secs(60); // Allow pairing t
 const MAX_ENROLLMENT_BACKOFF: Duration = Duration::from_secs(600); // Bound enrollment retries.
 const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(15); // Match the link default.
 const DIAGNOSTIC_INTERVAL: u32 = 10; // Keep persistent outages visible without flooding.
+
+fn screen_reconnect_ready(
+    last: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+    period: Duration,
+) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= period)
+}
 
 fn address_host(addr: &str) -> Option<&str> {
     let (host, port) = addr.rsplit_once(':')?;
@@ -312,8 +333,62 @@ pub fn dialers_for_renewal(
     Ok(result)
 }
 
+/// Run the connection loop with an injected desktop and refresh period.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub async fn serve_with_desktop_for_test(
+    credentials: BoundCredentials,
+    config: nova_link::Config,
+    shutdown: impl Future<Output = ()>,
+    desktop: crate::desktop::DesktopSessions,
+    period: Duration,
+    child: Option<ChildConfig>,
+) -> Result<(), String> {
+    let (child_tx, child_output) = mpsc::channel(QUEUE_CAPACITY);
+    let (forward_tx, child_rx) = mpsc::channel(256);
+    let (online, state) = tokio::sync::watch::channel(false);
+    let forwarding = tokio::spawn(forward_child_output(child_output, forward_tx, state));
+    let relay = child.map(|child| {
+        let id = format!("{}/{}", credentials.node_id, child.name);
+        ChildRelay::start(ChildSpec {
+            child_id: id.clone(), program: child.program, args: child.args,
+        }, child_tx).map(|relay| (id, child.name, relay)).map_err(|error| error.to_string())
+    }).transpose()?;
+    let result = serve_with_period(credentials, config, shutdown, QUEUE_CAPACITY,
+        relay.as_ref().map(|(id, name, relay)| (id.as_str(), name.as_str(), relay)),
+        child_rx, online, None, Some(desktop), None, period,
+        |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) },
+    ).await;
+    if let Some((_, _, relay)) = relay { relay.shutdown().await; }
+    forwarding.abort();
+    result
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_with_capacity<F, Fut>(
+    credentials: BoundCredentials,
+    config: nova_link::Config,
+    shutdown: impl Future<Output = ()>,
+    outbound_capacity: usize,
+    child: Option<(&str, &str, &ChildRelay)>,
+    child_rx: mpsc::Receiver<nova_proto::Envelope>,
+    online: tokio::sync::watch::Sender<bool>,
+    state_dir: Option<&std::path::Path>,
+    desktop_backend: Option<Box<dyn crate::desktop::DesktopBackend>>,
+    renewer: Option<nova_pair::renewal::Renewer>,
+    inventory_provider: F,
+) -> Result<(), String>
+where
+    F: Fn(Arc<Handler>) -> Fut,
+    Fut: Future<Output = Result<nova_proto::Envelope, String>>,
+{
+    let desktop = desktop_backend.map(crate::desktop::DesktopSessions::new);
+    serve_with_period(credentials, config, shutdown, outbound_capacity, child, child_rx,
+        online, state_dir, desktop, renewer, Duration::from_secs(10), inventory_provider).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_with_period<F, Fut>(
     credentials: BoundCredentials,
     config: nova_link::Config,
     shutdown: impl Future<Output = ()>,
@@ -322,8 +397,9 @@ async fn serve_with_capacity<F, Fut>(
     mut child_rx: mpsc::Receiver<nova_proto::Envelope>,
     online: tokio::sync::watch::Sender<bool>,
     state_dir: Option<&std::path::Path>,
-    desktop_backend: Option<Box<dyn crate::desktop::DesktopBackend>>,
+    desktop_sessions: Option<crate::desktop::DesktopSessions>,
     mut renewer: Option<nova_pair::renewal::Renewer>,
+    desktop_period: Duration,
     inventory_provider: F,
 ) -> Result<(), String>
 where
@@ -346,37 +422,25 @@ where
         #[cfg(not(any(unix, windows)))]
         { let _ = dir; None }
     } else { None };
-    let handler = Arc::new(match desktop_backend {
-        Some(backend) => Handler::with_desktop_backend(&credentials.node_id, tx, backend),
-        None => Handler::new(&credentials.node_id, tx),
-    });
-    let screen = {
-        let handler = handler.clone();
-        tokio::task::spawn_blocking(move || handler.screen()).await.map_err(|e| e.to_string())?
-    };
-    let hello = Hello {
-        node_id: credentials.node_id.clone(),
-        client_version: env!("CARGO_PKG_VERSION").into(),
-        protocol_version: PROTOCOL_VERSION,
-        protocol_minor: PROTOCOL_MINOR,
-        os: std::env::consts::OS.into(),
-        child_nodes: vec![],
-        app: Some("client".into()),
-        capabilities: Some(nova_proto::Capabilities {
-            screen,
-            ..Default::default()
-        }),
-    };
+    let node_id = credentials.node_id.clone();
+    let handler = tokio::task::spawn_blocking(move || Arc::new(match desktop_sessions {
+        Some(desktop) => Handler::with_desktop_sessions(&node_id, tx, desktop),
+        None => Handler::new(&node_id, tx),
+    })).await.map_err(|error| error.to_string())?;
     #[cfg(unix)]
     let attention_minor = Arc::new(std::sync::atomic::AtomicU16::new(0));
-    let (dispatch_tx, mut dispatch_rx) = mpsc::channel::<(u64, nova_proto::Envelope)>(QUEUE_CAPACITY);
+    let (dispatch_tx, mut dispatch_rx) = mpsc::channel::<(u64, nova_proto::Envelope, DispatchTicket)>(QUEUE_CAPACITY);
     let dispatcher = handler.clone();
     tokio::spawn(async move {
-        while let Some((generation, envelope)) = dispatch_rx.recv().await {
+        while let Some((generation, envelope, ticket)) = dispatch_rx.recv().await {
             if matches!(envelope.message, Message::DesktopScreenshot(_)) {
                 let dispatcher = dispatcher.clone();
-                tokio::spawn(async move { dispatcher.handle_generation(envelope, Some(generation)).await; });
+                tokio::spawn(async move {
+                    let _ticket = ticket;
+                    dispatcher.handle_generation(envelope, Some(generation)).await;
+                });
             } else {
+                let _ticket = ticket;
                 dispatcher.handle_generation(envelope, Some(generation)).await;
             }
         }
@@ -385,8 +449,32 @@ where
     tokio::pin!(shutdown);
     let mut attempts = 0u32;
     let mut diagnostics = vec![(None, 0u32); dialers.len()];
+    let mut last_screen_reconnect: Option<tokio::time::Instant> = None;
     loop {
-        let (mut session, accepted_minor) = 'round: loop {
+        let (mut session, accepted_minor, advertised_screen) = 'round: loop {
+            #[cfg(target_os = "linux")]
+            {
+                let handler = handler.clone();
+                let refresh = tokio::task::spawn_blocking(move || handler.refresh_desktop_inner(true));
+                tokio::select! {
+                    _ = &mut shutdown => return Ok(()),
+                    _ = tokio::time::timeout(Duration::from_secs(3), refresh) => {},
+                }
+            }
+            let screen = {
+                let handler = handler.clone();
+                tokio::task::spawn_blocking(move || handler.screen()).await.map_err(|e| e.to_string())?
+            };
+            let hello = Hello {
+                node_id: credentials.node_id.clone(),
+                client_version: env!("CARGO_PKG_VERSION").into(),
+                protocol_version: PROTOCOL_VERSION,
+                protocol_minor: PROTOCOL_MINOR,
+                os: std::env::consts::OS.into(),
+                child_nodes: vec![],
+                app: Some("client".into()),
+                capabilities: Some(nova_proto::Capabilities { screen, ..Default::default() }),
+            };
             let mut renewal_pending = None;
             if let Some(renewer) = renewer.as_mut() {
                 match renewer.dial() {
@@ -433,7 +521,8 @@ where
                                 eprintln!("renewal promotion failed: {error}");
                             }
                         }
-                        connected = Some((session, ack.accepted_minor));
+                        let advertised = hello.capabilities.as_ref().and_then(|caps| caps.screen.clone());
+                        connected = Some((session, ack.accepted_minor, advertised));
                         break;
                     }
                     Err(LinkError::Refused(e)) => {
@@ -489,6 +578,7 @@ where
         let generation = handler.desktop_generation();
         let mut desktop_guard = DesktopConnectionGuard(Some(handler.clone()));
         let connected_at = tokio::time::Instant::now();
+        let mut screen_reconnect = false;
         let shutdown_requested = 'connected: {
         #[cfg(unix)]
         attention_minor.store(
@@ -526,6 +616,12 @@ where
         let interval = session.heartbeat_interval().unwrap_or(DEFAULT_HEARTBEAT);
         let mut heartbeat =
             tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        let mut desktop_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + desktop_period, desktop_period,
+        );
+        desktop_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut desktop_refresh: Option<tokio::task::JoinHandle<bool>> = None;
+        let mut child_notice = false;
         loop {
             if inventory_failed_to_send {
                 break;
@@ -548,6 +644,38 @@ where
             }
             tokio::select! {
                 _ = &mut shutdown => break 'connected true,
+                _ = desktop_tick.tick(), if cfg!(target_os = "linux") && desktop_refresh.is_none() => {
+                    let handler = handler.clone();
+                    desktop_refresh = Some(tokio::task::spawn_blocking(move || handler.refresh_desktop()));
+                },
+                result = async { desktop_refresh.as_mut().unwrap().await }, if desktop_refresh.is_some() => {
+                    desktop_refresh = None;
+                    if let Err(error) = result {
+                        eprintln!("desktop refresh failed: {error}");
+                        continue;
+                    }
+                    let current = handler.last_screen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let stale = current != advertised_screen;
+                    if !stale {
+                        child_notice = false;
+                        continue;
+                    }
+                    if child.is_some_and(|(_, _, relay)| relay.is_running()) {
+                        if !child_notice {
+                            eprintln!("desktop: screen change will be announced on the next connection");
+                            child_notice = true;
+                        }
+                        continue;
+                    }
+                    let rate_ready = screen_reconnect_ready(
+                        last_screen_reconnect, tokio::time::Instant::now(), desktop_period,
+                    );
+                    if rate_ready && handler.is_idle() && pending.is_none() && rx.is_empty() {
+                        last_screen_reconnect = Some(tokio::time::Instant::now());
+                        screen_reconnect = true;
+                        break;
+                    }
+                },
                 _ = heartbeat.tick() => {
                     let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
                     let result = tokio::select! {
@@ -687,10 +815,11 @@ where
                         } else if let Message::NodeDesktopResult(result) = &envelope.message {
                             if let Some(ipc) = &ipc { ipc.deliver(result.clone()); }
                         } else if !matches!(envelope.message, Message::Heartbeat(_)) {
-                            match dispatch_tx.try_send((generation, envelope)) {
+                            let ticket = DispatchTicket::new(handler.dispatch_count.clone());
+                            match dispatch_tx.try_send((generation, envelope, ticket)) {
                                 Ok(()) => {},
                                 Err(mpsc::error::TrySendError::Closed(_)) => return Err("dispatcher stopped".into()),
-                                Err(mpsc::error::TrySendError::Full((_, envelope))) => {
+                                Err(mpsc::error::TrySendError::Full((_, envelope, _))) => {
                                     let reply = handler.error(&envelope.id, nova_proto::ErrorCode::Busy, "client is busy");
                                     if session.send(&reply).await.is_err() { break; }
                                 }
@@ -723,6 +852,7 @@ where
         if connected_at.elapsed() >= STABLE_SESSION {
             attempts = 0;
         }
+        if screen_reconnect { continue; }
         let delay = Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF).delay(attempts);
         attempts = attempts.saturating_add(1);
         tokio::select! {
@@ -824,6 +954,308 @@ mod tests {
         }).await.unwrap();
     }
 
+    #[test]
+    fn screen_reconnect_is_limited_to_one_per_period() {
+        let now = tokio::time::Instant::now();
+        let period = Duration::from_secs(10);
+        assert!(screen_reconnect_ready(None, now, period));
+        assert!(!screen_reconnect_ready(Some(now), now + period - Duration::from_millis(1), period));
+        assert!(screen_reconnect_ready(Some(now), now + period, period));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn idle_screen_loss_reconnects_with_updated_hello() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+            let ca = Ca::generate(now).unwrap();
+            let key = PkiKey::generate().unwrap();
+            let cert = ca.issue_server(&["127.0.0.1".into()], &key, now).unwrap();
+            let tls = nova_pki::server_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+            let acceptor = Acceptor::new(tls, ca.cert_der().to_vec(), nova_link::Config::new("core"), Arc::new(|_| CertStatus::Valid));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let key = Arc::new(PkiKey::generate().unwrap());
+            let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
+            let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), ca_certs: vec![ca.cert_der().to_vec()], core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+            let fake = crate::desktop::Fake::default();
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let client = tokio::spawn(serve_with_period(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(crate::desktop::DesktopSessions::new(Box::new(fake.clone()))), None, Duration::from_millis(100), |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut first = acceptor.accept(socket).await.unwrap();
+            let hello = first.serve_hello(&HelloPolicy::default()).await.unwrap();
+            assert!(hello.hello.capabilities.unwrap().screen.is_some());
+            assert!(matches!(first.next().await.unwrap(), Event::Message(_)));
+            fake.set_screen_missing(true);
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut second = acceptor.accept(socket).await.unwrap();
+            let hello = second.serve_hello(&HelloPolicy::default()).await.unwrap();
+            assert!(hello.hello.capabilities.unwrap().screen.is_none());
+            stop.send(()).unwrap();
+            client.await.unwrap().unwrap();
+        }).await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn idle_screen_reconnect_uses_updated_ca_trust() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            struct SilentAnnouncer;
+            impl Announcer for SilentAnnouncer {
+                fn announce(&self, _: &Announcement) -> std::io::Result<()> { Ok(()) }
+                fn withdraw(&self) {}
+            }
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+            let dir = tempfile::tempdir().unwrap();
+            let pairing = PairingClient::open(dir.path(), nova_pair::App::Client, nova_pair::ClientInfo {
+                name: "node".into(), os: "test".into(), user: "test".into(),
+            }).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ca = Ca::generate(now - 86400).unwrap();
+            let server_key = PkiKey::generate().unwrap();
+            let server = ca.issue_server(&["127.0.0.1".into()], &server_key, now).unwrap();
+            let tls = nova_pki::server_config(ca.cert_der(), vec![server.der.into()], &server_key).unwrap();
+            let acceptor = Acceptor::new(tls, ca.cert_der().to_vec(), nova_link::Config::new("core"), Arc::new(|_| CertStatus::Valid));
+            let enrollment = pairing.start(Arc::new(SilentAnnouncer), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let mut contact = nova_pair::connect(&enrollment.endpoint.to_string(), None).await.unwrap();
+            let csr = contact.fetch_csr().await.unwrap();
+            let cert = ca.issue_client(&csr, "node", nova_pair::App::Client.role(), now).unwrap();
+            let bundle = nova_pair::Bundle {
+                node_id: "node".into(), role: "node".into(), nonce: contact.hello.nonce.clone(),
+                core_addrs: vec![listener.local_addr().unwrap().to_string()],
+                ca_cert: nova_pair::hex(ca.cert_der()), client_cert: nova_pair::hex(&cert.der),
+            };
+            contact.send_bundle(&bundle.sign(&ca).unwrap()).await.unwrap();
+            enrollment.wait().await;
+            let credentials = pairing.bound_credentials().unwrap().unwrap();
+            let renewer = nova_pair::renewal::Renewer::new(pairing, &credentials);
+            let fake = crate::desktop::Fake::default();
+            let desktop = crate::desktop::DesktopSessions::new(Box::new(fake.clone()));
+            let state_dir = dir.path().to_owned();
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                serve_with_period(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; },
+                    64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0,
+                    Some(&state_dir), Some(desktop), Some(renewer), Duration::from_millis(100),
+                    |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }).await
+            });
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut first = acceptor.accept(socket).await.unwrap();
+            let hello = first.serve_hello(&HelloPolicy::default()).await.unwrap();
+            assert!(hello.hello.capabilities.unwrap().screen.is_some());
+            let next = Ca::generate_next(now, &ca).unwrap();
+            let offer = ca.sign_offer(next.cert_der()).unwrap();
+            first.send(&Envelope::new("offer", "node", None, Message::TrustUpdate(nova_proto::TrustUpdate {
+                next_ca: nova_pair::hex(&offer.next_ca), signature: nova_pair::hex(&offer.signature),
+            }))).await.unwrap();
+            loop {
+                if let Event::Message(envelope) = first.next().await.unwrap() {
+                    if let Message::TrustUpdateResult(result) = envelope.message {
+                        assert!(result.ok);
+                        assert_eq!(envelope.r#ref.as_deref(), Some("offer"));
+                        break;
+                    }
+                }
+            }
+            let next_key = PkiKey::generate().unwrap();
+            let next_server = next.issue_server(&["127.0.0.1".into()], &next_key, now).unwrap();
+            let roots = [ca.cert_der(), next.cert_der()];
+            let tls = nova_pki::server_config_with(&roots, vec![next_server.der.into()], &next_key, None).unwrap();
+            let acceptor = Acceptor::with_trust(tls, roots.iter().map(|root| root.to_vec()).collect(),
+                nova_link::Config::new("core"), Arc::new(|_| CertStatus::Valid), Arc::new(move || now));
+            fake.set_screen_missing(true);
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut second = acceptor.accept(socket).await.expect("screen reconnect must trust successor CA");
+            let hello = second.serve_hello(&HelloPolicy::default()).await.unwrap();
+            assert!(hello.hello.capabilities.unwrap().screen.is_none());
+            stop.send(()).unwrap();
+            task.await.unwrap().unwrap();
+        }).await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn idle_waits_for_desktop_control_to_end() {
+        let fake = crate::desktop::Fake::default();
+        let (tx, _) = mpsc::channel(8);
+        let handler = Handler::with_desktop_backend("node", tx, Box::new(fake));
+        assert!(handler.is_idle());
+        {
+            let mut desktop = handler.desktop.lock().unwrap();
+            desktop.dispatch(Message::DesktopOpen(nova_proto::DesktopOpen {
+                session: "active".into(), controller: "test".into(), purple_border: true,
+            })).unwrap();
+        }
+        assert!(!handler.is_idle());
+        handler.disconnect_desktop();
+        assert!(handler.is_idle());
+        let ticket = DispatchTicket::new(handler.dispatch_count.clone());
+        assert!(!handler.is_idle());
+        drop(ticket);
+        assert!(handler.is_idle());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn desktop_open_refresh_is_bounded() {
+        let fake = crate::desktop::Fake::default();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut handler = Handler::with_desktop_backend("node", tx, Box::new(crate::desktop::NoScreen));
+        let next = fake.clone();
+        handler.desktop = Arc::new(std::sync::Mutex::new(
+            crate::desktop::DesktopSessions::with_factory(
+                Box::new(crate::desktop::NoScreen),
+                Box::new(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    Some(Box::new(next.clone()))
+                }),
+            ),
+        ));
+        let message = Message::DesktopOpen(nova_proto::DesktopOpen {
+            session: "new".into(), controller: "test".into(), purple_border: true,
+        });
+        let start = tokio::time::Instant::now();
+        handler.handle(Envelope::new("open", "core", None, message)).await;
+        let reply = rx.recv().await.unwrap();
+        assert!(matches!(reply.message, Message::Error(error) if error.code == nova_proto::ErrorCode::NoScreen));
+        assert!(start.elapsed() < Duration::from_millis(2500));
+        assert!(fake.calls().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn desktop_open_refreshes_missing_backend() {
+        let fake = crate::desktop::Fake::default();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut handler = Handler::with_desktop_backend("node", tx, Box::new(crate::desktop::NoScreen));
+        let next = fake.clone();
+        handler.desktop = Arc::new(std::sync::Mutex::new(
+            crate::desktop::DesktopSessions::with_factory(
+                Box::new(crate::desktop::NoScreen),
+                Box::new(move || Some(Box::new(next.clone()))),
+            ),
+        ));
+        let message = Message::DesktopOpen(nova_proto::DesktopOpen {
+            session: "new".into(), controller: "test".into(), purple_border: true,
+        });
+        handler.handle(Envelope::new("open", "core", None, message)).await;
+        let reply = rx.recv().await.unwrap();
+        assert!(matches!(reply.message, Message::DesktopResult(result) if result.ok));
+        assert_eq!(handler.screen(), fake.screen());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn busy_desktop_preserves_advertised_screen() {
+        let fake = crate::desktop::Fake::default();
+        let (tx, _) = mpsc::channel(8);
+        let handler = Handler::with_desktop_backend("node", tx, Box::new(fake.clone()));
+        let expected = fake.screen();
+        assert_eq!(handler.screen(), expected);
+        fake.set_screen_missing(true);
+        assert_eq!(handler.screen(), expected);
+        let _guard = handler.desktop.lock().unwrap();
+        assert_eq!(handler.screen(), expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hello_refresh_skips_active_or_locked_desktop() {
+        let fake = crate::desktop::Fake::default();
+        let (tx, _) = mpsc::channel(8);
+        let handler = Handler::with_desktop_backend("node", tx, Box::new(fake.clone()));
+        let expected = fake.screen();
+        handler.desktop.lock().unwrap().dispatch(Message::DesktopOpen(nova_proto::DesktopOpen {
+            session: "active".into(), controller: "test".into(), purple_border: true,
+        })).unwrap();
+        fake.set_screen_missing(true);
+        assert!(!handler.refresh_desktop_inner(true));
+        assert!(!handler.refresh_desktop_inner(true));
+        assert_eq!(handler.screen(), expected);
+        let guard = handler.desktop.lock().unwrap();
+        assert!(!handler.refresh_desktop_inner(true));
+        assert_eq!(guard.active_session().as_deref(), Some("active"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn handler_refresh_ends_lost_desktop() {
+        let fake = crate::desktop::Fake::default();
+        let (tx, _) = mpsc::channel(8);
+        let mut handler = Handler::with_desktop_backend("node", tx, Box::new(fake.clone()));
+        let next = fake.clone();
+        handler.desktop = Arc::new(std::sync::Mutex::new(
+            crate::desktop::DesktopSessions::with_factory(
+                Box::new(fake.clone()),
+                Box::new(move || Some(Box::new(next.clone()))),
+            ),
+        ));
+        {
+            let mut desktop = handler.desktop.lock().unwrap();
+            desktop.dispatch(Message::DesktopOpen(nova_proto::DesktopOpen {
+                session: "old".into(), controller: "test".into(), purple_border: true,
+            })).unwrap();
+        }
+        fake.set_screen_missing(true);
+        assert!(!handler.refresh_desktop());
+        assert!(handler.refresh_desktop());
+        assert!(handler.desktop.lock().unwrap().active_session().is_none());
+        assert!(fake.calls().contains(&"release_all".to_owned()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reconnect_hello_uses_current_screen() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+            let ca = Ca::generate(now).unwrap();
+            let server_key = PkiKey::generate().unwrap();
+            let server = ca.issue_server(&["127.0.0.1".into()], &server_key, now).unwrap();
+            let tls = nova_pki::server_config(ca.cert_der(), vec![server.der.into()], &server_key).unwrap();
+            let acceptor = Acceptor::new(tls, ca.cert_der().to_vec(), nova_link::Config::new("core"), Arc::new(|_| CertStatus::Valid));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let key = Arc::new(PkiKey::generate().unwrap());
+            let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
+            let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), ca_certs: vec![ca.cert_der().to_vec()], core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+            let fake = crate::desktop::Fake::default();
+            let expected = fake.screen();
+            let available = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = available.clone();
+            let backend = fake.clone();
+            let desktop = crate::desktop::DesktopSessions::with_factory(
+                Box::new(crate::desktop::NoScreen), Box::new(move || {
+                    flag.load(std::sync::atomic::Ordering::SeqCst)
+                        .then(|| Box::new(backend.clone()) as Box<dyn crate::desktop::DesktopBackend>)
+                }),
+            );
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let client = tokio::spawn(serve_with_period(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(desktop), None, Duration::from_secs(3600), |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut session = acceptor.accept(socket).await.unwrap();
+            let hello = session.serve_hello(&HelloPolicy::default()).await.unwrap();
+            assert_eq!(hello.hello.capabilities.unwrap().screen, None);
+            assert!(matches!(session.next().await.unwrap(), Event::Message(_)));
+            available.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(session);
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut session = acceptor.accept(socket).await.unwrap();
+            let hello = session.serve_hello(&HelloPolicy::default()).await.unwrap();
+            assert_eq!(hello.hello.capabilities.unwrap().screen, expected);
+            fake.set_screen_missing(true);
+            drop(session);
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut session = acceptor.accept(socket).await.unwrap();
+            let hello = session.serve_hello(&HelloPolicy::default()).await.unwrap();
+            assert_eq!(hello.hello.capabilities.unwrap().screen, expected);
+            drop(session);
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut session = acceptor.accept(socket).await.unwrap();
+            let hello = session.serve_hello(&HelloPolicy::default()).await.unwrap();
+            assert_eq!(hello.hello.capabilities.unwrap().screen, None);
+            stop.send(()).unwrap();
+            client.await.unwrap().unwrap();
+        }).await.unwrap();
+    }
+
     #[tokio::test]
     async fn disconnect_closes_desktop_and_reconnect_can_open() {
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -914,6 +1346,34 @@ mod tests {
         assert!(fake.calls().iter().any(|call| call == "release_all"));
         assert!(reconnect.is_ok(), "reconnect stalled during cleanup");
         assert!(matches!(result, Ok(Ok(Ok(())))), "serve failed after cleanup: {result:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn disconnect_during_slow_refresh_keeps_runtime_responsive() {
+        let (tx, _) = mpsc::channel(1);
+        let mut handler = Handler::with_desktop_backend("node", tx, Box::new(crate::desktop::NoScreen));
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let mut started = Some(started);
+        handler.desktop = Arc::new(std::sync::Mutex::new(crate::desktop::DesktopSessions::with_factory(
+            Box::new(crate::desktop::NoScreen), Box::new(move || {
+                if let Some(started) = started.take() { let _ = started.send(()); }
+                std::thread::sleep(Duration::from_millis(500));
+                None
+            }),
+        )));
+        let handler = Arc::new(handler);
+        let worker = handler.clone();
+        let refresh = tokio::task::spawn_blocking(move || worker.refresh_desktop());
+        ready.await.unwrap();
+        let mut guard = DesktopConnectionGuard(Some(handler));
+        let start = std::time::Instant::now();
+        let cleanup = guard.cleanup().unwrap();
+        assert!(start.elapsed() < Duration::from_millis(250));
+        tokio::time::timeout(Duration::from_millis(100), tokio::time::sleep(Duration::from_millis(10))).await.unwrap();
+        assert!(!cleanup.is_finished());
+        refresh.await.unwrap();
+        cleanup.await.unwrap();
     }
 
     #[tokio::test]

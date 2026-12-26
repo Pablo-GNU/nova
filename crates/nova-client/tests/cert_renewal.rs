@@ -139,7 +139,7 @@ async fn successor_reconnect(unreadable: bool, startup: bool, damaged: bool) {
         nova_pair::accept_trust_offer(
             f.dir.path(), &identity, f.ca.cert_der(), &offer.next_ca, &offer.signature, now(),
         ).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
     }
     let (stop, task) = f.spawn_with_state();
     let mut session = f.accept().await;
@@ -168,7 +168,7 @@ async fn successor_reconnect(unreadable: bool, startup: bool, damaged: bool) {
         };
         for value in cases {
             if unreadable {
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
             } else {
                 std::fs::write(&path, value).unwrap();
             }

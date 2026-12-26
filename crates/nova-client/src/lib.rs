@@ -44,6 +44,8 @@ pub struct Handler {
     limits: NodeLimits,
     critical_attention: Arc<Mutex<VecDeque<String>>>,
     desktop: Arc<Mutex<desktop::DesktopSessions>>,
+    last_screen: Arc<Mutex<Option<nova_proto::Screen>>>,
+    dispatch_count: Arc<std::sync::atomic::AtomicUsize>,
     desktop_generation: Arc<std::sync::atomic::AtomicU64>,
     desktop_capture: Arc<tokio::sync::Semaphore>,
     desktop_exec: Arc<Mutex<HashMap<String, String>>>,
@@ -61,6 +63,17 @@ impl Handler {
         Self::with_files(node, idle, outbound, files::Handler::new())
     }
     fn with_files(node: &str, idle: Duration, outbound: mpsc::Sender<Envelope>, files: files::Handler) -> Self {
+        #[cfg(target_os = "linux")]
+        let desktop = desktop::DesktopSessions::default_with_refresh();
+        #[cfg(not(target_os = "linux"))]
+        let desktop = desktop::DesktopSessions::new(desktop::default_backend());
+        Self::with_files_and_desktop(node, idle, outbound, files, desktop)
+    }
+    fn with_files_and_desktop(
+        node: &str, idle: Duration, outbound: mpsc::Sender<Envelope>, files: files::Handler,
+        desktop: desktop::DesktopSessions,
+    ) -> Self {
+        let last_screen = desktop.hello_screen();
         Self {
             outbound,
             running: Arc::new(Mutex::new(HashMap::new())),
@@ -70,7 +83,9 @@ impl Handler {
             file_replies: Arc::new(Mutex::new(HashMap::new())),
             file_sends: Arc::new(Mutex::new(HashMap::new())),
             critical_attention: Arc::new(Mutex::new(VecDeque::new())),
-            desktop: Arc::new(Mutex::new(desktop::DesktopSessions::new(desktop::default_backend()))),
+            desktop: Arc::new(Mutex::new(desktop)),
+            last_screen: Arc::new(Mutex::new(last_screen)),
+            dispatch_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             desktop_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             desktop_capture: Arc::new(tokio::sync::Semaphore::new(1)),
             desktop_exec: Arc::new(Mutex::new(HashMap::new())),
@@ -84,12 +99,21 @@ impl Handler {
         }
     }
     pub fn with_desktop_backend(node: &str, outbound: mpsc::Sender<Envelope>, backend: Box<dyn desktop::DesktopBackend>) -> Self {
-        let mut handler = Self::new(node, outbound);
-        handler.desktop = Arc::new(Mutex::new(desktop::DesktopSessions::new(backend)));
-        handler
+        Self::with_desktop_sessions(node, outbound, desktop::DesktopSessions::new(backend))
+    }
+    fn with_desktop_sessions(node: &str, outbound: mpsc::Sender<Envelope>, desktop: desktop::DesktopSessions) -> Self {
+        Self::with_files_and_desktop(node, IDLE, outbound, files::Handler::new(), desktop)
     }
     pub fn screen(&self) -> Option<nova_proto::Screen> {
-        self.desktop.lock().expect("desktop mutex poisoned").screen()
+        let screen = match self.desktop.try_lock() {
+            Ok(desktop) => desktop.hello_screen(),
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner().hello_screen(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return self.last_screen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            }
+        };
+        *self.last_screen.lock().unwrap_or_else(|e| e.into_inner()) = screen.clone();
+        screen
     }
     /// Construct a handler with an explicit local exec policy.
     pub fn with_limits(node: &str, limits: NodeLimits, outbound: mpsc::Sender<Envelope>) -> Self {
@@ -151,6 +175,18 @@ impl Handler {
             if let Some(sender) = self.file_sends.lock().expect("file sends mutex poisoned").get_mut(&cancel.transfer_id).and_then(Option::take) { let _ = sender.send(()); }
         }
         if desktop::is_desktop(&envelope.message) {
+            #[cfg(target_os = "linux")]
+            let needs_refresh = matches!(envelope.message, Message::DesktopOpen(_))
+                && self.last_screen.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+            #[cfg(target_os = "linux")]
+            if needs_refresh {
+                let handler = self.clone();
+                let refresh = tokio::task::spawn_blocking(move || handler.refresh_desktop());
+                if tokio::time::timeout(Duration::from_secs(2), refresh).await.is_err() {
+                    let _ = self.outbound.send(self.error(&reference, ErrorCode::NoScreen, "no screen")).await;
+                    return;
+                }
+            }
             let capture_permit = if matches!(envelope.message, Message::DesktopScreenshot(_)) {
                 if generation.is_some_and(|generation| generation != self.desktop_generation()) { return; }
                 match self.desktop_capture.clone().try_acquire_owned() {
@@ -184,7 +220,11 @@ impl Handler {
                     }
                     message => {
                         let closing = if let Message::DesktopClose(r) = &message { Some(r.session.clone()) } else { None };
+                        let opening = matches!(message, Message::DesktopOpen(_));
                         let result = desktop.dispatch(message);
+                        if opening {
+                            *handler.last_screen.lock().unwrap_or_else(|e| e.into_inner()) = desktop.hello_screen();
+                        }
                         if let Some(session) = closing { if desktop.check(&session).is_err() { handler.cancel_desktop(&session); } }
                         result.map(Some)
                     }
@@ -275,6 +315,62 @@ impl Handler {
 
     fn invalidate_desktop_generation(&self) {
         self.desktop_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn is_idle(&self) -> bool { false }
+
+    #[cfg(not(target_os = "linux"))]
+    fn refresh_desktop(&self) -> bool { false }
+
+    #[cfg(target_os = "linux")]
+    fn is_idle(&self) -> bool {
+        if self.dispatch_count.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            return false;
+        }
+        if !self.desktop.try_lock().is_ok_and(|desktop| desktop.active_session().is_none()) {
+            return false;
+        }
+        if !self.running.try_lock().is_ok_and(|running| running.is_empty()) {
+            return false;
+        }
+        if !self.transfers.try_lock().is_ok_and(|transfers| transfers.is_empty()) {
+            return false;
+        }
+        if !self.files.try_lock().is_ok_and(|files| files.is_idle()) {
+            return false;
+        }
+        if !self.file_sends.try_lock().is_ok_and(|sends| sends.is_empty()) {
+            return false;
+        }
+        if !self.file_replies.try_lock().is_ok_and(|replies| replies.is_empty()) {
+            return false;
+        }
+        sessions::is_idle()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn refresh_desktop(&self) -> bool { self.refresh_desktop_inner(false) }
+
+    #[cfg(target_os = "linux")]
+    fn refresh_desktop_inner(&self, skip_active: bool) -> bool {
+        let Ok(mut desktop) = self.desktop.try_lock() else { return false };
+        if skip_active && desktop.active_session().is_some() { return false; }
+        let previous = desktop.active_session();
+        let changed = desktop.refresh();
+        *self.last_screen.lock().unwrap_or_else(|e| e.into_inner()) = desktop.screen_snapshot();
+        let ended = previous.filter(|_| desktop.active_session().is_none());
+        if changed {
+            match desktop.screen_snapshot() {
+                Some(screen) => eprintln!("desktop: screen available {}x{}", screen.width, screen.height),
+                None => eprintln!("desktop: screen gone"),
+            }
+        }
+        drop(desktop);
+        if let Some(session) = ended {
+            self.cancel_desktop(&session);
+        }
+        changed
     }
 
     fn disconnect_desktop(&self) {

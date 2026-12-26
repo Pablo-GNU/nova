@@ -1,5 +1,5 @@
 //! Wayland support through optional runtime tools.
-use super::{linux::SessionEnv, DesktopError, Result};
+use super::{discovery::DisplayEnv as SessionEnv, DesktopError, Result};
 use nova_proto::{DesktopButton, DesktopModifier, ErrorCode, Screen};
 use std::{os::unix::fs::PermissionsExt, process::{Command, Stdio}};
 
@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn command_environment_uses_resolved_values_without_process_mutation() {
-        let env = super::super::linux::SessionEnv { display: None, wayland_display: Some("wayland-7".into()), runtime_dir: Some("/run/user/42".into()) };
+        let env = SessionEnv { display: None, wayland_display: Some("wayland-7".into()), runtime_dir: Some("/run/user/42".into()), ..Default::default() };
         let mut command = std::process::Command::new("grim");
         env.apply(&mut command);
         let values: Vec<_> = command.get_envs().collect();

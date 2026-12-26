@@ -1,6 +1,8 @@
 //! Platform-neutral desktop session and backend support.
 mod helpers;
 #[cfg(target_os = "linux")]
+mod discovery;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 mod x11;
@@ -23,6 +25,15 @@ pub trait DesktopBackend: Send {
     /// A separate capture instance must not share the input/overlay lock.
     fn capture_backend(&self) -> Box<dyn DesktopBackend>;
     fn screen(&self) -> Option<Screen>;
+    fn alive(&mut self) -> bool { true }
+    #[cfg(target_os = "linux")]
+    fn recovery_key(&self) -> Option<(String, u16)> { None }
+    #[cfg(target_os = "linux")]
+    fn has_pending_inputs(&self) -> bool { false }
+    #[cfg(target_os = "linux")]
+    fn retry_pending_inputs(&mut self) { let _ = self.release_all(); }
+    #[cfg(target_os = "linux")]
+    fn forget_pending_inputs(&mut self) {}
     fn screenshot(&mut self, display: u32, max_dim: Option<u32>) -> Result<(Vec<u8>, u32, u32)>;
     fn pointer_move(&mut self, x: i32, y: i32) -> Result<()>;
     fn click(&mut self, button: DesktopButton, count: u32) -> Result<()>;
@@ -48,7 +59,34 @@ impl DesktopBackend for NoScreen {
     fn release_all(&mut self) -> Result<()> { no_screen() }
 }
 #[cfg(target_os = "linux")]
-pub fn default_backend() -> Box<dyn DesktopBackend> { Box::new(linux::LinuxBackend::new()) }
+fn select_backend<T>(
+    sources: &dyn discovery::Sources,
+    connect: &mut dyn FnMut(&discovery::DisplayEnv) -> std::result::Result<T, discovery::OpenError>,
+) -> Option<(discovery::DisplayEnv, T)> {
+    discovery::open(discovery::candidates(sources), connect, &std::time::Instant::now)
+}
+
+#[cfg(target_os = "linux")]
+fn discover_backend() -> Option<Box<dyn DesktopBackend>> {
+    let sources = discovery::SystemSources::new();
+    let selected = select_backend(&sources, &mut |env| {
+        let backend = linux::LinuxBackend::with_selected(env.clone());
+        if env.display.is_some() {
+            match x11::X11::connect(env) {
+                Ok(x11) if x11.screen().is_some() => Ok(backend),
+                Ok(x11) if x11.timed_out() => Err(discovery::OpenError::TimedOut),
+                Err(error) if error.error.1.to_ascii_lowercase().contains("timed out") => Err(discovery::OpenError::TimedOut),
+                _ => Err(discovery::OpenError::Other),
+            }
+        } else if backend.wayland_timed_out() { Err(discovery::OpenError::TimedOut) }
+        else if backend.screen().is_some() { Ok(backend) } else { Err(discovery::OpenError::Other) }
+    });
+    selected.map(|(_, backend)| Box::new(backend) as Box<dyn DesktopBackend>)
+}
+#[cfg(target_os = "linux")]
+pub fn default_backend() -> Box<dyn DesktopBackend> {
+    discover_backend().unwrap_or_else(|| Box::new(NoScreen))
+}
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn default_backend() -> Box<dyn DesktopBackend> { Box::new(NoScreen) }
 #[cfg(windows)]
@@ -82,9 +120,153 @@ pub fn encode_screenshot(image: &RgbaImage, max_dim: Option<u32>) -> Result<(Vec
     }
 }
 
-pub struct DesktopSessions { backend: Box<dyn DesktopBackend>, active: Option<String>, generation: u64 }
+#[cfg(target_os = "linux")]
+type BackendFactory = Box<dyn FnMut() -> Option<Box<dyn DesktopBackend>> + Send>;
+
+#[cfg(target_os = "linux")]
+struct OwedBackend {
+    backend: Box<dyn DesktopBackend>,
+    since: std::time::Instant,
+    attempts: u8,
+}
+#[cfg(target_os = "linux")]
+impl OwedBackend {
+    fn expired(&self, now: std::time::Instant) -> bool {
+        self.attempts >= 30 || now.saturating_duration_since(self.since) >= std::time::Duration::from_secs(300)
+    }
+    fn forget(&mut self, log: &dyn Fn()) {
+        log();
+        self.backend.forget_pending_inputs();
+    }
+}
+
+pub struct DesktopSessions {
+    backend: Box<dyn DesktopBackend>,
+    active: Option<String>,
+    generation: u64,
+    #[cfg(target_os = "linux")]
+    factory: Option<BackendFactory>,
+    #[cfg(target_os = "linux")]
+    present: bool,
+    #[cfg(target_os = "linux")]
+    last_screen: Option<Screen>,
+    #[cfg(target_os = "linux")]
+    screen_failure: bool,
+    #[cfg(target_os = "linux")]
+    retired: std::collections::HashSet<String>,
+    #[cfg(target_os = "linux")]
+    owed: Vec<OwedBackend>,
+}
 impl DesktopSessions {
-    pub fn new(backend: Box<dyn DesktopBackend>) -> Self { Self { backend, active: None, generation: 0 } }
+    pub fn new(backend: Box<dyn DesktopBackend>) -> Self {
+        #[cfg(target_os = "linux")]
+        let last_screen = backend.screen();
+        Self {
+            backend,
+            active: None,
+            generation: 0,
+            #[cfg(target_os = "linux")]
+            factory: None,
+            #[cfg(target_os = "linux")]
+            present: last_screen.is_some(),
+            #[cfg(target_os = "linux")]
+            last_screen,
+            #[cfg(target_os = "linux")]
+            screen_failure: false,
+            #[cfg(target_os = "linux")]
+            retired: std::collections::HashSet::new(),
+            #[cfg(target_os = "linux")]
+            owed: Vec::new(),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub fn with_factory(
+        backend: Box<dyn DesktopBackend>,
+        factory: BackendFactory,
+    ) -> Self {
+        let mut sessions = Self::new(backend);
+        sessions.factory = Some(factory);
+        sessions
+    }
+    #[cfg(target_os = "linux")]
+    pub fn refresh(&mut self) -> bool { self.refresh_with_clock(&std::time::Instant::now) }
+    #[cfg(target_os = "linux")]
+    fn refresh_with_clock(&mut self, now: &dyn Fn() -> std::time::Instant) -> bool {
+        self.refresh_with_clock_and_log(now, &|| eprintln!("desktop: pending input release expired"))
+    }
+    #[cfg(target_os = "linux")]
+    fn refresh_with_clock_and_log(&mut self, now: &dyn Fn() -> std::time::Instant, log: &dyn Fn()) -> bool {
+        let mut expired = Vec::new();
+        for owed in &mut self.owed {
+            if !owed.expired(now()) {
+                owed.attempts += 1;
+                owed.backend.retry_pending_inputs();
+            }
+            if owed.backend.has_pending_inputs() && owed.expired(now()) {
+                expired.push(owed.backend.recovery_key());
+                owed.forget(log);
+            }
+        }
+        self.owed.retain(|owed| owed.backend.has_pending_inputs());
+        if !self.present {
+            if self.owed.len() >= 16 { return false; }
+            if let Some(backend) = self.factory.as_mut().and_then(|factory| factory()) {
+                let key = backend.recovery_key();
+                if !expired.is_empty() && (key.is_none() || expired.contains(&None) || expired.contains(&key)) { return false; }
+                if !self.owed.is_empty() && (key.is_none() || self.owed.iter().any(|old| old.backend.recovery_key().is_none())) { return false; }
+                if key.is_some_and(|key| self.owed.iter().any(|old| old.backend.recovery_key() == Some(key.clone()))) { return false; }
+                let screen = backend.screen();
+                if screen.is_some() {
+                    self.backend = backend;
+                    self.present = true;
+                    let changed = self.last_screen != screen;
+                    self.last_screen = screen;
+                    return changed;
+                }
+            }
+            return false;
+        }
+        let alive = self.backend.alive();
+        let screen = if alive { self.backend.screen() } else { None };
+        if screen.is_none() && !self.screen_failure {
+            self.screen_failure = true;
+            return false;
+        }
+        self.screen_failure = false;
+        if screen.is_none() {
+            if let Some(session) = self.active.clone() {
+                self.retired.insert(session.clone());
+                let _ = self.dispatch(Message::DesktopClose(DesktopClose {
+                    session,
+                    reason: DesktopCloseReason::EmergencyStop,
+                }));
+            } else {
+                let _ = self.backend.release_all();
+                self.generation = self.generation.wrapping_add(1);
+            }
+            let backend = std::mem::replace(&mut self.backend, Box::new(NoScreen));
+            if backend.has_pending_inputs() {
+                self.owed.push(OwedBackend { backend, since: now(), attempts: 0 });
+            }
+            self.present = false;
+            let changed = self.last_screen.is_some();
+            self.last_screen = None;
+            return changed;
+        }
+        let changed = self.last_screen != screen;
+        self.last_screen = screen;
+        changed
+    }
+    #[cfg(target_os = "linux")]
+    pub fn default_with_refresh() -> Self {
+        Self::with_factory(default_backend(), Box::new(discover_backend))
+    }
+    #[cfg(target_os = "linux")]
+    pub fn screen_snapshot(&self) -> Option<Screen> { self.last_screen.clone() }
+    #[cfg(target_os = "linux")]
+    pub fn hello_screen(&self) -> Option<Screen> { self.screen_snapshot() }
+    #[cfg(not(target_os = "linux"))]
+    pub fn hello_screen(&self) -> Option<Screen> { self.screen() }
     pub fn generation(&self) -> u64 { self.generation }
     pub fn screen(&self) -> Option<Screen> { self.backend.screen() }
     pub fn active_session(&self) -> Option<String> { self.active.clone() }
@@ -113,6 +295,10 @@ impl DesktopSessions {
             Message::DesktopLaunch(r) => &r.session, _ => return Err((ErrorCode::Unsupported, "unsupported request".into())),
         }.clone();
         if matches!(message, Message::DesktopOpen(_)) {
+            #[cfg(target_os = "linux")]
+            if self.retired.contains(&session) {
+                return Err((ErrorCode::Denied, "desktop session not active".into()));
+            }
             if self.active.is_some() { return Err((ErrorCode::Busy, "desktop session already active".into())); }
             self.backend.border(true)?; self.generation = self.generation.wrapping_add(1); self.active = Some(session.clone());
         } else {
@@ -150,6 +336,230 @@ impl DesktopSessions {
         Ok(Message::DesktopResult(DesktopResult { session, ok: true }))
     }
 }
+#[cfg(target_os = "linux")]
+impl Drop for DesktopSessions {
+    fn drop(&mut self) {
+        for owed in &mut self.owed {
+            if !owed.expired(std::time::Instant::now()) {
+                owed.attempts += 1;
+                owed.backend.retry_pending_inputs();
+            }
+            if owed.backend.has_pending_inputs() && owed.expired(std::time::Instant::now()) {
+                owed.forget(&|| eprintln!("desktop: pending input release expired"));
+            } else {
+                owed.backend.forget_pending_inputs();
+            }
+        }
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+mod selection_tests {
+    use super::*;
+
+    struct FakeSources;
+    impl discovery::Sources for FakeSources {
+        fn own(&self) -> discovery::DisplayEnv {
+            discovery::DisplayEnv { display: Some(":1".into()), ..Default::default() }
+        }
+        fn manager(&self) -> Option<discovery::DisplayEnv> {
+            Some(discovery::DisplayEnv { display: Some(":2".into()), ..Default::default() })
+        }
+        fn uid(&self) -> u32 { 1 }
+        fn processes(&self) -> Vec<(u32, discovery::DisplayEnv)> { Vec::new() }
+    }
+
+    #[test]
+    fn refresh_discovers_and_revokes_lost_session() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let fake = Fake::default();
+        let backend = fake.clone();
+        let mut sessions = DesktopSessions::with_factory(Box::new(NoScreen), Box::new(move || {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                None
+            } else {
+                Some(Box::new(backend.clone()))
+            }
+        }));
+        assert!(!sessions.refresh());
+        assert!(sessions.screen().is_none());
+        assert!(sessions.refresh());
+        assert!(sessions.screen().is_some());
+        let open = Message::DesktopOpen(DesktopOpen {
+            session: "old".into(), controller: "controller".into(), purple_border: true,
+        });
+        sessions.dispatch(open).unwrap();
+        let generation = sessions.generation();
+        fake.set_screen_missing(true);
+        assert!(!sessions.refresh());
+        assert_eq!(sessions.active_session().as_deref(), Some("old"));
+        assert!(sessions.refresh());
+        assert!(sessions.screen().is_none());
+        assert!(sessions.active_session().is_none());
+        assert_ne!(sessions.generation(), generation);
+        assert!(fake.calls().contains(&"release_all".to_owned()));
+        fake.set_screen_missing(false);
+        assert!(sessions.refresh());
+        assert_eq!(sessions.check("old").unwrap_err().0, ErrorCode::Denied);
+        let old_open = Message::DesktopOpen(DesktopOpen {
+            session: "old".into(), controller: "controller".into(), purple_border: true,
+        });
+        assert_eq!(sessions.dispatch(old_open).unwrap_err().0, ErrorCode::Denied);
+    }
+
+    #[test]
+    fn transient_screen_failure_preserves_active_session() {
+        struct Transient(Fake);
+        impl DesktopBackend for Transient {
+            fn capture_backend(&self) -> Box<dyn DesktopBackend> { Box::new(self.0.clone()) }
+            fn screen(&self) -> Option<Screen> { self.0.screen() }
+            fn alive(&mut self) -> bool { true }
+            fn screenshot(&mut self, d: u32, m: Option<u32>) -> Result<(Vec<u8>, u32, u32)> { self.0.screenshot(d, m) }
+            fn pointer_move(&mut self, x: i32, y: i32) -> Result<()> { self.0.pointer_move(x, y) }
+            fn click(&mut self, b: DesktopButton, n: u32) -> Result<()> { self.0.click(b, n) }
+            fn scroll(&mut self, x: i32, y: i32) -> Result<()> { self.0.scroll(x, y) }
+            fn key(&mut self, k: &str, m: &[DesktopModifier]) -> Result<()> { self.0.key(k, m) }
+            fn type_text(&mut self, t: &str) -> Result<()> { self.0.type_text(t) }
+            fn launch(&mut self, p: &str, a: &[String]) -> Result<()> { self.0.launch(p, a) }
+            fn border(&mut self, b: bool) -> Result<()> { self.0.border(b) }
+            fn release_all(&mut self) -> Result<()> { self.0.release_all() }
+        }
+        let fake = Fake::default();
+        let mut sessions = DesktopSessions::new(Box::new(Transient(fake.clone())));
+        sessions.dispatch(Message::DesktopOpen(DesktopOpen {
+            session: "active".into(), controller: "test".into(), purple_border: true,
+        })).unwrap();
+        fake.set_screen_missing(true);
+        assert!(!sessions.refresh());
+        assert_eq!(sessions.active_session().as_deref(), Some("active"));
+        fake.set_screen_missing(false);
+        assert!(!sessions.refresh());
+        fake.set_screen_missing(true);
+        assert!(!sessions.refresh());
+        assert!(sessions.refresh());
+        assert!(sessions.active_session().is_none());
+    }
+
+    #[test]
+    fn failed_cleanup_is_retried_after_retirement_without_discovery() {
+        let fake = Fake::default();
+        let mut sessions = DesktopSessions::with_factory(Box::new(fake.clone()), Box::new(|| None));
+        sessions.dispatch(Message::DesktopOpen(DesktopOpen {
+            session: "old".into(), controller: "test".into(), purple_border: true,
+        })).unwrap();
+        fake.set_cleanup_fails(true);
+        fake.set_screen_missing(true);
+        assert!(!sessions.refresh());
+        assert!(sessions.refresh());
+        let before = fake.calls().iter().filter(|call| *call == "release_all").count();
+        assert!(!sessions.refresh());
+        assert!(fake.calls().iter().filter(|call| *call == "release_all").count() > before);
+        fake.set_cleanup_fails(false);
+        assert!(!sessions.refresh());
+        let after = fake.calls().iter().filter(|call| *call == "release_all").count();
+        assert!(after > before);
+        fake.set_screen_missing(false);
+        let mut other = DesktopSessions::new(Box::new(fake.clone()));
+        other.dispatch(Message::DesktopOpen(DesktopOpen {
+            session: "another".into(), controller: "test".into(), purple_border: true,
+        })).unwrap();
+        fake.set_cleanup_fails(true);
+        fake.set_screen_missing(true);
+        assert!(!other.refresh());
+        assert!(other.refresh());
+        let before = fake.calls().iter().filter(|call| *call == "release_all").count();
+        drop(other);
+        assert!(fake.calls().iter().filter(|call| *call == "release_all").count() > before);
+    }
+
+    #[test]
+    fn pending_releases_expire_after_five_minutes() {
+        let old = Fake::default();
+        let next = Fake::default();
+        let candidate = next.clone();
+        let mut sessions = DesktopSessions::with_factory(Box::new(old.clone()),
+            Box::new(move || Some(Box::new(candidate.clone()))));
+        let start = std::time::Instant::now();
+        let now = std::cell::Cell::new(start);
+        let clock = || now.get();
+        let logs = std::cell::Cell::new(0);
+        let log = || logs.set(logs.get() + 1);
+        sessions.dispatch(Message::DesktopOpen(DesktopOpen {
+            session: "old".into(), controller: "test".into(), purple_border: true,
+        })).unwrap();
+        old.set_cleanup_fails(true);
+        old.set_screen_missing(true);
+        assert!(!sessions.refresh_with_clock_and_log(&clock, &log));
+        assert!(sessions.refresh_with_clock_and_log(&clock, &log));
+        now.set(start + std::time::Duration::from_secs(299));
+        assert!(!sessions.refresh_with_clock_and_log(&clock, &log));
+        assert_eq!(logs.get(), 0);
+        let calls = old.calls().iter().filter(|call| *call == "release_all").count();
+        now.set(start + std::time::Duration::from_secs(300));
+        assert!(!sessions.refresh_with_clock_and_log(&clock, &log));
+        assert_eq!(logs.get(), 1);
+        assert_eq!(old.calls().iter().filter(|call| *call == "release_all").count(), calls);
+        assert!(sessions.refresh_with_clock_and_log(&clock, &log));
+        assert_eq!(logs.get(), 1);
+        assert_eq!(sessions.screen_snapshot(), next.screen());
+    }
+
+    #[test]
+    fn pending_releases_expire_after_thirty_attempts() {
+        let old = Fake::default();
+        let next = Fake::default();
+        let candidate = next.clone();
+        let mut sessions = DesktopSessions::with_factory(Box::new(old.clone()),
+            Box::new(move || Some(Box::new(candidate.clone()))));
+        sessions.dispatch(Message::DesktopOpen(DesktopOpen {
+            session: "old".into(), controller: "test".into(), purple_border: true,
+        })).unwrap();
+        old.set_cleanup_fails(true);
+        old.set_screen_missing(true);
+        assert!(!sessions.refresh());
+        assert!(sessions.refresh());
+        let before = old.calls().iter().filter(|call| *call == "release_all").count();
+        for _ in 0..30 { assert!(!sessions.refresh()); }
+        assert_eq!(old.calls().iter().filter(|call| *call == "release_all").count(), before + 30);
+        assert!(sessions.screen_snapshot().is_none());
+        assert!(sessions.refresh());
+        assert_eq!(sessions.screen_snapshot(), next.screen());
+    }
+
+    #[test]
+    fn pending_endpoint_is_not_reused_before_cleanup() {
+        let old = Fake::default();
+        let next = Fake::default();
+        let candidate = next.clone();
+        let mut sessions = DesktopSessions::with_factory(Box::new(old.clone()),
+            Box::new(move || Some(Box::new(candidate.clone()))));
+        sessions.dispatch(Message::DesktopOpen(DesktopOpen {
+            session: "old".into(), controller: "test".into(), purple_border: true,
+        })).unwrap();
+        old.set_cleanup_fails(true);
+        old.set_screen_missing(true);
+        assert!(!sessions.refresh());
+        assert!(sessions.refresh());
+        assert!(!sessions.refresh());
+        assert!(sessions.screen_snapshot().is_none());
+        old.set_cleanup_fails(false);
+        assert!(sessions.refresh());
+        assert_eq!(sessions.screen_snapshot(), next.screen());
+    }
+
+    #[test]
+    fn selects_first_connectable_backend_from_ordered_sources() {
+        let mut attempted = Vec::new();
+        let selected = select_backend(&FakeSources, &mut |env| {
+            attempted.push(env.display.clone().unwrap());
+            if env.display.as_deref() == Some(":2") { Ok(7) } else { Err(discovery::OpenError::Other) }
+        });
+        assert_eq!(attempted, [":1", ":2"]);
+        assert_eq!(selected.unwrap().1, 7);
+    }
+}
+
 pub fn is_desktop(message: &Message) -> bool { matches!(message, Message::DesktopOpen(_) | Message::DesktopClose(_) | Message::DesktopScreenshot(_) | Message::DesktopPointerMove(_) | Message::DesktopPointerClick(_) | Message::DesktopPointerScroll(_) | Message::DesktopKey(_) | Message::DesktopType(_) | Message::DesktopLaunch(_) | Message::DesktopExec(_)) }
 
 #[derive(Clone, Default)]
@@ -165,8 +575,15 @@ impl Fake {
     fn record(&self, call: String) { self.calls.lock().unwrap().push(call); }
 }
 impl DesktopBackend for Fake {
+    #[cfg(target_os = "linux")]
+    fn recovery_key(&self) -> Option<(String, u16)> { Some(("fake".into(), 0)) }
+    #[cfg(target_os = "linux")]
+    fn has_pending_inputs(&self) -> bool { self.cleanup_fails.load(std::sync::atomic::Ordering::SeqCst) }
+    #[cfg(target_os = "linux")]
+    fn forget_pending_inputs(&mut self) { self.cleanup_fails.store(false, std::sync::atomic::Ordering::SeqCst); }
     fn capture_backend(&self) -> Box<dyn DesktopBackend> { Box::new(self.clone()) }
     fn screen(&self) -> Option<Screen> { self.screen() }
+    fn alive(&mut self) -> bool { self.screen().is_some() }
     fn screenshot(&mut self, display:u32, max:Option<u32>) -> Result<(Vec<u8>,u32,u32)> { self.record(format!("screenshot:{display}:{max:?}")); std::thread::sleep(std::time::Duration::from_millis(self.screenshot_delay_ms.load(std::sync::atomic::Ordering::SeqCst))); encode_screenshot(&RgbaImage::new(4,4), max) }
     fn pointer_move(&mut self,x:i32,y:i32)->Result<()> { self.record(format!("move:{x}:{y}")); Ok(()) }
     fn click(&mut self,b:DesktopButton,n:u32)->Result<()> { self.record(format!("click:{b:?}:{n}")); Ok(()) }

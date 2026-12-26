@@ -107,6 +107,14 @@ mod unix {
     static BRIDGE: OnceLock<AsyncMutex<Bridge>> = OnceLock::new();
     static NOTICES: OnceLock<tokio::sync::broadcast::Sender<(String, String)>> = OnceLock::new();
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_idle() -> bool {
+        let Some(bridge) = BRIDGE.get() else { return true };
+        let Ok(bridge) = bridge.try_lock() else { return false };
+        let Ok(buffers) = bridge.buffers.try_lock() else { return false };
+        buffers.is_empty()
+    }
+
     pub(crate) fn notices() -> tokio::sync::broadcast::Receiver<(String, String)> {
         NOTICES
             .get_or_init(|| tokio::sync::broadcast::channel(256).0)
@@ -678,3 +686,5 @@ mod unix {
 }
 #[cfg(unix)]
 pub(crate) use unix::{dispatch, notices, question, question_complete, question_fields};
+#[cfg(target_os = "linux")]
+pub(crate) use unix::is_idle;

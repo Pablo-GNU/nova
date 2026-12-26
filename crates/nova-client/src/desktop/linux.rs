@@ -1,4 +1,5 @@
 //! Linux graphical session discovery helpers.
+#[cfg(test)]
 use std::{fs, os::unix::fs::FileTypeExt, path::Path};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -8,18 +9,38 @@ pub(super) struct SessionEnv {
     pub(super) runtime_dir: Option<String>,
 }
 impl SessionEnv {
-    pub(super) fn apply(&self, command: &mut std::process::Command) {
-        for (key, value) in [("DISPLAY", &self.display), ("WAYLAND_DISPLAY", &self.wayland_display), ("XDG_RUNTIME_DIR", &self.runtime_dir)] {
-            match value { Some(value) => { command.env(key, value); }, None => { command.env_remove(key); } }
+    fn display_env(&self) -> super::discovery::DisplayEnv {
+        super::discovery::DisplayEnv {
+            display: self.display.clone(),
+            wayland_display: self.wayland_display.clone(),
+            runtime_dir: self.runtime_dir.as_ref().map(Into::into),
+            ..Default::default()
         }
     }
 }
 
+pub(super) fn unquote_systemd_value(value: &str) -> Option<String> {
+    let mut chars = value.chars();
+    let mut result = String::new();
+    let mut quote = None;
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (Some('\''), _) => result.push(c),
+            (_, '\\') => result.push(chars.next()?),
+            _ => result.push(c),
+        }
+    }
+    if quote.is_some() || result.is_empty() { None } else { Some(result) }
+}
+
+#[cfg(test)]
 fn parse_systemd_environment(output: &str) -> SessionEnv {
     let mut env = SessionEnv::default();
     for line in output.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
-        let value = (!value.is_empty()).then(|| value.to_owned());
+        let value = unquote_systemd_value(value);
         match key {
             "DISPLAY" => env.display = value,
             "WAYLAND_DISPLAY" => env.wayland_display = value,
@@ -30,6 +51,7 @@ fn parse_systemd_environment(output: &str) -> SessionEnv {
     env
 }
 
+#[cfg(test)]
 fn scan_sockets(runtime: &Path, x11: &Path) -> SessionEnv {
     fn first_socket(dir: &Path, valid: impl Fn(&str) -> bool) -> Option<String> {
         let mut names: Vec<_> = fs::read_dir(dir).ok()?.filter_map(|entry| {
@@ -48,12 +70,14 @@ fn scan_sockets(runtime: &Path, x11: &Path) -> SessionEnv {
     }
 }
 
+#[cfg(test)]
 fn resolve_session(process: SessionEnv, systemd: SessionEnv, sockets: SessionEnv) -> SessionEnv {
     let wayland_display = process.wayland_display.or(systemd.wayland_display).or(sockets.wayland_display);
     let display = process.display.or(systemd.display).or_else(|| if wayland_display.is_none() { sockets.display } else { None });
     SessionEnv { display, wayland_display, runtime_dir: process.runtime_dir.or(systemd.runtime_dir).or(sockets.runtime_dir) }
 }
 
+#[cfg(test)]
 fn run_command(command: &mut std::process::Command, timeout: std::time::Duration) -> Option<String> {
     run_bytes(command, timeout, 1024 * 1024).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -99,18 +123,10 @@ pub(super) fn run_bytes(command: &mut std::process::Command, timeout: std::time:
     }
 }
 
+#[cfg(test)]
 fn systemd_environment(run: impl FnOnce(&mut std::process::Command, std::time::Duration) -> Option<String>) -> SessionEnv {
     run(std::process::Command::new("systemctl").args(["--user", "show-environment"]), std::time::Duration::from_secs(2))
         .map(|output| parse_systemd_environment(&output)).unwrap_or_default()
-}
-
-fn discover_session() -> SessionEnv {
-    let nonempty = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
-    let process = SessionEnv { display: nonempty("DISPLAY"), wayland_display: nonempty("WAYLAND_DISPLAY"), runtime_dir: nonempty("XDG_RUNTIME_DIR") };
-    let systemd = systemd_environment(run_command);
-    let runtime = process.runtime_dir.as_deref().or(systemd.runtime_dir.as_deref());
-    let sockets = scan_sockets(runtime.map(Path::new).unwrap_or_else(|| Path::new("")), Path::new("/tmp/.X11-unix"));
-    resolve_session(process, systemd, sockets)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -124,7 +140,9 @@ fn route_input<R>(session: &SessionEnv, tools: &[&str], which: impl Fn(&str) -> 
 }
 
 fn x11_result<T, R>(connection: &mut Option<T>, result: std::result::Result<R, super::x11::XError>) -> super::Result<R> {
-    if result.as_ref().is_err_and(|error| error.connection) { *connection = None; }
+    if result.as_ref().is_err_and(|error| error.connection) {
+        *connection = None;
+    }
     result.map_err(|error| error.error)
 }
 
@@ -137,30 +155,127 @@ fn ensure_x11<T>(cache: &mut Option<T>, connect: impl FnOnce() -> super::Result<
     Ok(cache.as_mut().unwrap())
 }
 
+fn forget_if_restarted(pending: &mut Vec<(u8, u8)>, old: Option<i32>, new: Option<i32>) {
+    if let (Some(old), Some(new)) = (old, new) {
+        if old != new { pending.clear(); }
+    }
+}
+
+fn recover_x11<'a>(cache: &'a mut Option<super::x11::X11>, pending: &mut Vec<(u8, u8)>,
+    identity: &mut Option<i32>, env: &super::discovery::DisplayEnv, border_shown: bool,
+) -> super::Result<&'a mut super::x11::X11> {
+    if cache.as_ref().is_some_and(|connection| connection.is_dead()) {
+        if let Some(connection) = cache.as_mut() { pending.extend(connection.take_held()); }
+        *cache = None;
+    }
+    ensure_x11(cache, || {
+        let mut connection = super::x11::X11::connect(env).map_err(|e| e.error)?;
+        forget_if_restarted(pending, *identity, connection.server_pid());
+        *identity = connection.server_pid();
+        connection.set_held(std::mem::take(pending));
+        if let Err(error) = connection.bounded(std::time::Duration::from_secs(2), |x11| x11.release_all()) {
+            *pending = connection.take_held();
+            if error.connection || !pending.is_empty() { return Err(error.error); }
+        }
+        Ok(connection)
+    }, |connection| if border_shown {
+        connection.bounded(std::time::Duration::from_secs(2), |x11| x11.border(true))
+            .map_err(|e| e.error)
+    } else { Ok(()) })
+}
+
 pub(super) struct LinuxBackend {
     discover: Box<dyn Fn() -> SessionEnv + Send>,
     cache: std::sync::Mutex<Option<(std::time::Instant, SessionEnv)>>,
-    x11: Option<super::x11::X11>,
+    x11: std::cell::RefCell<Option<super::x11::X11>>,
+    wayland_probe: Option<std::os::unix::net::UnixStream>,
+    wayland_timeout: bool,
     border_shown: bool,
+    pending_held: std::cell::RefCell<Vec<(u8, u8)>>,
+    server_pid: std::cell::RefCell<Option<i32>>,
+    selected: Option<super::discovery::DisplayEnv>,
 }
 impl LinuxBackend {
-    pub(super) fn new() -> Self { Self::with_discoverer(Box::new(discover_session)) }
+    pub(super) fn with_selected(env: super::discovery::DisplayEnv) -> Self {
+        let session = SessionEnv {
+            display: env.display.clone(),
+            wayland_display: env.wayland_display.clone(),
+            runtime_dir: env.runtime_dir.as_ref().map(|path| path.to_string_lossy().into_owned()),
+        };
+        let mut backend = Self::with_discoverer(Box::new(move || session.clone()));
+        let probe = Self::open_wayland_probe(&env);
+        backend.wayland_timeout = probe.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut);
+        backend.wayland_probe = probe.ok();
+        backend.selected = Some(env);
+        backend
+    }
     fn with_discoverer(discover: Box<dyn Fn() -> SessionEnv + Send>) -> Self {
-        Self { discover, cache: std::sync::Mutex::new(None), x11: None, border_shown: false }
+        Self { discover, cache: std::sync::Mutex::new(None), x11: Default::default(), wayland_probe: None, wayland_timeout: false, border_shown: false, pending_held: Default::default(), server_pid: Default::default(), selected: None }
+    }
+    fn open_wayland_probe(env: &super::discovery::DisplayEnv) -> std::io::Result<std::os::unix::net::UnixStream> {
+        use rustix::{event::{poll, PollFd, PollFlags, Timespec}, io::Errno,
+            net::{connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType}};
+        let display = std::path::Path::new(env.wayland_display.as_deref().ok_or(std::io::ErrorKind::NotFound)?);
+        let path = if display.is_absolute() { display.to_path_buf() } else {
+            env.runtime_dir.as_ref().ok_or(std::io::ErrorKind::NotFound)?.join(display)
+        };
+        let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC, None)?;
+        match connect(&fd, &SocketAddrUnix::new(path)?) {
+            Ok(()) => {},
+            Err(Errno::AGAIN) => return Err(std::io::ErrorKind::TimedOut.into()),
+            Err(Errno::INPROGRESS) => {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let mut fds = [PollFd::new(&fd, PollFlags::OUT)];
+                loop {
+                    let left = until.saturating_duration_since(std::time::Instant::now());
+                    let timeout = Timespec { tv_sec: left.as_secs() as _, tv_nsec: left.subsec_nanos() as _ };
+                    match poll(&mut fds, Some(&timeout)) {
+                        Ok(0) => return Err(std::io::ErrorKind::TimedOut.into()),
+                        Ok(_) => break,
+                        Err(Errno::INTR) => continue,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                rustix::net::sockopt::socket_error(&fd)??;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(fd.into())
+    }
+    pub(super) fn wayland_timed_out(&self) -> bool { self.wayland_timeout }
+    fn wayland_alive(&self) -> bool {
+        use std::io::Read;
+        let Some(mut stream) = self.wayland_probe.as_ref() else { return false };
+        match stream.read(&mut [0; 1]) {
+            Ok(0) => false,
+            Ok(_) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+        }
+    }
+    fn display_env(&self) -> super::discovery::DisplayEnv {
+        self.selected.clone().unwrap_or_else(|| self.session().display_env())
     }
     #[cfg(test)]
     fn with_session(session: SessionEnv) -> Self { Self::with_discoverer(Box::new(move || session.clone())) }
     fn x11(&mut self) -> super::Result<&mut super::x11::X11> {
-        let session = if self.x11.is_none() { Some(self.session()) } else { None };
-        let border_shown = self.border_shown;
-        ensure_x11(&mut self.x11, || {
-            let display = session.as_ref().and_then(|s| s.display.as_deref()).ok_or_else(|| (nova_proto::ErrorCode::NoScreen, "no screen".into()))?;
-            super::x11::X11::connect(display).map_err(|e| e.error)
-        }, |connection| if border_shown { connection.border(true).map_err(|e| e.error) } else { Ok(()) })
+        let env = self.display_env();
+        recover_x11(self.x11.get_mut(), self.pending_held.get_mut(), self.server_pid.get_mut(), &env, self.border_shown)
     }
     fn with_x11<R>(&mut self, f: impl FnOnce(&mut super::x11::X11) -> std::result::Result<R, super::x11::XError>) -> super::Result<R> {
-        let result = f(self.x11()?);
-        x11_result(&mut self.x11, result)
+        self.with_x11_timeout(std::time::Duration::from_secs(2), f)
+    }
+    fn with_x11_timeout<R>(&mut self, limit: std::time::Duration,
+        f: impl FnOnce(&mut super::x11::X11) -> std::result::Result<R, super::x11::XError>,
+    ) -> super::Result<R> {
+        let result = self.x11()?.bounded(limit, f);
+        if result.as_ref().is_err_and(|error| error.connection) { self.remember_held(); }
+        x11_result(self.x11.get_mut(), result)
+    }
+    fn remember_held(&mut self) {
+        if let Some(connection) = self.x11.get_mut() {
+            self.pending_held.get_mut().extend(connection.take_held());
+        }
     }
     fn session(&self) -> SessionEnv {
         let mut cache = self.cache.lock().unwrap();
@@ -172,34 +287,106 @@ impl LinuxBackend {
         session
     }
 }
+impl Drop for LinuxBackend {
+    fn drop(&mut self) {
+        if !self.pending_held.get_mut().is_empty() { let _ = self.x11(); }
+    }
+}
 impl super::DesktopBackend for LinuxBackend {
+    fn recovery_key(&self) -> Option<(String, u16)> { super::discovery::endpoint_key(&self.display_env()) }
+    fn has_pending_inputs(&self) -> bool {
+        !self.pending_held.borrow().is_empty()
+            || self.x11.borrow().as_ref().is_some_and(|connection| connection.has_held())
+    }
+    fn retry_pending_inputs(&mut self) {
+        self.border_shown = false;
+        let _ = <Self as super::DesktopBackend>::release_all(self);
+    }
+    fn forget_pending_inputs(&mut self) {
+        self.pending_held.get_mut().clear();
+        if let Some(connection) = self.x11.get_mut() { let _ = connection.take_held(); }
+    }
     fn capture_backend(&self) -> Box<dyn super::DesktopBackend> {
-        let session = self.session();
-        Box::new(Self::with_discoverer(Box::new(move || session.clone())))
+        Box::new(Self::with_selected(self.display_env()))
     }
     fn screen(&self) -> Option<nova_proto::Screen> {
         let session = self.session();
-        if let Some(display) = session.display.as_deref() { super::x11::X11::connect(display).ok()?.screen() }
-        else if session.wayland_display.is_some() { super::wayland::screen(&session) } else { None }
+        let env = self.display_env();
+        if session.display.is_none() && session.wayland_display.is_some() && self.selected.is_some() && !self.wayland_alive() {
+            return None;
+        }
+        if session.display.is_some() {
+            let mut cache = self.x11.borrow_mut();
+            let mut pending = self.pending_held.borrow_mut();
+            let mut identity = self.server_pid.borrow_mut();
+            recover_x11(&mut cache, &mut pending, &mut identity, &env, self.border_shown).ok()?.screen()
+        } else if session.wayland_display.is_some() {
+            super::wayland::screen(&env)
+        } else {
+            None
+        }
+    }
+    fn alive(&mut self) -> bool {
+        let env = self.display_env();
+        if env.display.is_some() {
+            if self.x11.get_mut().as_ref().is_some_and(|connection| connection.screen().is_none()) {
+                self.remember_held();
+                *self.x11.get_mut() = None;
+            }
+            if self.x11.get_mut().is_none() { let _ = self.x11(); }
+            return true;
+        }
+        if env.wayland_display.is_some() && !self.wayland_alive() { return false; }
+        env.wayland_display.is_some()
     }
     fn screenshot(&mut self, display: u32, max: Option<u32>) -> super::Result<(Vec<u8>, u32, u32)> {
         let session = self.session();
-        if session.display.is_none() && session.wayland_display.is_some() { return super::wayland::screenshot(&session, display, max); }
+        if session.display.is_none() && session.wayland_display.is_some() { return super::wayland::screenshot(&self.display_env(), display, max); }
         match capture_route(self.x11()?.is_xwayland(), session.wayland_display.is_some()) {
-            CaptureRoute::X11 => self.with_x11(|x11| x11.screenshot(display, max)),
-            CaptureRoute::Wayland => super::wayland::screenshot(&session, display, max),
+            CaptureRoute::X11 => self.with_x11_timeout(std::time::Duration::from_secs(10),
+                |x11| x11.screenshot(display, max)),
+            CaptureRoute::Wayland => super::wayland::screenshot(&self.display_env(), display, max),
             CaptureRoute::Unsupported => Err(super::x11::rootless_capture_error()),
         }
     }
-    fn pointer_move(&mut self, x: i32, y: i32) -> super::Result<()> { let s = self.session(); route_input(&s, &["ydotool"], super::wayland::has_tool, || super::wayland::pointer_move(&s, x, y), || self.with_x11(|x11| x11.pointer_move(x, y))) }
-    fn click(&mut self, button: nova_proto::DesktopButton, count: u32) -> super::Result<()> { let s = self.session(); route_input(&s, &["ydotool"], super::wayland::has_tool, || super::wayland::click(&s, button, count), || self.with_x11(|x11| x11.click(button, count))) }
-    fn scroll(&mut self, x: i32, y: i32) -> super::Result<()> { let s = self.session(); route_input(&s, &["ydotool"], super::wayland::has_tool, || super::wayland::scroll(&s, x, y), || self.with_x11(|x11| x11.scroll(x, y))) }
-    fn key(&mut self, key: &str, modifiers: &[nova_proto::DesktopModifier]) -> super::Result<()> { let s = self.session(); route_input(&s, &["wtype"], super::wayland::has_tool, || super::wayland::key(&s, key, modifiers), || self.with_x11(|x11| x11.key(key, modifiers))) }
-    fn type_text(&mut self, text: &str) -> super::Result<()> { let s = self.session(); route_input(&s, &["wtype", "ydotool"], super::wayland::has_tool, || super::wayland::text(&s, text), || self.with_x11(|x11| x11.type_text(text))) }
+    fn pointer_move(&mut self, x: i32, y: i32) -> super::Result<()> {
+        let session = self.session();
+        let env = self.display_env();
+        route_input(&session, &["ydotool"], super::wayland::has_tool,
+            || super::wayland::pointer_move(&env, x, y),
+            || self.with_x11(|x11| x11.pointer_move(x, y)))
+    }
+    fn click(&mut self, button: nova_proto::DesktopButton, count: u32) -> super::Result<()> {
+        let session = self.session();
+        let env = self.display_env();
+        route_input(&session, &["ydotool"], super::wayland::has_tool,
+            || super::wayland::click(&env, button, count),
+            || self.with_x11(|x11| x11.click(button, count)))
+    }
+    fn scroll(&mut self, x: i32, y: i32) -> super::Result<()> {
+        let session = self.session();
+        let env = self.display_env();
+        route_input(&session, &["ydotool"], super::wayland::has_tool,
+            || super::wayland::scroll(&env, x, y),
+            || self.with_x11(|x11| x11.scroll(x, y)))
+    }
+    fn key(&mut self, key: &str, modifiers: &[nova_proto::DesktopModifier]) -> super::Result<()> {
+        let session = self.session();
+        let env = self.display_env();
+        route_input(&session, &["wtype"], super::wayland::has_tool,
+            || super::wayland::key(&env, key, modifiers),
+            || self.with_x11(|x11| x11.key(key, modifiers)))
+    }
+    fn type_text(&mut self, text: &str) -> super::Result<()> {
+        let session = self.session();
+        let env = self.display_env();
+        route_input(&session, &["wtype", "ydotool"], super::wayland::has_tool,
+            || super::wayland::text(&env, text),
+            || self.with_x11(|x11| x11.type_text(text)))
+    }
     fn launch(&mut self, program: &str, args: &[String]) -> super::Result<()> {
-        use std::{os::unix::process::CommandExt, process::{Command, Stdio}};
-        let mut command = Command::new(program);
-        self.session().apply(&mut command);
+        use std::{os::unix::process::CommandExt, process::Stdio};
+        let mut command = super::discovery::launch_command(&self.display_env(), program);
         command.args(args).process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| (nova_proto::ErrorCode::Internal, e.to_string()))?;
         Ok(())
     }
@@ -313,6 +500,52 @@ mod tests {
     }
 
     #[test]
+    fn stale_wayland_does_not_hide_x11_or_end_control_on_one_failure() {
+        use super::super::DesktopBackend;
+        let env = super::super::discovery::DisplayEnv {
+            display: Some(":50000".into()), wayland_display: Some("missing".into()),
+            runtime_dir: Some("/nonexistent".into()), ..Default::default()
+        };
+        let mut backend = LinuxBackend::with_selected(env);
+        assert!(backend.alive());
+        assert!(backend.screen().is_none());
+    }
+
+    #[test]
+    fn full_wayland_backlog_does_not_block_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wayland-0");
+        let listener = UnixListener::bind(&path).unwrap();
+        rustix::net::listen(&listener, 0).unwrap();
+        let _pending = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        let env = super::super::discovery::DisplayEnv {
+            wayland_display: Some(path.to_string_lossy().into_owned()), ..Default::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || { tx.send(LinuxBackend::open_wayland_probe(&env)).unwrap(); });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        let _ = listener.accept();
+        worker.join().unwrap();
+        assert_eq!(result.unwrap().unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn stale_wayland_socket_is_not_alive() {
+        use super::super::DesktopBackend;
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("wayland-0")).unwrap();
+        let env = super::super::discovery::DisplayEnv {
+            wayland_display: Some("wayland-0".into()),
+            runtime_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut backend = LinuxBackend::with_selected(env);
+        assert!(backend.alive());
+        drop(listener);
+        assert!(!backend.alive());
+    }
+
+    #[test]
     fn xwayland_capture_routing_and_missing_wayland_error() {
         assert_eq!(capture_route(false, false), CaptureRoute::X11);
         assert_eq!(capture_route(false, true), CaptureRoute::X11);
@@ -337,6 +570,19 @@ mod tests {
     }
 
     #[test]
+    fn pending_input_identity_distinguishes_restart_and_unknown_peer() {
+        let mut pending = vec![(3, 42)];
+        forget_if_restarted(&mut pending, Some(10), Some(10));
+        assert_eq!(pending, [(3, 42)]);
+        forget_if_restarted(&mut pending, Some(10), None);
+        forget_if_restarted(&mut pending, None, Some(10));
+        forget_if_restarted(&mut pending, None, None);
+        assert_eq!(pending, [(3, 42)]);
+        forget_if_restarted(&mut pending, Some(10), Some(11));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
     fn reconnect_keeps_connection_after_border_failure() {
         let mut cache = None;
         let error = (nova_proto::ErrorCode::Internal, "border failed".to_string());
@@ -347,6 +593,203 @@ mod tests {
         assert_eq!(cache, Some(vec!["input", "screenshot"]));
     }
 
+    struct SharedBackend(std::sync::Arc<std::sync::Mutex<LinuxBackend>>);
+    impl super::super::DesktopBackend for SharedBackend {
+        fn recovery_key(&self) -> Option<(String, u16)> { self.0.lock().unwrap().recovery_key() }
+        fn has_pending_inputs(&self) -> bool { self.0.lock().unwrap().has_pending_inputs() }
+        fn retry_pending_inputs(&mut self) { self.0.lock().unwrap().retry_pending_inputs(); }
+        fn forget_pending_inputs(&mut self) { self.0.lock().unwrap().forget_pending_inputs(); }
+        fn capture_backend(&self) -> Box<dyn super::super::DesktopBackend> { self.0.lock().unwrap().capture_backend() }
+        fn screen(&self) -> Option<nova_proto::Screen> { self.0.lock().unwrap().screen() }
+        fn alive(&mut self) -> bool { self.0.lock().unwrap().alive() }
+        fn screenshot(&mut self, d: u32, m: Option<u32>) -> super::super::Result<(Vec<u8>, u32, u32)> { self.0.lock().unwrap().screenshot(d, m) }
+        fn pointer_move(&mut self, x: i32, y: i32) -> super::super::Result<()> { self.0.lock().unwrap().pointer_move(x, y) }
+        fn click(&mut self, b: nova_proto::DesktopButton, n: u32) -> super::super::Result<()> { self.0.lock().unwrap().click(b, n) }
+        fn scroll(&mut self, x: i32, y: i32) -> super::super::Result<()> { self.0.lock().unwrap().scroll(x, y) }
+        fn key(&mut self, k: &str, m: &[nova_proto::DesktopModifier]) -> super::super::Result<()> { self.0.lock().unwrap().key(k, m) }
+        fn type_text(&mut self, t: &str) -> super::super::Result<()> { self.0.lock().unwrap().type_text(t) }
+        fn launch(&mut self, p: &str, a: &[String]) -> super::super::Result<()> { self.0.lock().unwrap().launch(p, a) }
+        fn border(&mut self, b: bool) -> super::super::Result<()> { self.0.lock().unwrap().border(b) }
+        fn release_all(&mut self) -> super::super::Result<()> { self.0.lock().unwrap().release_all() }
+    }
+    #[test]
+    fn tcp_stall_retirement_retries_release_before_endpoint_reuse() {
+        use super::super::DesktopSessions;
+        use std::{io::{Read, Write}, net::TcpListener, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
+        use x11rb::{protocol::xproto::{GetGeometryReply, GetInputFocusReply, QueryExtensionReply, Screen, Setup, KEY_PRESS_EVENT, KEY_RELEASE_EVENT}, reexports::x11rb_protocol::x11_utils::Serialize};
+
+        let (listener, display) = (12000..13000).find_map(|n| {
+            TcpListener::bind(("127.0.0.1", 6000 + n)).ok().map(|listener| (listener, n))
+        }).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stalled = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (server_stalled, server_stopped, server_events) = (stalled.clone(), stopped.clone(), events.clone());
+        let server = std::thread::spawn(move || {
+            let mut peers: Vec<(std::net::TcpStream, Vec<u8>, bool, u16)> = Vec::new();
+            while !server_stopped.load(Ordering::SeqCst) {
+                while let Ok((socket, _)) = listener.accept() {
+                    socket.set_nonblocking(true).unwrap();
+                    peers.push((socket, Vec::new(), false, 0));
+                }
+                peers.retain_mut(|(socket, bytes, setup_done, sequence)| {
+                    let mut buf = [0; 4096];
+                    loop {
+                        match socket.read(&mut buf) {
+                            Ok(0) => return false,
+                            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(_) => return false,
+                        }
+                    }
+                    if !*setup_done && bytes.len() >= 12 {
+                        let name = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+                        let data = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+                        let len = 12 + name.div_ceil(4) * 4 + data.div_ceil(4) * 4;
+                        if bytes.len() < len { return true; }
+                        bytes.drain(..len);
+                        if server_stalled.load(Ordering::SeqCst) { return true; }
+                        let mut setup = Setup {
+                            status: 1, protocol_major_version: 11, resource_id_base: 0x100000,
+                            resource_id_mask: 0xfffff, maximum_request_length: u16::MAX,
+                            roots: vec![Screen { root: 1, root_depth: 24, width_in_pixels: 640,
+                                height_in_pixels: 480, ..Default::default() }], ..Default::default()
+                        };
+                        setup.length = ((setup.serialize().len() - 8) / 4) as u16;
+                        if socket.write_all(&setup.serialize()).is_err() { return false; }
+                        *setup_done = true;
+                    }
+                    while *setup_done && bytes.len() >= 4 {
+                        let len = u16::from_le_bytes([bytes[2], bytes[3]]) as usize * 4;
+                        if len < 4 { return false; }
+                        if bytes.len() < len { break; }
+                        let request: Vec<_> = bytes.drain(..len).collect();
+                        *sequence = sequence.wrapping_add(1);
+                        if server_stalled.load(Ordering::SeqCst) { continue; }
+                        let response = match request[0] {
+                            98 => {
+                                let is_xtest = request.get(8..13) == Some(b"XTEST");
+                                Some(QueryExtensionReply { sequence: *sequence, present: is_xtest,
+                                    major_opcode: if is_xtest { 128 } else { 0 }, ..Default::default() }.serialize().to_vec())
+                            }
+                            14 => Some(GetGeometryReply { sequence: *sequence, root: 1, depth: 24,
+                                width: 640, height: 480, ..Default::default() }.serialize().to_vec()),
+                            43 => Some(GetInputFocusReply { sequence: *sequence, ..Default::default() }.serialize().to_vec()),
+                            128 => { server_events.lock().unwrap().push((request[4], request[5])); None }
+                            _ => None,
+                        };
+                        if let Some(mut reply) = response {
+                            reply.resize(32, 0);
+                            if socket.write_all(&reply).is_err() { return false; }
+                        }
+                    }
+                    true
+                });
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        struct Stop(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                if let Some(server) = self.1.take() { server.join().unwrap(); }
+            }
+        }
+        let _stop = Stop(stopped, Some(server));
+        let dir = tempfile::tempdir().unwrap();
+        let env = super::super::discovery::DisplayEnv {
+            display: Some(format!("127.0.0.1:{display}")), allow_tcp: true,
+            xauthority: Some(dir.path().join("missing")), ..Default::default()
+        };
+        let mut backend = LinuxBackend::with_selected(env.clone());
+        backend.x11().unwrap().hold_test_key(42).unwrap();
+        assert_eq!(*events.lock().unwrap(), [(KEY_PRESS_EVENT, 42)]);
+        let mut sessions = DesktopSessions::with_factory(Box::new(backend), Box::new(move || {
+            Some(Box::new(LinuxBackend::with_selected(env.clone())))
+        }));
+        assert!(sessions.screen_snapshot().is_some());
+        stalled.store(true, Ordering::SeqCst);
+        assert!(!sessions.refresh());
+        assert!(sessions.refresh());
+        assert!(sessions.screen_snapshot().is_none());
+        assert!(!sessions.refresh());
+        assert!(sessions.screen_snapshot().is_none());
+        assert_eq!(*events.lock().unwrap(), [(KEY_PRESS_EVENT, 42)]);
+        stalled.store(false, Ordering::SeqCst);
+        assert!(sessions.refresh());
+        assert!(sessions.screen_snapshot().is_some());
+        assert_eq!(*events.lock().unwrap(), [(KEY_PRESS_EVENT, 42), (KEY_RELEASE_EVENT, 42)]);
+        assert!(!sessions.backend.has_pending_inputs());
+    }
+
+    struct StoppedServer(rustix::process::Pid);
+    impl StoppedServer {
+        fn new() -> Self {
+            let pid = std::env::var("XPID").unwrap().parse::<i32>().unwrap();
+            let pid = rustix::process::Pid::from_raw(pid).unwrap();
+            rustix::process::kill_process(pid, rustix::process::Signal::STOP).unwrap();
+            Self(pid)
+        }
+    }
+    impl Drop for StoppedServer {
+        fn drop(&mut self) { let _ = rustix::process::kill_process(self.0, rustix::process::Signal::CONT); }
+    }
+    fn live_session() -> (super::super::DesktopSessions, std::sync::Arc<std::sync::Mutex<LinuxBackend>>) {
+        use nova_proto::{DesktopOpen, Message};
+        let env = super::super::discovery::DisplayEnv {
+            display: Some(std::env::var("DISPLAY").unwrap()), ..Default::default()
+        };
+        let backend = std::sync::Arc::new(std::sync::Mutex::new(LinuxBackend::with_selected(env)));
+        let mut sessions = super::super::DesktopSessions::new(Box::new(SharedBackend(backend.clone())));
+        sessions.dispatch(Message::DesktopOpen(DesktopOpen {
+            session: "live".into(), controller: "test".into(), purple_border: true,
+        })).unwrap();
+        (sessions, backend)
+    }
+    #[test]
+    #[ignore = "requires private Xvfb with XPID"]
+    fn live_stall_recovers_border_and_releases_held_key() {
+        use nova_proto::{DesktopPointerMove, Message};
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let (mut sessions, backend) = live_session();
+        let (inspector, _) = x11rb::connect(None).unwrap();
+        let key = 42u8;
+        backend.lock().unwrap().x11().unwrap().hold_test_key(key).unwrap();
+        assert_ne!(inspector.query_keymap().unwrap().reply().unwrap().keys[(key / 8) as usize] & (1 << (key % 8)), 0);
+        let stopped = StoppedServer::new();
+        let start = std::time::Instant::now();
+        assert!(sessions.dispatch(Message::DesktopPointerMove(DesktopPointerMove {
+            session: "live".into(), x: 1, y: 1,
+        })).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_millis(2500));
+        drop(stopped);
+        assert!(!sessions.refresh());
+        assert_eq!(sessions.active_session().as_deref(), Some("live"));
+        assert!(backend.lock().unwrap().x11.borrow().as_ref().unwrap().border_window_count() > 0);
+        assert_eq!(inspector.query_keymap().unwrap().reply().unwrap().keys[(key / 8) as usize] & (1 << (key % 8)), 0);
+        sessions.dispatch(Message::DesktopPointerMove(DesktopPointerMove {
+            session: "live".into(), x: 1, y: 1,
+        })).unwrap();
+    }
+    #[test]
+    #[ignore = "requires private Xvfb with XPID"]
+    fn live_stall_ends_session_after_two_failed_refreshes() {
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let (mut sessions, backend) = live_session();
+        let (inspector, _) = x11rb::connect(None).unwrap();
+        let key = 42u8;
+        backend.lock().unwrap().x11().unwrap().hold_test_key(key).unwrap();
+        let stopped = StoppedServer::new();
+        assert!(!sessions.refresh());
+        assert_eq!(sessions.active_session().as_deref(), Some("live"));
+        assert!(sessions.refresh());
+        assert!(sessions.active_session().is_none());
+        drop(stopped);
+        assert!(!sessions.refresh());
+        assert_eq!(inspector.query_keymap().unwrap().reply().unwrap().keys[(key / 8) as usize] & (1 << (key % 8)), 0);
+    }
+
     #[test]
     #[ignore = "requires an active X11 display"]
     fn live_x11_reconnect_after_injected_error() {
@@ -354,12 +797,16 @@ mod tests {
         let mut backend = LinuxBackend::with_session(SessionEnv { display: Some(display), wayland_display: None, runtime_dir: None });
         use super::super::DesktopBackend;
         backend.border(true).unwrap();
-        assert!(backend.x11.as_ref().unwrap().border_window_count() > 0);
+        assert!(backend.x11.borrow().as_ref().unwrap().border_window_count() > 0);
+        let held = vec![(x11rb::protocol::xproto::KEY_RELEASE_EVENT, 42)];
+        backend.x11().unwrap().set_held(held.clone());
         let error = (nova_proto::ErrorCode::Internal, "injected connection failure".into());
         assert_eq!(backend.with_x11::<()>(|_| Err(super::super::x11::XError { error: error.clone(), connection: true })), Err(error));
-        assert!(backend.x11.is_none());
-        assert!(backend.x11().unwrap().border_window_count() > 0, "border not restored after reconnect");
-        backend.border(false).unwrap();
+        assert!(backend.x11.borrow().is_none());
+        assert_eq!(*backend.pending_held.borrow(), held);
+        assert!(backend.screen().is_some());
+        assert!(backend.x11.borrow().as_ref().unwrap().border_window_count() > 0);
+        assert!(backend.pending_held.borrow().is_empty());
     }
 
     #[test]
@@ -404,10 +851,22 @@ mod tests {
     fn headless_backend_keeps_no_screen_errors() {
         use super::super::{DesktopBackend, DesktopSessions};
         use nova_proto::{DesktopOpen, ErrorCode, Message};
-        let backend = LinuxBackend::with_session(SessionEnv::default());
+        let mut backend = LinuxBackend::with_session(SessionEnv::default());
         assert!(backend.screen().is_none());
+        assert_eq!(backend.pointer_move(1, 1).unwrap_err(), (ErrorCode::NoScreen, "no screen".into()));
         let mut sessions = DesktopSessions::new(Box::new(backend));
         assert_eq!(sessions.dispatch(Message::DesktopOpen(DesktopOpen { session: "test".into(), controller: "controller".into(), purple_border: true })).unwrap_err(), (ErrorCode::NoScreen, "no screen".into()));
+    }
+
+    #[test]
+    fn systemd_environment_unquotes_display_values() {
+        let env = parse_systemd_environment(
+            "DISPLAY=':7.0'\nWAYLAND_DISPLAY=\"wayland-0\"\nXDG_RUNTIME_DIR='/run/user/1000'\n",
+        );
+        assert_eq!(env.display.as_deref(), Some(":7.0"));
+        assert_eq!(env.wayland_display.as_deref(), Some("wayland-0"));
+        assert_eq!(env.runtime_dir.as_deref(), Some("/run/user/1000"));
+        assert_eq!(parse_systemd_environment("DISPLAY='unterminated\n").display, None);
     }
 
     #[test]
