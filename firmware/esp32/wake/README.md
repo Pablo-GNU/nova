@@ -32,7 +32,7 @@ comparison uses the same held-out MLS input and selects each model at the same F
 necessarily identical achieved FAPH. Comparison checks fingerprints of the negative WAVs and
 actual MLS PCM so a changed input cannot silently produce a comparison. Each report also gives
 recall and near-miss rates at the
-board's raw-byte cutoff 250 and five-output window, independent of `--window`; this uses the
+board's raw-byte cutoff 200 and five-output window, independent of `--window`; this uses the
 model's raw output bytes, not its dequantized probability scale. The firmware additionally
 requires its model tensor types and quantization to match `model.cc`. Short test durations cannot
 establish a reliable rate.

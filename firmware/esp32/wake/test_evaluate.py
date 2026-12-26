@@ -110,7 +110,7 @@ class EvaluateTests(unittest.TestCase):
 
             def classify(path, model):
                 seen.setdefault(model.name, []).append(path.name)
-                score = 251 if path.name.endswith(('1.wav', '2.wav')) else 250
+                score = 201 if path.name.endswith(('1.wav', '2.wav')) else 200
                 values = Scores()
                 values.extend([score / 256] * 5)
                 values.board_values.extend([score] * 5)
@@ -134,7 +134,7 @@ class EvaluateTests(unittest.TestCase):
                 self.assertEqual(model['recommended']['near_miss_rates']['hola-nova']['total'], 3)
                 self.assertEqual(model['recommended']['recall_by_phrase']['oye-nova']['total'], 1)
                 board = model['board']
-                self.assertEqual((board['cutoff'], board['window']), (250 / 255, 5))
+                self.assertEqual((board['cutoff'], board['window']), (200 / 255, 5))
                 self.assertEqual(board['recall_by_phrase']['oye-nova']['recall'], 1)
                 self.assertEqual(board['near_miss_rates']['hola-nova'],
                                  {'hits': 1, 'total': 3, 'recall': 1 / 3})

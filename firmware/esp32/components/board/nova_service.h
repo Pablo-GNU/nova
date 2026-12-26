@@ -35,7 +35,7 @@ esp_err_t nova_service_init(void);
 void nova_service_network(int up);
 void nova_service_bound(int bound);
 void nova_service_press(void);
-void nova_service_wake(void);
+void nova_service_wake(unsigned mean);
 void nova_service_mute(int on);
 void nova_service_set_style(int gentleman);
 void nova_service_set_quiet(int on);

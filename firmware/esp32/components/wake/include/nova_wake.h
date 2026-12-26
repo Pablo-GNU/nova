@@ -5,10 +5,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* For model/wake.tflite. 212 was tried so that «hola nova» would answer: it did not, and
- * ordinary speech («gentle») woke the board 19 times in 100 minutes, all between 212 and 231.
- * «hey nova» and «oye nova» reach 252-255. Measure again when the model changes. */
-#define NOVA_WAKE_CUTOFF 250
+/* Only «oye Nova». Since protocol 1.16 core confirms the phrase, false detections stay
+ * silent and the detector can be more sensitive. With this model and 10 h of speech, 250
+ * finds 53% of synthetic calls with 0.5 false detections/hour; 200 finds about 72% with 4.5.
+ * On the user's recording, 250 and 200 find 15 and 18 of 20 calls, respectively. */
+#define NOVA_WAKE_CUTOFF 200
+#define NOVA_WAKE_CUTOFF_UNCHECKED 250
 #define NOVA_WAKE_WINDOW 5
 
 typedef struct {
@@ -23,6 +25,7 @@ typedef struct {
 void nova_wake_detector_init(nova_wake_detector *detector, uint8_t cutoff);
 void nova_wake_reset(nova_wake_detector *detector);
 bool nova_wake_decide(nova_wake_detector *detector, uint8_t output);
+bool nova_wake_accept(unsigned mean, bool checked);
 
 typedef struct {
     bool idle;

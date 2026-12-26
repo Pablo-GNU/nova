@@ -7,6 +7,7 @@
 static void test_decide(void)
 {
     nova_wake_detector d;
+    assert(NOVA_WAKE_CUTOFF == 200);
     nova_wake_detector_init(&d, 100);
     for (int i = 0; i < 4; i++) {
         assert(!nova_wake_decide(&d, 100));
@@ -22,9 +23,25 @@ static void test_decide(void)
         assert(!nova_wake_decide(&d, 255));
     }
     assert(nova_wake_decide(&d, 255));
+    nova_wake_detector_init(&d, NOVA_WAKE_CUTOFF_UNCHECKED);
+    for (int i = 0; i < 5; i++) {
+        assert(!nova_wake_decide(&d, 250));
+    }
+    assert(nova_wake_decide(&d, 251));
     nova_wake_detector_init(&d, FIXTURE_CUTOFF);
     for (size_t i = 0; i < sizeof(fixture_outputs); i++) {
         assert(nova_wake_decide(&d, fixture_outputs[i]) == !!fixture_detections[i]);
+    }
+}
+
+static void test_accept(void)
+{
+    const unsigned means[] = {199, 200, 249, 250};
+    const bool checked[] = {false, true, true, true};
+    const bool unchecked[] = {false, false, false, true};
+    for (size_t i = 0; i < sizeof(means) / sizeof(means[0]); i++) {
+        assert(nova_wake_accept(means[i], true) == checked[i]);
+        assert(nova_wake_accept(means[i], false) == unchecked[i]);
     }
 }
 
@@ -112,6 +129,7 @@ static void test_preroll(void)
 int main(void)
 {
     test_decide();
+    test_accept();
     test_gate();
     test_preroll();
     puts("wake tests passed");

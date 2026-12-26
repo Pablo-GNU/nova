@@ -165,6 +165,15 @@ int main(void)
 
     setup(12799, 13119);
     assert(!nova_audio_prelisten(true));
+    int cancelled_starts = starts;
+    int cancelled_stops = stops;
+    nova_audio_mic(0, 0, false);
+    assert(nova_audio_step(samples, &end) == 0);
+    assert(end == NOVA_AUDIO_END_NONE && starts == cancelled_starts);
+    assert(stops == cancelled_stops + 1 && sent == 0 && nova_audio_idle());
+
+    setup(12799, 13119);
+    assert(!nova_audio_prelisten(true));
     nova_audio_mic(1, 6000, false);
     sent = 12799;
     while (position < available) {

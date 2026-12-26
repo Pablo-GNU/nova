@@ -50,7 +50,8 @@ static atomic_int quiet_connected;
 static atomic_int quiet_failed;
 static atomic_int network_up;
 static atomic_int mute_requested;
-static atomic_bool wake_requested;
+/* Zero means no request; otherwise the stored value is the detection mean plus one. */
+static atomic_uint wake_requested;
 static atomic_bool identity_bound;
 static atomic_int pause_requested;
 static atomic_int pause_acknowledged;
@@ -497,23 +498,27 @@ static void service_task(void *arg)
             ticks_ms(NULL) - pressed <= 1000) {
             nova_voice_press(voice);
         }
-        if (atomic_exchange(&wake_requested, false) && connected_before_step && connected &&
+        unsigned wake_request = atomic_exchange(&wake_requested, 0);
+        if (wake_request && connected_before_step && connected &&
             !pausing && atomic_load(&network_up) && !atomic_load(&pause_requested) &&
             !atomic_load(&mute_requested) &&
             nova_voice_status(voice)->state == NOVA_VOICE_IDLE &&
             !nova_voice_follow_waiting(voice) && nova_audio_idle()) {
-            int started;
+            int started = 0;
             bool wake = false;
+            unsigned mean = wake_request - 1;
             unsigned preroll_samples = 0;
             unsigned copy_us = 0;
             if (nova_link_accepted_minor(link) >= 16) {
                 wake = nova_audio_prelisten(true);
                 audio_preroll_stats(&preroll_samples, &copy_us);
-                started = wake ? nova_voice_start_wake(voice) : nova_voice_start(voice);
+                if (nova_wake_accept(mean, wake)) {
+                    started = wake ? nova_voice_start_wake(voice) : nova_voice_start(voice);
+                }
                 if (started != 1) {
                     nova_audio_mic(0, 0, false);
                 }
-            } else {
+            } else if (nova_wake_accept(mean, false)) {
                 started = nova_voice_start(voice);
                 if (started == 1) {
                     (void)nova_audio_prelisten(false);
@@ -660,9 +665,9 @@ void nova_service_press(void)
     portEXIT_CRITICAL(&press_lock);
 }
 
-void nova_service_wake(void)
+void nova_service_wake(unsigned mean)
 {
-    atomic_store(&wake_requested, true);
+    atomic_store(&wake_requested, mean + 1);
 }
 
 void nova_service_set_style(int gentleman)

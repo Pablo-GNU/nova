@@ -131,7 +131,7 @@ static void wake_task(void *arg)
                 if (!state.failed && nova_wake_gate_is_open(&gate)) {
                     state.detections++;
                     ESP_LOGI("wake", "wake: heard mean=%u", state.mean);
-                    nova_service_wake();
+                    nova_service_wake(state.mean);
                 }
             }
         }

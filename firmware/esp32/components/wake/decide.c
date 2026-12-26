@@ -32,6 +32,11 @@ bool nova_wake_decide(nova_wake_detector *detector, uint8_t output)
     return false;
 }
 
+bool nova_wake_accept(unsigned mean, bool checked)
+{
+    return mean >= (checked ? NOVA_WAKE_CUTOFF : NOVA_WAKE_CUTOFF_UNCHECKED);
+}
+
 bool nova_wake_gate(const nova_wake_facts *facts, uint32_t now_ms)
 {
     return facts->idle && facts->connected && !facts->muted && !facts->paused &&

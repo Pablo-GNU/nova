@@ -20,7 +20,7 @@ from metrics import (detections, false_activations_per_hour, operating_point,
 
 TAIL_MS = 500
 TAIL_SAMPLES = 8000
-BOARD_CUTOFF = 250
+BOARD_CUTOFF = 200
 BOARD_WINDOW = 5
 
 
