@@ -53,7 +53,7 @@ fn plan(quiet: bool, item: &Attention) -> Plan {
     }
 }
 
-fn event_key(item: &Attention) -> String {
+pub(crate) fn event_key(item: &Attention) -> String {
     let identity = item.question_id.as_ref().filter(|_| item.kind == "needs_you").map(|q| format!("q{}", q.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>())).unwrap_or_else(|| format!("s{}", item.since));
     format!("ntfy.sent.{}.{}.{}", item.id, item.kind, identity)
 }

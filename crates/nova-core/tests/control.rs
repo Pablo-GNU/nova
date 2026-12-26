@@ -3429,6 +3429,16 @@ async fn chat_fixture_prepared_config(
     prepare: impl FnOnce(&std::path::Path),
     esp: bool,
 ) -> (tempfile::TempDir, Store, serve::ServeHandle, nova_link::Session) {
+    chat_fixture_prepared_terminal(idle, minor, prepare, esp, false).await
+}
+
+async fn chat_fixture_prepared_terminal(
+    idle: Duration,
+    minor: u64,
+    prepare: impl FnOnce(&std::path::Path),
+    esp: bool,
+    terminal: bool,
+) -> (tempfile::TempDir, Store, serve::ServeHandle, nova_link::Session) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -3452,7 +3462,7 @@ async fn chat_fixture_prepared_config(
             id: "control".into(),
             display_name: "control".into(),
             parent_id: None,
-            os: "linux".into(),
+            os: if terminal { "esp32" } else { "linux" }.into(),
             user: "u".into(),
             host: "h".into(),
             fingerprint: key.spki_fingerprint(),
@@ -3547,6 +3557,12 @@ async fn chat_fixture_esp(port: u16, minor: u64) -> (tempfile::TempDir, Store, s
     chat_fixture_prepared_config(Duration::from_secs(3600), minor, move |dir| {
         std::fs::write(dir.join("speech.json"), serde_json::to_vec(&serde_json::json!({"stt":{"kind":"wyoming","endpoint":format!("tcp://127.0.0.1:{port}")},"tts":{"kind":"wyoming","endpoint":format!("tcp://127.0.0.1:{port}"),"voices":{"es":"x"},"out_rate":16000}})).unwrap()).unwrap();
     }, true).await
+}
+
+async fn chat_fixture_terminal(port: u16) -> (tempfile::TempDir, Store, serve::ServeHandle, nova_link::Session) {
+    chat_fixture_prepared_terminal(Duration::from_secs(3600), nova_proto::PROTOCOL_MINOR, move |dir| {
+        std::fs::write(dir.join("speech.json"), serde_json::to_vec(&serde_json::json!({"stt":{"kind":"wyoming","endpoint":format!("tcp://127.0.0.1:{port}")},"tts":{"kind":"wyoming","endpoint":format!("tcp://127.0.0.1:{port}"),"voices":{"es":"x"},"out_rate":16000}})).unwrap()).unwrap();
+    }, true, true).await
 }
 
 // Three seconds of 22.05 kHz mono PCM, forcing the TTS provider to resample.
@@ -4456,6 +4472,570 @@ async fn esp_transcription_busy_logs_stream_and_elapsed() {
     assert_eq!(reply.r#ref.as_deref(), Some("busy"));
     assert!(matches!(reply.message, Message::ControlListenReject(nova_proto::ControlListenReject { reason: nova_proto::ControlListenRejectReason::Busy })));
     fake.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_pending_attention_is_spoken_without_details() {
+    let (port, _, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    voice_set(&mut terminal, true).await;
+    node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(
+        nova_proto::AttentionEvent {
+            session: "question".into(), kind: nova_proto::AttentionKind::NeedsYou,
+            title: "private title".into(), cwd: "/tmp".into(), since: 1,
+            detail: Some("private detail".into()), question_id: Some("q".into()),
+            options: Some(vec!["yes".into()]), update_only: false,
+        },
+    ))).await.unwrap();
+    let start = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Event::Message(e) = terminal.next().await.unwrap() {
+                if let Message::ControlSpeakStart(start) = e.message { break start; }
+            }
+        }
+    }).await.expect("pending notice");
+    assert_eq!(start.turn_id, 0);
+    assert_eq!(start.text, "Tienes una notificación pendiente en el móvil para revisar.");
+    fake.abort();
+    server.shutdown().await;
+}
+
+async fn terminal_question(node: &mut nova_link::Session, session: &str) {
+    node.send(&Envelope::new(session, "node", None, Message::AttentionEvent(
+        nova_proto::AttentionEvent {
+            session: session.into(), kind: nova_proto::AttentionKind::NeedsYou,
+            title: "private".into(), cwd: "/tmp".into(), since: 1,
+            detail: Some("private".into()), question_id: Some(session.into()),
+            options: Some(vec!["yes".into()]), update_only: false,
+        },
+    ))).await.unwrap();
+}
+
+async fn terminal_quiet(client: &mut nova_link::Session, on: bool) {
+    let request = nova_proto::ControlQuietSetManual {
+        targets: vec![nova_proto::QuietTarget::All], on,
+    };
+    client.send(&Envelope::new("quiet-change", "control", None,
+        Message::ControlQuietSetManual(request))).await.unwrap();
+    loop {
+        if let Event::Message(reply) = client.next().await.unwrap() {
+            if reply.r#ref.as_deref() == Some("quiet-change") {
+                assert!(matches!(reply.message, Message::ControlQuietResult(ref r) if r.ok));
+                break;
+            }
+        }
+    }
+}
+
+async fn terminal_next_speech(client: &mut nova_link::Session) -> nova_proto::ControlSpeakStart {
+    loop {
+        if let Event::Message(event) = client.next().await.unwrap() {
+            if let Message::ControlSpeakStart(start) = event.message { return start; }
+        }
+    }
+}
+
+#[tokio::test]
+async fn terminal_quiet_holds_and_groups_pending_questions() {
+    let (port, _, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    voice_set(&mut terminal, true).await;
+    terminal_quiet(&mut terminal, true).await;
+    terminal_question(&mut node, "one").await;
+    terminal_question(&mut node, "two").await;
+    assert!(tokio::time::timeout(Duration::from_secs(4), terminal_next_speech(&mut terminal))
+        .await.is_err());
+    terminal_quiet(&mut terminal, false).await;
+    let speech = tokio::time::timeout(Duration::from_secs(5), terminal_next_speech(&mut terminal))
+        .await.unwrap();
+    assert_eq!(speech.turn_id, 0);
+    assert_eq!(speech.text, "Tienes 2 notificaciones pendientes en el móvil para revisar.");
+    assert!(tokio::time::timeout(Duration::from_secs(2), terminal_next_speech(&mut terminal))
+        .await.is_err());
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_each_board_receives_notice_but_desktop_does_not() {
+    let (port, _, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut first) = chat_fixture_terminal(port).await;
+    let mut second = named_control_connect(&tmp, &store, &server, "second",
+        nova_proto::PROTOCOL_MINOR, true, "esp32").await;
+    let mut desktop = named_control_connect(&tmp, &store, &server, "pc",
+        nova_proto::PROTOCOL_MINOR, true, "linux").await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    voice_set(&mut first, true).await;
+    for (client, id) in [(&mut second, "second"), (&mut desktop, "pc")] {
+        client.send(&Envelope::new("voice-set", id, None,
+            Message::ControlVoiceSet(nova_proto::ControlVoiceSet { speak: true }))).await.unwrap();
+    }
+    terminal_question(&mut node, "one").await;
+    for client in [&mut first, &mut second] {
+        let speech = tokio::time::timeout(Duration::from_secs(8), terminal_next_speech(client))
+            .await.unwrap();
+        assert_eq!(speech.turn_id, 0);
+        assert_eq!(speech.text, "Tienes una notificación pendiente en el móvil para revisar.");
+    }
+    assert!(tokio::time::timeout(Duration::from_secs(2), terminal_next_speech(&mut desktop))
+        .await.is_err());
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_resolved_before_delay_is_not_spoken() {
+    let (port, _, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    voice_set(&mut terminal, true).await;
+    terminal_question(&mut node, "quick").await;
+    node.send(&Envelope::new("clear", "node", None, Message::AttentionEvent(
+        nova_proto::AttentionEvent {
+            session: "quick".into(), kind: nova_proto::AttentionKind::Cleared,
+            title: "".into(), cwd: "/tmp".into(), since: 2, detail: None,
+            question_id: None, options: None, update_only: false,
+        },
+    ))).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(5), terminal_next_speech(&mut terminal))
+        .await.is_err());
+    assert!(store.list_attention(true).unwrap().is_empty());
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_notice_during_own_pending_turn() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (port, _, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    let (brain, peer) = tokio::io::duplex(8192);
+    let (read, write) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(read, write));
+    let (read, _write) = tokio::io::split(peer);
+    let mut lines = BufReader::new(read).lines();
+    voice_set(&mut terminal, true).await;
+    send_turn(&mut terminal, "wait for approval", None).await;
+    assert!(lines.next_line().await.unwrap().is_some());
+    terminal_question(&mut node, "one").await;
+    let speech = tokio::time::timeout(Duration::from_secs(8), terminal_next_speech(&mut terminal))
+        .await.unwrap();
+    assert_eq!(speech.turn_id, 0);
+    assert_eq!(speech.text, "Tienes una notificación pendiente en el móvil para revisar.");
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_reused_row_announces_new_question() {
+    let (port, _, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    voice_set(&mut terminal, true).await;
+    terminal_question(&mut node, "one").await;
+    let first = tokio::time::timeout(Duration::from_secs(8), terminal_next_speech(&mut terminal))
+        .await.unwrap();
+    assert_eq!(first.turn_id, 0);
+    let id = store.list_attention(true).unwrap()[0].id;
+    node.send(&Envelope::new("again", "node", None, Message::AttentionEvent(
+        nova_proto::AttentionEvent {
+            session: "one".into(), kind: nova_proto::AttentionKind::NeedsYou,
+            title: "private".into(), cwd: "/tmp".into(), since: 2,
+            detail: Some("private".into()), question_id: Some("second".into()),
+            options: Some(vec!["yes".into()]), update_only: false,
+        },
+    ))).await.unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(8), terminal_next_speech(&mut terminal))
+        .await.unwrap();
+    assert_eq!(second.text, first.text);
+    assert_eq!(store.list_attention(true).unwrap()[0].id, id);
+    fake.abort();
+    server.shutdown().await;
+}
+
+async fn reconnect_notice_terminal(
+    tmp: &tempfile::TempDir, store: &Store, server: &serve::ServeHandle,
+) -> nova_link::Session {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let ca = Ca::load(&tmp.path().join("state/ca")).unwrap();
+    let key = PkiKey::generate().unwrap();
+    let cert = ca.issue_client(&key.csr_der().unwrap(), "control", nova_pki::Role::Control, now)
+        .unwrap();
+    store.insert_certificate(&Certificate {
+        serial: cert.serial.clone(), node_id: "control".into(), role: Role::Control,
+        fingerprint: key.spki_fingerprint(), bundle_sent_at: Some(now),
+        not_before: cert.not_before, not_after: cert.not_after, revoked_at: None,
+        revoke_reason: None,
+    }).unwrap();
+    let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+    let dial = Dialer::new(server.local_addr.to_string(), "127.0.0.1", Arc::new(tls),
+        nova_link::Config::new("control"));
+    let hello = Hello {
+        node_id: "control".into(), client_version: "1".into(), protocol_version: 1,
+        os: "esp32".into(), child_nodes: vec![], protocol_minor: nova_proto::PROTOCOL_MINOR,
+        app: Some("control".into()), capabilities: Some(Capabilities {
+            audio_out: Some(nova_proto::AudioOut {
+                codecs: vec!["pcm16".into()], sample_rates: vec![16000], channels: 1,
+            }), ..Default::default()
+        }),
+    };
+    dial.connect(&hello, Some(1)).await.unwrap().0
+}
+
+#[tokio::test]
+async fn terminal_notice_reconnect_and_restart_preserve_started_only() {
+    let (port, _, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    voice_set(&mut terminal, true).await;
+    let _stream = accept_listen(&mut terminal, "listen-before-notice").await;
+    terminal_question(&mut node, "one").await;
+    assert!(tokio::time::timeout(Duration::from_secs(4), terminal_next_speech(&mut terminal))
+        .await.is_err());
+    assert!(store.get_setting("terminal.notices.control").unwrap().is_none());
+    drop(terminal);
+    let mut terminal = reconnect_notice_terminal(&tmp, &store, &server).await;
+    voice_set(&mut terminal, true).await;
+    let speech = tokio::time::timeout(Duration::from_secs(8), terminal_next_speech(&mut terminal))
+        .await.unwrap();
+    assert_eq!(speech.text, "Tienes una notificación pendiente en el móvil para revisar.");
+    drop(terminal);
+    let mut terminal = reconnect_notice_terminal(&tmp, &store, &server).await;
+    voice_set(&mut terminal, true).await;
+    assert!(tokio::time::timeout(Duration::from_secs(4), terminal_next_speech(&mut terminal))
+        .await.is_err());
+    drop(terminal);
+    server.shutdown().await;
+    let server = serve::start(Config { state_dir: tmp.path().join("state"),
+        listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let mut terminal = reconnect_notice_terminal(&tmp, &store, &server).await;
+    voice_set(&mut terminal, true).await;
+    assert!(tokio::time::timeout(Duration::from_secs(4), terminal_next_speech(&mut terminal))
+        .await.is_err());
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node-new",
+        nova_proto::PROTOCOL_MINOR).await;
+    node.send(&Envelope::new("second", "node-new", None, Message::AttentionEvent(
+        nova_proto::AttentionEvent {
+            session: "second".into(), kind: nova_proto::AttentionKind::NeedsYou,
+            title: "private".into(), cwd: "/tmp".into(), since: 2,
+            detail: None, question_id: Some("q2".into()), options: None, update_only: false,
+        },
+    ))).await.unwrap();
+    let speech = tokio::time::timeout(Duration::from_secs(8), terminal_next_speech(&mut terminal))
+        .await.unwrap();
+    assert_eq!(speech.text, "Tienes una notificación pendiente en el móvil para revisar.");
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_notice_during_real_desktop_approval() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use serde_json::{json, Value};
+    let (port, _, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR, true).await;
+    let mut approver = second_control(&tmp, &store, &server).await;
+    store.set_setting("approvals.device.control-b", "1").unwrap();
+    store.set_setting("approvals.device.control", "0").unwrap();
+    let (brain, peer) = tokio::io::duplex(8192);
+    let (read, write) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(read, write));
+    let (read, mut write) = tokio::io::split(peer);
+    let mut lines = BufReader::new(read).lines();
+    voice_set(&mut terminal, true).await;
+    send_turn(&mut terminal, "desktop-origin", None).await;
+    let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let socket = tmp.path().join("state/brain/ipc/operator.sock");
+    let open = tokio::spawn(async move {
+        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+        stream.write_all(format!("{}\n", json!({"id":1,"op":"desktop","action":"open",
+            "node":"node"})).as_bytes()).await.unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).await.unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    });
+    let request_id = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Event::Message(event) = approver.next().await.unwrap() {
+                if let Message::ControlDesktopRequest(request) = event.message {
+                    break request.request_id;
+                }
+            }
+        }
+    }).await.unwrap();
+    let notice = tokio::time::timeout(Duration::from_secs(8), terminal_next_speech(&mut terminal))
+        .await.unwrap();
+    assert_eq!(notice.turn_id, 0);
+    assert_eq!(notice.text, "Tienes una notificación pendiente en el móvil para revisar.");
+    assert!(!open.is_finished());
+    approver.send(&Envelope::new("answer", "control-b", None,
+        Message::ControlDesktopAnswer(nova_proto::ControlDesktopAnswer {
+            request_id, accept: true,
+        }))).await.unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Message(event) = node.next().await.unwrap() {
+                if matches!(event.message, Message::DesktopOpen(_)) { break event; }
+            }
+        }
+    }).await.unwrap();
+    let Message::DesktopOpen(request) = event.message else { unreachable!() };
+    node.send(&Envelope::new("open-ok", "node", Some(event.id),
+        Message::DesktopResult(nova_proto::DesktopResult {
+            session: request.session, ok: true,
+        }))).await.unwrap();
+    assert_eq!(open.await.unwrap()["ok"], true);
+    write.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],
+        "success":true,"data":{"disposition":"handled"}})).as_bytes()).await.unwrap();
+    let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    write.write_all(format!("{}\n", json!({"type":"response","id":last["id"],
+        "success":true,"data":{"text":"done"}})).as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Message(event) = terminal.next().await.unwrap() {
+                if let Message::ControlTextReply(reply) = event.message {
+                    if reply.kind == nova_proto::ControlTextReplyKind::Final {
+                        assert_eq!(reply.text.as_deref(), Some("done"));
+                        break;
+                    }
+                }
+            }
+        }
+    }).await.unwrap();
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_quiet_pending_notice_does_not_block_scheduled_reminder() {
+    let (port, _, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    voice_set(&mut terminal, true).await;
+    let stream = accept_listen(&mut terminal, "listen").await;
+    terminal_question(&mut node, "one").await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    terminal_quiet(&mut terminal, true).await;
+    terminal.send(&Envelope::new("cancel", "control", None,
+        Message::ControlListenCancel(nova_proto::ControlListenCancel { stream_id: stream })))
+        .await.unwrap();
+    let brain = spoken_test_brain(&server);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    store.create_scheduled_task(&nova_core::storage::ScheduledTask {
+        id: "reminder".into(), name: "reminder".into(), instruction: "recordar".into(),
+        cron: "0 7 * * *".into(), enabled: true, deliver_ntfy: false,
+        deliver_voice_device: Some("control".into()), deliver_conversation: false,
+        created_at: now, updated_at: now, last_run_at: None, next_run_at: None,
+    }).unwrap();
+    terminal.send(&Envelope::new("run-reminder", "control", None,
+        Message::ControlScheduleRunNow(nova_proto::ControlScheduleId {
+            id: "reminder".into(),
+        }))).await.unwrap();
+    let reminder = tokio::time::timeout(Duration::from_secs(10), terminal_next_speech(&mut terminal))
+        .await.unwrap();
+    assert_eq!(reminder.text, "hola");
+    assert_eq!(reminder.turn_id, 0);
+    terminal_quiet(&mut terminal, false).await;
+    let notice = tokio::time::timeout(Duration::from_secs(8), terminal_next_speech(&mut terminal))
+        .await.unwrap();
+    assert_eq!(notice.text, "Tienes una notificación pendiente en el móvil para revisar.");
+    assert!(tokio::time::timeout(Duration::from_secs(2), terminal_next_speech(&mut terminal))
+        .await.is_err());
+    brain.abort();
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_voice_notice_waits_for_listening_to_end() {
+    let (port, _, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    voice_set(&mut terminal, true).await;
+    let stream = accept_listen(&mut terminal, "listen").await;
+    terminal_question(&mut node, "one").await;
+    assert!(tokio::time::timeout(Duration::from_secs(4), terminal_next_speech(&mut terminal))
+        .await.is_err());
+    terminal.send(&Envelope::new("cancel", "control", None,
+        Message::ControlListenCancel(nova_proto::ControlListenCancel { stream_id: stream })))
+        .await.unwrap();
+    let notice = tokio::time::timeout(Duration::from_secs(8), terminal_next_speech(&mut terminal))
+        .await.unwrap();
+    assert_eq!(notice.turn_id, 0);
+    assert_eq!(notice.text, "Tienes una notificación pendiente en el móvil para revisar.");
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_voice_notice_waits_for_reply_speech() {
+    let (port, fake) = fake_tts().await;
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    voice_set(&mut terminal, true).await;
+    terminal_question(&mut node, "one").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let brain = spoken_test_brain(&server);
+    send_turn(&mut terminal, "hello", None).await;
+    let reply = tokio::time::timeout(Duration::from_secs(5), terminal_next_speech(&mut terminal))
+        .await.unwrap();
+    assert_eq!(reply.turn_id, 1);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Event::Message(event) = terminal.next().await.unwrap() {
+                match event.message {
+                    Message::ControlSpeakStart(s) => panic!("speech overlapped: {s:?}"),
+                    Message::ControlSpeakEnd(end) if end.stream_id == reply.stream_id => break,
+                    _ => {},
+                }
+            }
+        }
+    }).await.unwrap();
+    let notice = tokio::time::timeout(Duration::from_secs(8), terminal_next_speech(&mut terminal))
+        .await.unwrap();
+    assert_eq!(notice.turn_id, 0);
+    assert_eq!(notice.text, "Tienes una notificación pendiente en el móvil para revisar.");
+    brain.abort();
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_notice_retries_failed_synthesis_with_backoff() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let healthy = Arc::new(AtomicBool::new(false));
+    let ready = healthy.clone();
+    let (attempts, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let fake = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let attempts = attempts.clone();
+            let ready = ready.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                let Ok(Some(line)) = lines.next_line().await else { return };
+                let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if event["type"] != "synthesize" { return; }
+                let _ = attempts.send(tokio::time::Instant::now());
+                if !ready.load(Ordering::SeqCst) { return; }
+                let _ = write.write_all(b"{\"type\":\"audio-start\",\"data\":{\"rate\":16000,\"width\":2,\"channels\":1}}\n{\"type\":\"audio-chunk\",\"payload_length\":640}\n").await;
+                let _ = write.write_all(&[0; 640]).await;
+                let _ = write.write_all(b"{\"type\":\"audio-stop\"}\n").await;
+            });
+        }
+    });
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    voice_set(&mut terminal, true).await;
+    terminal_question(&mut node, "one").await;
+    loop {
+        if let Event::Message(event) = terminal.next().await.unwrap() {
+            if matches!(event.message, Message::ControlAttentionChanged(_)) { break; }
+        }
+    }
+    let brain = spoken_test_brain(&server);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    store.create_scheduled_task(&nova_core::storage::ScheduledTask {
+        id: "backoff-reminder".into(), name: "reminder".into(), instruction: "recordar".into(),
+        cron: "0 7 * * *".into(), enabled: true, deliver_ntfy: false,
+        deliver_voice_device: Some("control".into()), deliver_conversation: false,
+        created_at: now, updated_at: now, last_run_at: None, next_run_at: None,
+    }).unwrap();
+    let (commands, mut command_rx) = tokio::sync::mpsc::unbounded_channel::<Envelope>();
+    let (speech_tx, mut speech_rx) = tokio::sync::mpsc::unbounded_channel();
+    let terminal_reader = tokio::spawn(async move {
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            tokio::select! {
+                _ = heartbeat.tick() => {
+                    if terminal.send_heartbeat(0).await.is_err() { break; }
+                }
+                Some(command) = command_rx.recv() => {
+                    if terminal.send(&command).await.is_err() { break; }
+                }
+                event = terminal.next() => match event {
+                    Ok(Event::Message(event)) => {
+                        if let Message::ControlSpeakStart(speech) = event.message {
+                            let _ = speech_tx.send(speech);
+                        }
+                    }
+                    Ok(Event::Offline) | Err(_) => break,
+                    _ => {},
+                }
+            }
+        }
+    });
+    let node_reader = tokio::spawn(async move {
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            tokio::select! {
+                _ = heartbeat.tick() => if node.send_heartbeat(0).await.is_err() { break },
+                event = node.next() => if matches!(event, Ok(Event::Offline) | Err(_)) { break },
+            }
+        }
+    });
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let first = tokio::time::timeout(Duration::from_secs(3), received.recv())
+        .await.unwrap().unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(1), speech_rx.recv())
+        .await.is_err(), "failed synthesis must not start speech");
+    for _ in 0..24 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    let mut times = vec![first];
+    while let Ok(at) = received.try_recv() { times.push(at); }
+    assert_eq!(times.len(), 3, "attempts in the first 30 seconds: {times:?}");
+    assert!(times[1] >= times[0] + Duration::from_secs(5));
+    assert!(times[2] >= times[1] + Duration::from_secs(15));
+    healthy.store(true, Ordering::SeqCst);
+    commands.send(Envelope::new("run-backoff-reminder", "control", None,
+        Message::ControlScheduleRunNow(nova_proto::ControlScheduleId {
+            id: "backoff-reminder".into(),
+        }))).unwrap();
+    let reminder = tokio::time::timeout(Duration::from_secs(10), speech_rx.recv())
+        .await.unwrap().unwrap();
+    assert_eq!(reminder.text, "hola");
+    assert_eq!(reminder.turn_id, 0);
+    for on in [true, false] {
+        commands.send(Envelope::new(format!("quiet-{on}"), "control", None,
+            Message::ControlQuietSetManual(nova_proto::ControlQuietSetManual {
+                targets: vec![nova_proto::QuietTarget::All], on,
+            }))).unwrap();
+    }
+    let before = times[2] + Duration::from_secs(59);
+    while tokio::time::Instant::now() < before {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    assert!(speech_rx.try_recv().is_err(), "quiet changes shortened retry backoff");
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    let speech = tokio::time::timeout(Duration::from_secs(10), speech_rx.recv())
+        .await.unwrap().unwrap();
+    assert_eq!(speech.turn_id, 0);
+    assert_eq!(speech.text, "Tienes una notificación pendiente en el móvil para revisar.");
+    let mut later = Vec::new();
+    while let Ok(at) = received.try_recv() { later.push(at); }
+    assert!(later.last().is_some_and(|at| *at >= times[2] + Duration::from_secs(60)));
+    assert!(tokio::time::timeout(Duration::from_secs(10), speech_rx.recv())
+        .await.is_err());
+    terminal_reader.abort();
+    node_reader.abort();
+    brain.abort();
+    fake.abort();
+    server.shutdown().await;
 }
 
 async fn notification_speech_fixture() -> (u16, Arc<std::sync::Mutex<String>>, tokio::task::JoinHandle<()>) {
@@ -7799,7 +8379,9 @@ async fn named_control_connect(
         protocol_minor: minor,
         app: Some("control".into()),
         capabilities: Some(Capabilities {
-            audio_out: Some(Default::default()),
+            audio_out: Some(nova_proto::AudioOut {
+                codecs: vec!["pcm16".into()], sample_rates: vec![16000], channels: 1,
+            }),
             ..Default::default()
         }),
     };

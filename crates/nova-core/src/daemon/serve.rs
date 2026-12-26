@@ -1021,6 +1021,7 @@ async fn start_with_hello_policy_and_announcements(
         ));
         tasks.spawn(attention_feed(shared.clone(), item_tx, shutdown.clone()));
         tasks.spawn(crate::services::ntfy::run(shared.clone(), shutdown.clone()));
+        tasks.spawn(crate::services::terminal_notices::run(shared.clone(), shutdown.clone()));
         let http_requests = Arc::new(tokio::sync::Semaphore::new(8));
         #[cfg(unix)]
         {
@@ -1307,6 +1308,11 @@ pub(crate) fn broadcast_desktop(shared: &Shared, message: Message) {
     }
 }
 
+pub(crate) enum ScheduledVoice {
+    Scheduled(String),
+    Notice(Vec<String>),
+}
+
 pub(crate) struct ControlEntry {
     pub(crate) id: String,
     pub(crate) minor: u64,
@@ -1317,7 +1323,10 @@ pub(crate) struct ControlEntry {
     pub(crate) revoked: Arc<Notify>,
     desktop_drop_logged: bool,
     lag_test: Arc<LagTest>,
-    schedule_voice: Option<(mpsc::Sender<String>, Arc<std::sync::atomic::AtomicBool>)>,
+    pub(crate) schedule_voice:
+        Option<(mpsc::Sender<ScheduledVoice>, Arc<std::sync::atomic::AtomicBool>)>,
+    pub(crate) notice_connection: u64,
+    pub(crate) notice_started: Vec<String>,
 }
 
 #[derive(Default)]
@@ -1693,7 +1702,7 @@ impl<E: super::scheduler::Executor> super::scheduler::Executor for ScheduledDeli
                 None => notes.push("voice: dispositivo no conectado"),
                 Some(control) => match &control.schedule_voice {
                     Some((sender, enabled)) if enabled.load(std::sync::atomic::Ordering::SeqCst) => {
-                        match sender.try_send(text.into()) {
+                        match sender.try_send(ScheduledVoice::Scheduled(text.into())) {
                             Ok(()) => (),
                             Err(mpsc::error::TrySendError::Closed(_)) => notes.push("voice: dispositivo no conectado"),
                             Err(mpsc::error::TrySendError::Full(_)) => notes.push("voice: cola llena"),
@@ -2635,7 +2644,7 @@ fn flush_speak_end(sender: &mpsc::Sender<Envelope>, pending: &mut Option<Envelop
     }
 }
 
-async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mpsc::Sender<SpeakOut>, stream_id: u32, turn_id: u64, source: SpeechSource, frame_limit: usize, chunk_index: Arc<std::sync::atomic::AtomicUsize>) {
+async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mpsc::Sender<SpeakOut>, stream_id: u32, turn_id: u64, source: SpeechSource, frame_limit: usize, chunk_index: Arc<std::sync::atomic::AtomicUsize>, defer_start: bool) {
     let started = std::time::Instant::now();
     let full = matches!(&source, SpeechSource::Full(_));
     let mut source = match source { SpeechSource::Full(text) => { let (tx, rx) = mpsc::unbounded_channel(); let _ = tx.send(SpeechPart::Text(text)); rx }, SpeechSource::Live(rx) => rx };
@@ -2644,7 +2653,13 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
     let mut end = text.len().min(nova_proto::MAX_CONTROL_TEXT_BYTES);
     while !text.is_char_boundary(end) { end -= 1; }
     let start = Envelope::new(format!("speak-start-{stream_id}"), "core", None, Message::ControlSpeakStart(nova_proto::ControlSpeakStart { turn_id, stream_id, codec: "pcm16".into(), sample_rate: 16000, text: text[..end].to_owned() }));
-    if tx.send(SpeakOut::Msg(stream_id, start)).await.is_err() { eprintln!("speak {stream_id}: chunk 0: start delivery channel closed"); return; }
+    let mut start = Some(start);
+    if !defer_start {
+        if tx.send(SpeakOut::Msg(stream_id, start.take().unwrap())).await.is_err() {
+            eprintln!("speak {stream_id}: chunk 0: start delivery channel closed");
+            return;
+        }
+    }
     let payload_limit = frame_limit.saturating_sub(10).min(640) & !1;
     if payload_limit < 2 {
         eprintln!("speak {stream_id}: chunk 0: frame limit too small ({frame_limit})");
@@ -2702,6 +2717,10 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
     loop {
         match pcm_rx.recv().await {
                 Some(pcm) => {
+                    if defer_start && pcm.samples.is_empty() { continue; }
+                    if let Some(message) = start.take() {
+                        if tx.send(SpeakOut::Msg(stream_id, message)).await.is_err() { return; }
+                    }
                     let start = *t0.get_or_insert_with(tokio::time::Instant::now);
                     let samples = if pcm.rate == 16000 { pcm.samples } else { crate::services::speech::resample::resample_s16(&pcm.samples, pcm.rate, 16000) };
                     let bytes: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
@@ -2720,6 +2739,10 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
     }
     let result = synth.join_next().await.unwrap_or(Ok(Err(true))).unwrap_or(Err(true));
     let error = result.is_err() && seq == 0 && pending.is_none();
+    if start.is_some() {
+        let _ = tx.send(SpeakOut::Done(stream_id)).await;
+        return;
+    }
     if !error {
         let payload = pending.unwrap_or_default();
         sent += payload.len() as u64;
@@ -2770,6 +2793,12 @@ async fn control_connection(
     let mut speak_next = 1u32;
     let mut speak_active: Option<(u32, JoinHandle<()>)> = None;
     let mut speak_active_item = None;
+    let mut pending_terminal_notice: Option<Vec<String>> = None;
+    let mut active_terminal_notice: Option<(u32, Vec<String>)> = None;
+    let mut notice_check = true;
+    let mut notice_quiet_changes = super::quiet_ops::subscribe_changes();
+    let mut notice_retry_at = None;
+    let mut notice_failures = 0usize;
     let mut speak_chunk = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut speak_queue = std::collections::VecDeque::<(u64, SpeechSource, Option<i64>)>::new();
     let mut live_speech = HashMap::<u64, (mpsc::UnboundedSender<SpeechPart>, String)>::new();
@@ -2777,7 +2806,7 @@ async fn control_connection(
     let replaced = Arc::new(Notify::new());
     let revoked = Arc::new(Notify::new());
     let lag_test = Arc::new(LagTest::default());
-    let (schedule_voice_tx, mut schedule_voice_rx) = mpsc::channel::<String>(3);
+    let (schedule_voice_tx, mut schedule_voice_rx) = mpsc::channel::<ScheduledVoice>(3);
     let schedule_voice_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (sender, mut receiver) = mpsc::channel(64);
     let (priority_sender, mut priority_receiver) = mpsc::channel(8);
@@ -2803,6 +2832,8 @@ async fn control_connection(
                 desktop_drop_logged: false,
                 lag_test: lag_test.clone(),
                 schedule_voice: Some((schedule_voice_tx, schedule_voice_enabled.clone())),
+                notice_connection: conn,
+                notice_started: Vec::new(),
             },
         ) {
             old.replaced.notify_one();
@@ -2878,13 +2909,52 @@ async fn control_connection(
     }
     let reason = loop {
         if !flush_speak_end(&priority_sender, &mut pending_speak_end) { break "speak end delivery failed"; }
+        if speak_active.is_none() {
+            if let Some((_, keys)) = active_terminal_notice.take() {
+                pending_terminal_notice.get_or_insert_with(Vec::new).extend(keys);
+                let delay = [5, 15, 60][notice_failures.min(2)];
+                notice_failures = (notice_failures + 1).min(2);
+                notice_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(delay));
+                notice_check = false;
+            }
+        }
+        let mut queued_notice = None;
+        if speak_active.is_none() && pending_speak_end.is_none() && speak_queue.is_empty()
+            && voice.active_stream().is_none() && pending_start.is_none() && voice_out
+            && notice_check && notice_retry_at.is_none_or(|at| tokio::time::Instant::now() >= at) {
+            if let Some(ids) = pending_terminal_notice.as_ref() {
+                let state = shared.lock().ok().and_then(|guard| {
+                    let quiet = super::quiet_ops::is_quiet(&guard.0, &id,
+                        chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid));
+                    guard.0.list_attention(true).ok().map(|items| {
+                        let keys: Vec<_> = items.iter().filter(|item| item.kind == "needs_you")
+                            .map(crate::services::ntfy::event_key)
+                            .filter(|key| ids.contains(key)).collect();
+                        (quiet, keys)
+                    })
+                });
+                match state {
+                    Some((false, keys)) if !keys.is_empty() => {
+                        let text = crate::services::terminal_notices::phrase(keys.len());
+                        speak_queue.push_back((0, text.into(), None));
+                        pending_terminal_notice = None;
+                        queued_notice = Some(keys);
+                    }
+                    Some((_, keys)) if keys.is_empty() => pending_terminal_notice = None,
+                    Some((true, _)) => notice_check = false,
+                    _ => {},
+                }
+            }
+        }
         if speak_active.is_none() && pending_speak_end.is_none() {
             if let Some((turn_id, text, item)) = speak_queue.pop_front() {
                 speak_active_item = item;
                 let sid = speak_next;
                 let Some(next) = speak_next.checked_add(1) else { break "speak stream ids exhausted" }; speak_next = next;
                 speak_chunk = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                speak_active = Some((sid, tokio::spawn(speak_audio(speech.clone(), speak_tx.clone(), sid, turn_id, text, frame_limit, speak_chunk.clone()))));
+                let defer_start = queued_notice.is_some();
+                speak_active = Some((sid, tokio::spawn(speak_audio(speech.clone(), speak_tx.clone(), sid, turn_id, text, frame_limit, speak_chunk.clone(), defer_start))));
+                active_terminal_notice = queued_notice.map(|keys| (sid, keys));
             }
         }
         tokio::select! {
@@ -2898,10 +2968,26 @@ async fn control_connection(
                 super::cert_renew::notify_success(&renewal_issuer, &reply);
                 if priority_sender.try_send(reply).is_err() { break "renewal reply delivery failed"; }
             },
-            Some(text) = schedule_voice_rx.recv() => {
-                if voice_out {
-                    if speak_queue.len() == 3 { speak_queue.pop_front(); eprintln!("control {id}: dropping oldest queued speech"); }
-                    speak_queue.push_back((0, text.into(), None));
+            _ = notice_quiet_changes.recv() => { notice_check = true; },
+            _ = async { match notice_retry_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }}, if pending_terminal_notice.is_some() => {
+                notice_retry_at = None;
+                notice_check = true;
+            },
+            Some(message) = schedule_voice_rx.recv() => {
+                match message {
+                    ScheduledVoice::Notice(keys) => {
+                        pending_terminal_notice.get_or_insert_with(Vec::new).extend(keys);
+                        notice_failures = 0;
+                        notice_check = true;
+                    },
+                    ScheduledVoice::Scheduled(text) if voice_out => {
+                        if speak_queue.len() == 3 { speak_queue.pop_front(); eprintln!("control {id}: dropping oldest queued speech"); }
+                        speak_queue.push_back((0, text.into(), None));
+                    },
+                    _ => {},
                 }
             },
             _ = async { if let Some(task) = &mut voice_task { let _ = task.await; } }, if voice_task.is_some() => { voice_task = None; transcription = None; },
@@ -2936,6 +3022,7 @@ async fn control_connection(
             },
             change = async { tokio::select! { biased; _ = lag_test.notify.notified() => Err(tokio::sync::broadcast::error::RecvError::Lagged(1)), change = changes.recv() => change } } => match change {
                 Ok(change) => {
+                    notice_check = true;
                     remove_withdrawn_speech(&mut speak_queue, &change.resolved_ids);
                     if let Some(text) = notification_voice.withdraw(&change.resolved_ids) {
                         if speak_active_item.is_some_and(|item| change.resolved_ids.contains(&item)) {
@@ -3187,6 +3274,7 @@ async fn control_connection(
                             } else {
                                 voice_out = set.speak;
                                 schedule_voice_enabled.store(voice_out, std::sync::atomic::Ordering::SeqCst);
+                                if voice_out { crate::services::terminal_notices::voice_enabled(); }
                                 if !voice_out { speak_queue.clear(); if let Some((sid, task)) = speak_active.take() { eprintln!("speak {sid}: chunk {}: voice disabled", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort(); if !queue_speak_end(&priority_sender, &mut pending_speak_end, sid, "cancelled") { break "speak end delivery failed"; } } }
                             }
                             continue;
@@ -3515,6 +3603,9 @@ async fn control_connection(
             },
             reply = receiver.recv() => match reply {
                 Some(reply) => {
+                    if matches!(reply.message, Message::ControlQuietChanged(_)) {
+                        notice_check = true;
+                    }
                     if let Message::ControlTextReply(r) = &reply.message {
                         if let Some(turn_id) = r.turn_id {
                             use nova_proto::ControlTextReplyKind as Kind;
@@ -3559,7 +3650,15 @@ async fn control_connection(
             item = speak_rx.recv() => match item {
                 Some(SpeakOut::Msg(sid, msg)) if speak_active.as_ref().is_some_and(|(active, _)| *active == sid) => {
                     if matches!(msg.message, Message::ControlSpeakEnd(_)) { speak_active = None; }
+                    let started = matches!(msg.message, Message::ControlSpeakStart(_));
                     if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&msg)).await, Ok(Ok(()))) { eprintln!("speak {sid}: chunk {}: message delivery failed or timed out", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); break "speak delivery failed"; }
+                    if started && active_terminal_notice.as_ref()
+                        .is_some_and(|(active, _)| *active == sid) {
+                        let (_, keys) = active_terminal_notice.take().unwrap();
+                        notice_failures = 0;
+                        notice_retry_at = None;
+                        crate::services::terminal_notices::started(&shared, &id, conn, &keys);
+                    }
                 },
                 Some(SpeakOut::Frame(frame)) if speak_active.as_ref().is_some_and(|(active, _)| *active == frame.stream_id) => if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send_frame(&frame)).await, Ok(Ok(()))) { eprintln!("speak {}: chunk {}: frame delivery failed or timed out", frame.stream_id, speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); break "speak frame delivery failed"; },
                 Some(SpeakOut::Done(sid)) if speak_active.as_ref().is_some_and(|(active, _)| *active == sid) => { speak_active = None; },
@@ -4791,7 +4890,7 @@ mod tests {
         store.offer(&offer, from).unwrap(); store.chunk("concurrent",0,&STANDARD.encode(b"x")).unwrap(); store.done("concurrent").unwrap();
         let (sender, mut receiver) = mpsc::channel(8);
         let shared: Shared = Arc::new(Mutex::new((db, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT,
-            HashMap::from([("test".into(), ControlEntry { id:"test".into(), minor:8, quiet_last: None, sender, file_replies:HashMap::new(), replaced:Arc::new(Notify::new()), revoked:Arc::new(Notify::new()), desktop_drop_logged:false, lag_test:Arc::new(LagTest::default()), schedule_voice:None })]), tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
+            HashMap::from([("test".into(), ControlEntry { id:"test".into(), minor:8, quiet_last: None, sender, file_replies:HashMap::new(), replaced:Arc::new(Notify::new()), revoked:Arc::new(Notify::new()), desktop_drop_logged:false, lag_test:Arc::new(LagTest::default()), schedule_voice:None, notice_connection:0, notice_started:Vec::new() })]), tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
         let first = tokio::spawn({ let shared=shared.clone(); let dir=dir.path().to_owned(); async move { super::super::file_ops::deliver_to_control(&shared,&dir,"concurrent").await } });
         let first_offer = receiver.recv().await.unwrap();
         assert_eq!(super::super::file_ops::deliver_to_control(&shared,dir.path(),"concurrent").await.unwrap(), None);
@@ -4931,7 +5030,7 @@ mod tests {
             assert_eq!(observed, expected);
         });
         let (tx, mut rx) = mpsc::channel(8);
-        let task = tokio::spawn(speak_audio(Arc::new(crate::services::speech::SpeechService::new(config)), tx, 1, 1, text.clone().into(), 4096, Arc::new(std::sync::atomic::AtomicUsize::new(0))));
+        let task = tokio::spawn(speak_audio(Arc::new(crate::services::speech::SpeechService::new(config)), tx, 1, 1, text.clone().into(), 4096, Arc::new(std::sync::atomic::AtomicUsize::new(0)), false));
         let mut frames = 0;
         while let Some(item) = rx.recv().await {
             match item {
@@ -5082,7 +5181,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel(2);
         let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(),
             DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT,
-            HashMap::from([("test".into(), ControlEntry { id: "test".into(), minor: 8, quiet_last: None, sender, file_replies: HashMap::new(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None })]),
+            HashMap::from([("test".into(), ControlEntry { id: "test".into(), minor: 8, quiet_last: None, sender, file_replies: HashMap::new(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None, notice_connection: 0, notice_started: Vec::new() })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
         (shared, row, receiver)
     }
@@ -5181,7 +5280,8 @@ mod tests {
         assert_eq!(push.text.as_deref(), Some("resultado"));
         assert_eq!(push.kind, nova_proto::ControlChatPushKind::Final);
         assert_eq!(push.origin, nova_proto::ControlChatOrigin::Nova);
-        assert_eq!(spoken.recv().await.as_deref(), Some("resultado"));
+        assert!(matches!(spoken.recv().await, Some(ScheduledVoice::Scheduled(text))
+            if text == "resultado"));
         assert_eq!(changes.recv().await.unwrap().item.unwrap().kind, "finished");
         assert!(matches!(chat.try_recv().unwrap().message, Message::ControlScheduleChanged(_)));
         let run = store.lock().unwrap().list_scheduled_runs("scheduled", 1).unwrap().remove(0);
@@ -5229,6 +5329,7 @@ mod tests {
         shared.lock().unwrap().7.insert("modern".into(), ControlEntry {
             id: "modern".into(), minor: ATTENTION_MODAL_MINOR, quiet_last: None, sender, file_replies: HashMap::new(),
             replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None,
+            notice_connection: 0, notice_started: Vec::new(),
         });
         let delivery = Arc::new(AnnouncerDelivery(shared.clone()));
         assert!(delivery.online());
@@ -5339,6 +5440,7 @@ mod tests {
             HashMap::new(), INVENTORY_TIMEOUT,
             HashMap::from([("test".into(), ControlEntry {
                 id: "test".into(), minor: 8, quiet_last: None, sender, file_replies: HashMap::new(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None,
+                notice_connection: 0, notice_started: Vec::new(),
             })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0,
         )));
@@ -5395,6 +5497,8 @@ mod tests {
                 desktop_drop_logged: false,
                 lag_test: Arc::new(LagTest::default()),
                 schedule_voice: None,
+                notice_connection: 0,
+                notice_started: Vec::new(),
                 quiet_last: None,
             },
         );
@@ -5493,6 +5597,8 @@ mod tests {
                         desktop_drop_logged: false,
                         lag_test: Arc::new(LagTest::default()),
                         schedule_voice: None,
+                        notice_connection: 0,
+                        notice_started: Vec::new(),
                         quiet_last: None,
                     },
                 )
