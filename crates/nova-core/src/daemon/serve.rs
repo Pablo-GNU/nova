@@ -2875,10 +2875,11 @@ async fn control_connection(
     let mut transcription: Option<(u32, std::time::Instant)> = None;
     let mut probe: Option<tokio::task::JoinHandle<bool>> = None;
     let mut pending_start: Option<(String, u32, u32, Option<String>)> = None;
+    let mut wake_stream: Option<u32> = None;
     let mut voice = crate::services::voice::Voice::default();
     let mut notification_voice = crate::services::attention_voice::Session::default();
     let mut notification_generation = 0u64;
-    let (transcripts_tx, mut transcripts_rx) = mpsc::channel::<(u32, String, String)>(1);
+    let (transcripts_tx, mut transcripts_rx) = mpsc::channel::<(u32, String, String, bool)>(1);
     let (answers_tx, mut answers_rx) = mpsc::channel::<(u64, bool)>(4);
     let in_flight = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
     let slots = Arc::new(tokio::sync::Semaphore::new(4));
@@ -2888,6 +2889,7 @@ async fn control_connection(
             let stream_id = $stream_id;
             let request_id = $request_id;
             let samples = $samples;
+            let wake = wake_stream.take() == Some(stream_id);
             transcription = Some((stream_id, std::time::Instant::now()));
             let dropped = voice.dropped();
             let speech = speech.clone();
@@ -2898,7 +2900,7 @@ async fn control_connection(
                 let result = if samples.is_empty() { Ok(String::new()) } else {
                     let timeout = crate::services::speech::stt::timeout_for_samples(samples.len());
                     let pcm = crate::services::speech::Pcm { rate: crate::services::voice::RATE, samples };
-                    match tokio::time::timeout(timeout, speech.stt.transcribe(&pcm, None)).await {
+                    match tokio::time::timeout(timeout, speech.stt.transcribe(&pcm, if wake { Some("es") } else { None })).await {
                         Ok(result) => result.map(|t| t.text),
                         Err(_) => Err(crate::services::ServiceError { code: "timeout".into(), message: "STT timed out".into() }),
                     }
@@ -2911,7 +2913,7 @@ async fn control_connection(
                             text.truncate(end);
                             eprintln!("control {id}: transcript for stream {stream_id} truncated to {end} bytes");
                         }
-                        let _ = transcripts_tx.send((stream_id, request_id, text)).await;
+                        let _ = transcripts_tx.send((stream_id, request_id, text, wake)).await;
                     },
                     Err(error) => {
                         eprintln!("control {id}: stream {stream_id} end error, dropped {dropped}: {}", error.message);
@@ -3025,6 +3027,7 @@ async fn control_connection(
                         Message::ControlListenAccept(nova_proto::ControlListenAccept { stream_id, codec: "pcm16".into(), sample_rate: crate::services::voice::RATE, frame_ms: crate::services::voice::FRAME_MS, max_secs })
                     } else {
                         voice.cancel(stream_id);
+                        wake_stream = None;
                         Message::ControlListenReject(nova_proto::ControlListenReject { reason: nova_proto::ControlListenRejectReason::SttUnavailable })
                     };
                     let reply = Envelope::new(format!("listen-{request_id}"), "core", Some(request_id), message);
@@ -3032,6 +3035,7 @@ async fn control_connection(
                     if result {
                         if let Some(request_id) = cancel {
                             voice.cancel(stream_id);
+                            wake_stream = None;
                             eprintln!("control {id}: stream {stream_id} end cancelled, dropped {}", voice.dropped());
                             let reply = Envelope::new(format!("listen-cancel-{request_id}"), "core", Some(request_id), Message::ControlListenEnd(nova_proto::ControlListenEnd { stream_id, reason: nova_proto::ControlListenEndReason::Cancelled }));
                             if priority_sender.try_send(reply).is_err() { break "listen cancel delivery failed"; }
@@ -3099,7 +3103,32 @@ async fn control_connection(
                     }
                 }
             },
-            Some((stream_id, request_id, text)) = transcripts_rx.recv() => {
+            Some((stream_id, request_id, text, wake)) = transcripts_rx.recv() => {
+                let text = if wake {
+                    match crate::services::wake_phrase::strip(&text) {
+                        Some(rest) => rest,
+                        None => {
+                            if transcription.is_some_and(|(active, _)| active == stream_id) {
+                                if let Some(task) = voice_task.take() { task.abort(); }
+                                transcription = None;
+                            }
+                            eprintln!(
+                                "control {id}: wake phrase not confirmed for stream {stream_id}"
+                            );
+                            let reply = Envelope::new(
+                                format!("listen-end-{stream_id}"), "core", Some(request_id),
+                                Message::ControlListenEnd(nova_proto::ControlListenEnd {
+                                    stream_id,
+                                    reason: nova_proto::ControlListenEndReason::Cancelled,
+                                }),
+                            );
+                            if priority_sender.try_send(reply).is_err() {
+                                break "listen end delivery failed";
+                            }
+                            continue;
+                        },
+                    }
+                } else { text };
                 use crate::services::attention_voice::{intent, Action};
                 if notification_voice.is_reading() || intent(&text).is_some() {
                     let ack = Envelope::new(format!("transcript-{stream_id}"), "core", Some(request_id.clone()), Message::ControlTranscript(nova_proto::ControlTranscript { stream_id, text: String::new(), final_: true, provider: None }));
@@ -3338,6 +3367,7 @@ async fn control_connection(
                             };
                             match result {
                                 Ok((stream_id, max_secs)) => {
+                                    wake_stream = (start.wake && minor >= nova_proto::WAKE_CHECK_MINOR).then_some(stream_id);
                                     speak_queue.clear();
                                     if let Some((sid, task)) = speak_active.take() { eprintln!("speak {sid}: chunk {}: superseded by listen start", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort(); if !queue_speak_end(&priority_sender, &mut pending_speak_end, sid, "superseded") { break "speak end delivery failed"; } }
                                     let speech = speech.clone();
@@ -3382,6 +3412,7 @@ async fn control_connection(
                             let message = if let Some((code, message)) = error {
                                 Message::Error(nova_proto::ErrorPayload { code, message: message.into(), r#ref: Some(request_id.clone()) })
                             } else {
+                                wake_stream = None;
                                 eprintln!("control {id}: stream {} end cancelled, dropped {}", cancel.stream_id, voice.dropped());
                                 Message::ControlListenEnd(nova_proto::ControlListenEnd { stream_id: cancel.stream_id, reason: nova_proto::ControlListenEndReason::Cancelled })
                             };

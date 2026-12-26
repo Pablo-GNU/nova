@@ -62,9 +62,11 @@ fn valid_quiet_snapshot(snapshot: &QuietSnapshot) -> bool {
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.15).
+/// Highest minor version this crate speaks (wire 1.16).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 15;
+pub const PROTOCOL_MINOR: u64 = 16;
+/// Minimum negotiated minor for wake phrase confirmation.
+pub const WAKE_CHECK_MINOR: u64 = 16;
 /// Minimum negotiated minor for quiet mode messages.
 pub const QUIET_MINOR: u64 = 15;
 /// Minimum negotiated minor for shared avatar style messages.

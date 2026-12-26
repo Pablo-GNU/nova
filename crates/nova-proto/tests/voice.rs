@@ -29,7 +29,22 @@ fn voice_wire_roundtrip_and_unknown_fields() {
         extra["future"] = json!(true);
         assert_eq!(decode(kind, extra).unwrap(), e, "{kind}");
     }
-    assert_eq!(PROTOCOL_MINOR, 15);
+    assert_eq!(PROTOCOL_MINOR, 16);
+}
+
+#[test]
+fn wake_flag_wire_compatibility() {
+    let payload = json!({"format":"pcm16", "rate":16000, "channels":1});
+    let absent = decode("control.listen.start", payload.clone()).unwrap();
+    assert!(matches!(&absent.message, Message::ControlListenStart(start) if !start.wake));
+    let encoded: Value = serde_json::from_str(&encode_frame(&absent).unwrap()).unwrap();
+    assert!(encoded["payload"].get("wake").is_none());
+    let mut enabled = payload;
+    enabled["wake"] = json!(true);
+    let enabled = decode("control.listen.start", enabled).unwrap();
+    assert!(matches!(&enabled.message, Message::ControlListenStart(start) if start.wake));
+    assert_eq!(decode_frame(&encode_frame(&enabled).unwrap()).unwrap(), enabled);
+    assert_eq!(WAKE_CHECK_MINOR, 16);
 }
 
 #[test]

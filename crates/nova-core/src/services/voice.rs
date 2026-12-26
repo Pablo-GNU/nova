@@ -76,7 +76,7 @@ impl Voice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn start() -> ControlListenStart { ControlListenStart { format: "pcm16".into(), rate: RATE, channels: 1, max_ms: None } }
+    fn start() -> ControlListenStart { ControlListenStart { format: "pcm16".into(), rate: RATE, channels: 1, max_ms: None, wake: false } }
     fn frame(id: u32, seq: u32, last: bool, bytes: &[u8]) -> Frame { Frame { kind: FrameKind::Audio, stream_id: id, seq, last, payload: bytes.to_vec() } }
     #[test]
     fn accept_busy_and_monotonic() {

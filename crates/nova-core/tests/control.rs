@@ -4075,7 +4075,7 @@ async fn esp_listen_start_supersedes_and_clears_queued_speech() {
     let (port, tts) = fake_tts().await;
     let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
     let (sid, brain) = queued_speech_fixture(&mut client, &server).await;
-    client.send(&Envelope::new("interrupt-listen", "control", None, Message::ControlListenStart(nova_proto::ControlListenStart { format: "pcm16".into(), rate: 16000, channels: 1, max_ms: None }))).await.unwrap();
+    client.send(&Envelope::new("interrupt-listen", "control", None, Message::ControlListenStart(nova_proto::ControlListenStart { format: "pcm16".into(), rate: 16000, channels: 1, max_ms: None, wake: false }))).await.unwrap();
     let mut ended = false; let mut accepted = false;
     tokio::time::timeout(Duration::from_secs(3), async { while !ended || !accepted { match client.next().await.unwrap() {
         Event::Message(e) => match e.message {
@@ -4323,13 +4323,24 @@ async fn minor_eight_voice_set_is_unsupported() {
 async fn fake_stt() -> (u16, tokio::task::JoinHandle<()>) { fake_stt_text("hola".into()).await }
 
 async fn fake_stt_text(text: String) -> (u16, tokio::task::JoinHandle<()>) {
+    let (port, _, task) = fake_stt_record(text).await;
+    (port, task)
+}
+
+async fn fake_stt_record(text: String) -> (
+    u16,
+    tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    tokio::task::JoinHandle<()>,
+) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let text = text.clone();
+            let tx = tx.clone();
             tokio::spawn(async move {
                 let (read, mut write) = stream.into_split();
                 let mut reader = BufReader::new(read);
@@ -4337,6 +4348,9 @@ async fn fake_stt_text(text: String) -> (u16, tokio::task::JoinHandle<()>) {
                     let mut line = String::new();
                     if reader.read_line(&mut line).await.unwrap() == 0 { break; }
                     let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    if event["type"] == "transcribe" {
+                        let _ = tx.send(event["data"].clone());
+                    }
                     let length = event["payload_length"].as_u64().unwrap_or(0) as usize;
                     let mut payload = vec![0; length];
                     reader.read_exact(&mut payload).await.unwrap();
@@ -4350,7 +4364,7 @@ async fn fake_stt_text(text: String) -> (u16, tokio::task::JoinHandle<()>) {
             });
         }
     });
-    (port, task)
+    (port, rx, task)
 }
 
 async fn gated_stt() -> (u16, tokio::sync::mpsc::UnboundedReceiver<()>, std::sync::Arc<tokio::sync::Notify>, tokio::task::JoinHandle<()>) {
@@ -4385,7 +4399,185 @@ async fn gated_stt() -> (u16, tokio::sync::mpsc::UnboundedReceiver<()>, std::syn
 }
 
 async fn listen_start(client: &mut nova_link::Session, id: &str) {
-    client.send(&Envelope::new(id, "control", None, Message::ControlListenStart(nova_proto::ControlListenStart { format: "pcm16".into(), rate: 16000, channels: 1, max_ms: None }))).await.unwrap();
+    client.send(&Envelope::new(id, "control", None, Message::ControlListenStart(nova_proto::ControlListenStart { format: "pcm16".into(), rate: 16000, channels: 1, max_ms: None, wake: false }))).await.unwrap();
+}
+
+#[tokio::test]
+async fn wake_listen_rejects_family_speech_and_allows_next_listen() {
+    let (port, fake) = fake_stt_text("Maple, te quiero mucho".into()).await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
+    client.send(&Envelope::new("wake", "control", None,
+        Message::ControlListenStart(nova_proto::ControlListenStart {
+            format: "pcm16".into(), rate: 16000, channels: 1, max_ms: None, wake: true,
+        }))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected accept") };
+    let Message::ControlListenAccept(accept) = reply.message else { panic!("expected accept") };
+    voice_frame(&mut client, accept.stream_id, 0, true, 640).await;
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client))
+        .await.unwrap() else { panic!("expected cancellation") };
+    assert_eq!(reply.r#ref.as_deref(), Some("wake"));
+    assert!(matches!(reply.message, Message::ControlListenEnd(end)
+        if end.stream_id == accept.stream_id && end.reason == nova_proto::ControlListenEndReason::Cancelled));
+    let next = accept_listen(&mut client, "normal").await;
+    voice_frame(&mut client, next, 0, true, 640).await;
+    let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client))
+        .await.unwrap() else { panic!("expected transcript") };
+    assert!(matches!(reply.message, Message::ControlTranscript(transcript)
+        if transcript.text == "Maple, te quiero mucho"));
+    fake.abort();
+    server.shutdown().await;
+}
+
+async fn wake_test_start(client: &mut nova_link::Session, id: &str, max_ms: Option<u32>) -> u32 {
+    let start = nova_proto::ControlListenStart {
+        format: "pcm16".into(),
+        rate: 16000,
+        channels: 1,
+        max_ms,
+        wake: true,
+    };
+    let request = Envelope::new(id, "control", None, Message::ControlListenStart(start));
+    client.send(&request).await.unwrap();
+    loop {
+        let Event::Message(reply) = next_reply(client).await else { continue };
+        if reply.r#ref.as_deref() == Some(id) {
+            let Message::ControlListenAccept(accept) = reply.message else {
+                panic!("expected accept: {:?}", reply.message);
+            };
+            return accept.stream_id;
+        }
+    }
+}
+
+#[tokio::test]
+async fn wake_test_transcript_and_brain() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    for (minor, wake, input, expected) in [
+        (16, true, "Oye Nova, enciende la luz", "enciende la luz"),
+        (16, false, "Maple, te quiero mucho", "Maple, te quiero mucho"),
+        (15, true, "Maple, te quiero mucho", "Maple, te quiero mucho"),
+    ] {
+        let (port, fake) = fake_stt_text(input.into()).await;
+        let (_tmp, _store, server, mut client) = chat_fixture_esp(port, minor).await;
+        let (brain, peer) = tokio::io::duplex(8192);
+        let (read, write) = tokio::io::split(brain);
+        server.set_brain_for_test(nova_core::brain::client::BrainClient::new(read, write));
+        let mut lines = BufReader::new(peer).lines();
+        let stream = if wake {
+            wake_test_start(&mut client, "listen", None).await
+        } else {
+            accept_listen(&mut client, "listen").await
+        };
+        voice_frame(&mut client, stream, 0, true, 640).await;
+        let Event::Message(reply) = next_reply(&mut client).await else { panic!("transcript") };
+        assert!(matches!(reply.message, Message::ControlTranscript(t) if t.text == expected));
+        let line = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+            .await.unwrap().unwrap().unwrap();
+        let prompt: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(prompt["message"], expected);
+        fake.abort();
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn wake_test_language_and_empty_transcript() {
+    for (wake, text, language) in [
+        (true, "Oye Nova", Some("es")),
+        (false, "", None),
+    ] {
+        let (port, mut requests, fake) = fake_stt_record(text.into()).await;
+        let (_tmp, _store, server, mut client) = chat_fixture_esp(port, 16).await;
+        let stream = if wake {
+            wake_test_start(&mut client, "listen", None).await
+        } else {
+            accept_listen(&mut client, "listen").await
+        };
+        voice_frame(&mut client, stream, 0, true, 640).await;
+        let data = tokio::time::timeout(Duration::from_secs(3), requests.recv())
+            .await.unwrap().unwrap();
+        assert_eq!(data.get("language").and_then(|v| v.as_str()), language);
+        let Event::Message(reply) = next_reply(&mut client).await else { panic!("transcript") };
+        assert_eq!(reply.r#ref.as_deref(), Some("listen"));
+        assert!(matches!(reply.message, Message::ControlTranscript(t)
+            if t.stream_id == stream && t.text.is_empty() && t.final_));
+        no_voice_events(&mut client).await;
+        fake.abort();
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn wake_test_notification_speech_does_not_answer() {
+    let (port, text, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut client) = chat_fixture_esp(port, 16).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", 16).await;
+    let event = nova_proto::AttentionEvent {
+        session: "question".into(),
+        kind: nova_proto::AttentionKind::NeedsYou,
+        title: "session".into(),
+        cwd: "/tmp".into(),
+        since: 1,
+        detail: Some("question".into()),
+        question_id: Some("q".into()),
+        options: Some(vec!["yes".into(), "no".into()]),
+        update_only: false,
+    };
+    node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(event)))
+        .await.unwrap();
+    let _ = client.next().await.unwrap();
+    let id = store.list_attention(true).unwrap()[0].id;
+    voice_set(&mut client, true).await;
+    notification_say(&mut client, &text, "dime las notificaciones", "entry").await;
+    let _ = notification_spoken(&mut client).await;
+    *text.lock().unwrap() = "sí".into();
+    let stream = wake_test_start(&mut client, "wake", None).await;
+    voice_frame(&mut client, stream, 0, true, 640).await;
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected end") };
+    assert!(matches!(reply.message, Message::ControlListenEnd(end)
+        if end.reason == nova_proto::ControlListenEndReason::Cancelled));
+    assert!(store.get_attention(id).unwrap().resolved_at.is_none());
+    assert!(tokio::time::timeout(Duration::from_millis(250), node.next()).await.is_err());
+    no_voice_events(&mut client).await;
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn wake_test_limit_then_cancelled() {
+    let (port, fake) = fake_stt_text("Maple, te quiero mucho".into()).await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, 16).await;
+    let stream = wake_test_start(&mut client, "wake-limit", Some(1000)).await;
+    voice_frame(&mut client, stream, 0, false, 640).await;
+    for reason in [nova_proto::ControlListenEndReason::Limit,
+        nova_proto::ControlListenEndReason::Cancelled] {
+        let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3),
+            next_reply(&mut client)).await.unwrap() else { panic!("expected end") };
+        assert!(matches!(reply.message, Message::ControlListenEnd(end)
+            if end.stream_id == stream && end.reason == reason));
+    }
+    no_voice_events(&mut client).await;
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn wake_test_client_cancel_does_not_affect_next_listen() {
+    let (port, fake) = fake_stt_text("Maple, te quiero mucho".into()).await;
+    let (_tmp, _store, server, mut client) = chat_fixture_esp(port, 16).await;
+    let stream = wake_test_start(&mut client, "wake", None).await;
+    let cancel = nova_proto::ControlListenCancel { stream_id: stream };
+    client.send(&Envelope::new("cancel", "control", None, Message::ControlListenCancel(cancel)))
+        .await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected end") };
+    assert!(matches!(reply.message, Message::ControlListenEnd(end)
+        if end.reason == nova_proto::ControlListenEndReason::Cancelled));
+    let stream = accept_listen(&mut client, "normal").await;
+    voice_frame(&mut client, stream, 0, true, 640).await;
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("transcript") };
+    assert!(matches!(reply.message, Message::ControlTranscript(t) if t.text == "Maple, te quiero mucho"));
+    fake.abort();
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -5588,7 +5780,7 @@ async fn esp_busy_and_unsupported_precede_stt_probe() {
     assert!(matches!(reply.message, Message::ControlListenReject(nova_proto::ControlListenReject { reason: nova_proto::ControlListenRejectReason::Busy })));
     client.send(&Envelope::new("cancel", "control", None, Message::ControlListenCancel(nova_proto::ControlListenCancel { stream_id: stream }))).await.unwrap();
     let _ = next_reply(&mut client).await;
-    client.send(&Envelope::new("unsupported", "control", None, Message::ControlListenStart(nova_proto::ControlListenStart { format: "pcm16".into(), rate: 8000, channels: 1, max_ms: None }))).await.unwrap();
+    client.send(&Envelope::new("unsupported", "control", None, Message::ControlListenStart(nova_proto::ControlListenStart { format: "pcm16".into(), rate: 8000, channels: 1, max_ms: None, wake: false }))).await.unwrap();
     let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected unsupported") };
     assert_eq!(reply.r#ref.as_deref(), Some("unsupported"));
     assert!(matches!(reply.message, Message::ControlListenReject(nova_proto::ControlListenReject { reason: nova_proto::ControlListenRejectReason::Unsupported })));
@@ -5630,7 +5822,7 @@ async fn esp_listen_busy_and_cancel() {
 async fn esp_empty_deadline_sends_limit_and_empty_transcript() {
     let (port, fake) = fake_stt().await;
     let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
-    client.send(&Envelope::new("deadline-empty", "control", None, Message::ControlListenStart(nova_proto::ControlListenStart { format: "pcm16".into(), rate: 16000, channels: 1, max_ms: Some(1000) }))).await.unwrap();
+    client.send(&Envelope::new("deadline-empty", "control", None, Message::ControlListenStart(nova_proto::ControlListenStart { format: "pcm16".into(), rate: 16000, channels: 1, max_ms: Some(1000), wake: false }))).await.unwrap();
     let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected accept") };
     let Message::ControlListenAccept(accept) = reply.message else { panic!("expected accept") };
     let mut end = false; let mut transcript = false;
@@ -5750,7 +5942,7 @@ async fn esp_listen_audio_limit() {
 async fn esp_listen_deadline_transcribes_buffered_audio() {
     let (port, fake) = fake_stt().await;
     let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::VOICE_MINOR).await;
-    client.send(&Envelope::new("deadline", "control", None, Message::ControlListenStart(nova_proto::ControlListenStart { format: "pcm16".into(), rate: 16000, channels: 1, max_ms: Some(1000) }))).await.unwrap();
+    client.send(&Envelope::new("deadline", "control", None, Message::ControlListenStart(nova_proto::ControlListenStart { format: "pcm16".into(), rate: 16000, channels: 1, max_ms: Some(1000), wake: false }))).await.unwrap();
     let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected accept") };
     let Message::ControlListenAccept(accept) = reply.message else { panic!("expected accept") };
     voice_frame(&mut client, accept.stream_id, 0, false, 640).await;

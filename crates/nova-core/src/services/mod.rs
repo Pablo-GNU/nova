@@ -31,6 +31,7 @@ pub(crate) mod settings;
 pub(crate) mod turn_origin;
 pub(crate) mod turns;
 pub(crate) mod voice;
+pub mod wake_phrase;
 
 #[derive(Debug)]
 #[allow(dead_code)] // Control is used by the forthcoming control transport.

@@ -118,7 +118,7 @@ messages! {
     SessionClose(SessionClose) = "session.close" ["session"],
     SessionCloseResult(SessionCloseResult) = "session.close.result" ["ok"],
     AttentionEvent(AttentionEvent) = "attention.event" ["session", "kind", "title", "cwd", "since", "detail", "question_id", "options", "update_only"],
-    ControlListenStart(ControlListenStart) = "control.listen.start" ["format", "rate", "channels", "max_ms"],
+    ControlListenStart(ControlListenStart) = "control.listen.start" ["format", "rate", "channels", "max_ms", "wake"],
     ControlListenCancel(ControlListenCancel) = "control.listen.cancel" ["stream_id"],
     ControlSpeakCancel(ControlSpeakCancel) = "control.speak.cancel" ["stream_id"],
     ControlSpeakDone(ControlSpeakDone) = "control.speak.done" ["stream_id"],
@@ -748,6 +748,8 @@ pub struct ControlListenStart {
     pub channels: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wake: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlListenCancel { pub stream_id: u32 }

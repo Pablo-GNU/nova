@@ -49,7 +49,7 @@ The user's words are authoritative; this document interprets them, never replace
 | Homelab hardware | "es justo ese hardware de ejemplo, intel i5-8500 y 16 GB de ram."; no GPU ("no tengo GPU no") |
 | First speech provider | Local: faster-whisper + Piper on CPU |
 | Voice language | es-ES (Español de España) |
-| Wake words | "hola nova", "hey nova", "oye nova" |
+| Wake words | "oye nova" |
 | Follow-up window | Yes, ~8 s listening window, avatar shows that it listens |
 | Other surfaces | Mirror silently |
 | Notification privacy | Short ("terminó la tarea en linux-1"), detail on request |
@@ -81,7 +81,7 @@ The user's words are authoritative; this document interprets them, never replace
 
 | Requirement | Where addressed |
 |-------------|-----------------|
-| Wake phrases "hola nova", "hey nova", "oye nova"; voice or text | §6.1, §11.3, §11.4 |
+| Wake phrase "oye nova"; voice or text | §6.1, §11.3, §11.4 |
 | Audio goes to nova-core, is transcribed, gentle-shell decides what to do and where | §6, §9 |
 | Reply by audio or text; notification when an agent finishes | §6.5, §6.6 |
 | "manda a gentle-shell en linux-1 abrir el proyecto xxx y vamos a hablar sobre..." | §6.4, §7 |
@@ -351,7 +351,7 @@ Existing `exec.stream` and `fs.*` keep base64 in JSON in this phase (changing th
       "text_in": true, "text_out": true,
       "screen": {"width": 480, "height": 320, "color": "rgba8", "fps_max": 30},
       "leds": null, "button": false,
-      "wake_word": {"local": true, "phrases": ["hola nova", "hey nova", "oye nova"], "model": "nova-es-en-v1"},
+      "wake_word": {"local": true, "phrases": ["oye nova"], "model": "nova-es-en-v1"},
       "follow_up": true,
       "avatar": {"formats": ["nvav1-rgba8", "png-sheet"], "storage_bytes": 33554432, "installed": [{"id": "nova.default", "version": "1", "variant": "m", "sha256": "..."}]},
       "limits": {"max_envelope_bytes": 1048576, "max_frame_bytes": 4096},
@@ -384,6 +384,7 @@ Direction: C = control → core, K = core → control. All use the phase-1 envel
 | Type | Dir | Payload (key fields) |
 |------|-----|----------------------|
 | `control.capabilities.update` | C | changed capability subset |
+| `control.listen.start` | C | Audio format, optional `max_ms` and `wake`; see below. |
 | `control.wake` | C | `phrase`, `confidence`, `ts_ms`, `model`; sent on local detection; carries no audio |
 | `control.listen.accept` | K | `ref` = wake id, `stream_id`, `codec`, `sample_rate`, `max_secs`, `follow_up_secs` |
 | `control.listen.reject` | K | `reason`: `busy`, `other_surface`, `stt_unavailable`, `rate_limited`, `muted`, `unauthorized` |
@@ -426,6 +427,11 @@ Direction: C = control → core, K = core → control. All use the phase-1 envel
 Enforced at the gateway before parsing the payload, with the role taken from the verified certificate, not from the message.
 
 ## 6. Conversation model (core)
+
+For `control.listen.start`, `wake` is omitted when false and is set only for detector starts
+when the negotiated minor is at least 16. Core transcribes in Spanish and strips a confirmed
+phrase, or cancels without forwarding the transcript. If a wake listen reaches its limit, core
+sends `listen.end` with `limit` first, followed by `cancelled` if the phrase is not confirmed.
 
 ### 6.1 Wake, listen, arbitration
 
@@ -860,12 +866,12 @@ No ESP32 is available for testing now. Consequences: the protocol and core are t
 
 ### 11.4 Wake word models
 
-Three phrases: "hola nova", "hey nova", "oye nova". Custom models must be trained:
+One phrase: "oye nova". Custom models must be trained:
 
 | Surface | Engine | Plan |
 |---------|--------|------|
-| PC | **openWakeWord** (ONNX; training pipeline with synthetic speech) | Train one model with the three phrases as positive class. Synthetic positives from Piper in Spanish and English voices plus augmentation (noise, reverb); the user's own recordings added; negatives: general speech, music, and the bare word "nova" and similar words; validate on the user's own voice and room. |
-| ESP32-S3 | **microWakeWord** (TFLite Micro, streaming, small models) or **ESP-SR WakeNet** (Espressif custom word service) | Same training data; one model with three positives rather than three concurrent models (cost on the S3). microWakeWord is trainable locally; WakeNet customization is vendor-assisted. |
+| PC | **openWakeWord** (ONNX; training pipeline with synthetic speech) | Train one model with the phrase as positive class. Synthetic positives from Piper in Spanish and English voices plus augmentation (noise, reverb); the user's own recordings added; negatives: general speech, music, and the bare word "nova" and similar words; validate on the user's own voice and room. |
+| ESP32-S3 | **microWakeWord** (TFLite Micro, streaming, small models) or **ESP-SR WakeNet** (Espressif custom word service) | Same training data; one model for the single phrase. microWakeWord is trainable locally; WakeNet customization is vendor-assisted. |
 
 Acceptance targets (to measure, not promises): ≥ 90 % recall on the user's voice, ≤ 0.5 false accepts per hour in a living room with TV. A wake-word spike on PC comes before any other voice work (§15). The word "nova" is also an ordinary word, so false triggers are a real risk; the confirmation layer (§8) and the visible listening cue are the second line.
 
@@ -980,7 +986,7 @@ Added through versioned migrations; the `nodes`/`certificates`/`pending_nodes` c
 | ND29 | Router phrases default to exactly the user's: leave "nova, salí" / "nova, volvé"; presence "oye nova, ahora estoy aquí"; cancel "nova, para" / "nova, cancela"; aside "nova, aparte, …" | User answer L11 (phrases). Resolves OQC10. |
 | ND30 | Spoken notifications are short ("terminó la tarea en linux-1"); detail only on request | User answer L11 (privacy). Resolves OQC11. |
 | ND31 | No quiet hours by default; the setting stays configurable. `presence_ttl` keeps its proposed 4 h default, configurable | User answer L11 (quiet hours). Resolves OQC12. |
-| ND32 | Confirmed: other surfaces mirror notifications silently (ND17); wake words are "hola nova", "hey nova", "oye nova" (ND3, §11.4) | User answers L11 (mirror, wake_words). |
+| ND32 | Confirmed: other surfaces mirror notifications silently (ND17); wake word is "oye nova" (ND3, §11.4; updated 2026-12-26) | User answers L11 (mirror, wake_words). |
 
 Phase 7 S3 update: the control configures Nova's own brain model and effort live once idle. Core persists successful selections and reapplies them before publishing a restarted brain ready. Failed startup application reports the actual current model, not an assumed default; clearing the saved selection remains possible offline.
 

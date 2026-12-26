@@ -1214,7 +1214,7 @@ impl ControlClient {
 
     /// Start listening in PCM16 mono at 16 kHz.
     pub async fn listen_start(&self, max_ms: Option<u32>) -> Result<nova_proto::ControlListenAccept, ClientError> {
-        match self.request(Message::ControlListenStart(nova_proto::ControlListenStart { format: "pcm16".into(), rate: SAMPLE_RATE, channels: 1, max_ms })).await? {
+        match self.request(Message::ControlListenStart(nova_proto::ControlListenStart { format: "pcm16".into(), rate: SAMPLE_RATE, channels: 1, max_ms, wake: false })).await? {
             Message::ControlListenAccept(result) => Ok(result),
             Message::ControlListenReject(reject) => {
                 use nova_proto::ControlListenRejectReason::*;
