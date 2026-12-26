@@ -338,7 +338,11 @@ mod notice_tests {
     use super::super::email_ops::{MailError, MailFactory, MailTransport, MailSummary, RawMail, MailSearchQuery};
 
     #[derive(Clone, Default)]
-    struct FakeMail { sent: Arc<Mutex<Vec<Vec<u8>>>>, unknown: bool }
+    struct FakeMail {
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        trashed: Arc<Mutex<Vec<(String, u32)>>>,
+        unknown: bool,
+    }
     impl MailFactory for FakeMail {
         type Transport = Self;
         fn transport(&self, _: &EmailStore<'_>, _: &EmailAccount) -> Result<Self, MailError> {
@@ -350,7 +354,8 @@ mod notice_tests {
         async fn list_folders(&self) -> Result<Vec<String>, MailError> { Ok(vec![]) }
         async fn search(&self, _: &str, _: &MailSearchQuery, _: usize) -> Result<Vec<MailSummary>, MailError> { Ok(vec![]) }
         async fn fetch(&self, _: &str, _: u32) -> Result<RawMail, MailError> { Err(MailError::NotFound) }
-        async fn trash(&self, _: &str, _: u32) -> Result<(), MailError> {
+        async fn trash(&self, folder: &str, uid: u32) -> Result<(), MailError> {
+            self.trashed.lock().unwrap().push((folder.into(), uid));
             if self.unknown { Err(MailError::Unknown) } else { Ok(()) }
         }
         async fn send(&self, raw: Vec<u8>) -> Result<(), MailError> {
@@ -429,6 +434,49 @@ mod notice_tests {
         request["body"] = json!(body);
         let id = hold_email(&store, tmp.path(), &request, "", 1).unwrap();
         assert!(store.get_attention(id).unwrap().detail.unwrap().contains(&body));
+    }
+
+    #[test]
+    fn pending_email_truncated_body_is_stored_in_full() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = email_fixture(tmp.path());
+        let mut request = email_request();
+        let body = "a".repeat(2001);
+        request["body"] = json!(body);
+        let id = hold_email(&store, tmp.path(), &request, "", 1).unwrap();
+        let detail = store.get_attention(id).unwrap().detail.unwrap();
+        let marker = format!("Cuerpo: {}…(2001 caracteres) sha256:{}", "a".repeat(2000),
+            fingerprint("a"));
+        assert!(detail.lines().any(|line| line == marker));
+        assert!(detail.lines().any(|line| line == "Aviso: parte del texto no se muestra completa."));
+        let saved: Value = serde_json::from_str(&store.pending_action(id).unwrap().unwrap().request)
+            .unwrap();
+        assert_eq!(saved["body"], body);
+    }
+
+    #[tokio::test]
+    async fn pending_email_delete_audit_failure_reports_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = email_fixture(tmp.path());
+        let factory = FakeMail::default();
+        let delete = json!({"op":"email", "action":"delete", "account_id":"a",
+            "folder":"INBOX", "uid":42});
+        let success = super::super::email_ops::request(
+            &store, tmp.path(), &factory, &delete, "mcp", 1).await;
+        assert_eq!(success["ok"], true);
+        assert_eq!(success["status"], "trashed");
+        assert!(success.get("unknown").is_none());
+        store.conn.execute_batch(
+            "CREATE TRIGGER fail_delete_audit BEFORE INSERT ON audit_log \
+             WHEN NEW.action = 'email.delete' BEGIN SELECT RAISE(ABORT, 'audit failed'); END;",
+        ).unwrap();
+        let response = super::super::email_ops::request(
+            &store, tmp.path(), &factory, &delete, "mcp", 2).await;
+        assert_eq!(factory.trashed.lock().unwrap().as_slice(),
+            &[("INBOX".to_owned(), 42), ("INBOX".to_owned(), 42)]);
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["error"]["code"], "internal");
+        assert_eq!(response["unknown"], true);
     }
 
     #[test]

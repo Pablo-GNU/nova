@@ -165,7 +165,9 @@ async fn request_inner<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v
                     outcome.unknown = matches!(error, MailError::Timeout | MailError::Unknown);
                     mail_error(error)
                 })?;
+                outcome.unknown = true;
                 audit(store, actor, action, &a.id, None, now)?;
+                outcome.unknown = false;
                 return Ok(json!({"status":"trashed"}));
             }
             if action == "read" {
