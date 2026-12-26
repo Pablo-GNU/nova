@@ -52,6 +52,185 @@ fn node_desktop_request(id: &str, op: &str, args: serde_json::Value) -> Envelope
     Envelope::new(id, "node-b", None, Message::NodeDesktopCall(nova_proto::NodeDesktopCall { call_id: id.into(), caller: "gentle-shell linux-1".into(), op: op.into(), args }))
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn late_desktop_is_announced_by_the_real_client() {
+    use nova_client::desktop::{DesktopBackend, DesktopSessions, Fake, NoScreen};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (tmp, store, server, _control) = chat_fixture().await;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let ca = Ca::load(&tmp.path().join("state/ca")).unwrap();
+        let key = Arc::new(PkiKey::generate().unwrap());
+        let cert = ca.issue_client(&key.csr_der().unwrap(), "node", nova_pki::Role::Node, now).unwrap();
+        store.insert_node(&Node {
+            id: "node".into(), display_name: "node".into(), parent_id: None,
+            os: "linux".into(), user: "u".into(), host: "h".into(),
+            fingerprint: key.spki_fingerprint(), role: Role::Node, status: NodeStatus::Offline,
+            bound_at: now, last_seen: None, client_version: None, inventory_json: None,
+        }).unwrap();
+        store.insert_certificate(&Certificate {
+            serial: cert.serial.clone(), node_id: "node".into(), role: Role::Node,
+            fingerprint: key.spki_fingerprint(), bundle_sent_at: Some(now),
+            not_before: cert.not_before, not_after: cert.not_after,
+            revoked_at: None, revoke_reason: None,
+        }).unwrap();
+        let credentials = nova_pair::BoundCredentials {
+            node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(),
+            core_addrs: vec![server.local_addr.to_string()], client_cert_chain: vec![cert.der], key,
+        };
+        let child_credentials = nova_pair::BoundCredentials {
+            node_id: credentials.node_id.clone(), role: credentials.role.clone(),
+            ca_cert_der: credentials.ca_cert_der.clone(), core_addrs: credentials.core_addrs.clone(),
+            client_cert_chain: credentials.client_cert_chain.clone(), key: credentials.key.clone(),
+        };
+        let available = Arc::new(AtomicBool::new(false));
+        let flag = available.clone();
+        let fake = Fake::default();
+        let backend = fake.clone();
+        let desktop = DesktopSessions::with_factory(Box::new(NoScreen), Box::new(move || {
+            if flag.load(Ordering::SeqCst) {
+                Some(Box::new(backend.clone()) as Box<dyn DesktopBackend>)
+            } else {
+                None
+            }
+        }));
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let client = tokio::spawn(nova_client::run::serve_with_desktop_for_test(
+            credentials, nova_link::Config::new("node"), async { let _ = stopped.await; },
+            desktop, Duration::from_millis(100), None,
+        ));
+        let path = tmp.path().join("state/operator.sock");
+        while store.get_node("node").unwrap().status != NodeStatus::Online {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let open = || json!({"id":1,"op":"desktop","action":"open","node":"node"});
+        let attention_before: Vec<_> = store.list_attention(true).unwrap().into_iter().map(|item| item.id).collect();
+        let denied = desktop_call(&path, open()).await;
+        assert_eq!(denied["error"]["code"], "no_screen");
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let socket = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let (reader, mut writer) = socket.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        writer.write_all(b"{\"id\":42,\"op\":\"exec\",\"node\":\"node\",\"argv\":[\"sh\",\"-c\",\"printf started; sleep 2\"]}\n").await.unwrap();
+        loop {
+            let line: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if line["event"] == "stdout" { break; }
+        }
+        available.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(store.list_audit().unwrap().iter().filter(|e| e.action == "node.online").count(), 2);
+        loop {
+            let line: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if line["event"] == "exit" {
+                assert_eq!(line["ok"], true);
+                break;
+            }
+        }
+        while store.list_audit().unwrap().iter().filter(|e| e.action == "node.online").count() < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let attention_after: Vec<_> = store.list_attention(true).unwrap().into_iter().map(|item| item.id).collect();
+        assert_eq!(attention_after, attention_before);
+        let open_path = path.clone();
+        let opened = tokio::spawn(async move { desktop_call(&open_path, open()).await });
+        let request_id = loop {
+            let list = desktop_call(&path, json!({"id":2,"op":"desktop","action":"list"})).await;
+            if let Some(id) = list["pending"][0]["request_id"].as_u64() { break id; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(desktop_call(&path, json!({"id":3,"op":"desktop","action":"answer","request_id":request_id,"accept":true})).await["ok"], true);
+        let result = opened.await.unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        let token = result["token"].as_str().unwrap().to_owned();
+        fake.set_screen_missing(true);
+        while store.list_audit().unwrap().iter().filter(|e| e.action == "node.online").count() < 4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let list = desktop_call(&path, json!({"id":6,"op":"desktop","action":"list"})).await;
+        assert!(list["sessions"].as_array().unwrap().is_empty(), "{list}");
+        assert!(store.list_audit().unwrap().iter().any(|entry| {
+            entry.action == "desktop.close"
+                && serde_json::from_str::<serde_json::Value>(&entry.params_json)
+                    .unwrap()["reason"] == "disconnected"
+        }));
+        let result = desktop_call(&path, json!({"id":4,"op":"desktop","action":"act","node":"node","token":token,"request":{"type":"desktop.type","payload":{"text":"hi"}}})).await;
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(!fake.calls().contains(&"type:hi".to_owned()));
+        let denied = desktop_call(&path, open()).await;
+        assert_eq!(denied["error"]["code"], "no_screen");
+        assert!(fake.calls().contains(&"release_all".to_owned()));
+        fake.set_screen_missing(false);
+        while store.list_audit().unwrap().iter().filter(|e| e.action == "node.online").count() < 5 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let old = desktop_call(&path, json!({"id":7,"op":"desktop","action":"act","node":"node","token":token,"request":{"type":"desktop.type","payload":{"text":"hi"}}})).await;
+        assert_eq!(old["ok"], false, "{old}");
+        assert!(!fake.calls().contains(&"type:hi".to_owned()));
+        let open_path = path.clone();
+        let reopened = tokio::spawn(async move { desktop_call(&open_path, open()).await });
+        let request_id = loop {
+            let list = desktop_call(&path, json!({"id":8,"op":"desktop","action":"list"})).await;
+            if let Some(id) = list["pending"][0]["request_id"].as_u64() { break id; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(desktop_call(&path, json!({"id":9,"op":"desktop","action":"answer","request_id":request_id,"accept":true})).await["ok"], true);
+        let reopened = reopened.await.unwrap();
+        assert_eq!(reopened["ok"], true, "{reopened}");
+        assert_eq!(desktop_call(&path, json!({"id":10,"op":"desktop","action":"close","node":"node","token":reopened["token"]})).await["ok"], true);
+        stop.send(()).unwrap();
+        client.await.unwrap().unwrap();
+        while store.get_node("node").unwrap().status != NodeStatus::Offline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        store.insert_node(&Node {
+            id: "node/wsl".into(), display_name: "child".into(), parent_id: Some("node".into()),
+            os: "linux".into(), user: "u".into(), host: "h".into(), fingerprint: "child".into(),
+            role: Role::Node, status: NodeStatus::Offline, bound_at: now,
+            last_seen: None, client_version: None, inventory_json: None,
+        }).unwrap();
+        let inventory = nova_proto::InventoryReport {
+            hostname: "host".into(), os: "linux".into(), os_version: "test".into(),
+            arch: "test".into(), user: "u".into(), cpu_cores: 1, ram_total_bytes: 0,
+            disk_total_bytes: 0, ips: vec![], tools: vec![],
+        };
+        let envelope = Envelope::new("inventory", "child", None, Message::InventoryReport(inventory));
+        let line = nova_proto::encode_line(&envelope).unwrap();
+        let child = nova_client::run::ChildConfig {
+            name: "wsl".into(), program: "sh".into(),
+            args: vec!["-c".into(), format!("printf '%s\\n' '{}'; exec cat >/dev/null", line.trim())],
+        };
+        let child_available = Arc::new(AtomicBool::new(false));
+        let flag = child_available.clone();
+        let child_fake = Fake::default();
+        let desktop = DesktopSessions::with_factory(Box::new(NoScreen), Box::new(move || {
+            if flag.load(Ordering::SeqCst) {
+                Some(Box::new(child_fake.clone()) as Box<dyn DesktopBackend>)
+            } else {
+                None
+            }
+        }));
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let client = tokio::spawn(nova_client::run::serve_with_desktop_for_test(
+            child_credentials, nova_link::Config::new("node"), async { let _ = stopped.await; },
+            desktop, Duration::from_millis(100), Some(child),
+        ));
+        while store.get_node("node/wsl").unwrap().status != NodeStatus::Online {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let online_count = store.list_audit().unwrap().iter().filter(|e| e.action == "node.online").count();
+        child_available.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(store.list_audit().unwrap().iter().filter(|e| e.action == "node.online").count(), online_count);
+        assert_eq!(desktop_call(&path, open()).await["error"]["code"], "no_screen");
+        stop.send(()).unwrap();
+        client.await.unwrap().unwrap();
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
 #[tokio::test]
 async fn node_desktop_open_act_and_transport_rejects_answer() {
     use serde_json::json;
@@ -290,6 +469,42 @@ async fn desktop_wait_reports_position_at_deadline() {
     socket.write_all(format!("{}\n", json!({"id":3,"op":"desktop","action":"wait","ticket":queued["ticket"]})).as_bytes()).await.unwrap();
     let mut line = String::new(); tokio::time::timeout(Duration::from_secs(120), BufReader::new(socket).read_line(&mut line)).await.unwrap().unwrap();
     assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), json!({"id":3,"ok":true,"queued":true,"position":1}));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_pending_queue_survives_node_disconnect() {
+    use serde_json::json;
+    let (tmp, store, server, mut control, node) = session_fixture_screen().await;
+    let path = tmp.path().join("state/operator.sock");
+    let first_path = path.clone();
+    let first = tokio::spawn(async move {
+        desktop_call(&first_path, json!({"id":1,"op":"desktop","action":"open",
+            "node":"node"})).await
+    });
+    let request_id = loop {
+        if let Event::Message(e) = control.next().await.unwrap() {
+            if let Message::ControlDesktopRequest(request) = e.message {
+                break request.request_id;
+            }
+        }
+    };
+    let queued = desktop_call(&path, json!({"id":2,"op":"desktop","action":"open",
+        "node":"node"})).await;
+    assert_eq!(queued["position"], 1);
+    let before = desktop_call(&path, json!({"id":3,"op":"desktop","action":"list"})).await;
+    drop(node);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while store.get_node("node").unwrap().status != NodeStatus::Offline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let after = desktop_call(&path, json!({"id":3,"op":"desktop","action":"list"})).await;
+    assert_eq!(after["pending"], before["pending"]);
+    assert_eq!(after["queue"], before["queue"]);
+    assert_eq!(after["pending"][0]["request_id"], request_id);
+    assert!(!first.is_finished());
+    first.abort();
     server.shutdown().await;
 }
 
@@ -7071,6 +7286,184 @@ async fn desktop_queued_grant_is_bound_to_its_turn() {
     assert_eq!(act["error"]["code"], "forbidden");
     own_open.abort();
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_permission_survives_disconnect_but_not_screen_loss_or_stop() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (tmp, store, server, mut control) = chat_fixture().await;
+        store.set_setting("approvals.device.control", "1").unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let ca = Ca::load(&tmp.path().join("state/ca")).unwrap();
+        let key = PkiKey::generate().unwrap();
+        let cert = ca.issue_client(&key.csr_der().unwrap(), "screen", nova_pki::Role::Node, now)
+            .unwrap();
+        store.insert_node(&Node {
+            id: "screen".into(), display_name: "screen".into(), parent_id: None,
+            os: "linux".into(), user: "u".into(), host: "h".into(),
+            fingerprint: key.spki_fingerprint(), role: Role::Node, status: NodeStatus::Offline,
+            bound_at: now, last_seen: None, client_version: None, inventory_json: None,
+        }).unwrap();
+        store.insert_certificate(&Certificate {
+            serial: cert.serial.clone(), node_id: "screen".into(), role: Role::Node,
+            fingerprint: key.spki_fingerprint(), bundle_sent_at: Some(now),
+            not_before: cert.not_before, not_after: cert.not_after,
+            revoked_at: None, revoke_reason: None,
+        }).unwrap();
+        let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+        let dial = Dialer::new(server.local_addr.to_string(), "127.0.0.1", Arc::new(tls),
+            nova_link::Config::new("screen"));
+        let hello = |screen: bool| Hello {
+            node_id: "screen".into(), client_version: "1".into(), protocol_version: 1,
+            os: "linux".into(), child_nodes: vec![], protocol_minor: nova_proto::PROTOCOL_MINOR,
+            app: None, capabilities: screen.then(|| Capabilities {
+                screen: Some(nova_proto::Screen { width: 640, height: 480, ..Default::default() }),
+                ..Default::default()
+            }),
+        };
+        let (mut node, _) = dial.connect(&hello(true), Some(1)).await.unwrap();
+        let (stream, fake) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(stream);
+        server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+        let (reader, _writer) = tokio::io::split(fake);
+        let mut lines = BufReader::new(reader).lines();
+        send_turn(&mut control, "desktop-permission-reconnect", None).await;
+        let _: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let socket = tmp.path().join("state/brain/ipc/operator.sock");
+        let operator = tmp.path().join("state/operator.sock");
+        let open = |socket: std::path::PathBuf| tokio::spawn(async move {
+            desktop_call(&socket, json!({"id":1,"op":"desktop","action":"open",
+                "node":"screen"})).await
+        });
+        let answer = |operator: std::path::PathBuf, request_id| async move {
+            desktop_call(&operator, json!({"id":2,"op":"desktop","action":"answer",
+                "request_id":request_id,"accept":true})).await
+        };
+        async fn pending(control: &mut nova_link::Session) -> u64 {
+            loop {
+                if let Event::Message(e) = control.next().await.unwrap() {
+                    if let Message::ControlDesktopRequest(request) = e.message {
+                        return request.request_id;
+                    }
+                }
+            }
+        }
+        async fn acknowledge(node: &mut nova_link::Session) {
+            loop {
+                if let Event::Message(e) = node.next().await.unwrap() {
+                    if let Message::DesktopOpen(open) = e.message {
+                        node.send(&Envelope::new("open-ok", "screen", Some(e.id),
+                            Message::DesktopResult(nova_proto::DesktopResult {
+                                session: open.session, ok: true,
+                            }))).await.unwrap();
+                        return;
+                    }
+                }
+            }
+        }
+        let first = open(socket.clone());
+        let request = pending(&mut control).await;
+        assert_eq!(answer(operator.clone(), request).await["ok"], true);
+        acknowledge(&mut node).await;
+        let first = first.await.unwrap();
+        assert_eq!(first["ok"], true, "{first}");
+        let token = first["token"].as_str().unwrap();
+        let queued = desktop_call(&socket, json!({"id":11,"op":"desktop","action":"open",
+            "node":"screen"})).await;
+        let ticket = queued["ticket"].as_str().unwrap().to_owned();
+        let (headless, _) = dial.connect(&hello(false), Some(1)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(node.next().await, Err(_) | Ok(Event::Offline)) { break; }
+            }
+        }).await.unwrap();
+        let list = desktop_call(&operator, json!({"id":12,"op":"desktop","action":"list"})).await;
+        assert!(list["sessions"].as_array().unwrap().is_empty(), "{list}");
+        assert_eq!(list["queue"][0]["position"], 1, "{list}");
+        assert!(store.list_audit().unwrap().iter().any(|entry| entry.action == "desktop.close"
+            && serde_json::from_str::<Value>(&entry.params_json).unwrap()["reason"]
+                == "disconnected"));
+        let act = desktop_call(&operator, json!({"id":13,"op":"desktop","action":"act",
+            "node":"screen","token":token,"request":{"type":"desktop.type",
+            "payload":{"text":"stale"}}})).await;
+        assert_eq!(act["ok"], false, "{act}");
+        drop(node);
+        drop(headless);
+        while store.get_node("screen").unwrap().status != NodeStatus::Offline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (mut node, _) = dial.connect(&hello(true), Some(1)).await.unwrap();
+        let request = pending(&mut control).await;
+        assert_eq!(answer(operator.clone(), request).await["ok"], true);
+        acknowledge(&mut node).await;
+        let granted = desktop_call(&socket, json!({"id":14,"op":"desktop","action":"wait",
+            "ticket":ticket})).await;
+        assert_eq!(granted["ok"], true, "{granted}");
+        let list = desktop_call(&operator, json!({"id":15,"op":"desktop","action":"list"})).await;
+        assert_eq!(list["sessions"].as_array().unwrap().len(), 1, "{list}");
+        drop(node);
+        while store.get_node("screen").unwrap().status != NodeStatus::Offline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let list = desktop_call(&operator, json!({"id":3,"op":"desktop","action":"list"})).await;
+        assert!(list["sessions"].as_array().unwrap().is_empty());
+        let (mut node, _) = dial.connect(&hello(true), Some(1)).await.unwrap();
+        let second = open(socket.clone());
+        acknowledge(&mut node).await;
+        let second = second.await.unwrap();
+        assert_eq!(second["ok"], true, "{second}");
+        let queued = desktop_call(&operator, json!({"id":5,"op":"desktop","action":"open",
+            "node":"screen"})).await;
+        assert_eq!(queued["position"], 1);
+        let ticket = queued["ticket"].as_str().unwrap().to_owned();
+        drop(node);
+        while store.get_node("screen").unwrap().status != NodeStatus::Offline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let list = desktop_call(&operator, json!({"id":6,"op":"desktop","action":"list"})).await;
+        assert!(list["sessions"].as_array().unwrap().is_empty());
+        assert_eq!(list["queue"][0]["position"], 1);
+        let (headless, _) = dial.connect(&hello(false), Some(1)).await.unwrap();
+        while store.get_node("screen").unwrap().status != NodeStatus::Online {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let list = desktop_call(&operator, json!({"id":16,"op":"desktop","action":"list"})).await;
+        assert_eq!(list["queue"][0]["position"], 1, "{list}");
+        drop(headless);
+        while store.get_node("screen").unwrap().status != NodeStatus::Offline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(desktop_call(&operator, json!({"id":7,"op":"desktop","action":"stop",
+            "node":"screen"})).await["ok"], true);
+        let cancelled = desktop_call(&operator, json!({"id":8,"op":"desktop","action":"wait",
+            "ticket":ticket})).await;
+        assert_eq!(cancelled["error"]["code"], "cancelled", "{cancelled}");
+        let (node, _) = dial.connect(&hello(false), Some(1)).await.unwrap();
+        while store.get_node("screen").unwrap().status != NodeStatus::Online {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(node);
+        while store.get_node("screen").unwrap().status != NodeStatus::Offline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (mut node, _) = dial.connect(&hello(true), Some(1)).await.unwrap();
+        let third = open(socket.clone());
+        let request = pending(&mut control).await;
+        assert_eq!(answer(operator.clone(), request).await["ok"], true);
+        acknowledge(&mut node).await;
+        assert_eq!(third.await.unwrap()["ok"], true);
+        assert_eq!(desktop_call(&operator, json!({"id":4,"op":"desktop","action":"stop",
+            "node":"screen"})).await["ok"], true);
+        let fourth = open(socket.clone());
+        let request = pending(&mut control).await;
+        assert_eq!(answer(operator.clone(), request).await["ok"], true);
+        acknowledge(&mut node).await;
+        assert_eq!(fourth.await.unwrap()["ok"], true);
+        server.shutdown().await;
+    }).await.unwrap();
 }
 
 #[tokio::test]

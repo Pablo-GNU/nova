@@ -2577,10 +2577,14 @@ async fn connection(
         control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps, state_dir, schedule_wake, renewal_issuer, renewal_peer, trust, http_requests, #[cfg(unix)] desktop).await;
         return;
     }
+    #[cfg(unix)]
+    let has_screen = caps.as_ref().is_some_and(|caps| caps.screen.is_some());
     let replaced = Arc::new(Notify::new());
     let revoked = Arc::new(Notify::new());
     let (child_online, mut child_events) = mpsc::unbounded_channel();
     let (own, mut receiver) = {
+        #[cfg(unix)]
+        let Ok(mut desktop_guard) = desktop.lock() else { return };
         let Ok(mut guard) = shared.lock() else { return };
         if guard.1.contains_key(&id) {
             let children = match guard.0.list_nodes() {
@@ -2688,6 +2692,9 @@ async fn connection(
                 child_online,
             },
         );
+        drop(guard);
+        #[cfg(unix)]
+        super::desktop_ops::node_connected(&id, has_screen, &shared, &desktop, &mut desktop_guard);
         (own, receiver)
     };
     let mut heartbeat = session.heartbeat_interval().map(|interval| {
@@ -2931,6 +2938,10 @@ async fn connection(
     while let Ok(envelope) = receiver.try_recv() {
         unwritten.push(envelope);
     }
+    let replacement = {
+    #[cfg(unix)]
+    let mut desktop_guard = desktop.lock().ok();
+    let mut current_ended = false;
     let replacement = if let Ok(mut guard) = shared.lock() {
         let current = own.upgrade().is_some_and(|sender| {
             guard
@@ -2939,6 +2950,7 @@ async fn connection(
                 .is_some_and(|s| s.sender.same_channel(&sender))
         });
         if current {
+            current_ended = true;
             guard.1.remove(&id);
             match Runtime::new(&guard.0).node_offline(&id, reason, now()) {
                 Err(e) => eprintln!("node offline: {e}"),
@@ -2980,6 +2992,16 @@ async fn connection(
         }
     } else {
         None
+    };
+    #[cfg(unix)]
+    if current_ended {
+        if let Some(state) = desktop_guard.as_mut() {
+            super::desktop_ops::node_disconnected(&id, &shared, state);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = current_ended;
+    replacement
     };
     if let Some(sender) = replacement {
         forward_unwritten(&shared, &id, sender, unwritten).await;

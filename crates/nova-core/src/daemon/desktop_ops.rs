@@ -37,13 +37,14 @@ pub(crate) struct DesktopState {
     opening: std::collections::HashMap<u64, (u64, Option<nova_proto::DesktopCloseReason>)>,
     attention: std::collections::HashMap<u64, i64>,
     permissions: crate::services::desktop::Permissions,
+    last_screens: std::collections::HashMap<String, bool>,
     askers: std::collections::HashMap<u64, (String, String, bool)>,
     trusted_askers: std::collections::HashSet<String>,
 }
 
 impl Default for DesktopState {
     fn default() -> Self {
-        Self { tickets: Default::default(), shutdown: None, sessions: Default::default(), views: Default::default(), ack_timeout: std::time::Duration::from_secs(30), grant_timeout: std::time::Duration::from_secs(120), terminal_ttl: std::time::Duration::from_secs(300), waiters: Default::default(), opening: Default::default(), attention: Default::default(), permissions: Default::default(), askers: Default::default(), trusted_askers: Default::default() }
+        Self { tickets: Default::default(), shutdown: None, sessions: Default::default(), views: Default::default(), ack_timeout: std::time::Duration::from_secs(30), grant_timeout: std::time::Duration::from_secs(120), terminal_ttl: std::time::Duration::from_secs(300), waiters: Default::default(), opening: Default::default(), attention: Default::default(), permissions: Default::default(), last_screens: Default::default(), askers: Default::default(), trusted_askers: Default::default() }
     }
 }
 
@@ -972,6 +973,45 @@ async fn dispatch_desktop_close(shared: &Shared, node: &str, session_id: u64, re
     let mut subscriber = match (result.outcome, result.subscriber) { (Dispatch::Deliver(_), Some(rx)) => rx, _ => return Err("offline") };
     let received = tokio::select! { _ = shutdown.changed() => return Err("shutdown"), result = tokio::time::timeout(std::time::Duration::from_secs(30), subscriber.recv()) => result };
     match received { Ok(Some(envelope)) if matches!(envelope.message, Message::DesktopResult(ref result) if result.session == session && result.ok) => Ok(()), Err(_) => Err("timeout"), _ => Err("internal") }
+}
+
+pub(crate) fn node_connected(
+    node: &str, screen: bool, shared: &Shared, desktop: &Arc<Mutex<DesktopState>>,
+    state: &mut DesktopState,
+) {
+    node_disconnected(node, shared, state);
+    if state.last_screens.insert(node.into(), screen) == Some(true) && !screen {
+        state.permissions.revoke_node(node);
+    }
+    if screen {
+        state.sessions.promote_connected(node, std::time::Instant::now());
+        start_promotions(shared, desktop, state);
+    }
+}
+
+pub(crate) fn node_disconnected(node: &str, shared: &Shared, state: &mut DesktopState) {
+    use crate::services::desktop::Event;
+    let event = state.sessions.close_disconnected(node);
+    if let Some(Event::Closed { session_id, .. }) = &event {
+        if let Some((_, reason)) = state.opening.get_mut(session_id) {
+            *reason = Some(nova_proto::DesktopCloseReason::Done);
+        }
+        for slot in state.tickets.values_mut() {
+            if slot.grant_session == Some(*session_id) {
+                slot.state = TicketState::Cancelled;
+                slot.terminal_at.get_or_insert_with(std::time::Instant::now);
+                slot.notify.notify_waiters();
+            }
+        }
+        desktop_changed(shared, state);
+    }
+    if let Some(Event::Closed { session_id, .. }) = event {
+        let request = serde_json::json!({"actor":"core"});
+        let params = serde_json::json!({"session_id":session_id,"reason":"disconnected"});
+        if let Err(error) = audit_desktop(shared, &request, "close", Some(node), params) {
+            eprintln!("desktop disconnect audit: {error}");
+        }
+    }
 }
 
 pub(crate) fn desktop_stop(request: &Value, shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, shutdown: &watch::Receiver<bool>) -> Value {

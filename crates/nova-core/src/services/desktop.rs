@@ -318,6 +318,18 @@ impl DesktopSessions {
         self.promote(node, now);
         Ok(Event::Closed { node: node.into(), session_id, reason: CloseReason::Done })
     }
+    /// End an active session without disturbing pending requests or the offline queue.
+    pub fn close_disconnected(&mut self, node: &str) -> Option<Event> {
+        let Some(State::Active { id, .. }) = self.nodes.get(node) else { return None };
+        let session_id = *id;
+        self.nodes.remove(node);
+        Some(Event::Closed { node: node.into(), session_id, reason: CloseReason::Done })
+    }
+    pub fn promote_connected(&mut self, node: &str, now: Instant) {
+        if !self.nodes.contains_key(node) {
+            self.promote(node, now);
+        }
+    }
     /// A stop cancels pending confirmations as well as terminating active sessions.
     pub fn emergency_stop(&mut self, node: Option<&str>) -> Vec<Event> {
         let nodes: Vec<_> = self.nodes.keys().filter(|n| node.is_none_or(|target| n.as_str() == target)).cloned().collect();
