@@ -2,9 +2,23 @@
 use std::{
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixListener,
-    process::Command,
+    process::{Command, Output, Stdio},
+    sync::RwLock,
     time::{Duration, Instant},
 };
+
+static SPAWN_LOCK: RwLock<()> = RwLock::new(());
+
+fn output(command: &mut Command) -> Output {
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    let child = {
+        let _guard = SPAWN_LOCK.read().unwrap();
+        command.spawn().unwrap()
+    };
+    child.wait_with_output().unwrap()
+}
 
 fn run(events: &[&str], args: &[&str]) -> (std::process::Output, Option<serde_json::Value>) {
     let tmp = tempfile::tempdir().unwrap();
@@ -35,18 +49,17 @@ fn run(events: &[&str], args: &[&str]) -> (std::process::Output, Option<serde_js
         }
         Some(request)
     });
-    let output = Command::new("timeout")
-        .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
-        .arg(tmp.path())
-        .args(args)
-        .output()
-        .unwrap();
+    let output = output(
+        Command::new("timeout")
+            .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
+            .arg(tmp.path())
+            .args(args),
+    );
     (output, server.join().unwrap())
 }
 
 #[test]
 fn closed_stdout_exits_quietly() {
-    use std::process::Stdio;
     for (args, response) in [
         (
             vec!["inventory", "desk"],
@@ -71,15 +84,24 @@ fn closed_stdout_exits_quietly() {
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let listener = UnixListener::bind(tmp.path().join("operator.sock")).unwrap();
-        let mut child = Command::new("timeout")
-            .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
-            .arg(tmp.path())
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        drop(child.stdout.take());
+        // Prevent another fork from inheriting the reader before it is closed.
+        let writer = {
+            let _guard = SPAWN_LOCK.write().unwrap();
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            writer
+        };
+        let child = {
+            let _guard = SPAWN_LOCK.read().unwrap();
+            Command::new("timeout")
+                .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
+                .arg(tmp.path())
+                .args(&args)
+                .stdout(Stdio::from(writer))
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
         let (mut socket, _) = listener.accept().unwrap();
         let mut request = String::new();
         BufReader::new(&socket).read_line(&mut request).unwrap();
@@ -142,12 +164,12 @@ fn cleanup_missing_socket_and_file() {
         vec!["fs", "cat", "desk", "/"],
         vec!["fs", "put", "desk", file.to_str().unwrap(), "/"],
     ] {
-        let out = Command::new("timeout")
-            .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
-            .arg(tmp.path())
-            .args(args)
-            .output()
-            .unwrap();
+        let out = output(
+            Command::new("timeout")
+                .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
+                .arg(tmp.path())
+                .args(args),
+        );
         assert_eq!(out.status.code(), Some(1));
         assert!(out.stdout.is_empty());
         assert_eq!(
@@ -159,14 +181,14 @@ fn cleanup_missing_socket_and_file() {
         );
     }
     let missing = tmp.path().join("missing");
-    let out = Command::new("timeout")
-        .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
-        .arg(tmp.path())
-        .args(["fs", "put", "desk"])
-        .arg(&missing)
-        .arg("/")
-        .output()
-        .unwrap();
+    let out = output(
+        Command::new("timeout")
+            .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
+            .arg(tmp.path())
+            .args(["fs", "put", "desk"])
+            .arg(&missing)
+            .arg("/"),
+    );
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     assert_eq!(
@@ -327,12 +349,12 @@ fn fs_cat_chunks_empty_and_error() {
         requests
     });
     let invoke = || {
-        Command::new("timeout")
-            .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
-            .arg(tmp.path())
-            .args(["fs", "cat", "desk", "/file"])
-            .output()
-            .unwrap()
+        output(
+            Command::new("timeout")
+                .args(["20", env!("CARGO_BIN_EXE_nova"), "--state-dir"])
+                .arg(tmp.path())
+                .args(["fs", "cat", "desk", "/file"]),
+        )
     };
     let out = invoke();
     let mut expected = vec![0xff; 262144];
@@ -406,7 +428,7 @@ fn fs_put_chunks_empty_and_error() {
         if overwrite {
             command.arg("--overwrite");
         }
-        command.output().unwrap()
+        output(&mut command)
     };
     std::fs::write(&file, vec![7; 32769]).unwrap();
     let out = invoke(true);
