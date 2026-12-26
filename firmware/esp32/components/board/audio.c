@@ -12,10 +12,12 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "shared_i2c.h"
+#include "prelisten.h"
 #include "ui/audio_buf.h"
 #include "ui/audio_io_policy.h"
 
-#define CAPTURE_CAPACITY 32768u
+#define CAPTURE_CAPACITY 65536u
+#define PREROLL_CAPACITY 24000u
 #define PLAY_CAPACITY 65536u
 /* Four 5 ms descriptors bound the queued tail during cancellation. */
 #define AUDIO_BLOCK 80u
@@ -33,9 +35,11 @@ typedef struct {
 } audio_request;
 
 static audio_ring capture_ring;
+static prelisten_ring preroll;
 static audio_ring play_ring;
 static audio_playback playback;
 static int16_t *capture_storage;
+static int16_t *preroll_storage;
 static int16_t *play_storage;
 static QueueHandle_t commands;
 static SemaphoreHandle_t ready_signal;
@@ -46,6 +50,12 @@ static esp_timer_handle_t cancel_timer;
 static _Atomic int cancel_armed;
 static _Atomic int ready;
 static _Atomic int capturing;
+static _Atomic int preroll_enabled;
+static atomic_uint preroll_generation;
+static unsigned preroll_seen_generation;
+static atomic_uint capture_preroll;
+static atomic_uint preroll_copy_samples;
+static atomic_uint preroll_copy_us;
 static _Atomic int playing;
 static atomic_uint play_played;
 static _Atomic int play_result = AUDIO_PLAY_FINISHED;
@@ -149,6 +159,17 @@ static void close_device(audio_device *device)
     if (device->tx) (void)i2s_del_channel(device->tx);
 }
 
+static void sync_preroll_gate(void)
+{
+    unsigned generation = atomic_load(&preroll_generation);
+    if (generation != preroll_seen_generation || !atomic_load(&preroll_enabled)) {
+        if (preroll.count) {
+            prelisten_ring_clear(&preroll);
+        }
+        preroll_seen_generation = generation;
+    }
+}
+
 static esp_err_t process_command(audio_device *device, audio_command command)
 {
     if (command == AUDIO_CAPTURE_START || command == AUDIO_CAPTURE_PRELISTEN) {
@@ -156,12 +177,37 @@ static esp_err_t process_command(audio_device *device, audio_command command)
         if (!audio_ring_init(&capture_ring, capture_storage, CAPTURE_CAPACITY)) {
             return ESP_ERR_INVALID_STATE;
         }
+        sync_preroll_gate();
+        int64_t copy_started = esp_timer_get_time();
+        size_t copied = 0;
+        if (command == AUDIO_CAPTURE_PRELISTEN && preroll.count) {
+            size_t first = preroll.capacity - preroll.start;
+            if (first > preroll.count) {
+                first = preroll.count;
+            }
+            copied = audio_ring_write(&capture_ring, preroll.samples + preroll.start, first);
+            copied += audio_ring_write(&capture_ring, preroll.samples, preroll.count - first);
+        }
+        prelisten_ring_clear(&preroll);
+        int64_t elapsed = esp_timer_get_time() - copy_started;
+        uint32_t elapsed_us = elapsed > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed;
+        if (command == AUDIO_CAPTURE_PRELISTEN) {
+            atomic_store(&preroll_copy_samples, (unsigned)copied);
+            atomic_store(&preroll_copy_us, elapsed_us);
+        }
+        if (!prelisten_copy_ok(copied, elapsed_us)) {
+            atomic_store(&capture_preroll, 0);
+            return ESP_ERR_TIMEOUT;
+        }
+        atomic_store(&capture_preroll, (unsigned)copied);
         device->discard = command == AUDIO_CAPTURE_START ? 20 : 0;
         atomic_store(&capture_failed, 0);
         atomic_store(&level, 0);
         atomic_store(&capturing, 1);
     } else if (command == AUDIO_CAPTURE_STOP) {
         atomic_store(&capturing, 0);
+        atomic_store(&capture_preroll, 0);
+        prelisten_ring_clear(&preroll);
         atomic_store(&level, 0);
     } else if (command == AUDIO_PLAY_BEGIN) {
         if (atomic_load(&playing) || device->cancel_fade || atomic_load(&cancel_armed)) {
@@ -249,7 +295,16 @@ static esp_err_t capture_block(audio_device *device, int16_t *stereo, int16_t *m
         audio_stereo_to_mono(mono, stereo, AUDIO_BLOCK);
         tap(atomic_load(&audio_tap_context), mono, AUDIO_BLOCK);
     }
-    if (!atomic_load(&capturing)) return ESP_OK;
+    sync_preroll_gate();
+    if (!atomic_load(&capturing)) {
+        if (atomic_load(&preroll_enabled) && preroll.capacity) {
+            if (!tap) {
+                audio_stereo_to_mono(mono, stereo, AUDIO_BLOCK);
+            }
+            prelisten_ring_write(&preroll, mono, AUDIO_BLOCK);
+        }
+        return ESP_OK;
+    }
     if (device->discard) {
         device->discard--;
         return ESP_OK;
@@ -357,6 +412,8 @@ static void audio_task(void *arg)
         }
         atomic_store(&playing, 0);
         atomic_store(&capturing, 0);
+        atomic_store(&capture_preroll, 0);
+        prelisten_ring_clear(&preroll);
         atomic_store(&level, 0);
         cancel_guard_stop();
         close_device(&device);
@@ -370,8 +427,10 @@ static void audio_task(void *arg)
 static void release_resources(void)
 {
     free(capture_storage);
+    free(preroll_storage);
     free(play_storage);
     capture_storage = NULL;
+    preroll_storage = NULL;
     play_storage = NULL;
     if (commands) vQueueDelete(commands);
     if (ready_signal) vSemaphoreDelete(ready_signal);
@@ -393,6 +452,8 @@ esp_err_t audio_init(void)
                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     play_storage = heap_caps_malloc(PLAY_CAPACITY * sizeof *play_storage,
                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    preroll_storage = heap_caps_malloc(PREROLL_CAPACITY * sizeof *preroll_storage,
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     commands = xQueueCreate(4, sizeof(audio_request));
     ready_signal = xSemaphoreCreateBinary();
     command_signal = xSemaphoreCreateBinary();
@@ -408,6 +469,7 @@ esp_err_t audio_init(void)
         release_resources();
         return ESP_ERR_NO_MEM;
     }
+    prelisten_ring_init(&preroll, preroll_storage, preroll_storage ? PREROLL_CAPACITY : 0);
     if (!audio_ring_init(&capture_ring, capture_storage, CAPTURE_CAPACITY) ||
         !audio_ring_init(&play_ring, play_storage, PLAY_CAPACITY)) {
         release_resources();
@@ -451,6 +513,25 @@ static esp_err_t send_command(audio_command command)
     return result;
 }
 
+void audio_preroll_enable(int on)
+{
+    int enabled = !!on;
+    if (atomic_exchange(&preroll_enabled, enabled) && !enabled) {
+        atomic_fetch_add(&preroll_generation, 1);
+    }
+}
+
+size_t audio_capture_preroll(void)
+{
+    return atomic_load(&capture_preroll);
+}
+
+void audio_preroll_stats(unsigned *samples, unsigned *copy_us)
+{
+    *samples = atomic_load(&preroll_copy_samples);
+    *copy_us = atomic_load(&preroll_copy_us);
+}
+
 esp_err_t audio_capture_start(void)
 {
     return send_command(AUDIO_CAPTURE_START);
@@ -458,6 +539,8 @@ esp_err_t audio_capture_start(void)
 
 esp_err_t audio_capture_prelisten(void)
 {
+    atomic_store(&preroll_copy_samples, 0);
+    atomic_store(&preroll_copy_us, 0);
     return send_command(AUDIO_CAPTURE_PRELISTEN);
 }
 

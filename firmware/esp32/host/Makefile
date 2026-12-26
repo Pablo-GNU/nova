@@ -161,9 +161,13 @@ build/test_date_text: test_date_text.c ../components/ui/date_text.c ../component
 	mkdir -p build
 	$(CC) $(CFLAGS) -I../components/ui/include $(filter %.c,$^) -o $@
 
-build/test_prelisten: test_prelisten.c ../components/board/prelisten.c ../components/board/prelisten.h
+build/test_prelisten: test_prelisten.c ../components/board/prelisten.c ../components/board/prelisten.h ../components/ui/audio_buf.c ../components/ui/include/ui/audio_buf.h
 	mkdir -p build
-	$(CC) $(CFLAGS) -I../components/board $(filter %.c,$^) -o $@
+	$(CC) $(CFLAGS) -I../components/board -I../components/ui/include $(filter %.c,$^) -o $@
+
+build/test_nova_audio: test_nova_audio.c ../components/board/nova_audio.c ../components/board/prelisten.c ../components/ui/voice_play.c
+	mkdir -p build
+	$(CC) $(CFLAGS) -Istubs -I../components/board -I../components/ui/include $(INCLUDES) $^ -o $@
 
 build/test_speech_scroll: test_speech_scroll.c ../components/ui/speech_scroll.c ../components/ui/include/ui/speech_scroll.h
 	mkdir -p build
@@ -185,7 +189,8 @@ build/test_quiet: test_quiet.c ../components/nova/quiet.c ../components/nova/par
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) $(filter %.c,$^) -lm -o $@
 
-test: build/test_quiet_sync build/test_service_wants build/test_quiet build/test_speech_total build/test_speech_scroll build/test_prelisten build/test_wake_features build/test_wake_decide build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+test: build/test_nova_audio build/test_quiet_sync build/test_service_wants build/test_quiet build/test_speech_total build/test_speech_scroll build/test_prelisten build/test_wake_features build/test_wake_decide build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+	./build/test_nova_audio
 	./build/test_quiet_sync
 	./build/test_service_wants
 	./build/test_quiet

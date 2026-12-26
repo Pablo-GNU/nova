@@ -7,6 +7,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "audio.h"
 #include "clock.h"
 #include "crypto_lock.h"
 #include "esp_heap_caps.h"
@@ -497,11 +498,29 @@ static void service_task(void *arg)
         }
         if (atomic_exchange(&wake_requested, false) && connected_before_step && connected &&
             !pausing && atomic_load(&network_up) && !atomic_load(&pause_requested) &&
-            !atomic_load(&mute_requested) && nova_voice_status(voice)->state == NOVA_VOICE_IDLE &&
+            !atomic_load(&mute_requested) &&
+            nova_voice_status(voice)->state == NOVA_VOICE_IDLE &&
             !nova_voice_follow_waiting(voice) && nova_audio_idle()) {
-            if (nova_voice_start(voice) == 1) {
-                nova_audio_prelisten();
+            int started;
+            bool wake = false;
+            unsigned preroll_samples = 0;
+            unsigned copy_us = 0;
+            if (nova_link_accepted_minor(link) >= 16) {
+                wake = nova_audio_prelisten(true);
+                audio_preroll_stats(&preroll_samples, &copy_us);
+                started = wake ? nova_voice_start_wake(voice) : nova_voice_start(voice);
+                if (started != 1) {
+                    nova_audio_mic(0, 0);
+                }
+            } else {
+                started = nova_voice_start(voice);
+                if (started == 1) {
+                    (void)nova_audio_prelisten(false);
+                    audio_preroll_stats(&preroll_samples, &copy_us);
+                }
             }
+            ESP_LOGI("wake", "wake: preroll samples=%u copy_us=%u wake=%d", preroll_samples,
+                     copy_us, wake && started == 1);
         }
         if (!atomic_load(&pause_acknowledged)) {
             nova_audio_end end;

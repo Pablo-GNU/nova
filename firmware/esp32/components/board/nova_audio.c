@@ -26,7 +26,9 @@ static int stop_pending;
 static int16_t block[AUDIO_FRAME_SAMPLES];
 static size_t block_used;
 static prelisten_state prelisten;
-static int draining_prelisten;
+static size_t preroll_left;
+static int wake_prelisten;
+static int pending_nothing;
 static uint32_t speech_received;
 static uint32_t speech_stream;
 static int speech_ended;
@@ -125,21 +127,30 @@ esp_err_t nova_audio_init(void (*played)(void *, uint32_t, int), void *ctx)
     return ESP_OK;
 }
 
-void nova_audio_prelisten(void)
+bool nova_audio_prelisten(bool wake_allowed)
 {
     if (requested || capturing || stop_pending || !endpoint) {
-        return;
+        return false;
     }
+    preroll_left = 0;
+    wake_prelisten = 0;
+    pending_nothing = 0;
     if (audio_capture_prelisten() == ESP_OK) {
         capturing = 1;
+        preroll_left = audio_capture_preroll();
+        wake_prelisten = wake_allowed && prelisten_wake_ready(preroll_left);
         (void)prelisten_event(&prelisten, PRELISTEN_WAKE, now_ms(), 1);
     }
+    return wake_prelisten;
 }
 
 void nova_audio_mic(int on, uint32_t no_speech_ms)
 {
     prelisten_action action = prelisten_event(&prelisten,
         on ? PRELISTEN_ACCEPT : PRELISTEN_CANCEL, now_ms(), capture_healthy());
+    if (on) {
+        action = prelisten_resolve_adoption(action, wake_prelisten);
+    }
     requested = !!on;
     if (on) {
         listen_no_speech_ms = no_speech_ms;
@@ -147,16 +158,22 @@ void nova_audio_mic(int on, uint32_t no_speech_ms)
     if (on && action == PRELISTEN_ADOPT) {
         restart = 0;
         block_used = 0;
-        draining_prelisten = 1;
         nova_endpoint_start(endpoint, listen_no_speech_ms);
     } else if (on) {
-        draining_prelisten = 0;
-        restart = 1;
+        preroll_left = 0;
+        restart = action != PRELISTEN_END;
+        if (action == PRELISTEN_END) {
+            requested = 0;
+            pending_nothing = 1;
+            wake_prelisten = 0;
+        }
         if (capturing) {
             stop_pending = 1;
         }
     } else {
-        draining_prelisten = 0;
+        preroll_left = 0;
+        wake_prelisten = 0;
+        pending_nothing = 0;
         restart = 0;
         if (capturing) {
             stop_pending = 1;
@@ -179,8 +196,13 @@ int nova_audio_step(void (*samples)(void *, const int16_t *, size_t), nova_audio
         return -1;
     }
     *end = NOVA_AUDIO_END_NONE;
+    if (pending_nothing) {
+        pending_nothing = 0;
+        *end = NOVA_AUDIO_END_NOTHING;
+    }
     if (prelisten_event(&prelisten, PRELISTEN_POLL, now_ms(), capture_healthy()) ==
         PRELISTEN_STOP) {
+        preroll_left = 0;
         stop_pending = 1;
     }
     if (!requested && capturing && !prelisten.active) {
@@ -197,39 +219,60 @@ int nova_audio_step(void (*samples)(void *, const int16_t *, size_t), nova_audio
             stop_pending = 0;
         } else {
             requested = 0;
+            preroll_left = 0;
+            wake_prelisten = 0;
             *end = NOVA_AUDIO_END_FAILED;
             stop_capture();
         }
     }
     if (capturing && requested && !stop_pending && audio_capture_failed()) {
         requested = 0;
+        preroll_left = 0;
+        wake_prelisten = 0;
         stop_pending = 1;
         *end = NOVA_AUDIO_END_FAILED;
     }
     unsigned frames = 0;
-    while (capturing && requested && !stop_pending && (!draining_prelisten || frames < 8)) {
+    while (capturing && requested && !stop_pending && frames < 8) {
+        if (!wake_prelisten && preroll_left) {
+            size_t skip = preroll_left < AUDIO_FRAME_SAMPLES ? preroll_left : AUDIO_FRAME_SAMPLES;
+            size_t count = audio_capture_read(block, skip, 0);
+            preroll_left -= count;
+            frames++;
+            if (count < skip) {
+                break;
+            }
+            continue;
+        }
         size_t count = audio_capture_read(block + block_used, AUDIO_FRAME_SAMPLES - block_used, 0);
         block_used += count;
         if (block_used != AUDIO_FRAME_SAMPLES) {
-            draining_prelisten = 0;
             break;
         }
         frames++;
         samples(callback_ctx, block, AUDIO_FRAME_SAMPLES);
-        nova_endpoint_result result = nova_endpoint_feed(endpoint, block, AUDIO_FRAME_SAMPLES);
+        int live = prelisten_route_frame(&preroll_left, AUDIO_FRAME_SAMPLES);
+        nova_endpoint_result result = live ? nova_endpoint_feed(endpoint, block,
+            AUDIO_FRAME_SAMPLES) : NOVA_ENDPOINT_CONTINUE;
         block_used = 0;
         if (!requested) {
+            preroll_left = 0;
+            wake_prelisten = 0;
             stop_pending = 1;
             break;
         }
         if (result != NOVA_ENDPOINT_CONTINUE) {
             requested = 0;
+            preroll_left = 0;
+            wake_prelisten = 0;
             stop_pending = 1;
             *end = result == NOVA_ENDPOINT_HEARD ? NOVA_AUDIO_END_HEARD : NOVA_AUDIO_END_NOTHING;
             break;
         }
         if (audio_capture_failed()) {
             requested = 0;
+            preroll_left = 0;
+            wake_prelisten = 0;
             stop_pending = 1;
             *end = NOVA_AUDIO_END_FAILED;
             break;

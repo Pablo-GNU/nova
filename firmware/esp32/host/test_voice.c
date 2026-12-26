@@ -1185,6 +1185,7 @@ typedef struct {
     int capture_all;
     int mic;
     int track_streams;
+    int start_wake;
     int server_wait;
     int server_open;
     size_t count;
@@ -1282,6 +1283,11 @@ static int speaker_send(void *ctx, int type, const uint8_t *data, size_t len)
         fixture->events[fixture->events_len++] = 'D';
     }
     if (strstr(message, "control.listen.start")) {
+        const char *wake = strstr(message, "\"wake\"");
+        fixture->start_wake = wake != NULL;
+        if (wake) {
+            assert(strncmp(wake, "\"wake\":true", strlen("\"wake\":true")) == 0);
+        }
         if (fixture->track_streams) {
             assert(!fixture->server_open);
             fixture->server_wait = 1;
@@ -3049,8 +3055,10 @@ static void test_follow_boundary(void)
     assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
     assert(nova_voice_follow_waiting(voice));
     ++fake_ticks;
+    fixture.start_wake = 1;
     nova_voice_tick(voice);
     assert(nova_voice_status(voice)->state == NOVA_VOICE_LISTENING);
+    assert(!fixture.start_wake);
     assert(!nova_voice_follow_waiting(voice));
     assert(nova_voice_status(voice)->follow_up == 1);
     overlap_message(voice, overlap_accept);
@@ -3433,8 +3441,80 @@ static void test_random_follow_mute(void)
     nova_voice_free(voice);
 }
 
+static void test_wake_listen(void)
+{
+    static const char cancelled[] =
+        "{\"v\":1,\"id\":\"e\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.listen.end\",\"payload\":{\"stream_id\":9,"
+        "\"reason\":\"cancelled\"}}";
+    for (int thinking = 0; thinking < 2; thinking++) {
+        speaker_fixture fixture = {0};
+        nova_voice *voice = overlap_connected(&fixture);
+        nova_voice_follow_up(voice, 1);
+        assert(nova_voice_start_wake(voice) == 1);
+        nova_voice_tick(voice);
+        assert(fixture.start_wake);
+        overlap_message(voice, overlap_accept);
+        assert(fixture.mic);
+        if (thinking) {
+            nova_voice_end(voice, 1);
+            assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
+        }
+        overlap_message(voice, cancelled);
+        assert(!fixture.mic);
+        assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+        assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_NONE);
+        assert(!nova_voice_follow_waiting(voice));
+        fake_ticks += 1000;
+        nova_voice_tick(voice);
+        assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+        assert(nova_voice_start(voice) == 1);
+        nova_voice_tick(voice);
+        assert(!fixture.start_wake);
+        overlap_message(voice, overlap_accept);
+        nova_voice_end(voice, 1);
+        overlap_message(voice, cancelled);
+        assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+        assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_NONE);
+        nova_voice_free(voice);
+    }
+    speaker_fixture fixture = {0};
+    nova_voice *voice = overlap_connected(&fixture);
+    assert(nova_voice_start_wake(voice) == 1);
+    nova_voice_tick(voice);
+    overlap_message(voice, overlap_accept);
+    nova_voice_connected(voice, 0);
+    nova_voice_connected(voice, 1);
+    nova_voice_press(voice);
+    assert(!fixture.start_wake);
+    overlap_message(voice, overlap_accept);
+    nova_voice_end(voice, 1);
+    overlap_message(voice, cancelled);
+    assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
+    assert(nova_voice_status(voice)->reason == NOVA_VOICE_REASON_NONE);
+    nova_voice_free(voice);
+
+    speaker_fixture follow = {0};
+    voice = overlap_connected(&follow);
+    nova_voice_follow_up(voice, 1);
+    assert(nova_voice_start_wake(voice) == 1);
+    nova_voice_tick(voice);
+    assert(follow.start_wake);
+    overlap_message(voice, overlap_accept);
+    nova_voice_end(voice, 1);
+    finish_follow_reply(voice);
+    assert(nova_voice_follow_waiting(voice));
+    follow.start_wake = 1;
+    fake_ticks += 300;
+    nova_voice_tick(voice);
+    assert(nova_voice_status(voice)->follow_up);
+    assert(!follow.start_wake);
+    nova_voice_free(voice);
+}
+
 int main(void)
 {
+    test_wake_listen();
     test_external_start_no_effect();
     test_mute_during_work();
     test_follow_no_speech_or_failure();

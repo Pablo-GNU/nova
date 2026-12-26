@@ -20,6 +20,7 @@ int nova_build_style_get(char *, size_t, const nova_env_t *);
 int nova_build_style_set(char *, size_t, const nova_env_t *, nova_style);
 int nova_build_voice_set(char *, size_t, const nova_env_t *, bool);
 int nova_build_listen_start(char *, size_t, const nova_env_t *, uint32_t);
+int nova_build_listen_start_wake(char *, size_t, const nova_env_t *, uint32_t);
 int nova_build_listen_cancel(char *, size_t, const nova_env_t *, uint32_t);
 int nova_build_speak_cancel(char *, size_t, const nova_env_t *, uint32_t);
 int nova_build_speak_done(char *, size_t, const nova_env_t *, uint32_t);

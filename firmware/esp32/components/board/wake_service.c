@@ -128,11 +128,17 @@ static void wake_task(void *arg)
             }
             if (state.heard) {
                 state.heard = false;
-                state.detections++;
-                ESP_LOGI("wake", "wake: heard mean=%u", state.mean);
-                nova_service_wake();
+                if (!state.failed && nova_wake_gate_is_open(&gate)) {
+                    state.detections++;
+                    ESP_LOGI("wake", "wake: heard mean=%u", state.mean);
+                    nova_service_wake();
+                }
             }
         }
+        portENTER_CRITICAL(&facts_lock);
+        audio_preroll_enable(nova_wake_gate_is_open(&gate) && !state.failed &&
+                             nova_wake_gate(&facts, now));
+        portEXIT_CRITICAL(&facts_lock);
         if ((uint32_t)(now - last_report) >= REPORT_MS) {
             unsigned average = state.invokes ? (unsigned)(state.total_us / state.invokes) : 0;
             ESP_LOGI("wake", "wake: open=%d invokes=%u detections=%u lost=%u avg_us=%u "
@@ -195,5 +201,8 @@ void nova_wake_service_facts(const nova_wake_facts *next)
     }
     portENTER_CRITICAL(&facts_lock);
     facts = *next;
+    if (!nova_wake_gate(next, (uint32_t)(esp_timer_get_time() / 1000))) {
+        audio_preroll_enable(0);
+    }
     portEXIT_CRITICAL(&facts_lock);
 }

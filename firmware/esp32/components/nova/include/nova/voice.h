@@ -57,6 +57,8 @@ void nova_voice_free(nova_voice *voice);
 void nova_voice_connected(nova_voice *voice, int up);
 void nova_voice_press(nova_voice *voice);
 int nova_voice_start(nova_voice *voice);
+/* Call only when protocol 1.16 and contiguous wake pre-roll are available. */
+int nova_voice_start_wake(nova_voice *voice);
 void nova_voice_mute(nova_voice *voice, int on);
 void nova_voice_follow_up(nova_voice *voice, int on);
 int nova_voice_follow_waiting(const nova_voice *voice);

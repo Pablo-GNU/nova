@@ -153,9 +153,29 @@ int nova_build_voice_set(char *out, size_t cap, const nova_env_t *e, bool speak)
     writer_t w; if (begin(&w, out, cap, e, "control.voice.set")) return -1;
     raw(&w, speak ? "\"speak\":true" : "\"speak\":false"); return end(&w);
 }
-int nova_build_listen_start(char *out, size_t cap, const nova_env_t *e, uint32_t max_ms) {
-    writer_t w; if (begin(&w, out, cap, e, "control.listen.start")) return -1;
-    raw(&w, "\"format\":\"pcm16\",\"rate\":16000,\"channels\":1,\"max_ms\":"); number(&w, max_ms); return end(&w);
+static int listen_start(char *out, size_t cap, const nova_env_t *env, uint32_t max_ms,
+                        bool wake)
+{
+    writer_t writer;
+    if (begin(&writer, out, cap, env, "control.listen.start")) {
+        return -1;
+    }
+    raw(&writer, "\"format\":\"pcm16\",\"rate\":16000,\"channels\":1,\"max_ms\":");
+    number(&writer, max_ms);
+    if (wake) {
+        raw(&writer, ",\"wake\":true");
+    }
+    return end(&writer);
+}
+
+int nova_build_listen_start(char *out, size_t cap, const nova_env_t *env, uint32_t max_ms)
+{
+    return listen_start(out, cap, env, max_ms, false);
+}
+
+int nova_build_listen_start_wake(char *out, size_t cap, const nova_env_t *env, uint32_t max_ms)
+{
+    return listen_start(out, cap, env, max_ms, true);
 }
 static int stream_message(char *out, size_t cap, const nova_env_t *e, uint32_t id, const char *type) {
     writer_t w; if (begin(&w, out, cap, e, type)) return -1;
