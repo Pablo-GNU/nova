@@ -47,22 +47,43 @@ async fn reconnect_enriches_cached_sparse_waiting_question() {
         let listener = tokio::net::UnixListener::bind(dir.path().join("server.sock")).unwrap();
         let (baseline_tx, baseline_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let (r, mut watcher) = socket.into_split();
-            let mut lines = BufReader::new(r).lines();
-            lines.next_line().await.unwrap().unwrap();
-            watcher.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
-            lines.next_line().await.unwrap().unwrap();
-            let (socket, _) = listener.accept().await.unwrap();
-            let (r, mut bridge) = socket.into_split();
-            let mut bridge_lines = BufReader::new(r).lines();
-            bridge_lines.next_line().await.unwrap().unwrap();
-            bridge.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
-            assert_eq!(serde_json::from_str::<Value>(&bridge_lines.next_line().await.unwrap().unwrap()).unwrap()["type"], "attach");
-            bridge.write_all(format!("{}\n", json!({"type":"snapshot","session":"s","messages":[],"state":"waiting","questions":[{"id":"q","method":"select"}]})).as_bytes()).await.unwrap();
-            assert_eq!(serde_json::from_str::<Value>(&bridge_lines.next_line().await.unwrap().unwrap()).unwrap()["type"], "list");
-            let list = json!({"type":"sessions","sessions":[{"id":"s","title":"Session","cwd":"/tmp","state":"waiting","since":1}]}).to_string() + "\n";
-            bridge.write_all(list.as_bytes()).await.unwrap();
+            // The watcher and the explicit session read connect independently.
+            let list = json!({"type":"sessions","sessions":[
+                {"id":"s","title":"Session","cwd":"/tmp","state":"waiting","since":1}
+            ]}).to_string() + "\n";
+            let mut watcher = None;
+            let mut bridge = None;
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (r, mut write) = socket.into_split();
+                let mut lines = BufReader::new(r).lines();
+                lines.next_line().await.unwrap().unwrap();
+                write.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+                let request: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                match request["type"].as_str() {
+                    Some("list") => {
+                        assert!(watcher.is_none(), "duplicate watcher");
+                        watcher = Some(write);
+                    }
+                    Some("attach") => {
+                        assert!(bridge.is_none(), "duplicate bridge");
+                        assert_eq!(request["session"], "s");
+                        let snapshot = json!({"type":"snapshot","session":"s","messages":[],
+                            "state":"waiting","questions":[{"id":"q","method":"select"}]});
+                        write.write_all(format!("{snapshot}\n").as_bytes()).await.unwrap();
+                        let request: Value = serde_json::from_str(
+                            &lines.next_line().await.unwrap().unwrap()
+                        ).unwrap();
+                        assert_eq!(request["type"], "list");
+                        write.write_all(list.as_bytes()).await.unwrap();
+                        bridge = Some((write, lines));
+                    }
+                    other => panic!("unexpected first request: {other:?}"),
+                }
+            }
+            let mut watcher = watcher.expect("watcher list");
+            let (mut bridge, mut bridge_lines) = bridge.expect("bridge attach and list");
             baseline_rx.await.unwrap();
             watcher.write_all(list.as_bytes()).await.unwrap();
             assert_eq!(serde_json::from_str::<Value>(&bridge_lines.next_line().await.unwrap().unwrap()).unwrap()["type"], "list");
