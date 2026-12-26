@@ -1,7 +1,9 @@
 //! Durable, authenticated CA rotation links.
 
+use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use nova_pki::{cert_validity, verify_offer, PkiKey, TrustOffer};
 use serde::{Deserialize, Serialize};
@@ -47,39 +49,80 @@ fn decode(link: &Link) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     Some((unhex(&link.from).ok()?, unhex(&link.to).ok()?, unhex(&link.signature).ok()?))
 }
 
-fn verified_links(dir: &Path, key: &PkiKey) -> Result<(Vec<Link>, bool), TrustError> {
+#[derive(Debug)]
+pub(crate) enum ReadFailure {
+    Storage,
+    Damaged,
+}
+
+pub(crate) enum TrustRead {
+    Current(Vec<Vec<u8>>),
+    Unavailable(ReadFailure),
+}
+
+fn damage_cache() -> &'static Mutex<HashMap<PathBuf, String>> {
+    static REPORTED: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    REPORTED.get_or_init(Default::default)
+}
+
+fn clear_damage(dir: &Path) {
+    damage_cache().lock().unwrap_or_else(|error| error.into_inner()).remove(dir);
+}
+
+fn report_damage(dir: &Path, raw: &[u8], kind: &str) {
+    let mut reported = damage_cache().lock().unwrap_or_else(|error| error.into_inner());
+    let metadata = if kind == "oversized" {
+        std::fs::metadata(dir.join(FILE)).ok().map(|value| (value.len(), value.modified().ok()))
+    } else {
+        None
+    };
+    let fingerprint = format!("{kind}:{}:{metadata:?}", nova_pki::sha384_hex(raw));
+    if reported.get(dir) != Some(&fingerprint) {
+        reported.insert(dir.to_owned(), fingerprint);
+        eprintln!("trust file damaged: {kind}");
+    }
+}
+
+fn verified_links(
+    dir: &Path, key: &PkiKey, bound_ca: &[u8],
+) -> Result<(Vec<Link>, bool), ReadFailure> {
     let file = match std::fs::File::open(dir.join(FILE)) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            clear_damage(dir);
+            return Ok((Vec::new(), false));
+        }
         Err(error) => {
             eprintln!("trust read failed: {:?}", error.kind());
-            return Err(TrustError::Storage);
+            return Err(ReadFailure::Storage);
         }
     };
     let mut raw = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut raw).map_err(|error| {
         eprintln!("trust read failed: {:?}", error.kind());
-        TrustError::Storage
+        ReadFailure::Storage
     })?;
     if raw.len() as u64 > MAX_BYTES {
-        eprintln!("trust read failed: oversized");
-        return Err(TrustError::Storage);
+        report_damage(dir, &raw, "oversized");
+        return Err(ReadFailure::Damaged);
     }
     let Ok(file) = serde_json::from_slice::<TrustFile>(&raw) else {
-        eprintln!("ignoring invalid trust.json");
-        return Ok((Vec::new(), false));
+        report_damage(dir, &raw, "malformed");
+        return Err(ReadFailure::Damaged);
     };
     if file.version != 1 || file.links.len() > MAX_LINKS {
-        eprintln!("ignoring invalid trust.json");
-        return Ok((Vec::new(), false));
+        report_damage(dir, &raw, "version or link limit");
+        return Err(ReadFailure::Damaged);
+    }
+    if file.links.is_empty() {
+        report_damage(dir, &raw, "empty");
+        return Err(ReadFailure::Damaged);
     }
     let sealed = unhex(&file.seal)
         .is_ok_and(|sig| key.verify_message(&seal_message(&file.links), &sig));
-    if !sealed {
-        eprintln!("ignoring invalid trust.json seal");
-    }
     let mut invalid = false;
-    let links = file.links.into_iter().filter(|link| {
+    let has_links = !file.links.is_empty();
+    let links: Vec<Link> = file.links.into_iter().filter(|link| {
         let valid = (|| {
             let (from, to, signature) = decode(link)?;
             let start = cert_validity(&from).ok()?.0.max(cert_validity(&to).ok()?.0);
@@ -91,7 +134,19 @@ fn verified_links(dir: &Path, key: &PkiKey) -> Result<(Vec<Link>, bool), TrustEr
         valid
     }).collect();
     if invalid {
-        eprintln!("ignoring invalid trust.json links");
+        report_damage(dir, &raw, "invalid link");
+        return Err(ReadFailure::Damaged);
+    }
+    if !links.iter().any(|link| decode(link).is_some_and(|(from, to, _)| {
+        from == bound_ca || (sealed && to == bound_ca)
+    })) {
+        report_damage(dir, &raw, "unrelated");
+        return Err(ReadFailure::Damaged);
+    }
+    if !sealed && has_links {
+        report_damage(dir, &raw, "invalid seal");
+    } else {
+        clear_damage(dir);
     }
     Ok((links, sealed))
 }
@@ -115,7 +170,7 @@ fn reachable(bound_ca: &[u8], links: &[Link], now: i64, reverse: bool) -> Vec<Ve
             break;
         }
     }
-    cas.retain(|ca| ca == bound_ca || cert_validity(ca)
+    cas.retain(|ca| cert_validity(ca)
         .is_ok_and(|(start, end)| start <= now && now <= end));
     cas
 }
@@ -124,8 +179,26 @@ fn reachable(bound_ca: &[u8], links: &[Link], now: i64, reverse: bool) -> Vec<Ve
 pub fn trusted_cas(
     dir: &Path, key: &PkiKey, bound_ca: &[u8], now: i64,
 ) -> Result<Vec<Vec<u8>>, TrustError> {
-    let (links, sealed) = verified_links(dir, key)?;
+    trusted_cas_for_dial(dir, key, bound_ca, now).map_err(|_| TrustError::Storage)
+}
+
+pub(crate) fn trusted_cas_for_dial(
+    dir: &Path, key: &PkiKey, bound_ca: &[u8], now: i64,
+) -> Result<Vec<Vec<u8>>, ReadFailure> {
+    let (links, sealed) = verified_links(dir, key, bound_ca)?;
     Ok(reachable(bound_ca, &links, now, sealed))
+}
+
+pub(crate) fn read_trust(
+    dir: &Path, key: &PkiKey, bound_ca: &[u8], now: i64, running: bool,
+) -> TrustRead {
+    match verified_links(dir, key, bound_ca) {
+        Ok((links, false)) if running && !links.is_empty() => {
+            TrustRead::Unavailable(ReadFailure::Damaged)
+        }
+        Ok((links, sealed)) => TrustRead::Current(reachable(bound_ca, &links, now, sealed)),
+        Err(error) => TrustRead::Unavailable(error),
+    }
 }
 
 /// Authenticate and atomically persist a successor offer.
@@ -146,7 +219,11 @@ pub fn accept_trust_offer(
         TrustError::Storage
     })?;
     let _gate = crate::client::gate(&lock);
-    let (mut links, sealed) = verified_links(dir, key)?;
+    let (mut links, sealed) = match verified_links(dir, key, bound_ca) {
+        Ok(result) => result,
+        Err(ReadFailure::Damaged) => (Vec::new(), false),
+        Err(ReadFailure::Storage) => return Err(TrustError::Storage),
+    };
     let trusted = reachable(bound_ca, &links, now, sealed);
     if !sealed {
         links.retain(|link| decode(link).is_some_and(|(from, to, _)| {
@@ -194,5 +271,6 @@ pub fn accept_trust_offer(
         }
         TrustError::Storage
     })?;
+    clear_damage(dir);
     Ok(fingerprint)
 }

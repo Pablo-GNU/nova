@@ -107,13 +107,13 @@ async fn settings_barrier(
 }
 
 #[cfg(unix)]
-async fn successor_reconnect(unreadable: bool, startup: bool) {
+async fn successor_reconnect(unreadable: bool, startup: bool, damaged: bool) {
     use std::os::unix::fs::PermissionsExt;
     if (unreadable || startup) && rustix::process::geteuid().is_root() {
         eprintln!("skipping unreadable trust test as root");
         return;
     }
-    let f = Fixture::with_age(0).await;
+    let f = Fixture::with_age(1).await;
     let next = nova_pki::Ca::generate_next(now(), &f.ca).unwrap();
     let offer = f.ca.sign_offer(next.cert_der()).unwrap();
     let key = nova_pki::PkiKey::generate().unwrap();
@@ -125,6 +125,7 @@ async fn successor_reconnect(unreadable: bool, startup: bool) {
         Arc::new(|_| CertStatus::Valid), Arc::new(now),
     );
     let path = f.dir.path().join("trust.json");
+    let startup_serial = startup.then(|| f.stage());
     if startup {
         let identity = f.client.bound_credentials().unwrap().unwrap().key;
         nova_pair::accept_trust_offer(
@@ -134,6 +135,9 @@ async fn successor_reconnect(unreadable: bool, startup: bool) {
     }
     let client = Arc::new(nova_control_core::ControlClient::connect(f.dir.path()).await.unwrap());
     let mut session = f.accept().await;
+    if let Some(serial) = &startup_serial {
+        assert_eq!(session.peer().unwrap().serial.as_deref(), Some(serial.as_str()));
+    }
     session.serve_hello(&HelloPolicy::default()).await.unwrap();
     if startup {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -146,35 +150,58 @@ async fn successor_reconnect(unreadable: bool, startup: bool) {
     let mut session = acceptor.accept(socket).await.expect("successor must be trusted");
     session.serve_hello(&HelloPolicy::default()).await.unwrap();
     settings_barrier(client.clone(), &mut session).await;
-    if unreadable {
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
-        drop(session);
-        let (socket, _) = tokio::time::timeout(Duration::from_secs(8), f.listener.accept())
-            .await.unwrap().unwrap();
-        let result = acceptor.accept(socket).await;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let mut session = result.expect("previous successor trust must survive a read error");
-        session.serve_hello(&HelloPolicy::default()).await.unwrap();
-        settings_barrier(client, &mut session).await;
+    if unreadable || damaged {
+        let serial = f.stage();
+        let cases = if unreadable {
+            vec![Vec::new()]
+        } else {
+            vec![b"invalid trust".to_vec(), br#"{"version":2,"links":[]}"#.to_vec(),
+                vec![b' '; 256 * 1024 + 1]]
+        };
+        for value in cases {
+            if unreadable {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+            } else {
+                std::fs::write(&path, value).unwrap();
+            }
+            drop(session);
+            let (socket, _) = tokio::time::timeout(Duration::from_secs(8), f.listener.accept())
+                .await.unwrap().unwrap();
+            let result = acceptor.accept(socket).await;
+            if unreadable {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            session = result.expect("previous successor trust must survive damaged trust");
+            assert_eq!(session.peer().unwrap().serial.as_deref(), Some(serial.as_str()));
+            session.serve_hello(&HelloPolicy::default()).await.unwrap();
+            settings_barrier(client.clone(), &mut session).await;
+            assert!(!f.dir.path().join("renewal.json").exists());
+        }
     }
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn running_control_reconnects_to_successor() {
-    successor_reconnect(false, false).await;
+    successor_reconnect(false, false, false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn running_control_keeps_successor_on_trust_read_error() {
-    successor_reconnect(true, false).await;
+    successor_reconnect(true, false, false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn control_retries_unreadable_trust_after_startup() {
-    successor_reconnect(false, true).await;
+    successor_reconnect(false, true, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn running_control_keeps_successor_on_damaged_trust() {
+    successor_reconnect(false, false, true).await;
 }
 
 #[tokio::test]

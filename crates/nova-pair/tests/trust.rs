@@ -178,6 +178,63 @@ fn unsigned_reverse_link_cannot_add_attacker() {
     ));
 }
 
+#[test]
+fn damaged_store_recovers_only_after_verified_offer() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = now();
+    let a = Ca::generate(t - 86400).unwrap();
+    let b = Ca::generate_next(t, &a).unwrap();
+    let signed = a.sign_offer(b.cert_der()).unwrap();
+    let mut invalid = signed.signature.clone();
+    invalid[0] ^= 1;
+    let path = dir.path().join("trust.json");
+    for damaged in [
+        b"not json".to_vec(),
+        br#"{"version":2,"links":[],"seal":""}"#.to_vec(),
+        br#"{"version":1,"links":[],"seal":""}"#.to_vec(),
+        vec![b' '; 256 * 1024 + 1],
+    ] {
+        std::fs::write(&path, &damaged).unwrap();
+        assert!(nova_pair::trusted_cas(dir.path(), key(), a.cert_der(), t).is_err());
+        assert!(matches!(
+            accept_trust_offer(dir.path(), a.cert_der(), &signed.next_ca, &invalid, t),
+            Err(TrustError::Invalid)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        accept_trust_offer(dir.path(), a.cert_der(), &signed.next_ca, &signed.signature, t)
+            .unwrap();
+        assert_eq!(trusted_cas(dir.path(), b.cert_der(), t), vec![b.cert_der(), a.cert_der()]);
+    }
+}
+
+#[test]
+fn damaged_store_logs_once_per_change() {
+    const CHILD: &str = "NOVA_TEST_TRUST_DAMAGE_LOG";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "damaged_store_logs_once_per_change", "--nocapture"])
+            .env(CHILD, "1")
+            .output().unwrap();
+        assert!(output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.matches("trust file damaged:").count(), 3, "{stderr}");
+        assert!(!stderr.contains("/tmp/"));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::generate(now() - 86400).unwrap();
+    let path = dir.path().join("trust.json");
+    for value in [b"bad".as_slice(), b"bad", b"bad", b"worse", b"worse"] {
+        std::fs::write(&path, value).unwrap();
+        let _ = nova_pair::trusted_cas(dir.path(), key(), ca.cert_der(), now());
+    }
+    let next = Ca::generate_next(now(), &ca).unwrap();
+    offer(dir.path(), &ca, &ca, &next, now());
+    let _ = nova_pair::trusted_cas(dir.path(), key(), ca.cert_der(), now());
+    std::fs::write(&path, b"bad").unwrap();
+    let _ = nova_pair::trusted_cas(dir.path(), key(), ca.cert_der(), now());
+}
+
 #[cfg(unix)]
 #[test]
 fn trust_storage_logs_error_kinds_without_paths() {
@@ -216,10 +273,10 @@ fn corrupt_or_unrelated_links_do_not_add_trust() {
         let first = if &value[..1] == "0" { "1" } else { "0" };
         changed["links"][0][field] = format!("{}{}", first, &value[1..]).into();
         std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
-        assert_eq!(trusted_cas(dir.path(), a.cert_der(), t), vec![a.cert_der().to_vec()]);
+        assert!(nova_pair::trusted_cas(dir.path(), key(), a.cert_der(), t).is_err());
     }
     std::fs::write(&path, &original[..original.len() / 2]).unwrap();
-    assert_eq!(trusted_cas(dir.path(), a.cert_der(), t), vec![a.cert_der().to_vec()]);
+    assert!(nova_pair::trusted_cas(dir.path(), key(), a.cert_der(), t).is_err());
     std::fs::write(&path, vec![b' '; 256 * 1024 + 1]).unwrap();
     assert!(matches!(
         nova_pair::trusted_cas(dir.path(), key(), a.cert_der(), t),
@@ -231,5 +288,5 @@ fn corrupt_or_unrelated_links_do_not_add_trust() {
         "signature":nova_pair::hex(&xy.signature)
     }]});
     std::fs::write(&path, serde_json::to_vec(&unrelated).unwrap()).unwrap();
-    assert_eq!(trusted_cas(dir.path(), a.cert_der(), t), vec![a.cert_der().to_vec()]);
+    assert!(nova_pair::trusted_cas(dir.path(), key(), a.cert_der(), t).is_err());
 }

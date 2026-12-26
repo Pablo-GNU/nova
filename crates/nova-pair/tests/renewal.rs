@@ -17,6 +17,11 @@ fn now() -> i64 {
         .unwrap()
         .as_secs() as i64
 }
+fn make_renewer(client: PairingClient) -> nova_pair::renewal::Renewer {
+    let credentials = client.bound_credentials().unwrap().unwrap();
+    nova_pair::renewal::Renewer::new(client, &credentials)
+}
+
 fn open(path: &Path) -> PairingClient {
     PairingClient::open(
         path,
@@ -144,6 +149,189 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn damaged_trust_uses_bound_ca_at_start_and_retries_on_dial() {
+    let f = Fixture::new(now() - 3600).await;
+    let next = Ca::generate_next(now(), &f.ca).unwrap();
+    let offer = f.ca.sign_offer(next.cert_der()).unwrap();
+    let key = f.client.bound_credentials().unwrap().unwrap().key;
+    nova_pair::accept_trust_offer(
+        f.dir.path(), &key, f.ca.cert_der(), &offer.next_ca, &offer.signature, now(),
+    ).unwrap();
+    let path = f.dir.path().join("trust.json");
+    let valid = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"damaged").unwrap();
+    let initial = f.client.bound_credentials().unwrap().unwrap();
+    assert_eq!(initial.ca_certs, vec![f.ca.cert_der().to_vec()]);
+    assert_eq!(f.client.dial_credentials().unwrap().unwrap().credentials.ca_certs,
+        vec![f.ca.cert_der().to_vec()]);
+    let renewer = make_renewer(f.client.clone());
+    assert!(matches!(renewer.dial(), Ok(Some(_))));
+    std::fs::write(&path, &valid).unwrap();
+    let dial = f.client.dial_credentials().unwrap().unwrap();
+    assert_eq!(dial.credentials.ca_certs, vec![f.ca.cert_der(), next.cert_der()]);
+}
+
+#[tokio::test]
+async fn unavailable_trust_does_not_cross_identity_reset() {
+    let f = Fixture::new(now() - 3600).await;
+    let next = Ca::generate_next(now(), &f.ca).unwrap();
+    let offer = f.ca.sign_offer(next.cert_der()).unwrap();
+    let key = f.client.bound_credentials().unwrap().unwrap().key;
+    nova_pair::accept_trust_offer(
+        f.dir.path(), &key, f.ca.cert_der(), &offer.next_ca, &offer.signature, now(),
+    ).unwrap();
+    let renewer = make_renewer(f.client.clone());
+    f.client.reset().unwrap();
+    let listener = f.client.start(Arc::new(Mdns), "127.0.0.1:0".parse().unwrap())
+        .await.unwrap();
+    let mut contact = connect(&listener.endpoint.to_string(), None).await.unwrap();
+    let csr = contact.fetch_csr().await.unwrap();
+    let cert = f.ca.issue_client(&csr, "node", App::Client.role(), now()).unwrap();
+    let bundle = Bundle {
+        node_id: "node".into(), role: "node".into(), nonce: contact.hello.nonce.clone(),
+        core_addrs: vec!["x:1".into()], ca_cert: hex(f.ca.cert_der()),
+        client_cert: hex(&cert.der),
+    };
+    contact.send_bundle(&bundle.sign(&f.ca).unwrap()).await.unwrap();
+    listener.wait().await;
+    std::fs::create_dir(f.dir.path().join("trust.json")).unwrap();
+    let dial = renewer.dial().unwrap().unwrap();
+    assert_eq!(dial.credentials.ca_certs.len(), 1);
+    assert_eq!(dial.credentials.ca_certs[0], f.ca.cert_der());
+}
+
+#[tokio::test]
+async fn current_trust_removal_overrides_previous_anchors() {
+    let f = Fixture::new(now() - 3600).await;
+    let next = Ca::generate_next(now(), &f.ca).unwrap();
+    let offer = f.ca.sign_offer(next.cert_der()).unwrap();
+    let key = f.client.bound_credentials().unwrap().unwrap().key;
+    nova_pair::accept_trust_offer(
+        f.dir.path(), &key, f.ca.cert_der(), &offer.next_ca, &offer.signature, now(),
+    ).unwrap();
+    let mut renewer = make_renewer(f.client.clone());
+    assert!(renewer.dial().unwrap().unwrap().credentials.ca_certs.contains(&offer.next_ca));
+    std::fs::remove_file(f.dir.path().join("trust.json")).unwrap();
+    assert!(renewer.poll(12, now()).unwrap().is_none());
+    std::fs::write(f.dir.path().join("trust.json"), b"damaged").unwrap();
+    let actual = renewer.dial().unwrap().unwrap().credentials.ca_certs;
+    assert_eq!(actual.len(), 1);
+    assert_eq!(actual[0], f.ca.cert_der());
+}
+
+#[tokio::test]
+async fn removed_authority_cannot_promote_pending_renewal() {
+    let f = Fixture::new(now() - 3600).await;
+    let next = Ca::generate_next(now(), &f.ca).unwrap();
+    let offer = f.ca.sign_offer(next.cert_der()).unwrap();
+    let key = f.client.bound_credentials().unwrap().unwrap().key;
+    nova_pair::accept_trust_offer(
+        f.dir.path(), &key, f.ca.cert_der(), &offer.next_ca, &offer.signature, now(),
+    ).unwrap();
+    let request = f.client.renewal_request().unwrap();
+    let bundle = f.bundle(&request, &next, &request.csr, "node", "node", now());
+    f.client.store_renewal(&bundle.sign(&next).unwrap(), &request.nonce).unwrap();
+    let mut renewer = make_renewer(f.client.clone());
+    let token = renewer.dial().unwrap().unwrap().pending.unwrap();
+    let bound = f.read("bound.json");
+    let pending = f.read("renewal.json");
+    std::fs::remove_file(f.dir.path().join("trust.json")).unwrap();
+    assert!(!renewer.accepted(Some(&token)).unwrap());
+    assert_eq!(f.read("bound.json"), bound);
+    assert_eq!(f.read("renewal.json"), pending);
+    std::fs::write(f.dir.path().join("trust.json"), b"damaged").unwrap();
+    let dial = renewer.dial().unwrap().unwrap();
+    assert!(dial.pending.is_none());
+    assert_eq!(dial.credentials.ca_certs.len(), 1);
+    assert_eq!(dial.credentials.ca_certs[0], f.ca.cert_der());
+}
+
+#[tokio::test]
+async fn startup_damage_preserves_caller_credentials() {
+    let f = Fixture::new(now() - 3600).await;
+    let next = Ca::generate_next(now(), &f.ca).unwrap();
+    let offer = f.ca.sign_offer(next.cert_der()).unwrap();
+    let key = f.client.bound_credentials().unwrap().unwrap().key;
+    nova_pair::accept_trust_offer(
+        f.dir.path(), &key, f.ca.cert_der(), &offer.next_ca, &offer.signature, now(),
+    ).unwrap();
+    let loaded = f.client.bound_credentials().unwrap().unwrap();
+    std::fs::write(f.dir.path().join("trust.json"), b"damaged").unwrap();
+    let renewer = nova_pair::renewal::Renewer::new(f.client.clone(), &loaded);
+    assert_eq!(renewer.dial().unwrap().unwrap().credentials.ca_certs, loaded.ca_certs);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pending_bound_ca_renewal_survives_damaged_trust() {
+    use std::os::unix::fs::PermissionsExt;
+    for unreadable in [false, true] {
+        if unreadable && rustix::process::geteuid().is_root() { continue; }
+        let f = Fixture::new(now() - 3600).await;
+        let next = Ca::generate_next(now(), &f.ca).unwrap();
+        let offer = f.ca.sign_offer(next.cert_der()).unwrap();
+        let key = f.client.bound_credentials().unwrap().unwrap().key;
+        nova_pair::accept_trust_offer(
+            f.dir.path(), &key, f.ca.cert_der(), &offer.next_ca, &offer.signature, now(),
+        ).unwrap();
+        let cert = f.stage();
+        let renewer = make_renewer(f.client.clone());
+        let path = f.dir.path().join("trust.json");
+        if unreadable {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+        } else {
+            std::fs::write(&path, b"damaged").unwrap();
+        }
+        let restarted = open(f.dir.path()).dial_credentials().unwrap().unwrap();
+        assert_eq!(restarted.credentials.client_cert_chain, vec![cert.clone()]);
+        assert_eq!(restarted.credentials.ca_certs, vec![f.ca.cert_der().to_vec()]);
+        let selected = renewer.dial().unwrap().expect("pending renewal must be dialed");
+        assert_eq!(selected.credentials.client_cert_chain, vec![cert.clone()]);
+        assert!(selected.credentials.ca_certs.contains(&next.cert_der().to_vec()));
+        assert!(f.client.promote_renewal(&selected.pending.unwrap()).unwrap());
+        if unreadable {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(f.client.bound_credentials().unwrap().unwrap().client_cert_chain, vec![cert]);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bound_ca_renewal_survives_unreadable_trust() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let f = Fixture::new(now() - 3600).await;
+    let next = Ca::generate_next(now(), &f.ca).unwrap();
+    let offer = f.ca.sign_offer(next.cert_der()).unwrap();
+    let key = f.client.bound_credentials().unwrap().unwrap().key;
+    nova_pair::accept_trust_offer(
+        f.dir.path(), &key, f.ca.cert_der(), &offer.next_ca, &offer.signature, now(),
+    ).unwrap();
+    let request = f.client.renewal_request().unwrap();
+    let present = f.bundle(&request, &f.ca, &request.csr, "node", "node", now());
+    let successor = f.bundle(&request, &next, &request.csr, "node", "node", now());
+    let path = f.dir.path().join("trust.json");
+    let bound = f.read("bound.json");
+    let trust = f.read("trust.json");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+    let same_result = f.client.store_renewal(&present.sign(&f.ca).unwrap(), &request.nonce);
+    let pending = std::fs::read(f.dir.path().join("renewal.json")).ok();
+    let next_result = f.client.store_renewal(&successor.sign(&next).unwrap(), &request.nonce);
+    let after = std::fs::read(f.dir.path().join("renewal.json")).ok();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(same_result.is_ok(), "{same_result:?}");
+    assert!(pending.is_some());
+    assert!(matches!(next_result, Err(nova_pair::PairError::State(_))));
+    assert_eq!(after, pending);
+    assert_eq!(f.read("bound.json"), bound);
+    assert_eq!(f.read("trust.json"), trust);
+    f.client.store_renewal(&successor.sign(&next).unwrap(), &request.nonce).unwrap();
+}
+
+#[tokio::test]
 async fn successor_offer_allows_renewal_and_survives_promotion() {
     let f = Fixture::new(now() - 3600).await;
     let next = Ca::generate_next(now(), &f.ca).unwrap();
@@ -181,6 +369,16 @@ async fn successor_offer_allows_renewal_and_survives_promotion() {
         nova_pair::trusted_cas(f.dir.path(), &key, next.cert_der(), now()).unwrap(),
         vec![next.cert_der().to_vec(), f.ca.cert_der().to_vec()]
     );
+    let renewer = make_renewer(f.client.clone());
+    let path = f.dir.path().join("trust.json");
+    let mut file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file["seal"] = "00".into();
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    let dial = renewer.dial().unwrap().unwrap();
+    assert!(dial.credentials.ca_certs.contains(&f.ca.cert_der().to_vec()));
+    let restarted = open(f.dir.path()).dial_credentials().unwrap().unwrap();
+    assert_eq!(restarted.credentials.ca_certs, vec![next.cert_der().to_vec()]);
 }
 
 #[tokio::test]

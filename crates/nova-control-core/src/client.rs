@@ -523,7 +523,7 @@ impl ControlClient {
         let (voice_cmds, voice_rx) = mpsc::channel(64);
         let (voice_epoch_tx, voice_epoch) = watch::channel(None);
         tokio::spawn(run(
-            nova_pair::renewal::Renewer::new(identity),
+            nova_pair::renewal::Renewer::new(identity, &creds),
             dialers,
             creds.client_cert_chain.clone(),
             creds.core_addrs.clone(),
@@ -1753,11 +1753,12 @@ async fn run(
         }
         state.send_replace(ConnState::Connecting);
         let mut renewal_pending = None;
+        let mut reason = String::new();
         match renewer.dial() {
             Ok(Some(selected)) => {
                 let cas = selected.credentials.ca_certs.iter().cloned()
                     .collect::<std::collections::BTreeSet<_>>();
-                if selected.credentials.client_cert_chain != dial_chain
+                if dialers.is_empty() || selected.credentials.client_cert_chain != dial_chain
                     || selected.credentials.core_addrs != dial_addrs || cas != dial_cas
                 {
                     match build_dialers(&selected.credentials, alternative.as_deref()) {
@@ -1769,7 +1770,13 @@ async fn run(
                             dial_cas = cas;
                             renewal_pending = selected.pending;
                         }
-                        Err(error) => eprintln!("renewal dialer rebuild failed: {error}"),
+                        Err(error) => {
+                            eprintln!("renewal dialer rebuild failed: {error}");
+                            if !dial_cas.is_subset(&cas) {
+                                dialers.clear();
+                                reason = "trusted CA configuration unavailable".into();
+                            }
+                        }
                     }
                 } else { renewal_pending = selected.pending; }
             }
@@ -1777,7 +1784,6 @@ async fn run(
             Err(error) => eprintln!("renewal credentials unavailable: {error}"),
         }
         let mut connected = None;
-        let mut reason = String::new();
         let mut fallback = false;
         for dialer in &dialers {
             let result = dialer.connect(&hello, Some(1)).await;

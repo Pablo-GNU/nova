@@ -131,6 +131,7 @@ pub struct RenewalToken(String);
 
 /// Credentials selected for a dial, with their expiry and pending identity if applicable.
 pub struct DialCredentials {
+    pub(crate) bound_ca: Vec<u8>,
     /// Credentials to use for this connection attempt.
     pub credentials: BoundCredentials,
     /// Certificate expiry as UTC Unix seconds.
@@ -356,7 +357,8 @@ fn credentials(
 }
 
 // Invalid pending data is deliberately ignored; the pin remains authoritative.
-fn pending(dir: &Path, key: &PkiKey, app: App, bound: &Bundle) -> Option<(Vec<u8>, Bundle)> {
+fn pending(dir: &Path, key: &PkiKey, app: App, bound: &Bundle, held: &[Vec<u8>])
+    -> Option<(Vec<u8>, Bundle)> {
     let path = dir.join(PENDING_FILE);
     if !std::fs::symlink_metadata(&path).ok()?.is_file() {
         return None;
@@ -369,8 +371,8 @@ fn pending(dir: &Path, key: &PkiKey, app: App, bound: &Bundle) -> Option<(Vec<u8
         .ok()?;
     let t = now();
     let (start, end) = nova_pki::cert_validity(&unhex(&b.client_cert).ok()?).ok()?;
-    if !crate::trusted_cas(dir, key, &unhex(&bound.ca_cert).ok()?, t).ok()?
-        .contains(&unhex(&b.ca_cert).ok()?)
+    let issuer = unhex(&b.ca_cert).ok()?;
+    if !held.contains(&issuer)
         || b.node_id != bound.node_id
         || b.role != bound.role
         || end <= expiry(bound).ok()?
@@ -380,6 +382,33 @@ fn pending(dir: &Path, key: &PkiKey, app: App, bound: &Bundle) -> Option<(Vec<u8
         return None;
     }
     Some((raw, b))
+}
+
+pub(crate) struct TrustAnchor {
+    pub(crate) ca: Vec<u8>,
+    pub(crate) identity: String,
+}
+
+fn resolve_trust(
+    dir: &Path, key: &PkiKey, bound: &[u8], held: &[Vec<u8>],
+    anchor: Option<&TrustAnchor>, now: i64,
+) -> Vec<Vec<u8>> {
+    let same_identity = anchor.is_some_and(|anchor| anchor.identity == key.spki_fingerprint());
+    match crate::trust::read_trust(dir, key, bound, now, same_identity) {
+        crate::trust::TrustRead::Current(cas) => cas,
+        crate::trust::TrustRead::Unavailable(_kind) => {
+            let mut cas = if same_identity && (anchor.is_some_and(|a| a.ca == bound)
+                || held.iter().any(|ca| ca == bound))
+            {
+                held.to_vec()
+            } else {
+                vec![bound.to_vec()]
+            };
+            cas.retain(|ca| nova_pki::cert_validity(ca)
+                .is_ok_and(|(start, end)| start <= now && now <= end));
+            cas
+        }
+    }
 }
 
 /// Backoff after `failures` consecutive accept errors (>= 1): 100 ms doubling, capped at 5 s.
@@ -556,11 +585,14 @@ impl PairingClient {
         match &g.phase {
             Phase::Bound(b) => {
                 let bound = unhex(&b.ca_cert)?;
-                let cas = crate::trusted_cas(&self.0.dir, &g.key, &bound, now())
+                let time = now();
+                let cas = crate::trusted_cas(&self.0.dir, &g.key, &bound, time)
                     .unwrap_or_else(|_| {
                         eprintln!("trust unavailable at startup; using bound CA");
                         vec![bound]
                     });
+                let cas = cas.into_iter().filter(|ca| nova_pki::cert_validity(ca)
+                    .is_ok_and(|(start, end)| start <= time && time <= end)).collect();
                 Ok(Some(credentials(b, &g.key, cas)?))
             }
             _ => Ok(None),
@@ -591,9 +623,11 @@ impl PairingClient {
         };
         let t = now();
         let b = signed.verify(Some(nonce), &g.key.spki_fingerprint(), self.0.app, t)?;
-        if !crate::trusted_cas(&self.0.dir, &g.key, &unhex(&bound.ca_cert)?, t)
+        let issuer = unhex(&b.ca_cert)?;
+        let bound_ca = unhex(&bound.ca_cert)?;
+        if (issuer != bound_ca && !crate::trusted_cas(&self.0.dir, &g.key, &bound_ca, t)
             .map_err(|_| PairError::State("trust storage unavailable".into()))?
-            .contains(&unhex(&b.ca_cert)?)
+            .contains(&issuer))
             || b.node_id != bound.node_id
             || b.role != bound.role
             || expiry(&b)? <= expiry(bound)?
@@ -613,22 +647,30 @@ impl PairingClient {
 
     /// Select pending credentials when valid, otherwise the existing pin.
     pub fn dial_credentials(&self) -> Result<Option<DialCredentials>, PairError> {
+        self.dial_credentials_with_trust(&[], None)
+    }
+
+    pub(crate) fn dial_credentials_with_trust(
+        &self, held: &[Vec<u8>], anchor: Option<&TrustAnchor>,
+    ) -> Result<Option<DialCredentials>, PairError> {
         let _gate = gate(&self.0.lock);
         let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
         self.reload(&mut g)?;
         let Phase::Bound(bound) = &g.phase else {
             return Ok(None);
         };
-        let ca_certs = crate::trusted_cas(&self.0.dir, &g.key, &unhex(&bound.ca_cert)?, now())
-            .map_err(|_| PairError::State("trust storage unavailable".into()))?;
-        if let Some((raw, b)) = pending(&self.0.dir, &g.key, self.0.app, bound) {
+        let bound_ca = unhex(&bound.ca_cert)?;
+        let ca_certs = resolve_trust(&self.0.dir, &g.key, &bound_ca, held, anchor, now());
+        if let Some((raw, b)) = pending(&self.0.dir, &g.key, self.0.app, bound, &ca_certs) {
             return Ok(Some(DialCredentials {
+                bound_ca,
                 credentials: credentials(&b, &g.key, ca_certs)?,
                 not_after: expiry(&b)?,
                 pending: Some(RenewalToken(nova_pki::sha384_hex(&raw))),
             }));
         }
         Ok(Some(DialCredentials {
+            bound_ca,
             credentials: credentials(bound, &g.key, ca_certs)?,
             not_after: expiry(bound)?,
             pending: None,
@@ -637,13 +679,23 @@ impl PairingClient {
 
     /// Promote only the exact pending snapshot accepted by the core.
     pub fn promote_renewal(&self, token: &RenewalToken) -> Result<bool, PairError> {
+        self.promote_renewal_with_trust(token, &std::cell::RefCell::new(Vec::new()), None)
+    }
+
+    pub(crate) fn promote_renewal_with_trust(
+        &self, token: &RenewalToken, held: &std::cell::RefCell<Vec<Vec<u8>>>,
+        anchor: Option<&TrustAnchor>,
+    ) -> Result<bool, PairError> {
         let _gate = gate(&self.0.lock);
         let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
         self.reload(&mut g)?;
         let Phase::Bound(bound) = &g.phase else {
             return Ok(false);
         };
-        let Some((raw, bundle)) = pending(&self.0.dir, &g.key, self.0.app, bound) else {
+        let bound_ca = unhex(&bound.ca_cert)?;
+        let cas = resolve_trust(&self.0.dir, &g.key, &bound_ca, &held.borrow(), anchor, now());
+        held.replace(cas.clone());
+        let Some((raw, bundle)) = pending(&self.0.dir, &g.key, self.0.app, bound, &cas) else {
             return Ok(false);
         };
         if nova_pki::sha384_hex(&raw) != token.0 {
@@ -658,19 +710,24 @@ impl PairingClient {
     }
 
     /// Read the bound credentials only if the exact pending snapshot still exists.
-    pub(crate) fn bound_for_pending(&self, token: &RenewalToken) -> Result<Option<DialCredentials>, PairError> {
+    pub(crate) fn bound_for_pending(
+        &self, token: &RenewalToken, held: &std::cell::RefCell<Vec<Vec<u8>>>,
+        anchor: Option<&TrustAnchor>,
+    ) -> Result<Option<DialCredentials>, PairError> {
         let _gate = gate(&self.0.lock);
         let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
         self.reload(&mut g)?;
         let Phase::Bound(bound) = &g.phase else { return Ok(None) };
-        let Some((raw, _)) = pending(&self.0.dir, &g.key, self.0.app, bound) else { return Ok(None) };
+        let bound_ca = unhex(&bound.ca_cert)?;
+        let cas = resolve_trust(&self.0.dir, &g.key, &bound_ca, &held.borrow(), anchor, now());
+        held.replace(cas.clone());
+        let Some((raw, _)) = pending(&self.0.dir, &g.key, self.0.app, bound, &cas) else {
+            return Ok(None);
+        };
         if nova_pki::sha384_hex(&raw) != token.0 { return Ok(None) }
         Ok(Some(DialCredentials {
-            credentials: credentials(
-                bound, &g.key,
-                crate::trusted_cas(&self.0.dir, &g.key, &unhex(&bound.ca_cert)?, now())
-                    .map_err(|_| PairError::State("trust storage unavailable".into()))?,
-            )?,
+            bound_ca,
+            credentials: credentials(bound, &g.key, cas)?,
             not_after: expiry(bound)?,
             pending: None,
         }))
@@ -1048,6 +1105,34 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::Instant;
+
+    #[test]
+    fn unavailable_trust_drops_expired_held_authorities() {
+        let time = crate::now();
+        let current = nova_pki::Ca::generate(time - 86400).unwrap();
+        let expired = nova_pki::Ca::generate(time - 11 * 365 * 86400).unwrap();
+        let key = PkiKey::generate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("trust.json")).unwrap();
+        let held = vec![current.cert_der().to_vec(), expired.cert_der().to_vec()];
+        let mut anchor = TrustAnchor {
+            ca: current.cert_der().to_vec(), identity: key.spki_fingerprint(),
+        };
+        let actual = resolve_trust(
+            dir.path(), &key, current.cert_der(), &held, Some(&anchor), time,
+        );
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0], current.cert_der());
+        anchor.ca = expired.cert_der().to_vec();
+        let first = resolve_trust(dir.path(), &key, expired.cert_der(), &held, Some(&anchor), time);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0], current.cert_der());
+        let second = resolve_trust(
+            dir.path(), &key, expired.cert_der(), &first, Some(&anchor), time,
+        );
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0], current.cert_der());
+    }
 
     #[test]
     fn backoff_doubles_from_100ms_to_5s() {

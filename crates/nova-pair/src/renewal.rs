@@ -1,5 +1,7 @@
 //! Synchronous renewal decisions; the caller owns transport and invokes this on connect and hourly.
-use crate::{hex, DialCredentials, PairError, PairingClient, RenewalToken, SignedBundle};
+use crate::{
+    hex, BoundCredentials, DialCredentials, PairError, PairingClient, RenewalToken, SignedBundle,
+};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use std::time::Instant;
 
@@ -94,6 +96,8 @@ pub struct Renewer {
     prepared: Option<String>,
     flight: Option<Flight>,
     set_aside: Option<RenewalToken>,
+    trusted: std::cell::RefCell<Vec<Vec<u8>>>,
+    anchor: std::cell::RefCell<crate::client::TrustAnchor>,
 }
 fn random(max: u64) -> Result<u64, PairError> {
     let mut bytes = [0; 8];
@@ -103,9 +107,14 @@ fn random(max: u64) -> Result<u64, PairError> {
     Ok(u64::from_le_bytes(bytes) % (max + 1))
 }
 impl Renewer {
-    pub fn new(client: PairingClient) -> Self {
+    pub fn new(client: PairingClient, credentials: &BoundCredentials) -> Self {
         Self {
             client,
+            trusted: std::cell::RefCell::new(credentials.ca_certs.clone()),
+            anchor: std::cell::RefCell::new(crate::client::TrustAnchor {
+                ca: credentials.ca_cert_der.clone(),
+                identity: credentials.key.spki_fingerprint(),
+            }),
             jitter: None,
             retry: None,
             prepared: None,
@@ -115,10 +124,21 @@ impl Renewer {
     }
     /// Select credentials for a new connection.
     pub fn dial(&self) -> Result<Option<DialCredentials>, PairError> {
-        let selected = self.client.dial_credentials()?;
+        let selected = self.client.dial_credentials_with_trust(
+            &self.trusted.borrow(), Some(&self.anchor.borrow()),
+        )?;
+        if let Some(dial) = &selected {
+            self.trusted.replace(dial.credentials.ca_certs.clone());
+            self.anchor.replace(crate::client::TrustAnchor {
+                ca: dial.bound_ca.clone(),
+                identity: dial.credentials.key.spki_fingerprint(),
+            });
+        }
         if let (Some(token), Some(dial)) = (&self.set_aside, &selected) {
             if dial.pending.as_ref() == Some(token) {
-                if let Some(old) = self.client.bound_for_pending(token)? {
+                if let Some(old) = self.client.bound_for_pending(
+                    token, &self.trusted, Some(&self.anchor.borrow()),
+                )? {
                     if old.not_after > crate::now() { return Ok(Some(old)); }
                 }
             }
@@ -128,7 +148,9 @@ impl Renewer {
     /// Promote only the pending snapshot accepted by the core.
     pub fn accepted(&mut self, pending: Option<&RenewalToken>) -> Result<bool, PairError> {
         match pending {
-            Some(p) => self.client.promote_renewal(p),
+            Some(p) => self.client.promote_renewal_with_trust(
+                p, &self.trusted, Some(&self.anchor.borrow()),
+            ),
             None => Ok(false),
         }
     }
@@ -138,7 +160,11 @@ impl Renewer {
         // A repeated refusal of the same snapshot must never trigger immediate redial loops,
         // including if the old certificate expires between selection and redial.
         if self.set_aside.as_ref() == Some(token) { return Ok(false) }
-        let Some(old) = self.client.bound_for_pending(token)? else { return Ok(false) };
+        let Some(old) = self.client.bound_for_pending(
+            token, &self.trusted, Some(&self.anchor.borrow()),
+        )? else {
+            return Ok(false);
+        };
         if old.not_after <= crate::now() { return Ok(false) }
         self.set_aside = Some(token.clone());
         self.short_delay(crate::now());
@@ -177,12 +203,24 @@ impl Renewer {
             self.retry = None;
         }
         let result = (|| {
-            let Some(mut dial) = self.client.dial_credentials()? else {
+            let Some(mut dial) = self.client.dial_credentials_with_trust(
+                &self.trusted.borrow(), Some(&self.anchor.borrow()),
+            )? else {
                 return Ok(None);
             };
+            self.trusted.replace(dial.credentials.ca_certs.clone());
+            self.anchor.replace(crate::client::TrustAnchor {
+                ca: dial.bound_ca.clone(),
+                identity: dial.credentials.key.spki_fingerprint(),
+            });
             if let Some(token) = &self.set_aside {
                 if dial.pending.as_ref() == Some(token) {
-                    if let Some(old) = self.client.bound_for_pending(token)? { dial = old; }
+                    if let Some(old) = self.client.bound_for_pending(
+                        token, &self.trusted, Some(&self.anchor.borrow()),
+                    )?
+                    {
+                        dial = old;
+                    }
                 }
             }
             let jitter = match self.jitter {

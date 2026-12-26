@@ -165,7 +165,7 @@ async fn pair_then_serve_inner(
     }
     let credentials = credentials.ok_or("pairing listener closed without credentials")?;
     let config = nova_link::Config::new(&credentials.node_id);
-    let renewer = nova_pair::renewal::Renewer::new(client.clone());
+    let renewer = nova_pair::renewal::Renewer::new(client.clone(), &credentials);
     serve_with_child_inner(credentials, config, shutdown, child, state_dir, Some(renewer)).await
 }
 
@@ -393,7 +393,7 @@ where
                     Ok(Some(selected)) => {
                         let cas = selected.credentials.ca_certs.iter().cloned()
                             .collect::<std::collections::BTreeSet<_>>();
-                        if selected.credentials.client_cert_chain != dial_chain
+                        if dialers.is_empty() || selected.credentials.client_cert_chain != dial_chain
                             || selected.credentials.core_addrs != dial_addrs || cas != dial_cas
                         {
                             match dialers_for_renewal(&selected.credentials, &config) {
@@ -406,7 +406,12 @@ where
                                     dial_cas = cas;
                                     renewal_pending = selected.pending;
                                 }
-                                Err(error) => eprintln!("renewal dialer rebuild failed: {error}"),
+                                Err(error) => {
+                                    eprintln!("renewal dialer rebuild failed: {error}");
+                                    if !dial_cas.is_subset(&cas) {
+                                        dialers.clear();
+                                    }
+                                }
                             }
                         } else { renewal_pending = selected.pending; }
                     }

@@ -134,6 +134,11 @@ impl Fixture {
 
 use nova_pair::renewal::{RenewalOutcome, RenewalReply, Renewer, RetryReason};
 
+fn make_renewer(client: PairingClient) -> Renewer {
+    let credentials = client.bound_credentials().unwrap().unwrap();
+    Renewer::new(client, &credentials)
+}
+
 fn send(r: &mut Renewer, t: i64) -> nova_pair::renewal::RenewalSend {
     let request = r.poll(12, t).unwrap().unwrap();
     r.sent("id", t);
@@ -168,7 +173,7 @@ async fn pending_newest_certificate_controls_renewal_and_can_be_replaced() {
     let pending = f.bundle(&request, &f.ca, &request.csr, "node", "node", t - 11 * 86400);
     f.client.store_renewal(&pending.sign(&f.ca).unwrap(), &request.nonce).unwrap();
     let old_pending = f.client.dial_credentials().unwrap().unwrap();
-    let mut r = Renewer::new(f.client.clone());
+    let mut r = make_renewer(f.client.clone());
     assert!(r.poll(12, old_pending.not_after - 20 * 86400 - 12 * 3600 - 1).unwrap().is_none());
     let request = send(&mut r, t);
     let bundle = reply_bundle(&f, &request);
@@ -185,7 +190,7 @@ async fn threshold_and_jitter() {
     let t = now();
     let f = Fixture::new(t - 11 * 86400).await;
     let end = f.client.dial_credentials().unwrap().unwrap().not_after;
-    let mut r = Renewer::new(f.client.clone());
+    let mut r = make_renewer(f.client.clone());
     assert!(r
         .poll(12, end - 20 * 86400 - 12 * 3600 - 1)
         .unwrap()
@@ -196,7 +201,7 @@ async fn threshold_and_jitter() {
 async fn one_in_flight_and_timeout() {
     let t = now();
     let f = Fixture::new(t - 11 * 86400).await;
-    let mut r = Renewer::new(f.client.clone());
+    let mut r = make_renewer(f.client.clone());
     let req = send(&mut r, t);
     assert!(r.poll(12, t + 119).unwrap().is_none());
     let bundle = reply_bundle(&f, &req);
@@ -205,7 +210,7 @@ async fn one_in_flight_and_timeout() {
         RenewalOutcome::Stored
     ));
     let f = Fixture::new(t - 11 * 86400).await;
-    let mut r = Renewer::new(f.client.clone());
+    let mut r = make_renewer(f.client.clone());
     let _ = send(&mut r, t);
     assert!(r.poll(12, t + 120).unwrap().is_none());
     assert!(r.poll(12, t + 120 + 3599).unwrap().is_none());
@@ -223,7 +228,7 @@ async fn retries_for_every_reason_and_invalid_bundle() {
         (RetryReason::InvalidCsr, 86400),
         (RetryReason::Unknown, 86400),
     ] {
-        let mut r = Renewer::new(f.client.clone());
+        let mut r = make_renewer(f.client.clone());
         let _ = send(&mut r, t);
         assert!(matches!(
             r.reply("id", RenewalReply::Refused(reason), t),
@@ -233,7 +238,7 @@ async fn retries_for_every_reason_and_invalid_bundle() {
         assert!(r.poll(12, t + earliest - 1).unwrap().is_none());
         assert!(r.poll(12, t + delay).unwrap().is_some());
     }
-    let mut r = Renewer::new(f.client.clone());
+    let mut r = make_renewer(f.client.clone());
     let req = send(&mut r, t);
     let mut bad = reply_bundle(&f, &req);
     bad.sig[0] ^= 1;
@@ -248,7 +253,7 @@ async fn retries_for_every_reason_and_invalid_bundle() {
 async fn disconnect_and_wall_clock_jumps_do_not_bypass_delay() {
     let t = now();
     let f = Fixture::new(t - 11 * 86400).await;
-    let mut r = Renewer::new(f.client.clone());
+    let mut r = make_renewer(f.client.clone());
     let _ = send(&mut r, t);
     r.disconnected(t);
     r.disconnected(t);
@@ -260,7 +265,7 @@ async fn disconnect_and_wall_clock_jumps_do_not_bypass_delay() {
 async fn old_minor_leaves_state_untouched() {
     let t = now();
     let f = Fixture::new(t - 11 * 86400).await;
-    let mut r = Renewer::new(f.client.clone());
+    let mut r = make_renewer(f.client.clone());
     let _ = send(&mut r, t);
     assert!(r.poll(11, t + 100000).unwrap().is_none());
     assert!(matches!(
@@ -273,7 +278,7 @@ async fn old_minor_leaves_state_untouched() {
 async fn storage_error_is_reported_and_delayed() {
     let t = now();
     let f = Fixture::new(t - 11 * 86400).await;
-    let mut r = Renewer::new(f.client.clone());
+    let mut r = make_renewer(f.client.clone());
     std::fs::write(f.dir.path().join("bound.json"), b"bad").unwrap();
     assert!(r.poll(12, t).is_err());
     assert!(r.poll(12, t + 1).unwrap().is_none());
@@ -283,7 +288,7 @@ async fn cycle_promotes_only_after_accept_and_restart_suppresses() {
     let t = now();
     let f = Fixture::new(t - 11 * 86400).await;
     let original = f.read("bound.json");
-    let mut r = Renewer::new(f.client.clone());
+    let mut r = make_renewer(f.client.clone());
     let req = send(&mut r, t);
     let bundle = reply_bundle(&f, &req);
     assert!(matches!(
@@ -294,7 +299,7 @@ async fn cycle_promotes_only_after_accept_and_restart_suppresses() {
     let dial = r.dial().unwrap().unwrap();
     assert!(dial.pending.is_some());
     assert!(r.poll(12, t + 100000).unwrap().is_none());
-    let mut restarted = Renewer::new(f.client.clone());
+    let mut restarted = make_renewer(f.client.clone());
     assert!(restarted.poll(12, t + 100000).unwrap().is_none());
     assert!(r.accepted(dial.pending.as_ref()).unwrap());
     assert_ne!(f.read("bound.json"), original);
@@ -304,7 +309,7 @@ async fn cycle_promotes_only_after_accept_and_restart_suppresses() {
 async fn refused_falls_back_only_if_old_valid() {
     let t = now();
     let f = Fixture::new(t - 11 * 86400).await;
-    let mut r = Renewer::new(f.client.clone());
+    let mut r = make_renewer(f.client.clone());
     assert!(!r.refused(None).unwrap());
     let pending = f.stage();
     let raw = f.read("renewal.json");
@@ -316,12 +321,12 @@ async fn refused_falls_back_only_if_old_valid() {
     assert!(old.pending.is_none());
     assert!(!r.refused(None).unwrap());
     assert!(!r.refused(Some(&token)).unwrap());
-    let restarted = Renewer::new(f.client.clone());
+    let restarted = make_renewer(f.client.clone());
     assert_eq!(restarted.dial().unwrap().unwrap().credentials.client_cert_chain, vec![pending]);
     assert!(r.poll(12, t).unwrap().is_none());
     let f = Fixture::new(t - 31 * 86400).await;
     f.stage();
-    let mut r = Renewer::new(f.client.clone());
+    let mut r = make_renewer(f.client.clone());
     let token = r.dial().unwrap().unwrap().pending.unwrap();
     assert!(!r.refused(Some(&token)).unwrap());
     assert!(r.dial().unwrap().unwrap().pending.is_some());
@@ -331,7 +336,7 @@ async fn refused_retry_delay_starts_at_refusal() {
     let t = now();
     let f = Fixture::new(t - 11 * 86400).await;
     f.stage();
-    let mut r = Renewer::new(f.client.clone());
+    let mut r = make_renewer(f.client.clone());
     let token = r.dial().unwrap().unwrap().pending.unwrap();
     assert!(r.refused(Some(&token)).unwrap());
     assert!(r.poll(12, now() + 3599).unwrap().is_none());
@@ -348,7 +353,7 @@ async fn refused_pending_is_reused_after_old_expiry() {
     let t = now();
     let f = Fixture::new(t - 30 * 86400 + 4).await;
     let pending = f.stage();
-    let mut r = Renewer::new(f.client.clone());
+    let mut r = make_renewer(f.client.clone());
     let token = r.dial().unwrap().unwrap().pending.unwrap();
     assert!(r.refused(Some(&token)).unwrap());
     assert!(r.dial().unwrap().unwrap().pending.is_none());
@@ -364,7 +369,7 @@ async fn wrong_ref_and_late_reply_do_not_store() {
     let t = now();
     let f = Fixture::new(t - 11 * 86400).await;
     let original = f.read("bound.json");
-    let mut r = Renewer::new(f.client.clone());
+    let mut r = make_renewer(f.client.clone());
     let req = send(&mut r, t);
     let b = reply_bundle(&f, &req);
     assert!(matches!(
@@ -383,7 +388,7 @@ async fn wrong_ref_and_late_reply_do_not_store() {
 async fn request_secrets_not_debuggable() {
     let t = now();
     let f = Fixture::new(t - 11 * 86400).await;
-    let mut r = Renewer::new(f.client.clone());
+    let mut r = make_renewer(f.client.clone());
     let req = send(&mut r, t);
     let debug = format!("{:?}", req);
     assert!(!debug.contains(&req.csr));

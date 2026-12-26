@@ -74,6 +74,8 @@ pub enum PairError {
     Tls(String),
     #[error("state: {0}")]
     State(String),
+    #[error("trust file damaged")]
+    TrustDamaged,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }
