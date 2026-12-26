@@ -501,10 +501,17 @@ async fn core_pins_the_listener_key() {
         let c = open(d.path(), App::Client);
         let (l, ep) = listening(&c).await;
         let other = nova_pki::PkiKey::generate().unwrap().spki_fingerprint();
+        let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = sock.local_addr().unwrap().to_string();
+        let client = c.clone();
+        let served = tokio::spawn(async move {
+            client.serve_connection(sock.accept().await.unwrap().0, None).await
+        });
         assert!(matches!(
-            connect(&ep, Some(&other)).await,
+            connect(&first, Some(&other)).await,
             Err(PairError::Tls(_))
         ));
+        assert!(served.await.unwrap().is_err());
         assert!(connect(&ep, Some(&c.fingerprint())).await.is_ok());
         l.stop().await;
     })
@@ -608,7 +615,14 @@ async fn real_nonce() {
         let d = tempfile::tempdir().unwrap();
         let c = open(d.path(), App::Client);
         let (l, ep) = listening(&c).await;
-        let old = connect(&ep, None).await.unwrap().hello.nonce;
+        let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = sock.local_addr().unwrap().to_string();
+        let client = c.clone();
+        let served = tokio::spawn(async move {
+            client.serve_connection(sock.accept().await.unwrap().0, None).await
+        });
+        let old = connect(&first, None).await.unwrap().hello.nonce;
+        assert!(served.await.unwrap().is_err());
         let err = offer(
             &ep,
             &Ca::generate(now()).unwrap(),
