@@ -11,6 +11,8 @@ struct Terminal {
     announced: HashSet<Key>,
     in_flight: HashSet<Key>,
     connection: u64,
+    persisted: bool,
+    started: std::sync::Arc<std::sync::Mutex<Vec<Key>>>,
 }
 
 fn voice_changes() -> &'static broadcast::Sender<()> {
@@ -45,10 +47,15 @@ fn plan(
     let Some((oldest, newest)) = oldest.zip(newest) else { return (Vec::new(), None) };
     let due = (newest + Duration::from_secs(3)).min(oldest + Duration::from_secs(6));
     if now < due { return (Vec::new(), Some(due)); }
-    let ready = pending.into_iter().filter(|key| {
+    let (ready, waiting): (Vec<_>, Vec<_>) = pending.into_iter().partition(|key| {
         first_seen.get(key).is_some_and(|seen| *seen + Duration::from_secs(3) <= now)
-    }).collect();
-    (ready, None)
+    });
+    let oldest = waiting.iter().filter_map(|key| first_seen.get(key)).min().copied();
+    let newest = waiting.iter().filter_map(|key| first_seen.get(key)).max().copied();
+    let next = oldest.zip(newest).map(|(oldest, newest)| {
+        (newest + Duration::from_secs(3)).min(oldest + Duration::from_secs(6))
+    });
+    (ready, next)
 }
 
 fn read_marker(
@@ -66,42 +73,48 @@ fn read_marker(
     }
 }
 
-fn load_announced(
-    store: &crate::storage::Store, id: &str, items: &[Attention],
-) -> crate::storage::Result<HashSet<Key>> {
-    if let Some(keys) = read_marker(store, id)? { return Ok(keys); }
-    let mut keys: Vec<Key> = items.iter()
-        .filter(|item| item.updated_at < chrono::Utc::now().timestamp() - 600)
-        .map(super::ntfy::event_key).collect();
+fn initial_terminal(
+    store: &crate::storage::Store, id: &str, items: &[Attention], connection: u64,
+) -> Terminal {
+    let marker = match read_marker(store, id) {
+        Ok(marker) => marker,
+        Err(error) => { eprintln!("terminal notice {id}: marker: {error}"); None }
+    };
+    let persisted = marker.is_some();
+    let announced = marker.unwrap_or_else(|| {
+        let mut keys: Vec<_> = items.iter()
+            .filter(|item| item.updated_at < chrono::Utc::now().timestamp() - 600)
+            .map(super::ntfy::event_key).collect();
+        keys.sort();
+        keys.truncate(200);
+        keys.into_iter().collect()
+    });
+    Terminal { announced, in_flight: HashSet::new(), connection, persisted,
+        started: Default::default() }
+}
+
+fn persist_marker(
+    store: &crate::storage::Store, id: &str, terminal: &mut Terminal, open: &HashSet<Key>,
+) -> crate::storage::Result<()> {
+    if terminal.persisted { return Ok(()); }
+    if let Some(keys) = read_marker(store, id)? { terminal.announced.extend(keys); }
+    terminal.announced.retain(|key| open.contains(key));
+    let mut keys: Vec<_> = terminal.announced.iter().cloned().collect();
     keys.sort();
     keys.truncate(200);
     let value = serde_json::to_string(&keys).expect("serializing marker keys");
     store.set_setting(&format!("terminal.notices.{id}"), &value)?;
-    Ok(keys.into_iter().collect())
+    terminal.persisted = true;
+    Ok(())
 }
 
 pub(crate) fn started(shared: &Shared, id: &str, connection: u64, keys: &[Key]) {
     let Ok(mut guard) = shared.lock() else { return };
     if !guard.7.get(id).is_some_and(|entry| entry.notice_connection == connection) { return; }
-    let Ok(items) = guard.0.list_attention(true) else { return };
-    let open: HashSet<Key> = items.iter().filter(|item| item.kind == "needs_you")
-        .map(super::ntfy::event_key).collect();
-    let mut announced = match read_marker(&guard.0, id) {
-        Ok(value) => value.unwrap_or_default(),
-        Err(error) => { eprintln!("terminal notice {id}: marker: {error}"); return; }
-    };
-    announced.extend(keys.iter().filter(|key| open.contains(*key)).cloned());
-    announced.retain(|key| open.contains(key));
-    let mut stored: Vec<_> = announced.into_iter().collect();
-    stored.sort();
-    stored.truncate(200);
-    if let Ok(value) = serde_json::to_string(&stored) {
-        if let Err(error) = guard.0.set_setting(&format!("terminal.notices.{id}"), &value) {
-            eprintln!("terminal notice {id}: persist: {error}");
-        }
-    }
     if let Some(entry) = guard.7.get_mut(id) {
-        entry.notice_started.extend(keys.iter().cloned());
+        if let Ok(mut started) = entry.notice_started.lock() {
+            started.extend(keys.iter().cloned());
+        }
     }
     voice_enabled();
 }
@@ -118,7 +131,7 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
     let mut terminals: HashMap<String, Terminal> = HashMap::new();
     loop {
         let mut next_due: Option<Instant> = None;
-        if let Ok(mut guard) = shared.lock() {
+        if let Ok(guard) = shared.lock() {
             match guard.0.list_attention(true) {
                 Ok(items) => {
                     let items: Vec<_> = items.into_iter().filter(|item| item.kind == "needs_you"
@@ -130,9 +143,23 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
                     for key in &keys { first_seen.entry(key.clone()).or_insert(instant); }
                     let connected: HashSet<_> = guard.7.keys().cloned().collect();
                     for (id, terminal) in &mut terminals {
-                        if !connected.contains(id) { terminal.in_flight.clear(); }
+                        let started = terminal.started.lock().map(|mut started| {
+                            std::mem::take(&mut *started)
+                        }).unwrap_or_default();
+                        for key in started {
+                            terminal.in_flight.remove(&key);
+                            if open.contains(&key) && terminal.announced.insert(key) {
+                                terminal.persisted = false;
+                            }
+                        }
                         terminal.announced.retain(|key| open.contains(key));
                         terminal.in_flight.retain(|key| open.contains(key));
+                        if !connected.contains(id) {
+                            terminal.in_flight.clear();
+                            if let Err(error) = persist_marker(&guard.0, id, terminal, &open) {
+                                eprintln!("terminal notice {id}: persist: {error}");
+                            }
+                        }
                     }
                     let now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
                     let ids: Vec<_> = guard.7.keys().cloned().collect();
@@ -144,32 +171,23 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
                         let entry = &guard.7[&id];
                         let connection = entry.notice_connection;
                         if !terminals.contains_key(&id) {
-                            let announced = match load_announced(&guard.0, &id, &items) {
-                                Ok(announced) => announced,
-                                Err(error) => {
-                                    eprintln!("terminal notice {id}: initialize: {error}");
-                                    continue;
-                                }
-                            };
-                            terminals.insert(id.clone(), Terminal {
-                                announced, in_flight: HashSet::new(), connection,
-                            });
+                            let mut terminal = initial_terminal(&guard.0, &id, &items, connection);
+                            terminal.started = entry.notice_started.clone();
+                            terminals.insert(id.clone(), terminal);
                         }
                         let terminal = terminals.get_mut(&id).unwrap();
                         if terminal.connection != connection {
                             terminal.connection = connection;
                             terminal.in_flight.clear();
+                            terminal.started = guard.7[&id].notice_started.clone();
                             match read_marker(&guard.0, &id) {
                                 Ok(Some(keys)) => terminal.announced.extend(keys),
                                 Ok(None) => {},
                                 Err(error) => eprintln!("terminal notice {id}: marker: {error}"),
                             }
                         }
-                        let started =
-                            std::mem::take(&mut guard.7.get_mut(&id).unwrap().notice_started);
-                        for key in started {
-                            terminal.in_flight.remove(&key);
-                            terminal.announced.insert(key);
+                        if let Err(error) = persist_marker(&guard.0, &id, terminal, &open) {
+                            eprintln!("terminal notice {id}: persist: {error}");
                         }
                         let entry = &guard.7[&id];
                         let Some((sender, enabled)) = &entry.schedule_voice else { continue };
@@ -211,6 +229,15 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load_announced(
+        store: &crate::storage::Store, id: &str, items: &[Attention],
+    ) -> crate::storage::Result<HashSet<Key>> {
+        let mut terminal = initial_terminal(store, id, items, 0);
+        let open = items.iter().map(super::super::ntfy::event_key).collect();
+        persist_marker(store, id, &mut terminal, &open)?;
+        Ok(terminal.announced)
+    }
 
     fn item(id: i64, updated_at: i64, question: &str) -> Attention {
         Attention {
@@ -273,12 +300,95 @@ mod tests {
     #[test]
     fn terminal_notices_failed_initial_write_retries_without_marker() {
         let store = crate::storage::Store::open_in_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let mut items = vec![item(1, now - 601, "baseline"), item(2, now, "fresh")];
         store.conn.pragma_update(None, "query_only", true).unwrap();
-        assert!(load_announced(&store, "readonly", &[]).is_err());
-        assert!(store.get_setting("terminal.notices.readonly").unwrap().is_none());
+        let mut terminal = initial_terminal(&store, "readonly", &items, 1);
+        let keys: Vec<_> = items.iter().map(super::super::ntfy::event_key).collect();
+        let open: HashSet<_> = keys.iter().cloned().collect();
+        let seen = keys.iter().map(|key| (key.clone(), Instant::now() - Duration::from_secs(4)))
+            .collect();
+        assert!(persist_marker(&store, "readonly", &mut terminal, &open).is_err());
+        items[1].updated_at = now - 601;
+        let (ready, _) = plan(&keys, &terminal.announced, &terminal.in_flight, &seen,
+            false, true, Instant::now());
+        assert_eq!(ready, vec![keys[1].clone()]);
+        terminal.announced.extend(ready);
+        assert!(persist_marker(&store, "readonly", &mut terminal, &open).is_err());
+        assert!(plan(&keys, &terminal.announced, &terminal.in_flight, &seen,
+            false, true, Instant::now()).0.is_empty());
         store.conn.pragma_update(None, "query_only", false).unwrap();
-        assert!(load_announced(&store, "readonly", &[]).unwrap().is_empty());
-        assert_eq!(store.get_setting("terminal.notices.readonly").unwrap().as_deref(), Some("[]"));
+        persist_marker(&store, "readonly", &mut terminal, &open).unwrap();
+        assert_eq!(read_marker(&store, "readonly").unwrap(), Some(open));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_notices_worker_keeps_baseline_through_failed_writes() {
+        use crate::storage::{Node, NodeStatus, Role, Store};
+        use std::sync::{Arc, Mutex};
+        for recover in [true, false] {
+            let store = Store::open_in_memory().unwrap();
+            store.insert_node(&Node {
+                id: "board".into(), display_name: "board".into(), parent_id: None,
+                os: "esp32".into(), user: "u".into(), host: "h".into(), fingerprint: "f".into(),
+                role: Role::Control, status: NodeStatus::Online, bound_at: 0, last_seen: None,
+                client_version: None, inventory_json: None,
+            }).unwrap();
+            let now = chrono::Utc::now().timestamp();
+            let old = store.upsert_attention(&item(0, now - 601, "old")).unwrap().0;
+            let mut fresh = item(0, now, "fresh");
+            fresh.session = "fresh".into();
+            fresh = store.upsert_attention(&fresh).unwrap().0;
+            let old_key = super::super::ntfy::event_key(&old);
+            let fresh_key = super::super::ntfy::event_key(&fresh);
+            store.conn.pragma_update(None, "query_only", true).unwrap();
+            let (voice, mut received) = tokio::sync::mpsc::channel(8);
+            let (entry, _control) = crate::daemon::serve::terminal_notice_test_entry(voice.clone());
+            let (changes, _) = broadcast::channel(16);
+            let shared: Shared = Arc::new(Mutex::new((
+                store, HashMap::new(), HashMap::new(), HashSet::new(), Duration::from_secs(1),
+                HashMap::new(), Duration::from_secs(1), HashMap::from([("board".into(), entry)]),
+                changes, tokio::sync::mpsc::channel(8).0,
+            )));
+            let (stop, shutdown) = watch::channel(false);
+            let worker = tokio::spawn(run(shared.clone(), shutdown));
+            tokio::task::yield_now().await;
+            {
+                let guard = shared.lock().unwrap();
+                assert!(guard.0.get_setting("terminal.notices.board").unwrap().is_none());
+                guard.0.conn.pragma_update(None, "query_only", false).unwrap();
+                fresh.updated_at = now - 601;
+                guard.0.upsert_attention(&fresh).unwrap();
+                guard.0.conn.pragma_update(None, "query_only", true).unwrap();
+            }
+            tokio::time::advance(Duration::from_secs(3)).await;
+            let message = tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await.unwrap().unwrap();
+            let ScheduledVoice::Notice(keys) = message else { panic!("expected notice") };
+            assert_eq!(keys, vec![fresh_key.clone()]);
+            started(&shared, "board", 1, &keys);
+            let (mut replacement, _replacement_control) =
+                crate::daemon::serve::terminal_notice_test_entry(voice);
+            replacement.notice_connection = 2;
+            shared.lock().unwrap().7.insert("board".into(), replacement);
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(60)).await;
+            assert!(received.try_recv().is_err());
+            if recover {
+                shared.lock().unwrap().0.conn.pragma_update(None, "query_only", false).unwrap();
+                voice_enabled();
+                tokio::task::yield_now().await;
+                let marker = shared.lock().unwrap().0.get_setting("terminal.notices.board")
+                    .unwrap().unwrap();
+                assert_eq!(serde_json::from_str::<HashSet<Key>>(&marker).unwrap(),
+                    HashSet::from([old_key, fresh_key]));
+            } else {
+                assert!(shared.lock().unwrap().0.get_setting("terminal.notices.board")
+                    .unwrap().is_none());
+            }
+            stop.send(true).unwrap();
+            worker.await.unwrap();
+        }
     }
 
     #[test]
@@ -293,9 +403,10 @@ mod tests {
             now + Duration::from_secs(5));
         assert!(ready.is_empty());
         assert_eq!(due, Some(now + Duration::from_secs(6)));
-        let (ready, _) = plan(&keys, &none, &none, &seen, false, true,
+        let (ready, due) = plan(&keys, &none, &none, &seen, false, true,
             now + Duration::from_secs(6));
         assert_eq!(ready, vec![keys[0].clone()]);
+        assert_eq!(due, Some(now + Duration::from_secs(8)));
         let remaining = vec![keys[1].clone()];
         let (ready, _) = plan(&remaining, &none, &none, &seen, false, true,
             now + Duration::from_secs(8));

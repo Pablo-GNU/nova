@@ -1326,7 +1326,22 @@ pub(crate) struct ControlEntry {
     pub(crate) schedule_voice:
         Option<(mpsc::Sender<ScheduledVoice>, Arc<std::sync::atomic::AtomicBool>)>,
     pub(crate) notice_connection: u64,
-    pub(crate) notice_started: Vec<String>,
+    pub(crate) notice_started: Arc<Mutex<Vec<String>>>,
+}
+
+#[cfg(test)]
+pub(crate) fn terminal_notice_test_entry(
+    voice: mpsc::Sender<ScheduledVoice>,
+) -> (ControlEntry, mpsc::Receiver<Envelope>) {
+    let (sender, receiver) = mpsc::channel(8);
+    (ControlEntry {
+        id: "board".into(), minor: nova_proto::PROTOCOL_MINOR, quiet_last: None,
+        sender, file_replies: HashMap::new(), replaced: Arc::new(Notify::new()),
+        revoked: Arc::new(Notify::new()), desktop_drop_logged: false,
+        lag_test: Arc::new(LagTest::default()),
+        schedule_voice: Some((voice, Arc::new(std::sync::atomic::AtomicBool::new(true)))),
+        notice_connection: 1, notice_started: Default::default(),
+    }, receiver)
 }
 
 #[derive(Default)]
@@ -2833,7 +2848,7 @@ async fn control_connection(
                 lag_test: lag_test.clone(),
                 schedule_voice: Some((schedule_voice_tx, schedule_voice_enabled.clone())),
                 notice_connection: conn,
-                notice_started: Vec::new(),
+                notice_started: Default::default(),
             },
         ) {
             old.replaced.notify_one();
@@ -2907,12 +2922,23 @@ async fn control_connection(
             }));
         }};
     }
+    macro_rules! yield_unstarted_notice {
+        () => {
+            if let Some((_, keys)) = active_terminal_notice.take() {
+                if let Some((_, task)) = speak_active.take() { task.abort(); }
+                pending_terminal_notice.get_or_insert_with(Vec::new).extend(keys);
+                notice_check = true;
+            }
+        };
+    }
     let reason = loop {
         if !flush_speak_end(&priority_sender, &mut pending_speak_end) { break "speak end delivery failed"; }
         if speak_active.is_none() {
             if let Some((_, keys)) = active_terminal_notice.take() {
                 pending_terminal_notice.get_or_insert_with(Vec::new).extend(keys);
                 let delay = [5, 15, 60][notice_failures.min(2)];
+                let count = pending_terminal_notice.as_ref().map_or(0, Vec::len);
+                eprintln!("terminal notice {id}: {count} pending, retry in {delay}s");
                 notice_failures = (notice_failures + 1).min(2);
                 notice_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(delay));
                 notice_check = false;
@@ -2984,6 +3010,7 @@ async fn control_connection(
                         notice_check = true;
                     },
                     ScheduledVoice::Scheduled(text) if voice_out => {
+                        yield_unstarted_notice!();
                         if speak_queue.len() == 3 { speak_queue.pop_front(); eprintln!("control {id}: dropping oldest queued speech"); }
                         speak_queue.push_back((0, text.into(), None));
                     },
@@ -3609,6 +3636,11 @@ async fn control_connection(
                     if let Message::ControlTextReply(r) = &reply.message {
                         if let Some(turn_id) = r.turn_id {
                             use nova_proto::ControlTextReplyKind as Kind;
+                            if voice_out && matches!(r.kind, Kind::Delta | Kind::Final)
+                                && r.aborted != Some(true)
+                                && r.text.as_ref().is_some_and(|text| !text.is_empty()) {
+                                yield_unstarted_notice!();
+                            }
                             match r.kind {
                                 Kind::Delta if voice_out => if let Some(text) = r.text.as_ref().filter(|t| !t.is_empty()) {
                                     let entry = live_speech.entry(turn_id).or_insert_with(|| {
@@ -4890,7 +4922,7 @@ mod tests {
         store.offer(&offer, from).unwrap(); store.chunk("concurrent",0,&STANDARD.encode(b"x")).unwrap(); store.done("concurrent").unwrap();
         let (sender, mut receiver) = mpsc::channel(8);
         let shared: Shared = Arc::new(Mutex::new((db, HashMap::new(), HashMap::new(), HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT,
-            HashMap::from([("test".into(), ControlEntry { id:"test".into(), minor:8, quiet_last: None, sender, file_replies:HashMap::new(), replaced:Arc::new(Notify::new()), revoked:Arc::new(Notify::new()), desktop_drop_logged:false, lag_test:Arc::new(LagTest::default()), schedule_voice:None, notice_connection:0, notice_started:Vec::new() })]), tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
+            HashMap::from([("test".into(), ControlEntry { id:"test".into(), minor:8, quiet_last: None, sender, file_replies:HashMap::new(), replaced:Arc::new(Notify::new()), revoked:Arc::new(Notify::new()), desktop_drop_logged:false, lag_test:Arc::new(LagTest::default()), schedule_voice:None, notice_connection:0, notice_started:Default::default() })]), tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
         let first = tokio::spawn({ let shared=shared.clone(); let dir=dir.path().to_owned(); async move { super::super::file_ops::deliver_to_control(&shared,&dir,"concurrent").await } });
         let first_offer = receiver.recv().await.unwrap();
         assert_eq!(super::super::file_ops::deliver_to_control(&shared,dir.path(),"concurrent").await.unwrap(), None);
@@ -5181,7 +5213,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel(2);
         let shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(),
             DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT,
-            HashMap::from([("test".into(), ControlEntry { id: "test".into(), minor: 8, quiet_last: None, sender, file_replies: HashMap::new(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None, notice_connection: 0, notice_started: Vec::new() })]),
+            HashMap::from([("test".into(), ControlEntry { id: "test".into(), minor: 8, quiet_last: None, sender, file_replies: HashMap::new(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None, notice_connection: 0, notice_started: Default::default() })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0)));
         (shared, row, receiver)
     }
@@ -5329,7 +5361,7 @@ mod tests {
         shared.lock().unwrap().7.insert("modern".into(), ControlEntry {
             id: "modern".into(), minor: ATTENTION_MODAL_MINOR, quiet_last: None, sender, file_replies: HashMap::new(),
             replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None,
-            notice_connection: 0, notice_started: Vec::new(),
+            notice_connection: 0, notice_started: Default::default(),
         });
         let delivery = Arc::new(AnnouncerDelivery(shared.clone()));
         assert!(delivery.online());
@@ -5440,7 +5472,7 @@ mod tests {
             HashMap::new(), INVENTORY_TIMEOUT,
             HashMap::from([("test".into(), ControlEntry {
                 id: "test".into(), minor: 8, quiet_last: None, sender, file_replies: HashMap::new(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), desktop_drop_logged: false, lag_test: Arc::new(LagTest::default()), schedule_voice: None,
-                notice_connection: 0, notice_started: Vec::new(),
+                notice_connection: 0, notice_started: Default::default(),
             })]),
             tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0,
         )));
@@ -5498,7 +5530,7 @@ mod tests {
                 lag_test: Arc::new(LagTest::default()),
                 schedule_voice: None,
                 notice_connection: 0,
-                notice_started: Vec::new(),
+                notice_started: Default::default(),
                 quiet_last: None,
             },
         );
@@ -5598,7 +5630,7 @@ mod tests {
                         lag_test: Arc::new(LagTest::default()),
                         schedule_voice: None,
                         notice_connection: 0,
-                        notice_started: Vec::new(),
+                        notice_started: Default::default(),
                         quiet_last: None,
                     },
                 )

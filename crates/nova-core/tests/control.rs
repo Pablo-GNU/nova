@@ -4900,6 +4900,59 @@ async fn terminal_quiet_pending_notice_does_not_block_scheduled_reminder() {
 }
 
 #[tokio::test]
+async fn terminal_stalled_notice_yields_to_scheduled_reminder() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (observed, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let fake = tokio::spawn(async move {
+        let mut first = true;
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stalled = first;
+            first = false;
+            let observed = observed.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                if lines.next_line().await.unwrap().is_none() { return; }
+                let _ = observed.send(());
+                if stalled { std::future::pending::<()>().await; }
+                let _ = write.write_all(b"{\"type\":\"audio-start\",\"data\":{\"rate\":16000,\"width\":2,\"channels\":1}}\n{\"type\":\"audio-chunk\",\"payload_length\":640}\n").await;
+                let _ = write.write_all(&[0; 640]).await;
+                let _ = write.write_all(b"{\"type\":\"audio-stop\"}\n").await;
+            });
+        }
+    });
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
+    let brain = spoken_test_brain(&server);
+    voice_set(&mut terminal, true).await;
+    terminal_question(&mut node, "one").await;
+    tokio::time::timeout(Duration::from_secs(8), requests.recv()).await.unwrap().unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    store.create_scheduled_task(&nova_core::storage::ScheduledTask {
+        id: "reminder".into(), name: "reminder".into(), instruction: "recordar".into(),
+        cron: "0 7 * * *".into(), enabled: true, deliver_ntfy: false,
+        deliver_voice_device: Some("control".into()), deliver_conversation: false,
+        created_at: now, updated_at: now, last_run_at: None, next_run_at: None,
+    }).unwrap();
+    terminal.send(&Envelope::new("run-reminder", "control", None,
+        Message::ControlScheduleRunNow(nova_proto::ControlScheduleId {
+            id: "reminder".into(),
+        }))).await.unwrap();
+    let reminder = tokio::time::timeout(Duration::from_secs(5), terminal_next_speech(&mut terminal))
+        .await.expect("stalled notice blocked reminder");
+    assert_eq!(reminder.text, "hola");
+    let notice = tokio::time::timeout(Duration::from_secs(8), terminal_next_speech(&mut terminal))
+        .await.unwrap();
+    assert_eq!(notice.text, "Tienes una notificación pendiente en el móvil para revisar.");
+    brain.abort();
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn terminal_voice_notice_waits_for_listening_to_end() {
     let (port, _, fake) = notification_speech_fixture().await;
     let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
@@ -4955,6 +5008,19 @@ async fn terminal_voice_notice_waits_for_reply_speech() {
 
 #[tokio::test]
 async fn terminal_notice_retries_failed_synthesis_with_backoff() {
+    const CHILD: &str = "NOVA_TEST_TERMINAL_NOTICE_BACKOFF";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "terminal_notice_retries_failed_synthesis_with_backoff", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        for delay in [5, 15, 60] {
+            assert!(stderr.contains(&format!("terminal notice control: 1 pending, retry in {delay}s")));
+        }
+        assert!(!stderr.contains("private"));
+        return;
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
