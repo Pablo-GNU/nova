@@ -741,6 +741,8 @@ mod tests {
         raw.execute("DROP TABLE pending_actions", []).unwrap();
         raw.execute("DROP TABLE pending_secret_proposals", []).unwrap();
         raw.execute("DROP TABLE secrets", []).unwrap();
+        raw.execute("DROP TRIGGER trust_confirmation_revoke", []).unwrap();
+        raw.execute("DROP TABLE trust_confirmations", []).unwrap();
         raw.pragma_update(None, "user_version", 14).unwrap();
         drop(raw);
         let db = Store::open(&path).unwrap();
@@ -762,6 +764,8 @@ mod tests {
             raw.execute("DROP TABLE pending_actions",[]).unwrap();
             raw.execute("DROP TABLE pending_secret_proposals",[]).unwrap();
             raw.execute("DROP TABLE secrets",[]).unwrap();
+            raw.execute("DROP TRIGGER trust_confirmation_revoke",[]).unwrap();
+            raw.execute("DROP TABLE trust_confirmations",[]).unwrap();
             raw.pragma_update(None,"user_version",13).unwrap(); drop(raw);
             let db=Store::open(&path).unwrap(); assert_eq!(db.schema_version().unwrap(),crate::storage::SCHEMA_VERSION);
             let s=FileStore::new(&db,d.path()); let mut o=offer(b"x");

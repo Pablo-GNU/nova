@@ -94,7 +94,7 @@ fn migrate_previous_version_preserves_data() {
     let dir=tempfile::tempdir().unwrap(); let path=dir.path().join("vault.db");
     { let _db=Store::open(&path).unwrap(); }
     let conn=rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch("DROP TABLE pending_actions; DROP TABLE pending_secret_proposals; DROP TABLE secrets; PRAGMA user_version=16; INSERT INTO settings(key,value) VALUES('preserved','yes');").unwrap(); drop(conn);
+    conn.execute_batch("DROP TABLE pending_actions; DROP TABLE pending_secret_proposals; DROP TABLE secrets; DROP TRIGGER trust_confirmation_revoke; DROP TABLE trust_confirmations; PRAGMA user_version=16; INSERT INTO settings(key,value) VALUES('preserved','yes');").unwrap(); drop(conn);
     let db=Store::open(&path).unwrap(); let s=SecretStore::new(&db,dir.path());
     assert_eq!(db.schema_version().unwrap(),SCHEMA_VERSION); assert!(s.list().unwrap().is_empty());
     let conn=rusqlite::Connection::open(&path).unwrap();

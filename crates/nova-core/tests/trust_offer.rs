@@ -74,6 +74,50 @@ fn migrates_schema_19_with_nodes_intact() {
     let migrated = Store::open(&old).unwrap();
     assert_eq!(migrated.get_node("existing").unwrap().id, "existing");
     assert_eq!(migrated.trust_missing("next").unwrap().len(), 1);
+    assert_eq!(migrated.schema_version().unwrap(), 20);
+    drop(migrated);
+    assert_eq!(Store::open(&old).unwrap().get_node("existing").unwrap().id, "existing");
+}
+
+#[test]
+fn interrupted_schema_20_migration_rolls_back() {
+    const CHILD: &str = "NOVA_TEST_MIGRATION_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE;
+            CREATE TABLE trust_confirmations (
+                node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+                fingerprint TEXT NOT NULL, confirmed_at INTEGER NOT NULL
+            );").unwrap();
+        std::process::exit(73);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("core.db");
+    let store = Store::open(&path).unwrap();
+    store.insert_node(&node("maple", None, NodeStatus::Offline)).unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TRIGGER trust_confirmation_revoke; DROP TABLE trust_confirmations;\
+        PRAGMA user_version=19;").unwrap();
+    drop(db);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "interrupted_schema_20_migration_rolls_back"])
+        .env(CHILD, &path)
+        .status().unwrap();
+    assert_eq!(status.code(), Some(73));
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    assert_eq!(version, 19);
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE name='trust_confirmations'", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(count, 0);
+    drop(db);
+    let migrated = Store::open(&path).unwrap();
+    assert_eq!(migrated.schema_version().unwrap(), 20);
+    assert_eq!(migrated.get_node("maple").unwrap().id, "maple");
+    drop(migrated);
+    assert!(Store::open(&path).is_ok());
 }
 
 struct Fixture {
