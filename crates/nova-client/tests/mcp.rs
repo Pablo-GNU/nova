@@ -15,7 +15,8 @@ async fn desktop_tools_forward_to_fake_daemon() {
                 ("wait", json!({"ticket":"t"}), json!({"queued":true,"ticket":"t","position":2})),
                 ("wait", json!({"ticket":"t"}), json!({"queued":true,"ticket":"t","position":1})),
                 ("wait", json!({"ticket":"t"}), json!({"token":"s"})),
-                ("act", json!({"node":"win","token":"s","request":{"type":"desktop.screenshot","payload":{"display":0,"max_dimension":null}}}), json!({"png":"aGVsbG8=","width":1,"height":2})),
+                ("act", json!({"node":"win","token":"s","request":{"type":"desktop.screenshot","payload":{"display":0,"max_dimension":null}}}), json!({"png":"iVBORw0KGgo=","width":1,"height":2})),
+                ("act", json!({"node":"win","token":"s","request":{"type":"desktop.screenshot","payload":{"display":0,"max_dimension":null}}}), json!({"png":"/9j/","width":1,"height":2})),
                 ("act", json!({"node":"win","token":"s","request":{"type":"desktop.pointer.move","payload":{"x":1,"y":2}}}), json!({"ok":true})),
                 ("act", json!({"node":"win","token":"s","request":{"type":"desktop.pointer.click","payload":{"button":"left","count":1}}}), json!({"ok":true})),
                 ("act", json!({"node":"win","token":"s","request":{"type":"desktop.pointer.move","payload":{"x":3,"y":4}}}), json!({"ok":true})),
@@ -57,7 +58,9 @@ async fn desktop_tools_forward_to_fake_daemon() {
         let wait = request(&mut input, &mut output, 4, "tools/call", json!({"name":"desktop_wait","arguments":{"ticket":"t"}})).await;
         assert_eq!(wait["structuredContent"], json!({"token":"s"}));
         let screenshot = request(&mut input, &mut output, 5, "tools/call", json!({"name":"desktop_screenshot","arguments":{"node":"win","token":"s"}})).await;
-        assert_eq!(screenshot["content"], json!([{"type":"image","data":"aGVsbG8=","mimeType":"image/png"},{"type":"text","text":"1 × 2"}]));
+        assert_eq!(screenshot["content"], json!([{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"},{"type":"text","text":"1 × 2"}]));
+        let jpeg = request(&mut input, &mut output, 50, "tools/call", json!({"name":"desktop_screenshot","arguments":{"node":"win","token":"s"}})).await;
+        assert_eq!(jpeg["content"], json!([{"type":"image","data":"/9j/","mimeType":"image/jpeg"},{"type":"text","text":"1 × 2"}]));
         let click = request(&mut input, &mut output, 6, "tools/call", json!({"name":"desktop_click","arguments":{"node":"win","token":"s","x":1,"y":2}})).await;
         assert_eq!(click["structuredContent"], json!({"ok":true}));
         for (index, (name, arguments)) in [

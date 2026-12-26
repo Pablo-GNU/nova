@@ -54,7 +54,7 @@ pub fn default_backend() -> Box<dyn DesktopBackend> { Box::new(NoScreen) }
 #[cfg(windows)]
 pub fn default_backend() -> Box<dyn DesktopBackend> { Box::new(windows::WindowsBackend::new()) }
 
-/// Encode an RGBA capture, reducing both dimensions until it fits the wire cap.
+/// Encode a capture, preferring PNG and then JPEG before reducing its dimensions.
 pub fn encode_screenshot(image: &RgbaImage, max_dim: Option<u32>) -> Result<(Vec<u8>,u32,u32)> {
     if image.width() == 0 || image.height() == 0 || max_dim == Some(0) { return Err((ErrorCode::Invalid, "invalid screenshot dimensions".into())); }
     let mut current = image.clone();
@@ -63,11 +63,20 @@ pub fn encode_screenshot(image: &RgbaImage, max_dim: Option<u32>) -> Result<(Vec
         let scale = max as f64 / current.width().max(current.height()) as f64;
         current = image::imageops::resize(&current, ((current.width() as f64 * scale) as u32).max(1), ((current.height() as f64 * scale) as u32).max(1), FilterType::Triangle);
     }
+    let mut bytes = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(current.clone()).write_to(&mut bytes, image::ImageFormat::Png).map_err(|e| (ErrorCode::Internal, e.to_string()))?;
+    let png = bytes.into_inner();
+    if png.len().div_ceil(3) * 4 <= MAX_DESKTOP_SCREENSHOT_BASE64_BYTES { return Ok((png, current.width(), current.height())); }
     loop {
-        let mut bytes = Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(current.clone()).write_to(&mut bytes, image::ImageFormat::Png).map_err(|e| (ErrorCode::Internal, e.to_string()))?;
-        let png = bytes.into_inner();
-        if png.len().div_ceil(3) * 4 <= MAX_DESKTOP_SCREENSHOT_BASE64_BYTES { return Ok((png, current.width(), current.height())); }
+        let rgb = image::DynamicImage::ImageRgba8(current.clone()).to_rgb8();
+        for quality in [85, 75, 65, 50] {
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
+                .encode_image(&rgb).map_err(|e| (ErrorCode::Internal, e.to_string()))?;
+            if jpeg.len().div_ceil(3) * 4 <= MAX_DESKTOP_SCREENSHOT_BASE64_BYTES {
+                return Ok((jpeg, current.width(), current.height()));
+            }
+        }
         if current.width() == 1 && current.height() == 1 { return Err((ErrorCode::Limit, "screenshot exceeds limit".into())); }
         current = image::imageops::resize(&current, (current.width() * 3 / 4).max(1), (current.height() * 3 / 4).max(1), FilterType::Triangle);
     }

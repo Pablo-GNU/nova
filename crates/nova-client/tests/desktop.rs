@@ -168,13 +168,24 @@ async fn slow_capture_does_not_stall_runtime_timer() {
 }
 
 #[test]
-fn screenshot_limits() {
+fn desktop_screenshot_limits() {
     use base64::Engine;
     let mut state = 1234567u32;
-    let image = image::RgbaImage::from_fn(1600, 1200, |_,_| { state ^= state << 13; state ^= state >> 17; state ^= state << 5; image::Rgba([state as u8, (state >> 8) as u8, (state >> 16) as u8, 255]) });
-    let (png, width, height) = encode_screenshot(&image, Some(1000)).unwrap();
-    assert!(width < 1000 && height < 1000, "wire cap must cause additional shrinking");
+    let image = image::RgbaImage::from_fn(3440, 1440, |_,_| { state ^= state << 13; state ^= state >> 17; state ^= state << 5; image::Rgba([state as u8, (state >> 8) as u8, (state >> 16) as u8, 255]) });
+    let (png, width, height) = encode_screenshot(&image, Some(1568)).unwrap();
+    assert_eq!(width, 1568);
+    assert!(png.starts_with(&[0xff, 0xd8, 0xff]));
     assert!(base64::engine::general_purpose::STANDARD.encode(&png).len() <= MAX_DESKTOP_SCREENSHOT_BASE64_BYTES);
     let decoded = image::load_from_memory(&png).unwrap();
     assert_eq!((decoded.width(), decoded.height()), (width, height));
+    for (width, height, max) in [(1, 1, None), (4000, 1, Some(1)), (100, 100, None)] {
+        let flat = image::RgbaImage::new(width, height);
+        let (bytes, actual_width, actual_height) = encode_screenshot(&flat, max).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (actual_width, actual_height));
+        if max == Some(1) { assert_eq!((actual_width, actual_height), (1, 1)); }
+    }
+    assert!(encode_screenshot(&image::RgbaImage::new(0, 1), None).is_err());
+    assert!(encode_screenshot(&image::RgbaImage::new(1, 1), Some(0)).is_err());
 }

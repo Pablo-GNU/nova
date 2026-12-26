@@ -51,13 +51,36 @@ pub(super) fn typing_plan(text: &str) -> Vec<TypeAction> {
 }
 
 #[cfg(any(windows, test))]
-pub(super) fn choose_new_window(
-    before: &[(usize, u32)], after: &[(usize, u32)], pid: u32,
+#[derive(Clone, Debug)]
+pub(super) struct WindowInfo {
+    pub handle: usize,
+    pub pid: u32,
+    pub image: String,
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn choose_window(
+    before: &[WindowInfo], after: &[WindowInfo], program: &str, pids: &[u32], deadline: bool,
 ) -> Option<usize> {
-    let new = |&&(handle, _): &&(usize, u32)| !before.iter().any(|&(old, _)| old == handle);
-    after.iter().filter(new).find(|&&(_, owner)| owner == pid)
-        .or_else(|| after.iter().find(new))
-        .map(|&(handle, _)| handle)
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let name = if name.to_ascii_lowercase().ends_with(".exe") {
+        name.to_ascii_lowercase()
+    } else {
+        format!("{}.exe", name.to_ascii_lowercase())
+    };
+    let is_new = |w: &WindowInfo| !before.iter().any(|old| old.handle == w.handle);
+    let matches = |w: &WindowInfo| w.image.eq_ignore_ascii_case(&name) || pids.contains(&w.pid);
+    if let Some(window) = after.iter().find(|w| is_new(w) && matches(w)) {
+        return Some(window.handle);
+    }
+    if !deadline { return None; }
+    if let Some(window) = after.iter().find(|w| matches(w)) { return Some(window.handle); }
+    let mut candidates = after.iter().filter(|w| {
+        is_new(w) && !w.image.eq_ignore_ascii_case("nova-client.exe")
+            && !w.image.eq_ignore_ascii_case("nova-control.exe")
+    });
+    let first = candidates.next()?;
+    if candidates.next().is_some() { None } else { Some(first.handle) }
 }
 
 #[cfg(any(windows, test))]
@@ -77,11 +100,17 @@ mod tests {
 
     #[test]
     fn new_window_prefers_child_and_ignores_existing_windows() {
-        let before = [(1, 10), (2, 20)];
-        let after = [(1, 10), (3, 30), (2, 20), (4, 40)];
-        assert_eq!(choose_new_window(&before, &after, 40), Some(4));
-        assert_eq!(choose_new_window(&before, &after, 50), Some(3));
-        assert_eq!(choose_new_window(&before, &before, 10), None);
+        let window = |handle, pid, image: &str| WindowInfo { handle, pid, image: image.into() };
+        let before = vec![window(1, 10, "notepad.exe")];
+        let unrelated = vec![window(2, 20, "other.exe"), before[0].clone()];
+        assert_eq!(choose_window(&before, &unrelated, "notepad", &[40], false), None);
+        assert_eq!(choose_window(&before, &unrelated, "notepad", &[40], true), Some(1));
+        let mut after = unrelated.clone();
+        after.insert(0, window(3, 30, "NOTEPAD.EXE"));
+        assert_eq!(choose_window(&before, &after, "notepad.exe", &[40], false), Some(3));
+        after.insert(0, window(4, 41, "child.exe"));
+        assert_eq!(choose_window(&before, &after, "otherapp", &[40, 41], false), Some(4));
+        assert_eq!(choose_window(&[], &after, "missing", &[], true), None);
     }
 
     #[test]

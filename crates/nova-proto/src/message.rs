@@ -1515,8 +1515,9 @@ pub enum DesktopCloseReason { Done, Expired, EmergencyStop, #[serde(other)] Unkn
 pub struct DesktopClose { pub session: String, pub reason: DesktopCloseReason }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesktopScreenshot { pub session: String, pub display: u32, pub max_dimension: Option<u32> }
-/// PNG data is base64, limited to [`crate::MAX_DESKTOP_SCREENSHOT_BASE64_BYTES`]
-/// encoded bytes; the complete envelope must also fit the negotiated link limit.
+/// PNG or JPEG image; the receiver detects the type from its first bytes.
+/// Base64 data is limited to [`crate::MAX_DESKTOP_SCREENSHOT_BASE64_BYTES`] encoded bytes;
+/// the complete envelope must also fit the negotiated link limit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesktopScreenshotResult { pub session: String, pub png: String, pub width: u32, pub height: u32, pub display: u32 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

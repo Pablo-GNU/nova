@@ -1,4 +1,5 @@
 //! Local desktop MCP server. The daemon owns the authenticated core connection.
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{io::{self, BufRead, Write}, path::Path, time::{Duration, Instant}};
 
@@ -40,7 +41,7 @@ fn tools() -> Value {
     for (name, description, properties, required) in [
         ("desktop_open", "Request human confirmation. If queued, use desktop_wait with the returned ticket; otherwise use the returned token.", json!({"node":node,"purpose":string}), json!(["node","purpose"])),
         ("desktop_wait", "Wait up to 10 minutes for a queued desktop request; call again with the same ticket if still queued.", json!({"ticket":string}), json!(["ticket"])),
-        ("desktop_screenshot", "Capture the screen as a PNG image.", json!({"node":node,"token":token,"max_dim":{"type":"integer","minimum":1},"display":{"type":"integer","minimum":0}}), json!(["node","token"])),
+        ("desktop_screenshot", "Capture the screen as a PNG or JPEG image.", json!({"node":node,"token":token,"max_dim":{"type":"integer","minimum":1},"display":{"type":"integer","minimum":0}}), json!(["node","token"])),
         ("desktop_click", "Move to coordinates and click; the two actions are not atomic.", json!({"node":node,"token":token,"x":integer,"y":integer,"button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":10}}), json!(["node","token","x","y"])),
         ("desktop_move", "Move the pointer.", json!({"node":node,"token":token,"x":integer,"y":integer}), json!(["node","token","x","y"])),
         ("desktop_scroll", "Scroll the pointer by x and y.", json!({"node":node,"token":token,"x":{"type":"integer","minimum":-100,"maximum":100},"y":{"type":"integer","minimum":-100,"maximum":100}}), json!(["node","token","x","y"])),
@@ -76,7 +77,17 @@ fn handle(request: Value, dir: &Path, caller: &str) -> Option<Value> {
             let args = request["params"].get("arguments").unwrap_or(&empty);
             match desktop_call(dir, name, args, caller) {
                 Ok(data) if name == "desktop_screenshot" => match (data["png"].as_str(), data["width"].as_u64(), data["height"].as_u64()) {
-                    (Some(png), Some(width), Some(height)) if png.len() <= nova_proto::MAX_DESKTOP_SCREENSHOT_BASE64_BYTES => json!({"content":[{"type":"image","data":png,"mimeType":"image/png"},{"type":"text","text":format!("{width} × {height}")}]}),
+                    (Some(png), Some(width), Some(height)) if png.len() <= nova_proto::MAX_DESKTOP_SCREENSHOT_BASE64_BYTES => {
+                        let mime = STANDARD.decode(png).ok().and_then(|bytes| {
+                            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { Some("image/png") }
+                            else if bytes.starts_with(&[0xff, 0xd8, 0xff]) { Some("image/jpeg") }
+                            else { None }
+                        });
+                        match mime {
+                            Some(mime) => json!({"content":[{"type":"image","data":png,"mimeType":mime},{"type":"text","text":format!("{width} × {height}")}]}),
+                            None => json!({"content":[{"type":"text","text":"invalid screenshot result"}],"isError":true}),
+                        }
+                    }
                     _ => json!({"content":[{"type":"text","text":"invalid screenshot result"}],"isError":true}),
                 },
                 Ok(data) => json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data}),

@@ -1,17 +1,21 @@
 //! Windows desktop implementation. All overlay windows belong to the overlay thread.
 use super::{
     encode_screenshot,
-    helpers::{frame_bars, parse_key, button_index, typing_plan, unicode_input, choose_new_window,
-        NamedKey, TypeAction},
+    helpers::{frame_bars, parse_key, button_index, typing_plan, unicode_input, choose_window,
+        NamedKey, TypeAction, WindowInfo},
     DesktopBackend, Result,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use nova_proto::{DesktopButton, DesktopModifier, ErrorCode, Screen};
 use std::{os::windows::process::CommandExt, process::Command, sync::mpsc, thread};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{CreateSolidBrush, DeleteObject},
-    System::{LibraryLoader::GetModuleHandleW, Threading::{AttachThreadInput, GetCurrentThreadId}},
+    System::{LibraryLoader::GetModuleHandleW,
+        Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW,
+            PROCESSENTRY32W, TH32CS_SNAPPROCESS},
+        Threading::{AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+            PROCESS_QUERY_LIMITED_INFORMATION}},
     UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
         KEYEVENTF_KEYUP, KEYEVENTF_UNICODE},
     UI::WindowsAndMessaging::*,
@@ -42,22 +46,57 @@ fn send_unicode(c: char) -> Result<()> {
     Ok(())
 }
 
-fn visible_windows() -> Vec<(usize, u32)> {
+fn visible_windows() -> Vec<WindowInfo> {
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
         if IsWindowVisible(hwnd) != 0 && GetWindowTextLengthW(hwnd) > 0
             && GetWindow(hwnd, GW_OWNER).is_null()
         {
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
-            let windows = &mut *(data as *mut Vec<(usize, u32)>);
-            windows.push((hwnd as usize, pid));
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            let mut path = [0u16; 32768];
+            let mut len = path.len() as u32;
+            let image = if !process.is_null() {
+                let result = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+                CloseHandle(process);
+                if result != 0 { String::from_utf16_lossy(&path[..len as usize]) } else { String::new() }
+            } else { String::new() };
+            let image = image.rsplit('\\').next().unwrap_or("").to_owned();
+            let windows = &mut *(data as *mut Vec<WindowInfo>);
+            windows.push(WindowInfo { handle: hwnd as usize, pid, image });
         }
         1
     }
     let mut windows = Vec::new();
     // SAFETY: EnumWindows calls synchronously, and the callback receives this valid vector.
-    unsafe { EnumWindows(Some(collect), &mut windows as *mut Vec<(usize, u32)> as LPARAM); }
+    unsafe { EnumWindows(Some(collect), &mut windows as *mut Vec<WindowInfo> as LPARAM); }
     windows
+}
+
+fn descendant_pids(root: u32) -> Vec<u32> {
+    let mut pids = vec![root];
+    // SAFETY: The snapshot and initialized entry are valid for the Toolhelp calls.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE { return pids; }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut processes = Vec::new();
+        let mut ok = Process32FirstW(snapshot, &mut entry);
+        while ok != 0 {
+            processes.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            ok = Process32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+        loop {
+            let count = pids.len();
+            for &(pid, parent) in &processes {
+                if pids.contains(&parent) && !pids.contains(&pid) { pids.push(pid); }
+            }
+            if pids.len() == count { break; }
+        }
+    }
+    pids
 }
 
 fn foreground_window(hwnd: HWND) {
@@ -183,13 +222,28 @@ impl DesktopBackend for WindowsBackend {
         let before = visible_windows();
         let child = Command::new(program).args(args)
             .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP).spawn().map_err(internal)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let mut pids = vec![child.id()];
         loop {
-            if let Some(hwnd) = choose_new_window(&before, &visible_windows(), child.id()) {
-                foreground_window(hwnd as HWND);
-                break;
+            for pid in descendant_pids(child.id()) {
+                if !pids.contains(&pid) { pids.push(pid); }
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let selected = choose_window(&before, &visible_windows(), program, &pids, remaining.is_zero());
+            if let Some(hwnd) = selected {
+                let hwnd = hwnd as HWND;
+                foreground_window(hwnd);
+                let check_until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                while std::time::Instant::now() < check_until {
+                    thread::sleep(std::time::Duration::from_millis(50));
+                    // SAFETY: GetForegroundWindow has no preconditions.
+                    if unsafe { GetForegroundWindow() } != hwnd {
+                        foreground_window(hwnd);
+                        break;
+                    }
+                }
+                break;
+            }
             if remaining.is_zero() { break; }
             thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
         }
@@ -216,35 +270,274 @@ impl Drop for WindowsBackend { fn drop(&mut self) { let _ = self.release_all(); 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW,
-        PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+
+    fn window_class(hwnd: HWND) -> String {
+        let mut class = [0u16; 256];
+        // SAFETY: The buffer is writable and its length is passed to Win32.
+        let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        String::from_utf16_lossy(&class[..len.max(0) as usize])
+    }
+
+    fn front_description() -> String {
+        // SAFETY: These calls accept the current foreground handle, including null.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            let mut path = [0u16; 32768];
+            let mut len = path.len() as u32;
+            let image = if process.is_null() {
+                "<unavailable>".to_owned()
+            } else {
+                let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+                CloseHandle(process);
+                if ok == 0 { "<unavailable>".to_owned() }
+                else { String::from_utf16_lossy(&path[..len as usize]) }
+            };
+            format!("handle={hwnd:?}, class={:?}, image={image:?}", window_class(hwnd))
+        }
+    }
+
+    fn check(condition: bool, step: &str) {
+        assert!(condition, "{step}; foreground: {}", front_description());
+    }
+
+    fn checked<T, E: std::fmt::Debug>(result: std::result::Result<T, E>, step: &str) -> T {
+        result.unwrap_or_else(|error| panic!("{step}: {error:?}; foreground: {}", front_description()))
+    }
+
+    fn child_windows(hwnd: HWND) -> Vec<(HWND, String)> {
+        unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
+            let children = &mut *(data as *mut Vec<(HWND, String)>);
+            children.push((hwnd, window_class(hwnd)));
+            1
+        }
+        let mut children = Vec::new();
+        // SAFETY: EnumChildWindows invokes the callback synchronously with a valid vector.
+        unsafe { EnumChildWindows(hwnd, Some(collect), &mut children as *mut _ as LPARAM); }
+        children
+    }
+
+    fn find_editor(children: &[(HWND, String)]) -> Option<HWND> {
+        children.iter().find(|(_, class)| {
+            ["RichEditD2DPT", "RichEditD2D", "Edit"].iter()
+                .any(|expected| class.eq_ignore_ascii_case(expected))
+        }).map(|(handle, _)| *handle)
+    }
+
+    fn editor_text(hwnd: HWND) -> Option<String> {
+        let mut buffer = [0u16; 1024];
+        let mut length = 0usize;
+        // SAFETY: The buffer is writable, and SendMessageTimeoutW bounds the wait.
+        let sent = unsafe {
+            SendMessageTimeoutW(hwnd, WM_GETTEXT, buffer.len(), buffer.as_mut_ptr() as LPARAM,
+                SMTO_ABORTIFHUNG, 200, &mut length)
+        };
+        if sent == 0 { None } else { Some(String::from_utf16_lossy(&buffer[..length.min(1023)])) }
+    }
+
+    struct CleanupResult {
+        cleared: bool,
+        closed: bool,
+    }
+
+    struct TestWindows {
+        notepads: Vec<usize>,
+        cover: HWND,
+        pointer: Option<POINT>,
+        typed: bool,
+        cleanup_ran: bool,
+    }
+
+    impl TestWindows {
+        fn new() -> Self {
+            let mut point = POINT { x: 0, y: 0 };
+            // SAFETY: point is a valid output buffer.
+            let pointer = if unsafe { GetCursorPos(&mut point) } != 0 { Some(point) } else { None };
+            Self {
+                notepads: Vec::new(), cover: std::ptr::null_mut(), pointer, typed: false,
+                cleanup_ran: false,
+            }
+        }
+
+        fn cleanup(&mut self) -> CleanupResult {
+            self.cleanup_ran = true;
+            let mut cleared = true;
+            let mut closed = true;
+            // SAFETY: Handles in this guard belong to windows opened by this test only.
+            unsafe {
+                if !self.cover.is_null() {
+                    DestroyWindow(self.cover);
+                    self.cover = std::ptr::null_mut();
+                }
+                for &handle in self.notepads.iter().rev() {
+                    let hwnd = handle as HWND;
+                    if IsWindow(hwnd) == 0 { continue; }
+                    if self.typed {
+                        foreground_window(hwnd);
+                        let mut backend = WindowsBackend::new();
+                        let moved = GetForegroundWindow() == hwnd
+                            && backend.key("end", &[DesktopModifier::Control]).is_ok();
+                        let selected = moved && GetForegroundWindow() == hwnd
+                            && backend.key("home", &[DesktopModifier::Control, DesktopModifier::Shift])
+                                .is_ok();
+                        let deleted = selected && GetForegroundWindow() == hwnd
+                            && backend.key("delete", &[]).is_ok();
+                        let editor = find_editor(&child_windows(hwnd));
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_secs(2);
+                        let mut empty = false;
+                        while deleted && std::time::Instant::now() < deadline {
+                            if editor.and_then(editor_text).as_deref() == Some("") {
+                                empty = true;
+                                break;
+                            }
+                            thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        if !empty {
+                            cleared = false;
+                            closed = false;
+                            continue;
+                        }
+                    }
+                    if PostMessageW(hwnd, WM_CLOSE, 0, 0) == 0 { closed = false; }
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while IsWindow(hwnd) != 0 && std::time::Instant::now() < deadline {
+                        thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    closed &= IsWindow(hwnd) == 0;
+                }
+                if let Some(point) = self.pointer.take() {
+                    closed &= SetCursorPos(point.x, point.y) != 0;
+                }
+            }
+            CleanupResult { cleared, closed }
+        }
+    }
+
+    impl Drop for TestWindows {
+        fn drop(&mut self) {
+            if !self.cleanup_ran {
+                let result = self.cleanup();
+                if !result.cleared || !result.closed {
+                    eprintln!("cleanup failed; foreground: {}", front_description());
+                }
+            }
+        }
+    }
+
+    fn launch_new_notepad(backend: &mut WindowsBackend, windows: &mut TestWindows) -> HWND {
+        let before = visible_windows();
+        let result = backend.launch("notepad.exe", &[]);
+        let after = visible_windows();
+        for window in &after {
+            if window.image.eq_ignore_ascii_case("notepad.exe")
+                && !before.iter().any(|old| old.handle == window.handle)
+            {
+                windows.notepads.push(window.handle);
+            }
+        }
+        checked(result, "launch Notepad");
+        // SAFETY: GetForegroundWindow has no preconditions.
+        let hwnd = unsafe { GetForegroundWindow() };
+        let is_new = after.iter().any(|w| w.handle == hwnd as usize
+            && w.image.eq_ignore_ascii_case("notepad.exe"))
+            && !before.iter().any(|w| w.handle == hwnd as usize);
+        check(is_new, "launch: foreground must be a new Notepad window");
+        hwnd
+    }
 
     #[test]
     #[ignore = "launches Notepad on an interactive Windows desktop"]
     fn live_launch_foregrounds_new_window() {
-        let before = visible_windows();
-        WindowsBackend::new().launch("notepad.exe", &[]).unwrap();
-        // SAFETY: The foreground handle is checked against the pre-launch window list before close.
+        let mut windows = TestWindows::new();
+        let mut backend = WindowsBackend::new();
+        launch_new_notepad(&mut backend, &mut windows);
+        launch_new_notepad(&mut backend, &mut windows);
+        check(windows.cleanup().closed, "close test Notepad windows");
+    }
+
+    #[test]
+    #[ignore = "uses Notepad and input on an interactive Windows desktop"]
+    fn live_notepad_end_to_end() {
+        let mut windows = TestWindows::new();
+        check(windows.pointer.is_some(), "save pointer position");
+        let mut backend = WindowsBackend::new();
+        let hwnd = launch_new_notepad(&mut backend, &mut windows);
+        // SAFETY: The output structures are valid and hwnd is a new Notepad window.
         unsafe {
-            let hwnd = GetForegroundWindow();
-            let after = visible_windows();
-            assert!(after.iter().any(|&(handle, _)| handle == hwnd as usize));
-            assert!(!before.iter().any(|&(handle, _)| handle == hwnd as usize));
-            let mut pid = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            assert!(!process.is_null(), "could not inspect foreground process");
-            let mut path = [0u16; 32768];
-            let mut len = path.len() as u32;
-            let result = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
-            CloseHandle(process);
-            assert_ne!(result, 0, "could not inspect foreground process image");
-            let path = String::from_utf16_lossy(&path[..len as usize]);
-            assert!(path.to_ascii_lowercase().ends_with("\\notepad.exe"));
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            let mut rect: RECT = std::mem::zeroed();
+            check(GetWindowRect(hwnd, &mut rect) != 0, "get Notepad window rectangle");
+            let mut client: RECT = std::mem::zeroed();
+            check(GetClientRect(hwnd, &mut client) != 0, "get Notepad client rectangle");
+            let mut centre = POINT {
+                x: (client.left + client.right) / 2,
+                y: (client.top + client.bottom) / 2,
+            };
+            check(ClientToScreen(hwnd, &mut centre) != 0, "convert client centre to screen");
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let title: Vec<u16> = "Nova test cover\0".encode_utf16().collect();
+            windows.cover = CreateWindowExW(
+                0, class.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                rect.left, rect.top, 300, 180, std::ptr::null_mut(), std::ptr::null_mut(),
+                GetModuleHandleW(std::ptr::null()), std::ptr::null(),
+            );
+            check(!windows.cover.is_null(), "create covering window");
+            foreground_window(windows.cover);
+            check(GetForegroundWindow() == windows.cover, "foreground covering window");
+            let (bytes, view_w, view_h) = checked(
+                backend.screenshot(0, Some(1568)), "capture screenshot",
+            );
+            let decoded = checked(image::load_from_memory(&bytes), "decode screenshot");
+            check(decoded.width() == view_w && decoded.height() == view_h,
+                "verify screenshot dimensions");
+            check(view_w >= 1500, "verify screenshot width is at least 1500 pixels");
+            eprintln!("screenshot: {view_w}x{view_h}, {} bytes", bytes.len());
+            let screen = backend.screen().unwrap_or_else(|| {
+                panic!("get screen dimensions; foreground: {}", front_description())
+            });
+            check(centre.x >= 0 && centre.y >= 0 && centre.x < screen.width as i32
+                && centre.y < screen.height as i32, "Notepad centre must be on display 0");
+            let to_view = |real: i32, real_size: u32, view_size: u32| {
+                (((real as f64 + 0.5) * view_size as f64 / real_size as f64) - 0.5).round()
+            };
+            let to_real = |view: f64, real_size: u32, view_size: u32| {
+                (((view + 0.5) * real_size as f64 / view_size as f64) - 0.5).round() as i32
+            };
+            let x = to_real(to_view(centre.x, screen.width, view_w), screen.width, view_w);
+            let y = to_real(to_view(centre.y, screen.height, view_h), screen.height, view_h);
+            check(DestroyWindow(windows.cover) != 0, "destroy covering window");
+            windows.cover = std::ptr::null_mut();
+            checked(backend.pointer_move(x, y), "move pointer to Notepad");
+            checked(backend.click(DesktopButton::Left, 1), "click Notepad");
+            check(GetForegroundWindow() == hwnd, "click must foreground Notepad");
+            windows.typed = true;
+            checked(backend.type_text("Hola, qué tal. ¿Año €5?"), "type Notepad text");
+            let children = child_windows(hwnd);
+            let editor = find_editor(&children);
+            let classes: Vec<_> = children.iter().map(|(_, class)| class.as_str()).collect();
+            check(editor.is_some(), &format!("find Notepad editor; child classes: {classes:?}"));
+            let editor = editor.unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let text = loop {
+                let text = editor_text(editor);
+                if text.as_deref() == Some("Hola, qué tal. ¿Año €5?")
+                    || std::time::Instant::now() >= deadline
+                {
+                    break text;
+                }
+                thread::sleep(std::time::Duration::from_millis(50));
+            };
+            check(text.as_deref() == Some("Hola, qué tal. ¿Año €5?"),
+                &format!("read Notepad text: {text:?}"));
         }
+        let cleanup = windows.cleanup();
+        check(cleanup.cleared, "select with Ctrl+Shift+Home and delete");
+        check(cleanup.closed, "clean up Notepad and restore pointer");
     }
 
     #[test]
