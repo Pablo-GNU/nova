@@ -400,6 +400,7 @@ pub(super) async fn desktop_request(
     desktop: &Arc<Mutex<DesktopState>>,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     shutdown: &mut watch::Receiver<bool>,
+    running_turn: &(dyn Fn() -> Option<u64> + Send + Sync),
 ) {
     use crate::services::desktop::{Error, Event};
     use std::time::Instant;
@@ -547,6 +548,9 @@ pub(super) async fn desktop_request(
     };
     if let Some(response) = check { let _ = write_json(writer, &response).await; return; }
     let pending = match desktop.lock() {
+        Ok(_state) if owner.is_some() && running_turn() != owner => {
+            Err(failure("forbidden", crate::services::turn_origin::REFUSAL))
+        }
         Ok(mut state) => match state.sessions.request_or_queue_owned(
             node, request["controller"].as_str().unwrap_or("operator"),
             request["actor"].as_str().unwrap_or("operator"), owner, Instant::now(),
@@ -784,12 +788,21 @@ pub(crate) async fn desktop_expiry_worker(
     let mut ends = crate::brain::client::turn_ends();
     let mut ends_open = true;
     let mut jobs = tokio::task::JoinSet::new();
+    let mut delay = *tick.borrow_and_update();
+    let mut next_tick = tokio::time::Instant::now() + delay;
     loop {
-        let delay = *tick.borrow_and_update();
         let ended_turn = tokio::select! {
             _ = shutdown.changed() => break,
-            result = tick.changed() => { if result.is_err() { break; } continue; },
-            _ = tokio::time::sleep(delay) => None,
+            result = tick.changed() => {
+                if result.is_err() { break; }
+                delay = *tick.borrow_and_update();
+                next_tick = tokio::time::Instant::now() + delay;
+                continue;
+            },
+            _ = tokio::time::sleep_until(next_tick) => {
+                next_tick = tokio::time::Instant::now() + delay;
+                None
+            },
             turn = ends.recv(), if ends_open => match turn {
                 Ok(turn) => Some(Some(turn)),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Some(None),
@@ -1050,5 +1063,93 @@ async fn desktop_act(request: &Value, shared: &Shared, desktop: &Arc<Mutex<Deskt
         }
     };
     let _ = write_json(writer, &response).await;
+}
+
+#[cfg(test)]
+mod race_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::AsyncBufReadExt;
+
+    fn shared() -> Shared {
+        Arc::new(Mutex::new((
+            storage::Store::open_in_memory().unwrap(), Default::default(), Default::default(),
+            Default::default(), Duration::from_secs(1), Default::default(), Duration::from_secs(1),
+            Default::default(), tokio::sync::broadcast::channel(4).0,
+            tokio::sync::mpsc::channel(4).0,
+        )))
+    }
+
+    #[tokio::test]
+    async fn desktop_stale_owner_inserts_nothing() {
+        let shared = shared();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(4);
+        {
+            let mut guard = shared.lock().unwrap();
+            guard.0.insert_node(&storage::Node {
+                id: "screen".into(), display_name: "screen".into(), parent_id: None,
+                os: "linux".into(), user: "u".into(), host: "h".into(),
+                fingerprint: "fingerprint".into(), role: storage::Role::Node,
+                status: NodeStatus::Online, bound_at: 0, last_seen: None,
+                client_version: None, inventory_json: None,
+            }).unwrap();
+            guard.1.insert("screen".into(), crate::daemon::serve::SessionEntry {
+                screen: Some(nova_proto::Screen { width: 1, height: 1, color: "rgba".into(), fps_max: 1 }),
+                sender, replaced: Arc::new(tokio::sync::Notify::new()),
+                revoked: Arc::new(tokio::sync::Notify::new()), announced: Default::default(),
+                child_online: tokio::sync::mpsc::unbounded_channel().0,
+            });
+        }
+        let desktop = Arc::new(Mutex::new(DesktopState::default()));
+        let (reader, writer) = tokio::net::UnixStream::pair().unwrap();
+        let (_, mut writer) = writer.into_split();
+        let (_shutdown_tx, mut shutdown) = watch::channel(false);
+        let mut origin = crate::services::turn_origin::TurnOrigin::new("terminal", false);
+        origin.turn = 17;
+        origin.running = true;
+        let result = tokio::time::timeout(Duration::from_millis(100), desktop_request(
+            serde_json::json!({"id":1,"action":"open","node":"screen"}), Some(&origin),
+            &shared, &desktop, &mut writer, &mut shutdown, &|| None,
+        )).await;
+        assert!(result.is_ok(), "stale request did not return");
+        let mut line = String::new();
+        tokio::io::BufReader::new(reader).read_line(&mut line).await.unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["error"]["code"], "forbidden");
+        assert_eq!(response["error"]["message"], crate::services::turn_origin::REFUSAL);
+        let state = desktop.lock().unwrap();
+        assert!(state.sessions.list().0.is_empty());
+        assert!(state.sessions.queue().is_empty());
+        assert!(state.tickets.is_empty());
+        assert!(state.attention.is_empty());
+        assert!(shared.lock().unwrap().0.list_attention(true).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn desktop_expiry_survives_frequent_turn_ends() {
+        let shared = shared();
+        let desktop = Arc::new(Mutex::new(DesktopState::default()));
+        {
+            let mut state = desktop.lock().unwrap();
+            state.set_pending_limit(Duration::from_millis(40));
+            state.sessions.request_or_queue_owned(
+                "screen", "operator", "operator", None, std::time::Instant::now(),
+            ).unwrap();
+        }
+        let (_tick_tx, tick) = watch::channel(Duration::from_millis(100));
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let worker = tokio::spawn(desktop_expiry_worker(
+            shared, desktop.clone(), tick, shutdown, Arc::new(|| None),
+        ));
+        tokio::task::yield_now().await;
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            crate::brain::client::test_end_turn(u64::MAX - 10);
+        }
+        let empty = desktop.lock().unwrap().sessions.list().0.is_empty();
+        shutdown_tx.send(true).unwrap();
+        worker.await.unwrap();
+        assert!(empty, "pending request was starved by turn ends");
+    }
 }
 

@@ -323,6 +323,11 @@ pub(crate) fn turn_ends() -> broadcast::Receiver<u64> {
     TURN_ENDS.subscribe()
 }
 
+#[cfg(test)]
+pub(crate) fn test_end_turn(turn: u64) {
+    let _ = TURN_ENDS.send(turn);
+}
+
 struct OriginGuard { origin: Arc<Mutex<BrainOrigin>>, turn: u64 }
 impl Drop for OriginGuard {
     fn drop(&mut self) {

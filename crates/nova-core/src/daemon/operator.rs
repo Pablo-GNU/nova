@@ -317,6 +317,7 @@ pub(super) mod server {
         mcp_relays: Arc<tokio::sync::Semaphore>,
         http_requests: Arc<tokio::sync::Semaphore>,
         http_replies: Arc<tokio::sync::Semaphore>,
+        running_turn: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
     ) {
         match stream.peer_cred() {
             Ok(cred) if same_uid(cred.uid(), rustix::process::geteuid().as_raw()) => {}
@@ -564,7 +565,7 @@ pub(super) mod server {
                     if op == Some(Op::Desktop) {
                         desktop_request(
                             value, brain_origin.as_ref(), &shared, &desktop, &mut writer,
-                            &mut shutdown,
+                            &mut shutdown, running_turn.as_ref(),
                         ).await;
                         break;
                     }

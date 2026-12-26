@@ -5652,8 +5652,25 @@ async fn desktop_queued_grant_is_bound_to_its_turn() {
     assert_eq!(late["error"]["code"], "forbidden");
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
     send_turn(&mut control, "later-turn", None).await;
     assert!(lines.next_line().await.unwrap().is_some());
+    let own_socket = socket.clone();
+    let own_open = tokio::spawn(async move {
+        desktop_call(&own_socket, json!({"id":10,"op":"desktop","action":"open",
+            "node":"node"})).await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let list = desktop_call(&full, json!({"id":11,"op":"desktop","action":"list"})).await;
+            if !list["pending"].as_array().unwrap().is_empty() { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    let own_queue = desktop_call(&socket, json!({"id":12,"op":"desktop","action":"open",
+        "node":"node"})).await;
+    assert_eq!(own_queue["ok"], true);
+    assert_eq!(own_queue["queued"], true);
     let wait = desktop_call(&socket, json!({"id":7,"op":"desktop","action":"wait",
         "ticket":old_ticket})).await;
     assert_eq!(wait["error"]["code"], "forbidden");
@@ -5661,6 +5678,7 @@ async fn desktop_queued_grant_is_bound_to_its_turn() {
         "node":"node","token":token,"request":{"type":"desktop.type",
         "payload":{"text":"hi"}}})).await;
     assert_eq!(act["error"]["code"], "forbidden");
+    own_open.abort();
     server.shutdown().await;
 }
 

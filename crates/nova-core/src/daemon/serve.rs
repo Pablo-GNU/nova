@@ -1008,11 +1008,11 @@ async fn start_with_hello_policy_and_announcements(
             let operator_desktop = desktop.clone();
             let schedule_wake = schedule_wake.clone();
             let desktop_brain = brain_sources.clone();
-            let running_turn = Arc::new(move || {
+            let running_turn: Arc<dyn Fn() -> Option<u64> + Send + Sync> = Arc::new(move || {
                 resolve_brain(&desktop_brain).and_then(|client| client.running_turn())
             });
             tasks.spawn(super::operator::desktop_expiry_worker(
-                shared.clone(), desktop.clone(), desktop_tick_rx, shutdown.clone(), running_turn,
+                shared.clone(), desktop.clone(), desktop_tick_rx, shutdown.clone(), running_turn.clone(),
             ));
             let brain_watch = brain_watch.clone();
             let brain_status = brain_status.clone();
@@ -1037,7 +1037,7 @@ async fn start_with_hello_policy_and_announcements(
                                 result = brain_operator.accept() => result.map(|(stream, _)| (stream, super::operator::Access::Brain)),
                             }
                         } => match result {
-                            Ok((stream, access)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, access, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_status.clone(), brain_override.clone(), speech.clone(), operator_desktop.clone(), schedule_wake.clone(), operator_state_dir.clone(), operator_brain_token.clone(), mcp_relays.clone(), http_requests.clone(), http_replies.clone())); },
+                            Ok((stream, access)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, access, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_status.clone(), brain_override.clone(), speech.clone(), operator_desktop.clone(), schedule_wake.clone(), operator_state_dir.clone(), operator_brain_token.clone(), mcp_relays.clone(), http_requests.clone(), http_replies.clone(), running_turn.clone())); },
                             Err(e) => {
                                 if last_log.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(1)) {
                                     eprintln!("operator accept: {e}");
@@ -2515,7 +2515,7 @@ async fn node_desktop_call(node: String, call: nova_proto::NodeDesktopCall, shar
         let request = async {
             super::desktop_ops::desktop_request(
                 serde_json::Value::Object(args), None, &shared, &desktop, &mut writer,
-                &mut shutdown,
+                &mut shutdown, &|| None,
             ).await;
             drop(writer);
         };
